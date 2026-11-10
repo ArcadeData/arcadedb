@@ -26,6 +26,7 @@ import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.CaseAlternative;
 import com.arcadedb.query.opencypher.ast.CaseExpression;
+import com.arcadedb.query.opencypher.ast.ChainedPropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CollectExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
@@ -477,9 +478,9 @@ public final class CypherExpressionWalker {
     } else if (expr instanceof ListPredicateExpression predicate) {
       walk(predicate.getListExpression(), visitor);
       walk(predicate.getWhereExpression(), visitor.forLocalBindings(predicate.getVariable()));
-    } else if (expr instanceof CypherExpressionBuilder.ChainedPropertyAccessExpression chained) {
-      walk(chained.getBaseExpression(), visitor);
-    } else if (expr instanceof ReduceExpression reduce) {
+    }
+    case ChainedPropertyAccessExpression chained -> walk(chained.getBaseExpression(), visitor);
+    case ReduceExpression reduce -> {
       walk(reduce.getInitialValue(), visitor);
       walk(reduce.getListExpression(), visitor);
       walk(reduce.getReduceExpression(),
