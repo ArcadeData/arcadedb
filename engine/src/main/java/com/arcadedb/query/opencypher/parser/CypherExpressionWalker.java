@@ -541,17 +541,16 @@ public final class CypherExpressionWalker {
     } else if (expr instanceof StringMatchExpression match) {
       walk(match.getExpression(), visitor);
       walk(match.getPattern(), visitor);
-    } else if (expr instanceof LabelCheckExpression labelCheck) {
+    }
+    case LabelCheckExpression labelCheck -> {
       walk(labelCheck.getVariableExpression(), visitor);
-    } else if (expr instanceof IsTypedExpression typed) {
-      walk(typed.getValueExpression(), visitor);
-    } else if (expr instanceof IsNormalizedExpression normalized) {
-      walk(normalized.getValueExpression(), visitor);
-    } else if (expr instanceof BooleanCoercionExpression coercion) {
-      walk(coercion.getExpression(), visitor);
-    } else if (expr instanceof PatternPredicateExpression pattern) {
-      walk(pattern.getPathPattern(), visitor);
-    } else {
+      walkAll(labelCheck.getDynamicLabels(), visitor);
+    }
+    case IsTypedExpression typed -> walk(typed.getValueExpression(), visitor);
+    case IsNormalizedExpression normalized -> walk(normalized.getValueExpression(), visitor);
+    case BooleanCoercionExpression coercion -> walk(coercion.getExpression(), visitor);
+    case PatternPredicateExpression pattern -> walk(pattern.getPathPattern(), visitor);
+    default -> {
       // A predicate with no nested expression to reach.
     }
   }
