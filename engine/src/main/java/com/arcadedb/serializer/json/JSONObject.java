@@ -22,6 +22,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.utility.DateUtils;
+import com.arcadedb.utility.DurationArithmetic;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
@@ -214,12 +215,11 @@ public class JSONObject implements Map<String, Object> {
       else
         // SAVE AS STRING
         object.addProperty(name, dateTimeFormat.format(temporalAccessor));
-    } else if (value instanceof Duration duration)
-      object.addProperty(name, duration.toSeconds() + (duration.toNanosPart() / 1_000_000_000.0));
-    else if (value instanceof Identifiable identifiable)
-      object.addProperty(name, identifiable.getIdentity().toString());
-    else if (value instanceof Map map)
-      object.add(name, new JSONObject(map).getInternal());
+    }
+    // exact seconds to the nanosecond: a double lost the sub-microsecond digits of a duration longer than about 100 days (issue #12295)
+    case Duration duration -> object.addProperty(name, DurationArithmetic.toSeconds(duration));
+    case Identifiable identifiable -> object.addProperty(name, identifiable.getIdentity().toString());
+    case Map map -> object.add(name, new JSONObject(map).getInternal());
     // a Cypher path as its {_type, nodes, relationships, length} map rather than its toString() (issue #9913)
     else if (value instanceof TraversalPath path)
       object.add(name, new JSONObject(path.toMap()).getInternal());
@@ -896,53 +896,34 @@ public class JSONObject implements Map<String, Object> {
   }
 
   protected static JsonElement objectToElement(final Object object) {
-    if (object == null)
-      return JsonNull.INSTANCE;
-    if (object instanceof JsonElement jsonElement)
-      return jsonElement;
-    if (object instanceof String string)
-      return new JsonPrimitive(string);
-    if (object instanceof Number number)
-      return isNonFinite(number) ? JsonNull.INSTANCE : new JsonPrimitive(number);
-    if (object instanceof Boolean boolean1)
-      return new JsonPrimitive(boolean1);
-    if (object instanceof Character character)
-      return new JsonPrimitive(character);
-    if (object instanceof JSONObject nObject)
-      return nObject.getInternal();
-    if (object instanceof JSONArray array)
-      return array.getInternal();
-    if (object instanceof Collection collection)
-      return new JSONArray(collection).getInternal();
-    if (object instanceof Object[] objects)
-      return new JSONArray(objects).getInternal();
-    if (object instanceof Map map)
-      return new JSONObject(map).getInternal();
-    if (object instanceof TraversalPath path)
-      return new JSONObject(path.toMap()).getInternal();
-    if (object instanceof Document document)
-      return document.toJSON(false).getInternal();
-    if (object instanceof Identifiable identifiable)
-      return new JsonPrimitive(identifiable.getIdentity().toString());
-    if (object instanceof Enum<?> enumValue)
-      return new JsonPrimitive(enumValue.name());
-    if (object.getClass().isArray())
-      return primitiveArrayToElement(object);
-    if (object instanceof Date date)
-      return new JsonPrimitive(date.getTime());
-    if (object instanceof Calendar calendar)
-      return new JsonPrimitive(calendar.getTimeInMillis());
-    if (object instanceof LocalDate localDate)
-      return localDateToElement(localDate);
-    if (object instanceof TemporalAccessor temporalAccessor) {
-      final Long timestamp = DateUtils.dateTimeToTimestamp(temporalAccessor, ChronoUnit.MILLIS);
-      return timestamp != null ? new JsonPrimitive(timestamp) : new JsonPrimitive(temporalAccessor.toString());
-    }
-    if (object instanceof Duration duration)
-      return new JsonPrimitive(duration.toSeconds() + (duration.toNanosPart() / 1_000_000_000.0));
-    if (object instanceof Class<?> clazz)
-      return new JsonPrimitive(clazz.getName());
-    return new JsonPrimitive(object.toString());
+    return switch (object) {
+      case null -> JsonNull.INSTANCE;
+      case JsonElement jsonElement -> jsonElement;
+      case String string -> new JsonPrimitive(string);
+      case Number number -> isNonFinite(number) ? JsonNull.INSTANCE : new JsonPrimitive(number);
+      case Boolean boolean1 -> new JsonPrimitive(boolean1);
+      case Character character -> new JsonPrimitive(character);
+      case JSONObject nObject -> nObject.getInternal();
+      case JSONArray array -> array.getInternal();
+      case Collection collection -> new JSONArray(collection).getInternal();
+      case Object[] objects -> new JSONArray(objects).getInternal();
+      case Map map -> new JSONObject(map).getInternal();
+      case TraversalPath path -> new JSONObject(path.toMap()).getInternal();
+      case Document document -> document.toJSON(false).getInternal();
+      case Identifiable identifiable -> new JsonPrimitive(identifiable.getIdentity().toString());
+      case Enum<?> enumValue -> new JsonPrimitive(enumValue.name());
+      case Object o when o.getClass().isArray() -> primitiveArrayToElement(o);
+      case Date date -> new JsonPrimitive(date.getTime());
+      case Calendar calendar -> new JsonPrimitive(calendar.getTimeInMillis());
+      case LocalDate localDate -> localDateToElement(localDate);
+      case TemporalAccessor temporalAccessor -> {
+        final Long timestamp = DateUtils.dateTimeToTimestamp(temporalAccessor, ChronoUnit.MILLIS);
+        yield timestamp != null ? new JsonPrimitive(timestamp) : new JsonPrimitive(temporalAccessor.toString());
+      }
+      case Duration duration -> new JsonPrimitive(DurationArithmetic.toSeconds(duration));
+      case Class<?> clazz -> new JsonPrimitive(clazz.getName());
+      default -> new JsonPrimitive(object.toString());
+    };
   }
 
   /**
