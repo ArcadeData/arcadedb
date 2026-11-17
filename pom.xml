@@ -218,6 +218,7 @@
         <module>package</module>
         <module>e2e</module>
         <module>load-tests</module>
+        <module>bench</module>
         <module>e2e-ha</module>
     </modules>
 
@@ -518,6 +519,19 @@
                             </excludes>
                         </licenseSet>
                     </licenseSets>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.sonatype.central</groupId>
+                <artifactId>central-publishing-maven-plugin</artifactId>
+                <version>${maven-central-publishing-plugin.version}</version>
+                <extensions>true</extensions>
+                <configuration>
+                    <publishingServerId>central</publishingServerId>
+                    <autoPublish>true</autoPublish>
+                    <excludeArtifacts>
+                        arcadedb-coverage,arcadedb-e2e,arcadedb-e2e-perf,arcadedb-e2e-ha,arcadedb-gremlin-it,arcadedb-gremlin-consumer-it,arcadedb-load-tests,arcadedb-bench
+                    </excludeArtifacts>
                 </configuration>
             </plugin>
             <!-- #5651: this configuration only takes effect when the goal is invoked by its bare
