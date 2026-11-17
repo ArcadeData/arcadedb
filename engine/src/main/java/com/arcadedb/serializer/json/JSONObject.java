@@ -21,6 +21,7 @@ package com.arcadedb.serializer.json;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.DurationArithmetic;
 import com.google.gson.JsonArray;
@@ -140,31 +141,21 @@ public class JSONObject implements Map<String, Object> {
     if (name == null)
       throw new IllegalArgumentException("Property name is null");
 
-    if (value == null)
-      object.add(name, NULL);
-    else if (value instanceof JsonNull jsonNull)
-      object.add(name, NULL);
-    else if (value instanceof JsonElement jsonElement)
-      object.add(name, jsonElement);
-    else if (value instanceof String string)
-      put(name, string);
-    else if (value instanceof Number number)
-      put(name, number); // HANDLE CONVERSION OF NaN/INF
-    else if (value instanceof Boolean bool)
-      put(name, bool);
-    else if (value instanceof Character character)
-      put(name, character);
-    else if (value instanceof JSONObject nObject)
-      object.add(name, nObject.getInternal());
-    else if (value instanceof JSONArray array)
-      put(name, array.getInternal());
-    else if (value instanceof Document doc)
-      object.add(name, doc.toJSON(false).getInternal());
-    else if (value instanceof String[] string1s)
-      object.add(name, new JSONArray(string1s).getInternal());
-    else if (value instanceof Object[] objects)
-      object.add(name, new JSONArray(objects).getInternal());
-    else if (value instanceof Iterable<?> iterable) {
+    switch (value) {
+    case null -> object.add(name, NULL);
+    case JsonNull jsonNull -> object.add(name, NULL);
+    case JsonElement jsonElement -> object.add(name, jsonElement);
+    case String string -> put(name, string);
+    case Number number -> put(name, number); // HANDLE CONVERSION OF NaN/INF
+    case Boolean bool -> put(name, bool);
+    case Character character -> put(name, character);
+    case JSONObject nObject -> object.add(name, nObject.getInternal());
+    case JSONArray array -> put(name, array.getInternal());
+    // through the same guard as a nested value, so a record held inside its own JSON is written as its RID (issue #11850)
+    case Document doc -> object.add(name, objectToElement(doc));
+    case String[] string1s -> object.add(name, new JSONArray(string1s).getInternal());
+    case Object[] objects -> object.add(name, new JSONArray(objects).getInternal());
+    case Iterable<?> iterable -> {
       // RETRY UP TO 10 TIMES IN CASE OF CONCURRENT UPDATE
       for (int i = 0; i < 10; i++) {
         final JSONArray array = new JSONArray();
@@ -909,7 +900,8 @@ public class JSONObject implements Map<String, Object> {
       case Object[] objects -> new JSONArray(objects).getInternal();
       case Map map -> new JSONObject(map).getInternal();
       case TraversalPath path -> new JSONObject(path.toMap()).getInternal();
-      case Document document -> document.toJSON(false).getInternal();
+      // a record holding itself is written as its RID inside its own JSON (issue #11850)
+      case Document document -> objectToElement(JsonSerializer.nestedDocumentToJSON(document, false));
       case Identifiable identifiable -> new JsonPrimitive(identifiable.getIdentity().toString());
       case Enum<?> enumValue -> new JsonPrimitive(enumValue.name());
       case Object o when o.getClass().isArray() -> primitiveArrayToElement(o);
