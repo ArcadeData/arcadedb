@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
+import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.Type;
@@ -882,7 +883,9 @@ public enum PostgresType {
     return PostgresArrayLiteral.parse(arrayStr, elementParser);
   }
 
-  public static PostgresType getTypeForValue(Object val) {
+  public static PostgresType getTypeForValue(final Object value) {
+    // a Cypher date, time or datetime is typed as the java.time value it wraps, as SQL reads the same property (issue #11955)
+    final Object val = CypherTemporalValue.toJavaTime(value);
     if (val == null) {
       return PostgresType.VARCHAR;
     } else if (val instanceof Float) {
@@ -1113,7 +1116,8 @@ public enum PostgresType {
    * column in text format, and what {@code COPY ... TO STDOUT} in text or CSV format escapes and delimits
    * (issue #7188). Null for a SQL NULL.
    */
-  public String toText(final PostgresType pgType, final Object value) {
+  public String toText(final PostgresType pgType, final Object rawValue) {
+    final Object value = CypherTemporalValue.toJavaTime(rawValue);
     String serializedValue = null;
     final byte[] byteaValue = pgType == BYTEA ? byteaValueOf(value) : null;
     final String temporalText = temporalText(pgType, value);
@@ -1248,7 +1252,8 @@ public enum PostgresType {
    * Used when a client requests binary results via Bind message format codes. Types without a
    * binary mapping fall back to {@link #serializeAsText}.
    */
-  public void serializeAsBinary(final PostgresType pgType, final Binary typeBuffer, final Object value) {
+  public void serializeAsBinary(final PostgresType pgType, final Binary typeBuffer, final Object rawValue) {
+    final Object value = CypherTemporalValue.toJavaTime(rawValue);
     if (value == null) {
       typeBuffer.putInt(-1);
       return;
@@ -1460,35 +1465,26 @@ public enum PostgresType {
   }
 
   /** The text of one element of a text[] or json[] array: what {@link #serializeArrayToString} writes, without the literal quoting. */
-  private String arrayElementToText(final Object element) {
-    if (element instanceof String str)
-      return str;
-    else if (element instanceof Float f)
-      return String.valueOf(f.floatValue());
-    else if (element instanceof Double d)
-      return String.valueOf(d.doubleValue());
-    else if (element instanceof Date date)
-      return LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
-    else if (element instanceof LocalDateTime ldt)
-      return ldt.format(POSTGRES_DATETIME_FORMATTER);
-    else if (element instanceof Binary binary)
-      return binary.getString();
-    else if (element instanceof Collection<?> nested)
-      return new JSONArray(nested).toString();
-    else if (element instanceof Result result)
-      return result.toJSON().toString();
-    else if (element instanceof JSONObject json)
-      return json.toString();
-    else if (element instanceof Map<?, ?> map)
-      return new JSONObject(map).toString();
-    // a Cypher path as the same JSON object the text array carries, not its toString() (issue #9913)
-    else if (element instanceof TraversalPath path)
-      return new JSONObject(path.toMap()).toString();
-    else if (element instanceof EmbeddedDocument embeddedDocument)
-      return embeddedDocument.toJSON(true).toString();
-    else if (element instanceof Record record)
-      return record.toJSON(true).toString();
-    return element.getClass().isArray() ? new JSONArray(convertPrimitiveArrayToCollection(element)).toString() : element.toString();
+  private String arrayElementToText(final Object rawElement) {
+    // a Cypher datetime in a list is written as the java.time value it wraps, as SQL writes it (issue #11955)
+    final Object element = CypherTemporalValue.toJavaTime(rawElement);
+    return switch (element) {
+      case String str -> str;
+      case Float f -> String.valueOf(f.floatValue());
+      case Double d -> String.valueOf(d.doubleValue());
+      case Date date -> LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
+      case LocalDateTime ldt -> ldt.format(POSTGRES_DATETIME_FORMATTER);
+      case Binary binary -> binary.getString();
+      case Collection<?> nested -> new JSONArray(nested).toString();
+      case Result result -> result.toJSON().toString();
+      case JSONObject json -> json.toString();
+      case Map<?, ?> map -> new JSONObject(map).toString();
+      // a Cypher path as the same JSON object the text array carries, not its toString() (issue #9913)
+      case TraversalPath path -> new JSONObject(path.toMap()).toString();
+      case EmbeddedDocument embeddedDocument -> embeddedDocument.toJSON(true).toString();
+      case Record record -> record.toJSON(true).toString();
+      default -> element.getClass().isArray() ? new JSONArray(convertPrimitiveArrayToCollection(element)).toString() : element.toString();
+    };
   }
 
   private void writeString(final Binary typeBuffer, final String value) {
@@ -1513,11 +1509,13 @@ public enum PostgresType {
     // the element of a time[], timetz[], timestamptz[] or interval[] is written as the scalar is (issue #12449)
     final PostgresType elementType = pgType != null && pgType.isArrayType() ? byCode(pgType.elementCode) : null;
     boolean first = true;
-    for (Object element : collection) {
+    for (final Object rawElement : collection) {
       if (!first) {
         sb.append(",");
       }
       first = false;
+      // a Cypher datetime in a list is written as the java.time value it wraps, as SQL writes it (issue #11955)
+      final Object element = CypherTemporalValue.toJavaTime(rawElement);
       if (element == null) {
         sb.append("NULL");
         continue;
@@ -1608,31 +1606,23 @@ public enum PostgresType {
    * Converts a single collection element into a value the JSON serializer renders natively. Documents keep
    * their "@type" attribute, temporal values use the Postgres text format, and nested collections recurse.
    */
-  private Object toJsonElement(final Object element) {
-    if (element == null)
-      return null;
-    else if (element instanceof JSONObject json)
-      return json;
-    else if (element instanceof JSONArray json)
-      return json;
-    else if (element instanceof Result result)
-      return result.toJSON();
-    else if (element instanceof EmbeddedDocument embeddedDocument)
-      return embeddedDocument.toJSON(true);
-    else if (element instanceof Record record)
-      return record.toJSON(true);
-    else if (element instanceof Map<?, ?> map)
-      return new JSONObject(map);
-    else if (element instanceof Collection<?> nested)
-      return serializeNestedAsJsonArray(nested);
-    else if (element instanceof Binary binary)
-      return binary.getString();
-    else if (element instanceof Date date)
-      return LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
-    else if (element instanceof LocalDateTime ldt)
-      return ldt.format(POSTGRES_DATETIME_FORMATTER);
-    else
-      return element.getClass().isArray() ? serializeNestedAsJsonArray(convertPrimitiveArrayToCollection(element)) : element;
+  private Object toJsonElement(final Object rawElement) {
+    // a Cypher datetime in a list is written as the java.time value it wraps, as SQL writes it (issue #11955)
+    final Object element = CypherTemporalValue.toJavaTime(rawElement);
+    return switch (element) {
+      case null -> null;
+      case JSONObject json -> json;
+      case JSONArray json -> json;
+      case Result result -> result.toJSON();
+      case EmbeddedDocument embeddedDocument -> embeddedDocument.toJSON(true);
+      case Record record -> record.toJSON(true);
+      case Map<?, ?> map -> new JSONObject(map);
+      case Collection<?> nested -> serializeNestedAsJsonArray(nested);
+      case Binary binary -> binary.getString();
+      case Date date -> LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC).format(POSTGRES_DATETIME_FORMATTER);
+      case LocalDateTime ldt -> ldt.format(POSTGRES_DATETIME_FORMATTER);
+      default -> element.getClass().isArray() ? serializeNestedAsJsonArray(convertPrimitiveArrayToCollection(element)) : element;
+    };
   }
 
   private JSONArray serializeNestedAsJsonArray(final Collection<?> collection) {
