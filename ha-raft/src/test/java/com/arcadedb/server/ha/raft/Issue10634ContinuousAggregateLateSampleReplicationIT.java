@@ -72,7 +72,7 @@ class Issue10634ContinuousAggregateLateSampleReplicationIT extends BaseRaftHATes
     try {
       // behind the watermark: the bucket of the first hour
       leaderDb.command("sql", "INSERT INTO sensor SET ts = ?, host = 'h0', v = 5", H0 + 60_000L).close();
-      assertThat(aggregate.getInvalidation()).as("the leader records the late sample").isNotNull();
+      assertThat(aggregate.getLateInvalidation()).as("the leader records the late sample").isNotNull();
       waitForAllServers();
 
       assertThat(awaitValue(H0, () -> invalidatedFromOn(followerIndex)))
@@ -121,7 +121,7 @@ class Issue10634ContinuousAggregateLateSampleReplicationIT extends BaseRaftHATes
 
       assertThat(awaitValue(H0 + HOUR, () -> invalidatedFromOn(followerIndex)))
           .as("the follower holds the record of the late sample appended inside a transaction").isEqualTo(H0 + HOUR);
-      assertThat(definitionOn(followerIndex).getLong("invalidatedToTs", Long.MIN_VALUE)).isEqualTo(H0 + 2 * HOUR - 1);
+      assertThat(definitionOn(followerIndex).getLong(ContinuousAggregateImpl.LATE_INVALIDATED_TO_KEY, Long.MIN_VALUE)).isEqualTo(H0 + 2 * HOUR - 1);
     } finally {
       aggregate.endRefresh();
     }
@@ -148,6 +148,6 @@ class Issue10634ContinuousAggregateLateSampleReplicationIT extends BaseRaftHATes
 
   /** The start of the range the aggregate records as invalidated on that server, or {@code Long.MIN_VALUE} when it records none. */
   private long invalidatedFromOn(final int serverIndex) {
-    return definitionOn(serverIndex).getLong("invalidatedFromTs", Long.MIN_VALUE);
+    return definitionOn(serverIndex).getLong(ContinuousAggregateImpl.LATE_INVALIDATED_FROM_KEY, Long.MIN_VALUE);
   }
 }
