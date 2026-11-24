@@ -314,4 +314,246 @@ class PromQLParserTest {
     assertThat(ms.selector().matchers()).hasSize(1);
     assertThat(ms.rangeMs()).isEqualTo(300_000);
   }
+
+  // #6807: the query_range step-count guard was computed in signed 64-bit arithmetic, so a span wider than
+  // Long.MAX_VALUE milliseconds wrapped negative and the per-step loop ran unbounded. The evaluator rejects every one
+  // of these before touching the database, so a null database is enough. The @Timeout is a hang detector, not a latency
+  // bound.
+
+  private static final PromQLExpr UP = new PromQLParser("up").parse();
+
+  // #6807
+  @Test
+  @Timeout(value = 30, unit = TimeUnit.SECONDS)
+  void spanWiderThanLongIsRejectedInsteadOfLoopingForever() {
+    // The exact repro from the issue: start=-9e15s, end=9e15s, step=60s. Both operands are in order, so the
+    // endMs < startMs test does not fire, and (endMs - startMs) overflows to a negative number.
+    assertThatThrownBy(() -> new PromQLEvaluator(null).evaluateRange(UP, -9_000_000_000_000_000_000L,
+        9_000_000_000_000_000_000L, 60_000L))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("wider than the representable time span");
+  }
+
+  // #6807
+  @Test
+  @Timeout(value = 30, unit = TimeUnit.SECONDS)
+  void spanOfLongMaxWithStepOneIsRejectedInsteadOfSilentlyEmpty() {
+    // spanMs / stepMs is Long.MAX_VALUE here, so the historical "+ 1" would itself have overflowed to
+    // Long.MIN_VALUE and turned the rejection into an empty result. The guard is tested before the "+ 1".
+    assertThatThrownBy(() -> new PromQLEvaluator(null).evaluateRange(UP, 0L, Long.MAX_VALUE, 1L))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("maximum of");
+  }
+
+  // #6807
+  @Test
+  @Timeout(value = 30, unit = TimeUnit.SECONDS)
+  void representableButTooManyStepsIsStillRejected() {
+    // The pre-existing guard must keep working unchanged for a range that does not overflow.
+    assertThatThrownBy(() -> new PromQLEvaluator(null).evaluateRange(UP, 0L, 2_000_000_000L, 1_000L))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("maximum of 1000000");
+  }
+
+  // #6807
+  @Test
+  @Timeout(value = 30, unit = TimeUnit.SECONDS)
+  void endBeforeStartIsStillRejected() {
+    assertThatThrownBy(() -> new PromQLEvaluator(null).evaluateRange(UP, 1_000L, 0L, 1_000L))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("must be >=");
+  }
+
+  // #6807
+  @Test
+  @Timeout(value = 30, unit = TimeUnit.SECONDS)
+  void nonPositiveStepIsStillRejected() {
+    assertThatThrownBy(() -> new PromQLEvaluator(null).evaluateRange(UP, 0L, 1_000L, 0L))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("stepMs must be positive");
+  }
+
+  // #9644: the bool modifier, parser side
+  // #9644
+  @Test
+  void theParserRecordsTheModifier() {
+    final BinaryExpr withBool = (BinaryExpr) new PromQLParser("m9644 > bool 1").parse();
+    assertThat(withBool.op()).isEqualTo(BinaryOp.GT);
+    assertThat(withBool.returnBool()).isTrue();
+    assertThat(withBool.left()).isInstanceOf(VectorSelector.class);
+
+    final BinaryExpr upperCase = (BinaryExpr) new PromQLParser("m9644 >= BOOL 1").parse();
+    assertThat(upperCase.returnBool()).isTrue();
+
+    final BinaryExpr without = (BinaryExpr) new PromQLParser("m9644 > 1").parse();
+    assertThat(without.returnBool()).isFalse();
+  }
+
+  // #9644
+  @Test
+  void everyComparisonOperatorAcceptsTheModifier() {
+    for (final String op : new String[] { "==", "!=", "<", ">", "<=", ">=" }) {
+      final PromQLExpr expr = new PromQLParser("m9644 " + op + " bool 1").parse();
+      assertThat(expr).as(op).isInstanceOf(BinaryExpr.class);
+      assertThat(((BinaryExpr) expr).returnBool()).as(op).isTrue();
+    }
+  }
+
+  // #9644
+  @Test
+  void aMetricWhoseNameStartsWithBoolIsNotTheModifier() {
+    final BinaryExpr bin = (BinaryExpr) new PromQLParser("m9644 > boolean_metric").parse();
+    assertThat(bin.returnBool()).isFalse();
+    assertThat(((VectorSelector) bin.right()).metricName()).isEqualTo("boolean_metric");
+  }
+
+  // #9644
+  @Test
+  void theModifierOnANonComparisonOperatorIsAnErrorThatNamesIt() {
+    for (final String op : new String[] { "+", "-", "*", "/", "%", "^", "and", "or", "unless" })
+      assertThatThrownBy(() -> new PromQLParser("m9644 " + op + " bool 1").parse()).as(op)
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("bool modifier can only be used on comparison operators");
+  }
+
+  // #9644
+  @Test
+  void theErrorPointsAtTheModifier() {
+    // "m9644 + bool 1": the modifier starts at position 8
+    assertThatThrownBy(() -> new PromQLParser("m9644 + bool 1").parse()).hasMessageEndingWith("at position 8");
+  }
+
+  // #9644
+  @Test
+  void boolIsAKeywordRightAfterAnOperatorAsInPrometheus() {
+    // Prometheus lexes `bool` as a keyword, so a metric literally named `bool` cannot be the right operand of a binary
+    // operator: `a + bool` and `a > bool` are parse errors there too
+    assertThatThrownBy(() -> new PromQLParser("m9644 + bool").parse()).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("bool modifier can only be used on comparison operators");
+    assertThatThrownBy(() -> new PromQLParser("m9644 > bool").parse()).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  // #9644
+  @Test
+  void theAstRefusesTheModifierOnANonComparisonOperator() {
+    assertThatThrownBy(() -> new BinaryExpr(new VectorSelector("m9644", List.of(), 0), BinaryOp.ADD,
+        new VectorSelector("m9644", List.of(), 0), true)).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("bool modifier can only be used on comparison operators");
+  }
+
+  // #9644
+  @Test
+  void chainedAndParenthesisedBoolComparisonsParse() {
+    // left-associative: (m9644 > bool 1) > bool 0
+    final BinaryExpr chained = (BinaryExpr) new PromQLParser("m9644 > bool 1 > bool 0").parse();
+    assertThat(chained.returnBool()).isTrue();
+    assertThat(((BinaryExpr) chained.left()).returnBool()).isTrue();
+
+    final BinaryExpr plusOne = (BinaryExpr) new PromQLParser("(m9644 > bool 1) + 1").parse();
+    assertThat(plusOne.op()).isEqualTo(BinaryOp.ADD);
+    assertThat(plusOne.returnBool()).isFalse();
+    assertThat(((BinaryExpr) plusOne.left()).returnBool()).isTrue();
+  }
+
+  private static String matcherValue(final String query) {
+    final VectorSelector selector = (VectorSelector) new PromQLParser(query).parse();
+    assertThat(selector.matchers()).hasSize(1);
+    return selector.matchers().getFirst().value();
+  }
+
+  // #12680
+  @Test
+  void aBacktickStringIsReadVerbatim() {
+    // "No escaping is processed inside backticks": the backslash stays, which is what makes the form the way to write a regex
+    assertThat(matcherValue("m{l=~`a\\d+`}")).isEqualTo("a\\d+");
+    assertThat(matcherValue("m{l=~`a\\.b`}")).isEqualTo("a\\.b");
+    assertThat(matcherValue("m{l=`a\\nb`}")).isEqualTo("a\\nb");
+    assertThat(matcherValue("m{l=`a\\\\b`}")).isEqualTo("a\\\\b");
+    assertThat(matcherValue("m{l=`a\"b'c`}")).isEqualTo("a\"b'c");
+    assertThat(matcherValue("m{l=`line\nbreak`}")).isEqualTo("line\nbreak");
+  }
+
+  // #12680
+  @Test
+  void aBacktickStringIsAStringLiteralExpression() {
+    assertThat(((StringLiteral) new PromQLParser("`a\\d`").parse()).value()).isEqualTo("a\\d");
+  }
+
+  // #12680
+  @Test
+  void aQuotedStringReadsTheGoEscapes() {
+    assertThat(matcherValue("m{l=\"\\a\\b\\f\\n\\r\\t\\v\\\\\"}")).isEqualTo("\u0007\b\f\n\r\t\u000B\\");
+    assertThat(matcherValue("m{l='\\a\\b\\f\\n\\r\\t\\v\\\\'}")).isEqualTo("\u0007\b\f\n\r\t\u000B\\");
+    // the string's own quote, and only that one
+    assertThat(matcherValue("m{l=\"a\\\"b\"}")).isEqualTo("a\"b");
+    assertThat(matcherValue("m{l='a\\'b'}")).isEqualTo("a'b");
+    // hexadecimal and Unicode escapes
+    assertThat(matcherValue("m{l=\"\\x41\\x62\"}")).isEqualTo("Ab");
+    assertThat(matcherValue("m{l=\"\\u00e9\\u4e2d\"}")).isEqualTo("\u00e9\u4e2d");
+    assertThat(matcherValue("m{l=\"\\U0001F600\"}")).isEqualTo(new String(Character.toChars(0x1F600)));
+    // octal: three digits, one byte; the bytes of one code point written as escapes make it
+    assertThat(matcherValue("m{l=\"\\101\\060\"}")).isEqualTo("A0");
+    assertThat(matcherValue("m{l=\"\\xc3\\xa9\"}")).isEqualTo("\u00e9");
+    assertThat(matcherValue("m{l=\"\\303\\251\"}")).isEqualTo("\u00e9");
+    // a string with no escape is unchanged
+    assertThat(matcherValue("m{l=\"caf\u00e9 \u4e2d \uD83D\uDE00\"}")).isEqualTo("caf\u00e9 \u4e2d \uD83D\uDE00");
+  }
+
+  // #12680
+  @Test
+  void anUnknownOrMalformedEscapeIsRefused() {
+    for (final String query : new String[] { //
+        "m{l=\"a\\.b\"}", // not an escape
+        "m{l=\"a\\d\"}", //
+        "m{l='a\\\"b'}", // the other quote
+        "m{l=\"a\\'b\"}", //
+        "m{l=\"\\x4\"}", // short hexadecimal
+        "m{l=\"\\xZZ\"}", //
+        "m{l=\"\\u12\"}", //
+        "m{l=\"\\U00110000\"}", // beyond the Unicode range
+        "m{l=\"\\ud800\"}", // a surrogate half
+        "m{l=\"\\400\"}", // octal above 255
+        "m{l=\"\\18\"}", // 8 is not an octal digit
+        "m{l=\"\\1\"}", // short octal
+        "m{l=\"abc\\\"}" // the escape is cut by the end of the string
+    })
+      assertThatThrownBy(() -> new PromQLParser(query).parse()).as(query).isInstanceOf(IllegalArgumentException.class);
+  }
+
+  // #12680
+  @Test
+  void aLineBreakInsideAQuotedStringIsRefused() {
+    // Prometheus: "unterminated quoted string". Only a backtick string spans lines, the escape \n is how a quoted one holds one
+    for (final String query : new String[] { "m{l=\"a\nb\"}", "m{l='a\nb'}", "\"a\nb\"" })
+      assertThatThrownBy(() -> new PromQLParser(query).parse()).as(query).isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("Unterminated quoted string");
+    assertThat(matcherValue("m{l=\"a\\nb\"}")).isEqualTo("a\nb");
+    assertThat(matcherValue("m{l=`a\nb`}")).isEqualTo("a\nb");
+  }
+
+  // #12680
+  @Test
+  void escapedBytesThatAreNotUtf8AreRefused() {
+    // Go keeps the raw bytes, a Java string cannot: refusing beats matching against U+FFFD, a value the query never wrote
+    for (final String query : new String[] { //
+        "m{l=\"\\xff\"}", // never a UTF-8 byte
+        "m{l=\"\\xc3\"}", // a lead byte with no continuation
+        "m{l=\"\\xc3a\"}", // ... cut by a plain character
+        "m{l=\"\\xc3\\n\"}", // ... or by another escape
+        "m{l=\"\\xc3\\u00a9\"}", //
+        "m{l=\"\\251\"}", // a continuation byte alone
+        "m{l=\"\\xed\\xa0\\x80\"}" // a surrogate half spelled in bytes
+    })
+      assertThatThrownBy(() -> new PromQLParser(query).parse()).as(query).isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("not valid UTF-8");
+    // a run that is valid text is one, wherever it stands
+    assertThat(matcherValue("m{l=\"a\\xc3\\xa9b\\xe4\\xb8\\xad\"}")).isEqualTo("a\u00e9b\u4e2d");
+    assertThat(matcherValue("m{l=\"\\xf0\\x9f\\x98\\x80\"}")).isEqualTo(new String(Character.toChars(0x1F600)));
+  }
+
+  // #12680
+  @Test
+  void anUnterminatedBacktickStringIsRefused() {
+    assertThatThrownBy(() -> new PromQLParser("m{l=`abc}").parse()).isInstanceOf(IllegalArgumentException.class);
+  }
 }
