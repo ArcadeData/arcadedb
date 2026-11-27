@@ -22,6 +22,8 @@ import com.arcadedb.server.ha.raft.SecurityCatchUp.Outcome;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -192,6 +194,114 @@ class Issue8034SecurityCatchUpRearmTest {
           .as("a later leader change, once there is a server and a Raft server to ask through, must not find the "
               + "request already spent")
           .isTrue();
+    }
+  }
+
+  // Regression for #8168: a stale attempt that asked nobody does not release a latch taken over by a later request
+  /** The interleaving from the report: A (leader change) is in flight, B (snapshot install) takes over, A settles. */
+  @Test
+  void aStaleAttemptThatAskedNobodyDoesNotReleaseALatchTakenOverByALaterRequest() {
+    try (final SecurityCatchUp catchUp = new SecurityCatchUp()) {
+      final long a = catchUp.tryTakeRequest();
+      assertThat(a).as("the first leader observed takes the latch").isNotZero();
+
+      final long b = catchUp.takeOverRequest();
+
+      assertThat(catchUp.settle(a, Outcome.NOBODY_TO_ASK)).isTrue();
+      assertThat(catchUp.hasRequestedSinceStart()).as("B has not run yet, so the latch is still B's").isTrue();
+      assertThat(catchUp.tryTakeRequest()).as("no second once-per-start request may be taken beside B's").isZero();
+
+      catchUp.settle(b, Outcome.NOBODY_TO_ASK);
+      assertThat(catchUp.hasRequestedSinceStart()).as("B's own outcome still releases it").isFalse();
+      assertThat(catchUp.tryTakeRequest()).isNotZero();
+    }
+  }
+
+  // Regression for #8168: the owner that asked nobody still releases its own latch
+  @Test
+  void theOwnerThatAskedNobodyStillReleasesItsOwnLatch() {
+    try (final SecurityCatchUp catchUp = new SecurityCatchUp()) {
+      final long token = catchUp.tryTakeRequest();
+
+      catchUp.settle(token, Outcome.NOBODY_TO_ASK);
+
+      assertThat(catchUp.hasRequestedSinceStart()).isFalse();
+    }
+  }
+
+  // Regression for #8168: a rejected request releases only its own hold
+  /** A request that could not even be queued releases its own hold, and nobody else's. */
+  @Test
+  void aRejectedRequestReleasesOnlyItsOwnHold() {
+    try (final SecurityCatchUp catchUp = new SecurityCatchUp()) {
+      final long dropped = catchUp.tryTakeRequest();
+      catchUp.onRejected(new Attempt(dropped, () -> {
+      }));
+      assertThat(catchUp.hasRequestedSinceStart()).as("the dropped request's own hold is released").isFalse();
+
+      final long displaced = catchUp.tryTakeRequest();
+      final long owner = catchUp.takeOverRequest();
+      catchUp.onRejected(new Attempt(displaced, () -> {
+      }));
+      assertThat(catchUp.hasRequestedSinceStart()).as("the rejection of a displaced request leaves the owner's hold")
+          .isTrue();
+
+      catchUp.onRejected(new Attempt(owner, () -> {
+      }));
+      assertThat(catchUp.hasRequestedSinceStart()).isFalse();
+    }
+  }
+
+  // Regression for #8168: a task that is not an attempt is ignored by the rejection handler
+  @Test
+  void aTaskThatIsNotAnAttemptIsIgnoredByTheRejectionHandler() {
+    try (final SecurityCatchUp catchUp = new SecurityCatchUp()) {
+      catchUp.tryTakeRequest();
+
+      catchUp.onRejected(() -> {
+      });
+
+      assertThat(catchUp.hasRequestedSinceStart()).isTrue();
+    }
+  }
+
+  // Regression for #8168: a spent request stays spent when a stale attempt settles
+  @Test
+  void aSpentRequestStaysSpentWhenAStaleAttemptSettles() {
+    try (final SecurityCatchUp catchUp = new SecurityCatchUp()) {
+      final long stale = catchUp.tryTakeRequest();
+      final long current = catchUp.takeOverRequest();
+
+      catchUp.settle(current, Outcome.ASKED);
+      catchUp.settle(stale, Outcome.NOBODY_TO_ASK);
+
+      assertThat(catchUp.hasRequestedSinceStart()).as("an answered request stays spent").isTrue();
+    }
+  }
+
+  // Regression for #13447: a seed the leader could not commit does not spend the once-per-start request
+  /**
+   * The reported case: during a rolling restart the leader's capability gate refused the group and API-token entries
+   * because the next peer was still booting, the leader answered with the two documents it could not commit, and that
+   * answer spent the once-per-start request, so the node kept its stale groups and tokens. The answer is now retried
+   * like a failed dial, and when the retries are spent the latch is released for the next leader change.
+   */
+  @Test
+  void aSeedTheLeaderCouldNotCommitDoesNotSpendTheRequest() {
+    try (final SecurityCatchUp catchUp = new SecurityCatchUp()) {
+      final long token = catchUp.tryTakeRequest();
+
+      final Outcome refusedByTheGate = SecurityCatchUp.outcomeOfAnswer(List.of("groups", "API tokens"));
+
+      assertThat(refusedByTheGate).isEqualTo(Outcome.TRANSIENT_FAILURE);
+      assertThat(catchUp.settle(token, refusedByTheGate)).as("the caller backs off and asks again").isFalse();
+      assertThat(catchUp.hasRequestedSinceStart()).as("held across the retries, so no second trigger dials meanwhile")
+          .isTrue();
+
+      final Outcome committed = SecurityCatchUp.outcomeOfAnswer(List.of());
+      assertThat(committed).isEqualTo(Outcome.ASKED);
+      assertThat(catchUp.settle(token, committed)).as("every document committed: nothing left to retry").isTrue();
+      assertThat(catchUp.hasRequestedSinceStart()).as("an answered request stays spent").isTrue();
     }
   }
 }
