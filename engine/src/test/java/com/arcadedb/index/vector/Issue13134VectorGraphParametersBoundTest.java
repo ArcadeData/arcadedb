@@ -116,7 +116,10 @@ class Issue13134VectorGraphParametersBoundTest extends TestHelper {
         b -> b.withBeamWidth(LSMVectorIndexMetadata.BEAM_WIDTH_BOUND + 1),
         b -> b.withNeighborOverflowFactor(LSMVectorIndexMetadata.GRAPH_FACTOR_BOUND + 1),
         b -> b.withAlphaDiversityRelaxation(LSMVectorIndexMetadata.GRAPH_FACTOR_BOUND + 1),
-        b -> b.withAlphaDiversityRelaxation(Float.POSITIVE_INFINITY));
+        b -> b.withAlphaDiversityRelaxation(Float.POSITIVE_INFINITY),
+        // not a number passes the lower bound of the setter, which only refuses what compares below it
+        b -> b.withNeighborOverflowFactor(Float.NaN),
+        b -> b.withAlphaDiversityRelaxation(Float.NaN));
     for (final Consumer<TypeLSMVectorIndexBuilder> declaration : declarations) {
       final TypeLSMVectorIndexBuilder builder = database.getSchema().buildTypeIndex("Doc", new String[] { "embedding" })
           .withLSMVectorType();
@@ -211,7 +214,8 @@ class Issue13134VectorGraphParametersBoundTest extends TestHelper {
     final LSMVectorIndexMetadata definition = new LSMVectorIndexMetadata("Doc", new String[] { "embedding" }, -1);
 
     definition.fromJSON(new JSONObject().put("typeName", "Doc").put("properties", new JSONArray().put("embedding"))
-        .put("dimensions", DIMENSIONS).put("maxConnections", 1_000_000).put("beamWidth", 1_000_000).put("neighborOverflowFactor", 1000.0).put("alphaDiversityRelaxation", 1000.0));
+        .put("dimensions", DIMENSIONS).put("maxConnections", 1_000_000).put("beamWidth", 1_000_000)
+        .put("neighborOverflowFactor", 1000.0).put("alphaDiversityRelaxation", 1000.0));
 
     assertThat(definition.maxConnections).isEqualTo(1_000_000);
     assertThat(definition.beamWidth).isEqualTo(1_000_000);

@@ -500,12 +500,12 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
     if (definition.beamWidth > BEAM_WIDTH_BOUND)
       throw new IllegalArgumentException("beamWidth " + definition.beamWidth + " exceeds the maximum of " + BEAM_WIDTH_BOUND
           + ": the build allocates a beam of that size (typical values are 50-500)");
-    // negated, so a NaN is refused too
-    if (!(definition.neighborOverflowFactor <= GRAPH_FACTOR_BOUND))
+    // a NaN passes every comparison of the setters, and is no factor either
+    if (definition.neighborOverflowFactor > GRAPH_FACTOR_BOUND || Float.isNaN(definition.neighborOverflowFactor))
       throw new IllegalArgumentException(
           "neighborOverflowFactor " + definition.neighborOverflowFactor + " exceeds the maximum of " + GRAPH_FACTOR_BOUND
               + " (typical values are 1.0-1.5)");
-    if (!(definition.alphaDiversityRelaxation <= GRAPH_FACTOR_BOUND))
+    if (definition.alphaDiversityRelaxation > GRAPH_FACTOR_BOUND || Float.isNaN(definition.alphaDiversityRelaxation))
       throw new IllegalArgumentException(
           "alphaDiversityRelaxation " + definition.alphaDiversityRelaxation + " exceeds the maximum of " + GRAPH_FACTOR_BOUND
               + ": the time of the graph build grows with it (typical values are 1.0-1.5)");
