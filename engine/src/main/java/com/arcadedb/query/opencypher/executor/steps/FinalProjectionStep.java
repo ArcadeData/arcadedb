@@ -129,7 +129,7 @@ public class FinalProjectionStep extends AbstractExecutionStep {
           finished = true;
       }
 
-      /** Filters up to {@code n} rows of the previous step into the buffer. */
+      /** Trims up to {@code n} rows of the previous step to the returned columns, into the buffer. */
       private void fillBuffer(final int n) {
         while (buffer.size() < n && prevResults.hasNext()) {
           final Result inputResult = prevResults.next();
