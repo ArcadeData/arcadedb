@@ -887,8 +887,10 @@ public final class CypherFunctionHelper {
 
   /** {@link #cypherTypeRank(Object)} of a path, and of any value Cypher has no type for. */
   public static final int TYPE_RANK_PATH_OR_OTHER = 4;
+  /** {@link #cypherTypeRank(Object)} of a point, the map point() returns (issue #11949). */
+  public static final int TYPE_RANK_POINT          = TYPE_RANK_PATH_OR_OTHER + 1;
   /** {@link #cypherTypeRank(Object)} of the first temporal type, DATETIME: the six follow in {@link #temporalTypeRank(Object)} order. */
-  public static final int TYPE_RANK_FIRST_TEMPORAL = 5;
+  public static final int TYPE_RANK_FIRST_TEMPORAL = TYPE_RANK_POINT + 1;
   /** {@link #cypherTypeRank(Object)} of the last temporal type, DURATION. */
   public static final int TYPE_RANK_LAST_TEMPORAL  = TYPE_RANK_FIRST_TEMPORAL + 5;
   public static final int TYPE_RANK_STRING         = TYPE_RANK_LAST_TEMPORAL + 1;
@@ -899,8 +901,8 @@ public final class CypherFunctionHelper {
 
   /**
    * Returns the Cypher type order rank for mixed-type comparison.
-   * Order: MAP(0) < NODE(1) < RELATIONSHIP(2) < LIST(3) < PATH(4) < the six temporal types (5-10, see
-   * {@link #temporalTypeRank(Object)}) < STRING(11) < BOOLEAN(12) < NUMBER(13) < NaN(14) < NULL(15)
+   * Order: MAP(0) < NODE(1) < RELATIONSHIP(2) < LIST(3) < PATH(4) < POINT(5) < the six temporal types (6-11, see
+   * {@link #temporalTypeRank(Object)}) < STRING(12) < BOOLEAN(13) < NUMBER(14) < NaN(15) < NULL(16)
    */
   public static int cypherTypeRank(final Object value) {
     if (value == null)
@@ -919,8 +921,10 @@ public final class CypherFunctionHelper {
       return 1;
     if (value instanceof Edge)
       return 2;
-    if (value instanceof Map)
-      return 0;
+    // A point is the map point() returns, ordered after LIST and PATH and before the temporal types, not among the maps
+    // (issue #11949)
+    if (value instanceof Map<?, ?> map)
+      return CypherValues.isPointShaped(map) ? TYPE_RANK_POINT : 0;
     // An array that is not a BINARY value is a sequence, ordered with the lists (issue #10380)
     if (MultiValue.isSequenceArray(value))
       return 3;
@@ -1061,9 +1065,11 @@ public final class CypherFunctionHelper {
     // by the Cypher class fromCoreJavaType wraps it in, so one rank is one class and the cast holds
     if (isTemporalTypeRank(rankA))
       return ((CypherTemporalValue) TemporalUtil.fromCoreJavaType(a)).compareTo((CypherTemporalValue) TemporalUtil.fromCoreJavaType(b));
-    // Same type category - compare within type
-    if (a instanceof Number && b instanceof Number)
-      return BinaryComparator.compareDoubles(((Number) a).doubleValue(), ((Number) b).doubleValue());
+    // Numbers by value: an INTEGER past 2^53 is not the double it rounds to, so reading both as double made 1500000000000000001 and
+    // 1500000000000000003 equal and min() / max() answered the first row (issue #12673). The numeric entry point, not compareTo:
+    // this runs once per row of every min() / max(), and compareTo tests a dozen other kinds before it reaches the numbers
+    if (a instanceof Number numberA && b instanceof Number numberB)
+      return BinaryComparator.compareNumbers(numberA, numberB);
     if (a instanceof String && b instanceof String)
       return BinaryComparator.compareStrings((String) a, (String) b);
     if (a instanceof Boolean && b instanceof Boolean)
@@ -1189,17 +1195,13 @@ public final class CypherFunctionHelper {
   }
 
   /**
-   * Wrap a java.time value from ArcadeDB storage into the corresponding CypherTemporalValue.
+   * Wrap a native temporal (a java.time value from ArcadeDB storage or sent as a parameter, a java.util.Date) into the
+   * corresponding CypherTemporalValue. A {@code LocalTime}, {@code OffsetTime}, {@code OffsetDateTime} or {@code Instant} used to
+   * be refused, so {@code duration.between($t1, $t2)} failed for a time a Bolt driver sent (issue #13569).
    */
   public static CypherTemporalValue wrapTemporal(final Object val) {
-    if (val instanceof CypherTemporalValue)
-      return (CypherTemporalValue) val;
-    if (val instanceof LocalDate)
-      return new CypherDate((LocalDate) val);
-    if (val instanceof LocalDateTime)
-      return new CypherLocalDateTime((LocalDateTime) val);
-    if (val instanceof ZonedDateTime)
-      return new CypherDateTime((ZonedDateTime) val);
+    if (TemporalUtil.fromCoreJavaType(val) instanceof CypherTemporalValue temporal)
+      return temporal;
     throw new TypeMismatchException("Expected temporal value but got: " + (val == null ? "null" : val.getClass().getSimpleName()));
   }
 
