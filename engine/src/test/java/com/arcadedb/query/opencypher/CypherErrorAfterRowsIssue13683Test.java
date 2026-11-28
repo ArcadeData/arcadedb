@@ -114,4 +114,50 @@ class CypherErrorAfterRowsIssue13683Test {
       assertThat(seen).containsExactly(10L, 5L, 3L);
     }
   }
+
+  /** A RETURN DISTINCT hands out its rows before the failing one as well, and stays closed after the failure. */
+  @Test
+  void aDistinctReturnDeliversTheRowsBeforeTheFailingOne() {
+    final ResultSet result = database.query("opencypher", "UNWIND [1, 1, 2, 0, 5] AS x RETURN DISTINCT 10 / x AS v");
+    final List<Long> seen = new ArrayList<>();
+    final Throwable failure = catchThrowable(() -> {
+      while (result.hasNext())
+        seen.add(result.next().<Number>getProperty("v").longValue());
+    });
+    assertThat(seen).containsExactly(10L, 5L);
+    assertThat(failure).isInstanceOf(ArithmeticErrorException.class);
+    assertThat(result.hasNext()).isFalse();
+    result.close();
+  }
+
+  /** The failing row is computed by a WITH: the rows the WITH projected before it reach the RETURN first. */
+  @Test
+  void aFailingWithDeliversTheRowsBeforeTheFailingOne() {
+    assertRowsThenFailure("UNWIND [1, 0, 2] AS x WITH 10 / x AS y RETURN y", "y", 10L);
+  }
+
+  /** The failing row is the WHERE of a WITH: the rows that passed before it reach the RETURN first. */
+  @Test
+  void aFailingWhereDeliversTheRowsBeforeTheFailingOne() {
+    assertRowsThenFailure("UNWIND [1, 0, 2] AS x WITH x WHERE 10 / x > 0 RETURN x", "x", 1L);
+  }
+
+  /** The failing row is the list of an UNWIND: the rows unwound from the input rows before it reach the RETURN first. */
+  @Test
+  void aFailingUnwindListDeliversTheRowsBeforeTheFailingOne() {
+    assertRowsThenFailure("UNWIND [1, 0, 2] AS x UNWIND [10 / x] AS y RETURN y", "y", 10L);
+  }
+
+  private void assertRowsThenFailure(final String query, final String column, final Long... expectedRows) {
+    final ResultSet result = database.query("opencypher", query);
+    final List<Long> seen = new ArrayList<>();
+    final Throwable failure = catchThrowable(() -> {
+      while (result.hasNext())
+        seen.add(result.next().<Number>getProperty(column).longValue());
+    });
+    assertThat(seen).containsExactly(expectedRows);
+    assertThat(failure).isInstanceOf(ArithmeticErrorException.class).hasMessageContaining("by zero");
+    assertThat(result.hasNext()).isFalse();
+    result.close();
+  }
 }

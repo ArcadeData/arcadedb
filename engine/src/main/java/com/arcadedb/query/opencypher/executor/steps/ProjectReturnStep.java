@@ -106,7 +106,7 @@ public class ProjectReturnStep extends AbstractExecutionStep {
         if (pendingFailure != null) {
           final RuntimeException failure = pendingFailure;
           pendingFailure = null;
-          finished = true;
+          finish();
           throw failure;
         }
 
@@ -148,14 +148,17 @@ public class ProjectReturnStep extends AbstractExecutionStep {
         }
 
         // A full buffer leaves the input unasked: asking it would read its next batch ahead of any demand (issue #11082)
-        if (buffer.size() < n) {
-          finished = true;
-          // No more input row: the DISTINCT keys are not needed anymore, even if the consumer keeps the result set open
-          if (seenResults != null) {
-            seenResults.clear();
-            distinctKeys = null;
-            distinctLimit.release();
-          }
+        if (buffer.size() < n)
+          finish();
+      }
+
+      // No more input row: the DISTINCT keys are not needed anymore, even if the consumer keeps the result set open
+      private void finish() {
+        finished = true;
+        if (seenResults != null) {
+          seenResults.clear();
+          distinctKeys = null;
+          distinctLimit.release();
         }
       }
 
