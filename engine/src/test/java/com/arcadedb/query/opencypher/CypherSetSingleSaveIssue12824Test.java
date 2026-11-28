@@ -226,6 +226,58 @@ class CypherSetSingleSaveIssue12824Test extends TestHelper {
     }
   }
 
+  /**
+   * Issue #13722: a map item starts a new group of the clause (#12832) that reads what the earlier group wrote, and the record
+   * is still saved once, after the last group.
+   */
+  @Test
+  void laterGroupReadsTheUnsavedWriteOfAnEarlierGroupAndSavesOnce() {
+    database.command("opencypher", "MATCH (n:T) SET n.a = 5, n += {b: n.a}, n.c = n.b").close();
+
+    assertThat(audit()).containsExactly("before k=1 a=5 b=5 c=5", "after k=1 a=5 b=5 c=5");
+  }
+
+  /** Issue #13722: items on two variables interleave into four groups, each record is saved once with its final state. */
+  @Test
+  void interleavedVariablesReadEachOtherAndSaveEachOnce() {
+    insert("INSERT INTO T SET k = 2, a = 0, b = 0, c = 0");
+
+    database.command("opencypher", "MATCH (x:T {k: 1}), (y:T {k: 2}) SET x.a = 4, y.a = x.a, x.b = y.a + 1, y.c = x.b").close();
+
+    assertThat(audit()).containsExactlyInAnyOrder("before k=1 a=4 b=5 c=0", "after k=1 a=4 b=5 c=0", "before k=2 a=4 b=0 c=5",
+        "after k=2 a=4 b=0 c=5");
+  }
+
+  /** Issue #13722: a property item after a label item lands on the moved vertex and reads the write before the move. */
+  @Test
+  void propertyAfterLabelMoveReadsTheEarlierWrite() {
+    database.command("opencypher", "MATCH (n:T) SET n.b = 7, n:Extra, n.c = n.b").close();
+
+    // The moved vertex is a T too: its one UPDATE is the final state, never the half-applied b=7 c=0
+    assertThat(audit()).containsExactly("before k=1 a=0 b=7 c=7", "after k=1 a=0 b=7 c=7");
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:Extra) RETURN n.a AS a, n.b AS b, n.c AS c")) {
+      final Result row = rs.next();
+      assertThat(intOf(row, "a")).isEqualTo(0);
+      assertThat(intOf(row, "b")).isEqualTo(7);
+      assertThat(intOf(row, "c")).isEqualTo(7);
+      assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /**
+   * Issue #13722: a later group refused after an earlier group wrote leaves nothing saved and nothing queued: the statement
+   * fails, and the next statement saves only its own write.
+   */
+  @Test
+  void refusedLaterGroupSavesNothing() {
+    assertThatThrownBy(() -> database.command("opencypher", "MATCH (n:T) SET n.a = 1, n += {b: {nested: 1}}").close())
+        .isInstanceOf(RuntimeException.class);
+
+    assertThat(audit()).isEmpty();
+    database.command("opencypher", "MATCH (n:T) SET n.c = 2").close();
+    assertThat(audit()).containsExactly("before k=1 a=0 b=0 c=2", "after k=1 a=0 b=0 c=2");
+  }
+
   @Test
   void maxConstraintStillRefusesTheClause() {
     database.command("sql", "CREATE VERTEX TYPE M");
