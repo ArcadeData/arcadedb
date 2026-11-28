@@ -183,7 +183,8 @@ final class VariableScopeValidator {
               // Non-aggregating WITH: ORDER BY can reference both original scope + aliases
               validatePlainOrderByScope(withClause.getItems(), withClause.getOrderByClause(), scope);
           }
-          // Reset scope to only projected aliases
+          // Reset scope to only projected aliases. An unaliased map projection, WITH n {.a}, binds its variable to the
+          // projected map (issue #13562)
           scope.clear();
           for (final ReturnClause.ReturnItem item : withClause.getItems()) {
             final String alias = item.getAlias();
@@ -191,6 +192,8 @@ final class VariableScopeValidator {
               scope.add(alias);
             else if (item.getExpression() instanceof VariableExpression)
               scope.add(((VariableExpression) item.getExpression()).getVariableName());
+            else if (item.getExpression() instanceof MapProjectionExpression projection)
+              scope.add(projection.getVariableName());
           }
           break;
         case SET:
@@ -281,8 +284,10 @@ final class VariableScopeValidator {
                     scope.addAll(exported);
                   }
                 } else {
+                  // An unaliased map projection exports the column named after its variable (issue #13562)
                   final String exportedName = item.getAlias() != null ? item.getAlias()
-                      : item.getExpression() instanceof VariableExpression variable ? variable.getVariableName() : null;
+                      : item.getExpression() instanceof VariableExpression variable ? variable.getVariableName()
+                      : item.getExpression() instanceof MapProjectionExpression projection ? projection.getVariableName() : null;
                   if (exportedName == null)
                     continue;
                   // A subquery cannot export a name the outer scope already binds, imported or not (issue #11689)
@@ -713,6 +718,8 @@ final class VariableScopeValidator {
         whereScope.add(item.getAlias());
       else if (item.getExpression() instanceof VariableExpression variable)
         whereScope.add(variable.getVariableName());
+      else if (item.getExpression() instanceof MapProjectionExpression projection)
+        whereScope.add(projection.getVariableName());
     return whereScope;
   }
 
