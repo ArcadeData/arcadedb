@@ -119,8 +119,12 @@ public class RefactorMergeNodes implements CypherProcedure {
     validateArgs(args);
 
     final List<Vertex> nodes = RefactorProcedureArgs.extractVertices(getName(), args[0]);
-    if (nodes.size() < 2)
-      throw new CommandSemanticException(getName() + "(): at least two distinct nodes are required to merge");
+    // As in APOC, a list with nothing to merge is not an error: [] answers no row and one distinct node answers itself. A caller
+    // that merges every group of nodes sharing a value (neo4j-graphrag's entity resolvers) sends the groups of one too (#13685)
+    if (nodes.isEmpty())
+      return Stream.empty();
+    if (nodes.size() == 1)
+      return createResultStream(nodes.get(0));
 
     final Map<String, Object> config = optionalMapArg(args, 1, "config");
     final String globalPolicy = extractPropertiesPolicy(config);
