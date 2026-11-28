@@ -203,6 +203,29 @@ class MatchNodeStepRowSeekContractTest extends TestHelper {
   }
 
   @Test
+  void idFetchPerRowStillScansWhenTheIdReadsTheStepsOwnVariable() {
+    // id(n) = id(n) reads n, which the input row does not bind: the null it evaluates to there says nothing about the candidates,
+    // so the step must not answer the row with no candidate (issue #13236)
+    final Map<String, Object> params = Map.of("rids", List.of(1, 2));
+    final String query = "UNWIND $rids AS rid MATCH (n:Chunk) WHERE id(n) = id(n) RETURN rid, n.seq AS seq";
+    assertThat(seqs(query, params)).hasSize(2 * CHUNKS);
+  }
+
+  @Test
+  void optionalIdFetchPerRowAnswersANullRowForANullId() {
+    final List<Object> rids = new ArrayList<>();
+    rids.add(null);
+    rids.add(chunkRids.get(5));
+    try (final ResultSet rs = database.query("opencypher",
+        "UNWIND $rids AS rid OPTIONAL MATCH (n:Chunk) WHERE id(n) = rid RETURN rid, n.seq AS seq", Map.of("rids", rids))) {
+      final List<Object> seqs = new ArrayList<>();
+      while (rs.hasNext())
+        seqs.add(rs.next().getProperty("seq"));
+      assertThat(seqs).containsExactly(null, 5);
+    }
+  }
+
+  @Test
   void idFetchPerRowAcceptsTheNumericIdAndTheNodeItself() {
     final List<Object> numeric = new ArrayList<>();
     try (final ResultSet rs = database.query("opencypher", "MATCH (n:Chunk) WHERE n.seq IN [4, 11] RETURN id(n) AS i ORDER BY n.seq")) {
