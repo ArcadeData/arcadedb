@@ -159,6 +159,8 @@ jobs:
   # jars are already on Central. Publishes nothing. A rehearsal skips Central and the keyservers (it never publishes
   # and signs with a test key) and checks push on its own DOCKER_NAMESPACE.
   credentials:
+    # Job-level, so a dispatch from any other ref never starts a runner holding the release secrets.
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
