@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.engine.BasePage;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
@@ -439,9 +440,11 @@ public class LSMTreeIndexCursor implements IndexCursor {
   private void fetchNext() {
     try {
       mergeToNextValue();
-    } catch (final IllegalArgumentException e) {
+    } catch (final IllegalArgumentException | ConcurrentModificationException e) {
       // The pages are loaded lazily, so a scan can outlive the files it was created on: on an HA replica a replicated
-      // compaction retires them as soon as the generation that no longer reads them is published (issue #12358)
+      // compaction retires them as soon as the generation that no longer reads them is published (issue #12358). A page of a
+      // file met in the middle of its drop is a ConcurrentModificationException rather than an IllegalArgumentException
+      // (issues #12139, #13728)
       final LSMTreeIndex mainIndex = index.getMainIndex();
       throw LSMTreeIndex.replacedOrSelf(index, mainIndex != null ? mainIndex.getName() : index.getName(), e);
     }
