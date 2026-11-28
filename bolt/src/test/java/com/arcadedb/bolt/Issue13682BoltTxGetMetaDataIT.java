@@ -64,8 +64,10 @@ public class Issue13682BoltTxGetMetaDataIT extends BaseBoltServerTest {
   @Test
   void aTransactionFunctionReadsItsMetadata() {
     try (final Driver driver = driver(); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
-      assertThat(session.executeRead(tx -> tx.run("CALL tx.getMetaData").single().get(0).asMap(), withMetadata())).isEqualTo(METADATA);
-      assertThat(session.executeWrite(tx -> tx.run("CALL tx.getMetaData").single().get(0).asMap(), withMetadata())).isEqualTo(METADATA);
+      final Map<String, Object> read = session.executeRead(tx -> tx.run("CALL tx.getMetaData").single().get(0).asMap(), withMetadata());
+      final Map<String, Object> write = session.executeWrite(tx -> tx.run("CALL tx.getMetaData").single().get(0).asMap(), withMetadata());
+      assertThat(read).isEqualTo(METADATA);
+      assertThat(write).isEqualTo(METADATA);
     }
   }
 
