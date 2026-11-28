@@ -2268,9 +2268,10 @@ public class TransactionManager {
     boolean versionAdvanced = false;
     boolean involveDictionary = false;
     List<SparsePostingLog> appliedPostingLogs = null;
-    // The pages of a dense vector index and the index each updates, in the order of the entry: decoded once the whole entry is
-    // applied, as the postings are, so a search does not answer a vector before the page of its record is there (issue #13323)
-    List<AppliedVectorPage> appliedVectorPages = null;
+    // The pages of each dense vector index the entry wrote: decoded once the whole entry is applied, as the postings are, so a
+    // search does not answer a vector before the page of its record is there (issue #13323), and in page order, not in the order
+    // of the entry, so a live entry is never applied after the tombstone that supersedes it (issue #13216)
+    Map<LSMVectorIndex, List<MutablePage>> appliedVectorPages = null;
 
     final int dictionaryId =
         database.getSchema().getDictionary() != null ? database.getSchema().getDictionary().file.getFileId() : -1;
@@ -2520,8 +2521,8 @@ public class TransactionManager {
             final LSMVectorIndex mainIndex = vectorMutable.getMainIndex();
             if (mainIndex != null) {
               if (appliedVectorPages == null)
-                appliedVectorPages = new ArrayList<>(2);
-              appliedVectorPages.add(new AppliedVectorPage(mainIndex, modifiedPage));
+                appliedVectorPages = new LinkedHashMap<>(2);
+              appliedVectorPages.computeIfAbsent(mainIndex, k -> new ArrayList<>(2)).add(modifiedPage);
             } else {
               LogManager.instance().log(this, Level.WARNING,
                   "LSMVectorIndexMutable has null mainIndex for fileId=%d", null, txPage.fileId);
@@ -2531,8 +2532,8 @@ public class TransactionManager {
                 (LSMVectorIndex) ((LSMVectorIndexCompacted) component).getMainComponent();
             if (mainIndex != null) {
               if (appliedVectorPages == null)
-                appliedVectorPages = new ArrayList<>(2);
-              appliedVectorPages.add(new AppliedVectorPage(mainIndex, modifiedPage));
+                appliedVectorPages = new LinkedHashMap<>(2);
+              appliedVectorPages.computeIfAbsent(mainIndex, k -> new ArrayList<>(2)).add(modifiedPage);
             }
           }
         }
@@ -2594,8 +2595,8 @@ public class TransactionManager {
         postingLog.onPagesApplied();
 
     if (appliedVectorPages != null)
-      for (final AppliedVectorPage applied : appliedVectorPages)
-        applied.index().applyReplicatedPageUpdate(applied.page(), !recovery);
+      for (final Map.Entry<LSMVectorIndex, List<MutablePage>> applied : appliedVectorPages.entrySet())
+        applied.getKey().applyReplicatedPageUpdates(applied.getValue(), !recovery);
 
     if (involveDictionary) {
       try {
@@ -2609,10 +2610,6 @@ public class TransactionManager {
     if (changed && database instanceof LocalDatabase localDatabase)
       localDatabase.markModified();
     return (changed ? APPLIED_PAGES : 0) | (versionAdvanced ? APPLIED_NEW_CONTENT : 0);
-  }
-
-  /** A page of a dense vector index an entry applied, decoded into the index once the whole entry is applied (issue #13323). */
-  private record AppliedVectorPage(LSMVectorIndex index, MutablePage page) {
   }
 
   public void kill() {
