@@ -106,11 +106,14 @@ import com.arcadedb.query.opencypher.procedures.create.CreateVRelationshipProced
 import com.arcadedb.query.opencypher.procedures.control.DoWhen;
 import com.arcadedb.query.opencypher.procedures.merge.MergeNode;
 import com.arcadedb.query.opencypher.procedures.merge.MergeRelationship;
+import com.arcadedb.query.opencypher.procedures.meta.MetaData;
 import com.arcadedb.query.opencypher.procedures.meta.MetaGraph;
 import com.arcadedb.query.opencypher.procedures.meta.MetaNodeTypeProperties;
 import com.arcadedb.query.opencypher.procedures.meta.MetaRelTypeProperties;
 import com.arcadedb.query.opencypher.procedures.meta.MetaSchema;
 import com.arcadedb.query.opencypher.procedures.meta.MetaStats;
+import com.arcadedb.query.opencypher.procedures.schema.SchemaNodes;
+import com.arcadedb.query.opencypher.procedures.schema.SchemaPropertiesDistinct;
 import com.arcadedb.query.opencypher.procedures.path.PathExpand;
 import com.arcadedb.query.opencypher.procedures.path.PathExpandConfig;
 import com.arcadedb.query.opencypher.procedures.path.PathSpanningTree;
@@ -310,6 +313,8 @@ public final class CypherProcedureRegistry {
     registerPathProcedures();
     // Meta/schema procedures
     registerMetaProcedures();
+    // Schema procedures
+    registerSchemaProcedures();
     // Database index procedures (Neo4j compatibility)
     registerDbProcedures();
     // Control-flow procedures (APOC compatibility)
@@ -424,8 +429,14 @@ public final class CypherProcedureRegistry {
     register(new DbAnalyticalViewDrop());
   }
 
+  private static void registerSchemaProcedures() {
+    register(new SchemaNodes());
+    register(new SchemaPropertiesDistinct());
+  }
+
   private static void registerMetaProcedures() {
     register(new MetaGraph());
+    register(new MetaData());
     register(new MetaSchema());
     register(new MetaStats());
     register(new MetaNodeTypeProperties());
