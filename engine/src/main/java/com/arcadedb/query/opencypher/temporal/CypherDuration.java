@@ -576,7 +576,13 @@ public class CypherDuration implements CypherTemporalValue {
     try {
       return Math.addExact(Math.multiplyExact(seconds, unitsPerSecond), fraction);
     } catch (final ArithmeticException e) {
-      throw new ArithmeticErrorException("Duration " + this + " does not fit the '" + name + "' accessor");
+      // A negative duration is a negative 'seconds' plus a positive fraction, so 'seconds * unitsPerSecond' can pass Long.MIN_VALUE
+      // while the total does not (the duration of exactly Long.MIN_VALUE nanoseconds, issue #13715): add in BigInteger
+      try {
+        return BigInteger.valueOf(seconds).multiply(BigInteger.valueOf(unitsPerSecond)).add(BigInteger.valueOf(fraction)).longValueExact();
+      } catch (final ArithmeticException tooBig) {
+        throw new ArithmeticErrorException("Duration " + this + " does not fit the '" + name + "' accessor");
+      }
     }
   }
 
