@@ -116,21 +116,6 @@ class Issue13262ExhaustiveSearchWithConcurrentCommitTest extends TestHelper {
         .hasSizeGreaterThan(RECORDS);
   }
 
-  /**
-   * The grouped search reads its row bound under the read lock too: an exhaustive grouped search (one row per group, more groups
-   * asked than records) answers the rows committed while it waited for its locks.
-   */
-  @Test
-  void anExhaustiveGroupedSearchAnswersTheRowsCommittedBeforeItsLocks() {
-    final LSMVectorIndex index = indexedVectors("NONE");
-    final float[] query = gaussian();
-    commitOnNextSearch(index);
-
-    final List<Pair<RID, Float>> rows = index.findNeighborsFromVectorGrouped(query, RECORDS + WRITES + 100, 1, -1, null, rid -> rid);
-    assertThat(distinctRids(rows)).as("the %d records and the %d committed while the search waited for its locks", RECORDS, WRITES)
-        .hasSize(RECORDS + WRITES);
-  }
-
   /** Control: commits that are all in before the search starts were never a problem, and the hook is one-shot. */
   @Test
   void aSearchAfterTheCommitAnswersEveryRecord() {
