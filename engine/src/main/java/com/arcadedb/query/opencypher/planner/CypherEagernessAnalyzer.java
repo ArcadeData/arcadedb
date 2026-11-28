@@ -927,7 +927,8 @@ public final class CypherEagernessAnalyzer {
   }
 
   // The names bound ahead of a clause when the planner does not track them: every name, so that no variable is taken for one
-  // a clause binds anew on every row (a CREATE of a bound node creates nothing for it)
+  // a clause binds anew on every row (a CREATE of a bound node creates nothing for it). Only contains() answers: observeClause()
+  // asks nothing else of its boundVariables, and the set must never be iterated, sized or copied
   private static final Set<String> EVERY_NAME_BOUND = new AbstractSet<>() {
     @Override
     public boolean contains(final Object name) {

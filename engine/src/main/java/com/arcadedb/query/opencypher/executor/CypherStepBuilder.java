@@ -147,10 +147,12 @@ final class CypherStepBuilder {
    * Whether no clause after the write at {@code index} reads what it writes (issue #13120): neither the graph (a MATCH, a MERGE,
    * a procedure, a subquery, a pattern) nor a property, a label or a whole entity it writes. The write then hands its rows out
    * as it writes them, so the rows run clause after clause in their order, as in Neo4j, instead of every row's write running
-   * before the first row reaches the next clause. When a clause after it writes too, the rows are handed out one at a time, and
-   * the answer is true: the caller then keeps the rows in their order up to that clause, see {@link #inRowOrder}.
+   * before the first row reaches the next clause. When a clause after it writes too, the rows are handed out one at a time.
+   *
+   * @return true only when the write now hands its rows out one at a time: the caller then keeps the rows in their order up to
+   * the next write clause, see {@link #inRowOrder}. False when it still drains, and when it streams in pull batches
    */
-  private boolean streamWhenNothingAfterReadsIt(final AbstractExecutionStep write, final List<ClauseEntry> clausesInOrder,
+  private boolean streamsOneRowAtATime(final AbstractExecutionStep write, final List<ClauseEntry> clausesInOrder,
       final int index) {
     if (GraphReadAnalysis.graphReadFollows(clausesInOrder, index)
         || CypherEagernessAnalyzer.writeIsReadLater(statement, clausesInOrder, index, parameters))
@@ -264,7 +266,7 @@ final class CypherStepBuilder {
     final CypherEagernessAnalyzer eagerness = CypherEagernessAnalyzer.forStatement(statement, parameters);
     final Set<String> optimizerBoundVariables = new HashSet<>();
     if (clausesInOrder != null) {
-      // The write that hands its rows out one at a time to the write clause still to come, see streamWhenNothingAfterReadsIt()
+      // The write that hands its rows out one at a time to the write clause still to come, see streamsOneRowAtATime()
       AbstractExecutionStep rowOrderWrite = null;
       for (int entryIndex = 0; entryIndex < clausesInOrder.size(); entryIndex++) {
         final ClauseEntry entry = clausesInOrder.get(entryIndex);
@@ -317,7 +319,7 @@ final class CypherStepBuilder {
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             final SetStep setStep = new SetStep(setClause, context, functionFactory,
                 SelectionPredicates.before(clausesInOrder, setClause));
-            if (streamWhenNothingAfterReadsIt(setStep, clausesInOrder, entryIndex))
+            if (streamsOneRowAtATime(setStep, clausesInOrder, entryIndex))
               rowOrderWrite = setStep;
             setStep.setPrevious(currentStep);
             currentStep = setStep;
@@ -353,7 +355,7 @@ final class CypherStepBuilder {
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             final RemoveStep removeStep = new RemoveStep(removeClause, context, functionFactory,
                 SelectionPredicates.before(clausesInOrder, removeClause));
-            if (streamWhenNothingAfterReadsIt(removeStep, clausesInOrder, entryIndex))
+            if (streamsOneRowAtATime(removeStep, clausesInOrder, entryIndex))
               rowOrderWrite = removeStep;
             removeStep.setPrevious(currentStep);
             currentStep = removeStep;
@@ -368,7 +370,7 @@ final class CypherStepBuilder {
               || eagerness.needsBarrierForPropertyWrites(mergeClause) || eagerness.needsBarrierForLabelWrites(mergeClause))
             currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final MergeStep mergeStep = new MergeStep(mergeClause, context, functionFactory);
-          if (streamWhenNothingAfterReadsIt(mergeStep, clausesInOrder, entryIndex))
+          if (streamsOneRowAtATime(mergeStep, clausesInOrder, entryIndex))
             rowOrderWrite = mergeStep;
           mergeStep.setPrevious(currentStep);
           currentStep = mergeStep;
@@ -738,7 +740,7 @@ final class CypherStepBuilder {
     AbstractExecutionStep semiJoinOuter = null;
     SemiJoinStep.ChainInputStep semiJoinInput = null;
 
-    // The write that hands its rows out one at a time to the write clause still to come, see streamWhenNothingAfterReadsIt()
+    // The write that hands its rows out one at a time to the write clause still to come, see streamsOneRowAtATime()
     AbstractExecutionStep rowOrderWrite = null;
     // Process clauses in order (indexed loop to support look-ahead for optimizations)
     for (int entryIndex = 0; entryIndex < clausesInOrder.size(); entryIndex++) {
@@ -881,7 +883,7 @@ final class CypherStepBuilder {
         final boolean mergeRunsPerRow = currentStep != null && currentStep != singleRowSource;
         final MergeStep mergeStep =
             new MergeStep(mergeClause, context, functionFactory);
-        if (streamWhenNothingAfterReadsIt(mergeStep, clausesInOrder, entryIndex))
+        if (streamsOneRowAtATime(mergeStep, clausesInOrder, entryIndex))
           rowOrderWrite = mergeStep;
         if (currentStep != null) {
           mergeStep.setPrevious(currentStep);
@@ -927,7 +929,7 @@ final class CypherStepBuilder {
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             final SetStep setStep =
                 new SetStep(setClause, context, functionFactory, SelectionPredicates.before(clausesInOrder, setClause));
-            if (streamWhenNothingAfterReadsIt(setStep, clausesInOrder, entryIndex))
+            if (streamsOneRowAtATime(setStep, clausesInOrder, entryIndex))
               rowOrderWrite = setStep;
             setStep.setPrevious(currentStep);
             currentStep = setStep;
@@ -946,7 +948,7 @@ final class CypherStepBuilder {
             currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final RemoveStep removeStep =
               new RemoveStep(removeClause, context, functionFactory, SelectionPredicates.before(clausesInOrder, removeClause));
-          if (streamWhenNothingAfterReadsIt(removeStep, clausesInOrder, entryIndex))
+          if (streamsOneRowAtATime(removeStep, clausesInOrder, entryIndex))
             rowOrderWrite = removeStep;
           removeStep.setPrevious(currentStep);
           currentStep = removeStep;
