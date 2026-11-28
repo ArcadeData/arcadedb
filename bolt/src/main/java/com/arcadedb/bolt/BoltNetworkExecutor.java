@@ -55,6 +55,7 @@ import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.ProcedureCallFailedException;
+import com.arcadedb.exception.SchemaObjectNotFoundException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryAdmissionException;
@@ -2357,8 +2358,25 @@ public class BoltNetworkExecutor extends Thread {
     // A concealing server sends no engine text, the refusal's own sentence included
     final String text = ErrorConcealment.isConcealing(server) ?
         failureText :
-        procedureCallFailedText(code, withUnavailableReason(failureText, error), error);
+        dropFailedText(code, procedureCallFailedText(code, withUnavailableReason(failureText, error), error), error);
     sendFailure(code, withLeaderRedirect(text, error));
+  }
+
+  /**
+   * {@code text}, or the text Neo4j puts on a failed {@code DROP INDEX} / {@code DROP CONSTRAINT} of a name nothing holds when {@code code} is
+   * the title {@link #classifyExecutionError} picked for it (issue #13686): {@code Unable to drop index called `x`. There is no such index.},
+   * {@code Unable to drop constraint `x`: No such constraint x.}
+   */
+  static String dropFailedText(final String code, final String text, final Throwable error) {
+    final boolean index = BoltErrorCodes.INDEX_DROP_FAILED_ERROR.equals(code);
+    if (!index && !BoltErrorCodes.CONSTRAINT_DROP_FAILED_ERROR.equals(code))
+      return text;
+    final SchemaObjectNotFoundException missing = CauseChain.find(error, SchemaObjectNotFoundException.class);
+    if (missing == null)
+      return text;
+    return index ?
+        "Unable to drop index called `" + missing.getObjectName() + "`. There is no such index." :
+        "Unable to drop constraint `" + missing.getObjectName() + "`: No such constraint " + missing.getObjectName() + ".";
   }
 
   /**
@@ -2480,6 +2498,13 @@ public class BoltNetworkExecutor extends Thread {
     // (issue #13560). Its text is procedureCallFailedText's, which keys on this code
     if (category == ErrorCategory.VALIDATION && CauseChain.contains(error, ProcedureCallFailedException.class))
       return BoltErrorCodes.PROCEDURE_CALL_FAILED_ERROR;
+
+    // A DROP INDEX / DROP CONSTRAINT of a name nothing holds: Neo4j's IndexDropFailed / ConstraintDropFailed, a DatabaseError, where the
+    // category alone says SemanticError (issue #13686)
+    if (category == ErrorCategory.SCHEMA && CauseChain.find(error, SchemaObjectNotFoundException.class) instanceof SchemaObjectNotFoundException missing)
+      return missing.getKind() == SchemaObjectNotFoundException.Kind.INDEX ?
+          BoltErrorCodes.INDEX_DROP_FAILED_ERROR :
+          BoltErrorCodes.CONSTRAINT_DROP_FAILED_ERROR;
 
     // A LOAD CSV URL that cannot be opened or read: Neo4j's ExternalResourceFailed (issue #11974)
     if (category == ErrorCategory.VALIDATION && CauseChain.contains(error, ExternalResourceException.class))

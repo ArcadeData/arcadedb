@@ -40,6 +40,10 @@ public final class BoltErrorCodes {
   public static final String INDEX_ALREADY_EXISTS_ERROR       = "Neo.ClientError.Schema.IndexWithNameAlreadyExists";
   public static final String CONSTRAINT_ALREADY_EXISTS_ERROR  = "Neo.ClientError.Schema.ConstraintWithNameAlreadyExists";
   public static final String SCHEMA_RULE_ALREADY_EXISTS_ERROR = "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists";
+  // A DROP INDEX / DROP CONSTRAINT of a name nothing holds (SchemaObjectNotFoundException): Neo4j files it under DatabaseError.Schema, and
+  // client libraries catch it as a DatabaseError to tell "it was not there" from other failures (issue #13686)
+  public static final String INDEX_DROP_FAILED_ERROR      = "Neo.DatabaseError.Schema.IndexDropFailed";
+  public static final String CONSTRAINT_DROP_FAILED_ERROR = "Neo.DatabaseError.Schema.ConstraintDropFailed";
   // A statement that parses and is semantically valid but references a $parameter the client never bound.
   // Neo4j gives this its own title, and drivers/tools key off it to tell "your query is wrong" apart from
   // "you forgot to send a value", so it must not collapse into SyntaxError.

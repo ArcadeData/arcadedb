@@ -38,6 +38,7 @@ import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.SchemaObjectNotFoundException;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphTraversalProviderRegistry.ViewsPassedOver;
 import com.arcadedb.log.LogManager;
@@ -1722,7 +1723,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       return;
     }
     if (!ddl.isIfExists())
-      throw new SchemaException("Constraint '" + constraintName + "' does not exist");
+      throw new SchemaObjectNotFoundException(SchemaObjectNotFoundException.Kind.CONSTRAINT, constraintName);
   }
 
   /** Puts back the declaration a type constraint replaced, through the same checks as the retype that replaced it. */
@@ -2175,7 +2176,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (!schema.existsIndex(indexName)) {
       if (ddl.isIfExists())
         return;
-      throw new SchemaException("Index '" + indexName + "' does not exist");
+      throw new SchemaObjectNotFoundException(SchemaObjectNotFoundException.Kind.INDEX, indexName);
     }
     final String owner = CypherConstraintRegistry.findIndexOwner(schema, indexName);
     if (owner != null)
