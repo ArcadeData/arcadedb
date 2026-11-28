@@ -39,6 +39,8 @@ permissions:
 
 jobs:
   credentials:
+    # Job-level, so a dispatch from any other ref never starts a runner holding the release secrets.
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
