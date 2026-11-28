@@ -451,6 +451,25 @@ public class LSMVectorIndexMetadata extends IndexMetadata {
               + GlobalConfiguration.VECTOR_INDEX_MAX_DIMENSIONS.getKey() + "': raise it before creating a wider index");
   }
 
+  /**
+   * Refuses a {@code dimensions} that no index can be created with (issue #13027): a negative value always, and 0 (the value of
+   * a declaration that names none) unless the index takes its dimensions from its first vector ({@code sizeOnFirstVector}).
+   * The one rule of every statement that DECLARES a new index (SQL {@code CREATE INDEX ... METADATA}, Cypher
+   * {@code CREATE VECTOR INDEX ... OPTIONS}), so the two languages cannot drift apart again; called, like
+   * {@link #checkDimensionsBound(int, ContextConfiguration)}, before the statement creates anything. An
+   * {@link IllegalArgumentException}, so the refusal is a client error (HTTP 400).
+   *
+   * @param dimensions        the dimensions the statement declares, 0 when it names none
+   * @param sizeOnFirstVector whether the statement asks the index to take its dimensions from its first vector
+   */
+  public static void checkDimensionsDeclared(final int dimensions, final boolean sizeOnFirstVector) {
+    if (dimensions < 0 || (dimensions == 0 && !sizeOnFirstVector))
+      throw new IllegalArgumentException(
+          "'dimensions' must be a positive integer, found " + dimensions
+              + ": it must match the number of components of the indexed vectors, e.g. {\"dimensions\": 384}, or be left out "
+              + "for an index that takes them from its first vector, e.g. {\"sizeOnFirstVector\": true}");
+  }
+
   @Override
   public void fromJSON(final JSONObject metadata) {
     super.fromJSON(metadata);

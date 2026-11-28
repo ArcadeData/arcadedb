@@ -39,6 +39,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.IndexBuildMode;
 import com.arcadedb.schema.IndexBuilder;
 import com.arcadedb.schema.IndexMetadata;
+import com.arcadedb.schema.LSMVectorIndexMetadata;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
@@ -450,9 +451,14 @@ public class CreateIndexStatement extends DDLStatement {
         // A clause that asks the index to take its dimensions from its first vector is the alternative the
         // builder's own refusal names ("or the index must take them from its first vector: METADATA
         // {\"sizeOnFirstVector\": true}"), and the Cypher path accepts it: the check below read the dimensions
-        // and nothing else, so it refused the very alternative it points at (issue #13027).
-        if (jsonMetadata.getInt("dimensions", 0) < 1 && !jsonMetadata.getBoolean("sizeOnFirstVector", false))
-          throw new CommandSQLParsingException(LSM_VECTOR_METADATA_HINT);
+        // and nothing else, so it refused the very alternative it points at (issue #13027). The rule is the one the
+        // Cypher path applies, so the two languages refuse the same declarations.
+        try {
+          LSMVectorIndexMetadata.checkDimensionsDeclared(jsonMetadata.getInt("dimensions", 0),
+              jsonMetadata.getBoolean("sizeOnFirstVector", false));
+        } catch (final IllegalArgumentException e) {
+          throw new CommandSQLParsingException(LSM_VECTOR_METADATA_HINT, e);
+        }
 
         // Read the buildGraphNow directive (default true), then strip every directive before the clause reaches the
         // builder - which reads what is left as configuration and refuses anything it does not recognise.

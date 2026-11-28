@@ -118,6 +118,38 @@ class Issue13027VectorIndexDimensionsPathsTest extends TestHelper {
     assertThat(neighbors("v", vector(DIMENSIONS, 1))).containsExactly(rid[0]);
   }
 
+  @Test
+  void bothPathsRefuseANegativeDimensionsEvenWithSizeOnFirstVector() {
+    createType("Doc");
+
+    assertThatThrownBy(() -> database.command("sql",
+        "CREATE INDEX ON Doc (embedding) LSM_VECTOR METADATA {dimensions: -5, sizeOnFirstVector: true}"))
+        .isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("dimensions");
+    assertThat(database.getSchema().existsIndex("Doc[embedding]")).isFalse();
+
+    assertThatThrownBy(() -> database.command("opencypher",
+        "CREATE VECTOR INDEX v FOR (n:Fresh) ON n.e OPTIONS {indexConfig: {dimensions: -5, sizeOnFirstVector: true}}"))
+        .isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("dimensions");
+    assertThat(database.getSchema().existsType("Fresh")).isFalse();
+    assertThat(database.getSchema().existsIndex("v")).isFalse();
+  }
+
+  @Test
+  void theSharedRuleRefusesExactlyTheUndeclarableDimensions() {
+    LSMVectorIndexMetadata.checkDimensionsDeclared(1, false);
+    LSMVectorIndexMetadata.checkDimensionsDeclared(384, true);
+    LSMVectorIndexMetadata.checkDimensionsDeclared(0, true);
+
+    assertThatThrownBy(() -> LSMVectorIndexMetadata.checkDimensionsDeclared(0, false))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("found 0");
+    assertThatThrownBy(() -> LSMVectorIndexMetadata.checkDimensionsDeclared(-1, false))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("found -1");
+    assertThatThrownBy(() -> LSMVectorIndexMetadata.checkDimensionsDeclared(-5, true))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("found -5");
+  }
+
   private void createType(final String name) {
     database.command("sql", "CREATE DOCUMENT TYPE " + name + " BUCKETS 1");
     database.command("sql", "CREATE PROPERTY " + name + ".embedding ARRAY_OF_FLOATS");
