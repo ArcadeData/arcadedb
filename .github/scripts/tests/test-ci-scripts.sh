@@ -4203,6 +4203,23 @@ CREDFPR="$(gen_key "Release Test <release@example.com>" 3y)"
 SOONFPR="$(gen_key "Soon Expiring <soon@example.com>" 10d)"
 CREDKEY="$(gpg --homedir "$credgpg" --batch --pinentry-mode loopback --passphrase pw --armor --export-secret-keys "$CREDFPR")"
 SOONKEY="$(gpg --homedir "$credgpg" --batch --pinentry-mode loopback --passphrase pw --armor --export-secret-keys "$SOONFPR")"
+# A primary key expiring in 10 days whose signing subkey has no expiry of its own (gpg lists the subkey as `never`).
+SUBFPR="$(gen_key "Subkey Signer <subkey@example.com>" 10d)"
+gpg --homedir "$credgpg" --batch --pinentry-mode loopback --passphrase pw --quick-add-key "$SUBFPR" ed25519 sign never >/dev/null 2>&1
+SUBKEY="$(gpg --homedir "$credgpg" --batch --pinentry-mode loopback --passphrase pw --armor --export-secret-keys "$SUBFPR")"
+# Keys extended locally after their public key went to the keyservers: the keyservers still serve the old expiry.
+STALENEARFPR="$(gen_key "Stale Near <stale-near@example.com>" 10d)"
+STALEFARFPR="$(gen_key "Stale Far <stale-far@example.com>" 200d)"
+gpg --homedir "$credgpg" --batch --armor --export "$STALENEARFPR" >"$work/stale-near.pub"
+gpg --homedir "$credgpg" --batch --armor --export "$STALEFARFPR" >"$work/stale-far.pub"
+for f in "$STALENEARFPR" "$STALEFARFPR"; do
+    gpg --homedir "$credgpg" --batch --pinentry-mode loopback --passphrase pw --quick-set-expire "$f" 3y >/dev/null 2>&1
+done
+STALENEARKEY="$(gpg --homedir "$credgpg" --batch --pinentry-mode loopback --passphrase pw --armor --export-secret-keys "$STALENEARFPR")"
+STALEFARKEY="$(gpg --homedir "$credgpg" --batch --pinentry-mode loopback --passphrase pw --armor --export-secret-keys "$STALEFARFPR")"
+for f in "$CREDFPR" "$SOONFPR" "$SUBFPR"; do
+    gpg --homedir "$credgpg" --batch --armor --export "$f" >"$work/$f.pub"
+done
 gpgconf --homedir "$credgpg" --kill gpg-agent >/dev/null 2>&1 || true
 
 docker_body() {   # <repository> <actions json array>: a token endpoint answer whose JWT grants those actions
@@ -4211,13 +4228,20 @@ docker_body() {   # <repository> <actions json array>: a token endpoint answer w
     printf '{"token":"eyJhbGciOiJub25lIn0.%s.c2ln"}' "$payload"
 }
 
-# A fresh stub world in which every service accepts the credentials and nothing is published or tagged yet.
-cred_world() {
+keyservers_serve() {   # <stub dir> <public key file>: both keyservers answer with that certificate
+    cp "$2" "$1/http/ubuntu.body"
+    cp "$2" "$1/http/openpgp.body"
+}
+
+# A fresh stub world in which every service accepts the credentials and nothing is published or tagged yet; the
+# keyservers serve the public key of <fingerprint> (default the release test key).
+cred_world() {   # <name> [fingerprint]
     local d="$work/cred.$1"
     rm -rf "$d"
     mkdir -p "$d/http"
     echo '{"published":false}' >"$d/http/central.body"
     docker_body arcadedata/arcadedb '["pull","push"]' >"$d/http/docker.body"
+    keyservers_serve "$d" "$work/${2:-$CREDFPR}.pub"
     echo "$d"
 }
 
@@ -4258,9 +4282,29 @@ expect "check-release-credentials.sh fails on an empty private key" 1 "MAVEN_GPG
 expect "check-release-credentials.sh fails on a private key that does not import" 1 "does not import" \
     run_cred "$(cred_world badkey)" GPG_PRIVATE_KEY="not a key"
 expect "check-release-credentials.sh fails on a key expiring within EXPIRY_FAIL_DAYS" 1 "the signing key expires in" \
-    run_cred "$(cred_world soon)" GPG_PRIVATE_KEY="$SOONKEY" RELEASE_GPG_FINGERPRINT="$SOONFPR"
+    run_cred "$(cred_world soon "$SOONFPR")" GPG_PRIVATE_KEY="$SOONKEY" RELEASE_GPG_FINGERPRINT="$SOONFPR"
 expect "check-release-credentials.sh only warns on a key expiring within EXPIRY_WARN_DAYS" 0 "all checks passed, 1 warning(s)" \
-    run_cred "$(cred_world warnsoon)" GPG_PRIVATE_KEY="$SOONKEY" RELEASE_GPG_FINGERPRINT="$SOONFPR" EXPIRY_FAIL_DAYS=5
+    run_cred "$(cred_world warnsoon "$SOONFPR")" GPG_PRIVATE_KEY="$SOONKEY" RELEASE_GPG_FINGERPRINT="$SOONFPR" EXPIRY_FAIL_DAYS=5
+
+expect "check-release-credentials.sh fails on a primary key expiring soon even when its signing subkey never expires" 1 \
+    "the signing key expires in" run_cred "$(cred_world subkey "$SUBFPR")" GPG_PRIVATE_KEY="$SUBKEY" RELEASE_GPG_FINGERPRINT="$SUBFPR"
+
+cw="$(cred_world stalenear)"
+keyservers_serve "$cw" "$work/stale-near.pub"
+expect "check-release-credentials.sh fails when the keyservers serve a copy expiring soon (extended but not republished)" 1 \
+    "republish it" run_cred "$cw" GPG_PRIVATE_KEY="$STALENEARKEY" RELEASE_GPG_FINGERPRINT="$STALENEARFPR"
+cw="$(cred_world stalefar)"
+keyservers_serve "$cw" "$work/stale-far.pub"
+expect "check-release-credentials.sh warns when the keyservers serve an older expiry than the key" 0 \
+    "republish it" run_cred "$cw" GPG_PRIVATE_KEY="$STALEFARKEY" RELEASE_GPG_FINGERPRINT="$STALEFARFPR"
+cw="$(cred_world wrongcert)"
+keyservers_serve "$cw" "$work/$SOONFPR.pub"
+expect "check-release-credentials.sh fails when the keyservers answer 200 with another key" 1 \
+    "on neither keyserver.ubuntu.com nor keys.openpgp.org" run_cred "$cw"
+cw="$(cred_world emptycert)"
+: >"$cw/http/ubuntu.body"
+expect "check-release-credentials.sh counts a keyserver answering 200 with no certificate as missing" 0 \
+    "but not on keyserver.ubuntu.com" run_cred "$cw"
 
 cw="$(cred_world onekeyserver)"
 echo 404 >"$cw/http/openpgp.code"
@@ -4276,6 +4320,12 @@ expect "check-release-credentials.sh fails when Central rejects the token" 1 "ge
 cw="$(cred_world published)"
 echo '{"published":true}' >"$cw/http/central.body"
 expect "check-release-credentials.sh fails when the version is already on Central" 1 "is already published on Maven Central" run_cred "$cw"
+cw="$(cred_world truncated)"
+printf '{"published":' >"$cw/http/central.body"
+expect "check-release-credentials.sh fails on a truncated Central answer" 1 "could not read the publication status" run_cred "$cw"
+cw="$(cred_world nofield)"
+echo '{}' >"$cw/http/central.body"
+expect "check-release-credentials.sh fails on a Central answer without a boolean published" 1 "could not read the publication status" run_cred "$cw"
 expect "check-release-credentials.sh fails on empty Central credentials" 1 "MAVEN_CENTRAL_PASSWORD) are empty" \
     run_cred "$(cred_world nocentral)" CENTRAL_PASSWORD=
 cw="$(cred_world skipcentral)"
@@ -4315,6 +4365,16 @@ docker_body arcadedata/arcadedb '["pull"]' >"$cw/http/docker.body"
 echo 200 >"$cw/http/github.code"
 expect "check-release-credentials.sh reports every failure in one run" 1 "4 check(s) failed" run_cred "$cw" GPG_PASSPHRASE=wrong
 expect "check-release-credentials.sh without arguments exits 2" 2 "Usage" "$RELCRED"
+
+# The credentials jobs get every release secret: they must not start on a dispatch from any ref but main.
+for wf in mvn-release.yml release-readiness.yml; do
+    guard="$(python3 -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["jobs"]["credentials"].get("if", ""))' ".github/workflows/$wf")"
+    if [[ "$(tr -d ' ' <<<"$guard")" == *"github.ref=='refs/heads/main'"* ]]; then
+        pass "$wf: the credentials job runs only on refs/heads/main"
+    else
+        fail "$wf: the credentials job runs only on refs/heads/main" "if: $guard"
+    fi
+done
 
 echo
 if [[ $failures -gt 0 ]]; then
