@@ -40,12 +40,22 @@ import java.util.Map;
  * Example: n.name, person.age
  */
 public class PropertyAccessExpression implements PropertyReadExpression {
-  private final String variableName;
-  private final String propertyName;
+  private final String  variableName;
+  private final String  propertyName;
+  private final boolean variableQuoted;
 
   public PropertyAccessExpression(final String variableName, final String propertyName) {
+    this(variableName, propertyName, false);
+  }
+
+  /**
+   * @param variableQuoted true when the variable was written as one backtick-quoted identifier (the name here is the unquoted
+   *                       one): a name that is really a variable, whatever characters it holds
+   */
+  public PropertyAccessExpression(final String variableName, final String propertyName, final boolean variableQuoted) {
     this.variableName = variableName;
     this.propertyName = propertyName;
+    this.variableQuoted = variableQuoted;
   }
 
   @Override
@@ -151,6 +161,11 @@ public class PropertyAccessExpression implements PropertyReadExpression {
 
   public String getVariableName() {
     return variableName;
+  }
+
+  /** True when the variable was written as one backtick-quoted identifier. */
+  public boolean isVariableQuoted() {
+    return variableQuoted;
   }
 
   public String getPropertyName() {

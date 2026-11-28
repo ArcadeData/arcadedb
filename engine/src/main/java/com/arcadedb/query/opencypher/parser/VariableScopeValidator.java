@@ -797,14 +797,16 @@ final class VariableScopeValidator {
     if (expr instanceof VariableExpression) {
       final String varName = ((VariableExpression) expr).getVariableName();
       // Skip synthetic variable names that are really expression text (AST builder artifacts)
-      // The AST builder creates VariableExpression from raw text in some cases
-      if (!CypherSemanticValidator.isValidVariableName(varName))
+      // The AST builder creates VariableExpression from raw text in some cases. A reference written as one quoted identifier is a
+      // variable whatever it holds (`my var`): it is looked up like any other (issue #13723)
+      if (!((VariableExpression) expr).isQuoted() && !CypherSemanticValidator.isValidVariableName(varName))
         return;
       if (!scope.contains(varName))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + varName + "' not defined");
     } else if (expr instanceof PropertyAccessExpression) {
       final String varName = ((PropertyAccessExpression) expr).getVariableName();
-      if (CypherSemanticValidator.isValidVariableName(varName) && !scope.contains(varName))
+      if ((((PropertyAccessExpression) expr).isVariableQuoted() || CypherSemanticValidator.isValidVariableName(varName))
+          && !scope.contains(varName))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + varName + "' not defined");
     } else if (expr instanceof ChainedPropertyAccessExpression chained) {
       // (n {id:1}).id: the receiver of the property read is an expression of its own (issue #11693)

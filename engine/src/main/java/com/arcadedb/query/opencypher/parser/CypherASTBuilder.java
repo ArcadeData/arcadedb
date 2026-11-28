@@ -786,8 +786,9 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         // yieldItems remains empty
       } else {
         for (final Cypher25Parser.ProcedureResultItemContext itemCtx : ctx.procedureResultItem()) {
-          final String fieldName = itemCtx.yieldItemName.getText();
-          final String alias = itemCtx.yieldItemAlias != null ? itemCtx.yieldItemAlias.getText() : null;
+          // The names are the unquoted ones, as every reference to them is: `l m` is the variable "l m" (issue #13723)
+          final String fieldName = stripBackticks(itemCtx.yieldItemName.getText());
+          final String alias = itemCtx.yieldItemAlias != null ? stripBackticks(itemCtx.yieldItemAlias.getText()) : null;
           yieldItems.add(new CallClause.YieldItem(fieldName, alias));
         }
       }

@@ -70,6 +70,23 @@ public class ParserUtils {
    * @param name the name potentially wrapped in backticks
    * @return the name without backticks
    */
+  /**
+   * True when {@code text} is exactly one backtick-quoted identifier: opening and closing backtick, and every backtick between
+   * them doubled (an escaped backtick). Text that merely starts and ends with a backtick, such as {@code `a` + `b`}, is not.
+   */
+  public static boolean isQuotedIdentifier(final String text) {
+    final int length = text != null ? text.length() : 0;
+    if (length < 3 || text.charAt(0) != '`' || text.charAt(length - 1) != '`')
+      return false;
+    for (int i = 1; i < length - 1; i++)
+      if (text.charAt(i) == '`') {
+        if (i + 1 >= length - 1 || text.charAt(i + 1) != '`')
+          return false;
+        i++;
+      }
+    return true;
+  }
+
   public static String stripBackticks(final String name) {
     if (name == null || name.length() < 2)
       return name;
