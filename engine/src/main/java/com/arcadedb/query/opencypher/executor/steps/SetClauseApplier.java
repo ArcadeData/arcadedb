@@ -172,24 +172,34 @@ public final class SetClauseApplier {
     // A value is refused (a type mismatch, a NOTNULL null, a target that is not an entity) before any item of ITS group is
     // written, but after the earlier groups were, exactly as between two SET clauses of one statement: the statement fails,
     // and the rollback of its transaction (its own, or the caller's that the failure leads to) undoes the earlier groups too.
-    int from = 0;
-    // The variable the current run of property items writes: the first one a plain item of the run names
-    String runVariable = items.get(0).getVariable();
-    for (int i = 1; i < items.size(); i++) {
-      final SetClause.SetItem item = items.get(i);
-      if (continuesRun(items.get(i - 1), item, runVariable)) {
-        if (runVariable == null)
-          runVariable = item.getVariable();
-        continue;
+    //
+    // A record is saved once, after the LAST group (issue #12824, #13722): saving it at the end of each group fired its
+    // BEFORE/AFTER UPDATE triggers once per group, the first time on a half-applied record. A later group reads the unsaved
+    // copy an earlier one wrote through writtenDocs and the row's aliases, which is what keeps the #12832 semantics.
+    try {
+      int from = 0;
+      // The variable the current run of property items writes: the first one a plain item of the run names
+      String runVariable = items.get(0).getVariable();
+      for (int i = 1; i < items.size(); i++) {
+        final SetClause.SetItem item = items.get(i);
+        if (continuesRun(items.get(i - 1), item, runVariable)) {
+          if (runVariable == null)
+            runVariable = item.getVariable();
+          continue;
+        }
+        applyGroup(items.subList(from, i), result, writtenDocs, labelReplacements);
+        // The next group reads what this one wrote, through the row's lists and maps and through a moved vertex too
+        heldCollections.refresh(result);
+        labelReplacements.redirect(result);
+        from = i;
+        runVariable = item.getVariable();
       }
-      applyGroup(items.subList(from, i), result, writtenDocs, labelReplacements);
-      // The next group reads what this one wrote, through the row's lists and maps and through a moved vertex too
-      heldCollections.refresh(result);
-      labelReplacements.redirect(result);
-      from = i;
-      runVariable = item.getVariable();
+      applyGroup(from == 0 ? items : items.subList(from, items.size()), result, writtenDocs, labelReplacements);
+      savePending();
+    } finally {
+      // A refused group or save leaves nothing behind for the next row: the statement fails and its transaction rolls back
+      pendingSaves.clear();
     }
-    applyGroup(from == 0 ? items : items.subList(from, items.size()), result, writtenDocs, labelReplacements);
 
     // The row's own aliases follow each write as it lands (RowAliases.propagateUpdate); a node the row holds in a list or
     // a map, such as the collect() the target was read from, follows it here, once per row (issue #11754). A label write
@@ -252,31 +262,26 @@ public final class SetClauseApplier {
     // A null written to a NOTNULL property is refused here, before any item of the group is written (issue #13227)
     refuseNullsOnNotNullProperties(items, result, writtenDocs, values, targets, keys, keyIsNull);
 
-    // Phase 2: apply the writes using the pre-computed snapshot values. A record is saved once, after every item of the
-    // clause has been applied to it (issue #12824): saving it per item fired its BEFORE/AFTER UPDATE triggers once per item,
-    // each time on a half-applied record, while SQL UPDATE with the same assignments saves it once
-    try {
-      for (int i = 0; i < items.size(); i++) {
-        final SetClause.SetItem item = items.get(i);
-        switch (item.getType()) {
-        case PROPERTY:
-          applyPropertySet(item, result, writtenDocs, labelReplacements, values[i], targets[i], keys[i], keyIsNull[i]);
-          break;
-        case REPLACE_MAP:
-          applyReplaceMap(item, result, writtenDocs, asPropertyMap(values[i]));
-          break;
-        case MERGE_MAP:
-          applyMergeMap(item, result, writtenDocs, asPropertyMap(values[i]));
-          break;
-        case LABELS:
-          applyLabels(item, result, writtenDocs, labelReplacements, asLabelList(values[i]));
-          break;
-        }
+    // Phase 2: apply the writes using the pre-computed snapshot values. The records written are queued, not saved: apply()
+    // saves each one once, after every group of the clause has been applied to it (issue #12824): saving it per item, or per
+    // group (#13722), fired its BEFORE/AFTER UPDATE triggers more than once, on a half-applied record, while SQL UPDATE with
+    // the same assignments saves it once
+    for (int i = 0; i < items.size(); i++) {
+      final SetClause.SetItem item = items.get(i);
+      switch (item.getType()) {
+      case PROPERTY:
+        applyPropertySet(item, result, writtenDocs, labelReplacements, values[i], targets[i], keys[i], keyIsNull[i]);
+        break;
+      case REPLACE_MAP:
+        applyReplaceMap(item, result, writtenDocs, asPropertyMap(values[i]));
+        break;
+      case MERGE_MAP:
+        applyMergeMap(item, result, writtenDocs, asPropertyMap(values[i]));
+        break;
+      case LABELS:
+        applyLabels(item, result, writtenDocs, labelReplacements, asLabelList(values[i]));
+        break;
       }
-      savePending();
-    } finally {
-      // A refused save leaves nothing behind for the next row
-      pendingSaves.clear();
     }
   }
 
