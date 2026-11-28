@@ -1022,8 +1022,9 @@ public class BoltNetworkExecutor extends Thread {
       // in PULL SUCCESS metadata (consumed by Neo4j drivers as ResultSummary#plan / #profile).
       // The OpenCypher engine itself also strips the prefix, but we need to know which one
       // was present here to choose between record-streaming (PROFILE) and plan-only (EXPLAIN)
-      // and to pick the correct metadata key.
-      final String trimmedQuery = query == null ? "" : query.trim();
+      // and to pick the correct metadata key. Read as the engine reads it, past the comments that precede the keyword: a commented
+      // EXPLAIN is run as an EXPLAIN by the engine, so it has to answer its plan here too
+      final String trimmedQuery = query == null ? "" : OpenCypherQueryEngine.stripLeadingComments(query);
       final boolean explainMode = trimmedQuery.regionMatches(true, 0, PLAN_PREFIX_EXPLAIN, 0, PLAN_PREFIX_LENGTH);
       final boolean profileMode = !explainMode && trimmedQuery.regionMatches(true, 0, PLAN_PREFIX_PROFILE, 0, PLAN_PREFIX_LENGTH);
 

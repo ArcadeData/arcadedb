@@ -159,7 +159,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       final String stripped = stripLeadingComments(query);
       final boolean explain = stripped.regionMatches(true, 0, "EXPLAIN ", 0, 8);
       final String actual = explain || stripped.regionMatches(true, 0, "PROFILE ", 0, 8) ?
-          stripCypherPreparser(stripped.substring(8)).trim() :
+          wrappedByPlanKeyword(stripped) :
           stripCypherPreparser(query);
 
       // Use statement cache to avoid re-parsing
@@ -261,10 +261,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
       if (upperQuery.startsWith("EXPLAIN ")) {
         explain = true;
-        actualQuery = stripCypherPreparser(actualQuery.substring(8)).trim();
+        actualQuery = wrappedByPlanKeyword(actualQuery);
       } else if (upperQuery.startsWith("PROFILE ")) {
         profile = true;
-        actualQuery = stripCypherPreparser(actualQuery.substring(8)).trim();
+        actualQuery = wrappedByPlanKeyword(actualQuery);
       }
 
       final boolean timeExecution = asksForTimedExecution(parameters);
@@ -357,7 +357,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * by its prefix and a statement sent as {@code CYPHER 5 MATCH ...} (what the Neo4j drivers' consumers, such as
    * {@code @neo4j/graphql}, send) parses as the statement it prefixes.
    */
-  static String stripLeadingComments(final String query) {
+  public static String stripLeadingComments(final String query) {
     final int start = skipWhitespaceAndComments(query, 0);
     return query.substring(skipCypherPreparser(query, start)).trim();
   }
@@ -374,6 +374,22 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final int start = skipWhitespaceAndComments(query, 0);
     final int body = skipCypherPreparser(query, start);
     return body == start ? query : query.substring(body);
+  }
+
+  /**
+   * The statement an {@code EXPLAIN } or a {@code PROFILE } wraps: what follows the 8 characters of the keyword, without the
+   * preparser prefix Neo4j accepts there too ({@code EXPLAIN CYPHER 5 MATCH ...}).
+   */
+  private static String wrappedByPlanKeyword(final String planStatement) {
+    return stripCypherPreparser(planStatement.substring(8)).trim();
+  }
+
+  /** Whether a line or a block comment starts at {@code i}. */
+  private static boolean startsComment(final String query, final int i) {
+    if (i + 1 >= query.length() || query.charAt(i) != '/')
+      return false;
+    final char next = query.charAt(i + 1);
+    return next == '/' || next == '*';
   }
 
   /** The index of the first character that is neither whitespace nor part of a line or block comment, from {@code from}. */
@@ -405,13 +421,17 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * {@code from}, or {@code from} when the text there is not such a prefix. Neo4j accepts several in a row, and
    * {@code @neo4j/graphql} sends two when it is given planner options ({@code CYPHER 5\nCYPHER runtime=interpreted\n...}).
    * Whitespace and comments may separate every token of it, the {@code =} of an option included ({@code runtime = slotted}), as
-   * in Neo4j. The version is the number right after {@code CYPHER}; a word that is not followed by {@code =} is the first word of
-   * the statement (or of the next prefix).
+   * in Neo4j, and a comment ends a token as whitespace does: none is needed between {@code CYPHER}, or the value of an option,
+   * and the comment that follows it.
+   * The version is the number right after {@code CYPHER}; a word that is not followed by {@code =} is the first word of the
+   * statement (or of the next prefix). Examples: {@code CYPHER 5}, {@code CYPHER 25 runtime=slotted planner=cost},
+   * {@code CYPHER 5 CYPHER runtime=interpreted}.
    */
   private static int skipCypherPreparser(final String query, final int from) {
     final int len = query.length();
     int start = from;
-    while (query.regionMatches(true, start, "CYPHER", 0, 6) && start + 6 < len && Character.isWhitespace(query.charAt(start + 6))) {
+    while (query.regionMatches(true, start, "CYPHER", 0, 6) && start + 6 < len
+        && (Character.isWhitespace(query.charAt(start + 6)) || startsComment(query, start + 6))) {
       int i = skipWhitespaceAndComments(query, start + 6);
       // the Cypher version: a statement can never start with a number, so a number here is the version
       int end = i;
@@ -429,7 +449,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
           break;
         final int value = skipWhitespaceAndComments(query, equals + 1);
         int valueEnd = value;
-        while (valueEnd < len && !Character.isWhitespace(query.charAt(valueEnd)))
+        while (valueEnd < len && !Character.isWhitespace(query.charAt(valueEnd)) && !startsComment(query, valueEnd))
           valueEnd++;
         if (valueEnd == value)
           break;
@@ -466,7 +486,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final boolean explain = actual.regionMatches(true, 0, "EXPLAIN ", 0, 8);
     final boolean profile = !explain && actual.regionMatches(true, 0, "PROFILE ", 0, 8);
     if (explain || profile)
-      actual = stripCypherPreparser(actual.substring(8)).trim();
+      actual = wrappedByPlanKeyword(actual);
 
     final CypherStatement statement = (explain || profile ?
         database.getCypherStatementCache().getAsWritten(actual) :
@@ -512,10 +532,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
       if (upperQuery.startsWith("EXPLAIN ")) {
         explain = true;
-        actualQuery = stripCypherPreparser(actualQuery.substring(8)).trim();
+        actualQuery = wrappedByPlanKeyword(actualQuery);
       } else if (upperQuery.startsWith("PROFILE ")) {
         profile = true;
-        actualQuery = stripCypherPreparser(actualQuery.substring(8)).trim();
+        actualQuery = wrappedByPlanKeyword(actualQuery);
       }
 
       final boolean timeExecution = asksForTimedExecution(parameters);

@@ -19,7 +19,10 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -37,7 +40,9 @@ class CypherPreparserPrefixTest extends TestHelper {
       "CYPHER 5\nCYPHER runtime=interpreted\n", "CYPHER runtime=slotted CYPHER 25 ",
       // whitespace and comments may separate every token of the prefix, the = of an option included
       "CYPHER 5 runtime = slotted ", "CYPHER 5 runtime= slotted ", "CYPHER 5 runtime =slotted ",
-      "CYPHER 5 CYPHER /* c */ runtime=slotted ", "CYPHER /* c */ 5 ", "CYPHER 5 /* c */ ", "CYPHER 5 runtime=slotted /* c */ planner=idp " };
+      "CYPHER 5 CYPHER /* c */ runtime=slotted ", "CYPHER /* c */ 5 ", "CYPHER 5 /* c */ ", "CYPHER 5 runtime=slotted /* c */ planner=idp ",
+      // a comment ends a token as whitespace does
+      "CYPHER/* c */5 ", "CYPHER// c\n5 ", "CYPHER 5 runtime=slotted/* c */", "CYPHER 5 runtime=slotted// c\n" };
 
   @Test
   void prefixedQueryAndCommandRunAsTheStatementItPrefixes() {
@@ -99,6 +104,43 @@ class CypherPreparserPrefixTest extends TestHelper {
     assertThat(OpenCypherQueryEngine.stripCypherPreparser("CYPHER 5 /* c */ EXPLAIN RETURN 1")).isEqualTo("EXPLAIN RETURN 1");
     assertThat(OpenCypherQueryEngine.stripCypherPreparser("CYPHER 5 CYPHER /* c */ runtime=slotted RETURN 1 AS n"))
         .isEqualTo("RETURN 1 AS n");
+  }
+
+  @Test
+  void aCommentEndsATokenOfThePrefix() {
+    assertThat(OpenCypherQueryEngine.stripCypherPreparser("CYPHER/* c */5 RETURN 1")).isEqualTo("RETURN 1");
+    assertThat(OpenCypherQueryEngine.stripCypherPreparser("CYPHER 5 runtime=slotted/* c */RETURN 1")).isEqualTo("RETURN 1");
+    assertThat(OpenCypherQueryEngine.stripCypherPreparser("CYPHER runtime=slotted// c\nRETURN 1")).isEqualTo("RETURN 1");
+    // a division is not a comment: the word is not a prefix, and the text is left to the parser
+    assertThat(OpenCypherQueryEngine.stripCypherPreparser("CYPHER/5 RETURN 1")).isEqualTo("CYPHER/5 RETURN 1");
+  }
+
+  @Test
+  void aPrefixedStatementIsClassifiedAsTheStatementItPrefixes() {
+    database.getSchema().createVertexType("Movie");
+    final QueryEngine engine = QueryEngineManager.getInstance().getEngine("opencypher", (DatabaseInternal) database);
+
+    assertThat(engine.classifyDDL("CYPHER 5\nCREATE INDEX FOR (m:Movie) ON (m.id)")).isEqualTo(QueryEngine.DDLClassification.DDL);
+    assertThat(engine.classifyDDL("CYPHER 5 runtime=slotted CREATE (:Movie {id: 1})")).isEqualTo(QueryEngine.DDLClassification.NOT_DDL);
+
+    assertThat(engine.analyze("CYPHER 5\nMATCH (m:Movie) RETURN m").isIdempotent()).isTrue();
+    assertThat(engine.analyze("CYPHER 5\nCREATE (:Movie {id: 1})").isIdempotent()).isFalse();
+    assertThat(engine.analyze("CYPHER 5 PROFILE CREATE (:Movie {id: 1})").isIdempotent()).isFalse();
+    assertThat(engine.analyze("PROFILE CYPHER 5 CREATE (:Movie {id: 1})").isIdempotent()).isFalse();
+    assertThat(engine.analyze("CYPHER 5 EXPLAIN CREATE (:Movie {id: 1})").isIdempotent()).isTrue();
+  }
+
+  @Test
+  void aPrefixedStatementDeclaresTheColumnsOfTheStatementItPrefixes() {
+    database.getSchema().createVertexType("Movie");
+    final DatabaseInternal db = (DatabaseInternal) database;
+
+    assertThat(OpenCypherQueryEngine.declaredColumns(db, "CYPHER 5\nMATCH (m:Movie) RETURN m.id AS id, m AS movie"))
+        .containsExactly("id", "movie");
+    assertThat(OpenCypherQueryEngine.declaredColumns(db, "CYPHER 5 EXPLAIN MATCH (m:Movie) RETURN m.id AS id")).containsExactly("id");
+    assertThat(OpenCypherQueryEngine.declaredColumns(db, "PROFILE CYPHER 5 runtime=slotted MATCH (m:Movie) RETURN m.id AS id"))
+        .containsExactly("id");
+    assertThat(OpenCypherQueryEngine.declaredColumns(db, "CYPHER 5\nCREATE (:Movie {id: 1})")).isNull();
   }
 
   @Test

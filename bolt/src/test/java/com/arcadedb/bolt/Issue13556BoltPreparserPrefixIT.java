@@ -107,6 +107,29 @@ public class Issue13556BoltPreparserPrefixIT extends BaseBoltServerTest {
   }
 
   @Test
+  void aCommentInFrontOfExplainOrProfileIsReadAsTheEngineReadsIt() {
+    try (final Driver driver = driver(); final Session session = session(driver)) {
+      session.run("CREATE (:C13556 {x: 1})").consume();
+
+      // the engine runs a commented EXPLAIN as an EXPLAIN: the summary has to carry its plan, with or without the prefix
+      for (final String text : new String[] { "/* c */ EXPLAIN MATCH (n:C13556) RETURN n.x AS x",
+          "// c\nCYPHER 5 EXPLAIN MATCH (n:C13556) RETURN n.x AS x", "CYPHER/* c */5 EXPLAIN MATCH (n:C13556) RETURN n.x AS x" }) {
+        final ResultSummary explained = session.run(text).consume();
+        assertThat(explained.hasPlan()).as(text).isTrue();
+        assertThat(explained.queryType()).as(text).isEqualTo(QueryType.READ_ONLY);
+      }
+
+      final ResultSummary profiled = session.executeRead(tx -> tx.run("/* c */ PROFILE MATCH (n:C13556) RETURN n.x AS x").consume());
+      assertThat(profiled.hasProfile()).isTrue();
+      assertThat(profiled.queryType()).isEqualTo(QueryType.READ_ONLY);
+
+      // an EXPLAIN executes nothing, a comment in front of it included
+      assertThat(type(session, "/* c */ EXPLAIN CREATE (:C13556 {x: 9})")).isEqualTo(QueryType.WRITE_ONLY);
+      assertThat(session.run("MATCH (n:C13556) RETURN count(n) AS c").single().get("c").asLong()).isEqualTo(1L);
+    }
+  }
+
+  @Test
   void aPrefixWithNoStatementIsASyntaxError() {
     try (final Driver driver = driver(); final Session session = session(driver)) {
       for (final String text : new String[] { "CYPHER 5", "CYPHER 5 /* c */", "CYPHER runtime = slotted" }) {
