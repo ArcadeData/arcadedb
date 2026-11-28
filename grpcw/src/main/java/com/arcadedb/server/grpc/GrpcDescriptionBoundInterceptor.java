@@ -59,8 +59,12 @@ final class GrpcDescriptionBoundInterceptor implements ServerInterceptor {
   /** The status with its description cut to the metadata budget, or the same instance when it already fits. */
   static Status bound(final Status status) {
     final String description = status.getDescription();
+    if (description == null)
+      // Every successful call
+      return status;
+
     final String bounded = GrpcErrorMapper.boundDescription(description);
-    // boundDescription hands back the same instance when nothing was cut, which is every call but the rare long refusal
-    return bounded == description ? status : status.withDescription(bounded);
+    // boundDescription hands back the same instance when nothing was cut, which equals() answers without reading the text
+    return description.equals(bounded) ? status : status.withDescription(bounded);
   }
 }
