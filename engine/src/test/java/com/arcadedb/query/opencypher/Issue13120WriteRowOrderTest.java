@@ -154,6 +154,19 @@ class Issue13120WriteRowOrderTest extends TestHelper {
   }
 
   @Test
+  void aRemoveRunsTheRowsInOrderAcrossPullBatches() {
+    // the FOREACH of row 100 sets the key, the REMOVE of rows 101 to 250 takes it off again
+    assertThat(runAndRead("UNWIND range(1, 250) AS i MATCH (n:E {k:'x'}) REMOVE n.b "
+        + "FOREACH (_ IN CASE WHEN i = 100 THEN [1] ELSE [] END | SET n.b = i)").get("b")).isNull();
+  }
+
+  @Test
+  void aMergeActionRunsTheRowsInOrderAcrossPullBatches() {
+    assertThat(runAndRead("UNWIND range(1, 250) AS i MERGE (n:E {k:'x'}) ON MATCH SET n.a = i "
+        + "FOREACH (_ IN CASE WHEN i = 100 THEN [1] ELSE [] END | SET n.a = -1)").get("a")).isEqualTo(250L);
+  }
+
+  @Test
   void aCreateFromTheWrittenNodeKeepsTheReadOfTheWriteOfEveryRow() {
     assertThat(rows("UNWIND [1, 2] AS i MATCH (n:E {k:'x'}) SET n.a = i CREATE (n)-[:R]->(:X) RETURN i, n.a AS a", "i", "a"))
         .containsExactly(List.of(1L, 2L), List.of(2L, 2L));
