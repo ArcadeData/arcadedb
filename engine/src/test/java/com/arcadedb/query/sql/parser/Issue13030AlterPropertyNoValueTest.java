@@ -20,6 +20,8 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.query.sql.antlr.SQLAntlrParser;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Property;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -101,6 +103,26 @@ class Issue13030AlterPropertyNoValueTest extends TestHelper {
         .hasMessageContaining("Default value");
 
     assertThat(property("s").getDefaultValueDefinition()).as("the default of the property").isNull();
+  }
+
+  @Test
+  void aNameWithoutAValueIsRefused() {
+    assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY P.s NAME"))
+        .isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("NAME");
+
+    assertThat(property("s")).as("the property keeps its name").isNotNull();
+  }
+
+  @Test
+  void aFlagAttributeWithoutAValueIsRendered() {
+    final Statement statement = new SQLAntlrParser(null).parse("ALTER PROPERTY P.k MANDATORY");
+    assertThat(statement.toString()).isEqualTo("ALTER PROPERTY P.k MANDATORY");
+
+    // the rendering is what EXPLAIN and PROFILE answer as the statement's text
+    final ResultSet explained = database.command("sql", "EXPLAIN ALTER PROPERTY P.k MANDATORY");
+    assertThat(explained.hasNext()).isTrue();
+    assertThat(explained.next().<String>getProperty("executionPlanAsString")).contains("ALTER PROPERTY P.k MANDATORY");
   }
 
   private Property property(final String name) {

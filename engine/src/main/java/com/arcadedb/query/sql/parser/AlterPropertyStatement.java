@@ -253,8 +253,11 @@ public class AlterPropertyStatement extends DDLStatement {
     } else {
       builder.append(" ");
       settingName.toString(params, builder);
-      builder.append(" ");
-      settingValue.toString(params, builder);
+      // a flag named without a value (`MANDATORY`) has none to render (#13030)
+      if (settingValue != null) {
+        builder.append(" ");
+        settingValue.toString(params, builder);
+      }
     }
   }
 
