@@ -320,7 +320,7 @@ class BoltErrorClassificationTest {
     final Throwable e = new TimeoutException("Query exceeded the configured timeout");
     assertThat(BoltNetworkExecutor.classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR))
         .isEqualTo(BoltErrorCodes.TRANSACTION_TIMED_OUT_ERROR);
-    assertThat(BoltErrorCodes.TRANSACTION_TIMED_OUT_ERROR).isEqualTo("Neo.ClientError.Transaction.TransactionTimedOut");
+    assertThat(BoltErrorCodes.TRANSACTION_TIMED_OUT_ERROR).isEqualTo("Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration");
   }
 
   @Test
