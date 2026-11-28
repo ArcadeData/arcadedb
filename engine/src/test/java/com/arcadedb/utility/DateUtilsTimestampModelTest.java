@@ -62,7 +62,8 @@ class DateUtilsTimestampModelTest {
   /** floor(second * unitsPerSecond + nano * unitsPerSecond / 1e9), the count of whole units since the epoch. */
   private static BigInteger reference(final long epochSecond, final int nano, final ChronoUnit precision) {
     final BigInteger units = BigInteger.valueOf(unitsPerSecond(precision));
-    return BigInteger.valueOf(epochSecond).multiply(units).add(BigInteger.valueOf(nano).multiply(units).divide(BigInteger.valueOf(1_000_000_000L)));
+    final BigInteger fraction = BigInteger.valueOf(nano).multiply(units).divide(BigInteger.valueOf(1_000_000_000L));
+    return BigInteger.valueOf(epochSecond).multiply(units).add(fraction);
   }
 
   private static boolean fits(final BigInteger value) {
@@ -164,6 +165,29 @@ class DateUtilsTimestampModelTest {
   }
 
   @Test
+  void aConversionToAMillisecondClassRefusesAnInstantPastTheMillisecondRangeInsteadOfSaturatingIt() {
+    // the saturating count orders such an instant right in a comparison, but as a converted value it is another instant
+    final Instant beyondMillis = Instant.parse("+400000000-01-01T00:00:00Z");
+    final Instant beforeMillis = Instant.parse("-400000000-01-01T00:00:00Z");
+    final List<Object> outOfRange = List.of(beyondMillis, beforeMillis, beyondMillis.atZone(ZoneOffset.UTC),
+        beforeMillis.atOffset(ZoneOffset.UTC), LocalDateTime.ofInstant(beyondMillis, ZoneOffset.UTC),
+        LocalDateTime.ofInstant(beforeMillis, ZoneOffset.UTC));
+    for (final Object value : outOfRange)
+      for (final Class<?> target : new Class<?>[] { Date.class, Calendar.class, LocalDate.class })
+        assertThatThrownBy(() -> DateUtils.getDate(value, target)).as(value + " to " + target.getSimpleName())
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("outside the range");
+
+    // the last millisecond of each end of the range is still converted exactly
+    final Instant lastMillis = Instant.ofEpochMilli(Long.MAX_VALUE);
+    final Instant firstMillis = Instant.ofEpochMilli(Long.MIN_VALUE);
+    assertThat(((Date) DateUtils.getDate(lastMillis, Date.class)).getTime()).isEqualTo(Long.MAX_VALUE);
+    assertThat(((Date) DateUtils.getDate(firstMillis.atZone(ZoneOffset.UTC), Date.class)).getTime()).isEqualTo(Long.MIN_VALUE);
+    assertThat(((Calendar) DateUtils.getDate(firstMillis.atOffset(ZoneOffset.UTC), Calendar.class)).getTimeInMillis())
+        .isEqualTo(Long.MIN_VALUE);
+    assertThat(((Date) DateUtils.getDate(Instant.ofEpochMilli(-1_500L), Date.class)).getTime()).isEqualTo(-1_500L);
+  }
+
+  @Test
   void aLocalDateIsItsMidnightAtUtcInEveryPrecision() {
     final long[] days = { 0L, 1L, -1L, 19_000L, -719_528L, 106_751L, 106_752L, -106_751L, -106_752L, 106_751_991L, 365_241_780_471L,
         -365_243_219_162L };
@@ -193,7 +217,8 @@ class DateUtilsTimestampModelTest {
       calendar.setTimeInMillis(ms);
       for (final Object value : new Object[] { date, calendar })
         for (final ChronoUnit precision : PRECISIONS) {
-          final BigInteger exact = BigInteger.valueOf(ms).multiply(BigInteger.valueOf(unitsPerSecond(precision))).divide(BigInteger.valueOf(1_000L));
+          final BigInteger exact = BigInteger.valueOf(ms).multiply(BigInteger.valueOf(unitsPerSecond(precision)))
+              .divide(BigInteger.valueOf(1_000L));
           final String what = value.getClass().getSimpleName() + " " + ms + " at " + precision;
           if (fits(exact))
             assertThat(DateUtils.dateTimeToTimestampExact(null, value, precision)).as(what).isEqualTo(exact.longValueExact());

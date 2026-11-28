@@ -1468,7 +1468,9 @@ public class DateUtils {
         Math.multiplyExact(localDate.toEpochDay(), DateUtils.MS_IN_A_DAY);
     }
 
-    final long timestamp = DateUtils.dateTimeToTimestamp(date, ChronoUnit.MILLIS);
+    // The exact conversion, not the saturating one a comparison uses: an instant past the millisecond range saturated to
+    // Long.MAX_VALUE/MIN_VALUE is a different instant, so it is refused here as the LocalDate above is (issue #13040)
+    final long timestamp = DateUtils.dateTimeToTimestampExact(null, date, ChronoUnit.MILLIS);
 
     if (dateImplementation.equals(Date.class))
       return new Date(timestamp);
