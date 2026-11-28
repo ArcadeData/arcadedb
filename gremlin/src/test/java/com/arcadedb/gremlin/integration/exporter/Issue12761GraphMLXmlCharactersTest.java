@@ -64,6 +64,12 @@ class Issue12761GraphMLXmlCharactersTest {
   /** Property names an attribute value cannot carry as they are. */
   private static final String[] NAMES = { "k\u0001ctl", "k\ttab", "k\nnl", "k\rcr", "k\uFFFEbad", "k\"quote", "k<lt>&amp" };
 
+  /** A plain property name that is spelled as the stand-in key ids the writer makes up. */
+  private static final String STAND_IN_LOOKALIKE = "arcadedb-key-0";
+
+  /** A type name XML cannot carry: the label of a vertex is written as a text too. */
+  private static final String LABEL = "L\u0001abel";
+
   @BeforeEach
   @AfterEach
   void clean() {
@@ -91,9 +97,11 @@ class Issue12761GraphMLXmlCharactersTest {
         final MutableVertex named = source.newVertex("V").set("id", 100);
         for (int i = 0; i < NAMES.length; i++)
           named.set(NAMES[i], "value" + i);
+        // A NAME BOTH ELEMENTS USE, WHOSE KEY ID IS THE FIRST STAND-IN A NAME AN ATTRIBUTE CANNOT CARRY WOULD TAKE
+        named.set(STAND_IN_LOOKALIKE, "plain");
         named.save();
         final MutableVertex other = source.newVertex("V").set("id", 101).save();
-        named.newEdge("E", other, NAMES[0], "edge\u0001value", "cr", "a\rb").save();
+        named.newEdge("E", other, NAMES[0], "edge\u0001value", "cr", "a\rb", STAND_IN_LOOKALIKE, "edgeplain").save();
 
         // A LIST AND A MAP ARE JSON TEXT: THEIR STRINGS AND KEYS CARRY THE SAME CHARACTERS
         final Map<String, Object> map = new LinkedHashMap<>();
@@ -114,13 +122,15 @@ class Issue12761GraphMLXmlCharactersTest {
         final Document named = vertex(target, 100);
         for (int i = 0; i < NAMES.length; i++)
           assertThat((Object) named.get(NAMES[i])).as(format + " property " + i).isEqualTo("value" + i);
+        assertThat((Object) named.get(STAND_IN_LOOKALIKE)).as(format + " stand-in lookalike").isEqualTo("plain");
         assertThat(named.getPropertyNames()).as(format + " property names").containsExactlyInAnyOrder(
-            concat("id", NAMES));
+            concat(STAND_IN_LOOKALIKE, concat("id", NAMES)));
 
         try (final ResultSet rs = target.query("sql", "SELECT FROM E")) {
           final Document edge = rs.next().getElement().get();
           assertThat((Object) edge.get(NAMES[0])).isEqualTo("edge\u0001value");
           assertThat((Object) edge.get("cr")).isEqualTo("a\rb");
+          assertThat((Object) edge.get(STAND_IN_LOOKALIKE)).isEqualTo("edgeplain");
         }
 
         final Document container = vertex(target, 102);
@@ -129,6 +139,25 @@ class Issue12761GraphMLXmlCharactersTest {
         expectedMap.put("k\u0001", "v\uFFFE");
         expectedMap.put("plain", "cr\r");
         assertThat((Object) container.get("map")).as(format + " map").isEqualTo(expectedMap);
+      }
+    }
+  }
+
+  /** A label is a text of the file as any value is: one XML cannot carry has to come back as the type it names. */
+  @Test
+  void aLabelXmlCannotCarryComesBackExact() throws Exception {
+    final String file = "issue12761.graphml.tgz";
+
+    try (final Database source = new DatabaseFactory(SOURCE_PATH).create()) {
+      source.getSchema().createVertexType(LABEL);
+      source.transaction(() -> source.newVertex(LABEL).set("id", 1).save());
+      source.command("sql", "EXPORT DATABASE file://" + file + " WITH overwrite = true, format = 'graphml'");
+
+      try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+        target.command("sql", "IMPORT DATABASE file://" + new File("exports/" + file).getAbsolutePath());
+
+        assertThat(target.getSchema().existsType(LABEL)).isTrue();
+        assertThat(target.countType(LABEL, true)).isEqualTo(1);
       }
     }
   }

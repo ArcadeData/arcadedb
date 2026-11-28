@@ -126,7 +126,8 @@ public class ArcadeGraphMLReader implements GraphReader {
             if (key == null)
               break;
             if ((inVertex && GraphMLConstants.LABEL_V.equals(key.name())) || (inEdge && GraphMLConstants.LABEL_E.equals(key.name())))
-              label = text;
+              // A LABEL IS WRITTEN AS ANY OTHER TEXT: ONE XML COULD NOT CARRY COMES AS A JSON STRING LITERAL TOO
+              label = ArcadeGraphMLWriter.JSON_STRING.equals(typeAttribute) ? jsonString(text) : text;
             else
               properties.put(key.name(), value(database, text, key.type(), typeAttribute));
           }

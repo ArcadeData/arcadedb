@@ -19,6 +19,8 @@
 package com.arcadedb.gremlin.io.graphml;
 
 import com.arcadedb.integration.misc.ValueTypeHints;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import org.apache.tinkerpop.gremlin.structure.Direction;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Element;
@@ -192,10 +194,13 @@ public class ArcadeGraphMLWriter implements GraphWriter {
     int standIns = 0;
     for (final String name : keys.keySet()) {
       if (!isSafeAttributeValue(name)) {
+        String base;
         String standIn;
         do {
-          standIn = STAND_IN_KEY_ID + standIns++ + suffix;
-        } while (keys.containsKey(standIn) || otherKeys.containsKey(standIn));
+          base = STAND_IN_KEY_ID + standIns++;
+          standIn = base + suffix;
+          // NOT A NAME OF EITHER ELEMENT, AND NOT THE ID A NAME BOTH ELEMENTS USE GETS FROM THE SAME SUFFIX
+        } while (keys.containsKey(standIn) || otherKeys.containsKey(standIn) || keys.containsKey(base));
         ids.put(name, standIn);
       } else
         ids.put(name, otherKeys.containsKey(name) || name.equals(GraphMLConstants.LABEL_V) || name.equals(GraphMLConstants.LABEL_E) ?
@@ -233,7 +238,7 @@ public class ArcadeGraphMLWriter implements GraphWriter {
     writer.writeEndElement();
   }
 
-  private static void writeData(final XMLStreamWriter writer, final String keyId, final Object value, final String keyType)
+  static void writeData(final XMLStreamWriter writer, final String keyId, final Object value, final String keyType)
       throws XMLStreamException {
     if (value == null)
       return;
@@ -253,10 +258,24 @@ public class ArcadeGraphMLWriter implements GraphWriter {
     } else {
       final ValueTypeHints.Encoded encoded = ValueTypeHints.encode(value, true);
       final String typeAttribute = typeAttribute(value, encoded.hint());
-      if (typeAttribute != null)
-        writer.writeAttribute(ARCADEDB_PREFIX, ARCADEDB_NAMESPACE, TYPE_ATTRIBUTE, escapeInJson(typeAttribute));
-      // A LIST OR MAP IS JSON TEXT, WHICH SPELLS A CHARACTER XML CANNOT CARRY AS AN ESCAPE
-      writeText(writer, escapeInJson(encoded.json() instanceof String text ? text : String.valueOf(encoded.json())));
+      final Object json = encoded.json();
+      if (json instanceof JSONArray || json instanceof JSONObject) {
+        if (typeAttribute != null)
+          writer.writeAttribute(ARCADEDB_PREFIX, ARCADEDB_NAMESPACE, TYPE_ATTRIBUTE, escapeInJson(typeAttribute));
+        // A LIST OR MAP IS JSON TEXT, WHICH SPELLS A CHARACTER XML CANNOT CARRY AS AN ESCAPE
+        writeText(writer, escapeInJson(json.toString()));
+      } else {
+        // NOT JSON: THE READER TAKES THIS TEXT AS IT IS, SO AN ESCAPE IN IT WOULD COME BACK AS THE SIX CHARACTERS OF THE ESCAPE
+        final String text = String.valueOf(json);
+        if (typeAttribute != null) {
+          writer.writeAttribute(ARCADEDB_PREFIX, ARCADEDB_NAMESPACE, TYPE_ATTRIBUTE, typeAttribute);
+          writeText(writer, text);
+        } else if (hasCharacterXmlCannotCarry(text)) {
+          writer.writeAttribute(ARCADEDB_PREFIX, ARCADEDB_NAMESPACE, TYPE_ATTRIBUTE, JSON_STRING);
+          writeText(writer, jsonLiteral(text));
+        } else
+          writeText(writer, text);
+      }
     }
     writer.writeEndElement();
   }
