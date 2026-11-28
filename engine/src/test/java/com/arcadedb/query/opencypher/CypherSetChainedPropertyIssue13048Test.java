@@ -20,8 +20,10 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -36,6 +38,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * write instead of the node (silently dropped: no error, no change), and {@code SET n.a.b = 1} created a property named
  * {@code a.b}. The last accessor is the property written; the ones before it name the record, as in
  * {@code SET (m.n).q = 7}.
+ * <p>
+ * {@code REMOVE} joined the accessors the same way, so {@code REMOVE m.n.q} looked for a property {@code n.q} on
+ * {@code m} and removed nothing: it reads its target as SET does.
  */
 class CypherSetChainedPropertyIssue13048Test extends TestHelper {
 
@@ -159,5 +164,107 @@ class CypherSetChainedPropertyIssue13048Test extends TestHelper {
     run("MATCH (n:T {id: 1}) WITH {node: n} AS m SET (m.node).q = 3");
 
     assertThat(nodeProperty(1, "q")).isEqualTo(3L);
+  }
+
+  @Test
+  void removeReachesANodeHeldInAMap() {
+    run("MATCH (n:T) SET n.q = 7");
+    run("MATCH (n:T {id: 1}) WITH {node: n} AS m REMOVE m.node.q");
+
+    assertThat(nodeProperty(1, "q")).isNull();
+    assertThat(nodeProperty(2, "q")).isEqualTo(7L);
+  }
+
+  @Test
+  void removeReachesANodeNestedTwoMapsDeepAndTheRowReadsItGone() {
+    run("MATCH (n:T {id: 1}) SET n.q = 7");
+    final Object[] read = new Object[] { "unread", "unread" };
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher",
+          "MATCH (n:T {id: 1}) WITH n, {a: {b: n}} AS m REMOVE m.a.b.q RETURN m.a.b.q AS q, n.q AS nq")) {
+        final Result row = rs.next();
+        read[0] = row.getProperty("q");
+        read[1] = row.getProperty("nq");
+      }
+    });
+    assertThat(read).containsExactly(null, null);
+    assertThat(nodeProperty(1, "q")).isNull();
+  }
+
+  @Test
+  void removeReachesARelationshipHeldInAMap() {
+    run("MATCH (a:T {id: 1}), (b:T {id: 2}) CREATE (a)-[:R {w: 1, keep: 2}]->(b)");
+    run("MATCH ()-[r:R]->() WITH {rel: r} AS m REMOVE m.rel.w");
+
+    final Result row = single("MATCH ()-[r:R]->() RETURN r.w AS w, r.keep AS keep");
+    assertThat(row.<Object>getProperty("w")).isNull();
+    assertThat(row.<Number>getProperty("keep").longValue()).isEqualTo(2L);
+  }
+
+  @Test
+  void removeWithANullTargetIsSkipped() {
+    run("MATCH (n:T) SET n.q = 7");
+    run("OPTIONAL MATCH (n:T {id: 99}) WITH {node: n} AS m REMOVE m.node.q");
+
+    assertThat(nodeProperty(1, "q")).isEqualTo(7L);
+    assertThat(nodeProperty(2, "q")).isEqualTo(7L);
+  }
+
+  @Test
+  void removeWithAMapTargetIsRefusedAndNothingIsRemoved() {
+    run("MATCH (n:T {id: 1}) SET n.p = 1");
+
+    assertThatThrownBy(() -> run("MATCH (n:T {id: 1}) WITH n, {inner: {a: 1}} AS m REMOVE n.p, m.inner.q"))
+        .isInstanceOf(TypeMismatchException.class).hasMessageContaining("Node or Relationship");
+    assertThat(nodeProperty(1, "p")).as("the clause is refused before any item is removed").isEqualTo(1L);
+  }
+
+  @Test
+  void removeThroughANodePropertyThatIsNotARecordIsRefusedAndLeavesADottedPropertyAlone() {
+    run("MATCH (n:T {id: 1}) SET n.a = 5, n.`a.b` = 1");
+
+    assertThatThrownBy(() -> run("MATCH (n:T {id: 1}) REMOVE n.a.b")).isInstanceOf(TypeMismatchException.class);
+    assertThat(nodeProperty(1, "a.b")).isEqualTo(1L);
+    assertThat(nodeProperty(1, "a")).isEqualTo(5L);
+  }
+
+  @Test
+  void removeThroughAnAbsentPropertyIsSkippedAndLeavesADottedPropertyAlone() {
+    run("MATCH (n:T {id: 1}) SET n.`absent.b` = 1");
+    run("MATCH (n:T {id: 1}) REMOVE n.absent.b");
+
+    assertThat(nodeProperty(1, "absent.b")).isEqualTo(1L);
+  }
+
+  @Test
+  void removeOfABacktickedNameWithADotIsStillOneProperty() {
+    run("MATCH (n:T {id: 1}) SET n.`a.b` = 1");
+    run("MATCH (n:T {id: 1}) REMOVE n.`a.b`");
+
+    final List<Object> keys = single("MATCH (n:T {id: 1}) RETURN keys(n) AS k").getProperty("k");
+    assertThat(keys).doesNotContain("a.b");
+  }
+
+  @Test
+  void setThenRemoveOnAnEmbeddedDocumentWriteTheSameField() {
+    database.transaction(() -> {
+      database.getSchema().createDocumentType("Address").createProperty("city", Type.STRING);
+      database.getSchema().createVertexType("Person").createProperty("home", Type.EMBEDDED, "Address");
+      final MutableVertex person = database.newVertex("Person").set("name", "Cy");
+      person.newEmbeddedDocument("Address", "home").set("city", "Delft").set("zip", "2611");
+      person.save();
+    });
+
+    run("MATCH (p:Person) SET p.home.city = 'Gouda'");
+
+    Result row = single("MATCH (p:Person) RETURN p.home.city AS city, keys(p) AS k");
+    assertThat(row.<String>getProperty("city")).isEqualTo("Gouda");
+    assertThat(row.<List<Object>>getProperty("k")).doesNotContain("home.city");
+
+    run("MATCH (p:Person) REMOVE p.home.city");
+
+    row = single("MATCH (p:Person) RETURN p.home.city AS city, p.home.zip AS zip");
+    assertThat(row.<Object>getProperty("city")).as("the field SET wrote is the field REMOVE removes").isNull();
+    assertThat(row.<String>getProperty("zip")).isEqualTo("2611");
   }
 }

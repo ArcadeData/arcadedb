@@ -530,7 +530,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         // Check if the base expression is a simple variable or a complex expression (e.g., CASE)
         final Cypher25Parser.Expression1Context baseExpr1 = propExprCtx.expression1();
         if (accessors.size() > 1) {
-          items.add(new SetClause.SetItem(chainedSetTarget(baseExpr1, accessors), propertyName, valueExpr));
+          items.add(new SetClause.SetItem(chainedTarget(baseExpr1, accessors), propertyName, valueExpr));
         } else if (baseExpr1.variable() != null) {
           // Simple variable: SET n.prop = value
           items.add(new SetClause.SetItem(baseExpr1.variable().getText(), propertyName, valueExpr));
@@ -590,10 +590,11 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
   }
 
   /**
-   * The record a chained SET target names: the base, read through every accessor but the last ({@code m.n} for
-   * {@code SET m.n.q = v}), built as the expression parser builds the same read (issue #13048).
+   * The record a chained SET or REMOVE target names: the base, read through every accessor but the last ({@code m.n}
+   * for {@code SET m.n.q = v} and for {@code REMOVE m.n.q}), built as the expression parser builds the same read
+   * (issue #13048).
    */
-  private Expression chainedSetTarget(final Cypher25Parser.Expression1Context baseExpr1,
+  private Expression chainedTarget(final Cypher25Parser.Expression1Context baseExpr1,
       final List<Cypher25Parser.PropertyContext> accessors) {
     Expression target;
     if (baseExpr1.variable() != null)
@@ -672,20 +673,19 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         // the source text on its first '.' named a variable "(head(ns))" for REMOVE (head(ns)).s, which no row binds, so
         // the clause silently did nothing (issue #11754)
         final Cypher25Parser.PropertyExpressionContext propExprCtx = propCtx.propertyExpression();
-        final StringBuilder propertyName = new StringBuilder();
-        for (final Cypher25Parser.PropertyContext prop : propExprCtx.property()) {
-          if (!propertyName.isEmpty())
-            propertyName.append('.');
-          propertyName.append(stripBackticks(prop.propertyKeyName().getText()));
-        }
+        // The last accessor is the property removed. Any accessor before it reads the record to remove it from, as it
+        // does for SET: joined into one name, REMOVE m.n.q looked for a property "n.q" on m and removed nothing, and
+        // REMOVE p.home.city left the field SET p.home.city had written in the embedded document (issue #13048)
+        final List<Cypher25Parser.PropertyContext> accessors = propExprCtx.property();
+        final String propertyName = stripBackticks(accessors.getLast().propertyKeyName().getText());
         final Cypher25Parser.Expression1Context baseExpr1 = propExprCtx.expression1();
-        final Expression target = removeTarget(baseExpr1);
+        final Expression target = accessors.size() > 1 ? chainedTarget(baseExpr1, accessors) : removeTarget(baseExpr1);
         if (target == null)
-          items.add(new RemoveClause.RemoveItem(stripBackticks(baseExpr1.variable().getText()), propertyName.toString()));
+          items.add(new RemoveClause.RemoveItem(stripBackticks(baseExpr1.variable().getText()), propertyName));
         else if (target instanceof VariableExpression variable)
-          items.add(new RemoveClause.RemoveItem(variable.getVariableName(), propertyName.toString()));
+          items.add(new RemoveClause.RemoveItem(variable.getVariableName(), propertyName));
         else
-          items.add(new RemoveClause.RemoveItem(null, target, propertyName.toString(), null));
+          items.add(new RemoveClause.RemoveItem(null, target, propertyName, null));
       } else if (itemCtx instanceof Cypher25Parser.RemoveDynamicPropContext dynCtx) {
         // REMOVE n[keyExpr] — dynamic property removal (issue #5141), or REMOVE (expr)[keyExpr] (issue #11754)
         final Cypher25Parser.DynamicPropertyExpressionContext dynPropExpr = dynCtx.dynamicPropertyExpression();
