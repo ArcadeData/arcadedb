@@ -1000,8 +1000,8 @@ public enum GlobalConfiguration {
       row whose own iteration did not write a node another row wrote reads the written value. A FOREACH that ends the \
       query always streams. The cost is that the FOREACH input rows are held in memory until the last write is applied. \
       Set to false to restore the streaming, batch-at-a-time behaviour for a bulk query whose input does not fit in \
-      memory, at the price of the following clauses observing a partially applied FOREACH. Read when the execution plan is built, so a change takes effect for statements planned afterwards \
-      (see arcadedb.opencypher.planCache).""",
+      memory, at the price of the following clauses observing a partially applied FOREACH. Read when the execution plan \
+      is built, so a change takes effect for statements planned afterwards (see arcadedb.opencypher.planCache).""",
       Boolean.class, true),
 
   OPENCYPHER_LOAD_CSV_ALLOW_FILE_URLS("arcadedb.opencypher.loadCsv.allowFileUrls", SCOPE.DATABASE,

@@ -84,33 +84,6 @@ final class GraphReadAnalysis {
   }
 
   /**
-   * Attempts to optimize a linear chain MATCH with {@code RETURN count(*)} into a
-   * CSR count-push-down step that avoids materializing intermediate rows.
-   * <p>
-   * Detects pattern:
-   * <pre>
-   *   MATCH (a:A)-[:T1]->(b:B)-[:T2]->(c:C) ... RETURN count(*) AS alias
-   * </pre>
-   * <p>
-   * Requirements:
-   * <ul>
-   *   <li>Exactly one non-optional MATCH clause with exactly one path pattern</li>
-   *   <li>No WHERE clause (neither MATCH-level nor statement-level)</li>
-   *   <li>RETURN has exactly one item: count(*)</li>
-   *   <li>At least one relationship in the path (otherwise use TypeCountStep)</li>
-   *   <li>All relationships are fixed-length and anonymous (no edge variables)</li>
-   *   <li>No path variable</li>
-   *   <li>No other clauses (WITH, CREATE, etc.)</li>
-   * </ul>
-   *
-   * @return optimized CountChainPathsStep if pattern matches, null otherwise
-   */
-  /**
-   * Checks if the clause at the given index in the clause list is followed by a RETURN clause
-   * that contains only count(*) aggregations (no property access needed from procedure results).
-   * Used to enable the count-only fast path in CallStep.
-   */
-  /**
    * Tells whether the body of a {@code CALL { }} subquery reads the graph, on the terms of {@link #clausesReadGraph}: a MATCH,
    * a MERGE, a procedure call, a nested subquery, or an expression that goes back to the graph, in any branch of a UNION. A body
    * that kept no clause order cannot be inspected and counts as a read (issue #13653).
