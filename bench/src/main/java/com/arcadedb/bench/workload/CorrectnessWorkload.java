@@ -469,6 +469,8 @@ public class CorrectnessWorkload implements Workload {
     try (final RemoteDatabase db = RemoteClients.open(ctx.server(), DATABASE)) {
       try (final ResultSet rs = db.command("sql",
           "DELETE FROM " + ITEM_TYPE + " WHERE id >= " + low + " AND id < " + (low + deleted))) {
+        if (!rs.hasNext())
+          throw new IllegalStateException("the server answered no row for the DELETE of " + deleted + " rows");
         checkCount("deleted rows", deleted, ((Number) rs.next().getProperty("count")).longValue());
       }
       low += deleted;
@@ -537,6 +539,8 @@ public class CorrectnessWorkload implements Workload {
     }
     sql.append(']');
     try (final ResultSet rs = db.command("sql", sql.toString())) {
+      if (!rs.hasNext())
+        throw new IllegalStateException("the server answered no row for the DELETE of " + count + " " + type + " rows");
       checkCount("deleted " + type + " rows", count, ((Number) rs.next().getProperty("count")).longValue());
     }
   }
