@@ -180,7 +180,8 @@ public final class CypherSchemaCommands {
 
     final Set<String> claimedIndexes = new HashSet<>();
     final Set<String> claimedExistence = new HashSet<>();
-    final Set<String> claimedTypes = new HashSet<>();
+    // what an index declared for itself is part of that index, not a type constraint of its own (#13725)
+    final Set<String> claimedTypes = new HashSet<>(CypherConstraintRegistry.declaredByIndexes(type));
 
     for (final CypherConstraintRegistry.Entry entry : CypherConstraintRegistry.entries(type)) {
       final ConstraintKind kind = entry.kind();
@@ -343,7 +344,8 @@ public final class CypherSchemaCommands {
         continue;
 
       final Set<String> claimedExistence = new HashSet<>();
-      final Set<String> claimedTypes = new HashSet<>();
+      // what an index declared for itself is part of that index, not a type constraint (#13725)
+      final Set<String> claimedTypes = new HashSet<>(CypherConstraintRegistry.declaredByIndexes(type));
       for (final CypherConstraintRegistry.Entry entry : CypherConstraintRegistry.entries(type)) {
         if (entry.kind() == ConstraintKind.NOT_NULL || entry.kind() == ConstraintKind.KEY)
           claimedExistence.addAll(entry.properties());

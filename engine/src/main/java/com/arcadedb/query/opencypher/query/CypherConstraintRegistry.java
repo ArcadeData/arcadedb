@@ -34,8 +34,10 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.logging.Level;
 
@@ -67,6 +69,8 @@ import java.util.logging.Level;
  */
 final class CypherConstraintRegistry {
   static final String KEY_PREFIX = "cypher.constraint.";
+  /** The custom value of a type that records the properties an index declared for itself: {@code <prefix><index name>} (#13725). */
+  static final String INDEX_DECLARED_PREFIX = "cypher.index.declared.";
   // One monitor per open database, held only by the constraint statements themselves: never the schema's own monitor, which
   // the schema takes internally while it changes files. Weakly keyed by the database instance, so a database closed or
   // dropped takes its monitor with it
@@ -279,6 +283,62 @@ final class CypherConstraintRegistry {
           return key.substring(KEY_PREFIX.length());
       }
     return null;
+  }
+
+  /**
+   * Records that an index created the declarations of these properties for itself: a vector index reads its property as an
+   * {@code ARRAY_OF_FLOATS}, so a Cypher {@code CREATE VECTOR INDEX} declares an undeclared one (#10678). The declaration is part
+   * of the index, as a declaration a constraint makes for itself is part of that constraint (the {@code declared} of its entry):
+   * {@code SHOW CONSTRAINTS} does not list it as a type constraint of its own, and dropping the index undoes it (issue #13725).
+   * Stored as a custom value of the indexed type, which persists with the schema and replicates with it.
+   */
+  static void recordIndexDeclaration(final DocumentType type, final String indexName, final List<String> declared) {
+    type.setCustomValue(INDEX_DECLARED_PREFIX + indexName, new JSONArray(declared).toString());
+  }
+
+  /** The properties of the type declared by an index that still exists: what is part of that index, not a constraint. */
+  static Set<String> declaredByIndexes(final DocumentType type) {
+    final Set<String> declared = new HashSet<>();
+    for (final String key : type.getCustomKeys())
+      if (key.startsWith(INDEX_DECLARED_PREFIX) && type.getSchema().existsIndex(key.substring(INDEX_DECLARED_PREFIX.length())))
+        declared.addAll(indexDeclared(type, key));
+    return declared;
+  }
+
+  /** Forgets what the index declared, without touching the declarations: the statement that made them is taking them back itself. */
+  static void forgetIndexDeclaration(final DocumentType type, final String indexName) {
+    type.setCustomValue(INDEX_DECLARED_PREFIX + indexName, null);
+  }
+
+  /**
+   * Undoes what a dropped index declared for itself: the declarations are removed unless something else needs them, which is a
+   * constraint over the property, another index over it (the schema refuses to undeclare an indexed property), or anything the
+   * declaration carries besides its type ({@link #undeclareIfUnused}). Called after the index is gone.
+   */
+  static void releaseIndexDeclaration(final Schema schema, final String indexName) {
+    final String key = INDEX_DECLARED_PREFIX + indexName;
+    for (final DocumentType type : schema.getTypes()) {
+      if (type.getCustomValue(key) == null)
+        continue;
+      final List<String> declared = indexDeclared(type, key);
+      type.setCustomValue(key, null);
+      for (final String property : declared)
+        if (findUser(type, null, property) == null)
+          undeclareIfUnused(type, property);
+      return;
+    }
+  }
+
+  /** The properties an index-declaration entry holds; an entry this class did not write claims nothing. */
+  private static List<String> indexDeclared(final DocumentType type, final String key) {
+    final Object value = type.getCustomValue(key);
+    if (!(value instanceof String text))
+      return List.of();
+    try {
+      return toStrings(new JSONArray(text));
+    } catch (final RuntimeException e) {
+      return List.of();
+    }
   }
 
   /**

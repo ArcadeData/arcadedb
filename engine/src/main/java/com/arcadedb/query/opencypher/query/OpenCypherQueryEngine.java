@@ -1924,7 +1924,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
         }
       // the properties the statement declared for the indexes it just dropped go too, or the types keep a declaration nobody
       // asked for, which coerces every later write (issue #8999)
-      for (final BuiltIndex built : builtSoFar)
+      for (final BuiltIndex built : builtSoFar) {
+        try {
+          CypherConstraintRegistry.forgetIndexDeclaration(schema.getType(built.typeName()), built.index().getName());
+        } catch (final RuntimeException dropFailure) {
+          e.addSuppressed(dropFailure);
+        }
         for (final String declared : built.declared())
           try {
             final DocumentType type = schema.getType(built.typeName());
@@ -1933,6 +1938,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
           } catch (final RuntimeException dropFailure) {
             e.addSuppressed(dropFailure);
           }
+      }
       throw e;
     }
 
@@ -2032,6 +2038,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       for (final Index bucketIndex : created.getIndexesOnBuckets())
         if (bucketIndex instanceof LSMVectorIndex vectorIndex)
           vectorIndex.buildVectorGraphNow();
+
+    // The declaration made for the index is the index's: SHOW CONSTRAINTS does not list it, DROP INDEX takes it back (#13725)
+    if (!declaredHere.isEmpty())
+      CypherConstraintRegistry.recordIndexDeclaration(type, created.getName(), declaredHere);
 
     return new BuiltIndex(created, existedBefore, typeName, declaredHere);
   }
@@ -2260,6 +2270,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (logical != null) {
       // the indexes the statement built go with the name; one that was there before it stays
       MultiTypeIndexes.drop(schema, logical);
+      for (final String owned : logical.owned())
+        CypherConstraintRegistry.releaseIndexDeclaration(schema, owned);
       stats.incIndexesRemoved();
       return;
     }
@@ -2277,6 +2289,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // the bucket index of a type index goes with the type index, never alone (#11303)
     TypeIndex.requireNotABucketIndex(schema, indexName);
     schema.dropIndex(indexName);
+    // a declaration the index made for itself goes with it (issue #13725)
+    CypherConstraintRegistry.releaseIndexDeclaration(schema, indexName);
     stats.incIndexesRemoved();
   }
 
