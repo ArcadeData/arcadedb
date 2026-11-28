@@ -184,7 +184,7 @@ public class ArithmeticExpression implements Expression {
       final String refusedType = notConcatenableTypeName(leftValue instanceof String ? rightValue : leftValue);
       if (refusedType != null)
         throw new TypeMismatchException("Type mismatch: expected Float, Integer, String or List<T> but was " + refusedType);
-      return leftValue.toString() + rightValue.toString();
+      return concatenationText(leftValue) + concatenationText(rightValue);
     }
 
     // Numeric operations. Temporal arithmetic - date/time ± duration, duration ± duration, duration * number -
@@ -273,6 +273,22 @@ public class ArithmeticExpression implements Expression {
    * relationship or path ({@code #1:0[name=Alice]}), which leaks the internal RID and the storage spelling (issue #12622).
    * A plain document is a map of properties to the language, so it is refused as a map.
    */
+  /**
+   * The text an operand of a {@code +} string concatenation contributes. A temporal prints as {@code toString()} prints it,
+   * in the Neo4j 5 text (issue #13183): its Java text drops the seconds of a whole minute ({@code 10:00}) and keeps the
+   * trailing zeros of a fraction ({@code .500}). A native temporal (a parameter, a stored property) prints as the Cypher
+   * temporal it stands for, as {@code toString()} does.
+   */
+  private static String concatenationText(final Object operand) {
+    if (operand instanceof String text)
+      return text;
+    if (operand instanceof CypherTemporalValue temporal)
+      return TemporalUtil.toCypherString(temporal);
+    if (TemporalUtil.isNativeTemporal(operand) && TemporalUtil.fromCoreJavaType(operand) instanceof CypherTemporalValue temporal)
+      return TemporalUtil.toCypherString(temporal);
+    return operand.toString();
+  }
+
   private static String notConcatenableTypeName(final Object operand) {
     if (operand instanceof Vertex)
       return "Node";
