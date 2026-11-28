@@ -142,6 +142,8 @@ class Issue13603IndexedLastNodeAnchorTest {
     // the indexed node is bound already: nothing to seek
     assertThat(profile("UNWIND ['tag5'] AS v MATCH (t:Tag {name: v}) MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t) RETURN count(*)"))
         .doesNotContain("MATCH NODE (p:Person");
+    // an unlabelled first node keeps the rule of issue #12149 (only a UNIQUE key is sought first)
+    assertThat(profile("UNWIND ['tag5'] AS v MATCH (m)-[:HAS_TAG]->(t:Tag {name: v}) RETURN count(*)")).contains("MATCH NODE (m");
     // a label of no index is no seek
     assertThat(profile("UNWIND ['tag5'] AS v MATCH (m:Message)-[:HAS_CREATOR]->(p:Person {id: v}) RETURN count(*)"))
         .contains("MATCH NODE (m:Message");

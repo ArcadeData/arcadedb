@@ -1070,8 +1070,8 @@ final class MatchStepBuilder {
 
   /**
    * Whether a chain of fixed-length hops is planned back to front because its last node is one an index seek answers (issue
-   * #13603): the first node is new to the row and nothing narrows it, so the written order scans every vertex of its labels (or
-   * every vertex) and expands each of them, repeated for every input row, to find the few that reach the node the last node's
+   * #13603): the first node is new to the row, carries labels and nothing else narrows it, so the written order scans every vertex of its
+   * labels and expands each of them, repeated for every input row, to find the few that reach the node the last node's
    * index pins. Read from that node the same chain is one seek and a walk of its relationships. This is the anchor a single
    * {@code MATCH} gets from the optimizer when the value is a literal or a parameter, and an indexed seek is always preferred
    * there over an unfiltered scan; here the value may be a variable an earlier clause bound ({@code UNWIND}, {@code WITH}, the
@@ -1080,7 +1080,7 @@ final class MatchStepBuilder {
    * The last node must carry one label of a vertex type, and an equality on every column of an index of it (through its inline
    * map or the {@code WHERE} clause) whose values are literals, parameters or variables an earlier clause bound. The seek is
    * estimated as the optimizer estimates it (one row of a unique index, a tenth of the label's vertices otherwise), and the
-   * chain is reversed only when that is fewer than the vertices the written order starts from. Every hop is typed and of a
+   * chain is reversed only when that is fewer than the vertices of the first node's labels, which the written order starts from. Every hop is typed and of a
    * bidirectional type, so the reversed walk reads a stored incoming list. Not for an OPTIONAL MATCH, a path variable or a path
    * mode, which bind the pattern in the order written, nor for a first node that carries what only a node step checks (an
    * inline WHERE, dynamic labels, a parameter map, properties, an id or a WHERE predicate of its own), nor for a variable-length
@@ -1141,9 +1141,10 @@ final class MatchStepBuilder {
     if (!seekable || !reversedChainChecksReadOnlyEarlierClauses(pathPattern, boundVariables, matchVariables))
       return false;
 
-    // the written order scans the vertices of the first node's labels, or every vertex when it has none
+    // An unlabelled first node is the case of issue #12149, which seeks only a key a UNIQUE index pins: a seek of any other key may
+    // read more vertices than the written order's scan of the labels it narrows
     if (!first.hasLabels())
-      return true;
+      return false;
     final long seekRows;
     final long scanRows;
     try {
