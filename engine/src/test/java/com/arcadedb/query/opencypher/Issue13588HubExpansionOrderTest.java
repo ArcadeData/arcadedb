@@ -86,6 +86,17 @@ class Issue13588HubExpansionOrderTest {
   }
 
   @Test
+  void thePathBetweenTheEndsIsFollowedWhenTheHubIsAboveTheMeanDegreeOfItsLabelOnly() {
+    // 95 tags nobody is interested in: the mean degree of a tag (4 edges per tag) falls under the degree of a person in KNOWS (10),
+    // while the tag the query pins is still the hub of 100 persons (LDBC BI 18 at SF1: 14.8 interests per tag on average, 370 for
+    // the tags the parameters name). A degree taken from the label alone prices the second hop out of the hub under the path
+    // between the ends, so the path is followed first because of the shape of the pattern, not of the statistics
+    database.transaction(() -> database.command("opencypher", "UNWIND range(5, 99) AS i CREATE (:Tag {id: i, name: 'tag' + toString(i)})"));
+    final String plan = profile(QUERY);
+    assertThat(plan).as(plan).contains("ExpandInto(p2)-[:HAS_INTEREST]->(t)").doesNotContain("ExpandInto(m)-[:KNOWS]-(p2)");
+  }
+
+  @Test
   void theCountIsThatOfTheDefinition() {
     // the persons a person m knows, each way, who are interested in tag0: c(m); a path is an ordered pair of two of them
     // (they are two different relationships, so two different persons on a ring with no pair joined twice)

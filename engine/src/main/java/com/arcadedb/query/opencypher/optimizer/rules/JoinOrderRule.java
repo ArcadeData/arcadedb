@@ -122,9 +122,15 @@ public class JoinOrderRule implements OptimizationRule {
     final Set<LogicalRelationship> remaining = new LinkedHashSet<>(relationships);
 
     // Build expansion plan greedily
+    // The bound ends the ordered hops were expanded out of: a second hop out of one of them opens another arm from that node
+    final Set<String> expandedFrom = new HashSet<>();
     while (!remaining.isEmpty()) {
       LogicalRelationship best = null;
       double lowestCost = Double.MAX_VALUE;
+      // The cheapest hop that opens a second arm from an already expanded node to a variable a later hop of the pattern
+      // reaches from the bound part as well (a cycle), taken only when no other hop is left (see opensArmOfOpenCycle)
+      LogicalRelationship bestArm = null;
+      double lowestArmCost = Double.MAX_VALUE;
 
       // Find the cheapest expansion that connects to bound variables
       for (final LogicalRelationship rel : remaining) {
@@ -139,11 +145,19 @@ public class JoinOrderRule implements OptimizationRule {
         // Estimate cost of this expansion
         final double cost = estimateExpansionCost(rel, sourceIsBound, targetIsBound, logicalPlan);
 
-        if (cost < lowestCost) {
+        if (sourceIsBound != targetIsBound && opensArmOfOpenCycle(rel, sourceIsBound, expandedFrom, bound, remaining)) {
+          if (cost < lowestArmCost) {
+            lowestArmCost = cost;
+            bestArm = rel;
+          }
+        } else if (cost < lowestCost) {
           lowestCost = cost;
           best = rel;
         }
       }
+
+      if (best == null)
+        best = bestArm;
 
       if (best == null) {
         // No connected relationships - need Cartesian product
@@ -155,12 +169,70 @@ public class JoinOrderRule implements OptimizationRule {
       ordered.add(best);
       remaining.remove(best);
 
+      final boolean sourceWasBound = bound.contains(best.getSourceVariable());
+      final boolean targetWasBound = bound.contains(best.getTargetVariable());
+      if (sourceWasBound != targetWasBound)
+        expandedFrom.add(sourceWasBound ? best.getSourceVariable() : best.getTargetVariable());
+
       // Mark newly bound variables
       bound.add(best.getSourceVariable());
       bound.add(best.getTargetVariable());
     }
 
     return ordered;
+  }
+
+  /**
+   * Whether a hop out of a bound node is the second arm opened from that node towards a cycle of the pattern.
+   * <p>
+   * The hop starts from a node an earlier hop already expanded out of and reaches a variable that the rest of the pattern also
+   * reaches from the bound part (a path of the hops left leads from that variable to a bound one). Taking it now pairs every
+   * row of the first arm with every row of this one before the path between the two ends is followed, and the path then only
+   * filters the pairs; taking the path first and closing the cycle on this hop afterwards reads this hop's relationships of one
+   * node per path, never the product of both arms (issue #13588: the interested persons of a tag against the interested persons
+   * of the same tag, in BI 18). Which node is a hub is not in the statistics - they hold the mean degree of a label, and a node a
+   * query pins can be many times the mean - so the order cannot rest on the degree alone. The hop is only deferred: when
+   * nothing else is left, it is taken like any other.
+   *
+   * @param rel          the hop, with exactly one end bound
+   * @param sourceBound  whether the bound end is the source of the hop
+   * @param expandedFrom variables the hops ordered so far were expanded out of
+   * @param bound        variables bound so far
+   * @param remaining    the hops not ordered yet, the hop itself among them
+   */
+  private static boolean opensArmOfOpenCycle(final LogicalRelationship rel, final boolean sourceBound, final Set<String> expandedFrom,
+      final Set<String> bound, final Set<LogicalRelationship> remaining) {
+    if (rel.isVariableLength())
+      return false;
+    final String boundEnd = sourceBound ? rel.getSourceVariable() : rel.getTargetVariable();
+    if (!expandedFrom.contains(boundEnd))
+      return false;
+
+    // Walk the other hops left from the far end: reaching a bound variable closes a cycle
+    final Set<String> reached = new HashSet<>();
+    final List<String> frontier = new ArrayList<>();
+    final String farEnd = sourceBound ? rel.getTargetVariable() : rel.getSourceVariable();
+    reached.add(farEnd);
+    frontier.add(farEnd);
+    for (int i = 0; i < frontier.size(); i++) {
+      final String variable = frontier.get(i);
+      for (final LogicalRelationship other : remaining) {
+        if (other == rel)
+          continue;
+        final String next;
+        if (variable.equals(other.getSourceVariable()))
+          next = other.getTargetVariable();
+        else if (variable.equals(other.getTargetVariable()))
+          next = other.getSourceVariable();
+        else
+          continue;
+        if (bound.contains(next))
+          return true;
+        if (reached.add(next))
+          frontier.add(next);
+      }
+    }
+    return false;
   }
 
   /**
