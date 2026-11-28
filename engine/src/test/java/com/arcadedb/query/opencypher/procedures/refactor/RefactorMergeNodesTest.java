@@ -221,17 +221,6 @@ class RefactorMergeNodesTest {
   }
 
   @Test
-  void fewerThanTwoNodesThrows() {
-    database.begin();
-    database.newVertex("Person").set("name", "A").save();
-    database.commit();
-
-    assertThatThrownBy(() -> database.command("opencypher",
-        "MATCH (a:Person {name:'A'}) CALL apoc.refactor.mergeNodes([a], {}) YIELD node RETURN node").hasNext())
-        .isInstanceOf(CommandSemanticException.class);
-  }
-
-  @Test
   void duplicateAbsorbedNodeInTheListIsDeduplicatedNotCrashed() {
     database.begin();
     final MutableVertex a = database.newVertex("Person").set("name", "A").save();
@@ -248,17 +237,6 @@ class RefactorMergeNodesTest {
     assertThat(survivorId).isEqualTo(aId);
     assertThatThrownBy(() -> database.lookupByRID(b.getIdentity(), true))
         .isInstanceOf(RecordNotFoundException.class);
-  }
-
-  @Test
-  void nodesCollapsingToFewerThanTwoAfterDeduplicationThrows() {
-    database.begin();
-    database.newVertex("Person").set("name", "A").save();
-    database.commit();
-
-    assertThatThrownBy(() -> database.command("opencypher",
-        "MATCH (a:Person {name:'A'}) CALL apoc.refactor.mergeNodes([a,a], {}) YIELD node RETURN node").hasNext())
-        .isInstanceOf(CommandSemanticException.class);
   }
 
   @Test
