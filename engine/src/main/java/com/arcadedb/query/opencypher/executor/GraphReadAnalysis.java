@@ -111,13 +111,34 @@ final class GraphReadAnalysis {
    * Used to enable the count-only fast path in CallStep.
    */
   /**
-   * Tells whether any clause after {@code clauseIndex} reads the graph, which makes the updating
-   * clause at {@code clauseIndex} eager with respect to that read (issue #6922).
+   * Tells whether the body of a {@code CALL { }} subquery reads the graph, on the terms of {@link #clausesReadGraph}: a MATCH,
+   * a MERGE, a procedure call, a nested subquery, or an expression that goes back to the graph, in any branch of a UNION. A body
+   * that kept no clause order cannot be inspected and counts as a read (issue #13653).
+   */
+  static boolean subqueryBodyReadsGraph(final CypherStatement body) {
+    if (body == null)
+      return false;
+    if (body instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        if (subqueryBodyReadsGraph(branch))
+          return true;
+      return false;
+    }
+    final List<ClauseEntry> clauses = body.getClausesInOrder();
+    if (clauses == null || clauses.isEmpty())
+      return true;
+    return clausesReadGraph(clauses, 0);
+  }
+
+  /**
+   * Tells whether any clause from {@code fromIndex} on reads the graph (issue #6922). A subquery body that writes is held
+   * behind such a read ({@link #subqueryBodyReadsGraph}, issue #13653); a FOREACH used to be made eager only on it, and is now
+   * eager whenever a clause follows it, a projection included (issue #13141).
    * <p>
    * The pipeline pulls in batches of 100 rows, so a write step that applies one batch of writes per
    * pull lets a following reader observe a snapshot taken at an arbitrary batch boundary rather than
    * the pre- or post-write graph. openCypher resolves the same read/write conflict by making the
-   * update eager; this predicate decides when to pay for that.
+   * update eager.
    * <p>
    * The set is deliberately conservative on CALL: a procedure is opaque here, so any procedure call
    * after the update counts as a read - which is what {@code CALL meta.stats()} in issue #6922 is.
@@ -141,34 +162,8 @@ final class GraphReadAnalysis {
    * expression instead of being waved through on their clause type alone.
    *
    * @param clausesInOrder the query's clauses in textual order
-   * @param clauseIndex    index of the updating clause, or a negative value when it is not in the list
+   * @param fromIndex      index of the first clause to inspect
    */
-  static boolean graphReadFollows(final List<ClauseEntry> clausesInOrder, final int clauseIndex) {
-    if (clauseIndex < 0)
-      return false;
-    return clausesReadGraph(clausesInOrder, clauseIndex + 1);
-  }
-
-  /**
-   * Tells whether the body of a {@code CALL { }} subquery reads the graph, on the terms of {@link #graphReadFollows}: a MATCH,
-   * a MERGE, a procedure call, a nested subquery, or an expression that goes back to the graph, in any branch of a UNION. A body
-   * that kept no clause order cannot be inspected and counts as a read (issue #13653).
-   */
-  static boolean subqueryBodyReadsGraph(final CypherStatement body) {
-    if (body == null)
-      return false;
-    if (body instanceof UnionStatement union) {
-      for (final CypherStatement branch : union.getQueries())
-        if (subqueryBodyReadsGraph(branch))
-          return true;
-      return false;
-    }
-    final List<ClauseEntry> clauses = body.getClausesInOrder();
-    if (clauses == null || clauses.isEmpty())
-      return true;
-    return clausesReadGraph(clauses, 0);
-  }
-
   private static boolean clausesReadGraph(final List<ClauseEntry> clausesInOrder, final int fromIndex) {
     for (int i = fromIndex; i < clausesInOrder.size(); i++) {
       final ClauseEntry laterClause = clausesInOrder.get(i);
@@ -220,7 +215,7 @@ final class GraphReadAnalysis {
   /**
    * Tells whether a SET clause reads the graph. Every right-hand side counts - the assigned value, an expression
    * target, a dynamic property key, and a Cypher 25 dynamic label ({@code SET n:$(expr)}, issue #7059) - because
-   * each is evaluated per row against the live graph. Shared by {@link #graphReadFollows(List, int)} and
+   * each is evaluated per row against the live graph. Shared by {@link #clausesReadGraph(List, int)} and
    * {@link #foreachBodyReadsGraph(ForeachClause)} so a SET is classified the same wherever it sits.
    */
   private static boolean setItemsReadGraph(final SetClause setClause) {
@@ -244,7 +239,7 @@ final class GraphReadAnalysis {
 
   /**
    * Tells whether a FOREACH reads the graph: a MERGE in its body at any nesting depth, or a read in
-   * the list expression it iterates over. Used by {@link #graphReadFollows(List, int)} so that a read
+   * the list expression it iterates over. Used by {@link #clausesReadGraph(List, int)} so that a read
    * tucked inside a following FOREACH arms the eager mode just like a bare one would (issue #6922).
    */
   private static boolean foreachBodyReadsGraph(final ForeachClause foreachClause) {
@@ -339,7 +334,7 @@ final class GraphReadAnalysis {
    * being projected: a subquery expression ({@code EXISTS { }}, {@code COUNT { }}, {@code COLLECT { }},
    * which all run a real query per row through {@code CorrelatedSubqueryRunner}) or a pattern that is
    * traversed ({@code (n)-->()} as a predicate, a pattern comprehension, {@code shortestPath()}).
-   * Used by {@link #graphReadFollows(List, int)} for issue #6922.
+   * Used by {@link #clausesReadGraph(List, int)} for issue #6922.
    */
   private static boolean expressionReadsGraph(final Object expression) {
     if (expression == null)

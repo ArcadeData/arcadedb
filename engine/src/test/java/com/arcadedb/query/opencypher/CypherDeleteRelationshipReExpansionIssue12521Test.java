@@ -219,8 +219,11 @@ class CypherDeleteRelationshipReExpansionIssue12521Test extends TestHelper {
   @Test
   void foreachBodyOverASinglePatternStaysStreaming() {
     createFan(5);
-    // the FOREACH is no DeleteStep: reading its rows first is what the heap limit would refuse
+    // the FOREACH is no DeleteStep: reading its rows first is what the heap limit would refuse. The rows a FOREACH followed by
+    // a RETURN holds until every row has written (issue #13141) are turned off here, so only the read ahead of the MATCH is
+    // what the limit can refuse
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 3L);
+    database.getConfiguration().setValue(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ, false);
     assertThat(rowsOf("MATCH (a:V {k: 0})-[r:F]->(b) FOREACH (x IN [r] | DELETE x) RETURN 1 AS one")).isEqualTo(5);
     assertThat(countEdges()).isZero();
   }
