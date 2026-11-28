@@ -172,7 +172,7 @@ public class GrpcTransactionReaperIT extends BaseGrpcServerTest {
   /**
    * Issue #13249: a query sent to a transaction the reaper rolled back is refused with the status every other transaction-scoped RPC
    * answers, which names the transaction ("Unknown or expired transaction id: <id> (it may have been rolled back by the idle
-   * reaper)"). A client that classifies the refusal by that wording (modelhub's gRPC seam replays the whole verb on it) reads
+   * reaper)"). A client that classifies the refusal by that wording, to replay its unit of work on a new transaction, reads
    * "Invalid transaction ID" as an ordinary failure instead, and gives up.
    */
   @Test
