@@ -354,6 +354,10 @@ public class GrpcServerPlugin implements ServerPlugin {
       }
       serverBuilder.intercept(new GrpcAuthInterceptor(serverSecurity, authSessionManager));
     }
+
+    // Bounds the description of every status to what a client's metadata limit lets through (issue #13440). LAST, so it runs
+    // outside every interceptor above and sees the status whichever of them, or the handler, closed the call with
+    serverBuilder.intercept(new GrpcDescriptionBoundInterceptor());
   }
 
   /** What the endpoint can compress its responses with: everything gRPC ships with, or nothing when compression is disabled (#9782). */

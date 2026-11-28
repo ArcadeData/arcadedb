@@ -116,6 +116,14 @@ public final class GrpcErrorMapper {
    */
   static final int MAX_ENCODED_DESCRIPTION = 6 * 1024;
 
+  /**
+   * The most bytes the two duplicated-key trailers take together, Base64-encoded (issue #13440): the index name and the
+   * key values are as long as the schema and the data make them, and they share the client's 8 KB with the description.
+   * 1 KB is what {@link #MAX_ENCODED_DESCRIPTION} leaves once the status, the class name and the trailers the interceptors
+   * add are counted.
+   */
+  static final int MAX_ENCODED_DUPLICATED_KEY_TRAILERS = 1024;
+
   private static final String TRUNCATED_MARK = "... (truncated)";
 
   /**
@@ -477,10 +485,22 @@ public final class GrpcErrorMapper {
    * placeholder the HTTP {@code exceptionArgs} carries, so a client reads one value on either transport (issue #7760).
    */
   private static void addDuplicatedKeyTrailers(final Metadata trailers, final DuplicatedKeyException dup, final boolean conceal) {
-    if (dup.getIndexName() != null)
-      trailers.put(DUP_INDEX_KEY, encodeTrailer(dup.getIndexName()));
-    if (dup.getKeys() != null)
-      trailers.put(DUP_KEYS_KEY, encodeTrailer(conceal ? ArcadeDBServer.CONCEALED_DUPLICATED_KEYS : dup.getKeys()));
+    // A trailer that does not fit is LEFT OUT, never cut (issue #13440): the client rebuilds the exception from the decoded
+    // value, and a cut Base64 text decodes to other keys, or to none. Without it the client falls back to what it does for a
+    // server that predates these trailers, and the description still carries the front of the key
+    int budget = MAX_ENCODED_DUPLICATED_KEY_TRAILERS;
+    if (dup.getIndexName() != null) {
+      final String index = encodeTrailer(dup.getIndexName());
+      if (index.length() <= budget) {
+        trailers.put(DUP_INDEX_KEY, index);
+        budget -= index.length();
+      }
+    }
+    if (dup.getKeys() != null) {
+      final String keys = encodeTrailer(conceal ? ArcadeDBServer.CONCEALED_DUPLICATED_KEYS : dup.getKeys());
+      if (keys.length() <= budget)
+        trailers.put(DUP_KEYS_KEY, keys);
+    }
   }
 
   /**
