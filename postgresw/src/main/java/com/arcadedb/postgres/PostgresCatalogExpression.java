@@ -73,7 +73,7 @@ abstract class PostgresCatalogExpression {
    * OID-alias types hold an OID and print as the object's name, so a cast to one of them is the only place
    * in a catalog query where {@code ::} carries meaning this evaluator has to reproduce.
    */
-  private static final Set<String> LOOKUP_CASTS = Set.of("regclass", "regtype");
+  private static final Set<String> LOOKUP_CASTS = Set.of("regclass", "regtype", "regproc");
 
   /** Stands for a cast type that is more than a bare name, and so is never one of {@link #LOOKUP_CASTS}. */
   private static final String COMPOUND_CAST_TYPE = "";
