@@ -36,6 +36,12 @@ import com.arcadedb.bolt.packstream.PackStreamReader;
 import com.arcadedb.bolt.packstream.PackStreamWriter;
 import com.arcadedb.bolt.structure.BoltStructureMapper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.index.Index;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.ProtocolContext;
@@ -45,6 +51,7 @@ import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.ConstraintDropFailedException;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DatabaseNotFoundException;
@@ -52,6 +59,7 @@ import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.ExternalResourceException;
 import com.arcadedb.exception.ImplicitTransactionRequiredException;
+import com.arcadedb.exception.IndexDropFailedException;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.ProcedureCallFailedException;
@@ -96,6 +104,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.SequenceInputStream;
+import java.lang.reflect.Array;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.net.SocketException;
@@ -219,6 +228,8 @@ public class BoltNetworkExecutor extends Thread {
   private static final String STACK_EXHAUSTED_MESSAGE =
       "The statement is too deeply nested to be evaluated (stack exhausted): simplify the query";
   private static final AtomicLong LAST_CONNECTION_ID = new AtomicLong();
+  /** What every bookmark this server issues starts with; a bookmark that does not is refused (issue #13680). */
+  private static final String BOOKMARK_PREFIX = "arcade:tx:";
   /** How {@code SHOW TRANSACTIONS} and {@code list queries} name this connection (issue #9689). */
   private final String connectionId = "bolt-" + LAST_CONNECTION_ID.incrementAndGet();
 
@@ -898,6 +909,11 @@ public class BoltNetworkExecutor extends Thread {
       return;
     }
 
+    // The bookmarks an auto-commit RUN waits for must be ones this server issued (issue #13680). Inside an explicit transaction the
+    // BEGIN carried them already
+    if (!explicitTransaction && !acceptsBookmarks(message.getExtra()))
+      return;
+
     // Get database from message extra if specified
     final String db = message.getDatabase();
 
@@ -1023,6 +1039,12 @@ public class BoltNetworkExecutor extends Thread {
       // A write in READ access mode is refused before it runs, as Neo4j refuses it (issue #11392): session.executeRead used
       // to write. An EXPLAIN executes nothing, so it is not a write whatever it explains
       if (readAccessMode && Boolean.TRUE.equals(writeQuery) && !explainMode) {
+        // A namespaced function or a procedure nothing answers counts as a possible write, since it can be a user-defined
+        // function (issue #6418), but it is no write: it is reported as the unknown name it is, a SyntaxError or a
+        // ProcedureNotFound as outside READ mode and as Neo4j answers it, by the failure handling below (issue #13564). Only
+        // on this way out, and from the cached parse: a statement whose names all resolve is refused as before
+        OpenCypherQueryEngine.checkCalledNamesResolve(
+            ((DatabaseInternal) database).getCypherStatementCache().getParameterized(query).statement(), database);
         stream.close(this, "RUN failure");
         sendFailure(BoltErrorCodes.ACCESS_MODE_ERROR, "Writing in read access mode not allowed");
         state = State.FAILED;
@@ -1154,6 +1176,54 @@ public class BoltNetworkExecutor extends Thread {
     LogManager.instance().log(this, Level.WARNING, "BOLT %s error: %s", phase, STACK_EXHAUSTED_MESSAGE);
     sendFailure(BoltErrorCodes.DATABASE_ERROR, STACK_EXHAUSTED_MESSAGE);
     state = State.FAILED;
+  }
+
+  /**
+   * Checks the {@code bookmarks} of a BEGIN or an auto-commit RUN: each must be one this server issued ({@link #generateBookmark()}).
+   * Answers FAILURE {@code InvalidBookmark} for the first that is not, as Neo4j does for one it cannot parse (issue #13680), and
+   * leaves the connection FAILED for the client's RESET; the transaction or statement is not started. Empty bookmarks are ignored.
+   *
+   * @return true when the request may go on
+   */
+  private boolean acceptsBookmarks(final Map<String, Object> extra) throws IOException {
+    final Object bookmarks = extra.get("bookmarks");
+    if (bookmarks == null)
+      return true;
+    // Anything but a list is no bookmark list at all: refused like a bookmark that is not ours, rather than read as "none"
+    if (!(bookmarks instanceof Collection<?> list))
+      return refuseBookmark(bookmarks);
+    for (final Object bookmark : list)
+      if (!(bookmark instanceof String text) || !text.isEmpty() && !isIssuedBookmark(text))
+        return refuseBookmark(bookmark);
+    return true;
+  }
+
+  /**
+   * Answers FAILURE {@code InvalidBookmark} and leaves the connection FAILED. The text shows the start of a string bookmark and only
+   * the type of anything else, so a nested value the size of the whole message is never rendered just to be cut.
+   *
+   * @return false, what {@link #acceptsBookmarks} answers for a refused request
+   */
+  private boolean refuseBookmark(final Object bookmark) throws IOException {
+    final String shown;
+    if (bookmark instanceof String text)
+      shown = text.length() > 64 ? text.substring(0, 64) + "..." : text;
+    else
+      shown = bookmark == null ? "null" : "a " + bookmark.getClass().getSimpleName();
+    sendFailure(BoltErrorCodes.INVALID_BOOKMARK_ERROR,
+        "Parsing of supplied bookmarks failed with message: not a bookmark issued by this server: " + shown);
+    state = State.FAILED;
+    return false;
+  }
+
+  /** Whether {@code text} has the shape {@link #generateBookmark()} gives: the prefix and the decimal digits of a positive long. */
+  private static boolean isIssuedBookmark(final String text) {
+    if (!text.startsWith(BOOKMARK_PREFIX) || text.length() == BOOKMARK_PREFIX.length() || text.length() > BOOKMARK_PREFIX.length() + 18)
+      return false;
+    for (int i = BOOKMARK_PREFIX.length(); i < text.length(); i++)
+      if (text.charAt(i) < '0' || text.charAt(i) > '9')
+        return false;
+    return true;
   }
 
   /** Whether the Bolt {@code mode} of a BEGIN or an auto-commit RUN asks for READ access ({@code "r"}; the default is write). */
@@ -1346,6 +1416,9 @@ public class BoltNetworkExecutor extends Thread {
    * Handle BEGIN message - start explicit transaction.
    */
   private void handleBegin(final BeginMessage beginMessage) throws IOException {
+    if (!acceptsBookmarks(beginMessage.getExtra()))
+      return;
+
     // Get database from message if specified
     final String db = beginMessage.getDatabase();
     resolveRequestDatabase(db);
@@ -2112,7 +2185,7 @@ public class BoltNetworkExecutor extends Thread {
    * Generate a bookmark for the current transaction.
    */
   private String generateBookmark() {
-    return "arcade:tx:" + System.currentTimeMillis();
+    return BOOKMARK_PREFIX + System.currentTimeMillis();
   }
 
   /**
@@ -2360,7 +2433,7 @@ public class BoltNetworkExecutor extends Thread {
     // A concealing server sends no engine text, the refusal's own sentence included
     final String text = ErrorConcealment.isConcealing(server) ?
         failureText :
-        procedureCallFailedText(code, withUnavailableReason(failureText, error), error);
+        procedureCallFailedText(code, withUnavailableReason(uniquenessViolationText(code, failureText, error, database), error), error);
     sendFailure(code, withLeaderRedirect(text, error));
   }
 
@@ -2376,6 +2449,88 @@ public class BoltNetworkExecutor extends Thread {
       return text;
     final ProcedureCallFailedException failedCall = CauseChain.find(error, ProcedureCallFailedException.class);
     return failedCall != null ? failedCall.getNeo4jMessage() : text;
+  }
+
+  /**
+   * {@code text} preceded by the sentence Neo4j words a uniqueness violation with, when {@code code} is the one a duplicated key
+   * is classified as (issue #13664): {@code Node(4) already exists with label `Person` and property `name` = 'Tim'}. Clients
+   * classify a violation by that sentence - neomodel raises its UniqueProperty on "already exists with label" - since over Bolt the
+   * message is the only thing telling a duplicate from the violation of another constraint. The engine's text follows in
+   * parentheses, as it was. {@code text} alone when the index or the record holding the key can no longer be read: a constraint
+   * whose build found duplicates has no index left to name.
+   */
+  static String uniquenessViolationText(final String code, final String text, final Throwable error, final Database database) {
+    if (database == null || !BoltErrorCodes.CONSTRAINT_VIOLATION_ERROR.equals(code))
+      return text;
+    final DuplicatedKeyException duplicate = CauseChain.find(error, DuplicatedKeyException.class);
+    final String sentence = duplicate != null ? alreadyExistsSentence(database, duplicate) : null;
+    if (sentence == null)
+      return text;
+    return text == null || text.isEmpty() ? sentence : sentence + " (" + text + ")";
+  }
+
+  /** Neo4j's sentence for the duplicated key, or null when the index or the record holding the key cannot be read. */
+  private static String alreadyExistsSentence(final Database database, final DuplicatedKeyException duplicate) {
+    try {
+      final Schema schema = database.getSchema();
+      if (duplicate.getIndexName() == null || !schema.existsIndex(duplicate.getIndexName()))
+        return null;
+      final Index index = schema.getIndexByName(duplicate.getIndexName());
+      final List<String> properties = index.getPropertyNames();
+      final String typeName = index.getTypeName();
+      if (properties == null || properties.isEmpty() || typeName == null)
+        return null;
+      final boolean relationship = schema.existsType(typeName) && schema.getType(typeName) instanceof EdgeType;
+
+      final RID holder = duplicate.getCurrentIndexedRID();
+      final Document holding = holder != null && holder.asDocument(true) instanceof Document document ? document : null;
+      if (holding == null)
+        return null;
+
+      final StringBuilder sentence = new StringBuilder(64).append(relationship ? "Relationship(" : "Node(")
+          .append(BoltStructureMapper.ridToId(holder)).append(") already exists with ").append(relationship ? "type" : "label")
+          .append(" `").append(typeName).append("` and ").append(properties.size() == 1 ? "property" : "properties").append(' ');
+      for (int i = 0; i < properties.size(); i++) {
+        if (i > 0)
+          sentence.append(", ");
+        sentence.append('`').append(properties.get(i)).append("` = ");
+        appendCypherValue(sentence, holding.get(properties.get(i)));
+      }
+      return sentence.toString();
+    } catch (final RuntimeException e) {
+      // the record is gone, or not readable by this user: the engine's text says what there is to say
+      return null;
+    }
+  }
+
+  /**
+   * A value as Neo4j writes it in a message: a string in single quotes, a list in brackets, anything else as it prints. An array,
+   * which is how a record can hold an indexed list, is written as the list it is.
+   */
+  static void appendCypherValue(final StringBuilder out, final Object value) {
+    if (value instanceof String string)
+      out.append('\'').append(string).append('\'');
+    else if (value instanceof Collection<?> collection) {
+      out.append('[');
+      boolean first = true;
+      for (final Object item : collection) {
+        if (!first)
+          out.append(", ");
+        appendCypherValue(out, item);
+        first = false;
+      }
+      out.append(']');
+    } else if (value != null && value.getClass().isArray()) {
+      out.append('[');
+      final int length = Array.getLength(value);
+      for (int i = 0; i < length; i++) {
+        if (i > 0)
+          out.append(", ");
+        appendCypherValue(out, Array.get(value, i));
+      }
+      out.append(']');
+    } else
+      out.append(value);
   }
 
   /**
@@ -2512,7 +2667,8 @@ public class BoltNetworkExecutor extends Thread {
       case NOT_FOUND -> BoltErrorCodes.ENTITY_NOT_FOUND_ERROR;
       // The caller named a type, bucket or property the schema does not define: a statement that parsed but means
       // nothing against this database, which is what Neo4j's SemanticError says.
-      case SCHEMA -> BoltErrorCodes.SEMANTIC_ERROR;
+      // A failed DROP INDEX or DROP CONSTRAINT is Neo4j's DatabaseError.Schema.*DropFailed instead (issue #13686).
+      case SCHEMA -> schemaCode(error);
       case SECURITY -> BoltErrorCodes.FORBIDDEN_ERROR;
       case VALIDATION -> BoltErrorCodes.ARGUMENT_ERROR;
       // the innermost parsing failure of the chain: an analyzer that wraps the one it hit must not relabel it (issue #11785)
@@ -2533,13 +2689,38 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
-   * Neo4j's title for a name held by an index, by a constraint, or by anything else (issue #10153), and for an index or a
-   * constraint that exists already under another name, which is no name conflict but an equivalent schema rule (issue #11392).
+   * The code of a {@code SCHEMA} failure: a failed drop of an index or of a constraint is the DatabaseError Neo4j answers it with
+   * (issue #13686), anything else the SemanticError of a statement that means nothing against the schema.
+   */
+  private static String schemaCode(final Throwable error) {
+    if (CauseChain.contains(error, IndexDropFailedException.class))
+      return BoltErrorCodes.INDEX_DROP_FAILED_ERROR;
+    if (CauseChain.contains(error, ConstraintDropFailedException.class))
+      return BoltErrorCodes.CONSTRAINT_DROP_FAILED_ERROR;
+    return BoltErrorCodes.SEMANTIC_ERROR;
+  }
+
+  /**
+   * Neo4j's title for a rule that exists already (issue #10153, #11392), decided as Neo4j 5 decides it (issue #13664):
+   * <ul>
+   *   <li>the name asked for holds the rule asked for: EquivalentSchemaRuleAlreadyExists;</li>
+   *   <li>the name asked for holds another rule: IndexWithNameAlreadyExists / ConstraintWithNameAlreadyExists, by what holds it;</li>
+   *   <li>the rule asked for holds another name: IndexAlreadyExists / ConstraintAlreadyExists, by what was asked for.</li>
+   * </ul>
+   * A name held by anything else - a type, a property - has no title of its own in Neo4j, which words it as an equivalent rule.
    */
   private static String alreadyExistsCode(final Throwable error) {
-    if (CauseChain.contains(error, EquivalentIndexException.class))
-      return BoltErrorCodes.SCHEMA_RULE_ALREADY_EXISTS_ERROR;
+    final EquivalentIndexException equivalent = CauseChain.find(error, EquivalentIndexException.class);
+    if (equivalent != null) {
+      if (!equivalent.isUnderAnotherName())
+        return BoltErrorCodes.SCHEMA_RULE_ALREADY_EXISTS_ERROR;
+      return equivalent.getKind() == AlreadyExistsException.Kind.CONSTRAINT ?
+          BoltErrorCodes.CONSTRAINT_DEFINITION_ALREADY_EXISTS_ERROR :
+          BoltErrorCodes.INDEX_DEFINITION_ALREADY_EXISTS_ERROR;
+    }
     final AlreadyExistsException taken = CauseChain.find(error, AlreadyExistsException.class);
+    if (taken != null && taken.isEquivalent())
+      return BoltErrorCodes.SCHEMA_RULE_ALREADY_EXISTS_ERROR;
     final AlreadyExistsException.Kind kind = taken != null ? taken.getKind() : null;
     if (kind == AlreadyExistsException.Kind.INDEX)
       return BoltErrorCodes.INDEX_ALREADY_EXISTS_ERROR;

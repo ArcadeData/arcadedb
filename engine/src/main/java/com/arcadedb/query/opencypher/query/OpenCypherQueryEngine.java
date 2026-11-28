@@ -34,7 +34,10 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.ConstraintDropFailedException;
+import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.ImplicitTransactionRequiredException;
+import com.arcadedb.exception.IndexDropFailedException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.SchemaException;
@@ -77,6 +80,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
@@ -293,8 +297,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // does execute it, so a write under PROFILE is refused here exactly like the bare write (issue #9313); Studio and the
       // command path (database.command) are where a profiled write is legitimate (issue #4366). The EXPLAIN of a statement
       // whose planning evaluates a function that is not confirmed to be a built-in one is refused as the bare statement is.
-      if (!statement.isReadOnly() && !isPlanOnly(explain, statement))
+      if (!statement.isReadOnly() && !isPlanOnly(explain, statement)) {
+        // A CALL of a name nothing answers is what makes some statements a possible write: the name is reported, as it is
+        // where the statement is allowed to write, in place of a write it does not make (issue #13564)
+        CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
+      }
 
       // SHOW/TERMINATE TRANSACTIONS read no data and are answered by the server's registry, not by a plan (issue #9689)
       if (!explain && statement instanceof CypherAdminStatement admin && admin.isTransactionsCommand())
@@ -329,6 +337,18 @@ public class OpenCypherQueryEngine implements QueryEngine {
    */
   private static boolean isPlanOnly(final boolean explain, final CypherStatement statement) {
     return explain && !statement.hasUnconfirmedFunctionCall();
+  }
+
+  /**
+   * Refuses a statement that calls a namespaced function or a procedure nothing answers, with the error the execution answers:
+   * an unknown function (a syntax error, issue #11115) or an unknown procedure. For a caller that is about to refuse the
+   * statement as a write without executing it, such as Bolt in READ access mode: a dotted name no built-in answers counts as a
+   * possible write, since it can be a user-defined function (issue #6418), and the refusal would name a write where the mistake
+   * is the name (issue #13564). A statement whose names all resolve passes, whatever it writes.
+   */
+  public static void checkCalledNamesResolve(final ParsedQuery parsed, final Database database) {
+    CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
+    CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.statement(), database);
   }
 
   /**
@@ -849,7 +869,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
   /**
    * Executes a DDL statement (constraint creation/deletion) directly against the schema.
    */
-  private ResultSet executeDDL(final CypherDDLStatement ddl, final Map<String, Object> parameters) {
+  private ResultSet executeDDL(final CypherDDLStatement statement, final Map<String, Object> parameters) {
+    // CREATE INDEX $name ...: the name is the value of the parameter, as in Neo4j (the statement is shared, so it is copied)
+    final CypherDDLStatement ddl = statement.resolveName(parameters);
     final Schema schema = database.getSchema();
     final QueryStatistics stats = new QueryStatistics();
 
@@ -1139,10 +1161,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // registration at the end are not atomic with the schema changes in between, like every multi-step DDL here: two
     // concurrent CREATE CONSTRAINT statements with one name on different types can both pass it.
     final String constraintName = ddl.getConstraintName();
-    if (CypherConstraintRegistry.findOwner(schema, constraintName) != null) {
+    final DocumentType nameOwner = CypherConstraintRegistry.findOwner(schema, constraintName);
+    if (nameOwner != null) {
       if (ddl.isIfNotExists())
         return;
-      throw new AlreadyExistsException(AlreadyExistsException.Kind.CONSTRAINT, "Constraint '" + constraintName + "' already exists");
+      throw CypherSchemaRuleConflicts.constraintNameTaken(ddl, constraintName,
+          isSameConstraint(nameOwner, constraintName, ddl));
     }
     // Indexes and constraints share one namespace, as in Neo4j: since CREATE INDEX <name> names the index (#9705), a
     // constraint taking the same name would make DROP CONSTRAINT <name> drop the index instead
@@ -1267,7 +1291,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       b.withReplaceIfIncompatible(true);
       if (anyUndeclared)
         b.withDefaultKeyTypesForUndeclaredProperties(defaultKeyTypes);
-      final TypeIndex created = b.create();
+      final TypeIndex created = createConstraintIndex(b, ddl, schema, typeName);
       changed = !existedBefore;
       if (changed) {
         ownedIndex = created.getName();
@@ -1310,7 +1334,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       b.withReplaceIfIncompatible(true);
       if (anyUndeclared)
         b.withDefaultKeyTypesForUndeclaredProperties(defaultKeyTypes);
-      final TypeIndex created = b.create();
+      final TypeIndex created = createConstraintIndex(b, ddl, schema, typeName);
       if (!existedBefore)
         ownedIndex = created.getName();
       for (final String propName : propertyNames) {
@@ -1358,6 +1382,70 @@ public class OpenCypherQueryEngine implements QueryEngine {
       CypherConstraintRegistry.register(constrained, recordAs, kind, propertyNames,
           new CypherConstraintRegistry.Ownership(ownedIndex, ownedMandatory, declared, previous, recordedType, recordedOfType,
               recordedDimension, ownedBounds, isTyped ? ddl.getTypedName().toString() : null));
+  }
+
+  /**
+   * Builds the unique index of a UNIQUE or KEY constraint. An equivalent index already there is refused as Neo4j refuses it
+   * (issue #13664): under the name the request asked for (or would be given), an equivalent schema rule, under another one a
+   * constraint that already exists.
+   */
+  private static TypeIndex createConstraintIndex(final TypeIndexBuilder builder, final CypherDDLStatement ddl, final Schema schema,
+      final String typeName) {
+    try {
+      return builder.create();
+    } catch (final EquivalentIndexException e) {
+      // the builder refuses over an inherited index too: the constraint that owns it is recorded on the type that holds it
+      final TypeIndex existing = uniqueIndexOverPolymorphic(schema.getType(typeName), ddl.getPropertyNames());
+      final DocumentType holder = existing != null ? schema.getType(existing.getTypeName()) : schema.getType(typeName);
+      final String owner = existing != null ? CypherConstraintRegistry.findIndexOwner(schema, existing.getName()) : null;
+      final CypherDDLStatement.ConstraintKind existingKind = owner != null ? CypherConstraintRegistry.kindOf(holder, owner) : null;
+      // a unique index no constraint recorded is listed under its generated name, as SHOW CONSTRAINTS lists it
+      final String existingName = owner != null ?
+          owner :
+          CypherConstraintRegistry.generatedName(holder.getName(), CypherDDLStatement.ConstraintKind.UNIQUE, ddl.getPropertyNames());
+      final String requestedName = ddl.getConstraintName() != null ?
+          ddl.getConstraintName() :
+          CypherConstraintRegistry.generatedName(typeName, ddl.getConstraintKind(), ddl.getPropertyNames());
+      throw CypherSchemaRuleConflicts.equivalentConstraint(e, ddl, requestedName, existingName, existingKind);
+    }
+  }
+
+  /** The unique index over exactly these properties, the type's own first and then one a super type holds, or null. */
+  private static TypeIndex uniqueIndexOverPolymorphic(final DocumentType type, final List<String> properties) {
+    final TypeIndex own = CypherConstraintRegistry.uniqueIndexOver(type, properties);
+    if (own != null)
+      return own;
+    for (final TypeIndex index : type.getAllIndexes(true))
+      if (index.isUnique() && index.getPropertyNames().equals(properties))
+        return index;
+    return null;
+  }
+
+  /**
+   * Whether the constraint {@code name}, recorded on {@code owner}, requires what the statement asks for: the same type, kind,
+   * properties and, for a type constraint, the same declared type (issue #13664).
+   */
+  private static boolean isSameConstraint(final DocumentType owner, final String name, final CypherDDLStatement ddl) {
+    // a node rule and a relationship rule are two definitions, even over the same name, properties and kind
+    if (!owner.getName().equals(ddl.getLabelName()) || owner instanceof EdgeType != ddl.isForRelationship())
+      return false;
+    Type declaredType = null;
+    String declaredOfType = null;
+    int dimension = CypherTypeName.NO_DIMENSION;
+    if (ddl.getConstraintKind() == CypherDDLStatement.ConstraintKind.TYPED) {
+      final DeclaredType declared;
+      try {
+        declared = mapCypherType(ddl.getTypedName());
+      } catch (final RuntimeException e) {
+        // a type no constraint can require is no definition any constraint has
+        return false;
+      }
+      declaredType = declared.type();
+      declaredOfType = declared.ofType();
+      dimension = declared.dimension();
+    }
+    return CypherConstraintRegistry.requiresTheSame(owner, name, ddl.getConstraintKind(), ddl.getPropertyNames(), declaredType,
+        declaredOfType, dimension);
   }
 
   /** A stored value as a refusal names it: an array by its component type and length, which is what a vector type checks. */
@@ -1779,7 +1867,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
       return;
     }
     if (!ddl.isIfExists())
-      throw new SchemaException("Constraint '" + constraintName + "' does not exist");
+      // Neo4j's failure and words (issue #13686): a Bolt client tells a failed drop from a statement the schema cannot answer
+      throw new ConstraintDropFailedException(
+          "Unable to drop constraint `" + constraintName + "`: No such constraint " + constraintName + ".");
   }
 
   /** Puts back the declaration a type constraint replaced, through the same checks as the retype that replaced it. */
@@ -1808,8 +1898,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       if (taken || CypherConstraintRegistry.findOwner(schema, indexName) != null) {
         if (ddl.isIfNotExists())
           return;
-        throw new AlreadyExistsException(taken ? AlreadyExistsException.Kind.INDEX : AlreadyExistsException.Kind.CONSTRAINT,
-            "There already exists " + (taken ? "an index" : "a constraint") + " called '" + indexName + "'");
+        throw CypherSchemaRuleConflicts.indexNameTaken(schema, ddl, indexName, taken);
       }
     }
 
@@ -1852,8 +1941,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (taken || CypherConstraintRegistry.findOwner(schema, indexName) != null) {
       if (ddl.isIfNotExists())
         return;
-      throw new AlreadyExistsException(taken ? AlreadyExistsException.Kind.INDEX : AlreadyExistsException.Kind.CONSTRAINT,
-          "There already exists " + (taken ? "an index" : "a constraint") + " called '" + indexName + "'");
+      throw CypherSchemaRuleConflicts.indexNameTaken(schema, ddl, indexName, taken);
     }
 
     // The OPTIONS are read for every type before anything is created, as for one type
@@ -1989,6 +2077,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
         } catch (final RuntimeException dropFailure) {
           e.addSuppressed(dropFailure);
         }
+      // the equivalent index under another name is Neo4j's IndexAlreadyExists, not an equivalent schema rule (issue #13664)
+      if (e instanceof EquivalentIndexException equivalent)
+        throw CypherSchemaRuleConflicts.equivalentIndex(equivalent, ddl, typeName, Arrays.asList(propertyNames));
       throw e;
     }
 
@@ -2232,11 +2323,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (!schema.existsIndex(indexName)) {
       if (ddl.isIfExists())
         return;
-      throw new SchemaException("Index '" + indexName + "' does not exist");
+      // Neo4j's failure and words (issue #13686): a Bolt client tells a failed drop from a statement the schema cannot answer
+      throw new IndexDropFailedException("Unable to drop index called `" + indexName + "`. There is no such index.");
     }
     final String owner = CypherConstraintRegistry.findIndexOwner(schema, indexName);
     if (owner != null)
-      throw new SchemaException(
+      throw new IndexDropFailedException(
           "Index '" + indexName + "' belongs to constraint '" + owner + "': use DROP CONSTRAINT " + owner + " to drop it");
     MultiTypeIndexes.requireNotMember(schema, indexName);
     // the bucket index of a type index goes with the type index, never alone (#11303)
