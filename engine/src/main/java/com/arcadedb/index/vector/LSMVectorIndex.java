@@ -10326,6 +10326,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return Math.min(requested, Math.max(vectorIndex().size(), 0) + deltaVectors.size() + pendingCount(overlay));
   }
 
+  /**
+   * {@link #addressableRows} for a grouped search: {@code limit} groups of {@code groupSize} rows each, the product taken in long
+   * so that it cannot wrap (issue #6066). The same rule on where it is read holds (issue #13262).
+   */
+  private int addressableGroupedRows(final int limit, final int groupSize, final TransactionVectorOverlay overlay) {
+    return (int) Math.min((long) limit * groupSize,
+        Math.max(vectorIndex().size(), 0) + (long) deltaVectors.size() + pendingCount(overlay));
+  }
+
   private List<Pair<RID, Float>> searchNeighbors(final float[] queryVector, final int requestedK, final int efSearch,
       final Set<RID> allowList, final WorkGuard guard) {
     // Track search metrics
@@ -10926,22 +10935,26 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // wraps to a negative capacity and kills the search with an "Illegal Capacity" that names neither
       // input, and a product that does not wrap is still a capacity no heap can serve. The clamp cannot cost
       // a row - a grouped search cannot return more rows than the index holds vectors, and a beam wider than
-      // the graph has nothing extra to look at. A stale read of vectorIndex.size()/deltaVectors.size() here
-      // only makes it slightly conservative, never unsafe, which is why it is taken outside the read lock
-      // below exactly as the ungrouped clamp is.
+      // the graph has nothing extra to look at.
+      //
+      // Issue #13262: as on the ungrouped path, the value read here, before the read lock, only bounds the
+      // allow-list's copy. A commit can land between here and the lock, so the search takes its maxRows again
+      // under the read lock, where no writer can move the counts, and its beam floor and allocations are sized
+      // by the rows the index holds when it walks.
       // What the calling transaction has written to this index and not yet committed (issue #7378); see
       // findNeighborsFromVector for why it is resolved here rather than under the read lock, and why its rows
       // count toward the clamp below.
       final TransactionVectorOverlay overlay = transactionOverlay();
 
-      final int maxRows = (int) Math.min((long) limit * groupSize,
-          Math.max(vectorIndex().size(), 0) + (long) deltaVectors.size() + pendingCount(overlay));
+      final int rowsBound = addressableGroupedRows(limit, groupSize, overlay);
       // The members of the allow-list in this bucket (issue #11765); see searchNeighbors
-      final Set<RID> allowedRIDs = allowListShare(allowList, maxRows, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
+      final Set<RID> allowedRIDs = allowListShare(allowList, rowsBound, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
           guard);
       if (allowedRIDs != null && allowedRIDs.isEmpty() && !allowList.isEmpty())
         return Collections.emptyList();
       return underSearchLocks("Error performing grouped vector search", fromMemory, () -> {
+        // The counts of this index cannot change under the read lock, so maxRows is exact here (issue #13262)
+        final int maxRows = addressableGroupedRows(limit, groupSize, overlay);
         final VectorFloat<?> queryVectorFloat = vts.createFloatVector(queryVector);
 
         // Volatile read pinned for the whole query, taken under the read lock because writers mutate this list in
