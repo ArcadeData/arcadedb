@@ -2520,9 +2520,7 @@ public class TransactionManager {
                 (LSMVectorIndexMutable) component;
             final LSMVectorIndex mainIndex = vectorMutable.getMainIndex();
             if (mainIndex != null) {
-              if (appliedVectorPages == null)
-                appliedVectorPages = new LinkedHashMap<>(2);
-              appliedVectorPages.computeIfAbsent(mainIndex, k -> new ArrayList<>(2)).add(modifiedPage);
+              appliedVectorPages = addAppliedVectorPage(appliedVectorPages, mainIndex, modifiedPage);
             } else {
               LogManager.instance().log(this, Level.WARNING,
                   "LSMVectorIndexMutable has null mainIndex for fileId=%d", null, txPage.fileId);
@@ -2531,9 +2529,7 @@ public class TransactionManager {
             final LSMVectorIndex mainIndex =
                 (LSMVectorIndex) ((LSMVectorIndexCompacted) component).getMainComponent();
             if (mainIndex != null) {
-              if (appliedVectorPages == null)
-                appliedVectorPages = new LinkedHashMap<>(2);
-              appliedVectorPages.computeIfAbsent(mainIndex, k -> new ArrayList<>(2)).add(modifiedPage);
+              appliedVectorPages = addAppliedVectorPage(appliedVectorPages, mainIndex, modifiedPage);
             }
           }
         }
@@ -2610,6 +2606,15 @@ public class TransactionManager {
     if (changed && database instanceof LocalDatabase localDatabase)
       localDatabase.markModified();
     return (changed ? APPLIED_PAGES : 0) | (versionAdvanced ? APPLIED_NEW_CONTENT : 0);
+  }
+
+  /** Records a page of a dense vector index an entry applied, decoded into the index once the whole entry is applied. */
+  private static Map<LSMVectorIndex, List<MutablePage>> addAppliedVectorPage(Map<LSMVectorIndex, List<MutablePage>> appliedVectorPages,
+      final LSMVectorIndex index, final MutablePage page) {
+    if (appliedVectorPages == null)
+      appliedVectorPages = new LinkedHashMap<>(2);
+    appliedVectorPages.computeIfAbsent(index, k -> new ArrayList<>(2)).add(page);
+    return appliedVectorPages;
   }
 
   public void kill() {

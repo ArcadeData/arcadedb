@@ -15273,17 +15273,26 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   public void applyReplicatedPageUpdates(final List<MutablePage> pages, final boolean fromPeer) {
     if (pages.size() > 1) {
-      final int compactedFileId = compactedSubIndex != null ? compactedSubIndex.getFileId() : -1;
-      pages.sort((a, b) -> {
-        final boolean aCompacted = a.getPageId().getFileId() == compactedFileId;
-        final boolean bCompacted = b.getPageId().getFileId() == compactedFileId;
-        if (aCompacted != bCompacted)
-          return aCompacted ? -1 : 1;
-        return Integer.compare(a.getPageId().getPageNumber(), b.getPageId().getPageNumber());
-      });
+      final LSMVectorIndexCompacted compacted = compactedSubIndex;
+      sortInParseOrder(pages, compacted != null ? compacted.getFileId() : -1);
     }
     for (int i = 0; i < pages.size(); i++)
       applyReplicatedPageUpdate(pages.get(i), fromPeer);
+  }
+
+  /**
+   * Sorts the pages of one index in the order a parse of its files reads them: the pages of the compacted file first, then the
+   * others, each by ascending page number.
+   *
+   * @param compactedFileId the file id of the compacted sub-index, or -1 when the index has none
+   */
+  static void sortInParseOrder(final List<MutablePage> pages, final int compactedFileId) {
+    pages.sort((a, b) -> {
+      final boolean aCompacted = a.getPageId().getFileId() == compactedFileId;
+      if (aCompacted != (b.getPageId().getFileId() == compactedFileId))
+        return aCompacted ? -1 : 1;
+      return Integer.compare(a.getPageId().getPageNumber(), b.getPageId().getPageNumber());
+    });
   }
 
   /**

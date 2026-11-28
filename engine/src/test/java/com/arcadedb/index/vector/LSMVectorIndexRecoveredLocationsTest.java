@@ -155,6 +155,34 @@ class LSMVectorIndexRecoveredLocationsTest {
     }
   }
 
+  /**
+   * The pages of one replicated transaction can span both files of an index an older build compacted (nothing writes a compacted
+   * file any more, so the order is driven directly). The compacted file holds the older entries, so its pages go first whatever
+   * order they arrive in: a compacted page holding the live entry of an id, applied after the mutable page holding its later
+   * tombstone, would bring the deleted vector back.
+   */
+  @Test
+  void pagesOfBothFilesAreSortedCompactedFileFirstThenByPageNumber() {
+    try (final Database database = factory.open()) {
+      final int mutableFileId = 7;
+      final int compactedFileId = 9;
+      final List<MutablePage> pages = new ArrayList<>();
+      for (final int[] page : new int[][] { { mutableFileId, 2 }, { compactedFileId, 1 }, { mutableFileId, 0 }, { compactedFileId, 0 },
+          { mutableFileId, 1 } })
+        pages.add(new MutablePage(new PageId(database, page[0], page[1]), 4096));
+
+      LSMVectorIndex.sortInParseOrder(pages, compactedFileId);
+
+      assertThat(pages).extracting(p -> p.getPageId().getFileId() + ":" + p.getPageId().getPageNumber())
+          .containsExactly(compactedFileId + ":0", compactedFileId + ":1", mutableFileId + ":0", mutableFileId + ":1",
+              mutableFileId + ":2");
+
+      // No compacted file: page number alone
+      LSMVectorIndex.sortInParseOrder(pages, -1);
+      assertThat(pages).extracting(p -> p.getPageId().getPageNumber()).containsExactly(0, 0, 1, 1, 2);
+    }
+  }
+
   private static List<MutablePage> pagesNewestFirst(final Database database, final LSMVectorIndex index) throws Exception {
     final DatabaseInternal db = (DatabaseInternal) database;
     final List<MutablePage> pages = new ArrayList<>();
