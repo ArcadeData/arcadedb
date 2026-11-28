@@ -589,8 +589,9 @@ public class OrderByStep extends AbstractExecutionStep {
         }
 
         // Maps by size, keys, then values, as min() and max() order them: their toString() put {a: 10} before {a: 9}. Points are
-        // maps too, of their own type: a point and a map are ordered by type below, two points by this same rule (issue #11949)
-        if (v1 instanceof Map<?, ?> m1 && v2 instanceof Map<?, ?> m2 && typeRank(m1) == typeRank(m2))
+        // maps too: compareMaps orders two points as points and a map before a point, the order their type ranks give (issue
+        // #11949), without ranking every pair of maps first
+        if (v1 instanceof Map<?, ?> m1 && v2 instanceof Map<?, ?> m2)
           return CypherFunctionHelper.compareMaps(m1, m2, this::compareValues);
 
         // Compare booleans: false < true
