@@ -19,7 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -49,14 +49,14 @@ class Issue12780BinaryToStringTest extends TestHelper {
   @Test
   void toStringRefusesABinaryProperty() {
     assertThatThrownBy(() -> evaluate("MATCH (n:Blob) RETURN toString(n.bin) AS v"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("toString() cannot convert byte[]");
   }
 
   @Test
   void toStringRefusesABytesParameter() {
     assertThatThrownBy(() -> evaluate("RETURN toString($b) AS v"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("toString() cannot convert byte[]");
   }
 

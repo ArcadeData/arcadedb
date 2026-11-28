@@ -20,7 +20,6 @@ package com.arcadedb.function.geo;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
-import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -100,7 +99,7 @@ class PointToStringIssue12397Test {
   @Test
   void toStringStillRefusesAPlainMap() {
     assertThatThrownBy(() -> database.query("cypher", "RETURN toString({a: 1}) AS v").next())
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("cannot convert");
   }
 
