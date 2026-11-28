@@ -139,6 +139,62 @@ class CypherIntrospectionProceduresIssue13543Test {
         row("relType", ":`LIKES`", "propertyName", null, "propertyTypes", null, "mandatory", false));
   }
 
+  @Test
+  void nodeTypePropertiesListsTheLabelSetsInTheOrderTheirLabelsWereFirstUsed() {
+    database.command("opencypher", "CREATE (:Zebra {z: 1})");
+    database.command("opencypher", "CREATE (:Apple {a: 1})");
+    database.command("opencypher", "CREATE (:Mango {m: 1})");
+
+    // Neo4j lists the label tokens in creation order (@neo4j/introspector names two labels that sanitise to the same GraphQL type
+    // after the order of the rows), not alphabetically
+    assertThat(column("CALL db.schema.nodeTypeProperties() YIELD nodeType RETURN nodeType", "nodeType"))
+        .containsExactly(":`Zebra`", ":`Apple`", ":`Mango`");
+  }
+
+  @Test
+  void relTypePropertiesListsTheTypesInTheOrderTheyWereFirstUsed() {
+    database.command("opencypher", "CREATE (:L)-[:ZREL {z: 1}]->(:L)");
+    database.command("opencypher", "CREATE (:L)-[:AREL {a: 1}]->(:L)");
+
+    assertThat(column("CALL db.schema.relTypeProperties() YIELD relType RETURN relType", "relType"))
+        .containsExactly(":`ZREL`", ":`AREL`");
+  }
+
+  @Test
+  void nodeTypePropertiesReportsTheNodesThatCarryNoLabel() {
+    database.command("opencypher", "CREATE ({u: 1}), ({u: 2}), ({v: 1}), (:L {a: 1})");
+
+    final List<Map<String, Object>> rows = rows("""
+        CALL db.schema.nodeTypeProperties() YIELD nodeType, nodeLabels, propertyName, propertyTypes, mandatory
+        RETURN nodeType, nodeLabels, propertyName, propertyTypes, mandatory ORDER BY nodeType, propertyName""");
+
+    assertThat(rows).containsExactly(
+        row("nodeType", "", "nodeLabels", List.of(), "propertyName", "u", "propertyTypes", List.of("Long"), "mandatory", false),
+        row("nodeType", "", "nodeLabels", List.of(), "propertyName", "v", "propertyTypes", List.of("Long"), "mandatory", false),
+        row("nodeType", ":`L`", "nodeLabels", List.of("L"), "propertyName", "a", "propertyTypes", List.of("Long"), "mandatory", true));
+  }
+
+  @Test
+  void nodeTypePropertiesReportsAnEmptyNodeAsAnUnlabelledTypeWithNoProperty() {
+    database.command("opencypher", "CREATE ()");
+
+    assertThat(rows("""
+        CALL db.schema.nodeTypeProperties() YIELD nodeType, nodeLabels, propertyName, propertyTypes, mandatory
+        RETURN nodeType, nodeLabels, propertyName, propertyTypes, mandatory""")).containsExactly(
+        row("nodeType", "", "nodeLabels", List.of(), "propertyName", null, "propertyTypes", null, "mandatory", false));
+  }
+
+  @Test
+  void relTypePropertiesReportsTheRelationshipsThatStartAtANodeWithoutALabel() {
+    database.command("opencypher", "CREATE ()-[:R {w: 1}]->(), (:L)-[:S {x: 'a'}]->()");
+
+    assertThat(rows("""
+        CALL db.schema.relTypeProperties() YIELD relType, propertyName, propertyTypes, mandatory
+        RETURN relType, propertyName, propertyTypes, mandatory ORDER BY relType, propertyName""")).containsExactly(
+        row("relType", ":`R`", "propertyName", "w", "propertyTypes", List.of("Long"), "mandatory", true),
+        row("relType", ":`S`", "propertyName", "x", "propertyTypes", List.of("String"), "mandatory", true));
+  }
+
   private List<String> column(final String statement, final String name) {
     final List<String> values = new ArrayList<>();
     try (final ResultSet rows = database.query("opencypher", statement)) {

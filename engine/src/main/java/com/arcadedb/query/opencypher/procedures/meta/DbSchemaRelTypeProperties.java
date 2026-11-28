@@ -21,8 +21,11 @@ package com.arcadedb.query.opencypher.procedures.meta;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.schema.EdgeType;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -71,6 +74,11 @@ public class DbSchemaRelTypeProperties extends MetaRelTypeProperties {
   }
 
   @Override
+  protected boolean includesUnlabelledNodes() {
+    return true;
+  }
+
+  @Override
   @SuppressWarnings("unchecked")
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     final Map<String, TypeProfile> byType = new LinkedHashMap<>();
@@ -92,8 +100,15 @@ public class DbSchemaRelTypeProperties extends MetaRelTypeProperties {
       }
     });
 
+    // Neo4j lists the relationship types in the order of their tokens, i.e. of the first use of the type, not by name
+    final Map<String, Integer> rank = new HashMap<>();
+    for (final EdgeType type : new MetaLabels(context.getDatabase()).edgeTypes())
+      rank.put(MetaLabels.pattern(List.of(type.getName())), MetaLabels.creationRank(type));
+    final List<Map.Entry<String, TypeProfile>> entries = new ArrayList<>(byType.entrySet());
+    entries.sort(Comparator.comparingInt(entry -> rank.getOrDefault(entry.getKey(), Integer.MAX_VALUE)));
+
     final List<Result> rows = new ArrayList<>();
-    for (final Map.Entry<String, TypeProfile> entry : byType.entrySet()) {
+    for (final Map.Entry<String, TypeProfile> entry : entries) {
       final TypeProfile profile = entry.getValue();
       if (profile.observations.isEmpty())
         rows.add(row(entry.getKey(), null, null, false));

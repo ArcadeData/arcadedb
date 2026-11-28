@@ -21,8 +21,11 @@ package com.arcadedb.query.opencypher.procedures.meta;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.schema.VertexType;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -60,6 +63,11 @@ public class DbSchemaNodeTypeProperties extends MetaNodeTypeProperties {
   }
 
   @Override
+  protected boolean includesUnlabelledNodes() {
+    return true;
+  }
+
+  @Override
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     final List<Result> rows = new ArrayList<>();
     super.execute(new Object[] { Map.of("sample", -1L) }, inputRow, context).forEach(row -> {
@@ -76,6 +84,13 @@ public class DbSchemaNodeTypeProperties extends MetaNodeTypeProperties {
       result.setProperty("mandatory", row.getProperty("propertyName") != null && observed == total);
       rows.add(result);
     });
+    // Neo4j lists the label sets in the order of their tokens, i.e. of the first use of their labels, not by name; a stable sort
+    // by the creation order of the types keeps the rows of one label set, and their property order, together
+    final MetaLabels labels = new MetaLabels(context.getDatabase());
+    final Map<List<String>, Integer> rank = new HashMap<>();
+    for (final VertexType type : labels.vertexTypes())
+      rank.merge(labels.labelsOf(type), MetaLabels.creationRank(type), Math::min);
+    rows.sort(Comparator.comparingInt(row -> rank.getOrDefault(row.<List<String>>getProperty("nodeLabels"), Integer.MAX_VALUE)));
     return rows.stream();
   }
 }

@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.procedures.meta;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -123,6 +124,28 @@ final class MetaLabels {
       if (labelsOf(type).contains(label))
         types.add(type);
     return types;
+  }
+
+  /**
+   * The readable vertex types whose vertices carry no label: the nodes of {@code CREATE ()}.
+   */
+  List<VertexType> unlabelledTypes() {
+    final List<VertexType> types = new ArrayList<>();
+    for (final VertexType type : vertexTypes)
+      if (labelsOf(type).isEmpty())
+        types.add(type);
+    return types;
+  }
+
+  /**
+   * Where {@code type} stands in the order the types were created: the id of the file of its first bucket, which the schema
+   * hands out in increasing order (a file id freed by a dropped type may be reused, so the order is that of the creation of the
+   * types of a database that never dropped one). Neo4j lists the labels and relationship types in the order of their tokens,
+   * i.e. the order of their first use; the types of a database that were created later rank higher.
+   */
+  static int creationRank(final DocumentType type) {
+    final List<Bucket> buckets = type.getBuckets(false);
+    return buckets.isEmpty() ? Integer.MAX_VALUE : buckets.get(0).getFileId();
   }
 
   /**
