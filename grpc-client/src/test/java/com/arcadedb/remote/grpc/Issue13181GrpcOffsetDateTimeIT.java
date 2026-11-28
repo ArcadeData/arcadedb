@@ -97,7 +97,7 @@ class Issue13181GrpcOffsetDateTimeIT extends BaseGrpcClientServerTest {
 
   @Test
   void aValueTheEmbeddedApiStoredIsMatchedByTheGrpcParameter() {
-    final Database embedded = getServer(0).getDatabase(getDatabaseName());
+    final Database embedded = getServer(0).getDatabaseForOperator(getDatabaseName());
     embedded.transaction(() -> embedded.newVertex("V13181").set("p", ODT).save());
     assertThat(grpc.query("sql", "SELECT p.type() AS t FROM V13181").next().<String>getProperty("t")).isEqualTo("DATETIME");
 

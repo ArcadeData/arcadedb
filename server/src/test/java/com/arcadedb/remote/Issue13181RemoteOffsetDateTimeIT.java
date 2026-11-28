@@ -84,7 +84,7 @@ class Issue13181RemoteOffsetDateTimeIT extends BaseGraphServerTest {
     db.command("sql", "CREATE PROPERTY V13181.zdt ZONED_DATETIME");
     final RID rid = db.command("sql", "INSERT INTO V13181 SET dt = :v, zdt = :v", Map.of("v", ODT)).next().getIdentity().get();
 
-    final Database embedded = getServer(0).getDatabase(DATABASE_NAME);
+    final Database embedded = getServer(0).getDatabaseForOperator(DATABASE_NAME);
     final RID[] embeddedRids = new RID[1];
     embedded.transaction(() -> embeddedRids[0] = embedded.command("sql", "INSERT INTO V13181 SET dt = :v, zdt = :v", Map.of("v", ODT))
         .next().getIdentity().get());
@@ -105,7 +105,7 @@ class Issue13181RemoteOffsetDateTimeIT extends BaseGraphServerTest {
   @Test
   void aValueTheEmbeddedApiStoredIsMatchedByTheRemoteParameter() {
     final RemoteDatabase db = database();
-    final Database embedded = getServer(0).getDatabase(DATABASE_NAME);
+    final Database embedded = getServer(0).getDatabaseForOperator(DATABASE_NAME);
     // The embedded API stores an undeclared OffsetDateTime as a DATETIME anchored to UTC
     embedded.transaction(() -> embedded.newVertex("V13181").set("p", ODT).save());
     assertThat(db.query("sql", "SELECT p.type() AS t FROM V13181").next().<String>getProperty("t")).isEqualTo("DATETIME");
