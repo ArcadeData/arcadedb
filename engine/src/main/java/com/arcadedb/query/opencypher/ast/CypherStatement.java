@@ -136,6 +136,26 @@ public interface CypherStatement {
   }
 
   /**
+   * Returns true when this statement contains a clause that writes - {@code CREATE}, {@code MERGE}, {@code DELETE},
+   * {@code SET}, {@code REMOVE}, a {@code FOREACH} - or a call of a registered write procedure, or a nested
+   * {@code CALL { ... }} subquery that contains one.
+   * <p>
+   * This is the question the read-only subquery expressions ({@code EXISTS}, {@code COUNT}, {@code COLLECT}) ask, and
+   * it is not the same as the negation of {@link #isReadOnly()}: that one is also false for a statement that calls a
+   * function whose write-or-not status cannot be confirmed at parse time (issue #6418), which is a name that resolves
+   * to nothing rather than a write. Answering the guard from this predicate instead of from the read-only flag keeps
+   * an unknown function from being reported as an update clause (issue #13808).
+   * <p>
+   * The writes nested in a {@code CALL { ... }} subquery, a {@code FOREACH} body or a branch of a {@code UNION} or
+   * conditional query are included, since the statement runs what is written in them.
+   *
+   * @return true if the statement contains an update clause
+   */
+  default boolean hasUpdateClause() {
+    return false;
+  }
+
+  /**
    * Returns true if this statement calls a procedure that changes the schema ({@link CypherProcedure#isSchemaProcedure()}),
    * which makes it a schema change for HA routing and the operation-type gates, as the SQL DDL statement it mirrors (issue
    * #11438). Defaults to false for non-query (control/admin/DDL/session) statements.

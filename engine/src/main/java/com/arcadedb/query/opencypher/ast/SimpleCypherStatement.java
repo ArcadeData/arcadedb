@@ -60,6 +60,7 @@ public class SimpleCypherStatement implements CypherStatement {
   private final boolean            hasRemove;
   private final boolean            hasUnresolvedFunctionCall;
   private final boolean            readOnly;
+  private final boolean            hasUpdateClause;
   private final boolean            hasVariableLengthPath;
   private final boolean            hasUnwindBeforeMatch;
   private final boolean            hasWithBeforeMatch;
@@ -168,6 +169,12 @@ public class SimpleCypherStatement implements CypherStatement {
     this.hasUnresolvedFunctionCall = anyUnresolvedFunctionCall(this);
     this.readOnly = !hasCreate && !hasMerge && !hasDelete && !hasRemove && !hasForeach
         && (setClause == null || setClause.isEmpty()) && !writeSubquery && !writeProcedureCall && !hasUnresolvedFunctionCall;
+    // The update clauses of the statement, without the "may write because a name resolves to nothing" part of the
+    // read-only flag: this is what the read-only subquery expressions ask (issue #13808). A CALL clause target keeps
+    // the conservative treatment, since a name that resolves to no registered procedure may be a DEFINE FUNCTION body
+    // that writes (issue #6418) and the engine resolves it later than the guard does.
+    this.hasUpdateClause = hasCreate || hasMerge || hasDelete || hasRemove || hasForeach
+        || (setClause != null && !setClause.isEmpty()) || anyUpdateSubquery(this.clausesInOrder) || writeProcedureCall;
 
     // Pre-compute flags used by CypherExecutionPlan.execute() to avoid repeated clause scanning
     this.hasVariableLengthPath = computeHasVariableLengthPath();
@@ -257,6 +264,26 @@ public class SimpleCypherStatement implements CypherStatement {
       final SubqueryClause sub = entry.getTypedClause();
       final CypherStatement inner = sub.getInnerStatement();
       if (inner != null && !inner.isReadOnly())
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * The same walk as {@link #anyWriteSubquery}, but asking the inner statement for its update clauses rather than for
+   * its read-only flag. The two differ for a body that calls a function whose write-or-not status cannot be confirmed
+   * at parse time (issue #6418): that body is not read-only, but it holds no update clause either, so a statement
+   * holding it is not one that writes (issue #13808).
+   */
+  private static boolean anyUpdateSubquery(final List<ClauseEntry> entries) {
+    if (entries == null || entries.isEmpty())
+      return false;
+    for (final ClauseEntry entry : entries) {
+      if (entry.getType() != ClauseEntry.ClauseType.SUBQUERY)
+        continue;
+      final SubqueryClause sub = entry.getTypedClause();
+      final CypherStatement inner = sub.getInnerStatement();
+      if (inner != null && inner.hasUpdateClause())
         return true;
     }
     return false;
@@ -404,6 +431,11 @@ public class SimpleCypherStatement implements CypherStatement {
   @Override
   public boolean isReadOnly() {
     return readOnly;
+  }
+
+  @Override
+  public boolean hasUpdateClause() {
+    return hasUpdateClause;
   }
 
   @Override

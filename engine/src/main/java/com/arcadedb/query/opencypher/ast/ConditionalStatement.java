@@ -115,6 +115,14 @@ public class ConditionalStatement implements CypherStatement {
   }
 
   @Override
+  public boolean hasUpdateClause() {
+    for (final CypherStatement branch : getAllBranches())
+      if (branch.hasUpdateClause())
+        return true;
+    return false;
+  }
+
+  @Override
   public boolean hasUnconfirmedFunctionCall() {
     if (conditionsMayWrite)
       return true;

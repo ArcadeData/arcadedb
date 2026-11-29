@@ -92,15 +92,19 @@ final class SubqueryExpressionParser {
    * Tells whether a subquery body writes, which the three read-only subquery expressions must reject.
    * <p>
    * Answered from the parse tree when there is one: a clause is a clause because of where it sits, which is what the
-   * statement already recorded in {@link CypherStatement#isReadOnly()}. The text scan it replaces had to guess from
+   * statement already recorded in {@link CypherStatement#hasUpdateClause()}. The text scan it replaces had to guess from
    * spelling alone and got two cases wrong by construction - an update keyword inside a comment was read as a clause,
    * and {@code WITH 1 AS set RETURN set} is lexically indistinguishable from {@code SET n.x = 1} (issue #5541 fixed
    * the third, {@code WHERE n.name = 'SET x'}, by teaching the scan about string literals). It stays as the fallback
    * for a body the statement builder declined, where there is nothing else to answer from.
+   * <p>
+   * The question is the update clauses of the body, not the negation of its read-only flag: a body that calls a
+   * function whose write-or-not status cannot be confirmed at parse time is not read-only, but it holds no update
+   * clause, so reporting it as one hides the real problem - the name that resolves to nothing (issue #13808).
    */
   private static boolean containsUpdateClause(final CypherStatement parsedBody, final String bodyText) {
     if (parsedBody != null)
-      return !parsedBody.isReadOnly();
+      return parsedBody.hasUpdateClause();
     return CorrelatedSubqueryRewriter.containsUpdateClause(bodyText);
   }
 
