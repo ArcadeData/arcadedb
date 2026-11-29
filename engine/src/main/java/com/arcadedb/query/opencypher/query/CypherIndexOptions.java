@@ -189,8 +189,12 @@ final class CypherIndexOptions {
       metadata.put("similarity", "COSINE");
     final LSMVectorIndexMetadata definition = new LSMVectorIndexMetadata(typeName, propertyNames, -1);
     checked(metadata, definition, Schema.INDEX_TYPE.LSM_VECTOR);
-    // Here as well as where the index is created, so the statement is refused before it creates a type or a property for it
+    // Here as well as where the index is created, so the statement is refused before it creates a type or a property for it.
+    // A non-positive 'dimensions' is refused by the rule the SQL path applies: the index creation refuses it too, but as a
+    // failed build (HTTP 500) instead of a client error (issue #13027). The Neo4j spelling of the setting goes through
+    // positiveInt above; the native one arrives here as it was written.
     try {
+      LSMVectorIndexMetadata.checkDimensionsDeclared(definition.dimensions, definition.sizeOnFirstVector);
       LSMVectorIndexMetadata.checkDimensionsBound(definition.dimensions, configuration);
       LSMVectorIndexMetadata.checkGraphParametersBound(definition);
     } catch (final IllegalArgumentException e) {
