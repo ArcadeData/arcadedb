@@ -530,6 +530,16 @@ public class GrpcQueryExecutionIT extends BaseGrpcServerTest {
       final GrpcMap entries = asMap.getListValue().getValues(0).getMapValue();
       assertThat(entries.getEntriesMap().get("name").getStringValue()).isEqualTo("b");
       assertThat(entries.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridB);
+      assertThat(entries.getEntriesMap().get("@cat").getStringValue()).isEqualTo("v");
+    }
+
+    @Test
+    void aNestedEdgeKeepsItsCategoryAndEndpointsInMapMode() {
+      final GrpcValue edges = project("outE('" + EDGE + "')", "a", projection(ProjectionEncoding.PROJECTION_AS_MAP, 0));
+      final GrpcMap edge = edges.getListValue().getValues(0).getMapValue();
+      assertThat(edge.getEntriesMap().get("@cat").getStringValue()).isEqualTo("e");
+      assertThat(edge.getEntriesMap().get("@out").getLinkValue().getRid()).isEqualTo(ridA);
+      assertThat(edge.getEntriesMap().get("@in").getLinkValue().getRid()).isEqualTo(ridB);
     }
 
     @Test

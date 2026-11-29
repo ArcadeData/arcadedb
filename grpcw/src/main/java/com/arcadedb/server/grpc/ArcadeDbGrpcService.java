@@ -5646,6 +5646,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           }
         }
 
+        final GrpcValue category = GrpcValue.newBuilder()
+            .setStringValue(doc.getType() instanceof VertexType ? "v" : doc.getType() instanceof EdgeType ? "e" : "d")
+            .build();
+        putProjectedMeta(mb, pc, Property.CAT_PROPERTY, category);
+
+        if (doc instanceof Edge edge) {
+          if (edge.getOut() != null)
+            putProjectedMeta(mb, pc, Property.OUT_PROPERTY, ridValue(edge.getOut()));
+          if (edge.getIn() != null)
+            putProjectedMeta(mb, pc, Property.IN_PROPERTY, ridValue(edge.getIn()));
+        }
+
         for (String k : doc.getPropertyNames()) {
           GrpcValue child = toGrpcValue(doc.get(k), pc, budget); // recurse with config
           int add = GrpcTypeConverter.bytesOf(k) + child.getSerializedSize();
@@ -7135,6 +7147,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       default:
         return "GrpcValue(KIND_NOT_SET)";
     }
+  }
+
+  private static GrpcValue ridValue(final RID rid) {
+    return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(rid.toString()).build()).setLogicalType("rid")
+        .build();
+  }
+
+  private static void putProjectedMeta(final GrpcMap.Builder mb, final ProjectionConfig pc, final String key,
+      final GrpcValue value) {
+    if (pc.wouldExceed(GrpcTypeConverter.bytesOf(key) + value.getSerializedSize())) {
+      pc.truncated = true;
+      return;
+    }
+    mb.putEntries(key, value);
   }
 
   /**
