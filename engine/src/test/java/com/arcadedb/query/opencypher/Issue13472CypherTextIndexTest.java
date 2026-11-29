@@ -169,6 +169,30 @@ class Issue13472CypherTextIndexTest extends TestHelper {
         .hasMessageContaining("TEXT index");
   }
 
+  /**
+   * A FULL_TEXT index on several properties that names the trigram analyzer is no TEXT index, which is on one property: it is
+   * listed as FULLTEXT, with a statement that builds it again, and the full-text procedures read it.
+   */
+  @Test
+  void aCompositeFullTextIndexWithTheTrigramAnalyzerIsNoTextIndex() {
+    command("CREATE FULLTEXT INDEX ft FOR (n:TX) ON EACH [n.a, n.b] OPTIONS {indexConfig: {`fulltext.analyzer`: '"
+        + TextTrigramAnalyzer.class.getName() + "'}}");
+    assertThat(TextTrigramAnalyzer.isTextIndex(database.getSchema().getIndexByName("ft"))).isFalse();
+    assertThat(indexTypes()).containsEntry("ft", "FULLTEXT");
+
+    final String statement;
+    try (final ResultSet rs = database.query("opencypher", "SHOW INDEXES YIELD name, createStatement WHERE name = 'ft'")) {
+      statement = rs.next().getProperty("createStatement");
+    }
+    assertThat(statement).startsWith("CREATE FULLTEXT INDEX");
+    command("DROP INDEX ft");
+    command(statement);
+    assertThat(indexTypes()).containsEntry("ft", "FULLTEXT");
+
+    command("CREATE (:TX {a: 'Hello', b: 'World'})");
+    command("CALL db.index.fulltext.queryNodes('ft', 'ell') YIELD node RETURN node");
+  }
+
   @Test
   void theAnalyzerSplitsTheValueIntoCaseSensitiveTrigrams() throws IOException {
     assertThat(tokens("Hello")).containsExactly("Hel", "ell", "llo");

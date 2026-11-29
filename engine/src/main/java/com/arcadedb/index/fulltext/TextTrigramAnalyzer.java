@@ -46,14 +46,21 @@ public final class TextTrigramAnalyzer extends Analyzer {
     return new TokenStreamComponents(new NGramTokenizer(GRAM_SIZE, GRAM_SIZE));
   }
 
-  /** Whether {@code index} is a Cypher TEXT index: a FULL_TEXT index built with this analyzer. */
+  /**
+   * Whether {@code index} is a Cypher TEXT index: a FULL_TEXT index on one property built with this analyzer. A FULL_TEXT index on
+   * several properties that names this analyzer is a full-text index like any other, since a TEXT index has one property.
+   */
   public static boolean isTextIndex(final Index index) {
-    if (index == null || index.getType() != Schema.INDEX_TYPE.FULL_TEXT)
+    if (index == null || index.getType() != Schema.INDEX_TYPE.FULL_TEXT || index.getPropertyNames().size() != 1)
       return false;
-    // the analyzer is in the configuration of the bucket indexes, the same on each of them
-    final Index bucketIndex = index instanceof TypeIndex typeIndex ?
-        typeIndex.getIndexesOnBuckets().length > 0 ? typeIndex.getIndexesOnBuckets()[0] : null :
-        index;
+    // the analyzer is in the configuration of the bucket indexes, the same on each of them. One snapshot of them: a drop removes
+    // them one by one, so the list can be empty by a second read
+    final Index bucketIndex;
+    if (index instanceof TypeIndex typeIndex) {
+      final Index[] bucketIndexes = typeIndex.getIndexesOnBuckets();
+      bucketIndex = bucketIndexes.length > 0 ? bucketIndexes[0] : null;
+    } else
+      bucketIndex = index;
     if (!(bucketIndex instanceof LSMTreeFullTextIndex fullText))
       return false;
     final FullTextIndexMetadata metadata = fullText.getFullTextMetadata();
