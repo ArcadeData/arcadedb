@@ -3436,7 +3436,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final boolean[] errorSent = { false };
     final AtomicReference<GraphBatch> batchRef = new AtomicReference<>();
     final AtomicReference<Database> dbRef = new AtomicReference<>();
-    // The user the first chunk authenticated, applied again by every later callback, which may run on another thread
+    // The user the first chunk authenticated, applied again by every later callback, which may run on another thread.
+    // Like the rest of the state of the stream it needs no guard: gRPC never runs two callbacks of one call at once
     final String[] principal = { null };
     final Map<String, RID> tempIdMap = new HashMap<>();
 
@@ -4703,7 +4704,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     }
     try {
       batch.close();
-    } catch (final Exception ignored) {
+    } catch (final Exception e) {
+      // The call is over, so there is nobody to answer: what could not be written is dropped
+      LogManager.instance().log(this, Level.FINE, "graphBatchLoad: error on closing the batch of an ended stream", e);
     } finally {
       scope.close();
     }

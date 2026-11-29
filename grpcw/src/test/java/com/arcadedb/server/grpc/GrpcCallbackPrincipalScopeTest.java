@@ -23,7 +23,9 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.security.SecurityDatabaseUser;
-import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.FakeArcadeDBServer;
+import com.arcadedb.server.FakeServerSecurity;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityDatabaseUser;
 import com.arcadedb.server.security.ServerSecurityUser;
@@ -40,8 +42,6 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 /**
  * The callbacks of a client-streaming call after its first chunk run on whichever thread is free, so each applies the user of the
@@ -62,7 +62,7 @@ class GrpcCallbackPrincipalScopeTest {
     FileUtils.deleteRecursively(new File(DATABASE_PATH));
     database = new DatabaseFactory(DATABASE_PATH).create();
     // what a thread holds from an unrelated request: the scope must give it back
-    previous = mock(SecurityDatabaseUser.class);
+    previous = new ServerSecurityDatabaseUser(database.getName(), "previous", new String[0]);
     DatabaseContext.INSTANCE.init((DatabaseInternal) database).setCurrentUser(previous);
   }
 
@@ -74,14 +74,13 @@ class GrpcCallbackPrincipalScopeTest {
 
   @Test
   void aServerWithUsersBindsTheDatabaseUserOfTheStreamAndGivesBackTheOneTheThreadHeld() {
-    final ServerSecurityDatabaseUser databaseUser = mock(ServerSecurityDatabaseUser.class);
-    final ServerSecurityUser serverUser = mock(ServerSecurityUser.class);
-    when(serverUser.getDatabaseUser(database)).thenReturn(databaseUser);
-    final ServerSecurity security = securityWithUsers(Set.of(USER));
-    when(security.getUser(USER)).thenReturn(serverUser);
+    final ServerSecurityUser serverUser = new ServerSecurityUser(null, new JSONObject().put("name", USER));
+    final FakeServerSecurity security = securityWithUsers(Set.of(USER)).on("getUser",
+        args -> USER.equals(args[0]) ? serverUser : null);
 
     try (final ArcadeDbGrpcService.PrincipalScope ignored = serviceOf(security).bindCallbackPrincipal(database, USER)) {
-      assertThat(currentUser()).isSameAs(databaseUser);
+      assertThat(currentUser()).isSameAs(serverUser.getDatabaseUser(database));
+      assertThat(currentUser().getName()).isEqualTo(USER);
     }
     assertThat(currentUser()).isSameAs(previous);
   }
@@ -140,15 +139,11 @@ class GrpcCallbackPrincipalScopeTest {
     return DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath()).getCurrentUser();
   }
 
-  private static ServerSecurity securityWithUsers(final Set<String> users) {
-    final ServerSecurity security = mock(ServerSecurity.class);
-    when(security.getUsers()).thenReturn(users);
-    return security;
+  private static FakeServerSecurity securityWithUsers(final Set<String> users) {
+    return FakeServerSecurity.create().returns("getUsers", users);
   }
 
   private static ArcadeDbGrpcService serviceOf(final ServerSecurity security) {
-    final ArcadeDBServer server = mock(ArcadeDBServer.class);
-    when(server.getSecurity()).thenReturn(security);
-    return new ArcadeDbGrpcService("target/databases", server, 0L, 0L, 0L);
+    return new ArcadeDbGrpcService("target/databases", FakeArcadeDBServer.create().security(security), 0L, 0L, 0L);
   }
 }

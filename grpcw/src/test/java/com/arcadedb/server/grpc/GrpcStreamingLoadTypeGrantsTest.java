@@ -203,6 +203,27 @@ class GrpcStreamingLoadTypeGrantsTest extends BaseGraphServerTest {
   }
 
   @Test
+  void graphLoadCompletionAfterTheStreamUserWasDroppedWritesNothingBuffered() throws Exception {
+    final Outcome<GraphBatchResult> outcome = new Outcome<>();
+    final StreamObserver<GraphBatchChunk> stream = service.graphBatchLoad(outcome);
+
+    runOnNewThread(() -> stream.onNext(firstChunk(0).addRecords(vertex("Open", "a")).addRecords(vertex("Open", "b")).build()));
+    runOnNewThread(() -> stream.onNext(chunk().addRecords(edge("OpenLink", "a", "b")).build()));
+    assertThat(outcome.error).isNull();
+    getServer(0).getSecurity().dropUser(LOAD_USER);
+    runOnThreadHoldingRoot(stream::onCompleted);
+
+    assertThat(outcome.error).isNotNull();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(outcome.completed).isFalse();
+    assertThat(countOf("OpenLink")).isZero();
+
+    // the slot of the failed load was given back: the database takes the next load at once
+    loadOpenVertexAsRoot("c");
+    assertThat(countOf("Open")).isEqualTo(3);
+  }
+
+  @Test
   void graphLoadEndedByTheClientWritesItsBufferedEdgesAsTheStreamUser() throws Exception {
     final Outcome<GraphBatchResult> outcome = new Outcome<>();
     final StreamObserver<GraphBatchChunk> stream = service.graphBatchLoad(outcome);
