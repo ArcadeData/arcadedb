@@ -315,9 +315,9 @@ class BenchRunnerTest {
   @Test
   void theCaseCapGrowsToHoldTheDeclaredSteps() {
     final BenchRunner runner = new BenchRunner(1, 0, Duration.ofMinutes(30), Duration.ofMinutes(30), Duration.ofMinutes(120));
-    assertThat(runner.caseLimitOf(sleeper(Duration.ofMinutes(150)))).isEqualTo(Duration.ofMinutes(180));
-    assertThat(runner.caseLimitOf(sleeper(Duration.ofMinutes(10)))).isEqualTo(Duration.ofMinutes(120));
-    assertThat(runner.caseLimitOf(sleeper(null))).isEqualTo(Duration.ofMinutes(120));
+    assertThat(runner.caseLimitOf(sleeper(Duration.ofMinutes(150)), Scale.XS)).isEqualTo(Duration.ofMinutes(180));
+    assertThat(runner.caseLimitOf(sleeper(Duration.ofMinutes(10)), Scale.XS)).isEqualTo(Duration.ofMinutes(120));
+    assertThat(runner.caseLimitOf(sleeper(null), Scale.XS)).isEqualTo(Duration.ofMinutes(120));
     assertThat(runner.stepLimitOf(sleeper(Duration.ofMinutes(150)))).isEqualTo(Duration.ofMinutes(150));
     assertThat(runner.stepLimitOf(sleeper(null))).isEqualTo(Duration.ofMinutes(30));
   }
@@ -325,7 +325,89 @@ class BenchRunnerTest {
   @Test
   void aRunWithoutACaseCapKeepsNone() {
     final BenchRunner runner = new BenchRunner(1, 0, Duration.ofMinutes(30), Duration.ofMinutes(30), Duration.ZERO);
-    assertThat(runner.caseLimitOf(sleeper(Duration.ofMinutes(150)))).isEqualTo(Duration.ZERO);
+    assertThat(runner.caseLimitOf(sleeper(Duration.ofMinutes(150)), Scale.XS)).isEqualTo(Duration.ZERO);
+    assertThat(runner.caseLimitOf(slowLoader(Duration.ofMinutes(150)), Scale.XS)).isEqualTo(Duration.ZERO);
+  }
+
+  @Test
+  void aWorkloadsPrepareLimitRaisesTheRunsForItsLoad() {
+    final List<CaseResult> results = new BenchRunner(1, 0, Duration.ofSeconds(10), Duration.ofMillis(10), Duration.ZERO)
+        .run(slowLoader(Duration.ofSeconds(10)), CTX, n -> true);
+    assertThat(results.get(0).status()).isEqualTo(CaseResult.Status.OK);
+  }
+
+  @Test
+  void aWorkloadWithoutAPrepareLimitKeepsTheRunsForItsLoad() {
+    final List<CaseResult> results = new BenchRunner(1, 0, Duration.ofSeconds(10), Duration.ofMillis(10), Duration.ZERO)
+        .run(slowLoader(null), CTX, n -> true);
+    assertThat(results.get(0).status()).isEqualTo(CaseResult.Status.TIMEOUT);
+    assertThat(results.get(0).error()).contains("prepare");
+  }
+
+  @Test
+  void aDeclaredPrepareLimitNeverLowersTheRuns() {
+    final BenchRunner runner = new BenchRunner(1, 0, Duration.ofMinutes(30), Duration.ofMinutes(30), Duration.ofMinutes(120));
+    assertThat(runner.prepareLimitOf(slowLoader(Duration.ofMinutes(90)), Scale.XS)).isEqualTo(Duration.ofMinutes(90));
+    assertThat(runner.prepareLimitOf(slowLoader(Duration.ofMinutes(10)), Scale.XS)).isEqualTo(Duration.ofMinutes(30));
+    assertThat(runner.prepareLimitOf(slowLoader(null), Scale.XS)).isEqualTo(Duration.ofMinutes(30));
+  }
+
+  @Test
+  void theCaseCapGrowsToHoldTheDeclaredLoad() {
+    // 1 warm-up and 1 repetition at the run's 30 min step after a 150 min load: 210 min, past the run's 120
+    final BenchRunner runner = new BenchRunner(1, 1, Duration.ofMinutes(30), Duration.ofMinutes(30), Duration.ofMinutes(120));
+    assertThat(runner.caseLimitOf(slowLoader(Duration.ofMinutes(150)), Scale.XS)).isEqualTo(Duration.ofMinutes(210));
+    assertThat(runner.caseLimitOf(slowLoader(Duration.ofMinutes(40)), Scale.XS)).isEqualTo(Duration.ofMinutes(120));
+    assertThat(runner.caseLimitOf(slowLoader(null), Scale.XS)).isEqualTo(Duration.ofMinutes(120));
+  }
+
+  @Test
+  void thePrepareLimitIsAskedForTheScaleOfTheRun() {
+    final Scale[] asked = new Scale[1];
+    final Fake w = new Fake() {
+      @Override
+      public List<String> cases() {
+        return List.of("a");
+      }
+
+      @Override
+      public Optional<Duration> prepareLimit(final Scale scale) {
+        asked[0] = scale;
+        return Optional.empty();
+      }
+
+      @Override
+      public Measurement measure(final WorkloadContext ctx, final String caseName) {
+        return m(1);
+      }
+    };
+    new BenchRunner(1, 0, Duration.ofSeconds(10)).run(w, new WorkloadContext(null, Scale.M, 1L, new JSONObject()), n -> true);
+    assertThat(asked[0]).isEqualTo(Scale.M);
+  }
+
+  // a load of 300 ms, past a 10 ms prepare limit of the run
+  private static Fake slowLoader(final Duration limit) {
+    return new Fake() {
+      @Override
+      public List<String> cases() {
+        return List.of("a");
+      }
+
+      @Override
+      public Optional<Duration> prepareLimit(final Scale scale) {
+        return Optional.ofNullable(limit);
+      }
+
+      @Override
+      public void prepare(final WorkloadContext ctx, final String caseName) throws Exception {
+        Thread.sleep(300);
+      }
+
+      @Override
+      public Measurement measure(final WorkloadContext ctx, final String caseName) {
+        return m(1);
+      }
+    };
   }
 
   @Test
