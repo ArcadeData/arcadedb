@@ -24,6 +24,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.server.security.ServerSecurity;
+import com.arcadedb.server.security.ServerSecurityUser;
 import org.apache.tinkerpop.gremlin.driver.Cluster;
 import org.apache.tinkerpop.gremlin.driver.remote.DriverRemoteConnection;
 import org.apache.tinkerpop.gremlin.process.traversal.AnonymousTraversalSource;
@@ -151,7 +152,7 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
   void sessionTransactionOfTheServerAdministratorStillWorks() {
     createUsers();
 
-    final Cluster cluster = createCluster("root", BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS);
+    final Cluster cluster = createCluster(ServerSecurityUser.ROOT_USER, BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS);
     try {
       final GraphTraversalSource g = AnonymousTraversalSource.traversal()
           .withRemote(DriverRemoteConnection.using(cluster, getDatabaseName()));
@@ -216,17 +217,14 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
   public void endTest() {
     try {
       final ServerSecurity security = getServer(0).getSecurity();
-      if (security != null) {
-        if (security.getUser(DENIED_USER) != null)
-          security.dropUser(DENIED_USER);
-        if (security.getUser(READER_USER) != null)
-          security.dropUser(READER_USER);
-        security.deleteGroup(getDatabaseName(), DENIED_GROUP);
-        security.deleteGroup(getDatabaseName(), READER_GROUP);
-      }
-    } catch (final Exception e) {
-      // IGNORE: server may already be stopped
+      if (security.getUser(DENIED_USER) != null)
+        security.dropUser(DENIED_USER);
+      if (security.getUser(READER_USER) != null)
+        security.dropUser(READER_USER);
+      security.deleteGroup(getDatabaseName(), DENIED_GROUP);
+      security.deleteGroup(getDatabaseName(), READER_GROUP);
+    } finally {
+      super.endTest();
     }
-    super.endTest();
   }
 }

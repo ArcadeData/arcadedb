@@ -66,10 +66,19 @@ final class SessionRestrictingOpProcessor implements OpProcessor {
    * is built, which initializes the processors of the table.
    */
   static void install() {
-    final Map<String, OpProcessor> processors = processorTable();
+    install(processorTable());
+  }
+
+  /**
+   * {@link #install()} on a given table. A table with no session processor is refused: there would be nothing to restrict
+   * where one is expected, which means TinkerPop no longer registers it as this class knows it.
+   */
+  static void install(final Map<String, OpProcessor> processors) {
     synchronized (OpLoader.class) {
       final OpProcessor session = processors.get(SessionOpProcessor.OP_PROCESSOR_NAME);
-      if (session != null && !(session instanceof SessionRestrictingOpProcessor))
+      if (session == null)
+        throw new ServerException("Cannot restrict the sessions of the Gremlin Server: no session processor in the processor table");
+      if (!(session instanceof SessionRestrictingOpProcessor))
         processors.put(SessionOpProcessor.OP_PROCESSOR_NAME, new SessionRestrictingOpProcessor(session));
     }
   }
