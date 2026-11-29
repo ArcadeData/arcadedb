@@ -69,7 +69,7 @@ public class CypherDateTime implements CypherTemporalValue {
   }
 
   public static CypherDateTime now() {
-    return new CypherDateTime(ZonedDateTime.now());
+    return new CypherDateTime(ZonedDateTime.now(ZoneOffset.UTC));
   }
 
   /**

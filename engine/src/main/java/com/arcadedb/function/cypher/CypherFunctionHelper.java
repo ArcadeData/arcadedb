@@ -1124,8 +1124,10 @@ public final class CypherFunctionHelper {
 
     private Map<String, Object> values() {
       if (values == null) {
-        // One clock reading, every entry derived from it.
-        final ZonedDateTime now = ZonedDateTime.now();
+        // One clock reading, every entry derived from it. The reading is in UTC, as the reference implementation's is:
+        // its clock functions answer UTC whatever the host's time zone is, so a datetime() there is the same instant
+        // with the same zone name (issue #13822).
+        final ZonedDateTime now = ZonedDateTime.now(ZoneOffset.UTC);
         final Map<String, Object> frozen = new HashMap<>();
         frozen.put(TIMESTAMP, now.toInstant().toEpochMilli());
         frozen.put("date", new CypherDate(now.toLocalDate()));
