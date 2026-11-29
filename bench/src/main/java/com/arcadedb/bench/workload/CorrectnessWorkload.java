@@ -36,11 +36,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.SplittableRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -92,6 +94,7 @@ public class CorrectnessWorkload implements Workload {
    * a streamed response is written as it is read, not materialized.
    */
   private static final int    RESULT_ROWS_CEILING = 8_000_000;
+  private static final Duration M_PREPARE_LIMIT = Duration.ofMinutes(90);
 
   // seed offsets, one block per case
   private static final long VECTOR_SEED = 100;
@@ -190,6 +193,15 @@ public class CorrectnessWorkload implements Workload {
   static void checkRecall(final double recall, final List<Metric> metrics) throws CaseFailedWithMetrics {
     if (recall < VectorWorkload.MIN_RECALL)
       throw new CaseFailedWithMetrics("recall@10 " + recall + " is below the minimum " + VectorWorkload.MIN_RECALL, metrics);
+  }
+
+  /**
+   * 90 min for the load at M: native loaded the 20,000,000 items past the run's 30 min on perf-01. L keeps the run's limit, so a
+   * load of 100,000,000 items costs a release run that limit rather than hours of its budget.
+   */
+  @Override
+  public Optional<Duration> prepareLimit(final Scale scale) {
+    return scale == Scale.M ? Optional.of(M_PREPARE_LIMIT) : Optional.empty();
   }
 
   @Override
