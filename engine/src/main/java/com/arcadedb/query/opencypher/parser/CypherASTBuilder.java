@@ -534,7 +534,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         final Cypher25Parser.Expression1Context baseExpr1 = propExprCtx.expression1();
         if (baseExpr1.variable() != null) {
           // Simple variable: SET n.prop = value
-          items.add(new SetClause.SetItem(baseExpr1.variable().getText(), propertyName.toString(), valueExpr));
+          items.add(new SetClause.SetItem(stripBackticks(baseExpr1.variable().getText()), propertyName.toString(), valueExpr));
         } else if (baseExpr1.parenthesizedExpression() != null) {
           // Check if the parenthesized expression contains just a variable
           final String innerText = baseExpr1.parenthesizedExpression().expression().getText().trim();
@@ -559,19 +559,19 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         final Expression valueExpr = expressionBuilder.parseExpression(dynCtx.expression());
         final Cypher25Parser.Expression1Context baseExpr1 = dynPropExpr.expression1();
         if (baseExpr1.variable() != null) {
-          items.add(new SetClause.SetItem(baseExpr1.variable().getText(), null, keyExpr, valueExpr));
+          items.add(new SetClause.SetItem(stripBackticks(baseExpr1.variable().getText()), null, keyExpr, valueExpr));
         } else {
           final Expression targetExpr = expressionBuilder.parseExpressionFromText(baseExpr1);
           items.add(new SetClause.SetItem(null, targetExpr, keyExpr, valueExpr));
         }
       } else if (itemCtx instanceof Cypher25Parser.SetPropsContext propsCtx) {
         // SET n = {map} — replace all properties
-        final String variable = propsCtx.variable().getText();
+        final String variable = stripBackticks(propsCtx.variable().getText());
         final Expression valueExpr = expressionBuilder.parseExpression(propsCtx.expression());
         items.add(new SetClause.SetItem(variable, valueExpr, SetClause.SetType.REPLACE_MAP));
       } else if (itemCtx instanceof Cypher25Parser.AddPropContext addCtx) {
         // SET n += {map} — merge properties
-        final String variable = addCtx.variable().getText();
+        final String variable = stripBackticks(addCtx.variable().getText());
         final Expression valueExpr = expressionBuilder.parseExpression(addCtx.expression());
         items.add(new SetClause.SetItem(variable, valueExpr, SetClause.SetType.MERGE_MAP));
       } else if (itemCtx instanceof Cypher25Parser.SetLabelsContext labelsCtx) {
