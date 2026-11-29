@@ -256,13 +256,15 @@ public class ProjectedOrderByNormalizer {
 
   /**
    * The output column of a projection keeping its input rows that holds the value of the whole ORDER BY expression, or null
-   * (issue #12368). As {@link #findProjectedOutputName}, and null also when the expression mentions a name another item's output
-   * shadows: after {@code RETURN n.y AS n, n.x AS x} the variable {@code n} of {@code ORDER BY n.x} is the column {@code n}, so
-   * the key is not the value the projection computed from the variable {@code n}.
+   * (issue #12368). As {@link #findProjectedOutputName}.
+   * <p>
+   * The column is also the key when the expression mentions a name another item's output shadows: after {@code RETURN n.age AS n}
+   * the column {@code n} holds the age, so {@code ORDER BY n.age} is the projected expression and is read from the column that
+   * holds it, as the reference implementation does. Only an expression that does <em>not</em> repeat a projected expression reads
+   * the shadowing column, and is refused when the column is not a map ({@code ORDER BY n.age + 0}).
    */
   public static String findPlainProjectedOutputName(final List<ReturnClause.ReturnItem> items, final String orderByExpressionText) {
-    final String outputName = findProjectedOutputName(items, orderByExpressionText);
-    return outputName == null || mentionsAny(orderByExpressionText, shadowingOutputNames(items)) ? null : outputName;
+    return findProjectedOutputName(items, orderByExpressionText);
   }
 
   /**
