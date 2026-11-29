@@ -173,6 +173,68 @@ class Issue13720MergeNodesMergeRelsTest {
   }
 
   @Test
+  void loopsCreatedAcrossThreeMergedNodesBecomeOneAndTheSurvivorsLoopStays() {
+    // b->c becomes a loop only once c is absorbed too, after its first rewiring onto a
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:P {k:'c'}), (a)-[:L {own:1}]->(a), (b)-[:L {p:1}]->(c), (c)-[:L {q:2}]->(a), "
+        + "(b)-[:L {r:3}]->(b)");
+
+    merge("{properties:'discard', mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:L]->(:P)")).isEqualTo(2L);
+    assertThat(count("MATCH (:P)-[r:L]->(:P) WHERE r.own = 1")).isEqualTo(1L);
+    final Result merged = database.query("opencypher", "MATCH (:P)-[r:L]->(:P) WHERE r.own IS NULL RETURN r.p AS p, r.q AS q, r.r AS r")
+        .next();
+    assertThat(num(merged, "p")).isEqualTo(1L);
+    assertThat(num(merged, "q")).isEqualTo(2L);
+    assertThat(num(merged, "r")).isEqualTo(3L);
+  }
+
+  @Test
+  void mergeRelsIsReadAsApocReadsABooleanOption() {
+    for (final String value : List.of("'true'", "'TRUE'", "1")) {
+      run("MATCH (n) DETACH DELETE n");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:R]->(c), (b)-[:R]->(c)");
+      merge("{mergeRels:" + value + "}");
+      assertThat(count("MATCH (:P)-[r:R]->(:C)")).as(value).isEqualTo(1L);
+    }
+    for (final String value : List.of("'false'", "0", "null")) {
+      run("MATCH (n) DETACH DELETE n");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:R]->(c), (b)-[:R]->(c)");
+      merge("{mergeRels:" + value + "}");
+      assertThat(count("MATCH (:P)-[r:R]->(:C)")).as(value).isEqualTo(2L);
+    }
+  }
+
+  /** A unidirectional type keeps no incoming list: the survivor's incoming relationships of it come from the lookup only. */
+  @Test
+  void unidirectionalRelationshipsCollapseInBothDirections() {
+    database.command("sql", "CREATE EDGE TYPE U UNIDIRECTIONAL");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:U {p:1}]->(c), (b)-[:U {q:2}]->(c), (c)-[:U {x:1}]->(a), "
+        + "(c)-[:U {y:2}]->(b)");
+
+    merge("{properties:'discard', mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:U]->(:C)")).isEqualTo(1L);
+    assertThat(count("MATCH (:P)<-[r:U]-(:C)")).isEqualTo(1L);
+    final Result in = database.query("opencypher", "MATCH (:P)<-[r:U]-(:C) RETURN r.x AS x, r.y AS y").next();
+    assertThat(num(in, "x")).isEqualTo(1L);
+    assertThat(num(in, "y")).isEqualTo(2L);
+  }
+
+  /** A lightweight relationship has no record: the parallel ones on the survivor collapse by deleting all but one. */
+  @Test
+  void parallelLightweightRelationshipsOfTheSurvivorCollapse() {
+    database.command("sql", "CREATE EDGE TYPE LW LIGHTWEIGHT");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (d:C), (a)-[:LW]->(c), (a)-[:LW]->(c), (a)-[:LW]->(c), (a)-[:LW]->(d)");
+
+    merge("{mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:LW]->(:C)")).isEqualTo(2L);
+    assertThat(database.query("opencypher", "MATCH (c:C)<-[:LW]-(:P) RETURN count(DISTINCT c) AS c").next().<Long>getProperty("c"))
+        .isEqualTo(2L);
+  }
+
+  @Test
   void thePropertiesPolicyResolvesConflictingRelationshipValues() {
     for (final String policy : List.of("discard", "overwrite", "combine")) {
       run("MATCH (n) DETACH DELETE n");

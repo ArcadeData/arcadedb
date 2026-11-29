@@ -138,7 +138,7 @@ public class RefactorMergeNodes implements CypherProcedure {
 
     final Map<String, Object> config = optionalMapArg(args, 1, "config");
     final String globalPolicy = extractPropertiesPolicy(config);
-    final boolean mergeRels = Boolean.TRUE.equals(config.get("mergeRels"));
+    final boolean mergeRels = isTrue(config.get("mergeRels"));
 
     // APOC answers an empty list with no row, and a list holding one distinct node (the same node repeated included)
     // with that node, untouched: there is nothing to absorb. A caller that merges every group of nodes sharing a key
@@ -161,8 +161,9 @@ public class RefactorMergeNodes implements CypherProcedure {
     // endpoints (issues #7174 and #7177).
     final Vertex survivor = CypherVertexReload.latest(database, nodes.get(0));
     final MutableVertex survivorMutable = survivor.modify();
-    // The loops the survivor has before the merge are not candidates to merge with the loops the merge creates
-    final EdgeIdentitySet ownLoops = mergeRels ? selfLoopsOf(survivor, context) : null;
+    // The loops the merge creates, recorded as rewireEdges makes them: only those merge with each other, the loops the
+    // survivor already had stay as they are
+    final EdgeIdentitySet createdLoops = mergeRels ? new EdgeIdentitySet() : null;
 
     for (int i = 1; i < nodes.size(); i++) {
       // Same for the absorbed node, whose edge list rewireEdges below enumerates.
@@ -171,13 +172,13 @@ public class RefactorMergeNodes implements CypherProcedure {
       mergeProperties(survivorMutable, absorbed, globalPolicy);
       survivorMutable.save();
 
-      rewireEdges(absorbed, survivorMutable, context);
+      rewireEdges(absorbed, survivorMutable, createdLoops, context);
 
       absorbed.modify().delete();
     }
 
     if (mergeRels)
-      mergeParallelEdges(survivorMutable, ownLoops, globalPolicy, context);
+      mergeParallelEdges(survivorMutable, createdLoops, globalPolicy, context);
 
     return createResultStream(survivorMutable);
   }
@@ -264,7 +265,8 @@ public class RefactorMergeNodes implements CypherProcedure {
       combined.add(value);
   }
 
-  private void rewireEdges(final Vertex absorbed, final MutableVertex survivor, final CommandContext context) {
+  private void rewireEdges(final Vertex absorbed, final MutableVertex survivor, final EdgeIdentitySet createdLoops,
+      final CommandContext context) {
     // Read through the query's lookup, which completes the edges with the incoming ones of the unidirectional types:
     // those are stored on their source only, and the delete of the absorbed node would otherwise drop them rather than
     // leave them rewired (issue #8629)
@@ -286,34 +288,29 @@ public class RefactorMergeNodes implements CypherProcedure {
         mutableEdge.set("@out", survivor.getIdentity());
       if (mutableEdge.getIn().equals(absorbed.getIdentity()))
         mutableEdge.set("@in", survivor.getIdentity());
+      // A move replaces the edge record and gives this instance the new identity: that is the one the survivor lists
+      if (createdLoops != null && mutableEdge.getOut().equals(survivor.getIdentity()) && mutableEdge.getIn()
+          .equals(survivor.getIdentity()))
+        createdLoops.add(mutableEdge.getIdentity());
     }
-  }
-
-  /** The edges of {@code vertex} that start and end on it. */
-  private static EdgeIdentitySet selfLoopsOf(final Vertex vertex, final CommandContext context) {
-    final EdgeIdentitySet loops = new EdgeIdentitySet();
-    final RID self = vertex.getIdentity();
-    for (final Iterator<Edge> it = IncomingEdgeLookup.getEdges(context, vertex, Vertex.DIRECTION.BOTH); it.hasNext(); ) {
-      final Edge edge = it.next();
-      if (self.equals(edge.getOut()) && self.equals(edge.getIn()))
-        loops.add(edge.getIdentity());
-    }
-    return loops;
   }
 
   /**
    * {@code mergeRels: true} (issue #13720): collapses the survivor's relationships that are the same after the merge, i.e. of the
    * same type, the same direction and with the same node at the other end, into one. The self-relationships the merge created
-   * form one group per type whatever their direction, and the loops the survivor had before ({@code ownLoops}) stay as they are,
-   * which is what APOC answers.
+   * form one group per type whatever their direction ({@code createdLoops}, recorded by {@link #rewireEdges}), and the loops
+   * the survivor had before stay as they are, which is what APOC answers.
    */
-  private void mergeParallelEdges(final MutableVertex survivor, final EdgeIdentitySet ownLoops, final String policy,
+  @SuppressWarnings("unchecked")
+  private void mergeParallelEdges(final MutableVertex survivor, final EdgeIdentitySet createdLoops, final String policy,
       final CommandContext context) {
     // Read after every rewiring: the survivor's edge lists changed under the instance the loop above held
     final Vertex current = CypherVertexReload.latest(context.getDatabase(), survivor);
     final RID self = current.getIdentity();
-    final Map<String, List<Edge>> groups = new LinkedHashMap<>();
+    // A group holds its only edge until a second one joins it: most groups stay singletons, and they allocate no list
+    final Map<EdgeGroupKey, Object> groups = new LinkedHashMap<>();
     final EdgeIdentitySet seen = new EdgeIdentitySet();
+    boolean anyGroupOfTwo = false;
     for (final Iterator<Edge> it = IncomingEdgeLookup.getEdges(context, current, Vertex.DIRECTION.BOTH); it.hasNext(); ) {
       final Edge edge = it.next();
       // A self-relationship is met from both sides
@@ -321,18 +318,35 @@ public class RefactorMergeNodes implements CypherProcedure {
         continue;
       final boolean outgoing = self.equals(edge.getOut());
       final boolean loop = outgoing && self.equals(edge.getIn());
-      if (loop && ownLoops.contains(edge.getIdentity()))
+      if (loop && !createdLoops.contains(edge.getIdentity()))
         continue;
-      // NUL separates the parts of the key: a type name cannot hold it
-      final String key = loop ?
-          edge.getTypeName() + "\0loop" :
-          edge.getTypeName() + (outgoing ? "\0out\0" + edge.getIn() : "\0in\0" + edge.getOut());
-      groups.computeIfAbsent(key, k -> new ArrayList<>(2)).add(edge);
+      final EdgeGroupKey key = loop ?
+          new EdgeGroupKey(edge.getTypeName(), EdgeGroupKey.LOOP, null) :
+          outgoing ?
+              new EdgeGroupKey(edge.getTypeName(), EdgeGroupKey.OUT, edge.getIn()) :
+              new EdgeGroupKey(edge.getTypeName(), EdgeGroupKey.IN, edge.getOut());
+      final Object existing = groups.putIfAbsent(key, edge);
+      if (existing instanceof Edge first) {
+        final List<Edge> group = new ArrayList<>(2);
+        group.add(first);
+        group.add(edge);
+        groups.put(key, group);
+        anyGroupOfTwo = true;
+      } else if (existing != null)
+        ((List<Edge>) existing).add(edge);
     }
 
-    for (final List<Edge> group : groups.values())
-      if (group.size() > 1)
-        collapse(group, policy);
+    if (anyGroupOfTwo)
+      for (final Object group : groups.values())
+        if (group instanceof List<?>)
+          collapse((List<Edge>) group, policy);
+  }
+
+  /** What makes two relationships of the survivor the same one after the merge: type, direction and the node at the other end. */
+  private record EdgeGroupKey(String typeName, byte direction, RID other) {
+    static final byte LOOP = 0;
+    static final byte OUT  = 1;
+    static final byte IN   = 2;
   }
 
   /** Keeps one edge of {@code group}, with the properties of all of them resolved by {@code policy}, and deletes the others. */
@@ -366,6 +380,21 @@ public class RefactorMergeNodes implements CypherProcedure {
     final ResultInternal result = new ResultInternal();
     result.setProperty("node", node);
     return Stream.of(result);
+  }
+
+  /**
+   * A boolean option of the config as APOC reads it: a client that sends its config as JSON strings or numbers
+   * ({@code 'true'}, {@code 1}) means the same as {@code true}, and reading only a {@code Boolean} would ignore the option
+   * as silently as before issue #13720.
+   */
+  private static boolean isTrue(final Object value) {
+    if (value instanceof Boolean b)
+      return b;
+    if (value instanceof String s)
+      return "true".equalsIgnoreCase(s.trim());
+    if (value instanceof Number n)
+      return n.doubleValue() != 0D;
+    return false;
   }
 
   private String extractPropertiesPolicy(final Map<String, Object> config) {
