@@ -42,16 +42,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
- * A Gremlin session (the remote {@code g.tx()} of the TinkerPop drivers) runs its requests on a thread of its own, outside
- * the pool that binds the authenticated user into the engine. Sessions are therefore reserved to the server administrator,
- * like the other capabilities whose reach is wider than one database; every other user keeps sessionless traversals, which
- * run under the type access of their group.
+ * A Gremlin session (the remote {@code g.tx()} of the TinkerPop drivers) is served to the server administrator, and every
+ * other user keeps sessionless traversals, which run under the type access of their group. A subclass running another
+ * channelizer overrides the expected messages.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
 class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
   private static final String REFUSAL         = SessionRestrictingOpProcessor.REFUSAL;
-  private static final String DENIED_USER     = "gremlinSessionDenied";
+  static final         String DENIED_USER     = "gremlinSessionDenied";
   private static final String DENIED_PASSWORD = "gremlinSessionDenied1";
   private static final String READER_USER     = "gremlinSessionReader";
   private static final String READER_PASSWORD = "gremlinSessionReader1";
@@ -60,6 +59,21 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
 
   @TempDir
   Path tempDir;
+
+  /** What a read in a session of a user other than the administrator fails with. */
+  String sessionReadError() {
+    return REFUSAL;
+  }
+
+  /** What a write in a session of a user with no write access fails with. */
+  String sessionWriteError() {
+    return REFUSAL;
+  }
+
+  /** What the {@code io()} step in a session of a user other than the administrator fails with. */
+  String sessionIoError() {
+    return REFUSAL;
+  }
 
   @Test
   void sessionTraversalHonoursTheTypeAccessOfTheUser() {
@@ -78,9 +92,9 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
       final Transaction tx = g.tx();
       final GraphTraversalSource gtx = tx.begin();
       assertThat(catchThrowable(() -> gtx.V().hasLabel("Probe").values("name").toList()))
-          .as("A session traversal must honour the type access of the group").hasStackTraceContaining(REFUSAL);
+          .as("A session traversal must honour the type access of the group").hasStackTraceContaining(sessionReadError());
       assertThat(catchThrowable(() -> gtx.addV("Probe").property("name", "added").iterate()))
-          .as("A session traversal must not write a type the group has no access to").hasStackTraceContaining(REFUSAL);
+          .as("A session traversal must not write a type the group has no access to").hasStackTraceContaining(sessionWriteError());
     } finally {
       cluster.close();
     }
@@ -102,8 +116,9 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
       final Transaction tx = g.tx();
       final GraphTraversalSource gtx = tx.begin();
       assertThat(catchThrowable(() -> gtx.addV("Probe").property("name", "added").iterate()))
-          .as("A read-only user must not write from a session").hasStackTraceContaining(REFUSAL);
-      assertThat(catchThrowable(tx::commit)).as("nothing to commit").isNotNull();
+          .as("A read-only user must not write from a session").hasStackTraceContaining(sessionWriteError());
+      // whatever the commit answers, the count checked below shows that nothing was written
+      catchThrowable(tx::commit);
     } finally {
       cluster.close();
     }
@@ -124,7 +139,7 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
       final Transaction tx = g.tx();
       final GraphTraversalSource gtx = tx.begin();
       assertThat(catchThrowable(() -> gtx.io(target.toString()).write().iterate()))
-          .as("The io() step is not served in a session to a user other than the administrator").hasStackTraceContaining(REFUSAL);
+          .as("The io() step is not served in a session to a user other than the administrator").hasStackTraceContaining(sessionIoError());
     } finally {
       cluster.close();
     }

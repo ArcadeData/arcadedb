@@ -112,9 +112,8 @@ public class GremlinServerPlugin implements ServerPlugin {
     // Use ArcadeDB's custom GraphManager for dynamic database registration
     settings.graphManager = ArcadeGraphManager.class.getName();
 
-    // SessionOpProcessor runs on a per-session executor, outside the Gremlin pool built below: the processor is not
-    // configured from the settings, and the one TinkerPop loads by itself is served to the server administrator only
-    // (SessionRestrictingOpProcessor), whichever channelizer is used
+    // The session processor is not configured from the settings, and the one TinkerPop loads by itself is served to the
+    // server administrator only (SessionRestrictingOpProcessor)
     if (settings.processors != null)
       settings.processors.removeIf(p -> p.className != null && p.className.toLowerCase(Locale.ENGLISH).contains("session"));
     SessionRestrictingOpProcessor.install();

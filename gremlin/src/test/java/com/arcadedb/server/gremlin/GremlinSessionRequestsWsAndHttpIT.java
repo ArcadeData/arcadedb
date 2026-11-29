@@ -24,7 +24,7 @@ import org.apache.tinkerpop.gremlin.server.channel.WsAndHttpChannelizer;
 
 /**
  * {@link GremlinSessionRequestsIT} on a Gremlin Server configured with TinkerPop's {@code WsAndHttpChannelizer} (legal
- * outside production mode): the sessions are served to the server administrator only whichever channelizer carries them.
+ * outside production mode): the sessions are served to the server administrator only on this channelizer too.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */

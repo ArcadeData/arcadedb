@@ -94,8 +94,8 @@ public class ArcadeGremlinAuthorizer implements Authorizer {
   @Override
   public void authorize(final AuthenticatedUser user, final RequestMessage msg) throws AuthorizationException {
     // A script is not evaluated in a session, for any user: ArcadeDB does not use Gremlin sessions for scripts and
-    // TinkerPop's SessionOpProcessor is deprecated. The bytecode requests of a session do not reach this method:
-    // they go to the session processor, which SessionRestrictingOpProcessor serves to the server administrator only
+    // TinkerPop's SessionOpProcessor is deprecated. This method sees scripts only: for the bytecode requests of a
+    // session see SessionRestrictingOpProcessor
     if ("session".equals(msg.getProcessor()) || msg.getArgs().containsKey(Tokens.ARGS_SESSION))
       throw new AuthorizationException("Gremlin sessions are not supported");
 
