@@ -84,33 +84,6 @@ final class GraphReadAnalysis {
   }
 
   /**
-   * Attempts to optimize a linear chain MATCH with {@code RETURN count(*)} into a
-   * CSR count-push-down step that avoids materializing intermediate rows.
-   * <p>
-   * Detects pattern:
-   * <pre>
-   *   MATCH (a:A)-[:T1]->(b:B)-[:T2]->(c:C) ... RETURN count(*) AS alias
-   * </pre>
-   * <p>
-   * Requirements:
-   * <ul>
-   *   <li>Exactly one non-optional MATCH clause with exactly one path pattern</li>
-   *   <li>No WHERE clause (neither MATCH-level nor statement-level)</li>
-   *   <li>RETURN has exactly one item: count(*)</li>
-   *   <li>At least one relationship in the path (otherwise use TypeCountStep)</li>
-   *   <li>All relationships are fixed-length and anonymous (no edge variables)</li>
-   *   <li>No path variable</li>
-   *   <li>No other clauses (WITH, CREATE, etc.)</li>
-   * </ul>
-   *
-   * @return optimized CountChainPathsStep if pattern matches, null otherwise
-   */
-  /**
-   * Checks if the clause at the given index in the clause list is followed by a RETURN clause
-   * that contains only count(*) aggregations (no property access needed from procedure results).
-   * Used to enable the count-only fast path in CallStep.
-   */
-  /**
    * Tells whether any clause after {@code clauseIndex} reads the graph, which makes the updating
    * clause at {@code clauseIndex} eager with respect to that read (issue #6922).
    * <p>
@@ -377,7 +350,7 @@ final class GraphReadAnalysis {
       }
       // The general expression parser builds this for a top-level AND/OR/XOR/NOT, so it is far too
       // common to leave to the conservative visitUnknown default: doing so would arm the eager mode
-      // behind every `RETURN a AND b` following a FOREACH, whether or not anything there reads.
+      // behind every `RETURN a AND b` following an updating clause, whether or not anything there reads.
       if (expression instanceof TernaryLogicalExpression ternary) {
         rewrite(ternary.getLeft());
         if (!found)
@@ -392,7 +365,7 @@ final class GraphReadAnalysis {
      * dispatch does not know is treated as a possible read rather than waved through.
      * <p>
      * For the rewriters the base class was written for, an unreached subtree costs an optimization.
-     * Here it costs correctness - a missed read leaves the FOREACH streaming and the query answers
+     * Here it costs correctness - a missed read leaves the updating clause streaming and the query answers
      * from a batch-boundary snapshot - so the two defaults have to differ. This also covers
      * {@code ChainedPropertyAccessExpression} (which the base dispatch has no arm for) and any
      * {@code Expression} subtype added later, which would otherwise each need their own fix to this class.
