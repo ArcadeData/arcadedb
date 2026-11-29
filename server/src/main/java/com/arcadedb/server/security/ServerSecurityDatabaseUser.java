@@ -70,12 +70,10 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
    * "each field is volatile" bought visibility but not a consistent view across fields.
    *
    * <p>
-   * The per-type/per-bucket half is derived from the schema, which changes without this principal being told: a
-   * principal built for one request (an API token) is never reached by {@code ServerSecurity.updateSchema}, and a
-   * schema change made inside a transaction postpones that refresh to the commit. So the snapshot remembers what it
-   * was derived from ({@code schema}, {@code configuredGroups}) and the schema's types change serial at that moment,
-   * and every per-type/per-bucket check first compares that serial with the schema's current one: a different value
-   * rebuilds the half from the same group definitions before the check is answered (see {@link #accessForCurrentSchema}).
+   * The per-type/per-bucket half is derived from the schema, so the snapshot remembers what it was derived from
+   * ({@code schema}, {@code configuredGroups}) and the schema's types change serial at that moment, and every
+   * per-type/per-bucket check first compares that serial with the schema's current one: a different value rebuilds the
+   * half from the same group definitions before the check is answered (see {@link #accessForCurrentSchema}).
    *
    * @param databaseAccess   indexed by {@link DATABASE_ACCESS#ordinal()}
    * @param fileAccess       indexed by bucket file id; {@code null} means "not configured yet, allow"
@@ -190,7 +188,8 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
 
   /**
    * The current permission state, rebuilt first when the schema's types changed since it was built. The common case is
-   * one volatile read of the schema's serial and a comparison: no lock, no allocation.
+   * one volatile read of the schema's serial and a comparison: no lock, no allocation. After a change, a principal pays
+   * one rebuild over the files and types of the database, on its next check.
    */
   private AccessSnapshot accessForCurrentSchema() {
     final AccessSnapshot snapshot = this.access;

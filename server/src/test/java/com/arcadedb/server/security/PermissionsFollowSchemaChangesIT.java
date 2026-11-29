@@ -40,10 +40,8 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The per-type permissions of a principal follow the schema as it is now, whether or not the principal was refreshed
- * after the change: a principal built for one request (an API token) is never reached by the server-wide refresh, and a
- * schema change made inside the transaction of a request postpones that refresh to the commit. In both cases a type or a
- * bucket that appeared after the principal's permissions were computed is governed by the configured grants, not open.
+ * The per-type and per-bucket permissions of a principal are derived from the current schema and the configured grants,
+ * for API tokens and group users alike, within a request and within a transaction.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */

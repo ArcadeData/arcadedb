@@ -99,6 +99,23 @@ class BucketMapsStaleMarkTest extends TestHelper {
   }
 
   @Test
+  void theTypesSerialMovesAgainOnceTheRebuiltMapsArePublished() {
+    final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
+    final LocalDocumentType type = (LocalDocumentType) database.getSchema().createDocumentType("Doc", 1);
+    final int bucketId = type.getBuckets(false).getFirst().getFileId();
+
+    schema.bucketMembershipChanged();
+    final long serial = schema.getTypesChangeSerial();
+    final long rebuilds = schema.getBucketTypeMapRebuilds();
+    assertThat(schema.getBucketOwner(bucketId)).isSameAs(type);
+
+    // once before the maps are built and once after they are published: what a reader derived from the previous maps in
+    // between carries a serial that is no longer the current one
+    assertThat(schema.getBucketTypeMapRebuilds()).isEqualTo(rebuilds + 1);
+    assertThat(schema.getTypesChangeSerial()).isEqualTo(serial + 2);
+  }
+
+  @Test
   void reclaimUnpairsAnExternalBucketThatIsAlreadyGone() {
     final LocalSchema schema = (LocalSchema) database.getSchema().getEmbedded();
     final LocalDocumentType type = (LocalDocumentType) database.getSchema().createDocumentType("Doc", 2);
