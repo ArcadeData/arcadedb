@@ -22,6 +22,7 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.fulltext.StandardEnglishStopWordsAnalyzer;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.LSMVectorIndexMetadata;
@@ -234,6 +235,14 @@ final class CypherIndexOptions {
     }
     copyNativeSettings(config, metadata, translatedFrom);
     return checked(metadata, new FullTextIndexMetadata(typeName, propertyNames, -1), Schema.INDEX_TYPE.FULL_TEXT);
+  }
+
+  /**
+   * The metadata of a {@code CREATE TEXT INDEX} (issue #13472): a FULL_TEXT index whose analyzer splits the value into
+   * trigrams. Neo4j's TEXT index takes no setting but its provider, so the statement's OPTIONS are not read.
+   */
+  static JSONObject textMetadata() {
+    return new JSONObject().put("analyzer", TextTrigramAnalyzer.class.getName());
   }
 
   /**

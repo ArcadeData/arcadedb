@@ -414,6 +414,13 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     // a REBUILD hands the derived name back, and the metadata outlives a rename of the type.
     if (indexName != null && !indexName.isEmpty())
       metadata.typeIndexName = LocalDocumentType.manualIndexName(metadata.typeName, metadata.propertyNames, indexType, indexName);
+    else {
+      // the derived name may be taken by the index of the other family on the same properties (issue #13472)
+      final String derived = LocalDocumentType.defaultIndexName(database.getSchema(), metadata.typeName, metadata.propertyNames,
+          indexType);
+      if (!derived.equals(LocalDocumentType.defaultIndexName(metadata.typeName, metadata.propertyNames, indexType)))
+        metadata.typeIndexName = derived;
+    }
 
     final LocalSchema schema = database.getSchema().getEmbedded();
 

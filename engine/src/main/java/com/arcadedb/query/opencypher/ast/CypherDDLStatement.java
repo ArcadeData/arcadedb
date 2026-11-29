@@ -38,12 +38,13 @@ public class CypherDDLStatement implements CypherStatement {
   }
 
   /**
-   * The kind of index a {@code CREATE ... INDEX} asks for: {@code RANGE} for the plain, RANGE, TEXT and POINT forms (all an
+   * The kind of index a {@code CREATE ... INDEX} asks for: {@code RANGE} for the plain, RANGE and POINT forms (all an
    * LSM_TREE), {@code VECTOR} for {@code CREATE VECTOR INDEX} (an LSM_VECTOR) and {@code FULLTEXT} for
-   * {@code CREATE FULLTEXT INDEX} (a FULL_TEXT index), issue #10678.
+   * {@code CREATE FULLTEXT INDEX} (a FULL_TEXT index), issue #10678. {@code TEXT} is {@code CREATE TEXT INDEX}, a FULL_TEXT
+   * index that splits the value into trigrams (issue #13472).
    */
   public enum IndexKind {
-    RANGE, VECTOR, FULLTEXT
+    RANGE, VECTOR, FULLTEXT, TEXT
   }
 
   private final Kind kind;

@@ -337,7 +337,8 @@ final class CypherCommandBuilder {
 
   private CypherDDLStatement handleCreateIndex(final Cypher25Parser.CreateIndexContext ctx) {
     // The grammar supports: INDEX, RANGE INDEX, TEXT INDEX, POINT INDEX, VECTOR INDEX, LOOKUP INDEX, FULLTEXT INDEX.
-    // ArcadeDB maps the standard, RANGE, TEXT and POINT indexes to LSM_TREE, VECTOR to LSM_VECTOR and FULLTEXT to FULL_TEXT
+    // ArcadeDB maps the standard, RANGE and POINT indexes to LSM_TREE, VECTOR to LSM_VECTOR, FULLTEXT to FULL_TEXT and TEXT to a
+    // FULL_TEXT index over trigrams (issue #13472)
     if (ctx.createVectorIndex() != null)
       return handleCreateVectorIndex(ctx.createVectorIndex());
     if (ctx.createFulltextIndex() != null)
@@ -370,6 +371,14 @@ final class CypherCommandBuilder {
 
     // Extract property names from propertyList
     final List<String> propertyNames = extractIndexPropertyNames(indexCtx.propertyList());
+
+    // A TEXT index is on one property, as in Neo4j, whose TEXT index has no composite form
+    if (ctx.TEXT() != null) {
+      if (propertyNames.size() != 1)
+        throw new CommandParsingException("A TEXT index is on exactly one property, found " + propertyNames.size());
+      return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null, indexName, labelName, propertyNames,
+          ifNotExists, false, forRelationship, null, CypherDDLStatement.IndexKind.TEXT, null), indexCtx.symbolicNameOrStringParameter());
+    }
 
     return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null,
         indexName, labelName, propertyNames, ifNotExists, false, forRelationship), indexCtx.symbolicNameOrStringParameter());
