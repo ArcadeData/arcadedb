@@ -23,6 +23,7 @@ import com.arcadedb.bench.runner.CaseFailedWithMetrics;
 import com.arcadedb.bench.runner.Workload;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.SplittableRandom;
 
@@ -130,6 +131,17 @@ class CorrectnessWorkloadTest {
       final long share = (CorrectnessWorkload.items(scale) + CorrectnessWorkload.itemBuckets(scale) - 1L) / CorrectnessWorkload.itemBuckets(scale);
       assertThat(2 * share).as("rows of a bucket at %s, twice over", scale).isLessThanOrEqualTo(ceiling);
     }
+  }
+
+  @Test
+  void theLoadOfTwentyMillionItemsGetsNinetyMinutesAtM() {
+    // native loaded 20,000,000 items past the run's 30 min on perf-01; L keeps the run's limit, so a 100,000,000 item load
+    // costs a release run 30 min instead of hours
+    final Workload w = new CorrectnessWorkload();
+    assertThat(w.prepareLimit(Scale.M)).contains(Duration.ofMinutes(90));
+    assertThat(w.prepareLimit(Scale.XS)).isEmpty();
+    assertThat(w.prepareLimit(Scale.S)).isEmpty();
+    assertThat(w.prepareLimit(Scale.L)).isEmpty();
   }
 
   private static long[] ledger(final int n) {

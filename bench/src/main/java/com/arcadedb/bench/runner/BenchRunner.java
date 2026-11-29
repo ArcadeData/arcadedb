@@ -20,6 +20,7 @@ package com.arcadedb.bench.runner;
 
 import com.arcadedb.bench.model.CaseResult;
 import com.arcadedb.bench.model.Metric;
+import com.arcadedb.bench.workload.Scale;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -287,8 +288,8 @@ public final class BenchRunner {
       return t;
     });
     final long caseStart = System.nanoTime();
-    final long caseTimeoutNanos = caseLimitOf(w).toNanos();
-    final AtomicReference<Step> step = new AtomicReference<>(new Step("prepare", caseStart, prepareTimeout.toNanos()));
+    final long caseTimeoutNanos = caseLimitOf(w, ctx.scale()).toNanos();
+    final AtomicReference<Step> step = new AtomicReference<>(new Step("prepare", caseStart, prepareLimitOf(w, ctx.scale()).toNanos()));
     // a flag of its own: a measure() that swallows the interrupt must not let the worker start another repetition
     final AtomicBoolean cancelled = new AtomicBoolean();
     // what the worker ended with, read after a timeout once the worker has stopped: a cancelled future gives no value
@@ -519,14 +520,21 @@ public final class BenchRunner {
     return w.stepLimit().orElse(stepTimeout);
   }
 
+  /** The limit of the load of a case of the workload at this scale: the larger of its own, when it declares one, and the run's. */
+  public Duration prepareLimitOf(final Workload w, final Scale scale) {
+    final Duration declared = w.prepareLimit(scale).orElse(prepareTimeout);
+    return declared.compareTo(prepareTimeout) > 0 ? declared : prepareTimeout;
+  }
+
   /**
-   * The cap over a whole case of the workload. A workload that declares its own step limit gets at least the prepare limit plus
-   * its warm-ups and repetitions at that limit, so the run's cap does not cut it; the run's cap otherwise, and none (zero) stays none.
+   * The cap over a whole case of the workload at this scale. A workload that declares its own step limit or prepare limit gets at
+   * least its load plus its warm-ups and repetitions at their limit, so the run's cap does not cut it; the run's cap otherwise,
+   * and none (zero) stays none.
    */
-  public Duration caseLimitOf(final Workload w) {
-    if (caseTimeout.isZero() || w.stepLimit().isEmpty())
+  public Duration caseLimitOf(final Workload w, final Scale scale) {
+    if (caseTimeout.isZero() || (w.stepLimit().isEmpty() && w.prepareLimit(scale).isEmpty()))
       return caseTimeout;
-    final Duration needed = prepareTimeout.plus(w.stepLimit().get().multipliedBy((long) repsOf(w) + warmupOf(w)));
+    final Duration needed = prepareLimitOf(w, scale).plus(stepLimitOf(w).multipliedBy((long) repsOf(w) + warmupOf(w)));
     return needed.compareTo(caseTimeout) > 0 ? needed : caseTimeout;
   }
 }

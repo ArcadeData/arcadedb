@@ -66,6 +66,14 @@ public interface Workload {
   }
 
   /**
+   * The least limit of {@code prepare} (the data load) of this workload at {@code scale}; empty to take the run's. The run's
+   * limit holds when it is the larger, and the case cap grows to hold the declared load.
+   */
+  default Optional<Duration> prepareLimit(final Scale scale) {
+    return Optional.empty();
+  }
+
+  /**
    * Whether this workload runs for a run started by {@code trigger} (for example {@code nightly}, {@code release}, {@code manual}).
    * A workload that does not is left out of that run, and the run file says nothing about it.
    */
