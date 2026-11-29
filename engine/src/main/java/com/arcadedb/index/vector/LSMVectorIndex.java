@@ -15260,6 +15260,42 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * Applies the pages of this index that one replicated or recovered transaction wrote, in the order a parse of the files
+   * reads them: the compacted file first, then the mutable one, each by ascending page number (issue #13216).
+   * <p>
+   * The order matters because the location index applies an entry over whatever it holds, and a live entry read after a
+   * tombstone of the same id lifts it (LSM merge-on-read, see {@link VectorLocationIndex#addOrUpdate}). A transaction lists
+   * its pages in no particular order, so a page holding the live entry of an id applied after the later page holding its
+   * tombstone brought the superseded vector back. Ids are only ever appended, so page order is write order.
+   *
+   * @param pages    the pages of this index the transaction wrote; reordered in place
+   * @param fromPeer see {@link #applyReplicatedPageUpdate(MutablePage, boolean)}
+   */
+  public void applyReplicatedPageUpdates(final List<MutablePage> pages, final boolean fromPeer) {
+    if (pages.size() > 1) {
+      final LSMVectorIndexCompacted compacted = compactedSubIndex;
+      sortInParseOrder(pages, compacted != null ? compacted.getFileId() : -1);
+    }
+    for (int i = 0; i < pages.size(); i++)
+      applyReplicatedPageUpdate(pages.get(i), fromPeer);
+  }
+
+  /**
+   * Sorts the pages of one index in the order a parse of its files reads them: the pages of the compacted file first, then the
+   * others, each by ascending page number.
+   *
+   * @param compactedFileId the file id of the compacted sub-index, or -1 when the index has none
+   */
+  static void sortInParseOrder(final List<MutablePage> pages, final int compactedFileId) {
+    pages.sort((a, b) -> {
+      final boolean aCompacted = a.getPageId().getFileId() == compactedFileId;
+      if (aCompacted != (b.getPageId().getFileId() == compactedFileId))
+        return aCompacted ? -1 : 1;
+      return Integer.compare(a.getPageId().getPageNumber(), b.getPageId().getPageNumber());
+    });
+  }
+
+  /**
    * @param page     The page that was just replicated or recovered and written
    * @param fromPeer true for a page written on another node, false for this database's own WAL replayed while it opens.
    *                 Recovery rebuilds the locations only: no graph is resident yet, and the first search reconciles the
@@ -15267,6 +15303,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
    *                 counting them here would charge them twice
    */
   public void applyReplicatedPageUpdate(final MutablePage page, final boolean fromPeer) {
+    // The WAL replay of an open runs before anything has read the locations, and the deferred parse of issue #6722 reads
+    // every page once the replay is over, in page order, which is what the entries mean (issue #13216). Materialising them
+    // here instead parsed pages the replay had not reached yet, and patching that map page by page in the order the WAL
+    // entries list their pages let a page holding the live entry of an id, applied after the page holding its tombstone,
+    // bring the superseded vector back: the first open counted it as live, the next one did not. The parse also derives the
+    // id allocator from every id it reads, so nothing is owed here.
+    if (!fromPeer && !locationsMaterialized)
+      return;
+
     try {
       final int pageNum = page.getPageId().getPageNumber();
       final int fileId = page.getPageId().getFileId();
