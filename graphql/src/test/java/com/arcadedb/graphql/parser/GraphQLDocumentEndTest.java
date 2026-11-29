@@ -47,6 +47,16 @@ class GraphQLDocumentEndTest {
   }
 
   @Test
+  void anEmptyDocumentIsRefused() {
+    assertThatThrownBy(() -> GraphQLParser.parse("")).isInstanceOf(ParseException.class);
+  }
+
+  @Test
+  void aCommentOnlyDocumentIsRefused() {
+    assertThatThrownBy(() -> GraphQLParser.parse("  # only a comment\n\n")).isInstanceOf(ParseException.class);
+  }
+
+  @Test
   void aSecondDefinitionAfterTheOperationStillParses() throws Exception {
     final Document ast = GraphQLParser.parse("{ bookByName(name: \"x\") { ...F } } fragment F on Book { id }  # trailing comment\n");
 
