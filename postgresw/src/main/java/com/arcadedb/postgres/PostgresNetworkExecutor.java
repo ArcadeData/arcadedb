@@ -101,6 +101,7 @@ import com.arcadedb.utility.StringUtils;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigDecimal;
 import java.net.Socket;
 import java.net.SocketAddress;
@@ -200,6 +201,8 @@ public class PostgresNetworkExecutor extends Thread {
   private static final int                                            BIND_VALUE_READ_STEP = 64 * 1024;
   /** What a Bind message holds after its two names at the least: the three int16 counts of format codes, values and result formats. */
   private static final int                                            BIND_MIN_FIELDS_LENGTH = 6;
+  /** How far an HA replica looks ahead in the received bytes for the Sync that ends a pipeline's block (issue #13760). */
+  private static final int                                            SYNC_LOOK_AHEAD_BYTES = 1024;
   private static final Object[]                                       NO_PARAMETERS     = new Object[0];
   /** PostgreSQL itself caps a statement at 65535 parameters. */
   static final int                                                    MAX_STATEMENT_PARAMETERS = 65535;
@@ -764,7 +767,7 @@ public class PostgresNetworkExecutor extends Thread {
         // already ran it) reuses the materialized result instead of running it again: issue #6458's follow-up
         // Execute(s) depend on this same fullResultSet being run exactly once.
         try {
-          beginImplicitTransactionBlock(portal);
+          beginImplicitTransactionBlock(portal, portalName);
           final Map<String, PostgresType> fixedColumns = fixedColumnsOf(portal, true);
           if (fixedColumns != null)
             // A projection of declared properties names its columns from the schema (issue #6659): the statement is
@@ -963,12 +966,18 @@ public class PostgresNetworkExecutor extends Thread {
    * it. A non-idempotent statement is forwarded only outside an explicit transaction block. Inside one it runs in the
    * follower's own transaction, which commits through Raft at COMMIT, because the forward commits it on the leader as a
    * request of its own: a ROLLBACK would not undo it and the block would not be atomic (issue #10040, where the simple
-   * protocol still does that).
+   * protocol still does that). The same holds inside the implicit block of a pipeline declared one block
+   * ({@link #keepTheBlocksWritesOnThisReplica(String)}), which its Sync commits or discards as a whole (issue #13760).
    */
   private boolean mustForwardToTheLeader(final Statement statement) {
-    if (!statement.isDDL() && (statement.isIdempotent() || explicitTransactionStarted))
+    if (!statement.isDDL() && (statement.isIdempotent() || explicitTransactionStarted || runsInABlockOfSeveralStatements()))
       return false;
     return isHAFollower();
+  }
+
+  /** True when the connection's transaction ends as one block of several statements. See {@link TransactionContext#isEndedAsOneBlock()}. */
+  private boolean runsInABlockOfSeveralStatements() {
+    return database.isTransactionActive() && ((DatabaseInternal) database).getTransaction().isEndedAsOneBlock();
   }
 
   /** True when this connection's database is replicated and this server is not its leader. */
@@ -1126,7 +1135,7 @@ public class PostgresNetworkExecutor extends Thread {
       // Not "apply, then decide": applyTransactionControl() clears the marker it acted on, so a guard inside
       // beginImplicitTransactionBlock() reading portal.transactionControl afterwards would never see one.
       if (!applyTransactionControl(portal))
-        beginImplicitTransactionBlock(portal);
+        beginImplicitTransactionBlock(portal, null);
       // A SET is applied here and not at Parse (issue #8135), for the same reason as the transaction control above.
       applyPendingSetting(sessionSettings, portal);
       if (portal.sessionCommand != null) {
@@ -1467,7 +1476,7 @@ public class PostgresNetworkExecutor extends Thread {
    * already open is joined. The last statement of the message needs none - nothing after it can fail - and an explicit block
    * is open already.
    * <p>
-   * Unlike {@link #beginImplicitTransactionBlock(PostgresPortal)} a read is not exempted: {@code isIdempotent()} classifies a
+   * Unlike {@link #beginImplicitTransactionBlock(PostgresPortal, String)} a read is not exempted: {@code isIdempotent()} classifies a
    * statement by its own syntax, so a {@code SELECT} calling a library function whose body inserts reads as a read, and its
    * write committed on its own, out of reach of the error that failed the message (#11483 review). The pipeline keeps the
    * exemption because nearly all JDBC reads arrive there; a message of several statements is rare enough that a transaction
@@ -5692,8 +5701,11 @@ public class PostgresNetworkExecutor extends Thread {
    * so a transaction opened for them would only be an empty one for Sync to commit, and connection setup issues
    * several of them per connection. It is also what makes a second Execute of an already-materialized portal (a
    * Describe that ran the query, a resumed cursor) not open a second transaction.
+   *
+   * @param describedPortalName the name of the portal when a Describe runs it, so that its own Execute is still to come; null at
+   *                            the Execute
    */
-  private void beginImplicitTransactionBlock(final PostgresPortal portal) {
+  private void beginImplicitTransactionBlock(final PostgresPortal portal, final String describedPortalName) {
     if (portal.ignoreExecution || portal.catalogQuery || portal.executed)
       return;
     if (portal.sqlStatement != null && portal.sqlStatement.isIdempotent())
@@ -5705,6 +5717,78 @@ public class PostgresNetworkExecutor extends Thread {
       ((DatabaseInternal) database).getTransaction().setImplicit(true);
     } else
       endImplicitOnceItHoldsEarlierWrites();
+    keepTheBlocksWritesOnThisReplica(describedPortalName);
+  }
+
+  /**
+   * Declares the implicit block a write is about to run in one block on an HA replica (issue #13760), so that the write runs in it
+   * there and commits through Raft at Sync with the rest of the block, instead of being forwarded to the leader, where it committed as
+   * a request of its own that the rollback of a failed block could not undo: a JDBC batch whose last statement failed kept the writes
+   * before it on a follower, and nothing on the leader. DDL is still forwarded, as inside a client's BEGIN.
+   * <p>
+   * The one write left to the forward is the block's only one: nothing was written into the block before it, and the client has
+   * already sent the Sync that ends the block with nothing but this portal's own Execute in front of it, so no later statement can
+   * fail the block. That is a single autocommit statement, the bulk of a follower's write traffic, which keeps being executed by the
+   * leader as before. When the messages that follow have not all arrived yet the block is declared all the same, which only costs the
+   * statement the forward. Decided again for every write of the block, and only on a replica. A transaction the client opened is one
+   * block already.
+   */
+  private void keepTheBlocksWritesOnThisReplica(final String describedPortalName) {
+    if (!isHAFollower())
+      return;
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    if (tx.isClientManaged())
+      return;
+    tx.setEndedAsOneBlock(!tx.hasChangedNothing() || !onlyTheSyncFollows(describedPortalName));
+  }
+
+  /**
+   * True when the messages the client sent after the current one are already received and are a Sync, preceded at most by the
+   * Execute of {@code describedPortalName} when a Describe is running that portal. Never blocks and consumes nothing: it reads only
+   * bytes the socket already holds, and puts them back. A message not received yet, one larger than the look-ahead, or anything else
+   * in front of the Sync answers false.
+   */
+  private boolean onlyTheSyncFollows(final String describedPortalName) {
+    if (reuseLastByte)
+      // A byte of the next message already read: never the case between two messages today, and false is always safe
+      return false;
+    final InputStream in = channel.inStream;
+    if (in == null || !in.markSupported())
+      return false;
+    in.mark(SYNC_LOOK_AHEAD_BYTES);
+    try {
+      boolean executeExpected = describedPortalName != null;
+      int budget = SYNC_LOOK_AHEAD_BYTES;
+      while (true) {
+        if (budget < 5 || in.available() < 5)
+          return false;
+        final int type = in.read();
+        final int length = (in.read() << 24) | (in.read() << 16) | (in.read() << 8) | in.read();
+        budget -= 5;
+        if (type == 'S')
+          return length == 4;
+        if (type != 'E' || !executeExpected || length < 4 || length - 4 > budget || in.available() < length - 4)
+          return false;
+        // Execute: the portal name (a C string) and the row limit
+        final byte[] payload = in.readNBytes(length - 4);
+        budget -= payload.length;
+        final byte[] expected = describedPortalName.getBytes(DatabaseFactory.getDefaultCharset());
+        if (payload.length != expected.length + 5 || payload[expected.length] != 0
+            || !Arrays.equals(payload, 0, expected.length, expected, 0, expected.length))
+          return false;
+        executeExpected = false;
+      }
+    } catch (final IOException e) {
+      // The connection is broken: the next read fails the same way, where it is handled
+      return false;
+    } finally {
+      try {
+        in.reset();
+      } catch (final IOException e) {
+        // Within the mark limit by construction
+        LogManager.instance().log(this, Level.SEVERE, "PSQL: cannot reset the look-ahead of the input stream", e);
+      }
+    }
   }
 
   /**

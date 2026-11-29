@@ -583,6 +583,8 @@ public class TransactionContext implements Transaction {
   private       boolean                              clientManaged               = false;
   // #11588: a server opened this transaction around one request, as its auto-commit, see setImplicit()
   private       boolean                              implicit                    = false;
+  // #13760: a server ends this transaction as one block of several statements, see setEndedAsOneBlock()
+  private       boolean                              endedAsOneBlock             = false;
 
   // #5279: above this many tracked insert reservations the parallel arrays are dropped instead of being reused, so a
   // one-off bulk insert does not keep its (per-record) tracking arrays alive on a long-lived transaction context.
@@ -1808,6 +1810,23 @@ public class TransactionContext implements Transaction {
   /** Declares this transaction opened by a server around one request. See {@link #isImplicit()}. */
   public void setImplicit(final boolean implicit) {
     this.implicit = implicit;
+  }
+
+  /**
+   * Whether the statements sent inside this transaction are committed or discarded together, as one block, by whoever ends it: a
+   * transaction the client opened ({@link #isClientManaged()}), or one a server opened on the client's behalf around several
+   * statements its protocol ends as a whole, the implicit block of a Postgres pipeline up to its Sync (issue #13760). An HA replica
+   * runs a write sent inside such a transaction in it, instead of forwarding it to the leader as a request of its own that the
+   * block's rollback could not undo. Unlike {@link #setClientManaged(boolean)}, declaring a server's block so leaves it
+   * {@link #isImplicit() implicit}. Released by {@link #reset()}.
+   */
+  public boolean isEndedAsOneBlock() {
+    return clientManaged || endedAsOneBlock;
+  }
+
+  /** Declares a transaction a server opened to end as one block of several statements. See {@link #isEndedAsOneBlock()}. */
+  public void setEndedAsOneBlock(final boolean endedAsOneBlock) {
+    this.endedAsOneBlock = endedAsOneBlock;
   }
 
   public boolean hasCallbackKey(final String key) {
@@ -5894,6 +5913,7 @@ public class TransactionContext implements Transaction {
     attachments = null;
     clientManaged = false;
     implicit = false;
+    endedAsOneBlock = false;
     commitLockTimeout = null;
     useWALOverride = null;
     appendOnlyInserts = false;
