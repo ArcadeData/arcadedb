@@ -144,17 +144,17 @@ public class PostgresNetworkListener extends Thread {
     return socket != null ? String.valueOf(socket) : getName();
   }
 
+  /** The wire protocol version the server speaks, as announced in the startup log (issue #13773). */
+  static String protocolVersionLabel() {
+    return PostgresNetworkExecutor.PG_PROTOCOL_MAJOR + "." + PostgresNetworkExecutor.PG_PROTOCOL_MINOR;
+  }
+
   /**
    * Initialize a server socket for communicating with the client.
    *
    * @param hostPortRange
    * @param hostName
    */
-  /** The wire protocol version the server speaks, as announced in the startup log (issue #13773). */
-  static String protocolVersionLabel() {
-    return PostgresNetworkExecutor.PG_PROTOCOL_MAJOR + "." + PostgresNetworkExecutor.PG_PROTOCOL_MINOR;
-  }
-
   private void listen(final String hostName, final String hostPortRange) {
 
     for (final int tryPort : getPorts(hostPortRange)) {
