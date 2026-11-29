@@ -219,7 +219,7 @@ final class CypherStepBuilder {
   }
 
   /**
-   * A SET, a REMOVE or a MERGE with actions holds its rows until every row has written, so the clauses after it read the writes
+   * A SET, a REMOVE, a MERGE with actions or a FOREACH holds its rows until every row has written, so the clauses after it read the writes
    * of every row (issue #12656). One that ends the statement has no clause after it to read them: it hands them out as it
    * writes them, so a bulk write ({@code UNWIND $rows AS row MATCH (n {id: row.id}) SET n += row}) keeps streaming and stays
    * out of the per-operation heap limit.
@@ -231,6 +231,8 @@ final class CypherStepBuilder {
       remove.streamRows();
     else if (root instanceof MergeStep merge)
       merge.streamRows();
+    else if (root instanceof ForeachStep foreach)
+      foreach.streamRows();
     return root;
   }
 
@@ -1023,9 +1025,11 @@ final class CypherStepBuilder {
                 || EagerBarriers.relationshipsMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore)
                 // a subquery before it reads the graph again for the rows that follow (issue #13653)
                 || subqueryReadsPerRow);
+        // The body runs for every row before a clause after it reads one: a later read of the graph (issue #6922), but also a
+        // projection of a node the body of another row wrote (issue #13141). A FOREACH that ends the statement keeps
+        // streaming (withLastWriteStreaming)
         final boolean foreachEagerExecution =
-            database.getConfiguration().getValueAsBoolean(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ)
-                && GraphReadAnalysis.graphReadFollows(clausesInOrder, entryIndex);
+            database.getConfiguration().getValueAsBoolean(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ);
         if (currentStep != null && (eagerness.needsBarrier(foreachClause, boundVariables)
             || eagerness.needsBarrierAfterMerge(foreachClause) || eagerness.needsBarrierForPropertyWrites(foreachClause)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
