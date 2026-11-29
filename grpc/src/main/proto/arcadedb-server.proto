@@ -39,6 +39,9 @@ message DatabaseCredentials {
 // back, every later statement sent to it fails with FAILED_PRECONDITION, CommitTransaction answers committed = false and
 // RollbackTransaction ends it. A LookupByRid, UpdateRecord or DeleteRecord of a record that does not exist answers NOT_FOUND
 // and leaves the transaction open.
+// The transaction runs in the database it was begun on: the transaction_id alone selects it. A request that carries a
+// transaction_id may leave every database name blank; one that names another database - on the request, here, on
+// InsertOptions or on the first InsertChunk / Start - is refused with INVALID_ARGUMENT and leaves the transaction open.
 message TransactionContext {
   string transaction_id = 1;  // optional correlation
   string database       = 2;  // optional if request already has database
@@ -173,6 +176,12 @@ message QueryResult {
   int64  running_total_emitted  = 3;
   bool   is_last_batch          = 4;
   GrpcFacets facets             = 5; // FACETS queries only, on the terminal batch (is_last_batch=true)
+  // Column names of the first row, in projection order, when the rows are a projection (RETURN a, b, c). GrpcRecord.properties is a
+  // protobuf map, which carries no order guarantee: a client that needs positional access reads the order from here. A row that is a
+  // single node or relationship (RETURN n) is sent as that record: its one column name is the projection's. A record row a projection
+  // reshaped (SELECT *, x AS y) lists its projected columns. Empty when the result has no rows or its rows are plain records
+  // (SELECT FROM T). ExecuteQuery sets it on its result; StreamQuery sets the first row's names on every batch that carries rows.
+  repeated string column_names  = 6;
 }
 
 // -----------------------------------------------------------------------------
@@ -559,6 +568,9 @@ message ExecuteCommandResponse {
   QueryUpdateStats stats = 6; // present only for write commands that mutated data
 
   GrpcFacets facets = 7; // FACETS queries only
+
+  // Column names of the first row, in projection order (see QueryResult.column_names).
+  repeated string column_names = 8;
 }
 
 message QueryUpdateStats {

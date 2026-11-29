@@ -23,6 +23,7 @@ import com.arcadedb.bench.runner.CaseFailedWithMetrics;
 import com.arcadedb.bench.runner.Workload;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.SplittableRandom;
 
@@ -112,6 +113,35 @@ class CorrectnessWorkloadTest {
     // S is raised to the 5 s per repetition rule: not under what phase 1 used for the other workloads
     assertThat(CorrectnessWorkload.items(Scale.S)).isGreaterThanOrEqualTo(3_000_000);
     assertThat(CorrectnessWorkload.vectors(Scale.S)).isGreaterThanOrEqualTo(80_000);
+  }
+
+  @Test
+  void theItemTypeNeverAsksForMoreBucketsThanTheEngineAllows() {
+    // TypeBuilder refuses more than 32: at M (20,000,000 items) one bucket per 500,000 rows asked for 41 (Saturday M run)
+    for (final Scale scale : Scale.values())
+      assertThat(CorrectnessWorkload.itemBuckets(scale)).as("buckets at %s", scale).isBetween(8, 32);
+  }
+
+  @Test
+  void everyBucketFitsOneStreamedResponseAtEveryScale() {
+    // the iterated count reads one bucket per response: the server refuses a response of more rows than its ceiling, and the
+    // churn can leave a bucket fuller than the even share, so each must fit twice over
+    final int ceiling = Integer.parseInt(new CorrectnessWorkload().serverSettings().get(CorrectnessWorkload.MAX_RESULT_ROWS));
+    for (final Scale scale : Scale.values()) {
+      final long share = (CorrectnessWorkload.items(scale) + CorrectnessWorkload.itemBuckets(scale) - 1L) / CorrectnessWorkload.itemBuckets(scale);
+      assertThat(2 * share).as("rows of a bucket at %s, twice over", scale).isLessThanOrEqualTo(ceiling);
+    }
+  }
+
+  @Test
+  void theLoadOfTwentyMillionItemsGetsNinetyMinutesAtM() {
+    // native loaded 20,000,000 items past the run's 30 min on perf-01; L keeps the run's limit, so a 100,000,000 item load
+    // costs a release run 30 min instead of hours
+    final Workload w = new CorrectnessWorkload();
+    assertThat(w.prepareLimit(Scale.M)).contains(Duration.ofMinutes(90));
+    assertThat(w.prepareLimit(Scale.XS)).isEmpty();
+    assertThat(w.prepareLimit(Scale.S)).isEmpty();
+    assertThat(w.prepareLimit(Scale.L)).isEmpty();
   }
 
   private static long[] ledger(final int n) {
