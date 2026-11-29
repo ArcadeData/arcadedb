@@ -1642,21 +1642,30 @@ public enum Type {
       // the range is only enforced for a declared property: the plain conversion keeps clamping
       return value.longValue();
 
-    final boolean outOfRange = switch (value) {
-      case BigDecimal bigDecimal -> bigDecimal.compareTo(LONG_BEYOND_MAX_DECIMAL) >= 0 || bigDecimal.compareTo(LONG_BEYOND_MIN_DECIMAL) <= 0;
-      case BigInteger bigInteger -> bigInteger.compareTo(LONG_MAX_INTEGER) > 0 || bigInteger.compareTo(LONG_MIN_INTEGER) < 0;
-      // 2^63 is the first double above the range, and -2^63 is exactly Long.MIN_VALUE
-      outOfRange = doubleValue >= 0x1p63 || doubleValue < -0x1p63;
-    else if (value instanceof Float floatValue)
-      outOfRange = floatValue >= 0x1p63f || floatValue < -0x1p63f;
-    else
-      outOfRange = false;
-    if (outOfRange)
+    if (isBeyondLongRange(value))
       throw new ValueOutOfRangeException(
           "Value '" + value + "' is out of range for type LONG (" + Long.MIN_VALUE + " to " + Long.MAX_VALUE + ")" //
               + forProperty(property));
 
     return value.longValue();
+  }
+
+  /**
+   * Whether {@code value} lies outside the 64-bit range, where {@link Number#longValue()} wraps a {@link BigInteger} or a
+   * {@link BigDecimal} to its low 64 bits and saturates a {@link Double} or a {@link Float}. The fraction of a decimal is
+   * discarded, so 9223372036854775807.5 is still {@link Long#MAX_VALUE} and 2^63 is the first value beyond it. {@code NaN}
+   * is not beyond the range: it has no place in it, and each caller decides what it answers for it. The one rule of the
+   * LONG range check of a property, of the integral narrowing and of {@code convert('LONG')} (issue #13029).
+   */
+  public static boolean isBeyondLongRange(final Number value) {
+    return switch (value) {
+      case BigDecimal bigDecimal -> bigDecimal.compareTo(LONG_BEYOND_MAX_DECIMAL) >= 0 || bigDecimal.compareTo(LONG_BEYOND_MIN_DECIMAL) <= 0;
+      case BigInteger bigInteger -> bigInteger.compareTo(LONG_MAX_INTEGER) > 0 || bigInteger.compareTo(LONG_MIN_INTEGER) < 0;
+      // longValue() SATURATES THESE TWO; 2^63 IS THE FIRST DOUBLE ABOVE THE RANGE, -2^63 IS EXACTLY Long.MIN_VALUE
+      case Double doubleValue -> doubleValue >= 0x1p63 || doubleValue < -0x1p63;
+      case Float floatValue -> floatValue >= 0x1p63f || floatValue < -0x1p63f;
+      case null, default -> false;
+    };
   }
 
   /**
@@ -1720,14 +1729,7 @@ public enum Type {
 
     // A BIG NUMBER BEYOND THE 64-BIT RANGE IS OUT OF EVERY INTEGRAL RANGE, LONG'S INCLUDED: CLAMPING IT TO Long.MAX_VALUE
     // PASSED THE LONG CHECK BELOW AND STORED EVERY SUCH ELEMENT AS THE SAME NUMBER (issue #10756)
-    final boolean beyondLong = switch (value) {
-      case BigDecimal bigDecimal -> bigDecimal.compareTo(LONG_BEYOND_MAX_DECIMAL) >= 0 || bigDecimal.compareTo(LONG_BEYOND_MIN_DECIMAL) <= 0;
-      case BigInteger bigInteger -> bigInteger.compareTo(LONG_MAX_INTEGER) > 0 || bigInteger.compareTo(LONG_MIN_INTEGER) < 0;
-      // longValue() SATURATES THESE TWO; 2^63 IS THE FIRST DOUBLE ABOVE THE RANGE, -2^63 IS EXACTLY Long.MIN_VALUE
-      case Double doubleValue -> doubleValue >= 0x1p63 || doubleValue < -0x1p63;
-      case Float floatValue -> floatValue >= 0x1p63f || floatValue < -0x1p63f;
-      default -> false;
-    };
+    final boolean beyondLong = isBeyondLongRange(value);
     final long longValue = value.longValue();
 
     if (beyondLong || longValue < min || longValue > max)

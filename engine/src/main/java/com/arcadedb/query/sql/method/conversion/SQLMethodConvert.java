@@ -62,7 +62,7 @@ public class SQLMethodConvert extends AbstractSQLMethod {
     // thing and still fails loudly below: that is a query to fix, not a row that does not match.
     if (destType.contains(".")) {
       try {
-        return Type.convertOrNull(context.getDatabase(), value, Class.forName(destType));
+        return convertOrNull(context, value, Class.forName(destType));
       } catch (final ClassNotFoundException e) {
         LogManager.instance().log(this, Level.SEVERE, "Type for destination type was not found", e);
       }
@@ -78,9 +78,21 @@ public class SQLMethodConvert extends AbstractSQLMethod {
             "Unknown type '" + destType + "' in convert(): expected one of " + Arrays.toString(Type.values())
                 + " or a fully qualified Java class name", e);
       }
-      return Type.convertOrNull(context.getDatabase(), value, arcadeType.getDefaultJavaType());
+      return convertOrNull(context, value, arcadeType.getDefaultJavaType());
     }
 
     return null;
+  }
+
+  /**
+   * {@link Type#convertOrNull} with the range of a LONG target held: the plain conversion has no range check for LONG, which it
+   * keeps for the comparison callers that rely on it, so a BigInteger or BigDecimal beyond 64 bits would wrap to its low 64 bits
+   * and a Double or Float would saturate, where INTEGER, SHORT and BYTE answer null (issue #13029). The range is the one a LONG
+   * property holds ({@link Type#isBeyondLongRange}).
+   */
+  private static Object convertOrNull(final CommandContext context, final Object value, final Class<?> targetClass) {
+    if ((targetClass == Long.class || targetClass == Long.TYPE) && value instanceof Number number && Type.isBeyondLongRange(number))
+      return null;
+    return Type.convertOrNull(context.getDatabase(), value, targetClass);
   }
 }
