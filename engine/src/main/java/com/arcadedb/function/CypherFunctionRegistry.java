@@ -393,6 +393,7 @@ public final class CypherFunctionRegistry {
     register(new UtilMd5());
     register(new UtilSha1());
     register(new UtilSha256());
+    register(new UtilSha384());
     register(new UtilSha512());
     register(new UtilCompress());
     register(new UtilDecompress());
