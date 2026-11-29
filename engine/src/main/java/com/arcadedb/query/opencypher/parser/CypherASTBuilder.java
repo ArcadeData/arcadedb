@@ -235,7 +235,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
   public List<WithClause> visitLetClause(final Cypher25Parser.LetClauseContext ctx) {
     final List<WithClause> clauses = new ArrayList<>(ctx.letItem().size());
     for (final Cypher25Parser.LetItemContext item : ctx.letItem()) {
-      if (booleans.findPatternExpressionRecursive(item.expression()) != null)
+      // A bare pattern is refused; the argument of a function-style exists(pattern) is a boolean check (issue #13466)
+      if (BooleanExpressionBuilder.findBarePatternExpression(item.expression()) != null)
         throw new CommandParsingException("UnexpectedSyntax: Pattern expressions are not allowed in LET");
       final Expression expression = expressionBuilder.parseExpression(item.expression());
       final String variable = stripBackticks(item.variable().getText());
@@ -518,8 +519,9 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
 
     for (final Cypher25Parser.SetItemContext itemCtx : ctx.setItem()) {
       if (itemCtx instanceof Cypher25Parser.SetPropContext propCtx) {
-        // Pattern expressions (e.g., (n)-[:REL]->()) are not allowed in SET values
-        if (booleans.findPatternExpressionRecursive(propCtx.expression()) != null)
+        // Bare pattern expressions (e.g., (n)-[:REL]->()) are not allowed in SET values; one inside a
+        // function-style exists(pattern) is a boolean check and is (issue #13466)
+        if (BooleanExpressionBuilder.findBarePatternExpression(propCtx.expression()) != null)
           throw new CommandParsingException("UnexpectedSyntax: Pattern expressions are not allowed in SET values");
         final Cypher25Parser.PropertyExpressionContext propExprCtx = propCtx.propertyExpression();
         final Expression valueExpr = expressionBuilder.parseExpression(propCtx.expression());
@@ -533,7 +535,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
           items.add(new SetClause.SetItem(chainedTarget(baseExpr1, accessors), propertyName, valueExpr));
         } else if (baseExpr1.variable() != null) {
           // Simple variable: SET n.prop = value
-          items.add(new SetClause.SetItem(baseExpr1.variable().getText(), propertyName, valueExpr));
+          items.add(new SetClause.SetItem(stripBackticks(baseExpr1.variable().getText()), propertyName, valueExpr));
         } else if (baseExpr1.parenthesizedExpression() != null) {
           // Try to parse as a complex expression (e.g., CASE WHEN ... THEN t END)
           final Expression targetExpr = expressionBuilder.parseExpression(baseExpr1.parenthesizedExpression().expression());
@@ -549,26 +551,26 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         }
       } else if (itemCtx instanceof Cypher25Parser.SetDynamicPropContext dynCtx) {
         // SET n[keyExpr] = value — dynamic property assignment (issue #5141)
-        if (booleans.findPatternExpressionRecursive(dynCtx.expression()) != null)
+        if (BooleanExpressionBuilder.findBarePatternExpression(dynCtx.expression()) != null)
           throw new CommandParsingException("UnexpectedSyntax: Pattern expressions are not allowed in SET values");
         final Cypher25Parser.DynamicPropertyExpressionContext dynPropExpr = dynCtx.dynamicPropertyExpression();
         final Expression keyExpr = expressionBuilder.parseExpression(dynPropExpr.dynamicProperty().expression());
         final Expression valueExpr = expressionBuilder.parseExpression(dynCtx.expression());
         final Cypher25Parser.Expression1Context baseExpr1 = dynPropExpr.expression1();
         if (baseExpr1.variable() != null) {
-          items.add(new SetClause.SetItem(baseExpr1.variable().getText(), null, keyExpr, valueExpr));
+          items.add(new SetClause.SetItem(stripBackticks(baseExpr1.variable().getText()), null, keyExpr, valueExpr));
         } else {
           final Expression targetExpr = expressionBuilder.parseExpressionFromText(baseExpr1);
           items.add(new SetClause.SetItem(null, targetExpr, keyExpr, valueExpr));
         }
       } else if (itemCtx instanceof Cypher25Parser.SetPropsContext propsCtx) {
         // SET n = {map} — replace all properties
-        final String variable = propsCtx.variable().getText();
+        final String variable = stripBackticks(propsCtx.variable().getText());
         final Expression valueExpr = expressionBuilder.parseExpression(propsCtx.expression());
         items.add(new SetClause.SetItem(variable, valueExpr, SetClause.SetType.REPLACE_MAP));
       } else if (itemCtx instanceof Cypher25Parser.AddPropContext addCtx) {
         // SET n += {map} — merge properties
-        final String variable = addCtx.variable().getText();
+        final String variable = stripBackticks(addCtx.variable().getText());
         final Expression valueExpr = expressionBuilder.parseExpression(addCtx.expression());
         items.add(new SetClause.SetItem(variable, valueExpr, SetClause.SetType.MERGE_MAP));
       } else if (itemCtx instanceof Cypher25Parser.SetLabelsContext labelsCtx) {
@@ -878,8 +880,10 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       items.add(ReturnClause.ReturnItem.star());
     // Always process explicit return items (handles both "WITH expr" and "WITH *, expr AS alias")
     for (final Cypher25Parser.ReturnItemContext itemCtx : body.returnItems().returnItem()) {
-      // Pattern expressions (e.g., (n)-[]->()) are not allowed in WITH projections
-      if (booleans.findPatternExpressionRecursive(itemCtx.expression()) != null)
+      // Bare pattern expressions (e.g., (n)-[]->()) are not allowed in WITH projections; the argument of a
+      // function-style exists(pattern) is a boolean check, as in RETURN (issues #4993, #13466), and so is an operand of
+      // NOT, AND, OR or XOR or a CASE WHEN condition (issue #13616)
+      if (BooleanExpressionBuilder.findBarePatternExpression(itemCtx.expression()) != null)
         throw new CommandParsingException("UnexpectedSyntax: Pattern expressions are not allowed in WITH projections");
       final Expression expr = expressionBuilder.parseExpression(itemCtx.expression());
       final String alias = itemCtx.variable() != null ? stripBackticks(itemCtx.variable().getText()) : null;
@@ -1021,8 +1025,9 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       // Bare pattern expressions (e.g., (n)-[]->()) are not allowed in RETURN projections.
       // A pattern nested inside a function-style exists(pattern) predicate is allowed: it evaluates
       // to a boolean, not a projected path (issue #4993).
-      final Cypher25Parser.PatternExpressionContext patternInReturn = booleans.findPatternExpressionRecursive(itemCtx.expression());
-      if (patternInReturn != null && !booleans.isArgumentOfExistsFunction(patternInReturn))
+      // Every pattern of the item is checked, not only the first one (issue #13466).
+      // So is a pattern in any other boolean position: an operand of NOT, AND, OR or XOR, a CASE WHEN condition (#13616).
+      if (BooleanExpressionBuilder.findBarePatternExpression(itemCtx.expression()) != null)
         throw new CommandParsingException("UnexpectedSyntax: Pattern expressions are not allowed in RETURN projections");
       final Expression expr = expressionBuilder.parseExpression(itemCtx.expression());
       final String alias = itemCtx.variable() != null ? stripBackticks(itemCtx.variable().getText()) : null;
