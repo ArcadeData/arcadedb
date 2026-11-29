@@ -89,12 +89,9 @@ class CypherSetBacktickedVariableIssue13180Test extends TestHelper {
     assertThat(valueOf("n.`x y`")).isEqualTo(4L);
   }
 
-  /**
-   * A parenthesized target is an expression, read by the expression builder. {@code WITH_DOT} is left out: the builder's
-   * text fallback splits a quoted name at its dot in every read position, which is not specific to SET (issue #13751).
-   */
+  /** A parenthesized target is an expression, read by the expression builder. */
   @ParameterizedTest
-  @ValueSource(strings = { PLAIN, QUOTED, WITH_SPACE, WITH_BACKTICK })
+  @ValueSource(strings = { PLAIN, QUOTED, WITH_SPACE, WITH_DOT, WITH_BACKTICK })
   void parenthesizedVariableIsSet(final String variable) {
     create();
 
@@ -161,9 +158,8 @@ class CypherSetBacktickedVariableIssue13180Test extends TestHelper {
     assertThat(valueOf("n.dyn")).isEqualTo(3L);
   }
 
-  /** {@code WITH_DOT} is left out for the reason given on {@link #parenthesizedVariableIsSet}: the RETURN reads the name. */
   @ParameterizedTest
-  @ValueSource(strings = { PLAIN, QUOTED, WITH_SPACE, WITH_BACKTICK })
+  @ValueSource(strings = { PLAIN, QUOTED, WITH_SPACE, WITH_DOT, WITH_BACKTICK })
   void theWrittenValueIsVisibleToTheSameQuery(final String variable) {
     create();
 
