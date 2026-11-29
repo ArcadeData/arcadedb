@@ -20,7 +20,15 @@ package com.arcadedb.server.gremlin;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import org.apache.tinkerpop.gremlin.driver.Cluster;
+import org.apache.tinkerpop.gremlin.driver.remote.DriverRemoteConnection;
+import org.apache.tinkerpop.gremlin.process.traversal.AnonymousTraversalSource;
+import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.server.channel.UnifiedChannelizer;
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * {@link GremlinSessionRequestsIT} on a Gremlin Server configured with TinkerPop's {@code UnifiedChannelizer} (legal
@@ -35,6 +43,28 @@ class GremlinSessionRequestsUnifiedIT extends GremlinSessionRequestsIT {
     super.onServerConfiguration(config);
     config.setValue(GlobalConfiguration.SERVER_MODE, "development");
     config.setValue("gremlin.channelizer", UnifiedChannelizer.class.getName());
+  }
+
+  /** The requests of a session after the first one are queued to it: they run under the same type access. */
+  @Test
+  void laterRequestsOfASessionKeepTheTypeAccessOfTheUser() {
+    createUsers();
+
+    final Cluster cluster = createCluster(READER_USER, READER_PASSWORD);
+    try {
+      final GraphTraversalSource g = AnonymousTraversalSource.traversal()
+          .withRemote(DriverRemoteConnection.using(cluster, getDatabaseName()));
+
+      final GraphTraversalSource gtx = g.tx().begin();
+      assertThat(gtx.V().hasLabel("Probe").count().next()).as("the first request of the session, a permitted read").isEqualTo(1L);
+      assertThat(gtx.V().hasLabel("Probe").count().next()).as("a second permitted read").isEqualTo(1L);
+      assertThat(catchThrowable(() -> gtx.addV("Probe").property("name", "added").iterate()))
+          .as("A later request of the session must not write for a read-only user").hasStackTraceContaining(sessionWriteError());
+    } finally {
+      cluster.close();
+    }
+
+    assertProbeCount(1L);
   }
 
   @Override

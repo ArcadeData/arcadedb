@@ -52,8 +52,8 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
   private static final String REFUSAL         = SessionRestrictingOpProcessor.REFUSAL;
   static final         String DENIED_USER     = "gremlinSessionDenied";
   private static final String DENIED_PASSWORD = "gremlinSessionDenied1";
-  private static final String READER_USER     = "gremlinSessionReader";
-  private static final String READER_PASSWORD = "gremlinSessionReader1";
+  static final         String READER_USER     = "gremlinSessionReader";
+  static final         String READER_PASSWORD = "gremlinSessionReader1";
   private static final String DENIED_GROUP    = "gremlinSessionNoTypeAccess";
   private static final String READER_GROUP    = "gremlinSessionReadOnly";
 
@@ -174,12 +174,12 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
     assertThat(OpLoader.getProcessor("session")).containsInstanceOf(SessionRestrictingOpProcessor.class);
   }
 
-  private void assertProbeCount(final long expected) {
+  void assertProbeCount(final long expected) {
     final Database db = getServerDatabase(0, getDatabaseName());
     assertThat(db.query("sql", "SELECT count(*) as c FROM Probe").next().<Long>getProperty("c")).isEqualTo(expected);
   }
 
-  private void createUsers() {
+  void createUsers() {
     final Database db = getServerDatabase(0, getDatabaseName());
     db.command("sqlscript", "CREATE VERTEX TYPE Probe IF NOT EXISTS;\nINSERT INTO Probe SET name = 'probe';");
 
@@ -203,7 +203,7 @@ class GremlinSessionRequestsIT extends AbstractGremlinServerIT {
           .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put(READER_GROUP))));
   }
 
-  private Cluster createCluster(final String user, final String password) {
+  Cluster createCluster(final String user, final String password) {
     final GraphBinaryMessageSerializerV1 serializer = new GraphBinaryMessageSerializerV1(
         new TypeSerializerRegistry.Builder().addRegistry(new ArcadeIoRegistry()));
 
