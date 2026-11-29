@@ -29,6 +29,8 @@ import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.postgresql.core.BaseConnection;
+import org.postgresql.core.TypeInfo;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -275,6 +277,30 @@ class PostgresColumnTypeResolutionIT extends PostgresWireProtocolTestBase {
         assertThat(resultSet.next()).isTrue();
         assertThat(resultSet.getMetaData().getColumnTypeName(1)).isEqualTo("timestamp");
       }
+    }
+  }
+
+  // Regression: #13730
+  /**
+   * The catalog lookups behind pgjdbc's type cache, for types the driver has no built-in entry for. 42.7.15 respelled them all -
+   * every operator as {@code OPERATOR(pg_catalog.=)}, a type name filtered on {@code pg_is_other_temp_schema}, the search path
+   * read through {@code pg_type_is_visible} - and each one the catalog could not read failed the call that sent it.
+   */
+  @Test
+  void theCatalogLookupsBehindTheDriversTypeCacheAreAnswered() throws Exception {
+    try (final Connection connection = openJdbcConnection()) {
+      final TypeInfo typeInfo = connection.unwrap(BaseConnection.class).getTypeInfo();
+      // the OID of a name, bare and schema-qualified, the name of an OID, the element and the delimiter of an array, and whether a
+      // type is an array
+      assertThat(typeInfo.getPGType("interval")).isEqualTo(PostgresType.INTERVAL.code);
+      assertThat(typeInfo.getPGType("pg_catalog.int2vector")).isEqualTo(PostgresType.INT2VECTOR.code);
+      assertThat(typeInfo.getPGType("interval[]")).isEqualTo(PostgresType.ARRAY_INTERVAL.code);
+      assertThat(typeInfo.getPGType(PostgresType.ARRAY_INT2VECTOR.code)).isEqualTo("_int2vector");
+      assertThat(typeInfo.getPGArrayElement(PostgresType.ARRAY_INTERVAL.code)).isEqualTo(PostgresType.INTERVAL.code);
+      assertThat(typeInfo.getArrayDelimiter(PostgresType.ARRAY_INTERVAL.code)).isEqualTo(',');
+      assertThat(typeInfo.getSQLType(PostgresType.ARRAY_INTERVAL.code)).isEqualTo(Types.ARRAY);
+      assertThat(typeInfo.getSQLType(PostgresType.INTERVAL.code)).isEqualTo(Types.OTHER);
+      assertThat(typeInfo.getSQLType("_int2vector")).isEqualTo(Types.ARRAY);
     }
   }
 

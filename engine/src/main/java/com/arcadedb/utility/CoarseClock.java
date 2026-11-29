@@ -25,29 +25,47 @@ package com.arcadedb.utility;
  * once (issue #8523: the database's "last used" stamp, taken on every schema lookup and record read, made a parallel
  * scan on 12 threads no faster than on one). One daemon thread per JVM keeps it current, started on first use.
  * <p>
- * Never use it to measure a duration or to enforce a deadline: it can lag the real clock by one resolution step.
+ * Never use it to measure a duration or to enforce a deadline: it can lag the real clock by one resolution step. The one place a
+ * window is read from it on purpose is the page cache's eviction throttle (#12971), where 10 ms of lag is irrelevant against a
+ * 100 ms window. On the JVM nothing owns the ticker thread, so an interrupt of it is consumed and it keeps ticking: a clock that
+ * stopped would freeze every reader of it for the rest of the JVM. In a native image the interrupt is the isolate tear-down,
+ * which interrupts every Java thread, daemons included, and waits for each to exit: there the ticker exits on it, or the
+ * tear-down (and the host process embedding the isolate) would hang forever.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class CoarseClock {
   public static final long RESOLUTION_MS = 10;
 
+  /** The property {@code org.graalvm.nativeimage.ImageInfo} reads: "runtime" only in a running native image. */
+  private static final boolean NATIVE_IMAGE = "runtime".equals(System.getProperty("org.graalvm.nativeimage.imagecode"));
+
   private static volatile long now = System.currentTimeMillis();
 
   static {
-    final Thread ticker = new Thread(() -> {
+    final Thread ticker = new Thread(ticker(NATIVE_IMAGE), "ArcadeDB-CoarseClock");
+    ticker.setDaemon(true);
+    ticker.start();
+  }
+
+  /** The loop of the ticker thread. Package-private so a test can run both behaviors on the JVM. */
+  static Runnable ticker(final boolean exitOnInterrupt) {
+    return () -> {
       while (true) {
         try {
           Thread.sleep(RESOLUTION_MS);
         } catch (final InterruptedException e) {
-          Thread.currentThread().interrupt();
-          return;
+          if (exitOnInterrupt) {
+            // native image: the isolate tear-down is waiting for this thread to exit
+            Thread.currentThread().interrupt();
+            return;
+          }
+          // NOT FATAL on the JVM: nothing owns this thread, and a clock that stops ticking freezes every reader of it for the rest
+          // of the JVM (the page cache's eviction throttle would never open again, #12971). The interrupt is consumed, the loop goes on
         }
         now = System.currentTimeMillis();
       }
-    }, "ArcadeDB-CoarseClock");
-    ticker.setDaemon(true);
-    ticker.start();
+    };
   }
 
   private CoarseClock() {

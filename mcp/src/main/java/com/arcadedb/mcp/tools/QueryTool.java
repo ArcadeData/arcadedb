@@ -28,6 +28,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.mcp.MCPConfiguration;
+import com.arcadedb.mcp.MCPRefusalException;
 import com.arcadedb.server.security.ServerSecurityUser;
 
 import java.util.Collections;
@@ -89,11 +90,11 @@ public class QueryTool {
         server, user, databaseName, config, MCPToolUtils.RequiredAccess.READ);
     final Database database = access.database();
 
-    // Verify the query is actually read-only using semantic analysis
+    // Verify the query is actually read-only using semantic analysis: idempotent, and no operation type but a read
     final QueryEngine engine = MCPToolUtils.analyzableQueryEngine(database, language);
     final QueryEngine.AnalyzedQuery analyzed = engine.analyze(query);
-    if (!analyzed.isIdempotent())
-      throw new SecurityException(
+    if (!analyzed.writesNothing())
+      throw new MCPRefusalException(
           "Query contains write operations. Use execute_command tool instead of query tool");
 
     final JsonSerializer serializer = JsonSerializer.createJsonSerializer()
