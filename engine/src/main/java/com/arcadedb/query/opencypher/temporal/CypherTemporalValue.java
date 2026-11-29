@@ -32,6 +32,28 @@ public interface CypherTemporalValue extends Comparable<CypherTemporalValue> {
   Object getTemporalProperty(String name);
 
   /**
+   * Access a named property of this temporal value, refusing a name that is not one of its fields.
+   * <p>
+   * A temporal value has a fixed set of fields: Neo4j answers a type error for any other name, where
+   * {@link #getTemporalProperty(String)} answers null. The property access of a query uses this one, so
+   * {@code datetime('2020-01-01T00:00:00').name} is a type error here too (issue #13811); the callers that
+   * ask for a field that may be absent - {@code date()} built from another temporal, for one - keep using
+   * {@link #getTemporalProperty(String)}.
+   *
+   * @param name the field to read
+   *
+   * @return the value of the field
+   *
+   * @throws com.arcadedb.exception.TypeMismatchException if the temporal value has no such field
+   */
+  default Object getTemporalPropertyOrThrow(final String name) {
+    final Object value = getTemporalProperty(name);
+    if (value == null)
+      throw new com.arcadedb.exception.TypeMismatchException("No such field: " + name);
+    return value;
+  }
+
+  /**
    * The {@code java.time} value a Cypher date, time or datetime wraps, or {@code value} itself for anything else. The one conversion
    * the wire protocols (Bolt, gRPC, Postgres) apply before they encode a value, so a property read through Cypher is sent as the
    * same type as through SQL (issue #11955). A {@link CypherDuration} is returned as is: no single {@code java.time} type holds
