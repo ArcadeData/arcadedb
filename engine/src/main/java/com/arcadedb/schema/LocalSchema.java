@@ -315,6 +315,12 @@ public class LocalSchema implements Schema {
    * publishes a new generation single-writer.
    */
   private volatile    boolean                                bucketTypeMapsStale           = false;
+  /**
+   * How many times the bucket maps were marked stale. A rebuild resets {@link #bucketTypeMapsStale} only when this has not
+   * moved since it started reading the types: a mark is a plain write that does not wait for a rebuild in flight on another
+   * thread, and a reset over it would lose it (issue #13736).
+   */
+  private final       AtomicLong                             bucketTypeMapsStaleMarks      = new AtomicLong();
   /** Length of the last schema file written, to size the buffer of the next one (issue #10247). */
   private             int                                    lastSchemaFileLength          = 0;
   private             long                                   bucketTypeMapRebuilds         = 0;
@@ -4935,7 +4941,7 @@ public class LocalSchema implements Schema {
     if (graph == published.types()) {
       retireTimeSeriesTypesOf(graph);
       // the bucket maps describe the graph being emptied: rebuilt from the new one as it is assembled
-      bucketTypeMapsStale = true;
+      markBucketTypeMapsStale();
     }
     graph.clear();
     if (isStagingPublication())
@@ -7126,7 +7132,7 @@ public class LocalSchema implements Schema {
                 // A change that failed part way may have attached or detached a bucket that a hook reported before the
                 // failure: the bucket maps are rebuilt from the types, as every save used to, rather than trusted, at once, so no
                 // lock-free reader resolves a bucket to a type through an entry the failed change left behind (issue #10247)
-                bucketTypeMapsStale = true;
+                markBucketTypeMapsStale();
                 try {
                   rebuildBucketTypeMap();
                 } catch (final RuntimeException e) {
@@ -7686,13 +7692,22 @@ public class LocalSchema implements Schema {
     if (isStagingPublication())
       stagedBucketOwners.remove(bucket.getFileId(), type);
     else
-      bucketTypeMapsStale = true;
+      markBucketTypeMapsStale();
   }
 
   /** A change of the buckets a type involves without owning them that only a full rebuild follows (issue #10247). */
   void bucketMembershipChanged() {
     if (!isStagingPublication())
-      bucketTypeMapsStale = true;
+      markBucketTypeMapsStale();
+  }
+
+  /**
+   * Marks the published bucket maps stale. The mark is counted before the flag is raised, which is what lets a rebuild that
+   * was reading the types while the mark arrived tell that its maps are older than the mark (issue #13736).
+   */
+  private void markBucketTypeMapsStale() {
+    bucketTypeMapsStaleMarks.incrementAndGet();
+    bucketTypeMapsStale = true;
   }
 
   /**
@@ -7789,6 +7804,8 @@ public class LocalSchema implements Schema {
    */
   private Map<Integer, LocalDocumentType>[] rebuildBucketTypeMap() {
     typesChanged();
+    // READ BEFORE THE TYPES ARE: A MARK COUNTED AFTER THIS MAY DESCRIBE A CHANGE THE MAPS BELOW DO NOT HOLD (issue #13736)
+    final long staleMarks = bucketTypeMapsStaleMarks.get();
     final Map<Integer, LocalDocumentType>[] maps = computeBucketTypeMaps();
 
     if (isStagingPublication()) {
@@ -7799,7 +7816,16 @@ public class LocalSchema implements Schema {
     }
 
     published = new SchemaState(published.types(), maps[0], maps[1]);
-    bucketTypeMapsStale = false;
+    // THE MAPS ARE CURRENT ONLY IF NOTHING MARKED THEM STALE WHILE THEY WERE BEING BUILT. A mark made outside a frame (a type
+    // rename moving its files before its frame opens) does not wait for this rebuild, and resetting the flag over it would
+    // publish the maps of before the change as current, with nothing left to say they are not. Left stale, the next lookup or
+    // refresh rebuilds them. The mark counts first and raises the flag second, so a mark that lands after the reset below is
+    // either seen by the comparison that follows it, or raises the flag after it (issue #13736)
+    if (bucketTypeMapsStaleMarks.get() == staleMarks) {
+      bucketTypeMapsStale = false;
+      if (bucketTypeMapsStaleMarks.get() != staleMarks)
+        bucketTypeMapsStale = true;
+    }
     ++bucketTypeMapRebuilds;
     requestColumnarReconcile();
     return maps;

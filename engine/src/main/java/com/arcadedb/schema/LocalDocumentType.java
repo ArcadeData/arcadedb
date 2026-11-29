@@ -3577,16 +3577,28 @@ public class LocalDocumentType implements DocumentType {
       if (extBucket == null || extBucket.count() == 0L)
         toDrop.add(entry.getKey());
     }
-    for (final Integer primaryBucketId : toDrop) {
-      final Integer extBucketId = externalBucketIdByPrimaryBucketId.remove(primaryBucketId);
-      if (extBucketId == null)
-        continue;
-      schema.bucketMembershipChanged();
-      final LocalBucket extBucket = schema.getBucketById(extBucketId, false);
-      if (extBucket != null)
-        schema.dropBucket(extBucket.getName());
+    if (toDrop.isEmpty()) {
+      schema.saveConfiguration();
+      return;
     }
-    schema.saveConfiguration();
+    // ONE FRAME FOR THE UNPAIRING AND THE DROPS: the unpairing changes which buckets this type involves, and outside a frame
+    // it ran without the database write lock, while the frame of another thread could be rebuilding the bucket maps from the
+    // types. That rebuild read the pair, this thread removed it and marked the maps stale, and the rebuild published the pair
+    // and reset the mark: the dropped-to-be bucket went on answering to this type, and the next refresh of the other frame
+    // found maps that differ from the types (issue #13736). Inside the frame this thread is the one that publishes the maps
+    // (issue #13696), and the frame saves the schema once when it ends
+    recordFileChanges(() -> {
+      for (final Integer primaryBucketId : toDrop) {
+        final Integer extBucketId = externalBucketIdByPrimaryBucketId.remove(primaryBucketId);
+        if (extBucketId == null)
+          continue;
+        schema.bucketMembershipChanged();
+        final LocalBucket extBucket = schema.getBucketById(extBucketId, false);
+        if (extBucket != null)
+          schema.dropBucket(extBucket.getName());
+      }
+      return null;
+    });
   }
 
   /**
