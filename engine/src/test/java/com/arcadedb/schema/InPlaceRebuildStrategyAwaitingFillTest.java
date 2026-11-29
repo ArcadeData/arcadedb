@@ -41,17 +41,15 @@ class InPlaceRebuildStrategyAwaitingFillTest extends TestHelper {
   void repairsMissingBucketIndexesAgreesWithTheAwaitingFillFlag(final String kind) {
     final String typeName = "Doc_" + kind;
     database.command("sql", "CREATE DOCUMENT TYPE " + typeName);
-    final String indexName;
-    if (kind.equals("LSM_VECTOR")) {
-      database.command("sql", "CREATE PROPERTY " + typeName + ".p ARRAY_OF_FLOATS");
-      database.command("sql",
-          "CREATE INDEX ON " + typeName + " (p) LSM_VECTOR METADATA { \"dimensions\": 2, \"similarity\": \"EUCLIDEAN\" }");
-    } else {
-      database.command("sql", "CREATE PROPERTY " + typeName + ".p STRING");
-      database.command("sql", "CREATE INDEX ON " + typeName + " (p) " + (kind.equals("LSM_TREE") ? "NOTUNIQUE" : kind.equals("HASH") ?
-          "NOTUNIQUE_HASH" : kind));
-    }
-    indexName = typeName + "[p]";
+    final String indexName = typeName + "[p]";
+    database.command("sql", "CREATE PROPERTY " + typeName + ".p " + (kind.equals("LSM_VECTOR") ? "ARRAY_OF_FLOATS" : "STRING"));
+    final String indexClause = switch (kind) {
+      case "LSM_TREE" -> "NOTUNIQUE";
+      case "HASH" -> "NOTUNIQUE_HASH";
+      case "LSM_VECTOR" -> "LSM_VECTOR METADATA { \"dimensions\": 2, \"similarity\": \"EUCLIDEAN\" }";
+      default -> kind;
+    };
+    database.command("sql", "CREATE INDEX ON " + typeName + " (p) " + indexClause);
 
     final TypeIndex typeIndex = (TypeIndex) database.getSchema().getIndexByName(indexName);
     final IndexInternal onBucket = typeIndex.getIndexesOnBuckets()[0];
