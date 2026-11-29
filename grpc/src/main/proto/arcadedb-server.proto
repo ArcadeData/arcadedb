@@ -39,6 +39,9 @@ message DatabaseCredentials {
 // back, every later statement sent to it fails with FAILED_PRECONDITION, CommitTransaction answers committed = false and
 // RollbackTransaction ends it. A LookupByRid, UpdateRecord or DeleteRecord of a record that does not exist answers NOT_FOUND
 // and leaves the transaction open.
+// The transaction runs in the database it was begun on: the transaction_id alone selects it. A request that carries a
+// transaction_id may leave every database name blank; one that names another database - on the request, here, on
+// InsertOptions or on the first InsertChunk / Start - is refused with INVALID_ARGUMENT and leaves the transaction open.
 message TransactionContext {
   string transaction_id = 1;  // optional correlation
   string database       = 2;  // optional if request already has database

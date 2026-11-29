@@ -507,13 +507,42 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * that opened it; otherwise a gRPC {@code PERMISSION_DENIED} (or {@code UNAUTHENTICATED}) is thrown. This
    * closes the transaction-hijack where a caller guessing another user's transaction id could drive it on a
    * database it cannot otherwise access.
+   * <p>
+   * A transaction runs in the database it was begun on, whatever the request names, so a request that names another
+   * database is refused rather than run where the caller did not send it (issue #13241).
+   *
+   * @param requestDatabase     the database the request itself names, blank when it names none
+   * @param transactionDatabase the database the request's TransactionContext names, blank when it names none
    */
-  private TransactionContext resolveAuthorizedTransaction(final String txId, final DatabaseCredentials credentials) {
+  private TransactionContext resolveAuthorizedTransaction(final String txId, final DatabaseCredentials credentials,
+      final String requestDatabase, final String transactionDatabase) {
     final TransactionContext txCtx = lookupActiveTransaction(txId);
     if (txCtx == null)
       return null;
     authorizeTransactionAccess(txCtx, credentials);
+    requireTransactionDatabase(txCtx, requestDatabase);
+    requireTransactionDatabase(txCtx, transactionDatabase);
     return txCtx;
+  }
+
+  /**
+   * Refuses a request that names a database other than the one its transaction was begun on (issue #13241). The
+   * transaction's own database is where every statement of it runs, so a statement addressed elsewhere would be
+   * executed in a database the caller did not name and answered as a success: HTTP refuses the same mix-up with
+   * "Invalid transactional context (different db)". A blank name is no name: the transaction id alone selects the
+   * database, which keeps a client that sends only the id working.
+   * <p>
+   * Called after {@link #authorizeTransactionAccess}, so the transaction's database is named only to a caller that is
+   * allowed on it and owns the transaction.
+   */
+  private static void requireTransactionDatabase(final TransactionContext txCtx, final String namedDatabase) {
+    if (namedDatabase == null || namedDatabase.isBlank())
+      return;
+    final String transactionDatabase = txCtx.db.getName();
+    if (!namedDatabase.equals(transactionDatabase))
+      throw Status.INVALID_ARGUMENT.withDescription(
+          "Invalid transactional context (different db): transaction " + txCtx.txId + " was begun on database '"
+              + transactionDatabase + "', the request names database '" + namedDatabase + "'").asRuntimeException();
   }
 
   /**
@@ -873,7 +902,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       final boolean hasTx = req.hasTransaction();
       final var tx = hasTx ? req.getTransaction() : null;
       final String incomingTxId = hasTx && tx != null ? tx.getTransactionId() : null;
-      final TransactionContext txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+      final TransactionContext txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials(), req.getDatabase(), req.getTransaction().getDatabase());
 
       if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
         // The client supplied a transaction id that is no longer active (e.g. reaped). Reject instead of
@@ -1234,7 +1263,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final String incomingTxId = req.hasTransaction() ? req.getTransaction().getTransactionId() : null;
     final TransactionContext txCtx;
     try {
-      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials(), req.getDatabase(), req.getTransaction().getDatabase());
     } catch (final StatusRuntimeException e) {
       resp.onError(e);
       return;
@@ -1392,7 +1421,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final String incomingTxId = req.hasTransaction() ? req.getTransaction().getTransactionId() : null;
     final TransactionContext txCtx;
     try {
-      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials(), req.getDatabase(), req.getTransaction().getDatabase());
     } catch (final StatusRuntimeException e) {
       resp.onError(e);
       return;
@@ -1453,7 +1482,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final String incomingTxId = req.hasTransaction() ? req.getTransaction().getTransactionId() : null;
     final TransactionContext txCtx;
     try {
-      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials(), req.getDatabase(), req.getTransaction().getDatabase());
     } catch (final StatusRuntimeException e) {
       resp.onError(e);
       return;
@@ -1643,7 +1672,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final String incomingTxId = req.hasTransaction() ? req.getTransaction().getTransactionId() : null;
     final TransactionContext txCtx;
     try {
-      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+      txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials(), req.getDatabase(), req.getTransaction().getDatabase());
     } catch (final StatusRuntimeException e) {
       resp.onError(e);
       return;
@@ -1751,7 +1780,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       final TransactionContext txCtx;
       try {
-        txCtx = resolveAuthorizedTransaction(incomingTxId, request.getCredentials());
+        txCtx = resolveAuthorizedTransaction(incomingTxId, request.getCredentials(), request.getDatabase(), request.getTransaction().getDatabase());
       } catch (final StatusRuntimeException e) {
         // Preserve the authz/authn status (PERMISSION_DENIED/UNAUTHENTICATED) instead of masking it.
         responseObserver.onError(e);
@@ -2191,6 +2220,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // able to commit (or, via the removal, disrupt) another user's transaction.
     try {
       authorizeTransactionAccess(txCtx, req.getCredentials());
+      // Refused before the claim below, so the transaction stays open for the commit that names it correctly
+      requireTransactionDatabase(txCtx, req.getTransaction().getDatabase());
     } catch (final StatusRuntimeException e) {
       rsp.onError(e);
       return;
@@ -2308,6 +2339,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // Enforce ownership + per-database authorization before mutating anything.
     try {
       authorizeTransactionAccess(txCtx, req.getCredentials());
+      requireTransactionDatabase(txCtx, req.getTransaction().getDatabase());
     } catch (final StatusRuntimeException e) {
       rsp.onError(e);
       return;
@@ -2399,7 +2431,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // reaped) is rejected instead of silently running as a throwaway read.
       final TransactionContext txCtx;
       try {
-        txCtx = resolveAuthorizedTransaction(incomingTxId, request.getCredentials());
+        txCtx = resolveAuthorizedTransaction(incomingTxId, request.getCredentials(), request.getDatabase(), request.getTransaction().getDatabase());
       } catch (final StatusRuntimeException e) {
         terminated = true;
         responseObserver.onError(e);
@@ -2842,7 +2874,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // instead of being downgraded to Status.INTERNAL, mirroring createRecord/updateRecord/etc.
       final TransactionContext txCtx;
       try {
-        txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+        txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials(), req.getDatabase(), req.getTransaction().getDatabase());
+        // The options name a database too, the one a load outside a transaction opens
+        if (txCtx != null)
+          requireTransactionDatabase(txCtx, req.getOptions().getDatabase());
       } catch (final StatusRuntimeException e) {
         resp.onError(e);
         return;
@@ -3013,7 +3048,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             // otherwise "successful" InsertSummary.
             final TransactionContext txCtx;
             try {
-              txCtx = resolveAuthorizedTransaction(incomingTxId, c.getCredentials());
+              txCtx = resolveAuthorizedTransaction(incomingTxId, c.getCredentials(), c.getDatabase(), c.getTransaction().getDatabase());
+              // The options as the client sent them: "effective" already carries the chunk's database over theirs
+              if (txCtx != null)
+                requireTransactionDatabase(txCtx, sent.getDatabase());
             } catch (final StatusRuntimeException sre) {
               cancelled.set(true);
               out.onError(sre);
@@ -4003,7 +4041,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     ProtocolContext.set("grpc");
     try {
       final String incomingTxId = req.hasTransaction() ? req.getTransaction().getTransactionId() : null;
-      final TransactionContext txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials());
+      final TransactionContext txCtx = resolveAuthorizedTransaction(incomingTxId, req.getCredentials(), req.getDatabase(), req.getTransaction().getDatabase());
       if (isUnknownSuppliedTransaction(incomingTxId, txCtx))
         throw unknownTransactionStatus(incomingTxId).asRuntimeException();
 
@@ -4425,7 +4463,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     try {
       final TimeSeriesLatestResponse response = readInTransaction(
           req.hasTransaction() ? req.getTransaction().getTransactionId() : null,
-          req.getDatabase(), req.getCredentials(), db -> latestOf(req, (DatabaseInternal) db));
+          req.getDatabase(), req.getTransaction().getDatabase(), req.getCredentials(), db -> latestOf(req, (DatabaseInternal) db));
 
       resp.onNext(response);
       responded = true;
@@ -4835,7 +4873,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 final String incomingTxId = hasTx ? startMsg.getTransaction().getTransactionId() : "";
                 final TransactionContext txCtx;
                 try {
-                  txCtx = resolveAuthorizedTransaction(incomingTxId, startMsg.getCredentials());
+                  txCtx = resolveAuthorizedTransaction(incomingTxId, startMsg.getCredentials(), startMsg.getDatabase(),
+                      startMsg.getTransaction().getDatabase());
+                  if (txCtx != null)
+                    requireTransactionDatabase(txCtx, opts.getDatabase());
                 } catch (final StatusRuntimeException sre) {
                   out.onError(sre);
                   streamExecutor.shutdown();
@@ -6106,7 +6147,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   public void vectorSearch(final VectorSearchRequest request, final StreamObserver<VectorSearchResponse> resp) {
     GrpcUnaryCall.respond(resp,
         () -> readInTransaction(request.hasTransaction() ? request.getTransaction().getTransactionId() : null,
-            request.getDatabase(), request.getCredentials(), db -> GrpcVectorSearch.search(db, request, newEncodingBudget())),
+            request.getDatabase(), request.getTransaction().getDatabase(), request.getCredentials(),
+            db -> GrpcVectorSearch.search(db, request, newEncodingBudget())),
         e -> toSearchStatus("VectorSearch", e));
   }
 
@@ -6117,7 +6159,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   public void hybridSearch(final HybridSearchRequest request, final StreamObserver<HybridSearchResponse> resp) {
     GrpcUnaryCall.respond(resp,
         () -> readInTransaction(request.hasTransaction() ? request.getTransaction().getTransactionId() : null,
-            request.getDatabase(), request.getCredentials(), db -> GrpcVectorSearch.hybridSearch(db, request, newEncodingBudget())),
+            request.getDatabase(), request.getTransaction().getDatabase(), request.getCredentials(),
+            db -> GrpcVectorSearch.hybridSearch(db, request, newEncodingBudget())),
         e -> toSearchStatus("HybridSearch", e));
   }
 
@@ -6128,7 +6171,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   public void fullTextSearch(final FullTextSearchRequest request, final StreamObserver<FullTextSearchResponse> resp) {
     GrpcUnaryCall.respond(resp,
         () -> readInTransaction(request.hasTransaction() ? request.getTransaction().getTransactionId() : null,
-            request.getDatabase(), request.getCredentials(), db -> GrpcVectorSearch.fullTextSearch(db, request, newEncodingBudget())),
+            request.getDatabase(), request.getTransaction().getDatabase(), request.getCredentials(),
+            db -> GrpcVectorSearch.fullTextSearch(db, request, newEncodingBudget())),
         e -> toSearchStatus("FullTextSearch", e));
   }
 
@@ -6172,9 +6216,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * @param incomingTxId the request's transaction id, or null when the request carried no TransactionContext
    * @param body         the read, which must not retain the database handle beyond the call
    */
-  private <T> T readInTransaction(final String incomingTxId, final String databaseName,
+  private <T> T readInTransaction(final String incomingTxId, final String databaseName, final String transactionDatabase,
       final DatabaseCredentials credentials, final DatabaseRead<T> body) throws Exception {
-    final TransactionContext txCtx = resolveAuthorizedTransaction(incomingTxId, credentials);
+    final TransactionContext txCtx = resolveAuthorizedTransaction(incomingTxId, credentials, databaseName, transactionDatabase);
 
     if (isUnknownSuppliedTransaction(incomingTxId, txCtx))
       throw unknownTransactionStatus(incomingTxId).asRuntimeException();
