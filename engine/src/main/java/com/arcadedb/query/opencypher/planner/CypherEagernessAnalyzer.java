@@ -38,6 +38,7 @@ import com.arcadedb.query.opencypher.ast.MapProjectionExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.MergeClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.OrderByClause;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
@@ -56,6 +57,7 @@ import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -922,6 +924,180 @@ public final class CypherEagernessAnalyzer {
       }
     }
     return false;
+  }
+
+  // The names bound ahead of a clause when the planner does not track them: every name, so that no variable is taken for one
+  // a clause binds anew on every row (a CREATE of a bound node creates nothing for it). Only contains() answers: observeClause()
+  // asks nothing else of its boundVariables, and the set must never be iterated, sized or copied
+  private static final Set<String> EVERY_NAME_BOUND = new AbstractSet<>() {
+    @Override
+    public boolean contains(final Object name) {
+      return true;
+    }
+
+    @Override
+    public Iterator<String> iterator() {
+      return Collections.emptyIterator();
+    }
+
+    @Override
+    public int size() {
+      return 0;
+    }
+  };
+
+  /**
+   * Whether a clause after the SET, REMOVE or MERGE at {@code writeIndex} reads per row a property or a label that write writes,
+   * or an entity whole ({@code RETURN n}, {@code properties(n)}, a node handed to a function), so that the write must run for
+   * every row before the first row moves on (issue #12656). When nothing after it does, the write hands its rows out as it writes
+   * them and the rows run clause after clause in their order, as in Neo4j, which plants its {@code Eager} only where a later
+   * read conflicts with an earlier write: in {@code SET n.a = row.v FOREACH (_ IN CASE WHEN row.v IS NULL THEN [1] ELSE [] END |
+   * REMOVE n.a)} the FOREACH of a row no longer runs after the SET of every later row (issue #13120).
+   * <p>
+   * Reads are weighed by key, as {@link #needsBarrierForPropertyWrites(SetClause)} weighs them in the other direction: a read of
+   * {@code row.v} does not conflict with a write of {@code n.a}, and a read of a variable known to hold no record (an UNWIND of a
+   * literal list or of a parameter of plain maps) conflicts with nothing. The graph reads of the clauses after it (a MATCH, a
+   * MERGE, a procedure, a subquery) are not weighed here: {@code GraphReadAnalysis.graphReadFollows} answers them. A LIMIT or a
+   * statement-level WHERE after it keeps it draining, as does anything this method cannot see, so an unsure answer costs the
+   * streaming and never the order the reads see.
+   *
+   * @param statement  the statement whose clauses these are, for its RETURN, ORDER BY, WHERE and LIMIT
+   * @param clauses    the statement's clauses in textual order
+   * @param writeIndex the index of the write clause in {@code clauses}
+   * @param parameters the parameters of the execution being planned, or null
+   */
+  public static boolean writeIsReadLater(final CypherStatement statement, final List<ClauseEntry> clauses, final int writeIndex,
+      final Map<String, Object> parameters) {
+    if (clauses == null || writeIndex < 0 || writeIndex >= clauses.size())
+      return true;
+    if (statement != null && (statement.getLimit() != null || statement.getWhereClause() != null))
+      return true;
+    final ClauseEntry write = clauses.get(writeIndex);
+    final CypherEagernessAnalyzer reads = new CypherEagernessAnalyzer(true, parameters);
+    // what the clauses up to the write bind (the variables that hold no record), without the reads they make
+    for (int i = 0; i <= writeIndex; i++)
+      reads.observeClause(clauses.get(i), false, EVERY_NAME_BOUND);
+    reads.clearReadFootprint();
+
+    boolean drained = false;
+    for (int i = writeIndex + 1; i < clauses.size() && !drained; i++) {
+      final ClauseEntry entry = clauses.get(i);
+      if (entry.getType() == ClauseEntry.ClauseType.WITH) {
+        final WithClause withClause = entry.getTypedClause();
+        if (withClause.getLimit() != null)
+          return true;
+        reads.observeWholeEntityReads(withClause);
+        // an aggregation reads its whole input before it hands out a row: what follows it reads the writes of every row
+        drained = withClause.hasAggregations();
+      } else
+        CypherExpressionWalker.walk(entry, reads.new WholeEntityReadCollector(false, Set.of()));
+      reads.observeClause(entry, false, EVERY_NAME_BOUND);
+    }
+
+    if (!drained && statement != null) {
+      final List<Expression> statementReads = new ArrayList<>();
+      if (statement.getReturnClause() != null)
+        for (final ReturnClause.ReturnItem item : statement.getReturnClause().getReturnItems())
+          statementReads.add(item.getExpression());
+      if (statement.getOrderByClause() != null)
+        for (final OrderByClause.OrderByItem item : statement.getOrderByClause().getItems())
+          statementReads.add(item.getExpressionAST());
+      for (final Expression expression : statementReads)
+        reads.observeExpressionReads(expression);
+    }
+
+    if (reads.anyRead)
+      return true;
+    return switch (write.getType()) {
+      case SET -> reads.setIsRead(write.getTypedClause());
+      case REMOVE -> {
+        final RemoveClause removeClause = write.getTypedClause();
+        yield reads.needsBarrierForPropertyWrites(removeClause) || reads.needsBarrier(removeClause);
+      }
+      case MERGE -> {
+        final MergeClause mergeClause = write.getTypedClause();
+        // a SET right after the MERGE can be absorbed by its step, which then writes it too
+        final ClauseEntry next = writeIndex + 1 < clauses.size() ? clauses.get(writeIndex + 1) : null;
+        yield reads.needsBarrierForPropertyWrites(mergeClause) || reads.needsBarrierForLabelWrites(mergeClause)
+            || reads.setIsRead(mergeClause.getOnCreateSet()) || reads.setIsRead(mergeClause.getOnMatchSet())
+            || (next != null && next.getType() == ClauseEntry.ClauseType.SET && reads.setIsRead(next.getTypedClause()));
+      }
+      default -> true;
+    };
+  }
+
+  private boolean setIsRead(final SetClause setClause) {
+    return setClause != null && (needsBarrierForPropertyWrites(setClause) || needsBarrier(setClause));
+  }
+
+  /** The reads of a WITH: its items but the ones that forward a variable as it is, its WHERE and its ORDER BY. */
+  private void observeWholeEntityReads(final WithClause withClause) {
+    final WholeEntityReadCollector collector = new WholeEntityReadCollector(false, Set.of());
+    for (final ReturnClause.ReturnItem item : withClause.getItems())
+      if (!(item.getExpression() instanceof VariableExpression))
+        CypherExpressionWalker.walk(item.getExpression(), collector);
+    if (withClause.getWhereClause() != null && withClause.getWhereClause().getConditionExpression() != null)
+      CypherExpressionWalker.walk(withClause.getWhereClause().getConditionExpression(), collector);
+    if (withClause.getOrderByClause() != null)
+      for (final OrderByClause.OrderByItem item : withClause.getOrderByClause().getItems())
+        CypherExpressionWalker.walk(item.getExpressionAST(), collector);
+  }
+
+  /** Every read of one expression the statement evaluates after its clauses (a RETURN item, an ORDER BY key). */
+  private void observeExpressionReads(final Expression expression) {
+    if (expression == null)
+      return;
+    CypherExpressionWalker.walk(expression, collectorFor(List.of()));
+    CypherExpressionWalker.walk(expression, new PropertyReadCollector(pendingPropertyReads, false, Set.of(), List.of(), Map.of()));
+    CypherExpressionWalker.walk(expression, new LabelReadCollector(false, Set.of(), List.of()));
+    CypherExpressionWalker.walk(expression, new WholeEntityReadCollector(false, Set.of()));
+  }
+
+  /**
+   * Collects a variable an expression reads whole, as a read of every key and of the labels: {@code RETURN n},
+   * {@code properties(n)}, {@code collect(n)}, {@code DELETE n}. A property access reads through the name and is not one.
+   */
+  private final class WholeEntityReadCollector implements CypherExpressionWalker.Visitor {
+    private final boolean     nested;
+    private final Set<String> shadowed;
+
+    private WholeEntityReadCollector(final boolean nested, final Set<String> shadowed) {
+      this.nested = nested;
+      this.shadowed = shadowed;
+    }
+
+    @Override
+    public void visit(final Expression expression) {
+      if (!(expression instanceof VariableExpression variable))
+        return;
+      final String name = variable.getVariableName();
+      final boolean known = !nested && name != null && !shadowed.contains(name);
+      observePropertyRead(pendingPropertyReads, known ? name : null, null, null);
+      if (!known || !nonRecordVariables.contains(name))
+        pendingLabelReads.add(known ? name : null);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      return new WholeEntityReadCollector(true, shadowed);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forLocalBindings(final String... variables) {
+      final Set<String> local = new HashSet<>(shadowed);
+      local.addAll(Arrays.asList(variables));
+      return new WholeEntityReadCollector(nested, local);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
+      if (entry.getType() == ClauseEntry.ClauseType.FOREACH) {
+        final Set<String> local = new HashSet<>(shadowed);
+        local.add(((ForeachClause) entry.getClause()).getVariable());
+        return new WholeEntityReadCollector(nested, local);
+      }
+      return this;
+    }
   }
 
   private void observePropertyWrite(final String property, final Expression keyExpression) {

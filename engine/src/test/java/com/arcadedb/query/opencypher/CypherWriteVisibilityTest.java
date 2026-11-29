@@ -1924,7 +1924,8 @@ class CypherWriteVisibilityTest {
       for (final String write : List.of("SET n.v = i", "REMOVE n.v", "MERGE (n)-[:R]->(:Leaf) ON CREATE SET n.v = i")) {
         rows("UNWIND range(1, 50) AS i MATCH (n:Node {id: i}) " + write, "i");
 
-        assertThatThrownBy(() -> rows("UNWIND range(1, 50) AS i MATCH (n:Node {id: i}) " + write + " RETURN i", "i"))
+        // the RETURN reads what the write writes, so the write holds its rows (a RETURN of i alone would not: issue #13120)
+        assertThatThrownBy(() -> rows("UNWIND range(1, 50) AS i MATCH (n:Node {id: i}) " + write + " RETURN i, n.v AS v", "i"))
             .as(write)
             .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
       }
