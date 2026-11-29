@@ -18,7 +18,6 @@
  */
 package com.arcadedb.function.coll;
 
-import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.utility.LongRangeList;
@@ -68,10 +67,10 @@ public class CollRemove extends AbstractCollFunction {
 
     // Issue #10850: a whole number or a type error - intValue() read 1.9 as 1 and 4294967297 as 1
     final long longIndex = CypherFunctionHelper.requireWholeNumberArgument(args[1], getName(), "index");
-    if (longIndex < 0)
-      throw new CommandSemanticException(getName() + "() does not support negative index: " + longIndex);
-    if (longIndex >= list.size())
-      throw new CommandSemanticException(getName() + "() index " + longIndex + " is out of range for list of size " + list.size());
+    // Issue #13795: an index outside the list is ignored, as in APOC: the list is answered unchanged instead of
+    // raising an error Neo4j never raises
+    if (longIndex < 0 || longIndex >= list.size())
+      return list;
     final int index = (int) longIndex;
     if (args.length > 2 && args[2] == null)
       return null;
