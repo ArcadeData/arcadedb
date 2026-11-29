@@ -23,6 +23,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -119,6 +120,33 @@ class CypherCallImportingWithAliasIssue13282Test extends TestHelper {
         .containsExactly("1,true", "2,true");
     assertThat(drain("UNWIND [1, 2] AS x CALL { WITH reduce(x = 0, y IN [1, 2, 3] | x + y) AS s RETURN s } RETURN x, s ORDER BY x"))
         .containsExactly("1,6", "2,6");
+  }
+
+  /**
+   * An undefined name deep inside nested implicit-scope bodies is refused after one walk: the refusal is never re-validated at
+   * every enclosing level, which took time exponential in the nesting depth.
+   */
+  @Test
+  @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD) // a hang detector, not a latency bound
+  void anUndefinedNameUnderDeeplyNestedBodiesIsRefusedOnce() {
+    final int depth = 40;
+    final StringBuilder query = new StringBuilder("WITH 1 AS o ");
+    for (int level = 0; level < depth; level++)
+      query.append("CALL { WITH 1 AS k").append(level).append(' ');
+    query.append("RETURN missing AS r");
+    for (int level = depth - 1; level >= 0; level--)
+      query.append(" } RETURN 1 AS r").append(level);
+    assertThatThrownBy(() -> drain(query.toString())).isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("Variable 'missing' not defined").hasMessageNotContaining("plain reference");
+  }
+
+  /** A refusal of another rule that names a variable keeps its own message. */
+  @Test
+  void anAlreadyDeclaredRefusalKeepsItsOwnMessage() {
+    database.getSchema().createVertexType("A13282");
+    database.getSchema().createVertexType("B13282");
+    assertThatThrownBy(() -> drain("MATCH (z:A13282), (b:B13282) CALL { WITH b WITH b AS z RETURN * } RETURN z"))
+        .isInstanceOf(CommandParsingException.class).hasMessageNotContaining("plain reference");
   }
 
   private List<String> drain(final String query) {
