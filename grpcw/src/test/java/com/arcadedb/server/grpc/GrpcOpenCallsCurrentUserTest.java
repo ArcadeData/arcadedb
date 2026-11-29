@@ -28,6 +28,7 @@ import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.utility.FileUtils;
+import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ServerCallStreamObserver;
@@ -228,9 +229,9 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
     final Outcome<ExecuteCommandResponse> refused = command(tx, "INSERT INTO Open SET name = 'after'");
     assertThat(refused.error).as("the call must be refused").isNotNull();
 
-    await().atMost(Duration.ofSeconds(30)).until(() -> service.getActiveTransactionForTesting(tx) == null);
-    assertThat(service.getActiveTransactionCount()).isZero();
-    assertThat(service.getTransactionCountForPrincipal(USER)).isZero();
+    // the transaction leaves the registry before its slot is given back: wait for both
+    await().atMost(Duration.ofSeconds(30)).until(() -> service.getActiveTransactionForTesting(tx) == null
+        && service.getActiveTransactionCount() == 0 && service.getTransactionCountForPrincipal(USER) == 0);
     assertThat(countOf("Open")).isZero();
   }
 
@@ -399,6 +400,94 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
     assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
     assertThat(service.getActiveTransactionForTesting(tx)).isNull();
     assertThat(countOf("Open")).isZero();
+  }
+
+  @Test
+  void anInsertStreamWithAFailedChunkEndsWhenItsUserWasDroppedBeforeTheEnd() throws Exception {
+    final String tx = begin();
+    final Outcome<InsertSummary> outcome = new Outcome<>();
+    final StreamObserver<InsertChunk> stream = service.insertStream(outcome);
+
+    runOnNewThread(() -> stream.onNext(
+        firstChunk("a").toBuilder().setTransaction(TransactionContext.newBuilder().setTransactionId(tx)).build()));
+    // other options in the middle of the stream: the chunk fails and the stream commits nothing at its end
+    runOnNewThread(() -> stream.onNext(
+        chunk("b").toBuilder().setOptions(insertOptions(InsertOptions.TransactionMode.PER_ROW)).build()));
+    assertThat(outcome.error).isNull();
+    getServer(0).getSecurity().dropUser(USER);
+    runOnNewThread(stream::onCompleted);
+
+    assertThat(outcome.error).as("the stream must end with a refusal, not with a summary").isNotNull();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(service.getActiveTransactionForTesting(tx)).isNull();
+    assertThat(countOf("Open")).isZero();
+  }
+
+  // ---- the first message of a stream, sent after the call was authenticated ----
+
+  @Test
+  void anInsertStreamWhoseUserChangedPasswordBeforeTheFirstChunkWritesNothing() throws Exception {
+    final Context call = callAuthenticatedNow();
+    final Outcome<InsertSummary> outcome = new Outcome<>();
+    final StreamObserver<InsertChunk> stream = service.insertStream(outcome);
+    changePassword();
+
+    runOnNewThread(() -> call.run(() -> stream.onNext(firstChunk("a", InsertOptions.TransactionMode.NONE))));
+
+    assertThat(outcome.error).as("the stream must end with a refusal").isNotNull();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(countOf("Open")).isZero();
+  }
+
+  @Test
+  void aBidirectionalInsertWhoseUserChangedPasswordBeforeTheStartIsRefused() throws Exception {
+    final BidiOutcome outcome = new BidiOutcome();
+    final StreamObserver<InsertRequest> stream = callAuthenticatedNow().call(() -> service.insertBidirectional(outcome));
+    changePassword();
+
+    stream.onNext(start());
+    await().atMost(Duration.ofSeconds(30)).until(() -> outcome.started || outcome.error != null);
+
+    assertThat(outcome.started).isFalse();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+  }
+
+  @Test
+  void aGraphLoadWhoseUserChangedPasswordBeforeTheFirstChunkWritesNothing() throws Exception {
+    final Context call = callAuthenticatedNow();
+    final Outcome<GraphBatchResult> outcome = new Outcome<>();
+    final StreamObserver<GraphBatchChunk> stream = service.graphBatchLoad(outcome);
+    changePassword();
+
+    runOnNewThread(() -> call.run(() -> stream.onNext(firstGraphChunk("a", 1))));
+
+    assertThat(outcome.error).as("the load must end with a refusal").isNotNull();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(countOf("Node")).isZero();
+  }
+
+  @Test
+  void aTimeSeriesStreamWhoseUserChangedPasswordBeforeTheFirstChunkWritesNothing() throws Exception {
+    final Context call = callAuthenticatedNow();
+    final Outcome<TimeSeriesWriteSummary> outcome = new Outcome<>();
+    final StreamObserver<TimeSeriesWriteChunk> stream = service.timeSeriesWriteStream(outcome);
+    changePassword();
+
+    runOnNewThread(() -> call.run(() -> stream.onNext(firstSeriesChunk())));
+
+    assertThat(outcome.error).as("the stream must end with a refusal").isNotNull();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(countOf("Metric")).isZero();
+  }
+
+  @Test
+  void theUserOfACallIsTheOneTheCallAuthenticated() throws Exception {
+    final Context call = callAuthenticatedNow();
+    changePassword();
+
+    assertThat(call.call(() -> GrpcCallUser.of(getServer(0), USER)).isValid()).isFalse();
+    // a call authenticated for another name leaves the lookup to the name asked for
+    assertThat(call.call(() -> GrpcCallUser.of(getServer(0), "root")).isValid()).isTrue();
   }
 
   // ---- InsertBidirectional ----
@@ -707,6 +796,12 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
     final JSONObject configuration = security.getUser(USER).toJSON().copy();
     configuration.put("password", security.encodePassword(OTHER_PWD));
     security.updateUser(configuration);
+  }
+
+  /** The context the interceptor gives a call it authenticates for the user of the test, as that user stands now. */
+  private Context callAuthenticatedNow() {
+    return Context.current().withValue(GrpcAuthInterceptor.USER_CONTEXT_KEY, USER)
+        .withValue(GrpcAuthInterceptor.AUTHENTICATED_USER_KEY, getServer(0).getSecurity().getUser(USER));
   }
 
   private static DatabaseCredentials credentials() {

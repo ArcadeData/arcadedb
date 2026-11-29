@@ -56,6 +56,10 @@ final class GrpcCallUser {
   /**
    * The user {@code userName} authenticates as on {@code server}, or {@code null} when the server authenticates nobody
    * (no users configured, or no server): there is nothing to re-check then.
+   * <p>
+   * On a call the interceptor authenticated, that is the object it verified, not a lookup made now: the work can start long
+   * after the call did (the first message of a stream is the client's to send), and a user changed in between has to be seen
+   * as changed.
    *
    * @throws NoLongerValid when the server has users and none is named {@code userName}
    */
@@ -64,7 +68,10 @@ final class GrpcCallUser {
     if (security == null || userName == null || security.getUsers() == null || security.getUsers().isEmpty())
       return null;
 
-    final ServerSecurityUser user = security.getUser(userName);
+    final ServerSecurityUser authenticated = GrpcAuthInterceptor.AUTHENTICATED_USER_KEY.get();
+    final ServerSecurityUser user = authenticated != null && authenticated.getName().equals(userName) ?
+        authenticated :
+        security.getUser(userName);
     if (user == null)
       throw new NoLongerValid();
     return new GrpcCallUser(security, user);

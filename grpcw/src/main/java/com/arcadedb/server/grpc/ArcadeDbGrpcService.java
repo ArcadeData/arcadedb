@@ -3343,6 +3343,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             return;
           }
 
+          // A user dropped or given other credentials since the last chunk commits nothing: the call ends with the refusal
+          // (the finally below rolls back what the stream holds open) and the client transaction it wrote into goes with it.
+          // Asked after a failed chunk too: such a stream commits nothing, but its client transaction is still open
+          try {
+            ctx.refreshUser();
+          } catch (final GrpcCallUser.NoLongerValid invalid) {
+            endTransactionOfInvalidUserFrom(extTxCtxRef.get());
+            throw invalid;
+          }
+
           // Issue #4198: PER_STREAM / PER_REQUEST defer the commit to here. A commit-time constraint
           // violation (e.g. DuplicatedKeyException) used to bubble up to the outer catch and become
           // Status.INTERNAL, leaving the client without an InsertSummary. Instead, surface those as
@@ -3352,14 +3362,6 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // transaction was rolled back, so there is nothing left to commit - attempting the deferred
           // commit would just re-raise "Transaction not begun". Skip it and deliver the summary as-is.
           if (!streamFailed.get()) {
-            // A user dropped or given other credentials since the last chunk commits nothing: the call ends with the refusal
-            // (the finally below rolls back what the stream holds open) and the client transaction it wrote into goes with it
-            try {
-              ctx.refreshUser();
-            } catch (final GrpcCallUser.NoLongerValid invalid) {
-              endTransactionOfInvalidUserFrom(extTxCtxRef.get());
-              throw invalid;
-            }
             try {
               // Issue #4644: onCompleted may run on a different pool thread than the onNext that began
               // the transaction; re-bind it to this thread so the deferred commit finds it.
@@ -6095,6 +6097,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       this.db = getDatabase(opts.getDatabase(), opts.getCredentials());
       this.user = GrpcCallUser.of(arcadeServer, resolvedUsername(opts.getCredentials()));
+      // Checked before anything is begun or written: the first message of a stream can arrive long after the call started
+      if (user != null)
+        user.live();
 
       this.keyCols = opts.getKeyColumnsList();
       this.keyColsSet = Set.copyOf(this.keyCols);

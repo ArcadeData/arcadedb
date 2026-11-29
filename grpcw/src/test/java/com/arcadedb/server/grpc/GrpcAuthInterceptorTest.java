@@ -43,6 +43,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -302,6 +303,20 @@ class GrpcAuthInterceptorTest {
      * and nothing else: any grant check against another name throws. Before the fix the interceptor
      * asked for {@code "default"} and the call was closed.
      */
+    /** The call carries the object its credential was verified as, which a long lived stream compares with later. */
+    @Test
+    void theCallCarriesTheUserItsCredentialWasVerifiedAs() {
+      final AtomicReference<ServerSecurityUser> carried = new AtomicReference<>();
+      when(handler.startCall(any(), any())).thenAnswer(invocation -> {
+        carried.set(GrpcAuthInterceptor.AUTHENTICATED_USER_KEY.get());
+        return null;
+      });
+
+      interceptor.interceptCall(call, basicAuthHeaders(null), handler);
+
+      assertThat(carried.get()).isSameAs(scopedUser);
+    }
+
     @Test
     void absentHeaderAuthenticatesAtServerLevel() {
 
