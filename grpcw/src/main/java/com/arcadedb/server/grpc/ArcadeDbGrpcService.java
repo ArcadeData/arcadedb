@@ -3665,6 +3665,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // Bound for the chunk: the commits of the flushes it triggers obey a termination, and the termination listener
         // leaves a running chunk alone
         final StreamingLoadEntry.Bound bound = entry.enter();
+        // Set when the chunk landed on a thread that held no context for the database, handed back below
+        boolean contextCreated = false;
         try {
           // Terminated between the check above and the lock: the finally below ends the load
           if (entry.isTerminated())
@@ -3736,7 +3738,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // The user of the stream as it stands now: one dropped or given other credentials since the first chunk ends the
           // load, which drops the batch instead of writing what it still buffers
           if (streamUser[0] != null)
-            streamUser[0].bindTo(dbRef.get());
+            contextCreated = streamUser[0].bindToCallbackThread(dbRef.get());
 
           // Process records in this chunk
           for (final GraphBatchRecord rec : chunk.getRecordsList()) {
@@ -3791,6 +3793,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             endTerminated.run();
           else if (errorSent[0])
             entry.close();
+          if (contextCreated)
+            GrpcCallUser.releaseCallbackContext(dbRef.get());
           if (!cancelled.get() && !errorSent[0])
             call.request(1);
         }
@@ -3802,7 +3806,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (entry.isTerminated())
           endTerminated.run();
         else
-          closeBatchOfStream(batchRef.getAndSet(null), streamUser[0]);
+          closeBatchOfStream(batchRef.getAndSet(null), streamUser[0], dbRef.get());
         entry.close();
       }
 
@@ -3813,6 +3817,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           return;
         }
         final StreamingLoadEntry.Bound bound = entry.enter();
+        boolean contextCreated = false;
         try {
           // Terminated: the batch is not closed, the finally below drops it
           if (entry.isTerminated())
@@ -3827,7 +3832,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // The user of the stream as it stands now: one dropped or given other credentials since the last chunk writes
           // nothing more, and what the batch still buffers is dropped
           if (streamUser[0] != null)
-            streamUser[0].bindTo(dbRef.get());
+            contextCreated = streamUser[0].bindToCallbackThread(dbRef.get());
 
           // Flush remaining vertices
           if (!vertexPropsBatch.isEmpty())
@@ -3874,6 +3879,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           bound.close();
           if (entry.isTerminated())
             endTerminated.run();
+          if (contextCreated)
+            GrpcCallUser.releaseCallbackContext(dbRef.get());
           // LAST: THE ENTRY LEAVING THE LIST IS THE PROOF THE WORK IS OVER
           entry.close();
         }
@@ -3882,16 +3889,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   /**
-   * Ends the batch of a stream whose client went away. Closing a batch writes what it still buffers, so a stream whose user
-   * can no longer act has its batch dropped instead.
+   * Ends the batch of a stream whose client went away. Closing a batch writes what it still buffers, so it is written as the
+   * user of the stream as it stands now, and a stream whose user can no longer act has its batch dropped instead.
    */
-  private void closeBatchOfStream(final GraphBatch batch, final GrpcCallUser user) {
+  private void closeBatchOfStream(final GraphBatch batch, final GrpcCallUser user, final Database db) {
     if (batch == null)
       return;
-    if (user != null && !user.isValid())
-      batch.abandon();
-    else
+    boolean contextCreated = false;
+    if (user != null)
+      try {
+        contextCreated = user.bindToCallbackThread(db);
+      } catch (final RuntimeException e) {
+        if (!(e instanceof GrpcCallUser.NoLongerValid))
+          LogManager.instance().log(this, Level.WARNING, "Dropping the batch of a closed stream: its user cannot be resolved", e);
+        batch.abandon();
+        return;
+      }
+    try {
       closeQuietly(batch);
+    } finally {
+      if (contextCreated)
+        GrpcCallUser.releaseCallbackContext(db);
+    }
   }
 
   /**
@@ -4054,6 +4073,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // Bound for the chunk: the commits of its appends obey a termination, and the termination listener leaves a
         // running chunk alone
         final StreamingLoadEntry.Bound bound = entry.enter();
+        // Set when the chunk landed on a thread that held no context for the database, handed back below
+        boolean contextCreated = false;
         try {
           // Terminated between the check above and the lock: the finally below ends the load
           if (entry.isTerminated())
@@ -4078,7 +4099,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // The user of the stream as it stands now: one dropped or given other credentials since the first chunk ends the
           // stream, and the chunk is not appended
           if (streamUser[0] != null)
-            streamUser[0].bindTo(db);
+            contextCreated = streamUser[0].bindToCallbackThread(db);
 
           entry.checkNotTerminated();
           final List<Sample> samples = GrpcTimeSeriesSupport.toSamples(chunk.getPointsList(), chunk.getType(),
@@ -4112,6 +4133,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         } finally {
           bound.close();
           ProtocolContext.clear();
+          if (contextCreated)
+            GrpcCallUser.releaseCallbackContext(dbRef.get());
           // Requested while the chunk ran, or the chunk failed: the load is over
           if (entry.isTerminated())
             endTerminated.run();

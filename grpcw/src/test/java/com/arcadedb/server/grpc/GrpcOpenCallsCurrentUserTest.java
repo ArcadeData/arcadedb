@@ -19,6 +19,7 @@
 package com.arcadedb.server.grpc;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -258,7 +259,7 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
 
     runOnNewThread(() -> stream.onNext(firstChunk("a")));
     assertThat(outcome.error).isNull();
-    narrowUser();
+    narrowUserAlreadyResolved();
     runOnNewThread(() -> stream.onNext(chunk("b")));
     runOnNewThread(stream::onCompleted);
 
@@ -361,7 +362,7 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
     // the rows are stored as they come: the stream holds no transaction between its chunks
     runOnNewThread(() -> stream.onNext(firstChunk("a", InsertOptions.TransactionMode.NONE)));
     assertThat(outcome.error).isNull();
-    narrowUser();
+    narrowUserAlreadyResolved();
     runOnNewThread(() -> stream.onNext(chunk("b")));
     runOnNewThread(stream::onCompleted);
 
@@ -520,6 +521,118 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
   }
 
   @Test
+  void aGraphLoadChunkOnANewThreadRunsWithTheGrantsTheUserHoldsNow() throws Exception {
+    final Outcome<GraphBatchResult> outcome = new Outcome<>();
+    final StreamObserver<GraphBatchChunk> stream = service.graphBatchLoad(outcome);
+
+    runOnNewThread(() -> stream.onNext(firstGraphChunk("a", 1)));
+    assertThat(outcome.error).isNull();
+    narrowUserAlreadyResolved();
+    runOnNewThread(() -> stream.onNext(GraphBatchChunk.newBuilder().addRecords(vertex("b")).build()));
+
+    assertThat(outcome.error).as("the chunk must be refused").isNotNull();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(countOf("Node")).isEqualTo(1);
+  }
+
+  @Test
+  void theEndOfAGraphLoadOnANewThreadRunsWithTheGrantsTheUserHoldsNow() throws Exception {
+    final Outcome<GraphBatchResult> outcome = new Outcome<>();
+    final StreamObserver<GraphBatchChunk> stream = service.graphBatchLoad(outcome);
+
+    // the vertex waits in the buffer of the stream until the end of the call writes it
+    runOnNewThread(() -> stream.onNext(firstGraphChunk("a")));
+    assertThat(outcome.error).isNull();
+    narrowUserAlreadyResolved();
+    runOnNewThread(stream::onCompleted);
+
+    assertThat(outcome.error).as("the end of the load must be refused").isNotNull();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(countOf("Node")).isZero();
+  }
+
+  @Test
+  void aGraphLoadWhoseClientWentAwayWritesWithTheGrantsTheUserHoldsNow() throws Exception {
+    final Outcome<GraphBatchResult> outcome = new Outcome<>();
+    final StreamObserver<GraphBatchChunk> stream = service.graphBatchLoad(outcome);
+
+    // the vertices are written when the edges begin, the edge waits in the batch until the batch is closed
+    runOnNewThread(() -> stream.onNext(
+        firstGraphChunk("a").toBuilder().addRecords(vertex("b")).addRecords(edge("a", "b")).build()));
+    assertThat(outcome.error).isNull();
+    assertThat(countOf("Node")).isEqualTo(2);
+    narrowUserAlreadyResolved();
+    runOnNewThread(() -> stream.onError(Status.CANCELLED.asRuntimeException()));
+
+    assertThat(countOf("Link")).isZero();
+  }
+
+  @Test
+  void aTimeSeriesChunkOnANewThreadRunsWithTheGrantsTheUserHoldsNow() throws Exception {
+    final Outcome<TimeSeriesWriteSummary> outcome = new Outcome<>();
+    final StreamObserver<TimeSeriesWriteChunk> stream = service.timeSeriesWriteStream(outcome);
+
+    runOnNewThread(() -> stream.onNext(firstSeriesChunk()));
+    assertThat(outcome.error).isNull();
+    narrowUserAlreadyResolved();
+    runOnNewThread(() -> stream.onNext(seriesChunk()));
+
+    assertThat(outcome.error).as("the chunk must be refused").isNotNull();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(countOf("Metric")).isEqualTo(1);
+  }
+
+  @Test
+  void aGraphLoadOfAUserWithTheGrantsCompletesAcrossThreads() throws Exception {
+    final Outcome<GraphBatchResult> outcome = new Outcome<>();
+    final StreamObserver<GraphBatchChunk> stream = service.graphBatchLoad(outcome);
+    // the rights are resolved before the first callback, so no later one gets a context by resolving them
+    getServer(0).getSecurity().getUser(USER).getDatabaseUser(getServer(0).getDatabaseForOperator(NAME));
+
+    runOnNewThread(() -> stream.onNext(firstGraphChunk("a").toBuilder().addRecords(vertex("b")).build()));
+    runOnNewThread(() -> stream.onNext(GraphBatchChunk.newBuilder().addRecords(edge("a", "b")).build()));
+    runOnNewThread(stream::onCompleted);
+
+    assertThat(outcome.error).isNull();
+    assertThat(outcome.completed).isTrue();
+    assertThat(outcome.last.getEdgesCreated()).isEqualTo(1);
+    assertThat(countOf("Link")).isEqualTo(1);
+    final long incoming = getServer(0).getDatabaseForOperator(NAME)
+        .query("sql", "SELECT in('Link').size() AS c FROM Node WHERE name = 'b'").next().<Number>getProperty("c").longValue();
+    assertThat(incoming).isEqualTo(1);
+  }
+
+  @Test
+  void aStreamCallbackLeavesNoContextOnAThreadThatHadNone() throws Exception {
+    final String databasePath = getServer(0).getDatabaseForOperator(NAME).getDatabasePath();
+    final Outcome<GraphBatchResult> graphOutcome = new Outcome<>();
+    final Outcome<TimeSeriesWriteSummary> seriesOutcome = new Outcome<>();
+    final StreamObserver<GraphBatchChunk> graph = service.graphBatchLoad(graphOutcome);
+    final StreamObserver<TimeSeriesWriteChunk> series = service.timeSeriesWriteStream(seriesOutcome);
+    runOnNewThread(() -> graph.onNext(firstGraphChunk("a", 1)));
+    runOnNewThread(() -> series.onNext(firstSeriesChunk()));
+
+    final AtomicReference<Object> leftByGraph = new AtomicReference<>("not run");
+    final AtomicReference<Object> leftBySeries = new AtomicReference<>("not run");
+    runOnNewThread(() -> {
+      graph.onNext(GraphBatchChunk.newBuilder().addRecords(vertex("b")).build());
+      leftByGraph.set(DatabaseContext.INSTANCE.getContextIfExists(databasePath));
+    });
+    runOnNewThread(() -> {
+      series.onNext(seriesChunk());
+      leftBySeries.set(DatabaseContext.INSTANCE.getContextIfExists(databasePath));
+    });
+    runOnNewThread(graph::onCompleted);
+
+    assertThat(graphOutcome.error).isNull();
+    assertThat(seriesOutcome.error).isNull();
+    assertThat(leftByGraph.get()).isNull();
+    assertThat(leftBySeries.get()).isNull();
+    assertThat(countOf("Node")).isEqualTo(2);
+    assertThat(countOf("Metric")).isEqualTo(2);
+  }
+
+  @Test
   void aGraphLoadEndsWhenItsUserWasDropped() throws Exception {
     final Outcome<GraphBatchResult> outcome = new Outcome<>();
     final StreamObserver<GraphBatchChunk> stream = service.graphBatchLoad(outcome);
@@ -577,6 +690,16 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
     final JSONObject configuration = security.getUser(USER).toJSON().copy();
     configuration.put("databases", new JSONObject().put(NAME, new JSONArray().put(READER_GROUP)));
     security.updateUser(configuration);
+  }
+
+  /**
+   * As {@link #narrowUser}, with the new rights already resolved for the database, as after any other call of the user. Resolving
+   * them reads the schema, which gives the thread doing it a context for the database: a callback must not depend on being the
+   * one that does it.
+   */
+  private void narrowUserAlreadyResolved() {
+    narrowUser();
+    getServer(0).getSecurity().getUser(USER).getDatabaseUser(getServer(0).getDatabaseForOperator(NAME));
   }
 
   private void changePassword() {
@@ -665,6 +788,11 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
   private static GraphBatchRecord vertex(final String name) {
     return GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.VERTEX).setTypeName("Node").setTempId(name)
         .putProperties("name", GrpcValue.newBuilder().setStringValue(name).build()).build();
+  }
+
+  private static GraphBatchRecord edge(final String from, final String to) {
+    return GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.EDGE).setTypeName("Link").setFromRef(from).setToRef(to)
+        .build();
   }
 
   private static TimeSeriesWriteChunk firstSeriesChunk() {

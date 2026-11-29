@@ -20,6 +20,7 @@ package com.arcadedb.server.grpc;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.security.ServerSecurity;
@@ -102,6 +103,37 @@ final class GrpcCallUser {
     if (context != null)
       context.setCurrentUser(current);
     return current;
+  }
+
+  /**
+   * {@link #bindTo} for one callback of a stream. gRPC does not pin the callbacks of a call to one thread, and the engine's
+   * permission checks read the user from the context the running thread holds for the database, so a thread that holds none
+   * is given one here.
+   *
+   * @return true when the thread held no context for the database before: the caller hands it back with
+   *         {@link #releaseCallbackContext} before the callback ends, so a pooled thread is left as it was found
+   *
+   * @throws NoLongerValid when the user was dropped, or its password changed, since the work began
+   */
+  boolean bindToCallbackThread(final Database db) {
+    final String databasePath = db.getDatabasePath();
+    // Asked before the rights are resolved: the first resolution of them reads the schema, which creates a context by itself
+    final boolean created = DatabaseContext.INSTANCE.getContextIfExists(databasePath) == null;
+
+    final SecurityDatabaseUser current = databaseUser(db);
+    DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
+    if (context == null)
+      context = DatabaseContext.INSTANCE.init((DatabaseInternal) db);
+    context.setCurrentUser(current);
+    return created;
+  }
+
+  /** Hands back the context {@link #bindToCallbackThread} gave the calling thread, unless a transaction is open in it. */
+  static void releaseCallbackContext(final Database db) {
+    final String databasePath = db.getDatabasePath();
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
+    if (context != null && !context.hasActiveTransaction())
+      DatabaseContext.INSTANCE.removeContext(databasePath);
   }
 
   /** Whether {@link #live()} would answer. */
