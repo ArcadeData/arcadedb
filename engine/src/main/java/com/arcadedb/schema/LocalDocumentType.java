@@ -131,9 +131,17 @@ public class LocalDocumentType implements DocumentType {
    */
   private final   Map<List<String>, TypeIndex>      columnarIndexesByProperties  = new ConcurrentHashMap<>();
   /**
-   * Final review C-M3: {@link #getAllIndexes(boolean) getAllIndexes(false)} once the type has a COLUMNAR index, both maps in one
-   * unmodifiable list, so the per-commit and per-query callers allocate nothing; rebuilt by {@link #refreshOwnIndexes()} after every
-   * change of either map, null while there is no COLUMNAR index (the key map's own view is answered then, as always).
+   * The FULL_TEXT indexes a key index already holds the properties of (issue #13472): a FULL_TEXT index answers token searches
+   * and no ordered lookup, so it coexists with a key index on the same property, as a Neo4j TEXT or FULLTEXT index does with a
+   * RANGE one. A FULL_TEXT index on properties no key index holds stays in {@link #indexesByProperties}, where it always was, so
+   * every reader that finds it there still does; the second family is the latecomer of the two, see {@link #indexMapOf}.
+   */
+  private final   Map<List<String>, TypeIndex>      fullTextIndexesByProperties  = new ConcurrentHashMap<>();
+  /**
+   * Final review C-M3: {@link #getAllIndexes(boolean) getAllIndexes(false)} once the type has a COLUMNAR index (or a FULL_TEXT one
+   * next to a key index), every map in one unmodifiable list, so the per-commit and per-query callers allocate nothing; rebuilt by
+   * {@link #refreshOwnIndexes()} after every change of any map, null while there is none (the key map's own view is answered then,
+   * as always).
    */
   private volatile Collection<TypeIndex>            ownIndexesWithColumnar;
   /**
@@ -148,7 +156,7 @@ public class LocalDocumentType implements DocumentType {
   private final Map<ConstructionKey, AtomicInteger> indexesUnderConstruction     = new ConcurrentHashMap<>();
 
   /** The index a build populates: its properties and whether it is the COLUMNAR one or the key one on them. */
-  private record ConstructionKey(List<String> propertyNames, boolean columnar) {
+  private record ConstructionKey(List<String> propertyNames, Schema.INDEX_TYPE family) {
   }
 
   /**
@@ -2820,7 +2828,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public Collection<TypeIndex> getAllIndexes(final boolean polymorphic) {
     if (!polymorphic || superTypes.isEmpty()) {
-      if (columnarIndexesByProperties.isEmpty())
+      if (columnarIndexesByProperties.isEmpty() && fullTextIndexesByProperties.isEmpty())
         return Collections.unmodifiableCollection(indexesByProperties.values());
       final Collection<TypeIndex> own = ownIndexesWithColumnar;
       return own != null ? own : combinedOwnIndexes();
@@ -2828,26 +2836,31 @@ public class LocalDocumentType implements DocumentType {
 
     final Set<TypeIndex> set = new HashSet<>(indexesByProperties.values());
     set.addAll(columnarIndexesByProperties.values());
+    set.addAll(fullTextIndexesByProperties.values());
 
     final LocalDocumentType[] lineage = getLineage();
     for (int i = 1; i < lineage.length; i++) {
       set.addAll(lineage[i].indexesByProperties.values());
       set.addAll(lineage[i].columnarIndexesByProperties.values());
+      set.addAll(lineage[i].fullTextIndexesByProperties.values());
     }
 
     return Collections.unmodifiableSet(set);
   }
 
   private Collection<TypeIndex> combinedOwnIndexes() {
-    final List<TypeIndex> own = new ArrayList<>(indexesByProperties.size() + columnarIndexesByProperties.size());
+    final List<TypeIndex> own = new ArrayList<>(
+        indexesByProperties.size() + columnarIndexesByProperties.size() + fullTextIndexesByProperties.size());
     own.addAll(indexesByProperties.values());
     own.addAll(columnarIndexesByProperties.values());
+    own.addAll(fullTextIndexesByProperties.values());
     return Collections.unmodifiableList(own);
   }
 
-  /** After a change of {@link #indexesByProperties} or {@link #columnarIndexesByProperties}; serialized, so the last change wins. */
+  /** After a change of any of the per-properties maps; serialized, so the last change wins. */
   private synchronized void refreshOwnIndexes() {
-    ownIndexesWithColumnar = columnarIndexesByProperties.isEmpty() ? null : combinedOwnIndexes();
+    ownIndexesWithColumnar =
+        columnarIndexesByProperties.isEmpty() && fullTextIndexesByProperties.isEmpty() ? null : combinedOwnIndexes();
   }
 
   @Override
@@ -2918,6 +2931,7 @@ public class LocalDocumentType implements DocumentType {
     collectIndexesByProperties(indexesByProperties, properties, result);
     // the COLUMNAR ones too: DROP PROPERTY and the other guards that ask this must see every index on the property
     collectIndexesByProperties(columnarIndexesByProperties, properties, result);
+    collectIndexesByProperties(fullTextIndexesByProperties, properties, result);
     return result;
   }
 
@@ -2934,24 +2948,42 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * The index of {@code family} on exactly {@code properties} declared by this type: the COLUMNAR slot for COLUMNAR, the key
-   * index slot for any other type (null family included).
+   * The index of {@code family} on exactly {@code properties} declared by this type: the COLUMNAR one for COLUMNAR, the
+   * FULL_TEXT one for FULL_TEXT, the key index for any other type. A null family is any index, as
+   * {@link #getIndexByProperties(List)}.
    */
   public TypeIndex getIndexByProperties(final List<String> properties, final Schema.INDEX_TYPE family) {
-    return indexMapOf(family).get(properties);
+    if (family == null)
+      return getIndexByProperties(properties);
+    if (family == Schema.INDEX_TYPE.COLUMNAR)
+      return columnarIndexesByProperties.get(properties);
+    return ownIndexOfFamily(properties, family);
   }
 
   /** As {@link #getIndexByProperties(List, Schema.INDEX_TYPE)}, walking up the super types. */
   public TypeIndex getPolymorphicIndexByProperties(final List<String> properties, final Schema.INDEX_TYPE family) {
-    if (family != Schema.INDEX_TYPE.COLUMNAR)
+    if (family == null)
       return getPolymorphicIndexByProperties(properties);
-    TypeIndex idx = columnarIndexesByProperties.get(properties);
+    TypeIndex idx = getIndexByProperties(properties, family);
     if (idx == null && !superTypes.isEmpty()) {
       final LocalDocumentType[] lineage = getLineage();
       for (int i = 1; i < lineage.length && idx == null; i++)
-        idx = lineage[i].columnarIndexesByProperties.get(properties);
+        idx = lineage[i].getIndexByProperties(properties, family);
     }
     return idx;
+  }
+
+  /**
+   * The key index or the FULL_TEXT index of this type on {@code properties}. A FULL_TEXT index is in the key map when it was there
+   * first, in its own map when a key index was (issue #13472), so both are asked, and the answer is the one of the family asked for.
+   */
+  private TypeIndex ownIndexOfFamily(final List<String> properties, final Schema.INDEX_TYPE family) {
+    final boolean fullText = family == Schema.INDEX_TYPE.FULL_TEXT;
+    final TypeIndex inKeyMap = indexesByProperties.get(properties);
+    if (inKeyMap != null && (inKeyMap.getType() == Schema.INDEX_TYPE.FULL_TEXT) == fullText)
+      return inKeyMap;
+    final TypeIndex inFullTextMap = fullTextIndexesByProperties.get(properties);
+    return inFullTextMap != null && fullText ? inFullTextMap : null;
   }
 
   @Override
@@ -2971,8 +3003,25 @@ public class LocalDocumentType implements DocumentType {
     return index;
   }
 
-  private Map<List<String>, TypeIndex> indexMapOf(final Schema.INDEX_TYPE family) {
-    return family == Schema.INDEX_TYPE.COLUMNAR ? columnarIndexesByProperties : indexesByProperties;
+  /**
+   * The map an index of {@code family} on {@code properties} is registered in: the COLUMNAR map for COLUMNAR, the key map for any
+   * other, unless it already holds an index of the other family of the two (a key index and a FULL_TEXT one, issue #13472): then a
+   * FULL_TEXT index goes in its own map, and a key index takes the key map back, moving the FULL_TEXT index there to its own map.
+   */
+  private Map<List<String>, TypeIndex> indexMapOf(final Schema.INDEX_TYPE family, final List<String> properties) {
+    if (family == Schema.INDEX_TYPE.COLUMNAR)
+      return columnarIndexesByProperties;
+    final TypeIndex inKeyMap = indexesByProperties.get(properties);
+    if (inKeyMap == null || inKeyMap.isDropped() || (inKeyMap.getType() == Schema.INDEX_TYPE.FULL_TEXT) == (family
+        == Schema.INDEX_TYPE.FULL_TEXT))
+      return indexesByProperties;
+    if (family == Schema.INDEX_TYPE.FULL_TEXT)
+      return fullTextIndexesByProperties;
+    // a key index next to a FULL_TEXT index that came first: the key index is the one every reader of the key map expects
+    indexesByProperties.remove(properties, inKeyMap);
+    fullTextIndexesByProperties.put(properties, inKeyMap);
+    refreshOwnIndexes();
+    return indexesByProperties;
   }
 
   /**
@@ -2982,6 +3031,24 @@ public class LocalDocumentType implements DocumentType {
   public static String defaultIndexName(final String typeName, final List<String> propertyNames, final Schema.INDEX_TYPE family) {
     final String base = typeName + propertyNames.toString().replace(" ", "");
     return family == Schema.INDEX_TYPE.COLUMNAR ? base + COLUMNAR_NAME_SUFFIX : base;
+  }
+
+  /**
+   * The name an unnamed index of {@code family} gets in {@code schema}: {@link #defaultIndexName(String, List, Schema.INDEX_TYPE)},
+   * unless the index of the other family on the same properties already has it, a key index next to a FULL_TEXT one or a FULL_TEXT
+   * index next to a key one (issue #13472). The latecomer is then {@code Type[p]_fulltext} or {@code Type[p]_<type>}, created as a
+   * manual name so it is the one it has after a reopen too. An index of the same family under the derived name keeps it: the
+   * request is decided over that index.
+   */
+  public static String defaultIndexName(final Schema schema, final String typeName, final List<String> propertyNames,
+      final Schema.INDEX_TYPE family) {
+    final String derived = defaultIndexName(typeName, propertyNames, family);
+    if (family == Schema.INDEX_TYPE.COLUMNAR || !schema.existsIndex(derived))
+      return derived;
+    final Schema.INDEX_TYPE takenBy = schema.getIndexByName(derived).getType();
+    if (takenBy == Schema.INDEX_TYPE.COLUMNAR || (takenBy == Schema.INDEX_TYPE.FULL_TEXT) == (family == Schema.INDEX_TYPE.FULL_TEXT))
+      return derived;
+    return derived + "_" + (family == Schema.INDEX_TYPE.FULL_TEXT ? "fulltext" : family.name().toLowerCase(Locale.ROOT));
   }
 
   /**
@@ -3130,7 +3197,8 @@ public class LocalDocumentType implements DocumentType {
     }
 
     if (indexesByProperties.size() != that.indexesByProperties.size()
-        || !columnarIndexesByProperties.keySet().equals(that.columnarIndexesByProperties.keySet()))
+        || !columnarIndexesByProperties.keySet().equals(that.columnarIndexesByProperties.keySet())
+        || !fullTextIndexesByProperties.keySet().equals(that.fullTextIndexesByProperties.keySet()))
       return false;
 
     for (final Map.Entry<List<String>, TypeIndex> entry1 : indexesByProperties.entrySet()) {
@@ -3180,7 +3248,9 @@ public class LocalDocumentType implements DocumentType {
   }
 
   private static ConstructionKey constructionKey(final List<String> propertyNames, final Schema.INDEX_TYPE family) {
-    return new ConstructionKey(propertyNames, family == Schema.INDEX_TYPE.COLUMNAR);
+    // COLUMNAR, FULL_TEXT or the key index: three indexes that can be built on the same properties at once
+    return new ConstructionKey(propertyNames,
+        family == Schema.INDEX_TYPE.COLUMNAR || family == Schema.INDEX_TYPE.FULL_TEXT ? family : Schema.INDEX_TYPE.LSM_TREE);
   }
 
   /** Leaves the uniqueness check of the index on {@code propertyNames} to the build populating it, see {@link #indexesWithDeferredUniqueCheck}. */
@@ -3239,7 +3309,7 @@ public class LocalDocumentType implements DocumentType {
   TypeIndex typeIndexFor(final IndexInternal index, final String[] propertyNames) {
     final List<String> propertyList = Arrays.asList(propertyNames);
     // Routed by the type of the BUCKET index: the TypeIndex has none until its first sub-index is added
-    final Map<List<String>, TypeIndex> indexes = indexMapOf(index.getType());
+    final Map<List<String>, TypeIndex> indexes = indexMapOf(index.getType(), propertyList);
     TypeIndex propIndex = indexes.get(propertyList);
     // A wrapper found here can be "invalidated" if a prior {@link TypeIndex#drop()} (e.g.
     // existingTypeIndex.drop() in {@link TypeIndexBuilder#create()}) ran on it but the schema's
@@ -3287,11 +3357,31 @@ public class LocalDocumentType implements DocumentType {
 
   private void removeOwnTypeIndexInternal(final TypeIndex index) {
     // by identity: TypeIndex.equals() reads the sub-indexes, which a dropped index no longer answers for
-    if (removeByIdentity(indexesByProperties, index) || removeByIdentity(columnarIndexesByProperties, index))
+    final List<String> keyOfRemoved = removeByIdentityFromKeyMap(index);
+    if (keyOfRemoved != null) {
+      // the FULL_TEXT index that sat next to the dropped key index takes the key map back, where it is found when it is alone
+      final TypeIndex fullText = fullTextIndexesByProperties.remove(keyOfRemoved);
+      if (fullText != null)
+        indexesByProperties.putIfAbsent(keyOfRemoved, fullText);
+      refreshOwnIndexes();
+    } else if (removeByIdentity(columnarIndexesByProperties, index) || removeByIdentity(fullTextIndexesByProperties, index))
       refreshOwnIndexes();
 
     for (final IndexInternal idx : index.getIndexesOnBuckets())
       removeBucketIndexInternal(idx);
+  }
+
+  /** As {@link #removeByIdentity} on the key map, answering the properties the index was registered under, or null. */
+  private List<String> removeByIdentityFromKeyMap(final TypeIndex index) {
+    // the key of the entry, not index.getPropertyNames(): a dropped index no longer answers for its sub-indexes
+    for (final Iterator<Map.Entry<List<String>, TypeIndex>> it = indexesByProperties.entrySet().iterator(); it.hasNext(); ) {
+      final Map.Entry<List<String>, TypeIndex> entry = it.next();
+      if (entry.getValue() == index) {
+        it.remove();
+        return entry.getKey();
+      }
+    }
+    return null;
   }
 
   private static boolean removeByIdentity(final Map<List<String>, TypeIndex> indexes, final TypeIndex index) {

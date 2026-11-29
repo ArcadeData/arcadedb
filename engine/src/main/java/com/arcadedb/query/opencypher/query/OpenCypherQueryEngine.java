@@ -96,6 +96,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.index.vector.VectorUtils;
 
@@ -927,22 +928,34 @@ public class OpenCypherQueryEngine implements QueryEngine {
   }
 
   /**
-   * Checks whether a type index already covers exactly {@code propertyNames}, looking both at the
-   * type's own indexes and any inherited from a parent type. Used by Cypher constraint/index DDL to
-   * tell whether an {@code IF NOT EXISTS} create is a genuine no-op, so the DDL result statistics
-   * (indexes/constraints added) only count schema changes that actually happened.
+   * Whether a type index of the family {@code kind} builds already covers exactly {@code propertyNames}, looking both at the type's
+   * own indexes and any inherited from a parent type. Used by Cypher index DDL to tell whether an {@code IF NOT EXISTS} create is a
+   * genuine no-op, so the DDL result statistics (indexes added) only count schema changes that actually happened. A FULL_TEXT index (a TEXT or a
+   * FULLTEXT one, told apart by the analyzer) and a key index sit side by side on the same properties (issue #13472), so one of
+   * them does not make a request for the other a no-op.
    */
-  private static boolean indexExistsOnProperties(final Schema schema, final String typeName, final String[] propertyNames) {
-    // Both callers auto-create the type before this runs, so it normally exists. Guard defensively:
-    // a missing type has no index, and getType would otherwise throw for a future caller.
+  private static boolean indexOfKindExistsOnProperties(final Schema schema, final String typeName, final String[] propertyNames,
+      final CypherDDLStatement.IndexKind kind) {
     if (!schema.existsType(typeName))
       return false;
-    final DocumentType type = schema.getType(typeName);
-    return type.getIndexByProperties(propertyNames) != null || type.getPolymorphicIndexByProperties(propertyNames) != null;
+    final List<String> properties = Arrays.asList(propertyNames);
+    for (final TypeIndex index : schema.getType(typeName).getAllIndexes(true)) {
+      if (index.getType() == Schema.INDEX_TYPE.COLUMNAR || !index.getPropertyNames().equals(properties))
+        continue;
+      final boolean fullText = index.getType() == Schema.INDEX_TYPE.FULL_TEXT;
+      final boolean matches = switch (kind) {
+        case TEXT -> TextTrigramAnalyzer.isTextIndex(index);
+        case FULLTEXT -> fullText && !TextTrigramAnalyzer.isTextIndex(index);
+        case RANGE, VECTOR -> !fullText;
+      };
+      if (matches)
+        return true;
+    }
+    return false;
   }
 
   /**
-   * Like {@link #indexExistsOnProperties} but only reports a pre-existing UNIQUE index. A non-unique
+   * Like {@link #indexOfKindExistsOnProperties} but only reports a pre-existing UNIQUE index, of any family. A non-unique
    * index over the same properties does not satisfy a UNIQUE/KEY constraint, so adding the constraint
    * is a genuine schema change that must be counted.
    */
@@ -1927,6 +1940,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       case VECTOR -> CypherIndexOptions.vectorMetadata(evaluateIndexOptions(ddl, parameters), typeName, propertyNames,
           () -> dimensionsOfExistingVectors(schema, typeName, propertyNames[0]), database.getConfiguration());
       case FULLTEXT -> CypherIndexOptions.fullTextMetadata(evaluateIndexOptions(ddl, parameters), typeName, propertyNames);
+      case TEXT -> CypherIndexOptions.textMetadata();
       case RANGE -> null;
     };
 
@@ -1972,7 +1986,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         case VECTOR -> CypherIndexOptions.vectorMetadata(options, label, propertyNames,
             () -> dimensionsOfExistingVectors(schema, label, propertyNames[0]), database.getConfiguration());
         case FULLTEXT -> CypherIndexOptions.fullTextMetadata(options, label, propertyNames);
-        case RANGE -> throw new CommandParsingException("Only a vector or a full-text index can span several labels");
+        case RANGE, TEXT -> throw new CommandParsingException("Only a vector or a full-text index can span several labels");
       });
 
     final List<String> indexNames = new ArrayList<>(labels.size());
@@ -2072,7 +2086,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       }
     }
 
-    final boolean existedBefore = indexExistsOnProperties(schema, typeName, propertyNames);
+    final boolean existedBefore = indexOfKindExistsOnProperties(schema, typeName, propertyNames, ddl.getIndexKind());
     final TypeIndexBuilder generic = schema.buildTypeIndex(typeName, propertyNames);
     generic.withUnique(false);
     generic.withIgnoreIfExists(ddl.isIfNotExists());
@@ -2131,7 +2145,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
       vectorBuilder.withUserMetadata(metadata);
       return vectorBuilder;
     }
-    case FULLTEXT: {
+    case FULLTEXT:
+    case TEXT: {
       final TypeFullTextIndexBuilder ftBuilder = builder.withType(Schema.INDEX_TYPE.FULL_TEXT).withFullTextType();
       if (!metadata.isEmpty()) {
         try {

@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.query;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement.ConstraintKind;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement.IndexKind;
@@ -139,13 +140,14 @@ final class CypherSchemaRuleConflicts {
     final Index index = schema.getIndexByName(name);
     return !index.isUnique() && labels.getFirst().equals(index.getTypeName()) && ddl.getPropertyNames().equals(index.getPropertyNames())
         && index.getType() == indexType(ddl.getIndexKind())
+        && (index.getType() != Schema.INDEX_TYPE.FULL_TEXT || TextTrigramAnalyzer.isTextIndex(index) == (ddl.getIndexKind() == IndexKind.TEXT))
         && schema.getType(index.getTypeName()) instanceof EdgeType == ddl.isForRelationship();
   }
 
   private static Schema.INDEX_TYPE indexType(final IndexKind kind) {
     return switch (kind) {
       case RANGE -> Schema.INDEX_TYPE.LSM_TREE;
-      case FULLTEXT -> Schema.INDEX_TYPE.FULL_TEXT;
+      case FULLTEXT, TEXT -> Schema.INDEX_TYPE.FULL_TEXT;
       case VECTOR -> Schema.INDEX_TYPE.LSM_VECTOR;
     };
   }
