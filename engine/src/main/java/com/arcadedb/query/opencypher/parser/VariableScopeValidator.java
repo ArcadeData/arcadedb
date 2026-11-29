@@ -23,7 +23,6 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.opencypher.ast.*;
 import java.util.*;
-import java.util.regex.Pattern;
 
 /**
  * The scope phase of the semantic validation: every variable an expression reads must be in scope where it is read.
@@ -463,14 +462,14 @@ final class VariableScopeValidator {
       final Set<String> outerShadowed, final Set<String> explicitSeed) {
     final Set<String> seed;
     final Set<String> imported;
+    boolean narrowed = false;
     if (explicitSeed != null) {
       seed = new Scope(explicitSeed);
       imported = explicitSeed;
     } else if (startsWithImportingWith(branch)) {
-      // The importing WITH may reference outer variables; it then resets the scope to its projections,
-      // so exposing the whole outer scope here does not leak variables past the WITH.
-      checkImportingWithReferencesOnlyPlainNames(branch, outerScope);
-      seed = new Scope(outerScope);
+      // The importing WITH sees only the outer variables it imports, which is what SubqueryStep imports at run time
+      narrowed = !hasStar(((WithClause) branch.getClausesInOrder().get(0).getTypedClause()).getItems());
+      seed = importingWithSeed(branch, outerScope);
       imported = importedNamesFromLeadingWith(branch, outerScope);
     } else {
       seed = new Scope();
@@ -482,45 +481,60 @@ final class VariableScopeValidator {
     shadowed.addAll(outerShadowed);
     shadowed.removeAll(imported);
 
-    validateVariableScope(branch, seed, shadowed);
+    if (!narrowed) {
+      validateVariableScope(branch, seed, shadowed);
+      return;
+    }
+    try {
+      validateVariableScope(branch, seed, shadowed);
+    } catch (final CommandSemanticException e) {
+      // Error path only: when the same body validates against the whole outer scope, the one name it misses is an outer variable
+      // the importing WITH reads without importing it, so the refusal names the rule rather than a bare undefined variable
+      try {
+        validateVariableScope(branch, new Scope(outerScope), shadowed);
+      } catch (final CommandSemanticException ignored) {
+        throw e;
+      }
+      final String name = undefinedVariableName(e);
+      throw new CommandSemanticException("UndefinedVariable: Variable '" + (name != null ? name : "?")
+          + "' not defined: the importing WITH of a CALL subquery imports an outer variable only as a plain reference"
+          + (name != null ? " (WITH " + name + ")" : "") + ", not inside an alias, an expression, a WHERE or an ORDER BY");
+    }
   }
 
   /**
-   * The importing WITH of an implicit-scope subquery body imports an outer variable only as a plain reference ({@code WITH i},
-   * {@code WITH i AS i}, {@code WITH *}), which is what {@code SubqueryStep} imports at run time. An outer variable that only
-   * appears inside an alias or an expression ({@code WITH i AS q}, {@code WITH i + 1 AS q}) is not imported, and reading it
-   * returned NULL without an error, a NULL the body then wrote (issue #13282). Neo4j refuses the same statement
-   * ({@code Importing WITH should consist only of simple references to outer variables}). A WITH that also names the variable as
-   * a plain reference ({@code WITH i, i * 2 AS d}) imports it, and a leading WITH that reads no outer variable
-   * ({@code WITH 1 AS x}) is an ordinary projection.
+   * The scope the importing WITH of an implicit-scope subquery body is validated against: the outer variables it names as a plain
+   * reference ({@code WITH i}, {@code WITH i AS i}), or the whole outer scope for {@code WITH *}, the same set
+   * {@code SubqueryStep#collectImportingWithVariables} imports at run time. Seeded with the whole outer scope, an outer variable
+   * read only inside an alias or an expression ({@code WITH i AS q}, {@code WITH i + 1 AS q}), a WHERE or an ORDER BY of the
+   * importing WITH passed the check and read NULL, a NULL a writing body then wrote (issue #13282). Neo4j refuses the same
+   * statements ({@code Importing WITH should consist only of simple references to outer variables}). The regular scope walk then
+   * refuses every such read, nested {@code COLLECT}/{@code EXISTS}/{@code COUNT} bodies and locally bound names included.
    */
-  private static void checkImportingWithReferencesOnlyPlainNames(final CypherStatement branch, final Set<String> outerScope) {
+  private static Set<String> importingWithSeed(final CypherStatement branch, final Set<String> outerScope) {
     final WithClause withClause = branch.getClausesInOrder().get(0).getTypedClause();
-    final Set<String> plainlyImported = new HashSet<>();
+    final Scope seed = new Scope();
     for (final ReturnClause.ReturnItem item : withClause.getItems()) {
       if (item.isStar())
-        return; // WITH * imports every outer variable
-      if (isPlainReference(item))
-        plainlyImported.add(((VariableExpression) item.getExpression()).getVariableName());
+        return new Scope(outerScope); // WITH * imports every outer variable
+      if (isPlainReference(item)) {
+        final String name = ((VariableExpression) item.getExpression()).getVariableName();
+        if (outerScope.contains(name))
+          seed.add(name);
+      }
     }
-    for (final ReturnClause.ReturnItem item : withClause.getItems()) {
-      if (isPlainReference(item))
-        continue;
-      final Expression expression = item.getExpression();
-      final Set<String> read = new HashSet<>(WhereClause.collectExpressionVariables(expression));
-      // A nested body the walk cannot follow (COLLECT { WITH * RETURN i }) leaves the names incomplete: read its text for the
-      // outer names too, as a bare word that is not a property, a label, a parameter or a map key
-      if (!CypherReferencedVariables.freeOf(expression).isComplete() && expression.getText() != null)
-        for (final String name : outerScope)
-          if (!read.contains(name) && Pattern.compile("(?<![\\w.:$])" + Pattern.quote(name) + "(?![\\w]|\\s*:)")
-              .matcher(expression.getText()).find())
-            read.add(name);
-      for (final String name : read)
-        if (outerScope.contains(name) && !plainlyImported.contains(name))
-          throw new CommandSemanticException("UndefinedVariable: Variable '" + name
-              + "' not defined: the importing WITH of a CALL subquery imports an outer variable only as a plain reference"
-              + " (WITH " + name + "), not inside an alias or an expression");
-    }
+    return seed;
+  }
+
+  private static String undefinedVariableName(final CommandSemanticException e) {
+    final String message = e.getMessage();
+    if (message == null)
+      return null;
+    final int start = message.indexOf("Variable '");
+    if (start < 0)
+      return null;
+    final int end = message.indexOf('\'', start + 10);
+    return end < 0 ? null : message.substring(start + 10, end);
   }
 
   private static boolean isPlainReference(final ReturnClause.ReturnItem item) {

@@ -74,6 +74,42 @@ class CypherCallImportingWithAliasIssue13282Test extends TestHelper {
     assertThat(drain("UNWIND [1, 2] AS i CALL { WITH 1 AS x RETURN x } RETURN i, x ORDER BY i")).containsExactly("1,1", "2,1");
   }
 
+  /** The WHERE and the ORDER BY of the importing WITH see only what it imports: an outer j read there is NULL at run time. */
+  @Test
+  void anOuterVariableReadInTheWhereOrOrderByOfTheImportingWithIsRefused() {
+    for (final String query : List.of(
+        "UNWIND [1, 2] AS i WITH i, 5 AS j CALL { WITH i WHERE j > 0 RETURN i AS k } RETURN i, k ORDER BY i",
+        "UNWIND [1, 2] AS i WITH i, 5 AS j CALL { WITH i ORDER BY j RETURN i AS k } RETURN i, k ORDER BY i",
+        "UNWIND [1, 2] AS i WITH i, 5 AS j CALL { WITH i, j + 1 AS q RETURN q } RETURN i, q ORDER BY i"))
+      assertThatThrownBy(() -> drain(query), query).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("imports an outer variable only as a plain reference");
+  }
+
+  @Test
+  void aWhereOnAPlainlyImportedVariableStillFilters() {
+    assertThat(drain("UNWIND [1, 2] AS i CALL { WITH i WHERE i > 1 RETURN i AS k } RETURN i, k ORDER BY i")).containsExactly("2,2");
+    assertThat(drain("UNWIND [1, 2] AS i CALL { WITH i, i * 10 AS d RETURN d } RETURN i, d ORDER BY i"))
+        .containsExactly("1,10", "2,20");
+  }
+
+  /**
+   * A name a nested body of the importing WITH binds itself, and a name that only appears inside a string literal, are no read
+   * of the outer variable of that name.
+   */
+  @Test
+  void aNameBoundInsideANestedBodyOrQuotedInAStringIsNotAnOuterRead() {
+    assertThat(drain("WITH 99 AS i CALL { WITH COLLECT { WITH 1 AS i RETURN i } AS xs RETURN xs } RETURN i, xs"))
+        .containsExactly("99,[1]");
+    assertThat(drain("UNWIND [1, 2] AS i CALL { WITH 'i' AS s RETURN s } RETURN i, s ORDER BY i")).containsExactly("1,i", "2,i");
+  }
+
+  /** An undefined name in a later clause keeps its plain refusal: it is not the importing WITH rule. */
+  @Test
+  void aNameNoClauseBindsKeepsThePlainRefusal() {
+    assertThatThrownBy(() -> drain("UNWIND [1, 2] AS i CALL { WITH i RETURN zz AS k } RETURN k"))
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("zz").hasMessageNotContaining("plain reference");
+  }
+
   /** A name the leading WITH binds locally (comprehension, quantifier, reduce) is not a reference to the outer variable of that name. */
   @Test
   void aNameBoundLocallyInTheLeadingWithIsNotAReferenceToTheOuterOne() {
