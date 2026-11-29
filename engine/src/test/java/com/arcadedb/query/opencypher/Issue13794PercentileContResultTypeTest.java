@@ -73,6 +73,25 @@ class Issue13794PercentileContResultTypeTest extends TestHelper {
     assertThat(cont).isInstanceOf(Long.class).isEqualTo(2L);
   }
 
+  @Test
+  void aPercentileThatFallsBetweenTwoValuesStaysADouble() {
+    // The interpolation of [2,4] is 3.0: a whole number that is not one of the values, so it stays a double.
+    final Object value = single("UNWIND [2,4] AS x RETURN percentileCont(x, 0.5) AS v");
+
+    assertThat(value).isInstanceOf(Double.class);
+    assertThat(value).isEqualTo(3.0);
+  }
+
+  @Test
+  void aLongPastTheDoublePrecisionKeepsItsLowDigits() {
+    // The value itself is answered, so a LONG past 2^53 is not the double it rounds to (#12699).
+    final Object value = single(
+        "UNWIND [1500000000000000001,1500000000000000002,1500000000000000003] AS x RETURN percentileCont(x, 0.5) AS v");
+
+    assertThat(value).isInstanceOf(Long.class);
+    assertThat(value).isEqualTo(1500000000000000002L);
+  }
+
   private Object single(final String query) {
     try (final ResultSet rs = database.command("opencypher", query)) {
       return rs.next().getProperty("v");
