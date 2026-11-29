@@ -104,6 +104,19 @@ final class GraphReadAnalysis {
   }
 
   /**
+   * Tells whether any clause after {@code clauseIndex} reads the graph, on the terms of {@link #clausesReadGraph}, which makes
+   * the updating clause at {@code clauseIndex} eager with respect to that read (issue #6922).
+   *
+   * @param clausesInOrder the query's clauses in textual order
+   * @param clauseIndex    index of the updating clause, or a negative value when it is not in the list
+   */
+  static boolean graphReadFollows(final List<ClauseEntry> clausesInOrder, final int clauseIndex) {
+    if (clauseIndex < 0)
+      return false;
+    return clausesReadGraph(clausesInOrder, clauseIndex + 1);
+  }
+
+  /**
    * Tells whether any clause from {@code fromIndex} on reads the graph (issue #6922). A subquery body that writes is held
    * behind such a read ({@link #subqueryBodyReadsGraph}, issue #13653); a FOREACH used to be made eager only on it, and is now
    * eager whenever a clause follows it, a projection included (issue #13141).

@@ -22,6 +22,7 @@ import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
@@ -163,13 +164,18 @@ public final class SetClauseApplier {
     if (reloadedRids != null)
       reloadedRids.clear();
 
+    // #13228: a plain variable target that holds no node or relationship refuses the WHOLE clause, before its first group
+    // writes anything (not even in memory), and once per row rather than on every #8538 reload round. No write of the
+    // clause can change what kind of value a variable of the row holds, so this is the answer every group would give.
+    requirePlainTargetsAreGraphElements(items, result);
+
     // The items are applied in order, and each group of them sees the effect of every earlier group (issue #12832): a run of
     // consecutive property items on the same variable is one simultaneous assignment (issue #5190), and a map item, a label
     // item or a property item on another variable starts the next group. "SET a.x = a.y, a.y = a.x" swaps, while
     // "SET m.a = 5, n.l = m.a", "SET n += {b: 1}, n += {c: n.b}" and "SET n.b = 5, n:L, n.c = n.b" read the value written
     // before them. Every observed answer of the reference implementation follows this rule, which is how it plans the
     // clause: consecutive property writes on one entity in one operator, every other item in an operator of its own.
-    // A value is refused (a type mismatch, a NOTNULL null, a target that is not an entity) before any item of ITS group is
+    // A value is refused (a type mismatch, a NOTNULL null, an expression target that is not an entity) before any item of ITS group is
     // written, but after the earlier groups were, exactly as between two SET clauses of one statement: the statement fails,
     // and the rollback of its transaction (its own, or the caller's that the failure leads to) undoes the earlier groups too.
     //
@@ -396,6 +402,52 @@ public final class SetClauseApplier {
         break;
       }
     }
+  }
+
+  /**
+   * #13228: refuses the clause when one of its plain variable targets (a property item with no target expression, a map
+   * item, a label item) holds a value that is not a node or a relationship (a label item: not a node), see
+   * {@link #requireGraphElement}. Called by {@link #apply} before the first group, so a refused clause writes nothing.
+   */
+  private static void requirePlainTargetsAreGraphElements(final List<SetClause.SetItem> items, final Result result) {
+    for (int i = 0; i < items.size(); i++) {
+      final SetClause.SetItem item = items.get(i);
+      final String variable = item.getVariable();
+      if (variable == null)
+        continue;
+      switch (item.getType()) {
+      case PROPERTY:
+        if (item.getTargetExpression() == null)
+          requireGraphElement(result.getProperty(variable), false);
+        break;
+      case REPLACE_MAP:
+      case MERGE_MAP:
+        requireGraphElement(result.getProperty(variable), false);
+        break;
+      case LABELS:
+        requireGraphElement(result.getProperty(variable), true);
+        break;
+      }
+    }
+  }
+
+  /**
+   * #13228: a SET or REMOVE whose target is a plain variable writes to a node or a relationship (a label, to a node). A map, a list,
+   * a scalar or a path in that variable is refused with the type error Neo4j raises, before any item of its SET (or REMOVE) clause
+   * is written, as {@code SET (expr).p} is since #11693, instead of being skipped as if the write had happened.
+   * A null (an OPTIONAL MATCH that found nothing), a record that a DELETE of the statement replaced with its marker (refused
+   * where it is read, #5795) and what the row holds as a record identity or a result row are left to the write.
+   *
+   * @param label true for a label write, which only a node takes
+   */
+  static void requireGraphElement(final Object bound, final boolean label) {
+    if (bound == null || bound instanceof Result || bound instanceof DeletedEntityMarker)
+      return;
+    // an unresolved record identity is left to the write; a record is a node or a relationship, and only a node takes a label
+    if (bound instanceof Document ? !label || bound instanceof Vertex : bound instanceof Identifiable)
+      return;
+    throw new TypeMismatchException("TypeError: Type mismatch: expected " + (label ? "Node" : "Node or Relationship") + " but was "
+        + CypherFunctionHelper.cypherTypeName(bound));
   }
 
   /**
