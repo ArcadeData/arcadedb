@@ -85,6 +85,23 @@ public final class SecurityHelper {
   }
 
   /**
+   * Throws a {@link SecurityException} if the current user (if any) may not read the records of one of the buckets that
+   * {@code bucketIndexes} cover: {@link #checkReadOnTypeAndSubTypes} for a caller that searches the indexes of some buckets
+   * only, such as a vector search. To be called before the first of them is searched.
+   */
+  public static void checkReadOnIndexedBuckets(final DatabaseInternal database, final List<? extends Index> bucketIndexes) {
+    for (int i = 0; i < bucketIndexes.size(); i++) {
+      final Index index = bucketIndexes.get(i);
+      final int bucketId = index.getAssociatedBucketId();
+      if (bucketId >= 0)
+        database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
+      else
+        // an index that does not say which bucket it covers: every bucket of its type is asked
+        checkReadOnTypeAndSubTypes(database, database.getSchema().getType(index.getTypeName()));
+    }
+  }
+
+  /**
    * Same as {@link #checkAccessOnType(DatabaseInternal, DocumentType, SecurityDatabaseUser.ACCESS)}, resolving the
    * type that owns {@code index} first. A manual index (bound to no type) is a no-op: there is no type to gate.
    */
