@@ -1316,8 +1316,9 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
 
   /**
    * Whether {@code user} may read the records of every bucket this view holds: the buckets of every vertex and edge type its filter
-   * covers, sub-types included, and the ones its snapshot was scanned from, which a type that left the filter may still own until
-   * the view has rebuilt. One read check per bucket, the one the record path makes when it opens the bucket.
+   * covers, sub-types included, and the ones its snapshot was scanned from or has taken records of since, which a type that left the
+   * filter may still own until the view has rebuilt. One read check per bucket, the one the record path makes when it opens the
+   * bucket.
    */
   @Override
   public boolean isReadableBy(final SecurityDatabaseUser user) {
@@ -1353,12 +1354,25 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
           ids.add(mapping.getBucketId(i));
       if (snap.edgeTypeBuckets != null)
         for (final int[] edgeBuckets : snap.edgeTypeBuckets.values())
-          for (final int bucketId : edgeBuckets)
-            ids.add(bucketId);
+          addAll(ids, edgeBuckets);
+      // The commits taken in since the scan: neither of the above names the buckets of a type created after it. A commit publishes a
+      // new snapshot, so this is walked again with it
+      final DeltaOverlay overlay = snap.overlay;
+      if (overlay != null) {
+        addAll(ids, overlay.getOverflowVertexBuckets());
+        for (final String edgeType : overlay.getAddedEdgeTypes())
+          addAll(ids, overlay.getAddedEdgeBuckets(edgeType));
+      }
     }
     final int[] bucketIds = ids.toArray();
     coveredBuckets = new CoveredBuckets(snap, version, serial, bucketIds);
     return bucketIds;
+  }
+
+  private static void addAll(final IntHashSet ids, final int[] values) {
+    if (values != null)
+      for (final int value : values)
+        ids.add(value);
   }
 
   @Override

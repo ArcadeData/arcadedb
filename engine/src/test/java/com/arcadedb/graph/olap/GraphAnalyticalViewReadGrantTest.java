@@ -194,6 +194,54 @@ class GraphAnalyticalViewReadGrantTest {
   }
 
   @Test
+  void verticesTakenInAfterTheBuildAreCheckedAfterTheirTypeLeftTheView() {
+    final GraphAnalyticalView view = createUpdatedViewOverPeople();
+
+    // created after the build, written to, then detached: only the changes the view took in still name its bucket
+    database.command("sql", "CREATE VERTEX TYPE Agent EXTENDS Person");
+    database.transaction(() -> database.newVertex("Agent").set("name", "a0").save());
+    assertThat(view.getNodeCount()).isEqualTo(6);
+    database.command("sql", "ALTER TYPE Agent SUPERTYPE -Person");
+
+    assertListingAndLookupRefuse(view, "Agent");
+  }
+
+  @Test
+  void edgesTakenInAfterTheBuildAreCheckedAfterTheirTypeLeftTheView() {
+    final GraphAnalyticalView view = createUpdatedViewOverPeople();
+
+    database.command("sql", "CREATE EDGE TYPE Follows EXTENDS Knows");
+    database.transaction(() -> database.command("sql",
+        "CREATE EDGE Follows FROM (SELECT FROM Person WHERE name = 'p4') TO (SELECT FROM Person WHERE name = 'p0')"));
+    assertThat(view.getEdgeCount()).isEqualTo(5);
+    database.command("sql", "ALTER TYPE Follows SUPERTYPE -Knows");
+
+    assertListingAndLookupRefuse(view, "Follows");
+  }
+
+  private GraphAnalyticalView createUpdatedViewOverPeople() {
+    database.command("sql",
+        "CREATE GRAPH ANALYTICAL VIEW everyType VERTEX TYPES (Person) EDGE TYPES (Knows) UPDATE MODE SYNCHRONOUS");
+    final GraphAnalyticalView view = GraphAnalyticalViewRegistry.get(database, "everyType");
+    assertThat(view.awaitReady(60, TimeUnit.SECONDS)).isTrue();
+
+    bindUser(refusedFiles);
+    assertThat(GraphTraversalProviderRegistry.isReadableByCurrentUser(database, view)).isTrue();
+    unbindUser();
+    return view;
+  }
+
+  /** Refuses the records of {@code typeName} too: the view still holds some of them, so it is not offered nor described. */
+  private void assertListingAndLookupRefuse(final GraphAnalyticalView view, final String typeName) {
+    for (final Bucket bucket : database.getSchema().getType(typeName).getBuckets(false))
+      refusedFiles.add(bucket.getFileId());
+
+    bindUser(refusedFiles);
+    assertThat(GraphTraversalProviderRegistry.isReadableByCurrentUser(database, view)).isFalse();
+    assertThat(listedNodeCount()).isZero();
+  }
+
+  @Test
   void viewListingHidesFiguresFromARestrictedUser() {
     final GraphAnalyticalView view = createViewOverEveryType();
     assertThat(view.getNodeCount()).isEqualTo(17);
