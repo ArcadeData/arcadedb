@@ -284,6 +284,13 @@ final class FunctionArgumentValidator {
     final CypherFunctionHelper.NumericSignature numeric = CypherFunctionHelper.NUMERIC_ARGUMENT_FUNCTIONS.get(name);
     if (numeric != null)
       checkStaticallyKnownNumericArgs(numeric, args);
+    // range() takes INTEGER arguments, and Neo4j refuses a FLOAT literal before the query runs, from the type of the expression
+    // (issue #5477). A FLOAT that arrives at run time - a parameter - is accepted when it is whole, so the refusal of a literal
+    // is made here, where a literal can be told from a run-time value, and not inside RangeFunction (issue #13830).
+    if ("range".equals(name))
+      for (final Expression arg : args)
+        if (arg instanceof LiteralExpression literal && (literal.getValue() instanceof Double || literal.getValue() instanceof Float))
+          throw CypherFunctionHelper.typeMismatch("range", "an INTEGER", literal.getValue());
     if (args.size() == 1) {
       final Expression arg = args.get(0);
       if (numeric == null)

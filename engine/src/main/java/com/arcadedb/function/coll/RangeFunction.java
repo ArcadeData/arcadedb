@@ -54,15 +54,17 @@ public class RangeFunction implements StatelessFunction {
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
     checkArity(args);
-    // Validate that arguments are integers, not floats. These are client-side type errors, so they carry a
-    // CommandSemanticException (HTTP 400) rather than a CommandExecutionException (HTTP 500). See issue #5477.
+    // A client-side type error carries a CommandSemanticException (HTTP 400) rather than a CommandExecutionException (HTTP 500).
+    // See issue #5477. A FLOAT literal is refused before the query runs (FunctionArgumentValidator); a FLOAT that arrives at run
+    // time - a parameter, which a JavaScript driver sends for any plain number - is accepted when it is whole, as Neo4j does
+    // (issue #13830).
     for (int i = 0; i < args.length; i++) {
       if (args[i] == null)
         throw new CommandSemanticException("Type mismatch: range() does not accept a null argument");
-      if (!(args[i] instanceof Number) || args[i] instanceof Double || args[i] instanceof Float)
+      if (!(args[i] instanceof Number))
         throw CypherFunctionHelper.typeMismatch("range", "an INTEGER", args[i]);
     }
-    // Issue #10850: FLOAT is refused above, and a BigDecimal fraction is refused here rather than truncated by longValue()
+    // Issue #10850: a fraction - a FLOAT such as 3.5, or a BigDecimal one - is refused here rather than truncated by longValue()
     final long start = CypherFunctionHelper.requireWholeNumberArgument(args[0], "range", "start");
     final long end = CypherFunctionHelper.requireWholeNumberArgument(args[1], "range", "end");
     final long step = args.length == 3 ? CypherFunctionHelper.requireWholeNumberArgument(args[2], "range", "step") : 1L;
