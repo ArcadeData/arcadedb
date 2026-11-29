@@ -35,6 +35,9 @@ import java.util.*;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 final class VariableScopeValidator {
+  private static final String UNDEFINED_VARIABLE  = "UndefinedVariable: Variable '";
+  private static final String IMPORTING_WITH_RULE = "the importing WITH of a CALL subquery imports an outer variable only as a plain reference";
+
   private VariableScopeValidator() {
   }
 
@@ -467,13 +470,16 @@ final class VariableScopeValidator {
       final Set<String> outerShadowed, final Set<String> explicitSeed) {
     final Set<String> seed;
     final Set<String> imported;
+    Set<String> plainlyImported = null;
     if (explicitSeed != null) {
       seed = new Scope(explicitSeed);
       imported = explicitSeed;
     } else if (startsWithImportingWith(branch)) {
-      // The importing WITH may reference outer variables; it then resets the scope to its projections,
-      // so exposing the whole outer scope here does not leak variables past the WITH.
-      seed = new Scope(outerScope);
+      // The importing WITH sees only the outer variables it imports, which is what SubqueryStep imports at run time
+      final WithClause importingWith = branch.getClausesInOrder().get(0).getTypedClause();
+      if (!hasStar(importingWith.getItems()))
+        plainlyImported = plainlyImportedNames(importingWith, outerScope);
+      seed = plainlyImported != null ? new Scope(plainlyImported) : new Scope(outerScope);
       imported = importedNamesFromLeadingWith(branch, outerScope);
     } else {
       seed = new Scope();
@@ -485,7 +491,56 @@ final class VariableScopeValidator {
     shadowed.addAll(outerShadowed);
     shadowed.removeAll(imported);
 
-    validateVariableScope(branch, seed, shadowed);
+    if (plainlyImported == null) {
+      validateVariableScope(branch, seed, shadowed);
+      return;
+    }
+    try {
+      validateVariableScope(branch, seed, shadowed);
+    } catch (final CommandSemanticException e) {
+      // An outer variable the body reads without the importing WITH naming it as a plain reference: name the rule. Decided from
+      // the refusal alone, never by validating the body again, which nested bodies would repeat at every level
+      final String name = undefinedVariableName(e);
+      if (name == null || !outerScope.contains(name) || plainlyImported.contains(name) || e.getMessage().contains(IMPORTING_WITH_RULE))
+        throw e;
+      throw new CommandSemanticException(UNDEFINED_VARIABLE + name + "' not defined: " + IMPORTING_WITH_RULE + " (WITH "
+          + name + "), not inside an alias, an expression, a WHERE or an ORDER BY");
+    }
+  }
+
+  /**
+   * The outer variables the importing WITH (not {@code WITH *}) of an implicit-scope subquery body names as a plain reference
+   * ({@code WITH i}, {@code WITH i AS i}): the same set {@code SubqueryStep#collectImportingWithVariables} imports at run time, and
+   * the only outer variables that WITH is validated against. Validated against the whole outer scope, an outer variable read only
+   * inside an alias or an expression ({@code WITH i AS q}, {@code WITH i + 1 AS q}), a WHERE or an ORDER BY of the importing WITH
+   * passed the check and read NULL, a NULL a writing body then wrote (issue #13282). Neo4j refuses the same statements
+   * ({@code Importing WITH should consist only of simple references to outer variables}). The regular scope walk then refuses
+   * every such read, nested {@code COLLECT}/{@code EXISTS}/{@code COUNT} bodies and locally bound names included.
+   */
+  private static Set<String> plainlyImportedNames(final WithClause withClause, final Set<String> outerScope) {
+    final Set<String> names = new HashSet<>();
+    for (final ReturnClause.ReturnItem item : withClause.getItems())
+      if (isPlainReference(item)) {
+        final String name = ((VariableExpression) item.getExpression()).getVariableName();
+        if (outerScope.contains(name))
+          names.add(name);
+      }
+    return names;
+  }
+
+  private static String undefinedVariableName(final CommandSemanticException e) {
+    final String message = e.getMessage();
+    if (message == null)
+      return null;
+    if (!message.startsWith(UNDEFINED_VARIABLE))
+      return null;
+    final int end = message.indexOf('\'', UNDEFINED_VARIABLE.length());
+    return end < 0 ? null : message.substring(UNDEFINED_VARIABLE.length(), end);
+  }
+
+  private static boolean isPlainReference(final ReturnClause.ReturnItem item) {
+    return item.getExpression() instanceof VariableExpression variable
+        && (item.getAlias() == null || item.getAlias().equals(variable.getVariableName()));
   }
 
   /**
@@ -506,9 +561,10 @@ final class VariableScopeValidator {
   /**
    * Follows {@code name} through the clauses of one branch: it starts as the outer variable when the explicit scope list imports
    * it, or when the branch opens with a {@code WITH} (the importing one, walked as the first clause). A {@code WITH} that does not
-   * forward it as itself ({@code WITH name}, {@code WITH name AS name}, {@code WITH *}) drops or replaces it, so {@code WITH 1 AS z}
-   * or {@code WITH b AS z} binds a value of the body's own, which is also what {@code SubqueryStep} imports at runtime. An
-   * {@code UNWIND}, a {@code LOAD CSV} or a procedure {@code YIELD} under that name re-binds it too (issue #12387).
+   * forward it as itself ({@code WITH name}, {@code WITH name AS name}, {@code WITH *}) drops or replaces it, so
+   * {@code WITH 1 AS z} or, in a later clause, {@code WITH b AS z} binds a value of the body's own, which is also what
+   * {@code SubqueryStep} imports at runtime. An {@code UNWIND}, a {@code LOAD CSV} or a procedure {@code YIELD} under that name
+   * re-binds it too (issue #12387).
    */
   private static boolean keepsImportedBinding(final CypherStatement branch, final List<String> scopeVariables, final String name,
       final Set<String> outerScope) {
