@@ -59,6 +59,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 
 /**
  * Physical operator that performs an index range scan for vertices.
@@ -105,6 +106,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   private final ThreadLocal<Boolean> servedByScan = new ThreadLocal<>();
   /** Whether the calling thread's last execution served the range by a parallel label scan. Same lifetime as {@link #servedByScan}. */
   private final ThreadLocal<Boolean> servedInParallel = new ThreadLocal<>();
+  /** Entries the deciding pass already read, for the sequential execution of that same statement (issue #13761). */
+  private final ThreadLocal<DecidedRange> decidedRange = new ThreadLocal<>();
   /**
    * The WHERE predicates that read only this scan's variable, evaluated on every vertex the scan serves (issue #11873). Only an
    * adaptive scan takes them: a label scan serving a large range evaluates them in the workers of a parallel scan, as a
@@ -182,9 +185,10 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    *
    * @return the scan, or {@code null} when this execution is served sequentially: the range is better served by the index, a
    * predicate is not one the workers can evaluate, or the parallel scan declines (disabled, in a transaction, too small).
-   * The sequential execution decides again
+   * The sequential execution serves the entries this pass already read
    */
   public ParallelRecordScan planParallelRows(final CommandContext context, final List<BooleanExpression> extraFilters) {
+    discardDecided();
     if (!mayServeInParallel() || !ParallelSafeExpressions.isParallelSafe(whereFilter, variable))
       return null;
     BooleanExpression filter = whereFilter;
@@ -280,6 +284,43 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
     return open(context, nRecords, skip);
   }
 
+  /** One deciding pass over a range, held for the sequential execution that follows it on this thread. */
+  private record DecidedRange(CommandContext context, Range range, PhysicalOrderRidFetcher fetcher) {
+  }
+
+  private void keepDecided(final CommandContext context, final Range range, final PhysicalOrderRidFetcher fetcher) {
+    discardDecided();
+    decidedRange.set(new DecidedRange(context, range, fetcher));
+  }
+
+  /** @return the fetcher this statement already started, or null when this execution must read the range itself */
+  private PhysicalOrderRidFetcher takeDecided(final CommandContext context, final Range range) {
+    final DecidedRange decided = decidedRange.get();
+    if (decided == null)
+      return null;
+    decidedRange.remove();
+    if (decided.context() == context && sameBounds(decided.range(), range))
+      return decided.fetcher();
+    decided.fetcher().close();
+    return null;
+  }
+
+  private void discardDecided() {
+    final DecidedRange decided = decidedRange.get();
+    if (decided == null)
+      return;
+    decidedRange.remove();
+    decided.fetcher().close();
+  }
+
+  private static boolean sameBounds(final Range left, final Range right) {
+    return left.inherited() == right.inherited()
+        && left.lowerInclusive() == right.lowerInclusive()
+        && left.upperInclusive() == right.upperInclusive()
+        && Objects.equals(left.lower(), right.lower())
+        && Objects.equals(left.upper(), right.upper());
+  }
+
   /** The rows of one execution, which can also plan the parallel label scan of {@link #planParallelRows}. */
   private interface RangeRows extends ResultSet {
     /** @return the parallel scan of the label filtered by {@code filter}, or {@code null} when the range is not served by one */
@@ -363,10 +404,12 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
           servedInParallel.set(false);
           range = resolveRange(context);
           if (range == null) {
+            discardDecided();
             finished = true;
             return;
           }
           if (readsEntriesFirst) {
+            discardDecided();
             readEntries(n);
             serveEntries(n);
             return;
@@ -375,6 +418,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
             fetchAdaptively(n);
             return;
           }
+          discardDecided();
           cursor = openCursor(range);
         } else if (entryBuckets != null) {
           serveEntries(n);
@@ -568,9 +612,16 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
        * range scan to run
        */
       private boolean chooseAdaptively() {
-        final PhysicalOrderRidFetcher.Outcome outcome = readRangeToDecide();
-        if (outcome == null)
-          return false;
+        final PhysicalOrderRidFetcher reused = takeDecided(context, range);
+        final PhysicalOrderRidFetcher.Outcome outcome;
+        if (reused != null) {
+          fetcher = reused;
+          outcome = fetcher.getOutcome();
+        } else {
+          outcome = readRangeToDecide();
+          if (outcome == null)
+            return false;
+        }
 
         if (outcome == PhysicalOrderRidFetcher.Outcome.SCAN) {
           fetcher.close();
@@ -635,15 +686,21 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         range = resolveRange(context);
         if (range == null)
           return null;
-        if (readRangeToDecide() != PhysicalOrderRidFetcher.Outcome.SCAN)
-          return null;
-        final ParallelRecordScan parallelScan = ParallelRecordScan.plan(context, label,
-            () -> new NodeByLabelScan.VertexRowFilter(variable, rowFilter));
-        if (parallelScan != null) {
-          servedByScan.set(true);
-          servedInParallel.set(true);
+        final PhysicalOrderRidFetcher.Outcome outcome = readRangeToDecide();
+        if (outcome == PhysicalOrderRidFetcher.Outcome.SCAN) {
+          final ParallelRecordScan parallelScan = ParallelRecordScan.plan(context, label,
+              () -> new NodeByLabelScan.VertexRowFilter(variable, rowFilter));
+          if (parallelScan != null) {
+            servedByScan.set(true);
+            servedInParallel.set(true);
+            return parallelScan;
+          }
         }
-        return parallelScan;
+        if (fetcher != null) {
+          keepDecided(context, range, fetcher);
+          fetcher = null;
+        }
+        return null;
       }
 
       private void fetchAdaptively(final int n) {
