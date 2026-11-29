@@ -603,6 +603,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           replaced[0] = definition;
         }
 
+        // The derived name may be taken by the index of the other family on the same properties (issue #13472). Decided here,
+        // under the lock and after the replaced index is dropped, so two builds of the two families cannot both take it. A
+        // name the metadata already carries (a manual one, or the one of an index put back by restoreReplacedIndex) stays
+        if (metadata.typeIndexName == null || metadata.typeIndexName.isEmpty()) {
+          final String derived = LocalDocumentType.defaultIndexName(schema, metadata.typeName, metadata.propertyNames, indexType);
+          if (!derived.equals(LocalDocumentType.defaultIndexName(metadata.typeName, metadata.propertyNames, indexType)))
+            metadata.typeIndexName = derived;
+        }
+
         if (deferredUniqueCheck) {
           // UNDER THE WRITE LOCK, AFTER THE DECISION OVER AN EXISTING INDEX AND THE DROP OF A REPLACED ONE: NO OTHER INDEX ON THESE
           // PROPERTIES IS LIVE, AND NOBODY ELSE CAN COMMIT TO THE ONE BUILT HERE UNTIL verifyUniqueKeys HAS RUN. Set any earlier, a

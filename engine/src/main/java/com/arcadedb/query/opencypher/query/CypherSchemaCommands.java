@@ -26,6 +26,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement.ConstraintKind;
 import com.arcadedb.query.opencypher.ast.CypherShowSchemaStatement;
@@ -400,7 +401,7 @@ public final class CypherSchemaCommands {
       for (final TypeIndex index : type.getAllIndexes(false)) {
         if (spanned.contains(index.getName()) || !visited.add(index.getName()))
           continue;
-        final String neoType = indexType(index.getType());
+        final String neoType = indexType(index);
         if (statement.getIndexType() != null && !statement.getIndexType().equals(neoType))
           continue;
         String owner = owners.get(index.getName());
@@ -412,7 +413,7 @@ public final class CypherSchemaCommands {
     }
     for (final MultiTypeIndexes.Entry entry : logicalEntries) {
       final List<TypeIndex> members = MultiTypeIndexes.resolve(database.getSchema(), entry.name());
-      final String neoType = indexType(members.get(0).getType());
+      final String neoType = indexType(members.getFirst());
       if (statement.getIndexType() != null && !statement.getIndexType().equals(neoType))
         continue;
       found.add(new Object[] { members.get(0), neoType, entry.relationship(), entry.labels(), null, entry.name() });
@@ -433,11 +434,11 @@ public final class CypherSchemaCommands {
       final String state = ready ? "ONLINE" : index.isComplete() ? "POPULATING" : "FAILED";
       final List<Object> row = new ArrayList<>(Arrays.asList(id++, name, state, ready ? 100.0 : 0.0,
           neoType, edge ? "RELATIONSHIP" : "NODE", labels, new ArrayList<>(index.getPropertyNames()),
-          indexProvider(index.getType()), owner, null, null));
+          indexProvider(index), owner, null, null));
       if (allColumns) {
         final Map<String, Object> indexConfig = indexConfig(index);
         row.add(null);
-        row.add(Map.of("indexProvider", indexProvider(index.getType()), "indexConfig", indexConfig != null ? indexConfig : Map.of()));
+        row.add(Map.of("indexProvider", indexProvider(index), "indexConfig", indexConfig != null ? indexConfig : Map.of()));
         row.add("");
         row.add(indexCreateStatement(index, name, neoType, edge, labels, indexConfig));
       }
@@ -467,6 +468,9 @@ public final class CypherSchemaCommands {
     final IndexInternal first = bucketIndexes.length > 0 ? bucketIndexes[0] : null;
     if (index.getType() == Schema.INDEX_TYPE.LSM_VECTOR && first instanceof LSMVectorIndex vector)
       return CypherIndexOptions.vectorIndexConfig(vector.getMetadata());
+    // a TEXT index has no setting, as in Neo4j
+    if (TextTrigramAnalyzer.isTextIndex(index))
+      return Map.of();
     if (index.getType() == Schema.INDEX_TYPE.FULL_TEXT && first instanceof LSMTreeFullTextIndex fullText) {
       final FullTextIndexMetadata metadata = fullText.getFullTextMetadata();
       return metadata != null ? CypherIndexOptions.fullTextIndexConfig(metadata) : Map.of();
@@ -498,7 +502,7 @@ public final class CypherSchemaCommands {
         "";
     if (index.getType() == Schema.INDEX_TYPE.LSM_VECTOR && indexConfig != null)
       return head + " ON " + props + options;
-    if (index.getType() == Schema.INDEX_TYPE.FULL_TEXT && indexConfig != null)
+    if (index.getType() == Schema.INDEX_TYPE.FULL_TEXT && !"TEXT".equals(neoType) && indexConfig != null)
       return head + " ON EACH [" + props + "]" + options;
     return head + " ON (" + props + ")";
   }
@@ -518,6 +522,15 @@ public final class CypherSchemaCommands {
     if (!settings.isEmpty())
       statement.append(" METADATA ").append(settings);
     return statement.toString();
+  }
+
+  /** The Neo4j type of the index: a FULL_TEXT index over trigrams is the one a {@code CREATE TEXT INDEX} built (issue #13472). */
+  private static String indexType(final TypeIndex index) {
+    return TextTrigramAnalyzer.isTextIndex(index) ? "TEXT" : indexType(index.getType());
+  }
+
+  private static String indexProvider(final TypeIndex index) {
+    return TextTrigramAnalyzer.isTextIndex(index) ? "text-2.0" : indexProvider(index.getType());
   }
 
   private static String indexType(final Schema.INDEX_TYPE type) {

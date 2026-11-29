@@ -295,7 +295,9 @@ public class CreateIndexStatement extends DDLStatement {
     // in LocalDocumentType.addIndexInternal, including the BY KEY/VALUE/ITEM modifier (spaces stripped), otherwise the existsIndex
     // check below never detects a pre-existing modifier index (issues #4879, #4881). A COLUMNAR index has a name of its own
     // (Type[p]_columnar), so it can sit next to a key index on the same property.
-    final String indexName = userProvidedName ? name.getValue() : LocalDocumentType.defaultIndexName(typeName, List.of(fields), indexType);
+    final String indexName = userProvidedName ?
+        name.getValue() :
+        LocalDocumentType.defaultIndexName(database.getSchema(), typeName, List.of(fields), indexType);
 
     // Collation settings (e.g., CI for case-insensitive), normalised and validated by IndexMetadata.
     //
