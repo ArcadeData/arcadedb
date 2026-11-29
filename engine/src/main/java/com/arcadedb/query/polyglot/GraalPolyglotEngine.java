@@ -39,9 +39,11 @@ import org.graalvm.polyglot.Source;
 import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.io.IOAccess;
 
+import java.io.Closeable;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.File;
+import java.io.Flushable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -110,7 +112,10 @@ public class GraalPolyglotEngine implements AutoCloseable {
    * handles of the host and of the database files. They are denied as whole types too, so a method that returns one of
    * them to a script, whichever object it is called on, leaves the script with a value it cannot call anything on. The
    * data, channel and stream interfaces of the file handles are denied with them: a member that one of those interfaces
-   * declares too stays callable when only the class is denied.
+   * declares too stays callable when only the class is denied. For the same reason the members that {@link Appendable},
+   * {@link Readable}, {@link Flushable}, {@link Closeable} and {@link AutoCloseable} declare themselves are denied, but
+   * not their subtypes: a type that declares its own {@code close()} or {@code append()}, like a database, a result set or
+   * a string builder, keeps it.
    */
   private static final HostAccess SANDBOXED_HOST_ACCESS = HostAccess.newBuilder(HostAccess.ALL)//
       .denyAccess(Class.class)//
@@ -148,6 +153,12 @@ public class GraalPolyglotEngine implements AutoCloseable {
       .denyAccess(OutputStream.class)//
       .denyAccess(Reader.class)//
       .denyAccess(Writer.class)//
+      // THE ROOT INTERFACES OF THE HANDLES: ONLY THE MEMBERS THEY DECLARE THEMSELVES, NOT THEIR SUBTYPES
+      .denyAccess(Appendable.class, false)//
+      .denyAccess(Readable.class, false)//
+      .denyAccess(Flushable.class, false)//
+      .denyAccess(Closeable.class, false)//
+      .denyAccess(AutoCloseable.class, false)//
       .build();
 
   private GraalPolyglotEngine(final Database database, final Engine engine, final String language, final OutputStream output,

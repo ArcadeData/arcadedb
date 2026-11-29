@@ -25,16 +25,23 @@ import org.graalvm.polyglot.PolyglotException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FileReader;
+import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -178,6 +185,56 @@ class PolyglotHostObjectAccessTest extends TestHelper {
   }
 
   @Test
+  void scriptCannotReadOrWriteThroughAnOpenCharacterFile(@TempDir final Path directory) throws IOException {
+    final File file = directory.resolve("open.txt").toFile();
+    try (final FileWriter writer = new FileWriter(file);
+        final BufferedWriter buffered = new BufferedWriter(writer);
+        final PrintWriter printer = new PrintWriter(writer)) {
+      // THE MEMBERS THE CHARACTER HANDLES HAVE FROM THE APPENDABLE, FLUSHABLE AND CLOSEABLE INTERFACES
+      for (final Object handle : new Object[] { writer, buffered, printer })
+        for (final String call : new String[] { "handle.append('x');", "handle.flush();", "handle.close();" })
+          assertDenied(call, Map.of("handle", handle));
+
+      // STILL OPEN AND STILL EMPTY
+      writer.flush();
+      assertThat(file.length()).isZero();
+    }
+
+    try (final FileReader reader = new FileReader(file); final BufferedReader buffered = new BufferedReader(reader)) {
+      for (final Object handle : new Object[] { reader, buffered })
+        for (final String call : new String[] { "handle.read();", "handle.close();" })
+          assertDenied(call, Map.of("handle", handle));
+
+      assertThat(buffered.ready()).isFalse();
+    }
+  }
+
+  @Test
+  void scriptCannotCloseAHandle(@TempDir final Path directory) throws IOException {
+    final File file = directory.resolve("open.bin").toFile();
+    try (final RandomAccessFile random = new RandomAccessFile(file, "rw");
+        final FileOutputStream out = new FileOutputStream(file, true);
+        final FileInputStream in = new FileInputStream(file)) {
+      final FileChannel channel = random.getChannel();
+      for (final Object handle : new Object[] { random, channel, out, in })
+        assertDenied("handle.close();", Map.of("handle", handle));
+      assertDenied("handle.flush();", Map.of("handle", out));
+
+      assertThat(channel.isOpen()).isTrue();
+      assertThat(out.getChannel().isOpen()).isTrue();
+      assertThat(in.getChannel().isOpen()).isTrue();
+    }
+
+    final ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      assertDenied("handle.close();", Map.of("handle", executor));
+      assertThat(executor.isShutdown()).isFalse();
+    } finally {
+      executor.shutdown();
+    }
+  }
+
+  @Test
   void theRestOfTheDatabaseApiIsStillReachable() {
     // POSITIVE CONTROL: ONLY THE ENGINE-INTERNAL AND HOST HANDLES ARE WALLED OFF
     database.getSchema().createDocumentType("Item");
@@ -189,6 +246,11 @@ class PolyglotHostObjectAccessTest extends TestHelper {
     }
     try (final ResultSet rs = database.command("js", "database.getSchema().existsType('Item');")) {
       assertThat(rs.next().<Boolean>getProperty("value")).isTrue();
+    }
+    // A TYPE OF THE DATABASE API THAT DECLARES ITS OWN close() KEEPS IT
+    try (final ResultSet rs = database.command("js",
+        "var r = database.query('sql', 'select 1 as a'); var a = r.next().getProperty('a'); r.close(); a;")) {
+      assertThat(rs.next().<Integer>getProperty("value")).isEqualTo(1);
     }
   }
 
