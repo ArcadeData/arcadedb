@@ -175,6 +175,25 @@ class GraphAnalyticalViewReadGrantTest {
   }
 
   @Test
+  void subTypeAddedAfterTheViewWasBuiltIsCheckedToo() {
+    database.command("sql", "CREATE GRAPH ANALYTICAL VIEW readableOnly VERTEX TYPES (Person) EDGE TYPES (Knows) UPDATE MODE OFF");
+    final GraphAnalyticalView view = GraphAnalyticalViewRegistry.get(database, "readableOnly");
+    assertThat(view.awaitReady(60, TimeUnit.SECONDS)).isTrue();
+
+    // asked once before the type exists, so the buckets the view checks are already computed
+    bindUser(refusedFiles);
+    assertThat(GraphTraversalProviderRegistry.isReadableByCurrentUser(database, view)).isTrue();
+    unbindUser();
+
+    database.command("sql", "CREATE VERTEX TYPE Agent EXTENDS Person");
+    for (final Bucket bucket : database.getSchema().getType("Agent").getBuckets(false))
+      refusedFiles.add(bucket.getFileId());
+
+    bindUser(refusedFiles);
+    assertThat(GraphTraversalProviderRegistry.isReadableByCurrentUser(database, view)).isFalse();
+  }
+
+  @Test
   void viewListingHidesFiguresFromARestrictedUser() {
     final GraphAnalyticalView view = createViewOverEveryType();
     assertThat(view.getNodeCount()).isEqualTo(17);
