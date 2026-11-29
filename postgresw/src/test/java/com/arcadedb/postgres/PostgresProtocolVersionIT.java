@@ -66,6 +66,21 @@ class PostgresProtocolVersionIT extends PostgresWireProtocolTestBase {
   }
 
   @Test
+  void aClientThatAnnouncesAMinorVersionOfTheSupportedMajorIsServed() throws Exception {
+    try (final Socket socket = openSocket()) {
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      final DataInputStream in = new DataInputStream(socket.getInputStream());
+
+      // PostgreSQL 3.2
+      sendStartupMessage(out, 196610);
+
+      assertThat(in.readUnsignedByte()).isEqualTo('R');
+      assertThat(in.readInt()).isEqualTo(8);
+      assertThat(in.readInt()).isEqualTo(3);
+    }
+  }
+
+  @Test
   void aClientThatAnnouncesAnUnsupportedVersionIsRefused() throws Exception {
     final Map<String, String> error = startupError(UNSUPPORTED_VERSION);
 
@@ -121,6 +136,8 @@ class PostgresProtocolVersionIT extends PostgresWireProtocolTestBase {
       final int length = in.readInt();
       final byte[] body = new byte[length - 4];
       in.readFully(body);
+
+      assertThat(in.read()).as("the server closes the connection after the refusal").isEqualTo(-1);
 
       final Map<String, String> fields = new LinkedHashMap<>();
       int pos = 0;
