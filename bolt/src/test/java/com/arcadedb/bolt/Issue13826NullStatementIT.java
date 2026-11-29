@@ -33,14 +33,14 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Issue #13817: a RUN without a statement was run as a query with a null statement, so the server answered
+ * Issue #13826: a RUN without a statement was run as a query with a null statement, so the server answered
  * {@code Neo.DatabaseError.General.UnknownError} with the text of a Java NullPointerException
  * ("Cannot invoke \"String.trim()\" because \"query\" is null") and left the connection dead: the next request of the
  * client was never answered. Neo4j 5.26 refuses the request with
  * {@code Neo.ClientError.Request.Invalid} ("Illegal value for field \"statement\": Unexpected type: Expected STRING but
  * got NONE") and keeps the connection usable.
  */
-class Issue13817NullStatementIT extends BaseBoltServerTest {
+class Issue13826NullStatementIT extends BaseBoltServerTest {
 
   @Override
   public void setTestConfiguration() {
@@ -79,7 +79,7 @@ class Issue13817NullStatementIT extends BaseBoltServerTest {
 
       final PackStreamWriter hello = new PackStreamWriter();
       hello.writeStructureHeader(BoltMessage.HELLO, 1);
-      hello.writeMap(Map.of("user_agent", "issue13817/1.0", "scheme", "basic",
+      hello.writeMap(Map.of("user_agent", "issue13826/1.0", "scheme", "basic",
           "principal", "root", "credentials", DEFAULT_PASSWORD_FOR_TESTS));
       chunkedOut.writeMessage(hello.toByteArray());
       assertThat(chunkedIn.readMessage()[1]).as("HELLO must succeed").isEqualTo(BoltMessage.SUCCESS);
