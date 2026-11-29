@@ -72,6 +72,28 @@ class Issue13721ExplainUnknownProcedureTest extends TestHelper {
     assertUnknownProcedure("RETURN 1 AS x UNION CALL nosuch.branch() YIELD x RETURN x", "nosuch.branch");
   }
 
+  /**
+   * The CALL is the body of a COUNT or COLLECT subquery expression, nested ones included, which no clause list shows. (An
+   * EXISTS body is refused while it is parsed already, before EXPLAIN is considered.)
+   */
+  @Test
+  void explainOfAnUnknownProcedureInASubqueryExpressionIsRefused() {
+    assertUnknownProcedure("RETURN COUNT { CALL nosuchcount() YIELD x RETURN x } AS c", "nosuchcount");
+    assertUnknownProcedure("RETURN COLLECT { CALL nosuchcollect() YIELD x RETURN x } AS l", "nosuchcollect");
+    assertUnknownProcedure("MATCH (n) WHERE COUNT { CALL nosuchwhere() YIELD x RETURN x } > 0 RETURN n", "nosuchwhere");
+    assertUnknownProcedure("CALL { RETURN COUNT { CALL nosuchdeep() YIELD x RETURN x } AS c } RETURN c", "nosuchdeep");
+  }
+
+  /** A subquery expression whose CALL resolves keeps its plan. */
+  @Test
+  void explainOfAResolvingProcedureInASubqueryExpressionStillPlans() {
+    for (final String statement : List.of("RETURN COUNT { CALL db.labels() YIELD label RETURN label } AS c",
+        "RETURN EXISTS { CALL db.labels() YIELD label RETURN label } AS e")) {
+      explainViaQuery(statement);
+      explainViaCommand(statement);
+    }
+  }
+
   /** The refusal names the procedure as written, whatever its case. */
   @Test
   void theRefusalNamesTheProcedureAsWritten() {

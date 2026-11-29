@@ -302,8 +302,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // whose planning evaluates a function that is not confirmed to be a built-in one is refused as the bare statement is.
       if (!statement.isReadOnly() && !isPlanOnly(explain, statement)) {
         // A CALL of a name nothing answers is what makes some statements a possible write: the name is reported, as it is
-        // where the statement is allowed to write, in place of a write it does not make (issue #13564)
-        CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
+        // where the statement is allowed to write, in place of a write it does not make (issue #13564). An EXPLAIN had its
+        // names checked above already
+        if (!explain)
+          CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
       }
 
