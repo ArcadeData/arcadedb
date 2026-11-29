@@ -2045,10 +2045,14 @@ class CypherWriteVisibilityTest {
       assertThat(rows).containsExactly("true|5", "false|5");
     }
 
-    /** A FOREACH that ends the statement still writes for every row, whether or not it holds them. */
+    /**
+     * A FOREACH that ends the statement writes for every row and holds none of them: nothing after it reads them, so a bulk
+     * FOREACH keeps streaming under a per-operation heap limit far below its row count.
+     */
     @Test
     void aForeachThatEndsTheStatementWritesEveryRow() {
       createNode("CREATE (:E {k: 'a', x: 0})");
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 10L);
       database.transaction(() -> database.command("opencypher",
           "UNWIND range(1, 250) AS i MATCH (n:E {k: 'a'}) FOREACH (_ IN [1] | SET n.x = n.x + 1)").close());
       assertThat(rows("MATCH (n:E {k: 'a'}) RETURN n.x AS x", "x")).containsExactly("250");
