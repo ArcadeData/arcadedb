@@ -42,13 +42,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The client-streaming loads ({@code GraphBatchLoad}, {@code TimeSeriesWriteStream}) authenticate the caller on the first chunk,
- * but gRPC hands every later chunk, the completion and the error callback of one call to whichever thread of its executor is
- * free. Each of those callbacks must therefore apply the per-type grants of the user the call authenticated with, whatever
- * the thread it lands on was doing before: a fresh thread, or one that still holds the user of an unrelated request.
+ * Every callback of a client-streaming load ({@code GraphBatchLoad}, {@code TimeSeriesWriteStream}) applies the per-type
+ * grants of the user the call authenticated with, whichever thread runs it.
  * <p>
- * The service is driven in process and every callback runs on a thread of its own, so the thread switch that the shared
- * executor makes by chance happens on every call.
+ * The service is driven in process and every callback runs on a thread chosen by the test.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -252,7 +249,7 @@ class GrpcStreamingLoadTypeGrantsTest extends BaseGraphServerTest {
         .put("*", new JSONObject().put("access", new JSONArray().put("readRecord")))
         .put("Open", new JSONObject().put("access", new JSONArray().put("createRecord").put("readRecord").put("updateRecord")))));
     getServer(0).getSecurity().updateSchema(getServer(0).getDatabaseForOperator(NAME).getEmbedded());
-    // the operator that holds the thread could write the edge: the stream user cannot, and the end of the call is not told
+    // what the batch buffered is written as the stream user, which cannot create this edge any more
     runOnThreadHoldingRoot(() -> stream.onError(Status.CANCELLED.asRuntimeException()));
 
     assertThat(countOf("OpenLink")).isZero();
@@ -430,7 +427,7 @@ class GrpcStreamingLoadTypeGrantsTest extends BaseGraphServerTest {
     assertThat(failure.get()).as("a callback reports its failures through the observer").isNull();
   }
 
-  /** Runs the callback on a thread left holding the operator by an unrelated request on the same database. */
+  /** Runs the callback on a thread whose context for the database already carries the operator. */
   private void runOnThreadHoldingRoot(final Runnable callback) throws InterruptedException {
     runOnNewThread(() -> {
       final DatabaseInternal database = (DatabaseInternal) getServer(0).getDatabaseForClient(NAME);

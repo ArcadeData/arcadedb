@@ -6513,12 +6513,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * Applies, on the thread that runs one callback of a client-streaming call after its first chunk, the context of {@code db}
    * and the per-type grants of {@code principal}, the user the first chunk authenticated.
    * <p>
-   * gRPC hands each callback of a call (a later chunk, the completion, the error) to whichever thread of its executor is free,
-   * so what {@link #getDatabase} bound on the thread of the first chunk is not there for the next one: that thread holds no
-   * context for this database, or the user of an unrelated request, and the engine's per-type checks are no-ops without a
-   * bound user. The user is resolved again on every callback, so one dropped since the first chunk ends the call with
-   * {@code UNAUTHENTICATED} instead of letting it go on unbound. Only a server with no user configured, which authenticates
-   * nobody, runs without one.
+   * gRPC does not tie the callbacks of a call (a later chunk, the completion, the error) to the thread of the first chunk,
+   * so each of them sets up on its own thread what {@link #getDatabase} set up there. The user is resolved again on every
+   * callback: one that does not exist any more ends the call with {@code UNAUTHENTICATED}. Only a server with no user
+   * configured, which authenticates nobody, runs without one.
    * <p>
    * The credentials of the later chunks are not read: the stream is one authenticated call, whoever it names.
    * <p>
