@@ -44,7 +44,7 @@ class CypherCallImportingWithAliasIssue13282Test extends TestHelper {
         "UNWIND [1, 2] AS i CALL { WITH i + 1 AS q RETURN q AS j } RETURN i, j ORDER BY i",
         "UNWIND [1, 2] AS i CALL { WITH i AS q WITH q RETURN q AS j } RETURN i, j ORDER BY i",
         "UNWIND [1, 2] AS i CALL { WITH i AS q RETURN q AS j UNION WITH i RETURN i AS j } RETURN i, j ORDER BY i, j",
-        // a nested body the reference walk cannot follow: the outer name is read from its text
+        // an outer name read inside a nested body is refused by the scope walk of that body
         "UNWIND [1, 2] AS i CALL { WITH COLLECT { WITH * RETURN i } AS xs RETURN xs } RETURN i, xs ORDER BY i"))
       assertThatThrownBy(() -> drain(query), query).isInstanceOf(CommandParsingException.class)
           .hasMessageContaining("imports an outer variable only as a plain reference");
