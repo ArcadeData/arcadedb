@@ -35,6 +35,9 @@ import java.util.*;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 final class VariableScopeValidator {
+  private static final String UNDEFINED_VARIABLE  = "UndefinedVariable: Variable '";
+  private static final String IMPORTING_WITH_RULE = "the importing WITH of a CALL subquery imports an outer variable only as a plain reference";
+
   private VariableScopeValidator() {
   }
 
@@ -457,9 +460,6 @@ final class VariableScopeValidator {
     } else
       validateSubqueryBranchScope(inner, outerScope, outerShadowed, explicitSeed);
   }
-
-  private static final String UNDEFINED_VARIABLE  = "UndefinedVariable: Variable '";
-  private static final String IMPORTING_WITH_RULE = "the importing WITH of a CALL subquery imports an outer variable only as a plain reference";
 
   private static void validateSubqueryBranchScope(final CypherStatement branch, final Set<String> outerScope,
       final Set<String> outerShadowed, final Set<String> explicitSeed) {
