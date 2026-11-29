@@ -23,8 +23,13 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.TriggerImpl;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -179,9 +184,21 @@ class TriggerBodyTypeDependantTest extends TestHelper {
     assertThat(database.getSchema().existsType("AuditLog")).isFalse();
   }
 
+  /**
+   * CREATE TRIGGER refuses a body that does not parse (#12904), so the only way such a body exists is one stored before that
+   * check: it is planted in the schema file here, the way an older database carries it.
+   */
   @Test
-  void aBodyThatDoesNotParseRefusesNothing() {
-    database.command("sql", "CREATE TRIGGER broken AFTER CREATE ON TYPE A EXECUTE SQL 'INSERT INTO Audit SET ((('");
+  void aBodyThatDoesNotParseRefusesNothing() throws Exception {
+    database.command("sql", "CREATE TRIGGER broken AFTER CREATE ON TYPE A EXECUTE SQL 'INSERT INTO Audit SET n = 1'");
+    database.close();
+
+    final File schemaFile = new File(getDatabasePath(), LocalSchema.SCHEMA_FILE_NAME);
+    final JSONObject root = new JSONObject(Files.readString(schemaFile.toPath(), StandardCharsets.UTF_8));
+    root.getJSONObject("triggers").getJSONObject("broken").put("actionCode", "INSERT INTO Audit SET (((");
+    Files.writeString(schemaFile.toPath(), root.toString(), StandardCharsets.UTF_8);
+    database = factory.open();
+    assertThat(database.getSchema().getTrigger("broken").getActionCode()).isEqualTo("INSERT INTO Audit SET (((");
 
     database.command("sql", "ALTER TYPE Audit NAME AuditLog");
     assertThat(database.getSchema().getTrigger("broken").getActionCode()).isEqualTo("INSERT INTO Audit SET (((");

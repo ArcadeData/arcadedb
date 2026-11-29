@@ -929,6 +929,9 @@ public class PostgresCatalog {
    * with the parameter values in hand rather than at Parse time, because the driver's table and column lists
    * put their name filters in parameters: without this, {@code getColumns("Article")} would be answered with
    * every column of every type.
+   * <p>
+   * A parameter that is not bound yet is not in {@code parameters} at all: the array is shorter than the statement's placeholders
+   * while a Parse or a Describe has no values, so a null element is always a NULL the client bound.
    */
   private static void substituteParameters(final List<PostgresCatalogToken> tokens, final Object[] parameters) {
     if (parameters == null || parameters.length == 0)
@@ -949,7 +952,10 @@ public class PostgresCatalog {
       if (index < 1 || index > parameters.length)
         continue;
 
-      final PostgresCatalogToken literal = PostgresCatalogToken.literal(parameters[index - 1]);
+      // A NULL the client bound is the value NULL, not a parameter with no value yet: pgjdbc binds one for the schema of a type
+      // name written without any, and left in place it made the lookup unreadable and so refused (issue #13730)
+      final Object value = parameters[index - 1];
+      final PostgresCatalogToken literal = value == null ? PostgresCatalogToken.keyword("NULL") : PostgresCatalogToken.literal(value);
       if (literal != null)
         tokens.set(i, literal);
     }
@@ -4043,6 +4049,10 @@ public class PostgresCatalog {
         // Everything this catalog produces is visible to the connection that asked: there is one schema and
         // it is on the search path by definition.
         case "pg_table_is_visible", "pg_type_is_visible", "pg_function_is_visible" -> Boolean.TRUE;
+        // ArcadeDB has no temporary schemas, so none is ever another session's: pgjdbc 42.7.15 filters every type-name lookup
+        // on it (issue #13730). NULL for a NULL argument, as the function is strict.
+        case "pg_is_other_temp_schema" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+            PostgresCatalogExpression.UNKNOWN : arguments.get(0) == null ? null : Boolean.FALSE;
         case "pg_encoding_to_char" -> "UTF8";
         // Both tablespaces there are live in the data directory, which PostgreSQL answers with an empty location (issue #10591)
         case "pg_tablespace_location" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
@@ -4053,6 +4063,7 @@ public class PostgresCatalog {
         // argument type means.
         case "regclass", "to_regclass" -> regClass(arguments, context);
         case "regtype", "to_regtype" -> regType(arguments, context);
+        case "regproc" -> regProc(arguments);
         // The one expression this catalog stores is a column default, whose text pg_attrdef.adbin holds
         // (issue #10228). Anything else - a partition bound, a policy - has no ArcadeDB equivalent, and NULL is
         // what PostgreSQL answers for an object that has none.
@@ -4299,6 +4310,27 @@ public class PostgresCatalog {
       // the row type of a relation is a type of the same name (issue #10873)
       final DocumentType relation = context.typeNamed(name);
       return relation == null ? null : rowTypeOidOf(relation.getName());
+    }
+
+    /**
+     * {@code regproc}: a function, which this catalog holds by its name wherever PostgreSQL holds a {@code regproc} - the four I/O
+     * columns of {@code pg_type} (see {@link PostgresTypeCatalog}). So a name written as a literal is that same name, without the
+     * {@code pg_catalog} every one of those functions lives in: pgjdbc asks whether a type is an array with
+     * {@code typinput = 'pg_catalog.array_in'::regproc}, and read as plain text the qualified literal equalled no input function, so
+     * no type was an array (issue #13730). Anything else - an OID, a column that is a name already - is left as it is, which is what
+     * the cast did before it was read.
+     */
+    private static Object regProc(final List<Object> arguments) {
+      if (arguments.size() != 1)
+        return PostgresCatalogExpression.UNKNOWN;
+
+      final Object value = arguments.get(0);
+      if (!(value instanceof String written))
+        return value;
+
+      final String name = written.trim();
+      final String qualifier = PG_CATALOG_SCHEMA + ".";
+      return name.regionMatches(true, 0, qualifier, 0, qualifier.length()) ? name.substring(qualifier.length()) : name;
     }
 
     /** The name of a relation's row type as {@code format_type} and {@code regtype} print it, or null for an OID that is none. */
