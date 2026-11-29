@@ -10631,8 +10631,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
           requested = Math.min(k, availableVectors);
           expectedResults = capByAllowList(requested, allowedRIDs);
         }
+        // Issue #13149: a member of a plain allow-list that has no vector here (a sparse property, which only some records carry)
+        // can never be answered, so the list's size is a budget no complete answer meets. Still short, the budget is capped by the
+        // members the index can answer, counted only up to the budget itself
+        int answerableMembers = -1;
+        if (results.size() < expectedResults && isPlainAllowList(allowedRIDs)) {
+          answerableMembers = countAnswerableMembers(allowedRIDs, overlay, expectedResults, guard);
+          expectedResults = Math.min(expectedResults, answerableMembers);
+        }
         if (results.size() < expectedResults) {
-          logShortfallCompletion(results.size(), expectedResults, availableVectors, allowedRIDs, requested);
+          logShortfallCompletion(results.size(), expectedResults, availableVectors, allowedRIDs, requested, answerableMembers);
           metrics.incrementBruteForceScans();
           bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
         }
@@ -10653,10 +10661,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
   /**
    * The log line of the issue #3722 shortfall fallback, before the scan that completes the answer. Issue #6502: see
    * {@link #shortfallIsAllowListDriven}'s javadoc for why it is split. {@code requested} is the rows asked of this index
-   * before the allow-list's size capped them (issue #11765).
+   * before the allow-list's size capped them (issue #11765). {@code answerableMembers} is how many members of a plain allow-list
+   * this index can answer, counted up to the budget, or -1 when they were not counted (issue #13149): a list whose members with a
+   * vector here are fewer than requested is as narrow as a list that short, whatever its size.
    */
   private void logShortfallCompletion(final int found, final int expectedResults, final int availableVectors,
-      final Set<RID> allowedRIDs, final int requested) {
+      final Set<RID> allowedRIDs, final int requested, final int answerableMembers) {
     if (allowedRIDs instanceof PredicateRidSet)
       LogManager.instance().log(this, Level.FINE, """
               Graph search returned only %d results (expected %d, available %d) for index %s - the allow-list is a \
@@ -10669,6 +10679,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
               allow-list has only %d entries for this index, which is fewer than requested, so completing the answer \
               with a brute-force scan of the allow-list is expected, not a sign the graph needs rebuilding""", found,
           expectedResults, availableVectors, indexName, allowedRIDs.size());
+    else if (answerableMembers >= 0 && answerableMembers < requested)
+      LogManager.instance().log(this, Level.FINE, """
+              Graph search returned only %d results (expected %d, available %d) for index %s - only %d of the %d \
+              entries of the RID allow-list have a vector in this index, which is fewer than requested, so completing the \
+              answer with a brute-force scan of the allow-list is expected, not a sign the graph needs rebuilding""", found,
+          expectedResults, availableVectors, indexName, answerableMembers, allowedRIDs.size());
     else
       LogManager.instance().log(this, Level.WARNING, """
               Graph search returned only %d results (expected %d, available %d) for index %s - \
@@ -12350,9 +12366,44 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * nothing about how many rows it accepts, so it caps nothing.
    */
   private static int capByAllowList(final int expectedResults, final Set<RID> allowedRIDs) {
-    if (allowedRIDs != null && !allowedRIDs.isEmpty() && !(allowedRIDs instanceof PredicateRidSet))
+    if (isPlainAllowList(allowedRIDs))
       return Math.min(expectedResults, allowedRIDs.size());
     return expectedResults;
+  }
+
+  /** An allow-list that names its members, which a predicate does not: the only kind whose members can be counted. */
+  private static boolean isPlainAllowList(final Set<RID> allowedRIDs) {
+    return allowedRIDs != null && !allowedRIDs.isEmpty() && !(allowedRIDs instanceof PredicateRidSet);
+  }
+
+  /**
+   * Issue #13149: how many rows a search restricted to the plain allow-list {@code allowedRIDs} can return from this index,
+   * counted up to {@code cap}: the live vectors of its members, without the ones the calling transaction superseded, plus the rows
+   * of its members the transaction wrote. A member with no vector here (a sparse property: the record does not carry it) is never
+   * answered, so a list mostly made of such members left every search short of the list's size, paying a completion scan that
+   * found nothing and logging a WARNING about a healthy graph.
+   * <p>
+   * The pending rows are counted, not left out: the answer holds them, so a budget without them would let each one hide a
+   * committed member the walk did not reach (the issue #13128 trap). Linear in the list, and asked only of a search already
+   * short, whose completion scan is linear in the list as well. Called under the search's read lock.
+   *
+   * @param guard the bound of the search
+   */
+  private int countAnswerableMembers(final Set<RID> allowedRIDs, final TransactionVectorOverlay overlay, final int cap,
+      final WorkGuard guard) {
+    int count = overlay == null ? 0 : overlay.pendingCountIn(allowedRIDs, cap);
+    final VectorLocationIndex locations = vectorIndex();
+    int examined = 0;
+    for (final RID rid : allowedRIDs) {
+      if (count >= cap)
+        break;
+      if (guard != null)
+        guard.checkPeriodically(++examined);
+      if (overlay != null && overlay.supersedes(rid))
+        continue;
+      count += locations.getVectorIdsForRid(rid).length;
+    }
+    return count;
   }
 
   /** {@code overlay.supersededRIDs()}, or {@code null} when there is no overlay. */
