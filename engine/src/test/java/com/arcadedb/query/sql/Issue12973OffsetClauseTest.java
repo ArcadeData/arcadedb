@@ -100,6 +100,44 @@ class Issue12973OffsetClauseTest extends TestHelper {
     }
   }
 
+  @Test
+  void offsetDirectlyAfterTheFromTargetIsTheRowLimitingClause() {
+    assertThat(ids("SELECT id FROM P OFFSET 8")).hasSize(2);
+    assertThat(ids("SELECT id FROM P p OFFSET 8")).hasSize(2);
+    assertThat(ids("SELECT id FROM P AS p OFFSET 8")).hasSize(2);
+    assertThat(ids("SELECT id FROM P WHERE id >= 5 OFFSET 3")).hasSize(2);
+  }
+
+  @Test
+  void aHistogramOffsetStaysTheFacetOptionAndARowOffsetAfterItSkipsRows() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX TYPE H2");
+      database.command("sql", "CREATE PROPERTY H2.ts DATETIME");
+      for (int i = 1; i <= 5; i++)
+        database.command("sql", "INSERT INTO H2 SET ts = '2024-01-0" + i + "T00:00:00.000'");
+    });
+
+    // a string literal after a histogram facet is the facet's own OFFSET option, the rows are not skipped
+    final int all = count("SELECT FROM H2 FACETS h: ts HISTOGRAM CALENDAR '1d' OFFSET '1h'");
+    // a number after it is not a histogram option: it is the row-limiting clause
+    final int skipped = count("SELECT FROM H2 FACETS h: ts HISTOGRAM CALENDAR '1d' OFFSET 2");
+    final int plain = count("SELECT FROM H2 FACETS h: ts HISTOGRAM CALENDAR '1d'");
+
+    assertThat(all).isEqualTo(plain);
+    assertThat(skipped).isEqualTo(plain - 2);
+  }
+
+  private int count(final String query) {
+    int n = 0;
+    try (final ResultSet rs = database.command("sql", query)) {
+      while (rs.hasNext()) {
+        rs.next();
+        n++;
+      }
+    }
+    return n;
+  }
+
   private List<Integer> ids(final String query, final Object... params) {
     final List<Integer> ids = new ArrayList<>();
     try (final ResultSet rs = params.length == 0 ? database.command("sql", query) : database.command("sql", query, params)) {
