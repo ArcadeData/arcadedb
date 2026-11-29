@@ -28,6 +28,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.engine.PageManager;
 import com.arcadedb.event.AfterRecordReadListener;
+import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
@@ -1055,6 +1056,151 @@ class VectorNeighborsPrefilterTest {
       for (int i = 0; i < DIMENSIONS; i++)
         v[i] = random.nextFloat();
       return v;
+    }
+  }
+
+  /**
+   * Issue #13232: a named parameter that a {@code where} condition string mentions but nobody supplied was read as NULL, so the
+   * search answered no rows without a word, where the same condition in a {@code SELECT} raises (issue #11098). It is refused
+   * now, on {@code vector.neighbors}, {@code vector.sparseNeighbors} and the Cypher procedures that take the same option.
+   */
+  @Nested
+  class MissingWhereParameter extends TestHelper {
+    private static final float[] QUERY = { 1.0f, 0.0f, 0.0f, 0.0f };
+    private static final String  SQL   = "SELECT k FROM (SELECT expand(`vector.neighbors`('C[embedding]', :q, 6, %s)))";
+    private static final String  CYPHER = "CALL db.index.vector.queryNodes('C[embedding]', 6, $q, %s) YIELD node RETURN node.k AS k";
+    private static final String  SPARSE = "SELECT k FROM (SELECT expand(`vector.sparseNeighbors`('C[tokens,weights]', [0], [1.0], 6, %s)))";
+    private static final String  TEXT   = "CALL db.index.fulltext.queryNodes('C[content]', 'common', %s) YIELD node RETURN node.k AS k";
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE VERTEX TYPE C");
+        database.command("sql", "CREATE PROPERTY C.tenant STRING");
+        database.command("sql", "CREATE PROPERTY C.k INTEGER");
+        database.command("sql", "CREATE PROPERTY C.content STRING");
+        database.command("sql", "CREATE PROPERTY C.embedding ARRAY_OF_FLOATS");
+        database.command("sql", "CREATE PROPERTY C.tokens ARRAY_OF_INTEGERS");
+        database.command("sql", "CREATE PROPERTY C.weights ARRAY_OF_FLOATS");
+        database.command("sql", "CREATE INDEX ON C (embedding) LSM_VECTOR METADATA { dimensions: 4, similarity: 'COSINE' }");
+        database.command("sql", "CREATE INDEX ON C (tokens, weights) LSM_SPARSE_VECTOR METADATA { dimensions: 16 }");
+        database.command("sql", "CREATE INDEX ON C (content) FULL_TEXT");
+      });
+      // tenant a: k = 1, 3, 5; tenant b: k = 0, 2, 4
+      database.transaction(() -> {
+        for (int i = 0; i < 6; i++)
+          database.newVertex("C")
+              .set("tenant", i % 2 == 1 ? "a" : "b")
+              .set("k", i)
+              .set("content", "common words " + i)
+              .set("embedding", new float[] { 1.0f, 0.1f * i, 0.0f, 0.0f })
+              .set("tokens", new int[] { 0, 1 + i })
+              .set("weights", new float[] { 1.0f, 0.5f })
+              .save();
+      });
+    }
+
+    private List<Integer> ks(final String language, final String text, final Map<String, Object> params) {
+      final List<Integer> out = new ArrayList<>();
+      try (final ResultSet rs = database.query(language, text, params)) {
+        rs.forEachRemaining(r -> out.add(((Number) r.getProperty("k")).intValue()));
+      }
+      return out;
+    }
+
+    private Map<String, Object> params(final String name, final Object value) {
+      final Map<String, Object> params = new HashMap<>();
+      params.put("q", QUERY);
+      if (name != null)
+        params.put(name, value);
+      return params;
+    }
+
+    @Test
+    void anAbsentOptionStillSearchesEverything() {
+      assertThat(ks("sql", SQL.formatted("{}"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("sql", SQL.formatted("{ efSearch: 50 }"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("sql", SQL.formatted(":o"), params("o", null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("opencypher", CYPHER.formatted("{}"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("sql", SPARSE.formatted("{}"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("opencypher", TEXT.formatted("{}"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("opencypher", TEXT.formatted("{limit: 10}"), params(null, null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+    }
+
+    @Test
+    void anOptionGivenAsNullStaysTheAbsentOption() {
+      // The contract pinned with issue #8959 (VectorNeighborsArgumentsTest): only a value can restrict the search, and a null
+      // one is the option left out. The check of the condition's parameters must not change it
+      assertThat(ks("sql", SQL.formatted("{ where: :w }"), params("w", null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("sql", SQL.formatted("{ filter: :f }"), params("f", null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+      assertThat(ks("opencypher", CYPHER.formatted("{where: $w}"), params("w", null))).containsExactlyInAnyOrder(0, 1, 2, 3, 4, 5);
+    }
+
+    @Test
+    void aSetOptionStillConfinesTheSearch() {
+      assertThat(ks("sql", SQL.formatted("{ where: :w }"), params("w", "tenant = 'a'"))).containsExactlyInAnyOrder(1, 3, 5);
+      assertThat(ks("sql", SQL.formatted("{ where: { tenant: :t } }"), params("t", "a"))).containsExactlyInAnyOrder(1, 3, 5);
+      // a null VALUE inside the map is a value: no record has a null tenant
+      assertThat(ks("sql", SQL.formatted("{ where: { tenant: :t } }"), params("t", null))).isEmpty();
+      assertThat(ks("sql", SQL.formatted("{ filter: :f }"), params("f", List.of()))).isEmpty();
+      assertThat(ks("opencypher", CYPHER.formatted("{where: $w}"), params("w", "tenant = 'a'"))).containsExactlyInAnyOrder(1, 3, 5);
+    }
+
+    @Test
+    void aMissingNamedParameterOfAWhereConditionIsRefused() {
+      assertThatThrownBy(() -> ks("sql", "SELECT k FROM C WHERE tenant = :tn", params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+
+      assertThatThrownBy(() -> ks("sql", SQL.formatted("{ where: 'tenant = :tn' }"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThatThrownBy(() -> ks("opencypher", CYPHER.formatted("{where: 'tenant = :tn'}"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThatThrownBy(() -> ks("sql", SPARSE.formatted("{ where: 'tenant = :tn' }"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThatThrownBy(() -> ks("opencypher", TEXT.formatted("{where: 'tenant = :tn'}"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      // every missing name is reported, the bound one is not
+      assertThatThrownBy(() -> ks("sql", SQL.formatted("{ where: 'tenant = :tn AND k > :low AND k < :high' }"), params("low", 0)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn").hasMessageContaining("high")
+          .satisfies(e -> assertThat(e.getMessage()).doesNotContain("low"));
+      // inside a subquery of the condition too
+      assertThatThrownBy(
+          () -> ks("sql", SQL.formatted("{ where: 'k IN (SELECT k FROM C WHERE tenant = :tn)' }"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+    }
+
+    @Test
+    void anEmptyFilterDoesNotExcuseAMissingParameter() {
+      // the empty filter answers nothing by itself, and used to answer before the condition was read
+      assertThatThrownBy(() -> ks("sql", SQL.formatted("{ filter: [], where: 'tenant = :tn' }"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThatThrownBy(() -> ks("opencypher", CYPHER.formatted("{filter: [], where: 'tenant = :tn'}"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThat(ks("sql", SQL.formatted("{ filter: [], where: 'tenant = :tn' }"), params("tn", "a"))).isEmpty();
+      assertThat(ks("sql", SQL.formatted("{ filter: [], where: { tenant: 'a' } }"), params(null, null))).isEmpty();
+    }
+
+    @Test
+    void aWhereParameterIsBoundByItsNameNotByThePositionItHasInTheCondition() {
+      // `:tn` is the first placeholder of the condition, parsed on its own: the query's first positional value is not its value
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = database.query("sql",
+            "SELECT k FROM (SELECT expand(`vector.neighbors`('C[embedding]', ?, 6, { where: 'tenant = :tn' })))", QUERY)) {
+          rs.forEachRemaining(r -> {
+          });
+        }
+      }).isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+    }
+
+    @Test
+    void aWhereParameterBoundToNullIsAValue() {
+      assertThat(ks("sql", SQL.formatted("{ where: 'tenant = :tn' }"), params("tn", null))).isEmpty();
+      assertThat(ks("sql", SQL.formatted("{ where: 'tenant = :tn' }"), params("tn", "a"))).containsExactlyInAnyOrder(1, 3, 5);
+      assertThat(ks("sql", SQL.formatted("{ where: 'tenant = :tn' }"), params(":tn", "a"))).containsExactlyInAnyOrder(1, 3, 5);
+      assertThat(ks("opencypher", CYPHER.formatted("{where: 'tenant = :tn'}"), params("tn", "a"))).containsExactlyInAnyOrder(1, 3,
+          5);
+      assertThat(ks("sql", SQL.formatted("{ where: 'k IN (SELECT k FROM C WHERE tenant = :tn)' }"), params("tn", "a")))
+          .containsExactlyInAnyOrder(1, 3, 5);
     }
   }
 }
