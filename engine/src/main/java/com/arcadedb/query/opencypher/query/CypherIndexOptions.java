@@ -103,7 +103,8 @@ final class CypherIndexOptions {
    * Every other LSM_VECTOR setting is given under its own name, as in the {@code METADATA} of SQL {@code CREATE INDEX}
    * ({@code efSearch}, {@code quantization: 'PRODUCT'}, ...), and is read and checked by the same reader. Those names have no
    * dot, so they cannot be taken for a Neo4j setting; a setting named both ways is refused rather than one silently winning.
-   * The dimensions are refused above {@code arcadedb.vectorIndex.maxDimensions} of {@code configuration} (issue #12822).
+   * The dimensions are refused above {@code arcadedb.vectorIndex.maxDimensions} of {@code configuration} (issue #12822), and
+   * the graph parameters above their fixed bounds (issue #13134).
    */
   static JSONObject vectorMetadata(final Object options, final String typeName, final String[] propertyNames,
       final IntSupplier existingDimensions, final ContextConfiguration configuration) {
@@ -191,6 +192,7 @@ final class CypherIndexOptions {
     // Here as well as where the index is created, so the statement is refused before it creates a type or a property for it
     try {
       LSMVectorIndexMetadata.checkDimensionsBound(definition.dimensions, configuration);
+      LSMVectorIndexMetadata.checkGraphParametersBound(definition);
     } catch (final IllegalArgumentException e) {
       throw new CommandParsingException("Invalid vector index OPTIONS: " + e.getMessage(), e);
     }
