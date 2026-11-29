@@ -219,9 +219,9 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
   public static Set<RID> of(final Object where, final Set<RID> filter, final String functionName, final CommandContext context) {
     if (where == null)
       return filter;
-    if (filter != null && filter.isEmpty())
-      // nothing can satisfy the filter: there is nothing to test
-      return filter;
+    // Nothing can satisfy an empty filter, so there is nothing to test: it is answered as it is, but only once the predicate
+    // was read, so a `where` that is refused is refused whatever the filter holds (issue #13232)
+    final boolean nothingToTest = filter != null && filter.isEmpty();
 
     if (where instanceof Map<?, ?> map) {
       if (map.isEmpty())
@@ -229,6 +229,8 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       final LinkedHashMap<String, Object> equalities = new LinkedHashMap<>(map.size());
       for (final Map.Entry<?, ?> e : map.entrySet())
         equalities.put(String.valueOf(e.getKey()), e.getValue());
+      if (nothingToTest)
+        return filter;
       return new RecordPredicateRidSet(context, equalities, null, null, filter, null);
     }
     if (where instanceof String text) {
@@ -251,6 +253,8 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       // nobody supplied read as NULL, so a misspelled parameter answered no rows without a word (issue #13232). Checked
       // before the subqueries are lifted out of the condition, so theirs are checked with it
       condition.checkNamedParametersBound(context.getInputParameters());
+      if (nothingToTest)
+        return filter;
       return new RecordPredicateRidSet(context, null, condition, null, filter, liftSubqueries(condition));
     }
     throw new CommandSQLParsingException(

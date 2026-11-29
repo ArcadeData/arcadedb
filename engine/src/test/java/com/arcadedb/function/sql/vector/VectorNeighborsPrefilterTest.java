@@ -1170,6 +1170,17 @@ class VectorNeighborsPrefilterTest {
     }
 
     @Test
+    void anEmptyFilterDoesNotExcuseAMissingParameter() {
+      // the empty filter answers nothing by itself, and used to answer before the condition was read
+      assertThatThrownBy(() -> ks("sql", SQL.formatted("{ filter: [], where: 'tenant = :tn' }"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThatThrownBy(() -> ks("opencypher", CYPHER.formatted("{filter: [], where: 'tenant = :tn'}"), params(null, null)))
+          .isInstanceOf(CommandParameterMissingException.class).hasMessageContaining("tn");
+      assertThat(ks("sql", SQL.formatted("{ filter: [], where: 'tenant = :tn' }"), params("tn", "a"))).isEmpty();
+      assertThat(ks("sql", SQL.formatted("{ filter: [], where: { tenant: 'a' } }"), params(null, null))).isEmpty();
+    }
+
+    @Test
     void aWhereParameterIsBoundByItsNameNotByThePositionItHasInTheCondition() {
       // `:tn` is the first placeholder of the condition, parsed on its own: the query's first positional value is not its value
       assertThatThrownBy(() -> {
