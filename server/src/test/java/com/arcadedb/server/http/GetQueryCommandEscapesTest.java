@@ -23,7 +23,10 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import org.junit.jupiter.api.Test;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -100,6 +103,30 @@ class GetQueryCommandEscapesTest extends BaseGraphServerTest {
       // the real query string still carries its parameters; only the encoded ? belongs to the command
       assertThat(firstValue(get(serverIndex, "select%20%27a%3Fb%27%20as%20s?serializer=record&limit=5"))).isEqualTo("a?b");
     });
+  }
+
+  @Test
+  void aMalformedEscapeIsAClientErrorNotAServerError() throws Exception {
+    testEachServer(serverIndex -> {
+      for (final String command : new String[] { "select%201%", "select%201%G1", "select%201%2", "%" }) {
+        final int status = rawGetStatus(serverIndex, command);
+        assertThat(status).as("GET of %s", command).isBetween(400, 499);
+      }
+    });
+  }
+
+  /** java.net.URI refuses a malformed escape, so the request line is written by hand. */
+  private int rawGetStatus(final int serverIndex, final String encodedCommand) throws Exception {
+    try (final Socket socket = new Socket("127.0.0.1", getServerHttpPort(serverIndex))) {
+      socket.setSoTimeout(30_000);
+      final String auth = Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes());
+      final String request = "GET /api/v1/query/" + DATABASE_NAME + "/sql/" + encodedCommand + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+          + "Authorization: Basic " + auth + "\r\nConnection: close\r\n\r\n";
+      socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+      socket.getOutputStream().flush();
+      final String statusLine = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII)).readLine();
+      return Integer.parseInt(statusLine.split(" ")[1]);
+    }
   }
 
   private static String rows(final JSONObject answer) {
