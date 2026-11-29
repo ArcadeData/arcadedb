@@ -18,14 +18,14 @@
  */
 package com.arcadedb.index.vector;
 
-import com.arcadedb.utility.NumberUtils;
-import com.arcadedb.utility.VectorApiSupport;
 import com.arcadedb.database.Database;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.utility.NumberUtils;
+import com.arcadedb.utility.VectorApiSupport;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -814,9 +814,10 @@ public final class VectorUtils {
    * exactly this state. A vector search has no scan to fall back on, so it refuses, as {@code lookupByKey} does (#11303).
    * <p>
    * Only a bucket the search covers counts, and only one that holds records: {@code ALTER TYPE ... BUCKET +} adds an empty bucket before its bucket
-   * index, and nothing is missing from the answer in between. A bucket index that exists but is awaiting its fill ({@link IndexInternal#isAwaitingFill()}),
-   * the state {@code CHECK DATABASE FIX} leaves while it repairs the index, does not cover its bucket. The common, complete index costs one cached
-   * {@link TypeIndex#isComplete()}.
+   * index, and nothing is missing from the answer in between. A bucket index that exists but is awaiting its fill ({@link IndexInternal#isAwaitingFill()})
+   * does not cover its bucket: the rule is {@link TypeIndex#getBucketsWithoutFilledIndex()}, the one {@link TypeIndex#isComplete()} applies, and the
+   * buckets are the index's own type's, so a type renamed or gone under a stale index still answers this error. The common, complete index costs one
+   * cached {@link TypeIndex#isComplete()}.
    *
    * @param typeIndex     the index a vector search resolved
    * @param database      the database the search runs on
@@ -827,21 +828,17 @@ public final class VectorUtils {
   public static void requireBucketIndexes(final TypeIndex typeIndex, final Database database, final IntPredicate bucketAllowed) {
     if (typeIndex.isComplete())
       return;
-    final List<String> missing = new ArrayList<>();
-    for (final Bucket bucket : database.getSchema().getType(typeIndex.getTypeName()).getBuckets(true)) {
-      final int bucketId = bucket.getFileId();
-      if (bucketAllowed != null && !bucketAllowed.test(bucketId))
+    List<String> missing = null;
+    for (final Bucket bucket : typeIndex.getBucketsWithoutFilledIndex()) {
+      if (bucketAllowed != null && !bucketAllowed.test(bucket.getFileId()))
         continue;
-      boolean covered = false;
-      for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
-        if (bucketIndex.getAssociatedBucketId() == bucketId && !bucketIndex.isAwaitingFill()) {
-          covered = true;
-          break;
-        }
-      if (!covered && database.countBucket(bucket.getName()) > 0)
+      if (database.countBucket(bucket.getName()) > 0) {
+        if (missing == null)
+          missing = new ArrayList<>(2);
         missing.add(bucket.getName());
+      }
     }
-    if (!missing.isEmpty())
+    if (missing != null)
       throw new IndexException("Index '" + typeIndex.getName() + "' has no bucket index for the buckets " + missing + ", which hold records: a vector search"
           + " through it would answer only the records of the other buckets. Drop the index and create it again to repair it");
   }

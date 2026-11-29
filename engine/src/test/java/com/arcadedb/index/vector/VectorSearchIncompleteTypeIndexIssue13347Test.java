@@ -20,6 +20,7 @@ package com.arcadedb.index.vector;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.engine.Bucket;
+import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -79,9 +80,77 @@ class VectorSearchIncompleteTypeIndexIssue13347Test extends TestHelper {
         "MATCH (d:Doc) SEARCH d IN (VECTOR INDEX `" + INDEX + "` FOR $q LIMIT 10) RETURN d"));
     assertThat(search).as("SEARCH clause").hasMessageContaining(INDEX).hasMessageContaining("create it again");
 
+    final Throwable nativeApi = catchThrowable(() -> nearestTo("Doc", RECORDS + 10));
+    assertThat(nativeApi).as("select().nearestTo()").isInstanceOf(IndexException.class).hasMessageContaining(INDEX)
+        .hasMessageContaining(bucket.getName());
+
     // dropping and creating the index again repairs it, and the search answers every record
     recreateIndex();
     assertThat(neighbors(RECORDS + 10)).isEqualTo(RECORDS);
+    assertThat(nearestTo("Doc", RECORDS + 10)).isEqualTo(RECORDS);
+  }
+
+  @Test
+  void aSubTypeSearchIsNotRefusedForAMissingBucketOutsideIt() {
+    // the bucket indexes of a sub type's buckets are attached to the index of the type that declares it
+    database.command("sql", "CREATE VERTEX TYPE SubDoc EXTENDS Doc BUCKETS 1");
+    final int subRecords = 20;
+    database.transaction(() -> {
+      for (int i = 0; i < subRecords; i++)
+        database.newVertex("SubDoc").set("embedding", new float[] { i, 2f }).save();
+    });
+    final TypeIndex index = (TypeIndex) database.getSchema().getIndexByName(INDEX);
+    assertThat(index.isComplete()).as("precondition: the sub type's bucket is covered").isTrue();
+
+    final Bucket parentBucket = database.getSchema().getType("Doc").getBuckets(false).getFirst();
+    assertThat(database.countBucket(parentBucket.getName())).isPositive();
+    database.getSchema().dropIndex(bucketIndexOf(index, parentBucket).getName());
+    assertThat(index.isComplete()).isFalse();
+
+    // the sub type's search covers only its own buckets, which all have their bucket index
+    final int k = RECORDS + subRecords + 10;
+    assertThat(drain("sql", "SELECT expand(vector.neighbors('SubDoc[embedding]', ?, ?))", List.of(0f, 2f), k)).as("vector.neighbors")
+        .isEqualTo(subRecords);
+    assertThat(drainCypher("CALL db.index.vector.queryNodes('SubDoc[embedding]', " + k + ", $q) YIELD node RETURN node"))
+        .as("db.index.vector.queryNodes").isEqualTo(subRecords);
+    assertThat(nearestTo("SubDoc", k)).as("select().nearestTo()").isEqualTo(subRecords);
+
+    // the parent's search covers the bucket that lost its index
+    assertThat(catchThrowable(() -> neighbors(k))).hasMessageContaining(parentBucket.getName());
+    assertThat(catchThrowable(() -> nearestTo("Doc", k))).isInstanceOf(IndexException.class)
+        .hasMessageContaining(parentBucket.getName());
+
+    recreateIndex();
+    assertThat(neighbors(k)).isEqualTo(RECORDS + subRecords);
+  }
+
+  @Test
+  void aLogicalIndexOverSeveralTypesRefusesWhenAMemberMissesABucketWithRecords() {
+    database.command("sql", "CREATE VERTEX TYPE Art BUCKETS 2");
+    database.command("sql", "CREATE VERTEX TYPE Pst BUCKETS 2");
+    database.command("opencypher", "CREATE VECTOR INDEX emb FOR (n:Art|Pst) ON n.e OPTIONS {indexConfig: "
+        + "{`vector.dimensions`: 2, `vector.similarity_function`: 'euclidean'}}");
+    database.transaction(() -> {
+      for (int i = 0; i < 20; i++) {
+        database.newVertex("Art").set("e", new float[] { i, 1f }).save();
+        database.newVertex("Pst").set("e", new float[] { i, 3f }).save();
+      }
+    });
+    assertThat(drain("sql", "SELECT expand(vector.neighbors('emb', ?, ?))", List.of(0f, 1f), 100)).as("precondition").isEqualTo(40);
+
+    final TypeIndex member = database.getSchema().getType("Art").getPolymorphicIndexByProperties("e");
+    final Bucket bucket = database.getSchema().getType("Art").getBuckets(false).getFirst();
+    assertThat(database.countBucket(bucket.getName())).isPositive();
+    database.getSchema().dropIndex(bucketIndexOf(member, bucket).getName());
+
+    assertThat(catchThrowable(() -> drain("sql", "SELECT expand(vector.neighbors('emb', ?, ?))", List.of(0f, 1f), 100)))
+        .as("vector.neighbors").isInstanceOf(IndexException.class).hasMessageContaining(member.getName())
+        .hasMessageContaining(bucket.getName());
+    assertThat(catchThrowable(() -> drainCypher("CALL db.index.vector.queryNodes('emb', 100, $q) YIELD node RETURN node")))
+        .as("db.index.vector.queryNodes").hasMessageContaining(member.getName()).hasMessageContaining(bucket.getName());
+
+    // left complete for the integrity check of the test base class
+    database.command("opencypher", "DROP INDEX emb");
   }
 
   @Test
@@ -110,6 +179,10 @@ class VectorSearchIncompleteTypeIndexIssue13347Test extends TestHelper {
 
   private int neighbors(final int k) {
     return drain("sql", "SELECT expand(vector.neighbors('" + INDEX + "', ?, ?))", List.of(0f, 1f), k);
+  }
+
+  private int nearestTo(final String type, final int k) {
+    return database.select().fromType(type).nearestTo("embedding", new float[] { 0f, 1f }, k).documents().size();
   }
 
   private int drain(final String language, final String statement, final Object... args) {
