@@ -114,6 +114,24 @@ class CorrectnessWorkloadTest {
     assertThat(CorrectnessWorkload.vectors(Scale.S)).isGreaterThanOrEqualTo(80_000);
   }
 
+  @Test
+  void theItemTypeNeverAsksForMoreBucketsThanTheEngineAllows() {
+    // TypeBuilder refuses more than 32: at M (20,000,000 items) one bucket per 500,000 rows asked for 41 (Saturday M run)
+    for (final Scale scale : Scale.values())
+      assertThat(CorrectnessWorkload.itemBuckets(scale)).as("buckets at %s", scale).isBetween(8, 32);
+  }
+
+  @Test
+  void everyBucketFitsOneStreamedResponseAtEveryScale() {
+    // the iterated count reads one bucket per response: the server refuses a response of more rows than its ceiling, and the
+    // churn can leave a bucket fuller than the even share, so each must fit twice over
+    final int ceiling = Integer.parseInt(new CorrectnessWorkload().serverSettings().get(CorrectnessWorkload.MAX_RESULT_ROWS));
+    for (final Scale scale : Scale.values()) {
+      final long share = (CorrectnessWorkload.items(scale) + CorrectnessWorkload.itemBuckets(scale) - 1L) / CorrectnessWorkload.itemBuckets(scale);
+      assertThat(2 * share).as("rows of a bucket at %s, twice over", scale).isLessThanOrEqualTo(ceiling);
+    }
+  }
+
   private static long[] ledger(final int n) {
     final SplittableRandom random = new SplittableRandom(7);
     final long[] values = new long[n];
