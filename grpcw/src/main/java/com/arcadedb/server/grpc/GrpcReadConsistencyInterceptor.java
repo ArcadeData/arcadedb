@@ -33,7 +33,7 @@ import io.grpc.ServerInterceptor;
 import io.grpc.Status;
 
 import java.util.Locale;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 
 /**
  * Read-your-writes on a Raft cluster for gRPC clients, the contract HTTP has had since issue #5845 (issue #11948).
@@ -67,12 +67,16 @@ class GrpcReadConsistencyInterceptor implements ServerInterceptor {
    * index the writes of the call are committed at.
    */
   static final class ReadConsistency {
+    // One state is allocated per call: the write index is a field raised through this updater, not an AtomicLong of its own
+    private static final AtomicLongFieldUpdater<ReadConsistency> WRITTEN_AT =
+        AtomicLongFieldUpdater.newUpdater(ReadConsistency.class, "writtenAt");
+
     private final    Database.READ_CONSISTENCY requested;
     private final    long                      readAfter;
     private volatile HAReplicatedDatabase      database;
     // The highest index a write this call made is known to be committed at, kept here because the thread that committed
     // (a transaction's own thread, a stream's executor) is not the one that writes the response
-    private final    AtomicLong                writtenAt = new AtomicLong(-1);
+    private volatile long                      writtenAt = -1;
 
     ReadConsistency(final Database.READ_CONSISTENCY requested, final long readAfter) {
       this.requested = requested;
@@ -120,7 +124,7 @@ class GrpcReadConsistencyInterceptor implements ServerInterceptor {
     void clear() {
       final HAReplicatedDatabase haDb = database;
       if (haDb != null) {
-        writtenAt.accumulateAndGet(haDb.getCommitIndexBookmark(), Math::max);
+        WRITTEN_AT.accumulateAndGet(this, haDb.getCommitIndexBookmark(), Math::max);
         haDb.clearReadConsistencyContext();
       }
     }
@@ -133,7 +137,7 @@ class GrpcReadConsistencyInterceptor implements ServerInterceptor {
      */
     long appliedIndex() {
       final HAReplicatedDatabase haDb = database;
-      return haDb != null ? Math.max(haDb.getCommitIndexBookmark(), writtenAt.get()) : -1;
+      return haDb != null ? Math.max(haDb.getCommitIndexBookmark(), writtenAt) : -1;
     }
   }
 
