@@ -419,14 +419,15 @@ public class ParserUtils {
    * @return array of [variable, property], or null if invalid format
    */
   public static String[] extractPropertyParts(final String propertyExpression) {
-    if (propertyExpression == null || !propertyExpression.contains("."))
+    if (propertyExpression == null)
       return null;
 
-    final String[] parts = propertyExpression.split("\\.", 2);
-    if (parts.length == 2)
-      return parts;
+    // The first dot outside a backtick-quoted name: `a.b`.p is the property p of `a.b` (issue #13751)
+    final int dot = indexOfOutsideBackticks(propertyExpression, '.');
+    if (dot < 0)
+      return null;
 
-    return null;
+    return new String[] { propertyExpression.substring(0, dot), propertyExpression.substring(dot + 1) };
   }
 
   /**
@@ -559,6 +560,61 @@ public class ParserUtils {
   }
 
   /**
+   * The index of the first {@code c} that is not inside a backtick-quoted name, or -1. A quoted name is one identifier
+   * whatever it holds, so {@code `a.b`.p} has its property dot at 5, not at 2 (issue #13751). A doubled backtick inside
+   * the name is an escaped one: it closes and reopens the span, which leaves the state unchanged.
+   */
+  public static int indexOfOutsideBackticks(final String text, final char c) {
+    boolean inBackticks = false;
+    for (int i = 0; i < text.length(); i++) {
+      final char ch = text.charAt(i);
+      if (ch == '`')
+        inBackticks = !inBackticks;
+      else if (ch == c && !inBackticks)
+        return i;
+    }
+    return -1;
+  }
+
+  /**
+   * Splits {@code text} at every {@code separator} that is at the top level: not inside a string literal, a
+   * backtick-quoted name, or a pair of parentheses, brackets or braces. {@code f(a, g(b, c))} splits its arguments into
+   * {@code a} and {@code g(b, c)}, and {@code `a,b`} stays one name (issue #13751).
+   */
+  public static List<String> splitOutsideNesting(final String text, final char separator) {
+    final List<String> parts = new ArrayList<>();
+    int depth = 0;
+    boolean inBackticks = false;
+    char stringChar = 0;
+    int start = 0;
+    for (int i = 0; i < text.length(); i++) {
+      final char c = text.charAt(i);
+      if (stringChar != 0) {
+        if (c == '\\')
+          i++;
+        else if (c == stringChar)
+          stringChar = 0;
+      } else if (inBackticks) {
+        if (c == '`')
+          inBackticks = false;
+      } else if (c == '`')
+        inBackticks = true;
+      else if (c == '\'' || c == '"')
+        stringChar = c;
+      else if (c == '(' || c == '[' || c == '{')
+        depth++;
+      else if (c == ')' || c == ']' || c == '}')
+        depth--;
+      else if (c == separator && depth == 0) {
+        parts.add(text.substring(start, i));
+        start = i + 1;
+      }
+    }
+    parts.add(text.substring(start));
+    return parts;
+  }
+
+  /**
    * Find an operator outside parentheses in an expression string.
    * This is used to parse comparison expressions while respecting parenthesized sub-expressions.
    * Also tracks string literals and bracket depth.
@@ -571,11 +627,24 @@ public class ParserUtils {
     int parenDepth = 0;
     int bracketDepth = 0;
     boolean inString = false;
+    boolean inBackticks = false;
     char stringChar = 0;
     final int opLen = operator.length();
 
     for (int i = 0; i <= text.length() - opLen; i++) {
       final char c = text.charAt(i);
+
+      // A backtick-quoted name is one identifier whatever it holds (issue #13751). A doubled backtick inside it is an
+      // escaped one: it closes and reopens the span, which leaves the state unchanged.
+      if (inBackticks) {
+        if (c == '`')
+          inBackticks = false;
+        continue;
+      }
+      if (c == '`' && !inString) {
+        inBackticks = true;
+        continue;
+      }
 
       // Track string literals
       if ((c == '\'' || c == '"') && (i == 0 || text.charAt(i - 1) != '\\')) {
