@@ -103,6 +103,8 @@ public class UnionStep extends AbstractExecutionStep {
       private final Set<List<Object>> seenResults = removeDuplicates ? new HashSet<>() : null;
       private final OperationHeapLimit distinctLimit = removeDuplicates ? distinctHeapLimit(context, "UNION") : null;
       private boolean finished = false;
+      // THE COLUMN NAMES OF THE FIRST ROW, IN ITS ORDER: A BRANCH THAT WRITES THE SAME COLUMNS IN ANOTHER ORDER IS KEYED BY THEM
+      private List<String> keyColumns = null;
 
       @Override
       public boolean hasNext() {
@@ -183,15 +185,28 @@ public class UnionStep extends AbstractExecutionStep {
       /**
        * Builds a key for deduplication based on result properties. Values are canonicalized via
        * DistinctNumericKey so numerically-equal values (issue #5789) and graph-element references
-       * sharing one RID (issue #6488) collapse together.
+       * sharing one RID (issue #6488) collapse together. The columns are read in the order of the first row, so a branch that
+       * writes the same column names in another order ({@code RETURN 1 AS x, 2 AS y UNION RETURN 2 AS y, 1 AS x}) keys the same row
+       * alike: UNION matches the columns of its branches by name.
        */
       private List<Object> buildResultKey(final Result result) {
+        final Iterable<String> columns = keyColumns(result.getPropertyNames());
         // A node a later branch's label write replaced is keyed by its original identity, so the row of an earlier branch
         // holding the original and the row of a later one holding the replacement are one row (issue #10614)
         final LabelReplacements replacements = LabelReplacements.existing(context);
         if (replacements != null)
-          return DistinctNumericKey.buildKey(result.getPropertyNames(), name -> replacements.distinctKey(result.getProperty(name)));
-        return DistinctNumericKey.buildKey(result.getPropertyNames(), result::getProperty);
+          return DistinctNumericKey.buildKey(columns, name -> replacements.distinctKey(result.getProperty(name)));
+        return DistinctNumericKey.buildKey(columns, result::getProperty);
+      }
+
+      private Iterable<String> keyColumns(final Set<String> names) {
+        if (keyColumns == null) {
+          keyColumns = new ArrayList<>(names);
+          return names;
+        }
+        // the same names in another order: the order of the first row. Other names (a RETURN * whose scope is only known at run
+        // time) keep their own order
+        return names.size() == keyColumns.size() && names.containsAll(keyColumns) ? keyColumns : names;
       }
 
       @Override
