@@ -93,13 +93,18 @@ class CypherShowSettingsTest extends TestHelper {
     final GlobalConfiguration setting = GlobalConfiguration.TX_RETRIES;
     final String key = setting.getKey().substring(GlobalConfiguration.PREFIX.length());
     final String query = "SHOW SETTINGS YIELD name, isExplicitlySet WHERE name = '" + key + "'";
+    final Object previous = setting.getValue();
+    final boolean wasChanged = setting.isChanged();
     setting.reset();
     try {
       assertThat(explicitlySet(query)).as("a setting nobody changed").isFalse();
       setting.setValue(setting.getValueAsInteger() + 1);
       assertThat(explicitlySet(query)).as("a setting that was set").isTrue();
     } finally {
-      setting.reset();
+      if (wasChanged)
+        setting.setValue(previous);
+      else
+        setting.reset();
     }
   }
 
