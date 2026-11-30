@@ -195,10 +195,9 @@ class CypherPointTest {
     }
 
     @Test
-    void nullZIsTwoDimensional() {
-      final Map<?, ?> p = point("point({x: 1, y: 2, z: null, srid: 4326})");
-      assertThat(p.get("crs")).isEqualTo("wgs-84");
-      assertThat(p.containsKey("z")).isFalse();
+    void aNullZMakesThePointNull() {
+      // a null value under any key makes the point null, as in Neo4j 5.26 (issue #14064)
+      assertThat(point("point({x: 1, y: 2, z: null, srid: 4326})")).isNull();
     }
 
     @Test
@@ -217,10 +216,9 @@ class CypherPointTest {
     }
 
     @Test
-    void nullCrsIsAbsentAndNullSridIsRejected() {
-      assertThat(point("point({x: 1, y: 2, crs: null})").get("srid")).isEqualTo(7203);
-      assertThatThrownBy(() -> point("point({x: 1, y: 2, srid: null})")).isInstanceOf(CommandSemanticException.class)
-          .hasMessageContaining("srid");
+    void aNullCrsOrSridMakesThePointNull() {
+      assertThat(point("point({x: 1, y: 2, crs: null})")).isNull();
+      assertThat(point("point({x: 1, y: 2, srid: null})")).isNull();
     }
   }
 
