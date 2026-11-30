@@ -76,6 +76,8 @@ public final class ReturnScope {
       return;
     }
 
+    expandStarInAggregatingWith(statement);
+
     final ReturnClause returnClause = statement.getReturnClause();
     if (returnClause == null || returnClause.isReturnAll())
       return;
@@ -113,6 +115,74 @@ public final class ReturnScope {
       expanded.add(item);
     }
 
+    items.remove(starIndex);
+    items.addAll(starIndex, expanded);
+  }
+
+  /**
+   * Replaces the star of a WITH that aggregates and has other items ({@code WITH *, count(*) AS c}) with the variables in scope at
+   * the WITH, in place, as {@link #expandStarMixedWithItems} does for a RETURN: the variables are the grouping keys, so every
+   * aggregation path sees ordinary items. A star left in the items was read as a variable called {@code *}, which is null, so the
+   * statement grouped by nothing and answered one row for the whole input (issue #13879). A WITH that does not aggregate forwards
+   * everything and needs no expansion.
+   * <p>
+   * An aggregating WITH whose scope cannot be read without running the statement is refused, as a RETURN is, rather than answered
+   * without its grouping keys.
+   */
+  private static void expandStarInAggregatingWith(final CypherStatement statement) {
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    if (clauses == null)
+      return;
+    final Set<String> scope = new HashSet<>();
+    boolean known = true;
+    for (final ClauseEntry entry : clauses) {
+      if (entry.getType() == ClauseEntry.ClauseType.WITH && known) {
+        final WithClause with = entry.getTypedClause();
+        if (with.hasAggregations() && hasStarMixedWithItems(with.getItems())) {
+          expandStar(with.getItems(), new TreeSet<>(scope));
+        }
+      } else if (entry.getType() == ClauseEntry.ClauseType.WITH && !known) {
+        final WithClause with = entry.getTypedClause();
+        if (with.hasAggregations() && hasStarMixedWithItems(with.getItems()))
+          throw new CommandParsingException(
+              "WITH *, combined with an aggregation is not supported when the variables in scope are only known at run time; "
+                  + "list the grouping keys explicitly");
+      }
+      if (known) {
+        final ScopeWalk walk = bindClause(entry, scope);
+        if (walk == ScopeWalk.DONE)
+          return;
+        if (walk == ScopeWalk.UNKNOWN)
+          known = false;
+      }
+    }
+  }
+
+  private static boolean hasStarMixedWithItems(final List<ReturnClause.ReturnItem> items) {
+    boolean star = false;
+    for (final ReturnClause.ReturnItem item : items)
+      if (item.isStar())
+        star = true;
+    return star && items.size() > 1;
+  }
+
+  private static void expandStar(final List<ReturnClause.ReturnItem> items, final Set<String> scope) {
+    final Set<String> explicit = new HashSet<>();
+    int starIndex = -1;
+    for (int i = 0; i < items.size(); i++)
+      if (items.get(i).isStar())
+        starIndex = i;
+      else
+        explicit.add(items.get(i).getOutputName());
+
+    final List<ReturnClause.ReturnItem> expanded = new ArrayList<>(scope.size());
+    for (final String variable : scope) {
+      if (explicit.contains(variable))
+        throw new CommandParsingException("ColumnNameConflict: Column name '" + variable + "' is defined more than once");
+      final ReturnClause.ReturnItem item = new ReturnClause.ReturnItem(new VariableExpression(variable), null);
+      item.setExpressionText(variable);
+      expanded.add(item);
+    }
     items.remove(starIndex);
     items.addAll(starIndex, expanded);
   }
