@@ -2449,17 +2449,22 @@ public class SelectExecutionPlanner {
         || context.getDatabase() == null || context.getDatabase().getSchema().existsType(identifier.getStringValue()))
       return;
 
-    final String name = modifier.suffix.identifier.getStringValue();
-    final FetchFromInformationSchemaStep.Relation relation = FetchFromInformationSchemaStep.Relation.byName(name);
-    if (relation == null)
-      throw new SchemaException(
-          "Invalid information_schema relation: " + name + " (the SQL engine serves tables, columns and schemata)");
+    final FetchFromInformationSchemaStep.Relation relation = informationSchemaRelation(modifier.suffix.identifier.getStringValue());
 
     final SchemaIdentifier schemaTarget = new SchemaIdentifier();
     schemaTarget.name = FetchFromInformationSchemaStep.INFORMATION_SCHEMA + "." + relation.getRelationName();
     target.setIdentifier(null);
     target.setModifier(null);
     target.setSchema(schemaTarget);
+  }
+
+  /** The information_schema relation named {@code name}, or a {@link SchemaException} when the engine does not serve it. */
+  private static FetchFromInformationSchemaStep.Relation informationSchemaRelation(final String name) {
+    final FetchFromInformationSchemaStep.Relation relation = FetchFromInformationSchemaStep.Relation.byName(name);
+    if (relation == null)
+      throw new SchemaException(
+          "Invalid information_schema relation: " + name + " (the SQL engine serves tables, columns and schemata)");
+    return relation;
   }
 
   private void handleSchemaAsTarget(final SelectExecutionPlan plan, final SchemaIdentifier metadata, final CommandContext context) {
@@ -2478,8 +2483,7 @@ public class SelectExecutionPlanner {
       final String name = metadata.getName().toLowerCase(Locale.ROOT);
       if (name.startsWith(FetchFromInformationSchemaStep.INFORMATION_SCHEMA + "."))
         plan.chain(new FetchFromInformationSchemaStep(
-            FetchFromInformationSchemaStep.Relation.byName(name.substring(FetchFromInformationSchemaStep.INFORMATION_SCHEMA.length() + 1)),
-            context));
+            informationSchemaRelation(name.substring(FetchFromInformationSchemaStep.INFORMATION_SCHEMA.length() + 1)), context));
       else if (name.startsWith("bucket:"))
         plan.chain(new FetchFromSchemaBucketDetailStep(metadata.getName().substring("bucket:".length()), context));
       else if (name.startsWith("index:"))
