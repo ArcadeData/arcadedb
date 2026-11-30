@@ -59,7 +59,7 @@ public class MapSetLists extends AbstractMapFunction {
     if (keys.size() != values.size())
       throw new IllegalArgumentException(getName() + "() keys and values must have the same size, got " + keys.size() + " and " + values.size());
     for (int i = 0; i < keys.size(); i++)
-      put(result, keys.get(i), values.get(i));
+      put(result, requireKey(keys.get(i)), values.get(i));
     return result;
   }
 }

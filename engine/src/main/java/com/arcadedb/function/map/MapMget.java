@@ -54,16 +54,14 @@ public class MapMget extends AbstractMapFunction {
   public Object execute(final Object[] args, final CommandContext context) {
     checkArity(args);
     final Map<String, Object> map = asMap(args[0]);
-    final List<Object> keys = CypherFunctionHelper.asListOrNull(args[1]);
+    final List<Object> keys = optionalList(args[1], "keys");
     if (map == null || keys == null)
       return null;
-    final List<Object> defaults = args.length > 2 ? CypherFunctionHelper.asListOrNull(args[2]) : null;
+    final List<Object> defaults = args.length > 2 ? optionalList(args[2], "defaults") : null;
     final boolean fail = args.length > 3 ? requireBoolean(args[3]) : true;
     final List<Object> result = new ArrayList<>(keys.size());
     for (int i = 0; i < keys.size(); i++) {
-      if (keys.get(i) == null)
-        throw new IllegalArgumentException(getName() + "() a key cannot be null");
-      result.add(get(map, String.valueOf(keys.get(i)), defaults != null && i < defaults.size() ? defaults.get(i) : null, fail));
+      result.add(get(map, requireKey(keys.get(i)), defaults != null && i < defaults.size() ? defaults.get(i) : null, fail));
     }
     return result;
   }
