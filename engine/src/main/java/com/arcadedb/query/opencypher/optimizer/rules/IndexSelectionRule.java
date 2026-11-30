@@ -25,6 +25,7 @@ import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexUnionSeek;
+import com.arcadedb.query.opencypher.executor.operators.NodeTextIndexSearch;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.optimizer.plan.AnchorSelection;
 import com.arcadedb.query.opencypher.optimizer.plan.LogicalPlan;
@@ -162,6 +163,12 @@ public class IndexSelectionRule implements OptimizationRule {
             anchor.getEstimatedCost() / seekCount, Math.max(1, anchor.getEstimatedCardinality() / seekCount)));
       return new NodeIndexUnionSeek(anchor.getVariable(), seeks, anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
     }
+
+    if (anchor.isTextSearch())
+      // CONTAINS, STARTS WITH or ENDS WITH answered by the trigrams of a TEXT index (issue #13472)
+      return new NodeTextIndexSearch(anchor.getVariable(), labelToUse, anchor.getPropertyName(), anchor.getTextSearch().matchType(),
+          anchor.getTextSearch().pattern(), anchor.getIndex().getIndexName(), anchor.getEstimatedCost(),
+          anchor.getEstimatedCardinality());
 
     if (anchor.useIndex()) {
       if (anchor.isRangeScan()) {
