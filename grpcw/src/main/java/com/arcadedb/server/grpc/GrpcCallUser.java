@@ -20,7 +20,6 @@ package com.arcadedb.server.grpc;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
-import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.security.ServerSecurity;
@@ -64,6 +63,14 @@ final class GrpcCallUser {
    * @throws NoLongerValid when the server has users and none is named {@code userName}
    */
   static GrpcCallUser of(final ArcadeDBServer server, final String userName) {
+    return of(server, userName, null);
+  }
+
+  /**
+   * {@link #of(ArcadeDBServer, String)} for a caller that holds {@code validated}, the user the credentials of the call were
+   * just checked against: where the interceptor verified none, that is the object held, not a lookup made now.
+   */
+  static GrpcCallUser of(final ArcadeDBServer server, final String userName, final ServerSecurityUser validated) {
     final ServerSecurity security = server != null ? server.getSecurity() : null;
     if (security == null || userName == null || security.getUsers() == null || security.getUsers().isEmpty())
       return null;
@@ -71,7 +78,7 @@ final class GrpcCallUser {
     final ServerSecurityUser authenticated = GrpcAuthInterceptor.AUTHENTICATED_USER_KEY.get();
     final ServerSecurityUser user = authenticated != null && authenticated.getName().equals(userName) ?
         authenticated :
-        security.getUser(userName);
+        validated != null ? validated : security.getUser(userName);
     if (user == null)
       throw new NoLongerValid();
     return new GrpcCallUser(security, user);
@@ -110,37 +117,6 @@ final class GrpcCallUser {
     if (context != null)
       context.setCurrentUser(current);
     return current;
-  }
-
-  /**
-   * {@link #bindTo} for one callback of a stream. gRPC does not pin the callbacks of a call to one thread, and the engine's
-   * permission checks read the user from the context the running thread holds for the database, so a thread that holds none
-   * is given one here.
-   *
-   * @return true when the thread held no context for the database before: the caller hands it back with
-   *         {@link #releaseCallbackContext} before the callback ends, so a pooled thread is left as it was found
-   *
-   * @throws NoLongerValid when the user was dropped, or its password changed, since the work began
-   */
-  boolean bindToCallbackThread(final Database db) {
-    final String databasePath = db.getDatabasePath();
-    // Asked before the rights are resolved: the first resolution of them reads the schema, which creates a context by itself
-    final boolean created = DatabaseContext.INSTANCE.getContextIfExists(databasePath) == null;
-
-    final SecurityDatabaseUser current = databaseUser(db);
-    DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
-    if (context == null)
-      context = DatabaseContext.INSTANCE.init((DatabaseInternal) db);
-    context.setCurrentUser(current);
-    return created;
-  }
-
-  /** Hands back the context {@link #bindToCallbackThread} gave the calling thread, unless a transaction is open in it. */
-  static void releaseCallbackContext(final Database db) {
-    final String databasePath = db.getDatabasePath();
-    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
-    if (context != null && !context.hasActiveTransaction())
-      DatabaseContext.INSTANCE.removeContext(databasePath);
   }
 
   /** Whether {@link #live()} would answer. */

@@ -19,6 +19,7 @@
 package com.arcadedb.server.grpc;
 
 import com.arcadedb.log.LogManager;
+import com.arcadedb.server.http.ClusterAuthSessionResolver;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.security.ServerSecurity;
@@ -98,26 +99,37 @@ class GrpcAuthInterceptor implements ServerInterceptor {
   // is not told which part of its credential was wrong
   private static final String AUTHENTICATION_REQUIRED = "Authentication required";
 
-  private final        ServerSecurity          security;
-  private final        boolean                 securityEnabled;
-  private final        HttpAuthSessionManager  authSessionManager;
-  private final        Counter                 adminCredentialReadFaults;
-  private final        Counter                 authenticateFaults;
-  private final        Counter                 interceptFaults;
+  private final        ServerSecurity             security;
+  private final        boolean                    securityEnabled;
+  private final        HttpAuthSessionManager     authSessionManager;
+  private final        ClusterAuthSessionResolver clusterResolver;
+  private final        Counter                    adminCredentialReadFaults;
+  private final        Counter                    authenticateFaults;
+  private final        Counter                    interceptFaults;
 
   public GrpcAuthInterceptor(final ServerSecurity security) {
-    this(security, null);
+    this(security, null, null);
   }
 
-  public GrpcAuthInterceptor(final ServerSecurity security, final HttpAuthSessionManager authSessionManager) {
+  /**
+   * @param authSessionManager the authentication sessions of the HTTP server, {@code null} when token authentication is
+   *                           not available
+   * @param clusterResolver    the resolver of the same HTTP server, which every token is looked up through; given
+   *                           together with {@code authSessionManager}
+   */
+  public GrpcAuthInterceptor(final ServerSecurity security, final HttpAuthSessionManager authSessionManager,
+      final ClusterAuthSessionResolver clusterResolver) {
     // The server's JVM-wide registry, beside the meters GrpcMetricsInterceptor publishes
-    this(security, authSessionManager, Metrics.globalRegistry);
+    this(security, authSessionManager, clusterResolver, Metrics.globalRegistry);
   }
 
   GrpcAuthInterceptor(final ServerSecurity security, final HttpAuthSessionManager authSessionManager,
-      final MeterRegistry meterRegistry) {
+      final ClusterAuthSessionResolver clusterResolver, final MeterRegistry meterRegistry) {
+    if ((authSessionManager == null) != (clusterResolver == null))
+      throw new IllegalArgumentException("The session manager and the cluster session resolver are required together");
     this.security = security;
     this.authSessionManager = authSessionManager;
+    this.clusterResolver = clusterResolver;
     // Check if security is enabled by checking if it's not null and has users configured
     this.securityEnabled = security != null && security.getUsers() != null && !security.getUsers().isEmpty();
     // Registered up front, so a dashboard or an alert sees a zero rather than a meter that does not exist yet
@@ -133,6 +145,11 @@ class GrpcAuthInterceptor implements ServerInterceptor {
         .register(meterRegistry);
   }
 
+  /** Whether the method belongs to the health service or to the reflection service, which ask for no credentials. */
+  static boolean isHealthOrReflection(final String methodName) {
+    return methodName.startsWith("grpc.health.") || methodName.startsWith("grpc.reflection.");
+  }
+
   @Override
   public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
       ServerCall<ReqT, RespT> call,
@@ -142,10 +159,8 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     String methodName = call.getMethodDescriptor().getFullMethodName();
 
     // Skip auth for health check and reflection
-    if (methodName.startsWith("grpc.health.") ||
-        methodName.startsWith("grpc.reflection.")) {
+    if (isHealthOrReflection(methodName))
       return next.startCall(call, headers);
-    }
 
     // The two container probes, exempt for the same reason the HTTP ones are: GetHealthHandler and
     // GetReadyHandler both return false from isRequireAuthentication(), so an orchestrator can probe
@@ -337,10 +352,13 @@ class GrpcAuthInterceptor implements ServerInterceptor {
       return null;
     }
 
-    final HttpAuthSession session = authSessionManager.getSessionByToken(token);
+    // The same lookup as the HTTP bearer branch, so a copy of a session another node of the cluster issued follows the
+    // same lease rules here. Only sessions this node already holds are served: a token it has never seen is not
+    // resolved. This runs on the call executor, not on a transport thread, so a lease renewal may wait on its issuer.
+    final HttpAuthSession session = clusterResolver.sessionFor(token, false, true);
     if (session == null) {
       LogManager.instance().log(this, Level.FINE,
-          "Invalid or expired token for database: %s", database);
+          "Invalid or expired token for database: %s", GrpcLogText.clean(database));
       return null;
     }
 
@@ -356,7 +374,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     if (security != null && security.getUser(session.getUser().getName()) == null) {
       authSessionManager.removeSession(token);
       LogManager.instance().log(this, Level.FINE,
-          "Token of a principal that no longer exists, rejected for database: %s", database);
+          "Token of a principal that no longer exists, rejected for database: %s", GrpcLogText.clean(database));
       return null;
     }
 
@@ -397,14 +415,16 @@ class GrpcAuthInterceptor implements ServerInterceptor {
       // Expected refusal (bad password, missing grant, lockout): FINE, not SEVERE, and the caller is told
       // which of them it was. A blank message would read as SUCCESS to the caller of this method, so it
       // falls back to the generic wording rather than to null.
-      LogManager.instance().log(this, Level.FINE, "Failed to authenticate user: %s for database: %s", username, database);
+      LogManager.instance().log(this, Level.FINE, "Failed to authenticate user: %s for database: %s",
+          GrpcLogText.clean(username), GrpcLogText.clean(database));
       final String reason = e.getMessage();
       return reason == null || reason.isBlank() ? "Invalid credentials" : reason;
     } catch (final Exception e) {
       // Not a credential refusal: the security layer itself failed, so the caller is told so rather than that its
       // password was wrong (issue #10142)
       authenticateFaults.increment();
-      LogManager.instance().log(this, Level.SEVERE, "Failed to authenticate user: %s for database: %s", e, username, database);
+      LogManager.instance().log(this, Level.SEVERE, "Failed to authenticate user: %s for database: %s", e,
+          GrpcLogText.clean(username), GrpcLogText.clean(database));
       return AUTHENTICATE_FAULT;
     }
   }

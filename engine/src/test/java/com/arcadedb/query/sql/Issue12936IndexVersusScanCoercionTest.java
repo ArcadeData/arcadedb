@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.LocalSchema;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -241,9 +242,24 @@ class Issue12936IndexVersusScanCoercionTest extends TestHelper {
     }
   }
 
-  /** The bound takes the class the key reads back as, whichever implementation of DATETIME is configured. */
+  /**
+   * The bound takes the class the key reads back as, whichever implementation of DATETIME is configured. The epoch counts below
+   * are UTC, and an Instant stores the text of the rows in the database's time zone, which defaults to the machine's: the test
+   * pins it to UTC, or row 2 lands an hour away from its bound anywhere east or west of it (#13946).
+   */
   @Test
   void otherDateTimeImplementations() {
+    final LocalSchema schema = (LocalSchema) database.getSchema();
+    final ZoneId configuredZone = schema.getZoneId();
+    schema.setZoneId(ZoneOffset.UTC);
+    try {
+      otherDateTimeImplementationsInUtc();
+    } finally {
+      schema.setZoneId(configuredZone);
+    }
+  }
+
+  private void otherDateTimeImplementationsInUtc() {
     for (final Class<?> implementation : new Class<?>[] { Instant.class, ZonedDateTime.class }) {
       GlobalConfiguration.DATE_TIME_IMPLEMENTATION.setValue(implementation);
       ((DatabaseInternal) database).getSerializer().setDateTimeImplementation(implementation);
