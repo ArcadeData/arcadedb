@@ -43,7 +43,9 @@ import java.util.stream.Stream;
  * {@code apoc.periodic.iterate(cypherIterate, cypherAction, config)} (issue #14009): runs {@code cypherAction} for every row {@code cypherIterate} answers, in
  * transactions of {@code batchSize} rows (10000 by default), and answers one row of statistics.
  * <p>
- * The columns of an iterate row are the parameters of the action ({@code RETURN n} gives {@code $n}), next to the {@code params} of the config. A batch that fails
+ * The columns of an iterate row are the statistics APOC yields - {@code batches}, {@code total}, ... - and nothing else: the
+ * parameters of the action are handed to the action statement (the {@code params} of the config are the {@code $k} of the
+ * action), but they are not output columns, and asking for one is a syntax error, as in Neo4j. A batch that fails
  * is rolled back and counted ({@code failedBatches}, {@code failedOperations}, {@code errorMessages}); the others stay committed, and {@code retries} runs a failed
  * batch again that many more times. {@code parallel} and {@code concurrency} are accepted and ignored: the batches run one after the other.
  * <p>

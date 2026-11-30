@@ -43,6 +43,14 @@ class CypherApocPeriodicIterateIssue14009Test extends TestHelper {
   }
 
   @Test
+  void theRowHasTheStatisticsColumnsAndNothingElse() {
+    // The parameters of the action are handed to the action statement, but they are not output columns: asking for one is
+    // refused, as in Neo4j ("Unknown procedure output: `v`")
+    assertThatThrownBy(() -> first("CALL apoc.periodic.iterate('UNWIND range(1,2) AS x RETURN x', 'CREATE (:PIT {x: x})', {}) YIELD v RETURN v"))
+        .hasMessageContaining("Unknown procedure output");
+  }
+
+  @Test
   void aFailedBatchIsRolledBackAndTheOthersStayCommitted() {
     assertThat(counts("CALL apoc.periodic.iterate('UNWIND range(1,6) AS x RETURN x', 'CREATE (:PIT {x: 1 / (x - 3)})', {batchSize: 2})" + YIELDS)).containsExactly(3L, 6L, 4L, 2L, 1L, 0L);
     assertThat(count("MATCH (n:PIT) RETURN count(n) AS c")).isEqualTo(4L);
