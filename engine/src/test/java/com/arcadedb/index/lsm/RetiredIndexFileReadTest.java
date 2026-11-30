@@ -21,15 +21,19 @@ package com.arcadedb.index.lsm;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.IndexReplacedException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -117,6 +121,103 @@ class RetiredIndexFileReadTest extends TestHelper {
     } finally {
       database.getSchema().getEmbedded().removeFile(fileId);
     }
+  }
+
+  /**
+   * Regression for #13728: the replica retires a superseded file in steps, and the file is marked dropped and closed while it is
+   * still registered in the file manager (see {@code FileManager.dropFile}). A read resolving the file in that window met the
+   * closed channel, which the page manager reports as {@code ConcurrentModificationException: File with id N has been removed}
+   * (issue #12139). That skipped the mapping to {@link IndexReplacedException}, so the statement was not planned again and a
+   * plain indexed {@code SELECT} on a follower failed while it applied a compaction.
+   */
+  @Test
+  void aReadThatMeetsTheFileOfItsIndexMidDropIsAnIndexException() throws IOException {
+    database.transaction(() -> {
+      database.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create().createProperty("name", Type.STRING);
+      database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "Doc", "name");
+      for (int i = 0; i < 1_000; i++)
+        database.newDocument("Doc").set("name", "name-" + (i % 50)).save();
+    });
+
+    final LSMTreeIndex index = (LSMTreeIndex) ((TypeIndex) database.getSchema().getIndexByName("Doc[name]")).getIndexesOnBuckets()[0];
+    final int fileId = index.getFileId();
+
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final ComponentFile file = dropButKeepRegistered(db, fileId);
+    try {
+      assertThatThrownBy(() -> index.get(new Object[] { "name-7" })).isInstanceOf(IndexReplacedException.class)
+          .hasMessageContaining("retired").satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.RETRY));
+      assertThatThrownBy(() -> {
+        final IndexCursor cursor = index.iterator(true);
+        while (cursor.hasNext())
+          cursor.next();
+      }).isInstanceOf(IndexReplacedException.class);
+    } finally {
+      unregister(db, file, fileId);
+    }
+  }
+
+  /**
+   * #13728 for a scan created before the drop started: it loads the pages of the compacted file lazily, so it meets the closed
+   * file while it is consumed.
+   */
+  @Test
+  void aScanThatMeetsTheFileOfItsIndexMidDropEndsWithAnIndexException() throws IOException, InterruptedException {
+    database.getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_MIN_PAGES_SCHEDULE, 0);
+    database.transaction(() -> {
+      database.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create().createProperty("name", Type.STRING);
+      database.getSchema().buildTypeIndex("Doc", new String[] { "name" }).withType(Schema.INDEX_TYPE.LSM_TREE).withUnique(false)
+          .withPageSize(4096).create();
+    });
+    database.transaction(() -> {
+      for (int i = 0; i < 5_000; i++)
+        database.newDocument("Doc").set("name", "name-" + i).save();
+    });
+
+    final LSMTreeIndex index = (LSMTreeIndex) ((TypeIndex) database.getSchema().getIndexByName("Doc[name]")).getIndexesOnBuckets()[0];
+    assertThat(index.scheduleCompaction()).isTrue();
+    assertThat(index.compact()).isTrue();
+    final LSMTreeIndexCompacted compacted = index.mutable.getSubIndex();
+    assertThat(compacted).as("the compaction must have produced a compacted file").isNotNull();
+    assertThat(compacted.getTotalPages()).as("the scan must have pages to load after its creation").isGreaterThan(2);
+    final int fileId = compacted.getFileId();
+
+    final IndexCursor ascending = index.iterator(true);
+    final IndexCursor range = index.range(true, new Object[] { "name-0" }, true, new Object[] { "name-9999" }, true);
+    assertThat(ascending.hasNext()).isTrue();
+    assertThat(range.hasNext()).isTrue();
+
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final ComponentFile file = dropButKeepRegistered(db, fileId);
+    try {
+      for (final IndexCursor cursor : new IndexCursor[] { ascending, range })
+        assertThatThrownBy(() -> {
+          while (cursor.hasNext())
+            cursor.next();
+        }).isInstanceOf(IndexReplacedException.class).hasMessageContaining("retired")
+            .satisfies(e -> assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.RETRY));
+    } finally {
+      unregister(db, file, fileId);
+    }
+  }
+
+  /**
+   * The state {@code FileManager.dropFile} leaves a file in between its {@code drop()} and its removal from the maps: marked
+   * dropped, closed and deleted, still resolved by its id. The cached pages are evicted first, as the replica does.
+   */
+  private static ComponentFile dropButKeepRegistered(final DatabaseInternal db, final int fileId) throws IOException {
+    final ComponentFile file = db.getFileManager().getFile(fileId);
+    db.getPageManager().deleteFile(db, fileId);
+    file.drop();
+    assertThat(db.getFileManager().getFileIfExists(fileId)).as("the file must still be registered").isSameAs(file);
+    return file;
+  }
+
+  /** Completes the drop: {@code dropFile} deletes the file on disk again, so it is put back empty first. */
+  private void unregister(final DatabaseInternal db, final ComponentFile file, final int fileId) throws IOException {
+    Files.createFile(Path.of(file.getFilePath()));
+    db.getFileManager().dropFile(fileId);
+    database.getSchema().getEmbedded().removeFile(fileId);
   }
 
   /**

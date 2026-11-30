@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.exception.CommandSemanticException;
+
 /**
  * Represents a LOAD CSV clause in a Cypher query.
  * Reads CSV data from a URL and binds each row to a variable.
@@ -26,6 +28,8 @@ package com.arcadedb.query.opencypher.ast;
  * - LOAD CSV FROM 'file:///path/to/data.csv' AS row RETURN row
  * - LOAD CSV WITH HEADERS FROM 'file:///path/to/data.csv' AS row RETURN row.name
  * - LOAD CSV WITH HEADERS FROM 'file:///path/to/data.csv' AS row FIELDTERMINATOR ';'
+ * <p>
+ * The field terminator is one character or more, as for the CSV importer.
  */
 public class LoadCSVClause {
   private final Expression urlExpression;
@@ -35,6 +39,8 @@ public class LoadCSVClause {
 
   public LoadCSVClause(final Expression urlExpression, final String variable, final boolean withHeaders,
       final String fieldTerminator) {
+    if (fieldTerminator.isEmpty())
+      throw new CommandSemanticException("LOAD CSV FIELDTERMINATOR must be at least one character");
     this.urlExpression = urlExpression;
     this.variable = variable;
     this.withHeaders = withHeaders;

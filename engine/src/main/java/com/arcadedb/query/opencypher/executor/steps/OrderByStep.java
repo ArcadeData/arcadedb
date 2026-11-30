@@ -299,10 +299,11 @@ public class OrderByStep extends AbstractExecutionStep {
         // Priority queue with reversed comparator: worst elements bubble to top. Each entry carries the keys of its row,
         // evaluated once when the row was read: re-evaluated at every offer, ORDER BY rand() LIMIT k drew new keys for the
         // rows already kept, so the later rows won far more often than the earlier ones (issue #12341)
-        final PriorityQueue<Keyed> topK = new PriorityQueue<>(Math.min(k + 1, 1000), comparator.reversed());
+        final PriorityQueue<Keyed> topK = new PriorityQueue<>(Math.min(k, 999) + 1, comparator.reversed());
 
-        // Pull all results and maintain a top-K heap
-        final int batchSize = Math.max(1000, k * 10);
+        // Pull all results and maintain a top-K heap. 10 rows a heap slot, up to a million: a K near Integer.MAX_VALUE (a LIMIT that
+        // keeps every row) wrapped k * 10 negative (#12757)
+        final int batchSize = (int) Math.min(Math.max(1000L, k * 10L), 1_000_000L);
         final ResultSet prevResults = prev.syncPull(context, batchSize);
         final WorkGuard guard = WorkGuard.forCommandDeadline(context);
         final boolean charging = heapLimit.isCharging();
@@ -554,7 +555,7 @@ public class OrderByStep extends AbstractExecutionStep {
        * Compares two values for sorting.
        * In Cypher, null is considered the largest value: nulls sort last in ASC, first in DESC.
        * NaN sorts between null and all other values.
-       * Type ordering: Map < Node < Relationship < List < Path < Temporal < String < Boolean < Number
+       * Type ordering: Map < Node < Relationship < List < Path < Point < Temporal < String < Boolean < Number
        */
       @SuppressWarnings({"unchecked", "rawtypes"})
       private int compareValues(final Object v1, final Object v2) {
@@ -587,7 +588,9 @@ public class OrderByStep extends AbstractExecutionStep {
           return Integer.compare(l1.size(), l2.size());
         }
 
-        // Maps by size, keys, then values, as min() and max() order them: their toString() put {a: 10} before {a: 9}
+        // Maps by size, keys, then values, as min() and max() order them: their toString() put {a: 10} before {a: 9}. Points are
+        // maps too: compareMaps orders two points as points and a map before a point, the order their type ranks give (issue
+        // #11949), without ranking every pair of maps first
         if (v1 instanceof Map<?, ?> m1 && v2 instanceof Map<?, ?> m2)
           return CypherFunctionHelper.compareMaps(m1, m2, this::compareValues);
 
@@ -710,7 +713,7 @@ public class OrderByStep extends AbstractExecutionStep {
       this.k = k;
       this.comparator = comparator;
       this.heapLimit = heapLimit;
-      this.heap = new PriorityQueue<>(Math.min(k + 1, 1000), comparator.reversed());
+      this.heap = new PriorityQueue<>(Math.min(k, 999) + 1, comparator.reversed());
     }
 
     /**
