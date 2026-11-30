@@ -546,7 +546,7 @@ public class CypherDuration implements CypherTemporalValue {
 
   @Override
   public Object getTemporalProperty(final String name) {
-    return switch (name) {
+    return switch (TemporalPropertyNames.canonical(name)) {
       case "years" -> months / 12;
       case "quarters" -> months / 3;
       case "months" -> months;

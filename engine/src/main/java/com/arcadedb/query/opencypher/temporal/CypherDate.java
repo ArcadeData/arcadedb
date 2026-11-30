@@ -83,7 +83,7 @@ public class CypherDate implements CypherTemporalValue {
 
   @Override
   public Object getTemporalProperty(final String name) {
-    return switch (name) {
+    return switch (TemporalPropertyNames.canonical(name)) {
       case "year" -> (long) value.getYear();
       case "month" -> (long) value.getMonthValue();
       case "day" -> (long) value.getDayOfMonth();

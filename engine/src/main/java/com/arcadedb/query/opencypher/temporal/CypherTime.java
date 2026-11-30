@@ -99,7 +99,7 @@ public class CypherTime implements CypherTemporalValue {
 
   @Override
   public Object getTemporalProperty(final String name) {
-    return switch (name) {
+    return switch (TemporalPropertyNames.canonical(name)) {
       case "hour" -> (long) value.getHour();
       case "minute" -> (long) value.getMinute();
       case "second" -> (long) value.getSecond();
