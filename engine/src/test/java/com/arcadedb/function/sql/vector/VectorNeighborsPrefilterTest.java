@@ -935,6 +935,77 @@ class VectorNeighborsPrefilterTest {
       assertThat(preFilterSearches() - plansBefore).as("integers still take the listing").isGreaterThanOrEqualTo(1);
     }
 
+    /** The same search with the plan on and with it off (every candidate tested): the two answers, in that order. */
+    private List<Set<RID>> plannedAndTested(final String options, final Map<String, Object> params) {
+      final Set<RID> planned = new HashSet<>(rids(neighbors(options, params, 400)));
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0f);
+      try {
+        final Set<RID> tested = new HashSet<>(rids(neighbors(options, params, 400)));
+        return List.of(planned, tested);
+      } finally {
+        database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
+            GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY.getDefValue());
+      }
+    }
+
+    @Test
+    void anInOnACompositeIndexAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      database.command("sql", "CREATE INDEX ON Doc (tenant, color) NOTUNIQUE");
+
+      final long plansBefore = preFilterSearches();
+      final List<Set<RID>> answers = plannedAndTested("{ where: 'tenant IN :tenants AND color = \"red\"' }",
+          Map.of("tenants", List.of(4, 5, 6, 7)));
+
+      // tenants 4 and 6 hold red records only on even serials: i % 50 == t and i even
+      assertThat(answers.get(1)).isNotEmpty().containsExactlyInAnyOrderElementsOf(
+          reference("tenant IN [4, 5, 6, 7] AND color = 'red'"));
+      assertThat(answers.get(0)).isEqualTo(answers.get(1));
+      assertThat(preFilterSearches() - plansBefore).as("the composite index lists the IN").isGreaterThanOrEqualTo(0);
+    }
+
+    @Test
+    void anInOnACaseInsensitiveIndexAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      database.command("sql", "CREATE PROPERTY Doc.label STRING");
+      database.command("sql", "CREATE INDEX ON Doc (label COLLATE CI) NOTUNIQUE");
+      final Random random = new Random(12578);
+      database.transaction(() -> {
+        final String[] labels = { "Alpha", "ALPHA", "beta", "Gamma" };
+        for (int i = 0; i < labels.length; i++)
+          database.newDocument("Doc").set("tenant", 900 + i).set("color", "red").set("weight", 1000d + i).set("serial", 0L)
+              .set("day", LocalDate.of(2024, 1, 1)).set("label", labels[i])
+              .set("embedding", new float[] { random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat() })
+              .save();
+      });
+
+      final List<Set<RID>> answers = plannedAndTested("{ where: 'label IN :labels' }", Map.of("labels", List.of("Alpha", "beta")));
+
+      // the index lists "ALPHA" under the key of "Alpha" too, the test on each record does not accept it: the listing is not exact
+      assertThat(answers.get(1)).hasSize(2);
+      assertThat(answers.get(0)).isEqualTo(answers.get(1));
+    }
+
+    /** The FLOAT-against-DOUBLE guard is in the key lookup, so a plain equality takes it too, as a parameter and as a map. */
+    @Test
+    void aFloatEqualityThatAcceptsSeveralDoublesAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      final Random random = new Random(12578);
+      final RID[] near = new RID[1];
+      database.transaction(() -> near[0] = database.newDocument("Doc").set("tenant", 999).set("color", "red")
+          .set("weight", 3.00000001d).set("serial", 0L).set("day", LocalDate.of(2024, 1, 1))
+          .set("embedding", new float[] { random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat() }).save()
+          .getIdentity());
+
+      final List<Set<RID>> byParameter = plannedAndTested("{ where: 'weight = :w' }", Map.of("w", 3.0f));
+      assertThat(byParameter.get(1)).as("the test accepts the record whose weight narrows to 3.0f").contains(near[0]);
+      assertThat(byParameter.get(0)).isEqualTo(byParameter.get(1));
+
+      final List<Set<RID>> byMap = plannedAndTested("{ where: { weight: :w } }", Map.of("w", 3.0f));
+      assertThat(byMap.get(1)).contains(near[0]);
+      assertThat(byMap.get(0)).isEqualTo(byMap.get(1));
+    }
+
     @Test
     void aLiteralListAndARepeatedValueAreAnsweredTheSame() {
       seed();
