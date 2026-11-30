@@ -110,16 +110,6 @@ public class LoadCSVStep extends AbstractExecutionStep {
         buffer.clear();
         bufferIndex = 0;
 
-        try {
-          readRows(n);
-        } catch (final RuntimeException e) {
-          // The statement is over (its deadline, its termination or a record that cannot be read): release the source now
-          closeReader();
-          throw e;
-        }
-      }
-
-      private void readRows(final int n) {
         if (prevResults == null) {
           if (hasPrevious) {
             prevResults = prev.syncPull(context, nRecords);
@@ -148,12 +138,11 @@ public class LoadCSVStep extends AbstractExecutionStep {
         }
 
         while (buffer.size() < n) {
-          guard.check();
-
           // Try to read next CSV line from current reader
           if (currentReader != null) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
             try {
+              guard.check();
               final String line = readRecord();
               if (line != null) {
                 currentLineNumber++;
@@ -179,6 +168,10 @@ public class LoadCSVStep extends AbstractExecutionStep {
             } catch (final IOException e) {
               closeReader();
               throw new ExternalResourceException("Error reading CSV file: " + currentUrl, e);
+            } catch (final RuntimeException e) {
+              // The command deadline and a termination end here too: release the source with the statement
+              closeReader();
+              throw e;
             } finally {
               if (context.isProfiling())
                 cost += System.nanoTime() - begin;
@@ -194,6 +187,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
           currentInputRow = prevResults.next();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
           try {
+            guard.check();
             final Expression urlExpr = loadCSVClause.getUrlExpression();
             final Object urlValue = evaluator.evaluate(urlExpr, currentInputRow, context);
             // the caller's value, not a server fault: a client error (HTTP 400, issue #12795)
@@ -218,6 +212,9 @@ public class LoadCSVStep extends AbstractExecutionStep {
           } catch (final IOException e) {
             closeReader();
             throw new ExternalResourceException("Error opening CSV file: " + currentUrl, e);
+          } catch (final RuntimeException e) {
+            closeReader();
+            throw e;
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
@@ -473,6 +470,8 @@ public class LoadCSVStep extends AbstractExecutionStep {
   /**
    * Parses a CSV line into fields following RFC 4180 (handles quoted fields with embedded
    * delimiters, newlines, and escaped quotes). Also supports backslash escaping (\").
+   * <p>
+   * {@link #isQuotedFieldOpen} applies the same quoting rules to find where a record ends: change the two together.
    */
   static List<String> parseCSVLine(final String line, final String delimiter) {
     final List<String> fields = new ArrayList<>();
