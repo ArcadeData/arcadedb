@@ -507,9 +507,9 @@ public class CypherFunctionFactory {
       case "min" -> distinct ? new DistinctAggregationWrapper(new CypherMinFunction()) : new CypherMinFunction();
       case "max" -> distinct ? new DistinctAggregationWrapper(new CypherMaxFunction()) : new CypherMaxFunction();
       case "percentiledisc", "percentile_disc" ->
-          distinct ? new DistinctAggregationWrapper(new PercentileDiscFunction()) : new PercentileDiscFunction();
+          distinct ? new DistinctAggregationWrapper(new PercentileDiscFunction(), 1) : new PercentileDiscFunction();
       case "percentilecont", "percentile_cont" ->
-          distinct ? new DistinctAggregationWrapper(new PercentileContFunction()) : new PercentileContFunction();
+          distinct ? new DistinctAggregationWrapper(new PercentileContFunction(), 1) : new PercentileContFunction();
       // stdev/stdevp are SQL functions, not Cypher-specific
       // Temporal functions
       case "timestamp" -> new TimestampFunction();

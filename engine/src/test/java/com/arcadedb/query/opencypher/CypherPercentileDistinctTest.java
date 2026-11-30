@@ -81,6 +81,13 @@ class CypherPercentileDistinctTest extends TestHelper {
     assertThat(single("UNWIND [null, null, 4, 4] AS x RETURN percentileCont(DISTINCT x, 0.5) AS v")).isEqualTo(4.0);
   }
 
+  /** DISTINCT is on the value, not on the (value, percentile) pair: a percentile that differs between rows does not make a repeated value new. */
+  @Test
+  void distinctDeduplicatesTheValueWhateverThePercentileOfTheRowIs() {
+    assertThat(single("UNWIND [[1, 0.5], [1, 0.6], [2, 0.5], [3, 0.5]] AS row RETURN percentileDisc(DISTINCT row[0], row[1]) AS v")).isEqualTo(2L);
+    assertThat(single("UNWIND [[1, 0.5], [1, 0.6], [2, 0.5], [3, 0.5]] AS row RETURN percentileCont(DISTINCT row[0], row[1]) AS v")).isEqualTo(2.0);
+  }
+
   private Object single(final String query) {
     try (final ResultSet rs = database.query("opencypher", query)) {
       return rs.next().getProperty("v");
