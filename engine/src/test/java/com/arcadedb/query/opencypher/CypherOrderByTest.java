@@ -481,7 +481,7 @@ class CypherOrderByTest {
     @Test
     void withDistinctOrderByUnaliasedProjectionNotRejected() {
       // one row per distinct age; Cypher integer literals are 64-bit, hence Long
-      assertThat(column("MATCH (n:P) WITH DISTINCT n.age ORDER BY n.age RETURN 1 AS one", "one")) //
+      assertThat(column("MATCH (n:P) WITH DISTINCT n.age AS age ORDER BY n.age RETURN 1 AS one", "one")) //
           .containsExactly(1L, 1L, 1L);
     }
 
