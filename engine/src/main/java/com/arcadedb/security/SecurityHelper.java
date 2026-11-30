@@ -219,17 +219,18 @@ public final class SecurityHelper {
   /**
    * Whether {@code user} may be shown {@code query}, the defining query of a materialized view or of a continuous aggregate. The
    * text names the types, properties and values of what it reads, so the user must be able to read every type it names, at any
-   * depth. A query that also reads something no type name announces (a bucket, an index, a MATCH, a TRAVERSE...), or that does
-   * not parse, is shown only to a user who may read every type. A {@code null} user is shown every query.
+   * depth, in a FROM or anywhere else. A query that also reads something no type name announces (a bucket, an index, a MATCH, a
+   * TRAVERSE...), or that does not parse, is shown only to a user who may read every type. A {@code null} user is shown every
+   * query.
    */
   public static boolean canReadQuery(final Database database, final SecurityDatabaseUser user, final String query) {
     // the common case, and the cheap one: a user who reads every type is answered without the query being parsed
     if (canReadEveryType(database, user))
       return true;
 
-    final List<String> typeNames;
+    final Set<String> typeNames;
     try {
-      typeNames = MaterializedViewSources.everyTypeReadBy(database, query);
+      typeNames = MaterializedViewSources.everyTypeNamedBy(database, query);
     } catch (final RuntimeException e) {
       return false;
     }

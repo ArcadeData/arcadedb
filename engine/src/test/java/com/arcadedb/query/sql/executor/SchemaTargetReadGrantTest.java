@@ -214,6 +214,26 @@ class SchemaTargetReadGrantTest {
   }
 
   @Test
+  void materializedViewQueryAsksTheGrantOnATypeItNamesOutsideFrom() {
+    database.command("sql", "CREATE VERTEX TYPE Station");
+    database.command("sql", "CREATE EDGE TYPE Supply");
+    database.command("sql", "CREATE MATERIALIZED VIEW LinkView AS SELECT out('Supply').size() AS links FROM Station");
+    database.command("sql", "CREATE MATERIALIZED VIEW IndexNameView AS SELECT '" + LEDGER + "[reference]' AS used FROM Station");
+    database.command("sql", "CREATE MATERIALIZED VIEW AnyLinkView AS SELECT out().size() AS links FROM Station");
+
+    bindUserWithoutReadOn("Supply", LEDGER);
+
+    assertThat(viewRow("LinkView").getPropertyNames()).doesNotContain("query");
+    assertThat(viewRow("IndexNameView").getPropertyNames()).doesNotContain("query");
+    // names no type but the one it reads
+    assertThat(viewRow("AnyLinkView").<String>getProperty("query")).contains("out()");
+
+    bindUserWithoutReadOn("Catalog");
+    assertThat(viewRow("LinkView").<String>getProperty("query")).contains("Supply");
+    assertThat(viewRow("IndexNameView").<String>getProperty("query")).contains(LEDGER);
+  }
+
+  @Test
   void aQueryThatDoesNotParseIsShownOnlyToAUserWhoReadsEveryType() {
     final String query = "NOT A QUERY OF " + CATALOG;
 
