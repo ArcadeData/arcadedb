@@ -993,14 +993,15 @@ public enum GlobalConfiguration {
 
   OPENCYPHER_FOREACH_EAGER_READ("arcadedb.opencypher.foreachEagerRead", SCOPE.DATABASE,
       """
-      Make FOREACH eager when a later clause in the same query reads the graph (MATCH, MERGE, CALL, a CALL {} subquery, \
-      or a later FOREACH whose own body contains a MERGE). Eager means the FOREACH body runs for every input row before \
-      the first row reaches that reader, so every row sees the same, complete post-FOREACH graph instead of whichever \
-      writes happened to land inside the pull batch it was produced in. The cost is that the FOREACH input rows are held \
-      in memory until the last write is applied. Set to false to restore the streaming, batch-at-a-time behaviour for a \
-      bulk query whose input does not fit in memory, at the price of the following read observing a partially applied \
-      FOREACH. Read when the execution plan is built, so a change takes effect for statements planned afterwards \
-      (see arcadedb.opencypher.planCache).""",
+      Make FOREACH eager when a clause follows it in the same query: a clause that reads the graph (MATCH, MERGE, CALL, \
+      a CALL {} subquery) as well as a RETURN or WITH that projects what the FOREACH wrote. Eager means the FOREACH body \
+      runs for every input row before the first row reaches the next clause, so every row sees the same, complete \
+      post-FOREACH graph instead of whichever writes happened to land inside the pull batch it was produced in, and a \
+      row whose own iteration did not write a node another row wrote reads the written value. A FOREACH that ends the \
+      query always streams. The cost is that the FOREACH input rows are held in memory until the last write is applied. \
+      Set to false to restore the streaming, batch-at-a-time behaviour for a bulk query whose input does not fit in \
+      memory, at the price of the following clauses observing a partially applied FOREACH. Read when the execution plan \
+      is built, so a change takes effect for statements planned afterwards (see arcadedb.opencypher.planCache).""",
       Boolean.class, true),
 
   OPENCYPHER_LOAD_CSV_ALLOW_FILE_URLS("arcadedb.opencypher.loadCsv.allowFileUrls", SCOPE.DATABASE,
@@ -1147,7 +1148,7 @@ public enum GlobalConfiguration {
       the body of a function) and the elements of the arrays and objects a user defined JavaScript function answers, the records a MATCH prefetches, the vertices a MATCH while:/maxDepth: walk holds along its current path and the \
       values an aggregate that keeps them holds, like list(), set(), percentile() or the ts.* windows; in OpenCypher also the rows \
       a Cartesian product or a hash join buffers, UNION, collect(), the eager materialization ahead of a write, and the rows the \
-      YIELD/WHERE clause of a SHOW command produces). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
+      YIELD/WHERE clause of a SHOW command produces, and the objects a GraphQL query builds for one row of its answer). If exceeded, the query fails with a CommandExecutionException. Negative number means no limit. \
       This setting is intended as a safety measure against excessive resource consumption from a single query (eg. prevent OutOfMemory). \
       When left at the default it auto-scales with the JVM max heap (roughly one element every 2KB of heap, never below 500000), so \
       large-cardinality analytical queries (eg. top-N-by-aggregate over millions of distinct keys) complete out of the box on servers \
@@ -1169,7 +1170,7 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers and the eager \
-      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, or the record addresses an index range reads ahead of a write to its key. Every \
+      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, or the record addresses an index range reads ahead of a write to its key. Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \

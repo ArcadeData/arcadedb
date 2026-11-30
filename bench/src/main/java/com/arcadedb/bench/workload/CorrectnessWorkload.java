@@ -36,11 +36,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.SplittableRandom;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -82,6 +84,17 @@ public class CorrectnessWorkload implements Workload {
   private static final int    VECTOR_BATCH = 200;
   private static final int    DELETE_BATCH = 1_000;
   private static final int    BUCKET_ROWS  = 500_000;
+  /** The most buckets a type may be created with ({@code TypeBuilder} refuses more). */
+  private static final int    MAX_BUCKETS  = 32;
+  /** The server setting that bounds the rows of one response, a streamed one included (default 1,000,000). */
+  static final String         MAX_RESULT_ROWS = "arcadedb.server.httpQueryMaxResultRows";
+  /**
+   * The ceiling this workload's server runs with: twice the even share of a bucket at L (100,000,000 items over 32 buckets),
+   * so a bucket the churn left fuller than its share still fits one response. Only the iterated count streams that many rows;
+   * a streamed response is written as it is read, not materialized.
+   */
+  private static final int    RESULT_ROWS_CEILING = 8_000_000;
+  private static final Duration M_PREPARE_LIMIT = Duration.ofMinutes(90);
 
   // seed offsets, one block per case
   private static final long VECTOR_SEED = 100;
@@ -116,6 +129,14 @@ public class CorrectnessWorkload implements Workload {
       case M -> 20_000_000;
       case L -> 100_000_000;
     };
+  }
+
+  /**
+   * The buckets of the item type: one per {@value #BUCKET_ROWS} rows, at least 8 and at most {@value #MAX_BUCKETS}. Past 16,000,000
+   * items the cap holds, and a bucket fits one response because the server runs with {@link #serverSettings()}.
+   */
+  static int itemBuckets(final Scale scale) {
+    return Math.min(MAX_BUCKETS, Math.max(8, items(scale) / BUCKET_ROWS + 1));
   }
 
   /** Vectors: a repetition inserts 10% of them again and runs {@value #QUERIES} queries, each checked by a full brute force. */
@@ -172,6 +193,20 @@ public class CorrectnessWorkload implements Workload {
   static void checkRecall(final double recall, final List<Metric> metrics) throws CaseFailedWithMetrics {
     if (recall < VectorWorkload.MIN_RECALL)
       throw new CaseFailedWithMetrics("recall@10 " + recall + " is below the minimum " + VectorWorkload.MIN_RECALL, metrics);
+  }
+
+  /**
+   * 90 min for the load at M: native loaded the 20,000,000 items past the run's 30 min on perf-01. L keeps the run's limit, so a
+   * load of 100,000,000 items costs a release run that limit rather than hours of its budget.
+   */
+  @Override
+  public Optional<Duration> prepareLimit(final Scale scale) {
+    return scale == Scale.M ? Optional.of(M_PREPARE_LIMIT) : Optional.empty();
+  }
+
+  @Override
+  public Map<String, String> serverSettings() {
+    return Map.of(MAX_RESULT_ROWS, String.valueOf(RESULT_ROWS_CEILING));
   }
 
   @Override
@@ -336,7 +371,7 @@ public class CorrectnessWorkload implements Workload {
     final int n = items(ctx.scale());
     db.command("sql", "DROP TYPE " + ITEM_TYPE + " IF EXISTS UNSAFE").close();
     // many buckets, so that no one of them holds more rows than a single streamed response may carry
-    db.command("sql", "CREATE DOCUMENT TYPE " + ITEM_TYPE + " BUCKETS " + Math.max(8, n / BUCKET_ROWS + 1)).close();
+    db.command("sql", "CREATE DOCUMENT TYPE " + ITEM_TYPE + " BUCKETS " + itemBuckets(ctx.scale())).close();
     db.command("sql", "CREATE PROPERTY " + ITEM_TYPE + ".id LONG").close();
     db.command("sql", "CREATE PROPERTY " + ITEM_TYPE + ".v LONG").close();
     // the same value with no index: the only way to answer through it is a scan
@@ -469,6 +504,8 @@ public class CorrectnessWorkload implements Workload {
     try (final RemoteDatabase db = RemoteClients.open(ctx.server(), DATABASE)) {
       try (final ResultSet rs = db.command("sql",
           "DELETE FROM " + ITEM_TYPE + " WHERE id >= " + low + " AND id < " + (low + deleted))) {
+        if (!rs.hasNext())
+          throw new IllegalStateException("the server answered no row for the DELETE of " + deleted + " rows");
         checkCount("deleted rows", deleted, ((Number) rs.next().getProperty("count")).longValue());
       }
       low += deleted;
@@ -487,7 +524,8 @@ public class CorrectnessWorkload implements Workload {
       final long expected = high - low;
       checkCount("count(*)", expected, RemoteClients.count(db, "sql", "SELECT count(*) AS n FROM " + ITEM_TYPE));
       // the records are read to the end, bucket by bucket: queryStream sends no limit (a buffered answer stops at 20,000 rows),
-      // but the server refuses one response of more than 1,000,000 rows, which a type of millions of rows exceeds
+      // but the server refuses one response of more rows than its ceiling (1,000,000 by default, raised by serverSettings()),
+      // which a type of millions of rows exceeds
       long iterated = 0;
       for (final String bucket : buckets(db)) {
         try (final ResultSet rs = db.queryStream("sql", "SELECT @rid FROM bucket:" + bucket, Map.<String, Object>of())) {
@@ -537,6 +575,8 @@ public class CorrectnessWorkload implements Workload {
     }
     sql.append(']');
     try (final ResultSet rs = db.command("sql", sql.toString())) {
+      if (!rs.hasNext())
+        throw new IllegalStateException("the server answered no row for the DELETE of " + count + " " + type + " rows");
       checkCount("deleted " + type + " rows", count, ((Number) rs.next().getProperty("count")).longValue());
     }
   }
