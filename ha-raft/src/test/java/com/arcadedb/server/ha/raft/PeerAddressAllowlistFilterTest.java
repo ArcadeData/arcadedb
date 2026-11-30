@@ -851,7 +851,10 @@ class PeerAddressAllowlistFilterTest {
       slowLookups.set(true);
       clock.set(2_000);
       assertThat(f.isAllowed("10.9.9.9")).isFalse(); // re-resolves from t=2000 to t=7000
-      await().atMost(10, TimeUnit.SECONDS).until(() -> resolutions.get() == 2);
+      // Finished, not merely started: the resolution records its end only after its last lookup, and a second miss
+      // arriving before that would join it instead of meeting the floor.
+      await().atMost(10, TimeUnit.SECONDS).until(() -> resolutions.get() == 2 && !f.isMissResolutionInProgress());
+      assertThat(clock.get()).isEqualTo(7_000L);
 
       clock.addAndGet(500); // half a floor after that resolution ended, 5.5s after it began
       assertThat(f.isAllowed("10.9.9.8")).isFalse();

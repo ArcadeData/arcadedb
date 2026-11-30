@@ -545,9 +545,9 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
    * that reaches here through {@code refreshPeerAllowlist} whichever of them it enters. It does not stall the gRPC
    * event loops deciding new connections: the miss path never takes this monitor (see {@link #awaitMissResolution}).
    * What this adds is one more lookup, only on a membership change and only for a host that never resolved while it
-   * was a member - never on the periodic tick, which is the per-tick lookup #7225 removed. Resolving outside the lock would mean deciding
-   * the revocation against a membership that could have moved on by the time the answer arrived, which is a worse
-   * trade for a wait the class already takes on its other paths.
+   * was a member - never on the periodic tick, which is the per-tick lookup #7225 removed. Resolving outside the lock
+   * would mean deciding the revocation against a membership that could have moved on by the time the answer arrived,
+   * which is a worse trade for a wait the class already takes on its other paths.
    */
   private Set<String> resolveOnce(final String host) {
     try {
@@ -693,6 +693,11 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
       flight.done.countDown();
       throw e;
     }
+  }
+
+  /** True while a miss-triggered re-resolution is running. Exposed for testing. */
+  boolean isMissResolutionInProgress() {
+    return missResolution.get() != null;
   }
 
   /**
