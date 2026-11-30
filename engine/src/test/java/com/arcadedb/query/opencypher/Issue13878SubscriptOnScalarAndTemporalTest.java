@@ -115,6 +115,18 @@ class Issue13878SubscriptOnScalarAndTemporalTest extends TestHelper {
     assertThat(single("MATCH (n:Issue13878Node) RETURN n['missing'] AS v")).isNull();
   }
 
+  /** A java.time.Duration or Period bound as a parameter is a duration, whose fields a subscript reads as a dot does. */
+  @Test
+  void aSubscriptReadsTheFieldsOfAJavaDurationOrPeriodParameter() {
+    try (final ResultSet rs = database.command("opencypher", "RETURN $d['hours'] AS h, $p['months'] AS m, $p['years'] AS y",
+        Map.of("d", java.time.Duration.ofHours(50), "p", java.time.Period.of(1, 14, 3)))) {
+      final var row = rs.next();
+      assertThat(row.<Number>getProperty("h").longValue()).isEqualTo(50L);
+      assertThat(row.<Number>getProperty("m").longValue()).isNotNull();
+      assertThat(row.<Number>getProperty("y").longValue()).isNotNull();
+    }
+  }
+
   private Object single(final String query) {
     try (final ResultSet rs = database.command("opencypher", query)) {
       return rs.next().getProperty("v");

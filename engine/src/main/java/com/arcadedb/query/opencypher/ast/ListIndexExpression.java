@@ -90,7 +90,8 @@ public class ListIndexExpression implements PropertyReadExpression {
         return PropertyAccessExpression.readLinkedProperty(rid, key);
       // a temporal or a duration has fixed fields, which a subscript reads as a dot does: d['year'], duration['days']; a name that
       // is not one of them is a type error (issue #13878). A native temporal (a parameter, a stored value) is wrapped first.
-      final Object temporal = TemporalUtil.isNativeTemporal(listValue) ? TemporalUtil.fromCoreJavaType(listValue) : listValue;
+      final Object temporal = TemporalUtil.isTemporalValue(listValue) && !(listValue instanceof CypherTemporalValue) ?
+          TemporalUtil.fromCoreJavaType(listValue) : listValue;
       if (temporal instanceof CypherTemporalValue temporalValue) {
         final Object field = temporalValue.getTemporalProperty(key);
         if (field == null)
