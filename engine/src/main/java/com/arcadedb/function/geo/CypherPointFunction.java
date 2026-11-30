@@ -108,6 +108,12 @@ public class CypherPointFunction implements StatelessFunction {
       throw new CommandSemanticException("point() argument must be a map with coordinate properties");
     final Map<?, ?> map = (Map<?, ?>) args[0];
 
+    // A null value under any key makes the point null, before any other check, as in Neo4j: point({x: 1, y: 2, z: null}) is null, not the 2D point
+    // (issue #14064)
+    for (final Object value : map.values())
+      if (value == null)
+        return null;
+
     // x/y take precedence over longitude/latitude, as in Neo4j: a map with both is built from x/y, and is a geographic point
     // only when its crs or srid says so (issue #12276)
     if (map.containsKey("x") || map.containsKey("y"))
