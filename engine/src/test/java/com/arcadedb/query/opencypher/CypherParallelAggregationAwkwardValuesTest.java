@@ -90,7 +90,7 @@ class CypherParallelAggregationAwkwardValuesTest extends TestHelper {
     final String query = "MATCH (n:Awkward) RETURN n.k AS k, count(*) AS c, count(n.v) AS cv, count(n.m) AS cm";
     assertThat(profile(query)).contains("(parallel:");
     final List<Map<String, Object>> parallel = rows(query);
-    assertThat(parallel).isEqualTo(sequential(query));
+    assertThat(parallel).containsExactlyInAnyOrderElementsOf(sequential(query));
 
     final Map<Object, long[]> model = new HashMap<>();
     for (final Object[] row : data) {
@@ -150,17 +150,18 @@ class CypherParallelAggregationAwkwardValuesTest extends TestHelper {
       exact = exact.add(new BigDecimal((Double) row[3]));
     final String query = "MATCH (n:Awkward) RETURN sum(n.f) AS s, avg(n.f) AS a, count(n.f) AS c";
     assertThat(profile(query)).contains("(parallel:");
-    // the same on every run: the workers meet the units in a different order each time
+    // the same on every run: the workers meet the units in a different order each time. One row, so the lists compare in order
     final List<Map<String, Object>> first = rows(query);
     for (int run = 0; run < 5; run++)
       assertThat(rows(query)).isEqualTo(first);
     assertThat(first).isEqualTo(sequential(query));
+    // a float sum is exact and correctly rounded once it is read (NumericSum, #12696), not a running double: equal to the BigDecimal sum
     assertThat(first.getFirst().get("s")).isEqualTo(exact.doubleValue());
     assertThat(first.getFirst().get("c")).isEqualTo((long) ROWS);
 
     final String grouped = "MATCH (n:Awkward) RETURN n.seq % 7 AS g, sum(n.f) AS s, avg(n.f) AS a";
     assertThat(profile(grouped)).contains("(parallel:");
-    assertThat(rows(grouped)).isEqualTo(sequential(grouped));
+    assertThat(rows(grouped)).containsExactlyInAnyOrderElementsOf(sequential(grouped));
   }
 
   @Test
@@ -180,7 +181,7 @@ class CypherParallelAggregationAwkwardValuesTest extends TestHelper {
     assertThat(((Number) parallel.getFirst().get("hi")).doubleValue()).isEqualTo(hi);
 
     final String grouped = "MATCH (n:Awkward) RETURN n.k AS k, min(n.v) AS lo, max(n.v) AS hi";
-    assertThat(rows(grouped)).isEqualTo(sequential(grouped));
+    assertThat(rows(grouped)).containsExactlyInAnyOrderElementsOf(sequential(grouped));
   }
 
   /**
@@ -203,11 +204,13 @@ class CypherParallelAggregationAwkwardValuesTest extends TestHelper {
   }
 
   private List<Map<String, Object>> sequential(final String query) {
+    // the database's own configuration, created with it and dropped with it: nothing leaks into other tests
+    final boolean previous = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.QUERY_PARALLEL_SCAN);
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, false);
     try {
       return rows(query);
     } finally {
-      database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, true);
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, previous);
     }
   }
 
