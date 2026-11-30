@@ -41,8 +41,10 @@ public interface ExecutionStep {
    * <p>
    * {@link #getDescription()} is the whole text of the step, and for a step that runs a sub-plan that includes the
    * rendering of every step of the sub-plan. {@link #toResult()} shows those steps as nodes under this one, each with a
-   * description of its own, so the text here covers this step only and every step is described once, by its own node.
-   * A step that renders a sub-plan in its {@code prettyPrint()} overrides this to answer its own lines only.
+   * description of its own, so the text here covers this step only and the steps of a sub-plan are described once, by
+   * their own nodes. A step whose {@code prettyPrint()} renders a sub-plan, or a chain of steps it runs as one, overrides
+   * this to answer its own lines only. The fetch steps keep listing their sub-steps, one per bucket: those never nest, so
+   * the text does not grow with the depth of the statement.
    */
   default String getOwnDescription() {
     return getDescription();

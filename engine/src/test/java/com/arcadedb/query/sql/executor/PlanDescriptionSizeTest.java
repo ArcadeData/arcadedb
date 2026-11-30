@@ -18,7 +18,9 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.index.columnar.FacetOracle;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
@@ -110,6 +112,38 @@ class PlanDescriptionSizeTest extends TestHelper {
   }
 
   @Test
+  void aStepThatRanItsFallbackChainDescribesItselfAndTheChainIsNodesUnderIt() {
+    database.command("sql", "CREATE DOCUMENT TYPE Sale");
+    database.command("sql", "CREATE PROPERTY Sale.brand STRING");
+    database.command("sql", "CREATE INDEX ON Sale (brand) COLUMNAR");
+    database.transaction(() -> database.newDocument("Sale").set("brand", "a").save());
+    FacetOracle.awaitCaughtUp(database);
+    // with the switch off the step runs its fallback chain, which a PROFILE prints under the step
+    database.getConfiguration().setValue(GlobalConfiguration.COLUMNAR_GROUP_BY_ACCELERATION, false);
+
+    final JSONObject columnar = findStep(planOf("profile select brand, count(*) from Sale group by brand").getJSONArray("steps"),
+        "ColumnarGroupByStep");
+    assertThat(columnar).as("the group by is planned on the columnar projection").isNotNull();
+    assertThat(columnar.getString("description", "")).contains("path: normal").doesNotContain("+ CALCULATE AGGREGATE PROJECTIONS");
+    assertThat(findStep(columnar.getJSONArray("subSteps"), "AggregateProjectionCalculationStep"))
+        .as("the fallback chain hangs under the step").isNotNull();
+  }
+
+  @Test
+  void aNotPatternDescribesItselfAndItsStepsAreNodesUnderIt() {
+    database.getSchema().createVertexType("Person");
+    database.getSchema().createEdgeType("Knows");
+    // a pattern over an empty type is planned as no step at all
+    database.transaction(() -> database.newVertex("Person").save());
+
+    final JSONObject plan = explainPlanOf("match {type: Person, as: a}, NOT {as: a} -Knows-> {type: Person} return a");
+    final JSONObject not = findStep(plan.getJSONArray("steps"), "FilterNotMatchPatternStep");
+    assertThat(not).as("the NOT pattern is a step of its own: %s", plan).isNotNull();
+    assertThat(not.getString("description", "")).isEqualTo("+ NOT");
+    assertThat(not.getJSONArray("subSteps").length()).as("the steps of the pattern hang under the step").isGreaterThan(0);
+  }
+
+  @Test
   void thePrettyPrintedPlanStillShowsTheWholeSubPlan() {
     try (final ResultSet resultSet = database.query("sql", "explain select from (select from (select from Item))")) {
       final String text = resultSet.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
@@ -145,12 +179,15 @@ class PlanDescriptionSizeTest extends TestHelper {
   }
 
   private JSONObject explainPlanOf(final String sql) {
-    try (final ResultSet resultSet = database.query("sql", "explain " + sql)) {
-      final ExecutionPlan plan = resultSet.getExecutionPlan().orElseThrow();
+    return planOf("explain " + sql);
+  }
+
+  private JSONObject planOf(final String statement) {
+    try (final ResultSet resultSet = database.query("sql", statement)) {
       while (resultSet.hasNext())
         resultSet.next();
-      // the same call the server makes to answer an EXPLAIN
-      return plan.toResult().toJSON();
+      // the same call the server makes to answer an EXPLAIN or a PROFILE
+      return resultSet.getExecutionPlan().orElseThrow().toResult().toJSON();
     }
   }
 
