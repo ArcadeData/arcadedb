@@ -37,6 +37,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.BaseExpression;
@@ -79,7 +80,8 @@ import java.util.logging.Level;
  * ({@code where: { embed_space: :space }}), or a SQL condition evaluated on the record ({@code where: "year >= :minYear"}),
  * whose parameters must be named: a positional {@code ?} is refused, since the condition is parsed on its own and could not tell
  * which of the query's positional values it meant, and a named one must be among the query's parameters under its name, as
- * every placeholder of a statement must (issue #13232). The {@code WHERE} of the Cypher {@code SEARCH} clause hands its own
+ * every placeholder of a statement must (issue #13232). A SQL condition only reads: a statement nested in it that writes is
+ * refused. The {@code WHERE} of the Cypher {@code SEARCH} clause hands its own
  * predicate instead ({@link #matching}, issue #10782). A
  * {@code filter} given as well restricts the candidates further, and is checked first, so a candidate outside it is never
  * loaded.
@@ -253,6 +255,9 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       // nobody supplied read as NULL, so a misspelled parameter answered no rows without a word (issue #13232). Checked
       // before the subqueries are lifted out of the condition, so theirs are checked with it
       condition.checkNamedParametersBound(context.getInputParameters());
+      // A condition only reads, whatever statements it nests. They are checked here, where the text is first parsed
+      if (!SqlAstInspector.allNodesMatch(condition, node -> !(node instanceof Statement statement) || statement.isIdempotent()))
+        throw new CommandSQLParsingException(functionName + " 'where' condition cannot contain a statement that writes");
       if (nothingToTest)
         return filter;
       return new RecordPredicateRidSet(context, null, condition, null, filter, liftSubqueries(condition));
