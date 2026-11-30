@@ -362,7 +362,7 @@ public class ServerQueryProfiler {
       final ProfiledQueryEntry entry = entries.get(i);
       if (entry == null)
         continue;
-      final String key = entry.database + "|" + entry.language + "|" + normalizeQuery(entry.queryText);
+      final String key = entry.database + "|" + entry.language + "|" + entry.groupingKey();
       groups.computeIfAbsent(key, k -> new ArrayList<>()).add(entry);
     }
 

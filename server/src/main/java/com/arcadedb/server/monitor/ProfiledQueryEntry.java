@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.monitor;
 
+import com.arcadedb.engine.MurmurHash;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
@@ -59,12 +60,15 @@ public class ProfiledQueryEntry {
   // (-1 when the plan gave none, as the engine does for "not calculated")
   final String[] stepNames;
   final long[]   stepCosts;
+  // Null when the statement text is kept whole (see groupingKey())
+  private final String cutStatementKey;
 
   public ProfiledQueryEntry(final String database, final String language, final String queryText, final long timestampMs,
       final long deserializationNanos, final long engineNanos, final long serializationNanos, final JSONObject executionPlan) {
     this.database = limitName(database);
     this.language = limitName(language);
     this.queryText = limitQueryText(queryText);
+    this.cutStatementKey = queryText == null || queryText.length() <= MAX_QUERY_TEXT_LENGTH ? null : cutStatementKey(queryText);
     this.timestampMs = timestampMs;
     this.deserializationNanos = deserializationNanos;
     this.engineNanos = engineNanos;
@@ -82,10 +86,13 @@ public class ProfiledQueryEntry {
   }
 
   /**
-   * The text as it is when it is within {@value #MAX_QUERY_TEXT_LENGTH} chars. A longer one is cut and closed by its total length
-   * and a hash of the whole of it: the results group the entries by the kept text, so statements that differ only past the cut are
-   * still listed separately.
+   * What the results group the entries of one database and language by: the statement with its whitespace normalized. It is asked
+   * of the kept text, except for a statement that was cut, whose key was taken from the whole of it when it was recorded.
    */
+  String groupingKey() {
+    return cutStatementKey != null ? cutStatementKey : ServerQueryProfiler.normalizeQuery(queryText);
+  }
+
   static String limitQueryText(final String text) {
     if (text == null || text.length() <= MAX_QUERY_TEXT_LENGTH)
       return text;
@@ -94,8 +101,16 @@ public class ProfiledQueryEntry {
     int end = MAX_QUERY_TEXT_LENGTH;
     if (Character.isHighSurrogate(text.charAt(end - 1)))
       end--;
-    return text.substring(0, end) + "... [truncated, " + text.length() + " chars in total, hash " + Integer.toHexString(text.hashCode())
-        + "]";
+    return text.substring(0, end) + "... [truncated, " + text.length() + " chars in total]";
+  }
+
+  /**
+   * The grouping key of a statement too long to be kept: its normalized form when that one fits the limit, so it joins the short
+   * spellings of the same statement, otherwise a 64-bit hash of that form.
+   */
+  private static String cutStatementKey(final String text) {
+    final String normalized = ServerQueryProfiler.normalizeQuery(text);
+    return normalized.length() <= MAX_QUERY_TEXT_LENGTH ? normalized : "#" + Long.toHexString(MurmurHash.hash64(normalized));
   }
 
   private static String limitName(final String name) {

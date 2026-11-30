@@ -91,17 +91,39 @@ class ServerQueryProfilerEntrySizeTest {
 
   @Test
   void longStatementsThatDifferOnlyNearTheirEndAreListedSeparately() {
-    // same length and same beginning: only what comes after the kept part tells the two apart
+    // same length and same beginning: only what comes after the kept part tells the two apart ("Aa" and "BB" even share their
+    // String.hashCode())
     final String beginning = "SELECT FROM Person WHERE name = '" + "x".repeat(TEXT_LIMIT * 2);
 
-    profiler.recordQuery("testdb", "sql", beginning + "a'", 1_000_000L, null);
-    profiler.recordQuery("testdb", "sql", beginning + "b'", 3_000_000L, null);
+    profiler.recordQuery("testdb", "sql", beginning + "Aa'", 1_000_000L, null);
+    profiler.recordQuery("testdb", "sql", beginning + "BB'", 3_000_000L, null);
 
     final JSONArray queries = profiler.getResults().getJSONArray("queries");
     assertThat(queries.length()).isEqualTo(2);
     assertThat(queries.getJSONObject(0).getInt("executionCount")).isEqualTo(1);
     assertThat(queries.getJSONObject(1).getInt("executionCount")).isEqualTo(1);
-    assertThat(queries.getJSONObject(0).getString("queryText")).isNotEqualTo(queries.getJSONObject(1).getString("queryText"));
+  }
+
+  @Test
+  void longStatementsThatDifferOnlyInWhitespaceAreOneRow() {
+    final String values = "x".repeat(TEXT_LIMIT * 2);
+
+    profiler.recordQuery("testdb", "sql", "SELECT FROM Person WHERE name = '" + values + "'", 1_000_000L, null);
+    profiler.recordQuery("testdb", "sql", "SELECT  FROM Person\n WHERE name = '" + values + "'  ", 3_000_000L, null);
+
+    final JSONArray queries = profiler.getResults().getJSONArray("queries");
+    assertThat(queries.length()).isEqualTo(1);
+    assertThat(queries.getJSONObject(0).getInt("executionCount")).isEqualTo(2);
+  }
+
+  @Test
+  void aStatementPaddedPastTheLimitIsOneRowWithItsShortForm() {
+    profiler.recordQuery("testdb", "sql", "SELECT FROM Person", 1_000_000L, null);
+    profiler.recordQuery("testdb", "sql", "SELECT" + " ".repeat(TEXT_LIMIT * 2) + "FROM Person", 3_000_000L, null);
+
+    final JSONArray queries = profiler.getResults().getJSONArray("queries");
+    assertThat(queries.length()).isEqualTo(1);
+    assertThat(queries.getJSONObject(0).getInt("executionCount")).isEqualTo(2);
   }
 
   @Test
