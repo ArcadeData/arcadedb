@@ -62,6 +62,9 @@ class GrpcAuthInterceptor implements ServerInterceptor {
   private static final Set<String> UNAUTHENTICATED_ADMIN_METHODS = Set.of(
       ArcadeDbAdminServiceGrpc.getHealthMethod().getFullMethodName(),
       ArcadeDbAdminServiceGrpc.getReadyMethod().getFullMethodName());
+  // Context key for the user object the name under USER_CONTEXT_KEY stood for when the call was authenticated, for the work
+  // of a call that goes on later and compares the user as it stands then with the one that authenticated (see GrpcCallUser)
+  static final Context.Key<ServerSecurityUser> AUTHENTICATED_USER_KEY = Context.key("authenticatedUser");
 
   // ---- Authentication faults (issue #10142) ----
   //
@@ -408,7 +411,4 @@ class GrpcAuthInterceptor implements ServerInterceptor {
 
   // Context key for storing authenticated user
   public static final Context.Key<String> USER_CONTEXT_KEY = Context.key("user");
-  // The user object that name stood for when the call was authenticated, for the work of a call that goes on later and
-  // compares the user as it stands then with the one that authenticated (see GrpcCallUser)
-  static final Context.Key<ServerSecurityUser> AUTHENTICATED_USER_KEY = Context.key("authenticatedUser");
 }
