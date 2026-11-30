@@ -4444,6 +4444,15 @@
       ]
     },
     {
+      "type": "com.arcadedb.index.fulltext.TextTrigramAnalyzer",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": []
+        }
+      ]
+    },
+    {
       "type": "org.apache.lucene.analysis.standard.StandardAnalyzer",
       "methods": [
         {

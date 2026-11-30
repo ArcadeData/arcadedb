@@ -28,7 +28,6 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Reproduction for an issue reported by mdre via email tied to issue #4083 / #4081 follow-up: a
@@ -88,19 +87,17 @@ class PolymorphicIndexConflictTest {
         // failed to load on the next refresh. After the fix, this attempt raises a clear error
         // identifying the inheritance conflict, so the operator can fix the schema instead of
         // discovering a broken database hours later.
-        assertThatThrownBy(() -> db.command("sql", "CREATE INDEX IF NOT EXISTS ON Legajo (cuij) UNIQUE"))
-            .as("""
-                creating a UNIQUE index on a sub-type whose parent already has a FULL_TEXT index \
-                on the same inherited property must raise a clear conflict error rather than silently \
-                dropping the parent's index""")
-            .isInstanceOf(IllegalArgumentException.class)
-            .hasMessageContaining("Investigacion")
-            .hasMessageContaining("cuij");
+        // Since issue #13472 a FULL_TEXT index and a key index sit side by side on the same properties, so the UNIQUE index is
+        // no conflict any more: it is created next to the inherited FULL_TEXT one, which stays untouched.
+        db.command("sql", "CREATE INDEX IF NOT EXISTS ON Legajo (cuij) UNIQUE");
+        assertThat(db.getSchema().existsIndex("Legajo[cuij]")).isTrue();
+        assertThat(db.getSchema().getIndexByName("Legajo[cuij]").isUnique()).isTrue();
 
-        // After the rejected UNIQUE, the parent's FULL_TEXT TypeIndex MUST still be intact.
+        // After the UNIQUE, the parent's FULL_TEXT TypeIndex MUST still be intact.
         assertThat(db.getSchema().existsIndex("Investigacion[cuij]"))
-            .as("parent FULL_TEXT TypeIndex must NOT be dropped when a sub-type's CREATE INDEX is rejected")
+            .as("parent FULL_TEXT TypeIndex must NOT be dropped by a sub-type's CREATE INDEX")
             .isTrue();
+        assertThat(db.getSchema().getIndexByName("Investigacion[cuij]").getType()).isEqualTo(Schema.INDEX_TYPE.FULL_TEXT);
       }
     }
 
