@@ -388,6 +388,21 @@ class GrpcAuthInterceptorTest {
       assertThat(status.getValue().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
       assertThat(status.getValue().getDescription()).contains("User/Password not valid");
     }
+
+    /** A credential that security answers with no user is refused: there is nobody the call could run as. */
+    @Test
+    void aCredentialAnsweredWithNoUserIsRefused() {
+      security.returns("authenticate", null);
+
+      interceptor.interceptCall(call, basicAuthHeaders(null), handler);
+
+      final ArgumentCaptor<Status> status = ArgumentCaptor.forClass(Status.class);
+      verify(call).close(status.capture(), any());
+      verify(handler, never()).startCall(any(), any());
+
+      assertThat(status.getValue().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+      assertThat(status.getValue().getDescription()).isEqualTo("Invalid credentials");
+    }
   }
 
   // Regression: #10142

@@ -44,6 +44,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -251,6 +252,49 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
     assertThat(countOf("Open")).isEqualTo(1);
   }
 
+  @Test
+  void aCommitWhoseOwnerWasDroppedWhileItWaitedPublishesNothing() throws Exception {
+    final String tx = begin();
+    final ArcadeDbGrpcService.TransactionContext txCtx = service.getActiveTransactionForTesting(tx);
+    assertThat(command(tx, "INSERT INTO Open SET name = 'before'").error).isNull();
+
+    // The commit passes the check of the call and waits behind a task that holds the transaction's thread: the owner is
+    // dropped after that check and before the commit runs there
+    final CountDownLatch release = holdTransactionThread(txCtx);
+    final Outcome<CommitTransactionResponse> outcome = new Outcome<>();
+    final Thread committing = new Thread(() -> service.commitTransaction(CommitTransactionRequest.newBuilder()
+        .setCredentials(credentials()).setTransaction(TransactionContext.newBuilder().setTransactionId(tx)).build(), outcome),
+        "open-calls-commit");
+    committing.start();
+    await().atMost(Duration.ofSeconds(30)).until(() -> txCtx.executor.getQueue().size() == 1);
+    getServer(0).getSecurity().dropUser(USER);
+    release.countDown();
+    committing.join(60_000);
+
+    assertThat(outcome.error).as("the commit must be refused").isNotNull();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(outcome.last).isNull();
+    assertThat(service.getActiveTransactionForTesting(tx)).isNull();
+    assertThat(service.getTransactionCountForPrincipal(USER)).isZero();
+    assertThat(countOf("Open")).isZero();
+  }
+
+  @Test
+  void aRefusedCallOnATransactionThatTakesNoMoreWorkIsStillAnswered() throws Exception {
+    final String tx = begin();
+    final ArcadeDbGrpcService.TransactionContext txCtx = service.getActiveTransactionForTesting(tx);
+
+    getServer(0).getSecurity().dropUser(USER);
+    endTransactionThread(txCtx);
+
+    final Outcome<ExecuteCommandResponse> refused = command(tx, "INSERT INTO Open SET name = 'after'");
+    assertThat(refused.error).as("the call must be refused").isNotNull();
+    // the refusal of the credentials of the call, not a failure to reach the transaction's thread
+    assertThat(Status.fromThrowable(refused.error).getCode()).isEqualTo(Status.Code.PERMISSION_DENIED);
+    assertThat(refused.completed).isFalse();
+    assertThat(countOf("Open")).isZero();
+  }
+
   // ---- InsertStream ----
 
   @Test
@@ -384,11 +428,7 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
 
     // The second chunk passes the check of the call and waits behind a task that holds the transaction's thread: the user is
     // dropped after that check and before the chunk runs there
-    final CountDownLatch release = new CountDownLatch(1);
-    txCtx.executor.submit(() -> {
-      release.await(60, TimeUnit.SECONDS);
-      return null;
-    });
+    final CountDownLatch release = holdTransactionThread(txCtx);
     final Thread second = new Thread(() -> stream.onNext(chunk("b")), "open-calls-second-chunk");
     second.start();
     await().atMost(Duration.ofSeconds(30)).until(() -> txCtx.executor.getQueue().size() == 1);
@@ -420,6 +460,60 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
     assertThat(outcome.error).as("the stream must end with a refusal, not with a summary").isNotNull();
     assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
     assertThat(service.getActiveTransactionForTesting(tx)).isNull();
+    assertThat(countOf("Open")).isZero();
+  }
+
+  @Test
+  void anInsertStreamIsStillAnsweredWhenItsTransactionTakesNoMoreWork() throws Exception {
+    final String tx = begin();
+    final ArcadeDbGrpcService.TransactionContext txCtx = service.getActiveTransactionForTesting(tx);
+    final Outcome<InsertSummary> outcome = new Outcome<>();
+    final StreamObserver<InsertChunk> stream = service.insertStream(outcome);
+
+    runOnNewThread(() -> stream.onNext(
+        firstChunk("a").toBuilder().setTransaction(TransactionContext.newBuilder().setTransactionId(tx)).build()));
+    assertThat(outcome.error).isNull();
+    getServer(0).getSecurity().dropUser(USER);
+    endTransactionThread(txCtx);
+    runOnNewThread(stream::onCompleted);
+
+    assertThat(outcome.error).as("the stream must end with a refusal").isNotNull();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(countOf("Open")).isZero();
+  }
+
+  @Test
+  void anInterruptedStreamStopsWaitingForItsTransactionAndKeepsTheInterrupt() throws Exception {
+    final String tx = begin();
+    final ArcadeDbGrpcService.TransactionContext txCtx = service.getActiveTransactionForTesting(tx);
+    final Outcome<InsertSummary> outcome = new Outcome<>();
+    final StreamObserver<InsertChunk> stream = service.insertStream(outcome);
+
+    runOnNewThread(() -> stream.onNext(
+        firstChunk("a").toBuilder().setTransaction(TransactionContext.newBuilder().setTransactionId(tx)).build()));
+    assertThat(outcome.error).isNull();
+    getServer(0).getSecurity().dropUser(USER);
+
+    final CountDownLatch release = holdTransactionThread(txCtx);
+    final AtomicBoolean interrupted = new AtomicBoolean();
+    final Thread ending = new Thread(() -> {
+      stream.onCompleted();
+      interrupted.set(Thread.currentThread().isInterrupted());
+    }, "open-calls-interrupted-end");
+    ending.start();
+    // the end of the stream waits for the transaction to be ended, queued behind the task that holds its thread
+    await().atMost(Duration.ofSeconds(30)).until(() -> txCtx.executor.getQueue().size() == 1);
+    ending.interrupt();
+    ending.join(30_000);
+
+    // the call returned while the transaction's thread was still held
+    assertThat(ending.isAlive()).isFalse();
+    assertThat(interrupted).isTrue();
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+
+    // what was queued still ends the transaction
+    release.countDown();
+    await().atMost(Duration.ofSeconds(30)).until(() -> service.getActiveTransactionForTesting(tx) == null);
     assertThat(countOf("Open")).isZero();
   }
 
@@ -568,7 +662,63 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
     assertThat(countOf("Open")).isZero();
   }
 
+  @Test
+  void aBidirectionalInsertIntoATransactionEndsWhenTheTransactionThreadFindsItsUserDropped() throws Exception {
+    final String tx = begin();
+    final ArcadeDbGrpcService.TransactionContext txCtx = service.getActiveTransactionForTesting(tx);
+    final BidiOutcome outcome = new BidiOutcome();
+    final StreamObserver<InsertRequest> stream = service.insertBidirectional(outcome);
+
+    stream.onNext(InsertRequest.newBuilder().setStart(Start.newBuilder().setDatabase(NAME).setCredentials(credentials())
+        .setOptions(insertOptions()).setTransaction(TransactionContext.newBuilder().setTransactionId(tx))).build());
+    await().atMost(Duration.ofSeconds(30)).until(() -> outcome.started);
+
+    // The chunk passes the check of the call and waits behind a task that holds the transaction's thread: the user is dropped
+    // after that check and before the chunk runs there
+    final CountDownLatch release = holdTransactionThread(txCtx);
+    stream.onNext(bidiChunk("a", 1));
+    await().atMost(Duration.ofSeconds(30)).until(() -> txCtx.executor.getQueue().size() == 1);
+    getServer(0).getSecurity().dropUser(USER);
+    release.countDown();
+    await().atMost(Duration.ofSeconds(30)).until(() -> outcome.error != null);
+
+    // the end of the session, not a failed chunk that is acknowledged
+    assertThat(Status.fromThrowable(outcome.error).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+    assertThat(outcome.acknowledged).isZero();
+    await().atMost(Duration.ofSeconds(30)).until(() -> service.getActiveTransactionForTesting(tx) == null);
+    assertThat(countOf("Open")).isZero();
+  }
+
   // ---- GraphBatchLoad and TimeSeriesWriteStream ----
+
+  @Test
+  void aGraphLoadWhoseClientWentAwayBeforeTheFirstChunkHasNothingToClose() throws Exception {
+    final Outcome<GraphBatchResult> outcome = new Outcome<>();
+    final StreamObserver<GraphBatchChunk> stream = service.graphBatchLoad(outcome);
+
+    runOnNewThread(() -> stream.onError(Status.CANCELLED.asRuntimeException()));
+
+    assertThat(outcome.error).isNull();
+    assertThat(outcome.completed).isFalse();
+    assertThat(countOf("Node")).isZero();
+  }
+
+  @Test
+  void aGraphLoadWhoseClientWentAwayAfterItsUserWasDroppedWritesNothingMore() throws Exception {
+    final Outcome<GraphBatchResult> outcome = new Outcome<>();
+    final StreamObserver<GraphBatchChunk> stream = service.graphBatchLoad(outcome);
+
+    // the vertices are written when the edges begin, the edge waits in the batch until the batch is closed
+    runOnNewThread(() -> stream.onNext(
+        firstGraphChunk("a").toBuilder().addRecords(vertex("b")).addRecords(edge("a", "b")).build()));
+    assertThat(outcome.error).isNull();
+    getServer(0).getSecurity().dropUser(USER);
+    runOnNewThread(() -> stream.onError(Status.CANCELLED.asRuntimeException()));
+
+    assertThat(countOf("Link")).isZero();
+    // the batch was handed back: the database takes the next one
+    getServer(0).getDatabaseForOperator(NAME).batch().build().close();
+  }
 
   @Test
   void aGraphLoadChunkRunsWithTheGrantsTheUserHoldsNow() throws Exception {
@@ -802,6 +952,29 @@ class GrpcOpenCallsCurrentUserTest extends BaseGraphServerTest {
   private Context callAuthenticatedNow() {
     return Context.current().withValue(GrpcAuthInterceptor.USER_CONTEXT_KEY, USER)
         .withValue(GrpcAuthInterceptor.AUTHENTICATED_USER_KEY, getServer(0).getSecurity().getUser(USER));
+  }
+
+  /** Occupies the transaction's thread until the latch returned is counted down: what is submitted meanwhile waits queued. */
+  private static CountDownLatch holdTransactionThread(final ArcadeDbGrpcService.TransactionContext txCtx)
+      throws InterruptedException {
+    final CountDownLatch held = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    txCtx.executor.submit(() -> {
+      held.countDown();
+      release.await(60, TimeUnit.SECONDS);
+      return null;
+    });
+    assertThat(held.await(30, TimeUnit.SECONDS)).isTrue();
+    return release;
+  }
+
+  /**
+   * Leaves the transaction as a commit, a rollback or the reaper leaves it between ending it and a caller that looked it up
+   * just before noticing: rolled back, its thread taking no more work.
+   */
+  private static void endTransactionThread(final ArcadeDbGrpcService.TransactionContext txCtx) throws Exception {
+    txCtx.executor.submit(() -> txCtx.db.rollback()).get(30, TimeUnit.SECONDS);
+    txCtx.executor.shutdown();
   }
 
   private static DatabaseCredentials credentials() {
