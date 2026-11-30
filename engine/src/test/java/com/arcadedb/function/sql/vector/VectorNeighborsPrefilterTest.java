@@ -1069,6 +1069,39 @@ class VectorNeighborsPrefilterTest {
           .containsExactlyInAnyOrderElementsOf(reference("tenant IN [3, 7] AND color = 'red'"));
     }
 
+    /**
+     * Tenants 4 to 7 with red records: i % 50 == tenant and i even, so tenants 4 and 6 hold 40 red records each and 5 and 7 none,
+     * 80 of 2,000 (4%), under the threshold. The composite index lists one key per value, so the plan must be taken in at least
+     * one bucket, whatever the estimate of the other.
+     */
+    @Test
+    void anInOnACompositeIndexTakesThePreFilterPlan() {
+      seed();
+      database.command("sql", "CREATE INDEX ON Doc (tenant, color) NOTUNIQUE");
+
+      final long plansBefore = preFilterSearches();
+      final List<RID> rows = rids(neighbors("{ where: 'tenant IN :tenants AND color = \"red\"' }",
+          Map.of("tenants", List.of(4, 5, 6, 7)), 400));
+
+      assertThat(preFilterSearches() - plansBefore).as("the composite index lists the IN").isGreaterThanOrEqualTo(1);
+      assertThat(rows).hasSize(80).containsExactlyInAnyOrderElementsOf(reference("tenant IN [4, 5, 6, 7] AND color = 'red'"));
+    }
+
+    /** A list over MAX_IN_VALUES (256) values is not looked up: the per-candidate test answers, with the same rows. */
+    @Test
+    void aListLongerThanTheCapIsLeftToTheTest() {
+      seed();
+      final List<Integer> tenants = new ArrayList<>(List.of(3, 7));
+      for (int t = 1_000; tenants.size() < 257; t++)
+        tenants.add(t);
+
+      final long plansBefore = preFilterSearches();
+      final List<RID> rows = rids(neighbors("{ where: 'tenant IN :tenants' }", Map.of("tenants", tenants), 400));
+
+      assertThat(preFilterSearches() - plansBefore).as("more than 256 values are not listed through the index").isZero();
+      assertThat(rows).hasSize(2 * RECORDS / TENANTS).containsExactlyInAnyOrderElementsOf(reference(List.of(3, 7)));
+    }
+
     private List<RID> reference(final List<Integer> tenants) {
       return reference("tenant IN " + tenants);
     }
