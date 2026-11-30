@@ -52,6 +52,7 @@ import com.arcadedb.query.opencypher.executor.steps.UniqueKeyAnchor;
 import com.arcadedb.query.opencypher.executor.steps.ZeroLengthPathStep;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
+import com.arcadedb.query.sql.executor.EmptyStep;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -605,6 +606,16 @@ final class MatchStepBuilder {
       }
     }
 
+    // A relationship variable named by two patterns of this clause is a relationship that would be in the row
+    // twice, which Cypher's relationship uniqueness forbids, so the clause cannot match: Neo4j answers it with
+    // no rows at all (issue #13867). The clause is built as it is and answers none, rather than binding the
+    // variable again in the second pattern and answering rows that carry the same edge twice.
+    if (repeatedRelationshipVariable(matchClause) != null && currentStep != null) {
+      final EmptyStep emptyStep = new EmptyStep(context);
+      emptyStep.setPrevious(currentStep);
+      currentStep = emptyStep;
+    }
+
     // Wrap in OptionalMatchStep if this is an OPTIONAL MATCH
     if (isOptional && matchChainStart != null) {
       final OptionalMatchStep optionalStep =
@@ -621,6 +632,30 @@ final class MatchStepBuilder {
     boundVariables.addAll(matchVariables);
 
     return currentStep;
+  }
+
+  /**
+   * The relationship variable two patterns of the same MATCH clause name, or null when they name none.
+   * <p>
+   * Cypher's relationship uniqueness says that a relationship must not occur more than once in a result, so a
+   * variable that names an edge in two patterns of one clause is a contradiction: the clause cannot match, and
+   * Neo4j answers it with no rows (issue #13867).
+   */
+  private static String repeatedRelationshipVariable(final MatchClause matchClause) {
+    final Set<String> seen = new HashSet<>();
+    for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
+      final List<RelationshipPattern> relationships = pathPattern.getRelationships();
+      if (relationships == null)
+        continue;
+      for (final RelationshipPattern relationship : relationships) {
+        final String variable = relationship.getVariable();
+        if (variable == null || variable.isEmpty())
+          continue;
+        if (!seen.add(variable))
+          return variable;
+      }
+    }
+    return null;
   }
 
   /**
