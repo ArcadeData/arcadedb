@@ -141,6 +141,22 @@ class CypherCompositeIndexRangeUndeclaredKeyIssue13849Test extends TestHelper {
     assertThat(levels(query, Map.of())).containsExactly(7.0, 10.0, 25.0);
   }
 
+  @Test
+  void anIntegerBoundBeyondWhatADoubleKeyHoldsIsLeftToTheFilter() {
+    // 2^53 + 1 is not a double: a bound the index would round onto 2^53 answers for another bound than the exact comparison
+    database.command("sql", "CREATE VERTEX TYPE Wide");
+    database.command("sql", "CREATE PROPERTY Wide.level DOUBLE");
+    database.command("sql", "CREATE PROPERTY Wide.zone STRING");
+    database.command("sql", "CREATE INDEX ON Wide (level, zone) NOTUNIQUE");
+    database.transaction(() -> {
+      for (final double level : new double[] { 9007199254740992.0, 9007199254740994.0, 1.0 })
+        database.command("opencypher", "CREATE (:Wide {level: $level, zone: 'z'})", Map.of("level", level));
+    });
+    assertThat(levels("MATCH (n:Wide) WHERE n.level > 9007199254740993 RETURN n.level AS level", Map.of())).containsExactly(9007199254740994.0);
+    assertThat(levels("MATCH (n:Wide) WHERE n.level < 9007199254740993 RETURN n.level AS level ORDER BY level", Map.of()))
+        .containsExactly(1.0, 9007199254740992.0);
+  }
+
   private void assertOnEveryLabel(final String predicate, final double... expected) {
     for (final String label : List.of("Composite", "Composite3", "Single", "Plain")) {
       final List<Double> got = levels("MATCH (n:" + label + ") WHERE " + predicate + " RETURN n.level AS level", Map.of());
