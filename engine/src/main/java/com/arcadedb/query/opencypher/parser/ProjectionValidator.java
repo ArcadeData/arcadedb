@@ -251,19 +251,15 @@ final class ProjectionValidator {
   // ==========================================
 
   static void validateExpressionAliases(final CypherStatement statement) {
-    // In WITH, non-variable expressions (aggregations, function calls, arithmetic, etc.)
-    // must have an alias. Simple variable references don't need one.
-    for (final WithClause withClause : statement.getWithClauses()) {
-      // Only enforce if WITH has aggregations (mixed aggregation/non-aggregation context)
-      if (withClause.hasAggregations()) {
-        for (final ReturnClause.ReturnItem item : withClause.getItems()) {
-          final Expression expr = item.getExpression();
-          if (expr instanceof FunctionCallExpression && ((FunctionCallExpression) expr).isAggregation()) {
-            if (item.getAlias() == null)
-              throw new CommandParsingException("NoExpressionAlias: Expression in WITH must be aliased (use AS)");
-          }
-        }
+    // In WITH only a variable or a map projection of one ({@code WITH n, n {.a}}) may go without an alias, as in Neo4j: a property, a
+    // literal, a parameter, a function call or any other expression must be aliased, or its column would be dropped silently (issue #14026)
+    for (final WithClause withClause : statement.getWithClauses())
+      for (final ReturnClause.ReturnItem item : withClause.getItems()) {
+        if (item.isStar() || item.getAlias() != null)
+          continue;
+        final Expression expr = item.getExpression();
+        if (!(expr instanceof VariableExpression) && !(expr instanceof MapProjectionExpression))
+          throw new CommandParsingException("NoExpressionAlias: Expression in WITH must be aliased (use AS)");
       }
-    }
   }
 }
