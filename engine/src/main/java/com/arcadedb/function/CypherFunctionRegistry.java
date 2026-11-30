@@ -296,6 +296,23 @@ public final class CypherFunctionRegistry {
     register(new CollDuplicates());
     register(new CollDuplicatesWithCount());
     register(new CollOccurrences());
+    register(new CollDisjunction());
+    register(new CollFill());
+    register(new CollFrequencies());
+    register(new CollFrequenciesAsMap());
+    register(new CollInsertAll());
+    register(new CollIntersection());
+    register(new CollIsEqualCollection());
+    register(new CollPairWithOffset());
+    register(new CollPairs());
+    register(new CollPartition());
+    register(new CollRemoveAll());
+    register(new CollSet());
+    register(new CollSubtract());
+    register(new CollZip());
+    register(new CollStdev());
+    register(new CollSumLongs());
+    register(new CollRunningTotal());
   }
 
   private static void registerTextFunctions() {
