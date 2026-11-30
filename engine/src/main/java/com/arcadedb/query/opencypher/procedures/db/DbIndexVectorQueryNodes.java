@@ -39,6 +39,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.MultiTypeIndexes;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.NumberUtils;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RidHashSet;
@@ -170,6 +171,9 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
 
     // Resolve the vector index
     final List<LSMVectorIndex> vectorIndexes = resolveVectorIndexes(indexSpec, context);
+
+    // The read permission of every bucket searched, asked before any of them is
+    SecurityHelper.checkReadOnIndexedBuckets(context.getDatabase(), vectorIndexes);
 
     // Resolved after the index, so a bad index spec stays loud. A filter that matched nothing is not "no filter": no record can
     // satisfy it (issue #8959)

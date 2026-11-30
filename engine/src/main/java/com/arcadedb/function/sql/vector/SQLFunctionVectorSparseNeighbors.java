@@ -38,6 +38,7 @@ import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.RidHashSet;
 
@@ -138,6 +139,9 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
     if (sparseIndexes.isEmpty())
       throw new CommandSQLParsingException(
           "Index '" + indexSpec + "' is not a sparse vector index");
+
+    // The read permission of every bucket searched, asked before any of them is
+    SecurityHelper.checkReadOnIndexedBuckets(context.getDatabase(), sparseIndexes);
 
     // Checked after the index is resolved, so a bad index spec stays loud. A filter that matched nothing is not "no filter":
     // no record can satisfy it (issue #8959)
