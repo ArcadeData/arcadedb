@@ -22,6 +22,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
@@ -48,6 +49,7 @@ import com.arcadedb.utility.RidHashSet;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 
@@ -58,8 +60,9 @@ import java.util.Set;
  * without matching ({@code 'abcXbcd'} holds both trigrams of {@code 'abcd'}), so the predicate is evaluated on each of them, as a
  * pushed-down filter here or the Filter above: the answer is the one of a label scan.
  * <p>
- * A pattern shorter than a trigram cannot be narrowed by the index, and its search is the scan of the label. A pattern that is not
- * a string answers no row, as the predicate does.
+ * A pattern shorter than a trigram cannot be narrowed by the index, and its search is the scan of the label. So is a pattern holding
+ * half a surrogate pair: Cypher compares strings by chars, the index splits them by code points, so such a pattern can match a value
+ * whose trigrams it does not hold. A pattern that is not a string answers no row, as the predicate does.
  */
 public class NodeTextIndexSearch extends AbstractPhysicalOperator {
   private final String                          variable;
@@ -69,6 +72,7 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
   private final Expression                      pattern;
   private final String                          indexName;
   private       BooleanExpression               whereFilter;
+  private       Map<String, Object>             patternProperties;
 
   public NodeTextIndexSearch(final String variable, final String label, final String propertyName,
       final StringMatchExpression.MatchType matchType, final Expression pattern, final String indexName, final double estimatedCost,
@@ -94,6 +98,14 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
     return whereFilter;
   }
 
+  /**
+   * The node pattern's inline property map, handed to the label scan a pattern too short for a trigram falls back to: it lets a
+   * partitioned type be read through the one bucket the map pins.
+   */
+  public void setPatternProperties(final Map<String, Object> patternProperties) {
+    this.patternProperties = patternProperties;
+  }
+
   @Override
   public ResultSet execute(final CommandContext context, final int nRecords) {
     final DocumentType type = context.getDatabase().getSchema().getTypeOrNull(label);
@@ -109,10 +121,13 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
     if (!(resolved instanceof String text))
       return emptyResultSet();
 
-    final Set<String> trigrams = TextTrigramAnalyzer.distinctTrigrams(text);
-    if (trigrams.isEmpty())
+    final Set<String> trigrams = hasUnpairedSurrogate(text) ? Set.of() : TextTrigramAnalyzer.distinctTrigrams(text);
+    if (trigrams.isEmpty()) {
       // nothing the index can narrow: every vertex of the label is a candidate
-      return new NodeByLabelScan(variable, label, estimatedCost, estimatedCardinality, whereFilter).execute(context, nRecords);
+      final NodeByLabelScan scan = new NodeByLabelScan(variable, label, estimatedCost, estimatedCardinality, whereFilter);
+      scan.setPatternProperties(patternProperties);
+      return scan.execute(context, nRecords);
+    }
 
     final TypeIndex index = resolveIndex(context);
     final boolean inheritedIndex = Labels.isInheritedIndex(index, label);
@@ -120,13 +135,13 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
 
     return new ResultSet() {
       // the candidates, as parallel arrays of their bucket and position: no RID object per candidate
-      private int[]                bucketIds;
-      private long[]               positions;
-      private int                  next      = 0;
-      private OperationHeapLimit   heapLimit = null;
-      private final List<Result>   buffer    = new ArrayList<>();
-      private int                  bufferIndex = 0;
-      private boolean              initialized = false;
+      private       int[]              bucketIds;
+      private       long[]             positions;
+      private       int                next        = 0;
+      private       OperationHeapLimit heapLimit   = null;
+      private final List<Result>       buffer      = new ArrayList<>();
+      private       int                bufferIndex = 0;
+      private       boolean            initialized = false;
 
       @Override
       public boolean hasNext() {
@@ -148,7 +163,13 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
         bufferIndex = 0;
         if (!initialized) {
           initialized = true;
-          collectCandidates();
+          try {
+            collectCandidates();
+          } catch (final RuntimeException | Error e) {
+            // what the collection charged goes back to the budget all queries share, not when the caller closes the set
+            releaseCandidates();
+            throw e;
+          }
         }
 
         final DatabaseInternal database = context.getDatabase();
@@ -161,7 +182,13 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
           if (inheritedIndex && !Labels.carriesLabel(database.getSchema(), rid, label))
             continue;
 
-          final Vertex vertex = (Vertex) database.lookupByRID(rid, true);
+          final Vertex vertex;
+          try {
+            vertex = (Vertex) database.lookupByRID(rid, true);
+          } catch (final RecordNotFoundException e) {
+            // deleted by a commit since its postings were read: it is no answer any more
+            continue;
+          }
           final ResultInternal result = new ResultInternal();
           result.setProperty(variable, vertex);
 
@@ -196,7 +223,10 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
                   continue;
                 final RID rid = posting.getIdentity();
                 if ((candidates == null || candidates.contains(rid.getBucketId(), rid.getPosition()))
-                    && narrowed.add(rid.getBucketId(), rid.getPosition())) {
+                    && !narrowed.contains(rid.getBucketId(), rid.getPosition())) {
+                  // the elements held at once: the candidates so far, reachable while the set narrowing them is built
+                  heapLimit.check(narrowed.size() + 1L + (candidates == null ? 0 : candidates.size()));
+                  narrowed.add(rid.getBucketId(), rid.getPosition());
                   heapLimit.charge(RidHashSet.BYTES_PER_ENTRY);
                   narrowedBytes += RidHashSet.BYTES_PER_ENTRY;
                 }
@@ -212,6 +242,8 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
         }
 
         final int size = candidates == null ? 0 : candidates.size();
+        // the arrays are charged before the set is released: both are held while it is copied
+        heapLimit.charge((long) size * (Integer.BYTES + Long.BYTES));
         bucketIds = new int[size];
         positions = new long[size];
         if (size > 0) {
@@ -221,9 +253,8 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
             positions[i[0]++] = offset;
           });
         }
-        // the set goes, the arrays stay: what they take is charged in place of it
+        // the set goes, the arrays stay
         heapLimit.release(chargedBytes);
-        heapLimit.charge((long) size * (Integer.BYTES + Long.BYTES));
       }
 
       private void releaseCandidates() {
@@ -252,6 +283,20 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
       throw new CommandExecutionException(
           "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
     return typeIndex;
+  }
+
+  /** Whether {@code text} holds half a surrogate pair, which the trigrams of the index, split by code points, cannot hold. */
+  private static boolean hasUnpairedSurrogate(final String text) {
+    for (int i = 0; i < text.length(); i++) {
+      final char c = text.charAt(i);
+      if (Character.isHighSurrogate(c)) {
+        if (i + 1 >= text.length() || !Character.isLowSurrogate(text.charAt(i + 1)))
+          return true;
+        ++i;
+      } else if (Character.isLowSurrogate(c))
+        return true;
+    }
+    return false;
   }
 
   private static ResultSet emptyResultSet() {

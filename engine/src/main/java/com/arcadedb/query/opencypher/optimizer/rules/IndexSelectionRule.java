@@ -164,11 +164,15 @@ public class IndexSelectionRule implements OptimizationRule {
       return new NodeIndexUnionSeek(anchor.getVariable(), seeks, anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
     }
 
-    if (anchor.isTextSearch())
+    if (anchor.isTextSearch()) {
       // CONTAINS, STARTS WITH or ENDS WITH answered by the trigrams of a TEXT index (issue #13472)
-      return new NodeTextIndexSearch(anchor.getVariable(), labelToUse, anchor.getPropertyName(), anchor.getTextSearch().matchType(),
-          anchor.getTextSearch().pattern(), anchor.getIndex().getIndexName(), anchor.getEstimatedCost(),
-          anchor.getEstimatedCardinality());
+      final NodeTextIndexSearch search = new NodeTextIndexSearch(anchor.getVariable(), labelToUse, anchor.getPropertyName(),
+          anchor.getTextSearch().matchType(), anchor.getTextSearch().pattern(), anchor.getIndex().getIndexName(),
+          anchor.getEstimatedCost(), anchor.getEstimatedCardinality());
+      // the label scan a pattern too short for a trigram falls back to keeps the partition pruning of the inline properties
+      search.setPatternProperties(anchor.getNode().getProperties());
+      return search;
+    }
 
     if (anchor.useIndex()) {
       if (anchor.isRangeScan()) {

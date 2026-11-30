@@ -406,7 +406,8 @@ public class AnchorSelector {
     if (indexStats == null)
       return null;
 
-    // a parameter is known at execution only: costed as a pattern of a couple of trigrams
+    // A parameter is known at execution only. It is costed as a pattern of two trigrams, the fewest of a pattern of four characters:
+    // a search is worth planning for a pattern a few characters long, and one with a single trigram, the cheapest, is the rarer case
     int lookups = 2;
     if (search.pattern() instanceof LiteralExpression literal) {
       lookups = TextTrigramAnalyzer.distinctTrigrams((String) literal.getValue()).size();
@@ -416,6 +417,9 @@ public class AnchorSelector {
 
     final double selectivity = CostModel.SELECTIVITY_EQUALITY;
     final double cost = costModel.estimateTextIndexSearchCost(label, lookups, selectivity);
+    // every lookup reads the postings of its trigram: past a few of them, on a small label, reading the label costs less
+    if (cost >= costModel.estimateScanCost(label))
+      return null;
     return new AnchorSelection(node.getVariable(), node, indexStats, propertyName, search, cost, (long) (typeCount * selectivity));
   }
 

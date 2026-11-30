@@ -18,7 +18,15 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
+import com.arcadedb.query.opencypher.ast.StringMatchExpression;
+import com.arcadedb.query.opencypher.executor.operators.NodeTextIndexSearch;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
 
 import org.junit.jupiter.api.Test;
@@ -30,6 +38,7 @@ import java.util.Map;
 import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #13472, follow-up: a Cypher TEXT index answers {@code CONTAINS}, {@code ENDS WITH} and {@code STARTS WITH} on its
@@ -150,6 +159,9 @@ class Issue13472TextIndexSearchTest extends TestHelper {
       command("CREATE (:Base {id: 1, body: 'hello base'})");
       command("CREATE (:Child {id: 2, body: 'hello child'})");
       command("CREATE (:Sibling {id: 3, body: 'hello sibling'})");
+      // enough records that the search costs less than the scan of the label
+      for (int i = 0; i < 50; i++)
+        command("CREATE (:Child {id: " + (1000 + i) + ", body: 'other " + i + "'})");
     });
     assertThat(plan("MATCH (n:Child) WHERE n.body CONTAINS 'hello' RETURN n.id")).contains("NodeTextIndexSearch");
     assertThat(ids("Child", "n.body CONTAINS 'hello'")).containsExactly(2);
@@ -180,6 +192,102 @@ class Issue13472TextIndexSearchTest extends TestHelper {
         found.add(rs.next().<Number>getProperty("id").intValue());
     }
     assertThat(found).containsExactlyInAnyOrder(1, 3);
+  }
+
+  /**
+   * A literal with many trigrams costs a lookup each: on a label small enough, that is more than reading the label, which is then
+   * scanned.
+   */
+  @Test
+  void aSearchCostingMoreThanTheScanIsNotPlanned() {
+    assertThat(plan("MATCH (n:Doc) WHERE n.body CONTAINS 'abcdefghijklmnopqrstuvwxyz' RETURN n.id")).doesNotContain(
+        "NodeTextIndexSearch");
+    assertSameAsScan("n.body CONTAINS 'abcdefghijklmnopqrstuvwxyz'");
+  }
+
+  /**
+   * A pattern ending in half a surrogate pair is a prefix of the value as Cypher compares strings, by chars, but holds no trigram of
+   * it: the index splits by code points. Such a pattern is answered by the scan.
+   */
+  @Test
+  void aPatternWithAnUnpairedSurrogateIsAnsweredLikeTheScan() {
+    database.transaction(() -> {
+      command("CREATE (:Doc {id: 300, body: 'ab😀'})");
+      command("CREATE (:Plain {id: 300, body: 'ab😀'})");
+    });
+    for (final String pattern : new String[] { "ab\uD83D", "\uDE00", "b\uD83D", "\uDE00x" }) {
+      final Map<String, Object> parameters = Map.of("s", unescape(pattern));
+      for (final String operator : new String[] { "CONTAINS", "STARTS WITH", "ENDS WITH" })
+        assertThat(ids("Doc", "n.body " + operator + " $s", parameters)).as("%s %s", operator, pattern)
+            .containsExactlyInAnyOrderElementsOf(ids("Plain", "n.body " + operator + " $s", parameters));
+    }
+    // the scan finds it: the index must not drop it
+    assertThat(ids("Doc", "n.body STARTS WITH $s", Map.of("s", unescape("ab\\uD83D")))).contains(300);
+  }
+
+  /** The candidates the search holds are elements of the operation, bounded by its cap. */
+  @Test
+  void theCandidatesAreBoundedByTheElementCap() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 3L);
+    try {
+      // four values hold 'llo'
+      assertThatThrownBy(() -> ids("Doc", "n.body CONTAINS 'llo'")).isInstanceOf(HeapLimitExceededException.class)
+          .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
+      // a search holding no more candidates than the cap runs
+      assertThat(ids("Doc", "n.body CONTAINS 'xyz'")).containsExactly(6);
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP,
+          GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getDefValue());
+    }
+  }
+
+  /** The operator refuses an index the schema no longer offers rather than answering no row. */
+  @Test
+  void anIndexNoLongerOfferedIsRefused() {
+    final NodeTextIndexSearch search = new NodeTextIndexSearch("n", "Doc", "body", StringMatchExpression.MatchType.CONTAINS,
+        new LiteralExpression("llo", "'llo'"), "no_such_index", 1.0, 1L);
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    assertThatThrownBy(() -> search.execute(context, 10).hasNext()).isInstanceOf(CommandExecutionException.class)
+        .hasMessageContaining("no_such_index");
+  }
+
+  /** A candidate deleted after the search collected it is no longer an answer, and the search goes on. */
+  @Test
+  void aCandidateDeletedWhileTheSearchRunsIsSkipped() {
+    database.transaction(() -> {
+      for (int i = 0; i < 300; i++)
+        command("CREATE (:Doc {id: " + (5000 + i) + ", body: 'needle " + i + "'})");
+    });
+    final List<Integer> read = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:Doc) WHERE n.body CONTAINS 'needle' RETURN n.id AS id")) {
+      read.add(rs.next().<Number>getProperty("id").intValue());
+      database.transaction(() -> command("MATCH (n:Doc) WHERE n.body CONTAINS 'needle' AND n.id <> " + read.getFirst() + " DELETE n"));
+      while (rs.hasNext())
+        read.add(rs.next().<Number>getProperty("id").intValue());
+    }
+    assertThat(read).hasSizeLessThan(300).contains(read.getFirst());
+  }
+
+  @Test
+  void theTrigramsOfAPattern() {
+    assertThat(TextTrigramAnalyzer.distinctTrigrams("Hello")).containsExactly("Hel", "ell", "llo");
+    assertThat(TextTrigramAnalyzer.distinctTrigrams("aaaa")).containsExactly("aaa");
+    assertThat(TextTrigramAnalyzer.distinctTrigrams("ab")).isEmpty();
+    assertThat(TextTrigramAnalyzer.distinctTrigrams("")).isEmpty();
+    // by code points: an emoji is one character of a trigram
+    assertThat(TextTrigramAnalyzer.distinctTrigrams("a😀bc")).containsExactly("a😀b", "😀bc");
+  }
+
+  private static String unescape(final String escaped) {
+    final StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < escaped.length(); i++)
+      if (escaped.startsWith("\\u", i)) {
+        sb.append((char) Integer.parseInt(escaped.substring(i + 2, i + 6), 16));
+        i += 5;
+      } else
+        sb.append(escaped.charAt(i));
+    return sb.toString();
   }
 
   /** Random values and patterns over a small alphabet, so that trigrams collide often. */
