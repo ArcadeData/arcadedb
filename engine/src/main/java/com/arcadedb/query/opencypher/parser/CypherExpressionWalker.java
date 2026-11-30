@@ -606,6 +606,7 @@ public final class CypherExpressionWalker {
         if (relationship == null)
           continue;
         walkPatternProperties(relationship.getProperties(), visitor);
+        walkAll(relationship.getDynamicTypes(), visitor);
         if (relationship.getWhereExpression() != null)
           walk(relationship.getWhereExpression(), visitor.forInlinePredicate(relationship));
         // A quantified path pattern is ONE hop here, whose types, variables and WHERE are placeholders: what it repeats

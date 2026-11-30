@@ -360,15 +360,30 @@ final class VariableScopeValidator {
     if (createClause == null || createClause.isEmpty())
       return;
     for (final PathPattern path : createClause.getPathPatterns()) {
-      // Check property value expressions for undefined variables
-      for (final NodePattern node : path.getNodes())
-        if (node.hasProperties())
-          checkPropertyValuesScope(node.getProperties(), scope);
-      for (final RelationshipPattern rel : path.getRelationships())
-        if (rel.hasProperties())
-          checkPropertyValuesScope(rel.getProperties(), scope);
+      // Check property value and dynamic label / type expressions for undefined variables
+      checkWritePatternExpressionsScope(path, scope);
       checkPatternVarsNotShadowed(path, scope, shadowed);
       VariableBindingValidator.addBoundVarsFromPattern(path, scope);
+    }
+  }
+
+  /**
+   * The expressions a CREATE or MERGE pattern holds - its property values and the {@code $(expr)} labels and types - must read
+   * names that are in scope. Without this check an expression that short-circuits ({@code coalesce('T', missing)}) ran with the
+   * undefined name unread, where Neo4j refuses the statement before it runs (issue #13996).
+   */
+  private static void checkWritePatternExpressionsScope(final PathPattern path, final Set<String> scope) {
+    for (final NodePattern node : path.getNodes()) {
+      if (node.hasProperties())
+        checkPropertyValuesScope(node.getProperties(), scope);
+      for (final Expression dynamicLabel : node.getDynamicLabels())
+        checkExpressionScope(dynamicLabel, scope);
+    }
+    for (final RelationshipPattern rel : path.getRelationships()) {
+      if (rel.hasProperties())
+        checkPropertyValuesScope(rel.getProperties(), scope);
+      for (final Expression dynamicType : rel.getDynamicTypes())
+        checkExpressionScope(dynamicType, scope);
     }
   }
 
@@ -378,6 +393,9 @@ final class VariableScopeValidator {
       return;
     checkPatternVarsNotShadowed(mergeClause.getPathPattern(), scope, shadowed);
     VariableBindingValidator.addBoundVarsFromPattern(mergeClause.getPathPattern(), scope);
+    // After the pattern's own variables are bound: MERGE (a {x: 1})-[:R]->(b {y: a.x}) is accepted (deprecated) by Neo4j
+    if (mergeClause.getPathPattern() != null)
+      checkWritePatternExpressionsScope(mergeClause.getPathPattern(), scope);
     // Validate ON CREATE SET / ON MATCH SET variables
     validateSetClauseScope(mergeClause.getOnCreateSet(), scope);
     validateSetClauseScope(mergeClause.getOnMatchSet(), scope);
@@ -1088,6 +1106,9 @@ final class VariableScopeValidator {
       }
       if (item.getValueExpression() != null)
         checkExpressionScope(item.getValueExpression(), scope);
+      if (item.hasLabelExpressions())
+        for (final Expression labelExpression : item.getLabelExpressions())
+          checkExpressionScope(labelExpression, scope);
     }
   }
 

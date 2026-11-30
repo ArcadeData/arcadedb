@@ -87,12 +87,32 @@ final class DynamicNodeLabels {
       final Object value = evaluator.evaluate(dynamicType, row, context);
       if (value == null)
         throw new CommandSemanticException("A dynamic relationship type expression in " + clause + " must evaluate to a string, but it evaluated to null");
-      Labels.appendDynamicLabels(types, value, clause);
+      appendRelationshipTypes(types, value, clause);
     }
     if (types.size() != 1)
       throw new CommandSemanticException("NoSingleRelationshipType: Relationships must have exactly one type in " + clause + ", got: " + types);
-    Labels.requireUsableRelationshipTypeName(types.get(0));
+    // The separator check is the one CREATE and MERGE make when they would create the edge type: a type that already exists keeps working
     return relationship.withResolvedTypes(types);
+  }
+
+  private static void appendRelationshipTypes(final List<String> types, final Object value, final String clause) {
+    if (value instanceof Iterable<?> iterable) {
+      for (final Object item : iterable)
+        if (item != null)
+          types.add(relationshipType(item, clause));
+    } else if (value instanceof Object[] array) {
+      for (final Object item : array)
+        if (item != null)
+          types.add(relationshipType(item, clause));
+    } else
+      types.add(relationshipType(value, clause));
+  }
+
+  private static String relationshipType(final Object value, final String clause) {
+    if (!(value instanceof String type))
+      throw new CommandSemanticException("A dynamic relationship type expression in " + clause + " must evaluate to a string or a list of strings, but it evaluated to "
+          + value.getClass().getSimpleName() + " (" + value + ")");
+    return Labels.requireNonBlankLabelName(type, "a dynamic relationship type expression in " + clause);
   }
 
   /** {@link #resolve} for every node and every relationship of a path; the path itself when none has a dynamic label or type. */

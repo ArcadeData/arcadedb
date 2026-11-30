@@ -76,6 +76,26 @@ class CypherDynamicRelationshipTypeWriteIssue13982Test extends TestHelper {
     assertThat(column("MATCH (:DRT)-[r]->(:DRT) RETURN count(r) AS v", Map.of())).containsExactly(0L);
   }
 
+  @Test
+  void anEdgeTypeThatAlreadyExistsKeepsWorkingWhateverItsName() {
+    database.getSchema().createEdgeType("DR~T");
+    database.command("opencypher", "CREATE (:DRT {n: 1}), (:DRT {n: 2})").close();
+    assertThat(column("MATCH (a:DRT {n: 1}), (b:DRT {n: 2}) CREATE (a)-[r:$($t)]->(b) RETURN type(r) AS v", Map.of("t", "DR~T"))).containsExactly("DR~T");
+    // a name that would create a new type with the separator is still refused
+    assertThatThrownBy(() -> column("MATCH (a:DRT {n: 1}), (b:DRT {n: 2}) CREATE (a)-[r:$($t)]->(b) RETURN type(r) AS v", Map.of("t", "NEW~T"))).hasMessageContaining("cannot contain");
+  }
+
+  @Test
+  void anUndefinedVariableOrUnknownFunctionInAWriteClauseIsRefusedBeforeItRuns() {
+    for (final String query : new String[] { "CREATE ()-[:$(coalesce('DR1', missing))]->()", "MERGE (a:DRT)-[:$(coalesce('DR1', missing))]->(b:DRT)",
+        "CREATE ()-[:$(nofunction('DR1'))]->()", "MERGE (n:DRT {p: coalesce(1, missing)})", "MERGE (a:DRT)-[:DRR {w: coalesce(1, missing)}]->(b:DRT)",
+        "CREATE (n:$(coalesce('DRT', missing)))", "MERGE (n:$(coalesce('DRT', missing)))", "CREATE (n) SET n:$(coalesce('DRT', missing))" })
+      assertThatThrownBy(() -> column(query, Map.of())).as(query).isInstanceOf(RuntimeException.class);
+    assertThat(column("MATCH (n) RETURN count(n) AS v", Map.of())).containsExactly(0L);
+    // a MERGE property may read a variable of the same pattern, which Neo4j accepts (deprecated)
+    assertThat(column("MERGE (a:DRT {x: 1})-[:DRR]->(b:DRT {y: a.x}) RETURN b.y AS v", Map.of()).getFirst()).hasToString("1");
+  }
+
   private List<Object> column(final String query, final Map<String, Object> params) {
     try (final ResultSet rs = database.command("opencypher", query, params)) {
       return rs.stream().map(row -> row.<Object>getProperty("v")).toList();
