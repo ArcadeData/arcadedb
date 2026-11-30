@@ -24,7 +24,7 @@ import com.arcadedb.server.BaseGraphServerTest;
 import org.junit.jupiter.api.Test;
 
 import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -106,7 +106,7 @@ class BatchVertexUpdateGrantIT extends BaseGraphServerTest {
         .put("password", SCOPED_PWD)
         .put("databases", new JSONObject().put(getDatabaseName(), new JSONArray().put("vertexUpdateScoped")));
 
-    final HttpURLConnection connection = openPost(serverIndex, "/api/v1/server/users",
+    final HttpURLConnection connection = open(serverIndex, "POST", "/api/v1/server/users",
         basicAuth("root", DEFAULT_PASSWORD_FOR_TESTS));
     connection.setDoOutput(true);
     connection.setRequestProperty("Content-Type", "application/json");
@@ -120,10 +120,9 @@ class BatchVertexUpdateGrantIT extends BaseGraphServerTest {
   }
 
   private void deleteUser(final int serverIndex, final String name) throws Exception {
-    final HttpURLConnection connection = openPost(serverIndex,
+    final HttpURLConnection connection = open(serverIndex, "DELETE",
         "/api/v1/server/users?name=" + URLEncoder.encode(name, StandardCharsets.UTF_8),
         basicAuth("root", DEFAULT_PASSWORD_FOR_TESTS));
-    connection.setRequestMethod("DELETE");
     connection.connect();
     try {
       connection.getResponseCode();
@@ -135,7 +134,7 @@ class BatchVertexUpdateGrantIT extends BaseGraphServerTest {
   private int postBatch(final int serverIndex, final String db, final String auth, final String jsonl,
       final String extraQueryParam) throws Exception {
     final String query = extraQueryParam != null ? "?" + extraQueryParam : "";
-    final HttpURLConnection connection = openPost(serverIndex, "/api/v1/batch/" + db + query, auth);
+    final HttpURLConnection connection = open(serverIndex, "POST", "/api/v1/batch/" + db + query, auth);
     connection.setDoOutput(true);
     connection.setRequestProperty("Content-Type", "application/x-ndjson");
     connection.getOutputStream().write(jsonl.getBytes(StandardCharsets.UTF_8));
@@ -147,10 +146,11 @@ class BatchVertexUpdateGrantIT extends BaseGraphServerTest {
     }
   }
 
-  private HttpURLConnection openPost(final int serverIndex, final String path, final String auth) throws Exception {
-    final HttpURLConnection connection = (HttpURLConnection) new URL(
-        "http://127.0.0.1:" + getServerHttpPort(serverIndex) + path).openConnection();
-    connection.setRequestMethod("POST");
+  private HttpURLConnection open(final int serverIndex, final String method, final String path, final String auth)
+      throws Exception {
+    final HttpURLConnection connection = (HttpURLConnection) URI.create(getServerHttpUrl(serverIndex, path)).toURL()
+        .openConnection();
+    connection.setRequestMethod(method);
     connection.setRequestProperty("Authorization", auth);
     return connection;
   }
