@@ -25,6 +25,8 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.FromItem;
 import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.schema.ContinuousAggregate;
@@ -677,6 +679,15 @@ public class PostgresCatalog {
   }
 
   /**
+   * Whether answering the query takes any work here: {@link #mightBeAnswered}, less a statement that is no SELECT and merely
+   * holds a set-operation word ({@code INSERT ... 'every row except one'}), which nothing in this catalog reads.
+   */
+  static boolean mightBeEvaluated(final String query) {
+    // startsAsQuery first: it reads a few characters, where the search for the words reads the whole statement
+    return mightBeCatalogQuery(query) || startsAsQuery(query) && mightBeSetOperation(query);
+  }
+
+  /**
    * A single pass for the three set-operation keywords as whole words, so an ordinary query pays one scan rather
    * than three, and a name that merely contains one - {@code exceptions}, {@code reunion} - is not tokenized for it.
    */
@@ -929,6 +940,9 @@ public class PostgresCatalog {
    * with the parameter values in hand rather than at Parse time, because the driver's table and column lists
    * put their name filters in parameters: without this, {@code getColumns("Article")} would be answered with
    * every column of every type.
+   * <p>
+   * A parameter that is not bound yet is not in {@code parameters} at all: the array is shorter than the statement's placeholders
+   * while a Parse or a Describe has no values, so a null element is always a NULL the client bound.
    */
   private static void substituteParameters(final List<PostgresCatalogToken> tokens, final Object[] parameters) {
     if (parameters == null || parameters.length == 0)
@@ -949,7 +963,10 @@ public class PostgresCatalog {
       if (index < 1 || index > parameters.length)
         continue;
 
-      final PostgresCatalogToken literal = PostgresCatalogToken.literal(parameters[index - 1]);
+      // A NULL the client bound is the value NULL, not a parameter with no value yet: pgjdbc binds one for the schema of a type
+      // name written without any, and left in place it made the lookup unreadable and so refused (issue #13730)
+      final Object value = parameters[index - 1];
+      final PostgresCatalogToken literal = value == null ? PostgresCatalogToken.keyword("NULL") : PostgresCatalogToken.literal(value);
       if (literal != null)
         tokens.set(i, literal);
     }
@@ -1968,6 +1985,13 @@ public class PostgresCatalog {
      * sub-select parsed again for a row of the query around it (see {@link PostgresCatalogExpression.StatementPatterns}).
      */
     private final PostgresCatalogExpression.StatementPatterns patterns = new PostgresCatalogExpression.StatementPatterns();
+    /**
+     * What stops the statement besides its {@link #WORK_BUDGET}, which bounds how much it does and not how long it takes: the
+     * command timeout it runs under - the {@code statement_timeout} of the session or {@code arcadedb.command.timeout} - and a
+     * cancel or a termination of its running-statement entry, as for a statement of the query engine. Both are read off the
+     * thread that resolves the statement.
+     */
+    private final WorkGuard                                   guard;
 
     private List<PostgresCatalogIndexes.Info>         indexes;
     private Set<String>                               indexedTypes;
@@ -1980,6 +2004,7 @@ public class PostgresCatalog {
       this.database = database;
       this.userName = userName;
       this.settings = settings;
+      this.guard = WorkGuard.forCommandDeadline(new BasicCommandContext().setDatabase(database));
     }
 
     /** The run-time parameters of the connection that asked, which {@code pg_settings} lists (issue #10591). */
@@ -2109,8 +2134,14 @@ public class PostgresCatalog {
       --nesting;
     }
 
-    /** @throws PostgresCatalogExpression.BudgetExceeded once this statement has spent its {@link #WORK_BUDGET} */
+    /**
+     * Charges the work budget. First fails a statement that was cancelled or has run longer than it may (see {@link #guard}):
+     * a charge of nothing is how a loop that spends no budget asks only that.
+     *
+     * @throws PostgresCatalogExpression.BudgetExceeded once this statement has spent its {@link #WORK_BUDGET}
+     */
     void charge(final int units) {
+      guard.check();
       work += units;
       if (work > WORK_BUDGET)
         throw new PostgresCatalogExpression.BudgetExceeded();
@@ -3280,9 +3311,12 @@ public class PostgresCatalog {
       context.charge(unitsOf((long) result.size() * projection.items.size()));
       final List<Map<String, Object>> distinct = new ArrayList<>(result.size());
       final Set<PostgresCatalogRowKey> seen = new HashSet<>();
-      for (final Map<String, Object> row : result)
+      for (final Map<String, Object> row : result) {
+        // keying a row reads every value of it, however large
+        context.charge(0);
         if (seen.add(PostgresCatalogRowKey.of(row.values())))
           distinct.add(row);
+      }
       result = distinct;
     }
 
@@ -3482,6 +3516,7 @@ public class PostgresCatalog {
             keys.put(index, key);
           }
           partition.sort((left, right) -> {
+            context.charge(0);
             final List<Object> l = keys.get(left);
             final List<Object> r = keys.get(right);
             for (int i = 0; i < l.size(); i++) {
@@ -3681,6 +3716,8 @@ public class PostgresCatalog {
 
     final List<Map<String, Object>> sorted = new ArrayList<>(projected);
     sorted.sort((left, right) -> {
+      // a comparison reads the values of both rows, however large
+      context.charge(0);
       for (int i = 0; i < columns.length; i++) {
         final int comparison = compareValues(left.get(columns[i]), right.get(columns[i]));
         if (comparison != 0)
@@ -3937,6 +3974,11 @@ public class PostgresCatalog {
     }
 
     @Override
+    public void checkStopped(final int iteration) {
+      context.guard.checkPeriodically(iteration);
+    }
+
+    @Override
     public Object window(final PostgresCatalogExpression.WindowCall call) {
       if (windows == null)
         return PostgresCatalogExpression.UNKNOWN;
@@ -4029,7 +4071,7 @@ public class PostgresCatalog {
         }
       }
 
-      return aggregateOf(call.name, values, separators);
+      return aggregateOf(call.name, values, separators, context::charge);
     }
 
     @Override
@@ -4043,6 +4085,10 @@ public class PostgresCatalog {
         // Everything this catalog produces is visible to the connection that asked: there is one schema and
         // it is on the search path by definition.
         case "pg_table_is_visible", "pg_type_is_visible", "pg_function_is_visible" -> Boolean.TRUE;
+        // ArcadeDB has no temporary schemas, so none is ever another session's: pgjdbc 42.7.15 filters every type-name lookup
+        // on it (issue #13730). NULL for a NULL argument, as the function is strict.
+        case "pg_is_other_temp_schema" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
+            PostgresCatalogExpression.UNKNOWN : arguments.get(0) == null ? null : Boolean.FALSE;
         case "pg_encoding_to_char" -> "UTF8";
         // Both tablespaces there are live in the data directory, which PostgreSQL answers with an empty location (issue #10591)
         case "pg_tablespace_location" -> arguments.size() != 1 || arguments.get(0) == PostgresCatalogExpression.UNKNOWN ?
@@ -4053,6 +4099,7 @@ public class PostgresCatalog {
         // argument type means.
         case "regclass", "to_regclass" -> regClass(arguments, context);
         case "regtype", "to_regtype" -> regType(arguments, context);
+        case "regproc" -> regProc(arguments);
         // The one expression this catalog stores is a column default, whose text pg_attrdef.adbin holds
         // (issue #10228). Anything else - a partition bound, a policy - has no ArcadeDB equivalent, and NULL is
         // what PostgreSQL answers for an object that has none.
@@ -4299,6 +4346,27 @@ public class PostgresCatalog {
       // the row type of a relation is a type of the same name (issue #10873)
       final DocumentType relation = context.typeNamed(name);
       return relation == null ? null : rowTypeOidOf(relation.getName());
+    }
+
+    /**
+     * {@code regproc}: a function, which this catalog holds by its name wherever PostgreSQL holds a {@code regproc} - the four I/O
+     * columns of {@code pg_type} (see {@link PostgresTypeCatalog}). So a name written as a literal is that same name, without the
+     * {@code pg_catalog} every one of those functions lives in: pgjdbc asks whether a type is an array with
+     * {@code typinput = 'pg_catalog.array_in'::regproc}, and read as plain text the qualified literal equalled no input function, so
+     * no type was an array (issue #13730). Anything else - an OID, a column that is a name already - is left as it is, which is what
+     * the cast did before it was read.
+     */
+    private static Object regProc(final List<Object> arguments) {
+      if (arguments.size() != 1)
+        return PostgresCatalogExpression.UNKNOWN;
+
+      final Object value = arguments.get(0);
+      if (!(value instanceof String written))
+        return value;
+
+      final String name = written.trim();
+      final String qualifier = PG_CATALOG_SCHEMA + ".";
+      return name.regionMatches(true, 0, qualifier, 0, qualifier.length()) ? name.substring(qualifier.length()) : name;
     }
 
     /** The name of a relation's row type as {@code format_type} and {@code regtype} print it, or null for an OID that is none. */

@@ -130,6 +130,8 @@ public class MergeStep extends AbstractExecutionStep {
   private       OperationHeapLimit  heapLimit;
   // No clause after this one reads the rows: they are handed out as they are written, one pull batch at a time (issue #12656)
   private       boolean             streamsRows;
+  // A clause after this one writes too: each row is handed out once written, so the rows reach it in their order (#13120)
+  private       boolean             oneRowAtATime;
   // The index the last call of tryFindByIndex read, null when it read none. Set by every call, read right after it (issue #12483)
   private       TypeIndex           lastLookupIndex;
   // The index that answered the existence check of the path the last findAllMatchingPaths looked for, null when a walk did. Set by
@@ -219,7 +221,7 @@ public class MergeStep extends AbstractExecutionStep {
           if (writesForEveryRowFirst)
             heapLimit = OperationHeapLimit.of(context, "MERGE read/write barrier");
           try {
-            while ((writesForEveryRowFirst || buffer.size() < n) && prevResults.hasNext()) {
+            while ((writesForEveryRowFirst || buffer.size() < (oneRowAtATime ? 1 : n)) && prevResults.hasNext()) {
               if (guard != null)
                 guard.check();
               final Result inputResult = prevResults.next();
@@ -228,6 +230,10 @@ public class MergeStep extends AbstractExecutionStep {
                 if (context.isProfiling())
                   rowCount++;
 
+                // An earlier row's ON CREATE / ON MATCH label write may have replaced a node this row is bound to, which a
+                // pattern of the MERGE then starts from: merged against the live record, not the deleted one (issue #13655).
+                // Free while the statement replaced nothing
+                labelReplacements.redirect(inputResult);
                 final List<Result> mergedResults = executeMerge(inputResult, labelReplacements);
                 buffer.addAll(mergedResults);
                 if (heapLimit != null)
@@ -2203,6 +2209,16 @@ public class MergeStep extends AbstractExecutionStep {
   /** Called when this step ends the statement: nothing reads its rows, so it does not hold them until every row has written. */
   public void streamRows() {
     streamsRows = true;
+  }
+
+  /**
+   * Called when no clause after this one reads what it writes but one of them writes too: the rows are handed out one at a time
+   * as they are written, so the write of a row and the writes the clauses after it make for that row run before the next row,
+   * in the order of the rows, as in Neo4j (issue #13120).
+   */
+  public void streamRowsOneAtATime() {
+    streamsRows = true;
+    oneRowAtATime = true;
   }
 
   private void releaseHeap() {

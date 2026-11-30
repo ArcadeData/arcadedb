@@ -191,9 +191,10 @@ public class GrpcTimeSeriesRefusalAndMetricsIT extends BaseGrpcServerTest {
   }
 
   /**
-   * A stream that names a transaction runs against the database the transaction belongs to, and the database
-   * field of the request is not consulted for it. The counters are therefore filed under the name of that
-   * database, never under whatever string the request happens to carry in the field.
+   * A stream that names a transaction runs against the database the transaction belongs to: the transaction id
+   * selects it, so the request may leave its own database field blank. The counters are therefore filed under the
+   * name of that database. A request that names another database is refused before it reads anything (issue
+   * #13241), so the string it carries in the field never becomes a tag either.
    */
   @Test
   void anAggregatedStreamInATransactionReportsUnderTheDatabaseOfTheTransaction() {
@@ -206,10 +207,17 @@ public class GrpcTimeSeriesRefusalAndMetricsIT extends BaseGrpcServerTest {
         .build();
     final double before = blocksCounted("grpc");
     try {
-      final int buckets = drain(aggregated("value", TimeSeriesAggregationType.TS_AGG_AVG).toBuilder()
-          .setDatabase(statedName)
+      final TimeSeriesQueryRequest inTransaction = aggregated("value", TimeSeriesAggregationType.TS_AGG_AVG).toBuilder()
           .setTransaction(transaction)
-          .build());
+          .build();
+
+      final StatusRuntimeException refused = catchThrowableOfType(StatusRuntimeException.class,
+          () -> drain(inTransaction.toBuilder().setDatabase(statedName).build()));
+      assertThat(refused).as("a stream that names another database than its transaction's is refused").isNotNull();
+      assertThat(refused.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(blocksCounted("grpc") - before).as("the refused stream read nothing").isZero();
+
+      final int buckets = drain(inTransaction.toBuilder().clearDatabase().build());
       assertThat(buckets).as("the stream read the series of the transaction's database").isPositive();
     } finally {
       authenticatedStub.rollbackTransaction(
