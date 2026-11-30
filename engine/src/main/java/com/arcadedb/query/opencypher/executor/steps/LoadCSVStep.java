@@ -32,12 +32,14 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SafeHttpFetcher;
 
 import java.io.BufferedReader;
 import java.io.FileInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -84,6 +86,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
       private Result currentInputRow = null;
       private String currentUrl = null;
       private int currentLineNumber = 0;
+      private final WorkGuard guard = WorkGuard.forCommandDeadline(context);
 
       @Override
       public boolean hasNext() {
@@ -138,7 +141,8 @@ public class LoadCSVStep extends AbstractExecutionStep {
           if (currentReader != null) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
             try {
-              final String line = readCSVLine(currentReader);
+              guard.check();
+              final String line = readCSVLine(currentReader, guard);
               if (line != null) {
                 currentLineNumber++;
                 if (context.isProfiling())
@@ -163,6 +167,10 @@ public class LoadCSVStep extends AbstractExecutionStep {
             } catch (final IOException e) {
               closeReader();
               throw new ExternalResourceException("Error reading CSV file: " + currentUrl, e);
+            } catch (final RuntimeException e) {
+              // The command deadline and a termination end here too: release the source with the statement
+              closeReader();
+              throw e;
             } finally {
               if (context.isProfiling())
                 cost += System.nanoTime() - begin;
@@ -178,6 +186,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
           currentInputRow = prevResults.next();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
           try {
+            guard.check();
             final Expression urlExpr = loadCSVClause.getUrlExpression();
             final Object urlValue = evaluator.evaluate(urlExpr, currentInputRow, context);
             // the caller's value, not a server fault: a client error (HTTP 400, issue #12795)
@@ -189,7 +198,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
             currentReader = openReader(currentUrl, context);
 
             if (loadCSVClause.isWithHeaders()) {
-              final String headerLine = readCSVLine(currentReader);
+              final String headerLine = readCSVLine(currentReader, guard);
               if (headerLine != null) {
                 currentLineNumber++;
                 final List<String> headerFields = parseCSVLine(headerLine, loadCSVClause.getFieldTerminator());
@@ -202,6 +211,9 @@ public class LoadCSVStep extends AbstractExecutionStep {
           } catch (final IOException e) {
             closeReader();
             throw new ExternalResourceException("Error opening CSV file: " + currentUrl, e);
+          } catch (final RuntimeException e) {
+            closeReader();
+            throw e;
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
@@ -267,7 +279,27 @@ public class LoadCSVStep extends AbstractExecutionStep {
       filePath = url;
 
     filePath = resolveAndValidatePath(filePath, context);
-    return new FileInputStream(filePath);
+    return checkingBeforeRead(new FileInputStream(filePath), WorkGuard.forCommandDeadline(context));
+  }
+
+  /** A local file is read on the calling thread: checking the guard before each read is what stops it. */
+  private static InputStream checkingBeforeRead(final InputStream in, final WorkGuard guard) {
+    if (!guard.canAbort())
+      return in;
+
+    return new FilterInputStream(in) {
+      @Override
+      public int read() throws IOException {
+        guard.check();
+        return super.read();
+      }
+
+      @Override
+      public int read(final byte[] b, final int off, final int len) throws IOException {
+        guard.check();
+        return super.read(b, off, len);
+      }
+    };
   }
 
   /**
@@ -294,14 +326,13 @@ public class LoadCSVStep extends AbstractExecutionStep {
         context.getDatabase().getConfiguration().getValueAsString(GlobalConfiguration.OPENCYPHER_LOAD_CSV_BLOCKED_IP_RANGES));
 
     // An empty block-list is the configured opt-out from the address check; scheme and redirect handling still apply.
-    // body() and not getInputStream(): a source that stops sending mid-stream is bounded by the configured read
-    // timeout, and body() is what turns the JDK's bare "Read timed out" into an error naming the setting (#7500).
+    // openBody() and not getInputStream(): a source that stops sending mid-stream is bounded by the configured read
+    // timeout, with an error naming the setting (#7500), and the fetch ends with the statement's deadline or termination.
     // THE DATABASE'S OWN CONFIGURATION, NOT THE GlobalConfiguration ENUM: BOTH TIMEOUTS ARE SCOPE.SERVER AND A
     // ContextConfiguration NEVER WRITES THROUGH TO THE ENUM, SO A SERVER-CONFIGURED VALUE IS INVISIBLE TO A FETCH
     // THAT READS THE ENUM ALONE (PR #7755 REVIEW) - THE SAME OVERLAY THE BLOCK-LIST ABOVE IS READ FROM
-    return SafeHttpFetcher.body(
-        SafeHttpFetcher.open(url, address -> !blocklist.isEmpty() && blocklist.isBlocked(address), "LOAD CSV",
-            context.getDatabase().getConfiguration()), "LOAD CSV");
+    return SafeHttpFetcher.openBody(url, address -> !blocklist.isEmpty() && blocklist.isBlocked(address), "LOAD CSV",
+        context.getDatabase().getConfiguration(), WorkGuard.forCommandDeadline(context));
   }
 
   /**
@@ -375,9 +406,9 @@ public class LoadCSVStep extends AbstractExecutionStep {
 
   /**
    * Reads a single CSV logical line from the reader, handling quoted fields that span multiple lines.
-   * Returns null at end of stream.
+   * Returns null at end of stream. {@code guard} is checked between the lines of such a field.
    */
-  static String readCSVLine(final BufferedReader reader) throws IOException {
+  static String readCSVLine(final BufferedReader reader, final WorkGuard guard) throws IOException {
     final String firstLine = reader.readLine();
     if (firstLine == null)
       return null;
@@ -389,6 +420,8 @@ public class LoadCSVStep extends AbstractExecutionStep {
     // Multiline field: keep reading
     final StringBuilder sb = new StringBuilder(firstLine);
     while (true) {
+      // Lines already buffered are scanned without reading the source, so the guard is checked here too
+      guard.check();
       final String nextLine = reader.readLine();
       if (nextLine == null)
         return sb.toString(); // Unterminated quote — return what we have
