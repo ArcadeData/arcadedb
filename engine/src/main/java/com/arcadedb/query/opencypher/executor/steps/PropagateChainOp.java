@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.NeighborView;
 import com.arcadedb.graph.Vertex;
@@ -1064,7 +1065,14 @@ public final class PropagateChainOp implements CountOp {
       }
     }
     // OLTP fallback
-    expandLoaded((Vertex) db.lookupByRID(vertexRid, true), direction, edgeType, targetBuckets, consumer);
+    final Vertex vertex;
+    try {
+      vertex = (Vertex) db.lookupByRID(vertexRid, true);
+    } catch (final RecordNotFoundException e) {
+      // deleted by a commit since the scan or the adjacency named it: a vertex the statement no longer finds adds no path
+      return;
+    }
+    expandLoaded(vertex, direction, edgeType, targetBuckets, consumer);
   }
 
   /** The same expansion, from a vertex the caller already holds. */
