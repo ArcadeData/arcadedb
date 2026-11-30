@@ -2095,6 +2095,11 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    */
   public void stop() {
     shutdownRequested = true;
+    // First, while every monitor, the Raft client and the follower links are still up (issue #12240): the hand-off
+    // ranks its candidates on the lag and reachability those keep current, and sends the transfer through the client.
+    // After shutdownRequested is raised, so no channel recovery or in-place restart starts while it runs.
+    CodeUtils.executeIgnoringExceptions(this::handOffLeadershipOnShutdown,
+        "Error on handing off the leadership before shutdown", true);
     final ApplyBackPressure backPressure = applyBackPressure;
     if (backPressure != null) {
       ApplyBackPressure.unregister(localPeerId.toString(), backPressure);
@@ -2209,6 +2214,66 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     }
 
     LogManager.instance().log(this, Level.INFO, "RaftHAServer stopped");
+  }
+
+  /** What the leadership hand-off of {@link #stop()} did (issue #12240). */
+  enum ShutdownHandOff {
+    /** {@code arcadedb.ha.leaderHandOffOnShutdown} is false, or its budget is 0 or less. */
+    DISABLED,
+    /** This node was not the leader, or Raft was not running: nothing to hand off. */
+    NOT_LEADER,
+    /** This node is the only voter: there is nobody to hand the leadership to. */
+    SOLE_VOTER,
+    /** Leadership settled on another peer before Raft was closed. */
+    HANDED_OFF,
+    /** No follower was eligible, or none took the leadership within the budget: the shutdown went on without it. */
+    NOT_HANDED_OFF
+  }
+
+  private volatile ShutdownHandOff shutdownHandOff;
+
+  /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
+  ShutdownHandOff getShutdownHandOff() {
+    return shutdownHandOff;
+  }
+
+  /**
+   * Hands this leader's leadership to a caught-up, reachable follower before {@link #stop()} closes Raft (issue #12240),
+   * so a graceful shutdown of the leader (a Kubernetes node drain, a rolling restart) does not leave the cluster without
+   * a leader for a whole election timeout.
+   * <p>
+   * The targeted path only ({@code transferLeadership(budget, false)}: the candidates of
+   * {@link StepDownTargets#selectStepDownTargets}, each with a slice of the budget): a bare step-down is the leaderless
+   * election timeout this exists to avoid (#8557). It moves the leadership and nothing else: the node stays a member of
+   * the configuration (#5275). When no follower is eligible or the budget runs out, it logs and returns, and the
+   * shutdown goes on as it would without it.
+   */
+  ShutdownHandOff handOffLeadershipOnShutdown() {
+    final long budgetMs = configuration.getValueAsLong(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS);
+    final ShutdownHandOff outcome;
+    if (!configuration.getValueAsBoolean(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN) || budgetMs <= 0)
+      outcome = ShutdownHandOff.DISABLED;
+    else if (raftServer == null || raftClient == null || !isLeader())
+      outcome = ShutdownHandOff.NOT_LEADER;
+    else if (isSoleVoter())
+      outcome = ShutdownHandOff.SOLE_VOTER;
+    else {
+      LogManager.instance().log(this, Level.INFO, "Shutting down the leader: handing off the leadership first (budget %d ms)",
+          budgetMs);
+      final long start = System.currentTimeMillis();
+      if (transferLeadership(budgetMs, false)) {
+        outcome = ShutdownHandOff.HANDED_OFF;
+        LogManager.instance().log(this, Level.INFO, "Leadership handed off to %s before shutdown in %d ms", getLeaderId(),
+            System.currentTimeMillis() - start);
+      } else {
+        outcome = ShutdownHandOff.NOT_HANDED_OFF;
+        LogManager.instance().log(this, Level.WARNING,
+            "Could not hand off the leadership before shutdown within %d ms (no caught-up, reachable follower took it): "
+                + "the followers elect a new leader after their election timeout", budgetMs);
+      }
+    }
+    shutdownHandOff = outcome;
+    return outcome;
   }
 
   /**
