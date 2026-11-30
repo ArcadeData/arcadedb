@@ -624,7 +624,7 @@ public class FullTextSearch {
    * type the user bound to the database's context may not read is answered as one that does not exist, whatever its kind.
    *
    * @throws com.arcadedb.exception.SchemaException if no index the caller may see carries that name
-   * @throws CommandExecutionException              if the index exists but is not a full-text type index
+   * @throws InvalidArgumentException               if the index exists but is not a full-text type index
    */
   public static TypeIndex resolveReadableFullTextIndex(final Database database, final String indexName) {
     final TypeIndex typeIndex;
@@ -640,9 +640,13 @@ public class FullTextSearch {
   }
 
   /**
-   * Like {@link #resolveFullTextIndexes(Database, String)}, with the rule of {@link #resolveReadableFullTextIndex}. The per-type
-   * indexes of a logical index over several types are the logical index's own: a name that is an index designates that one index,
-   * and is the one that is answered as missing when the caller may not read its type.
+   * Like {@link #resolveFullTextIndexes(Database, String)}, with the rule of {@link #resolveReadableFullTextIndex}: a name that
+   * designates only indexes of types the caller may not read, one index or an index over several types, is answered as missing.
+   * An index over several types of which the caller may read at least one keeps all of its per-type indexes.
+   *
+   * @throws com.arcadedb.exception.SchemaException if no index the caller may see carries that name
+   * @throws InvalidArgumentException               if the index exists but is not a full-text type index
+   * @throws CommandExecutionException              if the name is a logical index none of whose per-type indexes is left
    */
   public static List<TypeIndex> resolveReadableFullTextIndexes(final Database database, final String indexName) {
     final List<TypeIndex> typeIndexes;
@@ -652,16 +656,18 @@ public class FullTextSearch {
       throwIfNotVisible(database, indexName);
       throw e;
     }
-    if (typeIndexes.size() == 1 && indexName.equals(typeIndexes.getFirst().getName())
-        && !SecurityHelper.isReadable(database, typeIndexes.getFirst()))
+    if (!SecurityHelper.isAnyReadable(database, typeIndexes))
       throw indexNotFound(indexName);
     return typeIndexes;
   }
 
-  /** Raises the refusal of a missing index when {@code indexName} names an index of a type the caller may not read. */
+  /** Raises the refusal of a missing index when {@code indexName} designates only indexes of types the caller may not read. */
   private static void throwIfNotVisible(final Database database, final String indexName) {
     final Schema schema = database.getSchema();
-    if (schema.existsIndex(indexName) && !SecurityHelper.isReadable(database, schema.getIndexByName(indexName)))
+    final List<? extends Index> designated = schema.existsIndex(indexName) ?
+        List.of(schema.getIndexByName(indexName)) :
+        MultiTypeIndexes.resolve(schema, indexName);
+    if (designated != null && !SecurityHelper.isAnyReadable(database, designated))
       throw indexNotFound(indexName);
   }
 

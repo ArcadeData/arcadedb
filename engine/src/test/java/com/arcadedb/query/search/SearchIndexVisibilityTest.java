@@ -44,9 +44,13 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  * @author lvca (l.garulli@arcadedata.com)
  */
 class SearchIndexVisibilityTest extends TestHelper {
-  private static final String   OPEN       = "Catalog";
-  private static final String   RESTRICTED = "Ledger";
-  private static final JSONArray QUERY      = new JSONArray(new Object[] { 1.0f, 0.0f, 0.0f });
+  private static final String    OPEN             = "Catalog";
+  private static final String    RESTRICTED       = "Ledger";
+  private static final String    MEMO             = "Memo";
+  private static final String    NOTE             = "Note";
+  private static final String    SPANNING_TEXT    = "spanningText";
+  private static final String    SPANNING_VECTORS = "spanningVectors";
+  private static final JSONArray QUERY            = new JSONArray(new Object[] { 1.0f, 0.0f, 0.0f });
 
   @BeforeEach
   void createSchema() {
@@ -233,6 +237,63 @@ class SearchIndexVisibilityTest extends TestHelper {
 
     final JSONObject response = HybridSearch.search(database, hybridArgs(OPEN + "[body]").put("fulltextQuery", "alpha"));
     assertThat(response.getJSONArray("results").length()).isEqualTo(1);
+  }
+
+  @Test
+  void searchAnswersAMultiTypeIndexOfUnreadableTypesAsOneThatDoesNotExist() {
+    createMultiTypeIndexes();
+    // control: the caller who may read the spanned types searches them through the one name
+    assertThat(FullTextQuery.search(database, fullTextArgs("indexName", SPANNING_TEXT)).getInt("count")).isEqualTo(2);
+    assertThat(VectorSearch.search(database, vectorArgs(SPANNING_VECTORS, false)).getInt("count")).isEqualTo(2);
+
+    bindUserDenying(Set.of(MEMO, NOTE));
+
+    final String missingText = message(() -> FullTextQuery.search(database, fullTextArgs("indexName", "Missing[body]")));
+    // the second name is the multi-type index of the other kind
+    for (final String name : List.of(SPANNING_TEXT, SPANNING_VECTORS))
+      assertThat(message(() -> FullTextQuery.search(database, fullTextArgs("indexName", name)))).as(name)
+          .isEqualTo(missingText.replace("Missing[body]", name));
+
+    final String missingVector = message(() -> VectorSearch.search(database, vectorArgs("Missing[embedding]", false)));
+    for (final String name : List.of(SPANNING_VECTORS, SPANNING_TEXT))
+      assertThat(message(() -> VectorSearch.search(database, vectorArgs(name, false)))).as(name)
+          .isEqualTo(missingVector.replace("Missing[embedding]", name));
+
+    final String missingTextLeg = message(() -> HybridSearch.search(database, hybridArgs("Missing[body]")));
+    assertThat(message(() -> HybridSearch.search(database, hybridArgs(SPANNING_TEXT))))
+        .isEqualTo(missingTextLeg.replace("Missing[body]", SPANNING_TEXT));
+
+    final JSONObject spanningVectorLeg = hybridArgs(OPEN + "[body]").put("vectorIndexName", SPANNING_VECTORS);
+    final JSONObject missingVectorLeg = hybridArgs(OPEN + "[body]").put("vectorIndexName", "Missing[embedding]");
+    assertThat(message(() -> HybridSearch.search(database, spanningVectorLeg)))
+        .isEqualTo(message(() -> HybridSearch.search(database, missingVectorLeg)).replace("Missing[embedding]", SPANNING_VECTORS));
+  }
+
+  @Test
+  void searchOfAMultiTypeIndexWithAReadableTypeStillRuns() {
+    createMultiTypeIndexes();
+    bindUserDenying(Set.of(NOTE));
+
+    // a term only the records of the readable type hold
+    assertThat(FullTextQuery.search(database, fullTextArgs("indexName", SPANNING_TEXT).put("queryText", "memo")).getInt("count"))
+        .isEqualTo(1);
+  }
+
+  private void createMultiTypeIndexes() {
+    database.transaction(() -> {
+      for (final String type : List.of(MEMO, NOTE)) {
+        database.command("sql", "CREATE VERTEX TYPE " + type);
+        database.command("sql", "CREATE PROPERTY " + type + ".text STRING");
+        database.command("sql", "CREATE PROPERTY " + type + ".vec ARRAY_OF_FLOATS");
+      }
+    });
+    database.command("opencypher", "CREATE FULLTEXT INDEX " + SPANNING_TEXT + " FOR (n:Memo|Note) ON EACH [n.text]");
+    database.command("opencypher", "CREATE VECTOR INDEX " + SPANNING_VECTORS + " FOR (n:Memo|Note) ON n.vec OPTIONS "
+        + "{indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}");
+    database.transaction(() -> {
+      database.newVertex(MEMO).set("text", "alpha memo").set("vec", new float[] { 1.0f, 0.0f, 0.0f }).save();
+      database.newVertex(NOTE).set("text", "alpha note").set("vec", new float[] { 0.0f, 1.0f, 0.0f }).save();
+    });
   }
 
   private static JSONObject vectorArgs(final String indexName, final boolean sparse) {

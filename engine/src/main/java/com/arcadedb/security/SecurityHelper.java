@@ -184,6 +184,22 @@ public final class SecurityHelper {
   }
 
   /**
+   * The rule of {@link #isReadable(Database, Index)} for a name that designates several per-type indexes, such as that of an index
+   * over several types (issue #11137): whether the user bound to {@code database}'s context may see at least one of them. An empty
+   * list designates no type, so nothing in it is hidden.
+   */
+  public static boolean isAnyReadable(final Database database, final List<? extends Index> indexes) {
+    final SecurityDatabaseUser user = currentUser(database);
+    if (user == null || indexes.isEmpty())
+      return true;
+
+    for (final Index index : indexes)
+      if (canAccessIndex(database, user, index))
+        return true;
+    return false;
+  }
+
+  /**
    * Same as {@link #isReadable(Database, Index)} for a listing that resolved the user once with {@link #currentUser(Database)} and
    * asks it of each index it walks. A {@code null} user (embedded usage or an internal caller) sees every index.
    */

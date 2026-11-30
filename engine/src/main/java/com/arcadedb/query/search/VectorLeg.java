@@ -207,7 +207,7 @@ public final class VectorLeg {
     if (!sparse && !schema.existsIndex(indexName)) {
       final MultiTypeIndexes.Entry entry = MultiTypeIndexes.find(schema, indexName);
       if (entry != null && entry.kind() == MultiTypeIndexes.Kind.VECTOR)
-        return resolveLogical(schema, entry);
+        return resolveLogical(database, entry);
     }
 
     final Index rawIndex;
@@ -243,8 +243,12 @@ public final class VectorLeg {
     return resolved;
   }
 
-  private static ResolvedVectorIndex resolveLogical(final Schema schema, final MultiTypeIndexes.Entry entry) {
-    final List<TypeIndex> members = MultiTypeIndexes.resolve(schema, entry.name());
+  private static ResolvedVectorIndex resolveLogical(final Database database, final MultiTypeIndexes.Entry entry) {
+    final List<TypeIndex> members = MultiTypeIndexes.resolve(database.getSchema(), entry.name());
+    // an index over several types none of which the caller may read is answered as one that does not exist
+    if (!SecurityHelper.isAnyReadable(database, members))
+      throw missingIndex(database, entry.name(), false);
+
     ResolvedVectorIndex first = null;
     final List<TypeIndex> searchable = new ArrayList<>(members.size());
     for (final TypeIndex member : members) {
