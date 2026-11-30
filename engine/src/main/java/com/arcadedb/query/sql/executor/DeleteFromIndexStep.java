@@ -124,8 +124,10 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     initialized = true;
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     try {
-      // Removing an index entry directly never goes through the bucket's own DELETE_RECORD check, so apply it here.
-      SecurityHelper.checkAccessOnIndex((DatabaseInternal) context.getDatabase(), index, SecurityDatabaseUser.ACCESS.DELETE_RECORD);
+      // Removing an index entry directly never goes through the bucket's own DELETE_RECORD check, so apply it here, on
+      // every bucket the index holds entries of.
+      SecurityHelper.checkAccessOnIndexEntries((DatabaseInternal) context.getDatabase(), index,
+          SecurityDatabaseUser.ACCESS.DELETE_RECORD);
       init(condition);
       nextEntry = loadNextEntry(context);
     } catch (final IOException e) {

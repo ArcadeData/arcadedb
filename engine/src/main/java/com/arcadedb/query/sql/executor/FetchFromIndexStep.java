@@ -112,6 +112,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   protected       BooleanExpression                              condition;
   private       BinaryCondition additionalRangeCondition;
   private final boolean         orderAsc;
+  /**
+   * True for an {@code INDEX:} target: the rows of this step are the entries themselves and no step loads the records they
+   * name, so the read grant is asked on every bucket the index holds entries of.
+   */
+  private final boolean         entriesAreRows;
   private       long            count       = 0;
   private         boolean                                        inited      = false;
   /**
@@ -150,12 +155,24 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   public FetchFromIndexStep(final RangeIndex index, final BooleanExpression condition,
       final BinaryCondition additionalRangeCondition, final boolean orderAsc,
       final CommandContext context) {
+    this(index, condition, additionalRangeCondition, orderAsc, false, context);
+  }
+
+  private FetchFromIndexStep(final RangeIndex index, final BooleanExpression condition,
+      final BinaryCondition additionalRangeCondition, final boolean orderAsc, final boolean entriesAreRows,
+      final CommandContext context) {
     super(context);
     this.index = index;
     this.indexName = index.getName();
     this.condition = condition;
     this.additionalRangeCondition = additionalRangeCondition;
     this.orderAsc = orderAsc;
+    this.entriesAreRows = entriesAreRows;
+  }
+
+  /** The step of an {@code INDEX:} target, whose rows are the entries of the index themselves. */
+  static FetchFromIndexStep ofEntries(final RangeIndex index, final BooleanExpression condition, final CommandContext context) {
+    return new FetchFromIndexStep(index, condition, null, true, true, context);
   }
 
   @Override
@@ -169,7 +186,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         init(context.getDatabase());
       else if (index != null)
         // A cursor kept open between two pulls asks for the grant again: init() asked it when the cursor was opened
-        SecurityHelper.checkAccessOnIndex((DatabaseInternal) context.getDatabase(), index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+        checkReadAccess((DatabaseInternal) context.getDatabase());
     } catch (final IllegalArgumentException e) {
       throw staleIndexOr(e);
     }
@@ -615,7 +632,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     }
     // This cursor answers straight from the index, without loading each record through its bucket, so apply the
     // same per-type read check a normal record load would go through.
-    SecurityHelper.checkAccessOnIndex((DatabaseInternal) db, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    checkReadAccess((DatabaseInternal) db);
     indexUnique = index.isUnique();
     try {
       if (condition == null) {
@@ -639,6 +656,13 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         cost += System.nanoTime() - begin;
       }
     }
+  }
+
+  private void checkReadAccess(final DatabaseInternal database) {
+    if (entriesAreRows)
+      SecurityHelper.checkAccessOnIndexEntries(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    else
+      SecurityHelper.checkAccessOnIndex(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
 
   private void processInCondition() {
@@ -1929,6 +1953,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         throw new StaleIndexException("Index '" + indexName + "' was dropped while it was being read", e);
       }
     return new FetchFromIndexStep(current, this.condition == null ? null : this.condition.copy(),
-        this.additionalRangeCondition == null ? null : this.additionalRangeCondition.copy(), this.orderAsc, context);
+        this.additionalRangeCondition == null ? null : this.additionalRangeCondition.copy(), this.orderAsc, this.entriesAreRows,
+        context);
   }
 }
