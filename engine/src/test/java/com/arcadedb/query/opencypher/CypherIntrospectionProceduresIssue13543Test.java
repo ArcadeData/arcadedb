@@ -125,6 +125,20 @@ class CypherIntrospectionProceduresIssue13543Test {
   }
 
   @Test
+  void nodeTypePropertiesKeepsALabelSetWhoseNodesCarryNoPropertyWhenTheTypeDeclaresOne() {
+    database.command("sql", "CREATE VERTEX TYPE Person");
+    database.command("sql", "CREATE PROPERTY Person.nickname STRING");
+    database.command("opencypher", "CREATE (:Person), (:Person)");
+
+    final List<Map<String, Object>> rows = rows("""
+        CALL db.schema.nodeTypeProperties() YIELD nodeType, nodeLabels, propertyName, propertyTypes, mandatory
+        RETURN nodeType, nodeLabels, propertyName, propertyTypes, mandatory""");
+
+    assertThat(rows).containsExactly(
+        row("nodeType", ":`Person`", "nodeLabels", List.of("Person"), "propertyName", null, "propertyTypes", null, "mandatory", false));
+  }
+
+  @Test
   void relTypePropertiesReportsWhatTheRelationshipsCarryWhateverTheyJoin() {
     database.command("opencypher", """
         CREATE (a:Person)-[:KNOWS {since: 2020, w: 1}]->(b:Person), (a)-[:KNOWS {since: 2021}]->(:Company), (a)-[:LIKES]->(b)""");

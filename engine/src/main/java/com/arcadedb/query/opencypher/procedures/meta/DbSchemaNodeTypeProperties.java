@@ -70,12 +70,20 @@ public class DbSchemaNodeTypeProperties extends MetaNodeTypeProperties {
   @Override
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     final List<Result> rows = new ArrayList<>();
+    // the label sets some node carries that got a row, and the ones whose only rows were declared properties no node holds
+    final java.util.Set<Object> answered = new java.util.HashSet<>();
+    final Map<Object, Result> unanswered = new java.util.LinkedHashMap<>();
     super.execute(new Object[] { Map.of("sample", -1L) }, inputRow, context).forEach(row -> {
       final long total = row.<Number>getProperty("totalObservations").longValue();
       final long observed = row.<Number>getProperty("propertyObservations").longValue();
       // a label set no node carries, or a declared property no node holds: nothing the data says
-      if (total == 0L || row.getProperty("propertyName") != null && observed == 0L)
+      if (total == 0L)
         return;
+      if (row.getProperty("propertyName") != null && observed == 0L) {
+        unanswered.putIfAbsent(row.getProperty("nodeType"), row);
+        return;
+      }
+      answered.add(row.getProperty("nodeType"));
       final ResultInternal result = new ResultInternal();
       result.setProperty("nodeType", row.getProperty("nodeType"));
       result.setProperty("nodeLabels", row.getProperty("nodeLabels"));
@@ -84,6 +92,19 @@ public class DbSchemaNodeTypeProperties extends MetaNodeTypeProperties {
       result.setProperty("mandatory", row.getProperty("propertyName") != null && observed == total);
       rows.add(result);
     });
+    // nodes that carry no property at all, in a type that declares one: the label set is still there, as a row with no property, as it is
+    // for the same nodes with no declaration
+    for (final Map.Entry<Object, Result> entry : unanswered.entrySet()) {
+      if (answered.contains(entry.getKey()))
+        continue;
+      final ResultInternal result = new ResultInternal();
+      result.setProperty("nodeType", entry.getValue().getProperty("nodeType"));
+      result.setProperty("nodeLabels", entry.getValue().getProperty("nodeLabels"));
+      result.setProperty("propertyName", null);
+      result.setProperty("propertyTypes", null);
+      result.setProperty("mandatory", false);
+      rows.add(result);
+    }
     // Neo4j lists the label sets in the order of their tokens, i.e. of the first use of their labels, not by name; a stable sort
     // by the creation order of the types keeps the rows of one label set, and their property order, together
     final MetaLabels labels = new MetaLabels(context.getDatabase());
