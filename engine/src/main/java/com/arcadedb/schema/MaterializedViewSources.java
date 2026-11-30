@@ -47,7 +47,7 @@ import java.util.Set;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-final class MaterializedViewSources {
+public final class MaterializedViewSources {
   private final List<String> typeNames;
   private final String       untrackable;
 
@@ -66,6 +66,17 @@ final class MaterializedViewSources {
     final Collector collector = new Collector();
     collector.collect(tree);
     return new MaterializedViewSources(List.copyOf(collector.typeNames), collector.untrackable);
+  }
+
+  /**
+   * The types {@code query} reads, or null when it also reads something no type name announces (see the class comment), so that
+   * the names are not the whole of what it reads.
+   *
+   * @throws CommandSQLParsingException if the query does not parse
+   */
+  public static List<String> everyTypeReadBy(final Database database, final String query) {
+    final MaterializedViewSources sources = of(database, query);
+    return sources.untrackable == null ? sources.typeNames : null;
   }
 
   /** The types the query reads, in the order the query first names them. Their subtypes are read too. */

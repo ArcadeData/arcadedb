@@ -23,6 +23,8 @@ import com.arcadedb.graph.olap.ContractionHierarchy;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -30,6 +32,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -52,6 +55,8 @@ public class FetchFromSchemaGraphAnalyticalViewsStep extends AbstractFetchFromSc
   /**
    * One row per view, ordered by name ignoring case: its definition, with the live figures (status, counts, memory) when it is
    * built. Shared with the Cypher procedure {@code db.analyticalView.list} (issue #11438), so both list the same figures.
+   * <p>
+   * The definition names only the types and the properties the user bound to the database may read.
    */
   public static void describeAll(final Database database, final Consumer<ResultInternal> sink) {
     final JSONObject extension = database.getSchema().getExtension(GraphAnalyticalViewPersistence.EXTENSION_KEY);
@@ -59,15 +64,25 @@ public class FetchFromSchemaGraphAnalyticalViewsStep extends AbstractFetchFromSc
       final List<String> names = new ArrayList<>(extension.keySet());
       Collections.sort(names, String::compareToIgnoreCase);
 
+      final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+      // null for a user who reads every type: every property name is listed
+      final Set<String> readableNames = SecurityHelper.canReadEveryType(database, user) ?
+          null :
+          SecurityHelper.readableNames(database, user);
+
       for (final String name : names) {
         final JSONObject gavDef = extension.getJSONObject(name);
         final ResultInternal r = new ResultInternal(database);
 
         r.setProperty("name", gavDef.getString("name"));
-        r.setProperty("vertexTypes", jsonArrayToList(gavDef.getJSONArray("vertexTypes", null)));
-        r.setProperty("edgeTypes", jsonArrayToList(gavDef.getJSONArray("edgeTypes", null)));
-        r.setProperty("propertyFilter", jsonArrayToList(gavDef.getJSONArray("propertyFilter", null)));
-        r.setProperty("edgePropertyFilter", jsonArrayToList(gavDef.getJSONArray("edgePropertyFilter", null)));
+        r.setProperty("vertexTypes",
+            SecurityHelper.readableTypeNames(database, user, jsonArrayToList(gavDef.getJSONArray("vertexTypes", null))));
+        r.setProperty("edgeTypes",
+            SecurityHelper.readableTypeNames(database, user, jsonArrayToList(gavDef.getJSONArray("edgeTypes", null))));
+        r.setProperty("propertyFilter",
+            retainNames(jsonArrayToList(gavDef.getJSONArray("propertyFilter", null)), readableNames));
+        r.setProperty("edgePropertyFilter",
+            retainNames(jsonArrayToList(gavDef.getJSONArray("edgePropertyFilter", null)), readableNames));
         r.setProperty("updateMode", gavDef.getString("updateMode", "OFF"));
         r.setProperty("compactionThreshold", gavDef.getInt("compactionThreshold", 10000));
 
@@ -114,6 +129,11 @@ public class FetchFromSchemaGraphAnalyticalViewsStep extends AbstractFetchFromSc
         sink.accept(r);
       }
     }
+  }
+
+  /** {@code list} without the names that are not in {@code retained}, or as it is when there is nothing to retain by. */
+  private static List<String> retainNames(final List<String> list, final Set<String> retained) {
+    return retained == null ? list : list.stream().filter(retained::contains).toList();
   }
 
   private static List<String> jsonArrayToList(final JSONArray array) {
