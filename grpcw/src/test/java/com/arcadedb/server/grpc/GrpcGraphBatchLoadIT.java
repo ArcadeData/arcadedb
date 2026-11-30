@@ -440,6 +440,25 @@ public class GrpcGraphBatchLoadIT extends BaseGrpcServerTest {
       }
     }
 
+    /** An edge batch size above the server-side cap is clamped, the load goes through and the caller is told. */
+    @Test
+    void warnsWhenTheRequestedBatchSizeIsClamped() throws Exception {
+      final CapturingLogger logger = CapturingLogger.install();
+      try {
+        // Above GraphBatch.Builder.MAX_BATCH_SIZE (5,000,000)
+        assertThat(load(GraphBatchOptions.newBuilder().setBatchSize(Integer.MAX_VALUE).build(), 2).getVerticesCreated())
+            .isEqualTo(2);
+
+        assertThat(logger.findWarning("requested batchSize"))
+            .as("a clamped buffer must be reported, not applied silently").isNotNull();
+        assertThat(logger.findWarning("requested batchSize").args)
+            .as("the log line must name both the requested and the effective value")
+            .contains(Integer.MAX_VALUE, 5_000_000);
+      } finally {
+        logger.uninstall();
+      }
+    }
+
     /** The counterpart: a buffer inside the cap is applied verbatim and must produce no warning. */
     @Test
     void doesNotWarnWhenTheRequestedVertexBatchSizeIsHonoured() throws Exception {
