@@ -476,6 +476,69 @@ class RaftGroupCommitterTest {
   }
 
   /**
+   * A leader measures an entry against its own limit and turns an oversized one away before appending it: a definite and
+   * final answer, surfaced as the size refusal itself whether the client hands it back as a failed reply or exceptionally.
+   */
+  @Test
+  void aSizeRefusalFromTheLeaderIsDefiniteOnBothReplyPaths() {
+    final StateMachineException refusal = sizeRefusal();
+
+    assertThatThrownBy(() -> submitAnswered(failedReply(refusal)))
+        .isInstanceOf(ReplicatedEntryTooLargeException.class)
+        .isNotInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("70000 bytes");
+
+    assertThatThrownBy(() -> submitAnswered(CompletableFuture.failedFuture(new CompletionException(refusal))))
+        .isInstanceOf(ReplicatedEntryTooLargeException.class)
+        .isNotInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("70000 bytes");
+  }
+
+  /**
+   * The size refusal answers one attempt. When the Ratis client sent the entry again after an attempt that may have reached a
+   * log, that first copy may commit, so the outcome stays unknown.
+   */
+  @Test
+  void aSizeRefusalOfAReSentEntryStaysAnUnknownOutcome() {
+    final StateMachineException refusal = sizeRefusal();
+
+    assertThatThrownBy(() -> submitAfterAnAmbiguousAttempt(failedReply(refusal)))
+        .isInstanceOf(ReplicationDispatchedTimeoutException.class)
+        .hasMessageContaining("outcome unknown");
+
+    assertThatThrownBy(() -> submitRefusedAfterAnAmbiguousAttempt(refusal))
+        .isInstanceOf(ReplicationDispatchedTimeoutException.class)
+        .hasMessageContaining("re-sent after an attempt that may have reached a log")
+        .hasMessageContaining("outcome unknown");
+  }
+
+  private static StateMachineException sizeRefusal() {
+    final ReplicatedEntryTooLargeException tooLarge = new ReplicatedEntryTooLargeException("Replicated entry size 70000 bytes");
+    return new StateMachineException(tooLarge.getMessage(), tooLarge, false);
+  }
+
+  /** The send future of an entry the leader answered with a failed reply carrying {@code refusal}. */
+  private static CompletableFuture<RaftClientReply> failedReply(final StateMachineException refusal) {
+    final RaftClientReply reply = mock(RaftClientReply.class);
+    when(reply.isSuccess()).thenReturn(false);
+    when(reply.getException()).thenReturn(refusal);
+    return CompletableFuture.completedFuture(reply);
+  }
+
+  /** Submits one entry whose only attempt is answered with {@code answer}. */
+  private static void submitAnswered(final CompletableFuture<RaftClientReply> answer) {
+    final RaftClient client = mock(RaftClient.class, RETURNS_DEEP_STUBS);
+    when(client.async().send(any(Message.class))).thenReturn(answer);
+
+    final RaftGroupCommitter committer = new RaftGroupCommitter(client, Quorum.MAJORITY, 2_000);
+    try {
+      committer.submitAndWait(new byte[] { 1, 2, 3 });
+    } finally {
+      committer.stop();
+    }
+  }
+
+  /**
    * Issue #11951: while a leadership transfer is pending, the leader refuses every write with
    * {@link LeaderSteppingDownException}, which Ratis raises before the entry is appended. The Ratis client hands it back as an
    * exceptional completion of the send future. On the one attempt the client made, nothing of the entry reached any log: a
@@ -521,6 +584,11 @@ class RaftGroupCommitterTest {
 
   /** Submits one entry whose only attempt is refused with {@code refusal}, after the client recorded an ambiguous one. */
   private static void submitRefusedAfterAnAmbiguousAttempt(final Throwable refusal) {
+    submitAfterAnAmbiguousAttempt(CompletableFuture.failedFuture(new CompletionException(refusal)));
+  }
+
+  /** Submits one entry whose only attempt is answered with {@code answer}, after the client recorded an ambiguous one. */
+  private static void submitAfterAnAmbiguousAttempt(final CompletableFuture<RaftClientReply> answer) {
     final RetryPolicy policy = RaftGroupCommitter.recordingResends(RetryPolicies.retryForeverNoSleep());
     final RaftClient client = mock(RaftClient.class, RETURNS_DEEP_STUBS);
     when(client.async().send(any(Message.class))).thenAnswer(invocation -> {
@@ -528,7 +596,7 @@ class RaftGroupCommitterTest {
       final Message message = invocation.getArgument(0);
       policy.handleAttemptFailure(new ClientRetryEvent(1, writeRequest(message), 1, new TimeoutIOException("request #1 timeout 10s"),
           Timestamp.currentTime()));
-      return CompletableFuture.failedFuture(new CompletionException(refusal));
+      return answer;
     });
 
     final RaftGroupCommitter committer = new RaftGroupCommitter(client, Quorum.MAJORITY, 2_000);
