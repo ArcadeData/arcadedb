@@ -863,6 +863,94 @@ class PeerAddressAllowlistFilterTest {
           .isEqualTo(2);
     }
 
+    @Test
+    void aReResolutionThatFailsDoesNotStayInProgress() {
+      final AtomicLong clock = new AtomicLong(0);
+      final FakeResolver dns = new FakeResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final AtomicBoolean failing = new AtomicBoolean();
+      final AtomicInteger resolutions = new AtomicInteger();
+      final PeerAddressAllowlistFilter.HostResolver resolver = host -> {
+        resolutions.incrementAndGet();
+        if (failing.get())
+          throw new IllegalStateException("resolver failure");
+        return dns.resolve(host);
+      };
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, resolver);
+      assertThat(resolutions.get()).isEqualTo(1);
+
+      failing.set(true);
+      clock.set(5_000); // past the miss floor
+      assertThat(f.isAllowed("10.0.0.2")).isFalse();
+      await().atMost(10, TimeUnit.SECONDS).until(() -> resolutions.get() == 2 && !f.isMissResolutionInProgress());
+      assertThat(f.getAllowedIps()).as("a failed re-resolution keeps the allowlist as it was").contains("10.0.0.1")
+          .doesNotContain("10.0.0.2");
+
+      // The failure recorded no resolution, so the next miss re-resolves straight away and admits the new address.
+      failing.set(false);
+      dns.table.put("peerA", List.of("10.0.0.1", "10.0.0.2"));
+      await().atMost(10, TimeUnit.SECONDS).until(() -> f.isAllowed("10.0.0.2"));
+      assertThat(resolutions.get()).isGreaterThanOrEqualTo(3);
+    }
+
+    @Test
+    void anInterruptedCallerIsDecidedAtOnceAndKeepsItsInterruptStatus() throws Exception {
+      final AtomicLong clock = new AtomicLong(0);
+      final StalledResolver dns = new StalledResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, dns);
+      final ExecutorService callers = Executors.newSingleThreadExecutor();
+      try {
+        dns.stall();
+        clock.set(5_000);
+
+        final Future<boolean[]> outcome = callers.submit(() -> {
+          Thread.currentThread().interrupt();
+          final boolean allowed = f.isAllowed("10.9.9.9");
+          return new boolean[] { allowed, Thread.interrupted() };
+        });
+        final boolean[] result = outcome.get(10, TimeUnit.SECONDS);
+        assertThat(result[0]).isFalse();
+        assertThat(result[1]).as("the caller's interrupt status is restored").isTrue();
+        await().atMost(10, TimeUnit.SECONDS).until(() -> dns.stalledLookups.get() >= 1);
+        assertThat(f.isMissResolutionInProgress()).as("the re-resolution goes on without the interrupted caller")
+            .isTrue();
+      } finally {
+        dns.resume();
+        callers.shutdownNow();
+      }
+    }
+
+    @Test
+    void aCallerArrivingAfterTheWaitEndedDoesNotWaitAgain() throws Exception {
+      final AtomicLong clock = new AtomicLong(0);
+      final StalledResolver dns = new StalledResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, dns);
+      final ExecutorService callers = Executors.newSingleThreadExecutor();
+      try {
+        dns.stall();
+        clock.set(5_000);
+
+        // The first caller waits out the bounded window of the re-resolution it started, which does not finish.
+        assertThat(decide(callers, f, "10.9.9.9")).isFalse();
+        assertThat(f.isMissResolutionInProgress()).isTrue();
+
+        // A later caller joins the same re-resolution, whose window is over, so it is decided without waiting.
+        final StallAwareStopwatch watch = StallAwareStopwatch.start();
+        assertThat(decide(callers, f, "10.9.9.8")).isFalse();
+        watch.assertGaveUpWithin(DECISION_BOUND_MS, "a caller that joins an expired window from one that waits for "
+            + "the lookups to answer");
+        assertThat(dns.stalledLookups.get()).as("the later caller started no re-resolution of its own").isEqualTo(1);
+      } finally {
+        dns.resume();
+        callers.shutdownNow();
+      }
+    }
+
     private static boolean decide(final ExecutorService callers, final PeerAddressAllowlistFilter f, final String ip)
         throws Exception {
       return awaitDecision(callers.submit(() -> f.isAllowed(ip)));
