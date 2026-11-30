@@ -19,13 +19,16 @@
 package com.arcadedb.query.opencypher.procedures.refactor;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeIdentitySet;
+import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LightEdge;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
@@ -36,7 +39,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -163,7 +166,7 @@ public class RefactorMergeNodes implements CypherProcedure {
     final MutableVertex survivorMutable = survivor.modify();
     // The loops the merge creates, recorded as rewireEdges makes them: only those merge with each other, the loops the
     // survivor already had stay as they are
-    final EdgeIdentitySet createdLoops = mergeRels ? new EdgeIdentitySet() : null;
+    final CreatedLoops createdLoops = mergeRels ? new CreatedLoops() : null;
 
     for (int i = 1; i < nodes.size(); i++) {
       // Same for the absorbed node, whose edge list rewireEdges below enumerates.
@@ -265,34 +268,96 @@ public class RefactorMergeNodes implements CypherProcedure {
       combined.add(value);
   }
 
-  private void rewireEdges(final Vertex absorbed, final MutableVertex survivor, final EdgeIdentitySet createdLoops,
+  private void rewireEdges(final Vertex absorbed, final MutableVertex survivor, final CreatedLoops createdLoops,
       final CommandContext context) {
     // Read through the query's lookup, which completes the edges with the incoming ones of the unidirectional types:
     // those are stored on their source only, and the delete of the absorbed node would otherwise drop them rather than
     // leave them rewired (issue #8629)
     // A self loop is met twice, from the outgoing and from the incoming side, and rewiring it rewrites its record: it is
-    // rewired once, both ends at a time, or the second copy points at the record the first one replaced
+    // rewired once, both ends at a time, or the second copy points at the record the first one replaced. The set tells
+    // two lightweight edges of the same triple apart (issue #13783): a plain set of RIDs held them as one, and the
+    // delete of the absorbed node dropped the twin that was not rewired
     final List<Edge> edgesToRewire = new ArrayList<>();
-    final Set<RID> seen = new HashSet<>();
+    final EdgeIdentitySet seen = new EdgeIdentitySet();
     for (final Iterator<Edge> it = IncomingEdgeLookup.getEdges(context, absorbed, Vertex.DIRECTION.BOTH); it.hasNext(); ) {
       final Edge edge = it.next();
       if (seen.add(edge.getIdentity()))
         edgesToRewire.add(edge);
     }
 
+    final RID absorbedRID = absorbed.getIdentity();
+    final RID survivorRID = survivor.getIdentity();
+    List<Edge> lightweight = null;
     for (final Edge edge : edgesToRewire) {
+      if (isLightweight(edge)) {
+        if (lightweight == null)
+          lightweight = new ArrayList<>();
+        lightweight.add(edge);
+        continue;
+      }
+
       final MutableEdge mutableEdge = edge.modify();
       // The endpoint written is the survivor, not a value computed from the edge read: no stale-read refusal (#8610)
       mutableEdge.clearBasedOnStaleRead();
-      if (mutableEdge.getOut().equals(absorbed.getIdentity()))
-        mutableEdge.set("@out", survivor.getIdentity());
-      if (mutableEdge.getIn().equals(absorbed.getIdentity()))
-        mutableEdge.set("@in", survivor.getIdentity());
+      if (mutableEdge.getOut().equals(absorbedRID))
+        mutableEdge.set("@out", survivorRID);
+      if (mutableEdge.getIn().equals(absorbedRID))
+        mutableEdge.set("@in", survivorRID);
       // A move replaces the edge record and gives this instance the new identity: that is the one the survivor lists
-      if (createdLoops != null && mutableEdge.getOut().equals(survivor.getIdentity()) && mutableEdge.getIn()
-          .equals(survivor.getIdentity()))
-        createdLoops.add(mutableEdge.getIdentity());
+      if (createdLoops != null && mutableEdge.getOut().equals(survivorRID) && mutableEdge.getIn().equals(survivorRID))
+        createdLoops.recordBacked.add(mutableEdge.getIdentity());
     }
+
+    if (lightweight != null)
+      rewireLightweightEdges(lightweight, absorbedRID, survivor, createdLoops, context);
+  }
+
+  /**
+   * A lightweight edge has no record to re-point (issue #13783): it is replaced by one of the same type between the new endpoints,
+   * created as any edge of its type is, so a unidirectional type is again stored on its source only. The old ones go first, last
+   * first: a lightweight edge is told apart from its twins by its number among them, and a delete renumbers the ones after it.
+   */
+  private static void rewireLightweightEdges(final List<Edge> edges, final RID absorbedRID, final MutableVertex survivor,
+      final CreatedLoops createdLoops, final CommandContext context) {
+    final RID survivorRID = survivor.getIdentity();
+    final int size = edges.size();
+    final String[] typeNames = new String[size];
+    final RID[] newOut = new RID[size];
+    final RID[] newIn = new RID[size];
+    for (int i = 0; i < size; i++) {
+      final Edge edge = edges.get(i);
+      typeNames[i] = edge.getTypeName();
+      newOut[i] = edge.getOut().equals(absorbedRID) ? survivorRID : edge.getOut();
+      newIn[i] = edge.getIn().equals(absorbedRID) ? survivorRID : edge.getIn();
+    }
+
+    for (int i = size - 1; i >= 0; i--)
+      edges.get(i).delete();
+
+    final Database database = context.getDatabase();
+    final GraphEngine graphEngine = ((DatabaseInternal) database).getGraphEngine();
+    for (int i = 0; i < size; i++) {
+      final Vertex from = newOut[i].equals(survivorRID) ? survivor : database.lookupByRID(newOut[i], false).asVertex();
+      // No listener is consulted for a lightweight edge, so no veto can answer null here
+      graphEngine.newEdgeReportingVeto(from, typeNames[i], newIn[i]);
+      if (createdLoops != null && newOut[i].equals(survivorRID) && newIn[i].equals(survivorRID))
+        createdLoops.lightweightByType.merge(typeNames[i], 1, Integer::sum);
+    }
+  }
+
+  /** A lightweight edge has no record: its identity has a negative position. */
+  private static boolean isLightweight(final Edge edge) {
+    return edge instanceof LightEdge || edge.getIdentity().getPosition() < 0;
+  }
+
+  /**
+   * The self-relationships the merge created, recorded by {@link #rewireEdges}: only those merge with each other. A record-backed
+   * one by its identity; a lightweight one by type alone, since a lightweight loop of the survivor carries the same triple and
+   * nothing else that could tell it apart from a loop the merge created (issue #13783).
+   */
+  private static final class CreatedLoops {
+    final EdgeIdentitySet      recordBacked      = new EdgeIdentitySet();
+    final Map<String, Integer> lightweightByType = new HashMap<>();
   }
 
   /**
@@ -302,7 +367,7 @@ public class RefactorMergeNodes implements CypherProcedure {
    * the survivor had before stay as they are, which is what APOC answers.
    */
   @SuppressWarnings("unchecked")
-  private void mergeParallelEdges(final MutableVertex survivor, final EdgeIdentitySet createdLoops, final String policy,
+  private void mergeParallelEdges(final MutableVertex survivor, final CreatedLoops createdLoops, final String policy,
       final CommandContext context) {
     // Read after every rewiring: the survivor's edge lists changed under the instance the loop above held
     final Vertex current = CypherVertexReload.latest(context.getDatabase(), survivor);
@@ -311,6 +376,7 @@ public class RefactorMergeNodes implements CypherProcedure {
     final Map<EdgeGroupKey, Object> groups = new LinkedHashMap<>();
     final EdgeIdentitySet seen = new EdgeIdentitySet();
     boolean anyGroupOfTwo = false;
+    Map<String, List<Edge>> lightweightLoops = null;
     for (final Iterator<Edge> it = IncomingEdgeLookup.getEdges(context, current, Vertex.DIRECTION.BOTH); it.hasNext(); ) {
       final Edge edge = it.next();
       // A self-relationship is met from both sides
@@ -318,7 +384,17 @@ public class RefactorMergeNodes implements CypherProcedure {
         continue;
       final boolean outgoing = self.equals(edge.getOut());
       final boolean loop = outgoing && self.equals(edge.getIn());
-      if (loop && !createdLoops.contains(edge.getIdentity()))
+      if (loop && isLightweight(edge)) {
+        // The lightweight loops of a type are all the same triple: as many as the merge created become one, whichever they are
+        final Integer created = createdLoops.lightweightByType.get(edge.getTypeName());
+        if (created != null && created > 1) {
+          if (lightweightLoops == null)
+            lightweightLoops = new LinkedHashMap<>();
+          lightweightLoops.computeIfAbsent(edge.getTypeName(), k -> new ArrayList<>()).add(edge);
+        }
+        continue;
+      }
+      if (loop && !createdLoops.recordBacked.contains(edge.getIdentity()))
         continue;
       final EdgeGroupKey key = loop ?
           new EdgeGroupKey(edge.getTypeName(), EdgeGroupKey.LOOP, null) :
@@ -340,6 +416,15 @@ public class RefactorMergeNodes implements CypherProcedure {
       for (final Object group : groups.values())
         if (group instanceof List<?>)
           collapse((List<Edge>) group, policy);
+
+    if (lightweightLoops != null)
+      for (final Map.Entry<String, List<Edge>> entry : lightweightLoops.entrySet()) {
+        final List<Edge> loops = entry.getValue();
+        final int toDelete = Math.min(createdLoops.lightweightByType.get(entry.getKey()), loops.size()) - 1;
+        // Last first, as in collapse()
+        for (int i = loops.size() - 1, deleted = 0; deleted < toDelete; i--, deleted++)
+          loops.get(i).delete();
+      }
   }
 
   /** What makes two relationships of the survivor the same one after the merge: type, direction and the node at the other end. */
