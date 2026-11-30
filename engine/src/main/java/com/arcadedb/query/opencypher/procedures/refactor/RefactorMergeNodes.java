@@ -24,19 +24,23 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.EdgeIdentitySet;
+import com.arcadedb.graph.EdgeLinkedList;
 import com.arcadedb.graph.GraphEngine;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.LightEdge;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.executor.CypherVertexReload;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.schema.EdgeType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -331,18 +335,38 @@ public class RefactorMergeNodes implements CypherProcedure {
       newIn[i] = edge.getIn().equals(absorbedRID) ? survivorRID : edge.getIn();
     }
 
-    for (int i = size - 1; i >= 0; i--)
-      edges.get(i).delete();
+    final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
+    // A before-delete listener can refuse the delete of a lightweight edge: creating the replacement anyway would leave the edge
+    // twice, so the merge is refused and its transaction rolled back
+    for (int i = size - 1; i >= 0; i--) {
+      final Edge edge = edges.get(i);
+      if (!database.deleteRecordReportingVeto(edge))
+        throw RecordVetoedException.ofDelete(edge.getIdentity());
+    }
 
-    final Database database = context.getDatabase();
-    final GraphEngine graphEngine = ((DatabaseInternal) database).getGraphEngine();
+    final GraphEngine graphEngine = database.getGraphEngine();
     for (int i = 0; i < size; i++) {
-      final Vertex from = newOut[i].equals(survivorRID) ? survivor : database.lookupByRID(newOut[i], false).asVertex();
-      // No listener is consulted for a lightweight edge, so no veto can answer null here
+      final Vertex from = newOut[i].equals(survivorRID) ?
+          CypherVertexReload.latest(database, survivor) :
+          database.lookupByRID(newOut[i], false).asVertex();
+      // On a UNIQUE type the creation refuses a second edge of the triple at once, before mergeParallelEdges could collapse the
+      // pair: with mergeRels the edge is the one already there, as a record-backed UNIQUE type ends up after the collapse
+      if (createdLoops != null && isAlreadyConnectedOnUniqueType(database, graphEngine, from, typeNames[i], newIn[i]))
+        continue;
+      // A create listener is not consulted for a lightweight edge, so no veto can answer null here
       graphEngine.newEdgeReportingVeto(from, typeNames[i], newIn[i]);
       if (createdLoops != null && newOut[i].equals(survivorRID) && newIn[i].equals(survivorRID))
         createdLoops.lightweightByType.merge(typeNames[i], 1, Integer::sum);
     }
+  }
+
+  /** The test the creation of a lightweight edge of a UNIQUE type makes ({@link GraphEngine#checkLightEdgeUniqueness}), as a boolean. */
+  private static boolean isAlreadyConnectedOnUniqueType(final DatabaseInternal database, final GraphEngine graphEngine,
+      final Vertex from, final String typeName, final RID to) {
+    if (!(database.getSchema().getType(typeName) instanceof EdgeType edgeType) || !edgeType.isUnique())
+      return false;
+    final EdgeLinkedList outEdges = graphEngine.getEdgeHeadChunk((VertexInternal) from, Vertex.DIRECTION.OUT);
+    return outEdges != null && outEdges.containsLightEdge(edgeType.getFirstBucketId(), to);
   }
 
   /** A lightweight edge has no record: its identity has a negative position. */

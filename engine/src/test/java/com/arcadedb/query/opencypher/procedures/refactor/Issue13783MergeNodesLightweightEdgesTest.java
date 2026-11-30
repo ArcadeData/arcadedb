@@ -20,6 +20,10 @@ package com.arcadedb.query.opencypher.procedures.refactor;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.event.BeforeRecordDeleteListener;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -29,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #13783: {@code apoc.refactor.mergeNodes} refused to merge a node that carried an edge of a LIGHTWEIGHT type ("Lightweight
@@ -70,7 +75,8 @@ class Issue13783MergeNodesLightweightEdgesTest {
   }
 
   private long count(final String match) {
-    return database.query("opencypher", match + " RETURN count(*) AS c").next().<Long>getProperty("c");
+    // the matched rows themselves, not a count(*) a fused operator could answer from the adjacency
+    return database.query("opencypher", match + " RETURN 1 AS one").stream().count();
   }
 
   private List<String> keys(final String match) {
@@ -206,6 +212,49 @@ class Issue13783MergeNodesLightweightEdgesTest {
     assertThat(count("MATCH (:C {id:2})-[r:LW]->(:P)")).isEqualTo(1L);
     assertThat(count("MATCH (:P)-[r:R]->(:C)")).isEqualTo(2L);
     assertThat(count("MATCH ()-[r]->()")).isEqualTo(5L);
+  }
+
+  @Test
+  void aUniqueLightweightTypeCollapsesWithMergeRelsAndStillRefusesTheDuplicateWithout() {
+    database.command("sql", "CREATE EDGE TYPE LU LIGHTWEIGHT UNIQUE");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:LU]->(c), (b)-[:LU]->(c), (c)-[:LU]->(b), (a)-[:LU]->(a), (b)-[:LU]->(b)");
+
+    merge("{properties:'discard', mergeRels:true}");
+
+    assertNoAbsorbedNodeLeft();
+    assertThat(count("MATCH (:P)-[r:LU]->(:C)")).isEqualTo(1L);
+    assertThat(count("MATCH (:C)-[r:LU]->(:P)")).isEqualTo(1L);
+    assertThat(count("MATCH (x:P)-[r:LU]->(y:P) WHERE x = y")).isEqualTo(1L);
+
+    run("MATCH (n) DETACH DELETE n");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:LU]->(c), (b)-[:LU]->(c)");
+
+    // without mergeRels the merge would hold the pair the type forbids, as a record-backed UNIQUE type refuses it too
+    assertThatThrownBy(() -> merge("{properties:'discard'}")).hasStackTraceContaining(DuplicatedKeyException.class.getSimpleName());
+    if (database.isTransactionActive())
+      database.rollback();
+    assertThat(keys("MATCH (x:P)")).containsExactly("a", "b");
+    assertThat(count("MATCH (:P)-[r:LU]->(:C)")).isEqualTo(2L);
+  }
+
+  @Test
+  void aVetoedDeleteOfALightweightEdgeRefusesTheMergeInsteadOfDoublingTheEdge() {
+    final BeforeRecordDeleteListener veto = record -> !(record instanceof Edge edge) || !"LW".equals(edge.getTypeName());
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (b)-[:LW]->(c)");
+
+    database.getEvents().registerListener(veto);
+    try {
+      assertThatThrownBy(() -> merge("{properties:'discard'}")).hasStackTraceContaining(RecordVetoedException.class.getSimpleName());
+      if (database.isTransactionActive())
+        database.rollback();
+    } finally {
+      database.getEvents().unregisterListener(veto);
+    }
+
+    // rolled back: nothing merged, the edge is where it was and is there once
+    assertThat(keys("MATCH (x:P)")).containsExactly("a", "b");
+    assertThat(keys("MATCH (x:P)-[:LW]->(:C)")).containsExactly("b");
+    assertThat(count("MATCH ()-[r:LW]->()")).isEqualTo(1L);
   }
 
   @Test
