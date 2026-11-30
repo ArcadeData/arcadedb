@@ -21,7 +21,6 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
@@ -32,6 +31,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -197,7 +197,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           if (index == null)
             // The planner picked an index that the schema no longer offers. Returning an empty result set
             // here would silently drop rows the query must return, so fail instead (as NodeIndexSeek does).
-            throw new CommandExecutionException(
+            throw new StaleIndexException(
                 "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query");
 
           seekKeys = resolveSeekKeys(seek.keyValues(),
