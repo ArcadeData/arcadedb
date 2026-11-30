@@ -18,6 +18,7 @@
  */
 package com.arcadedb.schema.trigger;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -27,12 +28,15 @@ import org.junit.jupiter.api.Timeout;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A JavaScript trigger keeps one script context for all its firings, whichever thread fires it. The record a firing sees
@@ -135,6 +139,91 @@ class ScriptTriggerSharedContextTest extends TestHelper {
       assertThat(executor.execute(database, document, null)).isTrue();
     } finally {
       executor.close();
+    }
+  }
+
+  @Test
+  void twoTriggersWritingToEachOtherBothReturn() throws Exception {
+    // Shortened from the default so the test does not spend five seconds waiting
+    database.getConfiguration().setValue(GlobalConfiguration.COMMIT_LOCK_TIMEOUT, 1_000L);
+    database.command("sql", "CREATE DOCUMENT TYPE Left");
+    database.command("sql", "CREATE DOCUMENT TYPE Right");
+    createMirrorTrigger("left_mirror", "Left", "Right");
+    createMirrorTrigger("right_mirror", "Right", "Left");
+
+    // Both scripts are running before either writes to the other type, so each one asks for a script that is busy
+    final CountDownLatch bothRunning = new CountDownLatch(2);
+    final ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> left = executor.submit(
+          () -> database.transaction(() -> database.newDocument("Left").set("barrier", bothRunning).save()));
+      final Future<?> right = executor.submit(
+          () -> database.transaction(() -> database.newDocument("Right").set("barrier", bothRunning).save()));
+
+      assertThat(failureOf(left) + failureOf(right)).contains("waiting for the script of trigger");
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void aWriteOutsideAnyScriptWaitsForABusyOneAsLongAsItTakes() throws Exception {
+    database.getConfiguration().setValue(GlobalConfiguration.COMMIT_LOCK_TIMEOUT, 200L);
+    database.command("sql", "CREATE DOCUMENT TYPE Held");
+    // Every record is refused, so there is nothing to commit and no commit lock to wait for
+    database.command("sql", """
+        CREATE TRIGGER held_guard BEFORE CREATE ON TYPE Held EXECUTE JAVASCRIPT '\
+        (function () {\
+        var release = record.get("release");\
+        if (release != null) {\
+        record.get("inside").countDown();\
+        release.await();\
+        }\
+        return false;\
+        })()'""");
+
+    final CountDownLatch inside = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> holder = executor.submit(() -> database.transaction(
+          () -> database.newDocument("Held").set("inside", inside).set("release", release).save()));
+      assertThat(inside.await(60, TimeUnit.SECONDS)).isTrue();
+
+      final Future<?> waiter = executor.submit(() -> database.transaction(() -> database.newDocument("Held").save()));
+      // Several times the commit lock timeout: still waiting, not failed
+      assertThatThrownBy(() -> waiter.get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+
+      release.countDown();
+      holder.get(60, TimeUnit.SECONDS);
+      waiter.get(60, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  /** A trigger that, for a record carrying a barrier, meets the other writer at it and then writes to the other type. */
+  private void createMirrorTrigger(final String name, final String type, final String otherType) {
+    database.command("sql", """
+        CREATE TRIGGER %s BEFORE CREATE ON TYPE %s EXECUTE JAVASCRIPT '\
+        (function () {\
+        var barrier = record.get("barrier");\
+        if (barrier == null) return true;\
+        barrier.countDown();\
+        barrier.await();\
+        database.newDocument("%s").save();\
+        return false;\
+        })()'""".formatted(name, type, otherType));
+  }
+
+  /** The message the write failed with, empty when it went through. Not returning at all fails the test. */
+  private static String failureOf(final Future<?> writer) throws InterruptedException, TimeoutException {
+    try {
+      writer.get(60, TimeUnit.SECONDS);
+      return "";
+    } catch (final ExecutionException e) {
+      return String.valueOf(e.getCause().getMessage());
     }
   }
 

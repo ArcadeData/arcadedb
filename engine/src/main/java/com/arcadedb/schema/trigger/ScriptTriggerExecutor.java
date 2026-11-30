@@ -18,9 +18,11 @@
  */
 package com.arcadedb.schema.trigger;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
@@ -33,6 +35,8 @@ import org.graalvm.polyglot.Value;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 
 /**
@@ -68,14 +72,17 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       "java.time.**",                                       //
       "java.math.**");
 
+  /** How many trigger scripts the current thread is running, one inside the other, whichever the triggers. */
+  private static final ThreadLocal<int[]> SCRIPT_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
+
   private final     String              triggerName;
   private final     String              script;
   /**
    * Serializes the runs of the script: the context is shared by every firing of the trigger, on any thread, so the
    * bindings of a run have to be set, used and removed before another run can touch them. Reentrant, because a script
-   * that writes a record of its own type fires the trigger again on the same thread.
+   * that writes a record of its own type fires the trigger again on the same thread. Taken through {@link #lockRun}.
    */
-  private final     Object              runLock    = new Object();
+  private final     ReentrantLock       runLock    = new ReentrantLock();
   /** Guards the build and the close of the context, never held while a script runs, so a close does not wait for it. */
   private final     Object              engineLock = new Object();
   private volatile  GraalPolyglotEngine scriptEngine;
@@ -148,7 +155,10 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
    * hold of {@link #runLock}.
    */
   private Value run(final Database database, final Map<String, Object> bindings) throws IOException {
-    synchronized (runLock) {
+    final int[] depth = SCRIPT_DEPTH.get();
+    lockRun(database, depth[0] > 0);
+    depth[0]++;
+    try {
       final GraalPolyglotEngine engine = engine(database);
       final Map<String, Value> displaced = engine.setAttributes(bindings);
       try {
@@ -162,6 +172,36 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
               e.getMessage());
         }
       }
+    } finally {
+      depth[0]--;
+      runLock.unlock();
+    }
+  }
+
+  /**
+   * Takes {@link #runLock}. A thread that is running no trigger script waits for as long as it takes. One that is already
+   * inside a script holds the lock of that one, which the holder of this lock may be waiting for in turn (two triggers
+   * writing to each other's types): it waits no longer than a commit waits for its locks
+   * ({@link GlobalConfiguration#COMMIT_LOCK_TIMEOUT}, 0 or less for no limit), then fails and lets go.
+   */
+  private void lockRun(final Database database, final boolean nested) {
+    // Free, or already held by this thread
+    if (runLock.tryLock())
+      return;
+
+    final long timeout = nested ? database.getConfiguration().getValueAsLong(GlobalConfiguration.COMMIT_LOCK_TIMEOUT) : 0;
+    if (timeout <= 0) {
+      runLock.lock();
+      return;
+    }
+
+    try {
+      if (!runLock.tryLock(timeout, TimeUnit.MILLISECONDS))
+        throw new LockTimeoutException(
+            "Timeout of " + timeout + "ms waiting for the script of trigger '" + triggerName + "', busy with another firing");
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new LockTimeoutException("Interrupted while waiting for the script of trigger '" + triggerName + "'", e);
     }
   }
 
