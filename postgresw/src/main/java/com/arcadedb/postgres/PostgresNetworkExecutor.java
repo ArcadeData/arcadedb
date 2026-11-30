@@ -41,6 +41,9 @@ import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.ObjectInUseException;
+import com.arcadedb.exception.QueryAdmissionException;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.exception.ValueOutOfRangeException;
@@ -848,7 +851,14 @@ public class PostgresNetworkExecutor extends Thread {
         else {
           // A catalog query whose filters are bound parameters is answered at Execute, but the columns are those of
           // the emulated catalog relation whatever the filter values are, so they can be named now (issue #8379)
-          portal.columns = describeCatalogColumns(portal.query);
+          try {
+            portal.columns = describeCatalogColumns(portal.query);
+          } catch (final Exception e) {
+            // Evaluating the catalog is a statement: one that is not admitted, or is stopped, is answered with the error
+            setExtendedProtocolError();
+            writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on describing query: " + e.getMessage(), e), sqlStateFor(e));
+            return;
+          }
         }
       }
 
@@ -1633,7 +1643,13 @@ public class PostgresNetworkExecutor extends Thread {
       } else {
         // A query about the emulated system catalog, which every client sends and which ArcadeDB's own SQL
         // engine has no tables for (issue #6412).
-        catalogAnswer = handleCatalogQuery(query.query);
+        // The catalog is evaluated here rather than by the engine, so a statement it may answer takes its admission slot and
+        // is listed before it is looked at, and keeps both when the engine runs it after all
+        if (PostgresCatalog.mightBeEvaluated(query.query)) {
+          admission = QueryAdmissionGate.getInstance().admit();
+          statement = startStatement(query.language, query.query);
+          catalogAnswer = answerCatalogQuery(query.query, NO_PARAMETERS);
+        }
         if (catalogAnswer != null) {
           resultSet = new IteratorResultSet(catalogAnswer.rows().iterator());
         } else {
@@ -1649,8 +1665,10 @@ public class PostgresNetworkExecutor extends Thread {
             resultSet = new IteratorResultSet(Collections.emptyIterator());
           } else {
             beginSimpleQueryBlock();
-            admission = QueryAdmissionGate.getInstance().admit();
-            statement = startStatement(query.language, query.query);
+            if (statement == null) {
+              admission = QueryAdmissionGate.getInstance().admit();
+              statement = startStatement(query.language, query.query);
+            }
             resultSet = database.command(query.language, toEngineText(query.language, query.query), server.getConfiguration());
           }
         }
@@ -1854,9 +1872,28 @@ public class PostgresNetworkExecutor extends Thread {
    * @return the answer, or null when the query is not about the catalog at all and must be executed normally
    */
   private CatalogAnswer handleCatalogQuery(final String query, final Object... parameters) {
-    if (!PostgresCatalog.mightBeAnswered(query))
+    if (!PostgresCatalog.mightBeEvaluated(query))
       return null;
 
+    // The Describe or Execute of a portal that runs as a statement: it already holds a slot, is listed and is timed
+    if (runningStatement != null)
+      return answerCatalogQuery(query, parameters);
+
+    // A Parse, the Describe of a prepared statement or the Execute of an answer given at Parse run no statement of their own,
+    // yet the catalog is evaluated here: it takes an admission slot (issue #9518), is listed and stopped like a statement
+    // (issue #9689) and runs under the statement timeout (issue #9329) for as long as that takes
+    final long callerTimeout = CommandTimeoutOverride.get();
+    publishStatementTimeout();
+    try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit();
+        final RunningStatement ignoredStatement = startStatement(PostgresQueryLanguages.SQL, query)) {
+      return answerCatalogQuery(query, parameters);
+    } finally {
+      CommandTimeoutOverride.set(callerTimeout);
+    }
+  }
+
+  /** {@link #handleCatalogQuery} for a caller that already runs the query as a statement and knows it may be answered. */
+  private CatalogAnswer answerCatalogQuery(final String query, final Object[] parameters) {
     if (DEBUG)
       LogManager.instance().log(this, Level.INFO, "PSQL: handling catalog query: %s (thread=%s)", query,
           Thread.currentThread().getId());
@@ -2442,6 +2479,9 @@ public class PostgresNetworkExecutor extends Thread {
       Arrays.fill(probe, "");
       try {
         answer = handleCatalogQuery(query, probe);
+      } catch (final QueryAdmissionException | TimeoutException | QueryTerminatedException e) {
+        // not a shape whose columns cannot be named: the statement was not admitted or was stopped, which the client is told
+        throw e;
       } catch (final RuntimeException e) {
         if (DEBUG)
           LogManager.instance().log(this, Level.INFO, "PSQL: cannot name the columns of catalog query '%s': %s", query, e.getMessage());

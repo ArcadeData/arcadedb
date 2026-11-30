@@ -72,7 +72,10 @@ final class PostgresCatalogJoin {
     Object evaluate(PostgresCatalogExpression expression, Map<String, Object>[] bound, boolean[] nulled);
   }
 
-  /** Charges the work a statement spends, and stops it when it has spent what it may. */
+  /**
+   * Charges the work a statement spends, and stops it when it has spent what it may, or when it was cancelled or has run longer
+   * than it may: a charge of nothing asks only the latter.
+   */
   interface Budget {
     void charge(int units);
   }

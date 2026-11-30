@@ -96,7 +96,7 @@ final class PostgresCatalogRowSets {
           final Set<PostgresCatalogRowKey> seen = new HashSet<>();
           final List<List<Object>> distinct = new ArrayList<>(combined.size() + right.size());
           for (final List<Object> row : combined)
-            if (seen.add(PostgresCatalogRowKey.of(row)))
+            if (seen.add(keyOf(row, budget)))
               distinct.add(row);
           combined = distinct;
           owned = true;
@@ -104,7 +104,7 @@ final class PostgresCatalogRowSets {
         } else
           budget.charge(right.size());
         for (final List<Object> row : right)
-          if (keys.add(PostgresCatalogRowKey.of(row)))
+          if (keys.add(keyOf(row, budget)))
             combined.add(row);
       }
     }
@@ -116,21 +116,34 @@ final class PostgresCatalogRowSets {
   }
 
   /**
+   * The key of a row, which reads every value of it, however large: the rows are charged by their number beforehand, so a charge
+   * of nothing for each of them lets the budget stop a statement that was cancelled or ran out of time.
+   */
+  private static PostgresCatalogRowKey keyOf(final List<Object> row, final PostgresCatalogJoin.Budget budget) {
+    budget.charge(0);
+    return PostgresCatalogRowKey.of(row);
+  }
+
+  /**
    * The value of an aggregate over the values a group of rows gave it, NULLs already dropped (array_agg keeps
    * them) and DISTINCT already applied: the same answer PostgreSQL gives over the same values, NULL over none.
    *
    * @param separators string_agg's delimiter of each value's row, null for every other aggregate
+   * @param budget     the work budget of the statement, charged nothing for each value read whole, as {@link #keyOf} does
    */
-  static Object aggregateOf(final String name, final List<Object> values, final List<Object> separators) {
+  static Object aggregateOf(final String name, final List<Object> values, final List<Object> separators,
+      final PostgresCatalogJoin.Budget budget) {
     return switch (name) {
       case "count" -> (long) values.size();
       case "sum", "avg" -> sum(name, values);
       case "min", "max" -> {
         Object extreme = null;
-        for (final Object value : values)
+        for (final Object value : values) {
+          budget.charge(0);
           if (extreme == null || ("min".equals(name) ? compareValues(value, extreme) < 0 :
               compareValues(value, extreme) > 0))
             extreme = value;
+        }
         yield extreme;
       }
       case "bool_and", "every", "bool_or" -> {
@@ -147,6 +160,7 @@ final class PostgresCatalogRowSets {
           yield null;
         final StringBuilder buffer = new StringBuilder();
         for (int i = 0; i < values.size(); i++) {
+          budget.charge(0);
           if (i > 0 && separators.get(i) != null)
             buffer.append(PostgresCatalogExpression.asString(separators.get(i)));
           buffer.append(PostgresCatalogExpression.asString(values.get(i)));
@@ -190,12 +204,12 @@ final class PostgresCatalogRowSets {
 
     final Map<PostgresCatalogRowKey, Integer> inRight = new HashMap<>();
     for (final List<Object> row : right)
-      inRight.merge(PostgresCatalogRowKey.of(row), 1, Integer::sum);
+      inRight.merge(keyOf(row, budget), 1, Integer::sum);
 
     final Set<PostgresCatalogRowKey> emitted = new HashSet<>();
     final boolean intersect = "INTERSECT".equals(operator);
     for (final List<Object> row : left) {
-      final PostgresCatalogRowKey key = PostgresCatalogRowKey.of(row);
+      final PostgresCatalogRowKey key = keyOf(row, budget);
       final int count = inRight.getOrDefault(key, 0);
       if (all) {
         // The ALL forms are bag operations: each row of the right side matches one row of the left at most.

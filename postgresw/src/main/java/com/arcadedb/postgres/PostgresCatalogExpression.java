@@ -168,14 +168,25 @@ abstract class PostgresCatalogExpression {
 
     /**
      * Charges the statement this resolver evaluates a row of for the expression about to be evaluated against that row, see
-     * {@link PostgresCatalogExpression#evaluateCharged}. A resolver that belongs to no statement has no budget to charge.
+     * {@link PostgresCatalogExpression#evaluateCharged}, or for the values a node of it read from an array, each as much as
+     * a node of a list written out. A resolver that belongs to no statement has no budget to charge.
      *
-     * @param nodes the size of the expression, see {@link PostgresCatalogExpression#nodes}
+     * @param nodes the size of the expression, see {@link PostgresCatalogExpression#nodes}, or the values read
      *
      * @throws BudgetExceeded when the statement has spent what it may
      */
     default void evaluating(final int nodes) {
       // a resolver that belongs to no statement has no budget to charge
+    }
+
+    /**
+     * Called by a loop over the values of one evaluation, which may be long: fails the statement the resolver evaluates a row of
+     * once it was cancelled or has run longer than it may. A resolver that belongs to no statement is never stopped.
+     *
+     * @param iteration the counter of the loop, advancing by one: not every call checks
+     */
+    default void checkStopped(final int iteration) {
+      // a resolver that belongs to no statement has nothing that stops it
     }
   }
 
@@ -444,7 +455,9 @@ abstract class PostgresCatalogExpression {
         return list.isEmpty() ? negated : null;
 
       boolean sawNull = false;
+      int read = 0;
       for (final Object candidate : list) {
+        resolver.checkStopped(read++);
         if (candidate == null)
           sawNull = true;
         else if (Boolean.TRUE.equals(Binary.compare("=", value, candidate)))
@@ -1281,7 +1294,9 @@ abstract class PostgresCatalogExpression {
         return null;
 
       boolean found = false;
+      int read = 0;
       for (final PostgresCatalogExpression candidate : candidates) {
+        resolver.checkStopped(read++);
         final Object other = candidate.evaluate(resolver);
         if (other == UNKNOWN)
           return UNKNOWN;
@@ -1337,16 +1352,27 @@ abstract class PostgresCatalogExpression {
         return UNKNOWN;
 
       boolean sawNull = false;
+      Object answer = null;
+      int read = 0;
       for (final Object element : list) {
+        resolver.checkStopped(read++);
         final Object result = Binary.compare(operator, value, element);
-        if (result == UNKNOWN)
-          return UNKNOWN;
+        if (result == UNKNOWN) {
+          answer = UNKNOWN;
+          break;
+        }
         if (result == null)
           sawNull = true;
-        else if (isTrue(result) != all)
+        else if (isTrue(result) != all) {
           // the element that decides it: a match for ANY, a miss for ALL
-          return !all;
+          answer = !all;
+          break;
+        }
       }
+      // the elements read are work of the statement: an array is no node of the expression, so nothing charged them yet
+      resolver.evaluating(read);
+      if (answer != null)
+        return answer;
       return sawNull ? null : all;
     }
   }
