@@ -24,6 +24,7 @@ import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -255,6 +256,50 @@ class Issue13783MergeNodesLightweightEdgesTest {
     assertThat(keys("MATCH (x:P)")).containsExactly("a", "b");
     assertThat(keys("MATCH (x:P)-[:LW]->(:C)")).containsExactly("b");
     assertThat(count("MATCH ()-[r:LW]->()")).isEqualTo(1L);
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  void aLightweightEdgeOfARegularTypeStaysLightweight() {
+    // Vertex.newLightEdge still creates a lightweight edge of a type that does not declare LIGHTWEIGHT
+    database.command("sql", "CREATE EDGE TYPE R");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C)");
+    database.transaction(() -> {
+      final Vertex b = database.query("opencypher", "MATCH (x:P {k:'b'}) RETURN x").next().<Vertex>getProperty("x");
+      final Vertex c = database.query("opencypher", "MATCH (x:C) RETURN x").next().<Vertex>getProperty("x");
+      b.newLightEdge("R", c);
+      b.newLightEdge("R", b);
+      b.newLightEdge("R", b);
+    });
+
+    merge("{properties:'discard', mergeRels:true}");
+
+    assertNoAbsorbedNodeLeft();
+    assertThat(count("MATCH (:P)-[r:R]->(:C)")).isEqualTo(1L);
+    // the two loops of the absorbed node are the loops the merge created: they become one
+    assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isEqualTo(1L);
+    // still lightweight: no record was created for any of them
+    assertThat(database.countType("R", true)).isZero();
+  }
+
+  @Test
+  void aVetoedDeleteOfAParallelRelationshipRefusesTheMerge() {
+    database.command("sql", "CREATE EDGE TYPE R");
+    final BeforeRecordDeleteListener veto = record -> !(record instanceof Edge edge) || !"R".equals(edge.getTypeName());
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:R]->(c), (b)-[:R]->(c)");
+
+    database.getEvents().registerListener(veto);
+    try {
+      assertThatThrownBy(() -> merge("{properties:'discard', mergeRels:true}")).hasStackTraceContaining(
+          RecordVetoedException.class.getSimpleName());
+      if (database.isTransactionActive())
+        database.rollback();
+    } finally {
+      database.getEvents().unregisterListener(veto);
+    }
+
+    assertThat(keys("MATCH (x:P)")).containsExactly("a", "b");
+    assertThat(count("MATCH (:P)-[r:R]->(:C)")).isEqualTo(2L);
   }
 
   @Test

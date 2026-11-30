@@ -318,7 +318,7 @@ public class RefactorMergeNodes implements CypherProcedure {
 
   /**
    * A lightweight edge has no record to re-point (issue #13783): it is replaced by one of the same type between the new endpoints,
-   * created as any edge of its type is, so a unidirectional type is again stored on its source only. The old ones go first, last
+   * wired as the type says, so a unidirectional type is again stored on its source only. The old ones go first, last
    * first: a lightweight edge is told apart from its twins by its number among them, and a delete renumbers the ones after it.
    */
   private static void rewireLightweightEdges(final List<Edge> edges, final RID absorbedRID, final MutableVertex survivor,
@@ -338,11 +338,8 @@ public class RefactorMergeNodes implements CypherProcedure {
     final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
     // A before-delete listener can refuse the delete of a lightweight edge: creating the replacement anyway would leave the edge
     // twice, so the merge is refused and its transaction rolled back
-    for (int i = size - 1; i >= 0; i--) {
-      final Edge edge = edges.get(i);
-      if (!database.deleteRecordReportingVeto(edge))
-        throw RecordVetoedException.ofDelete(edge.getIdentity());
-    }
+    for (int i = size - 1; i >= 0; i--)
+      deleteOrRefuse(database, edges.get(i));
 
     final GraphEngine graphEngine = database.getGraphEngine();
     for (int i = 0; i < size; i++) {
@@ -353,8 +350,10 @@ public class RefactorMergeNodes implements CypherProcedure {
       // pair: with mergeRels the edge is the one already there, as a record-backed UNIQUE type ends up after the collapse
       if (createdLoops != null && isAlreadyConnectedOnUniqueType(database, graphEngine, from, typeNames[i], newIn[i]))
         continue;
-      // A create listener is not consulted for a lightweight edge, so no veto can answer null here
-      graphEngine.newEdgeReportingVeto(from, typeNames[i], newIn[i]);
+      // Created lightweight whatever the type declares: a lightweight edge of a type that is not LIGHTWEIGHT (the deprecated
+      // Vertex.newLightEdge) stays one rather than turning into a record a create listener could refuse. No listener is
+      // consulted for a lightweight edge, so nothing can refuse it
+      graphEngine.newLightEdge((VertexInternal) from, typeNames[i], newIn[i]);
       if (createdLoops != null && newOut[i].equals(survivorRID) && newIn[i].equals(survivorRID))
         createdLoops.lightweightByType.merge(typeNames[i], 1, Integer::sum);
     }
@@ -439,7 +438,7 @@ public class RefactorMergeNodes implements CypherProcedure {
     if (anyGroupOfTwo)
       for (final Object group : groups.values())
         if (group instanceof List<?>)
-          collapse((List<Edge>) group, policy);
+          collapse((List<Edge>) group, policy, (DatabaseInternal) context.getDatabase());
 
     if (lightweightLoops != null)
       for (final Map.Entry<String, List<Edge>> entry : lightweightLoops.entrySet()) {
@@ -447,8 +446,17 @@ public class RefactorMergeNodes implements CypherProcedure {
         final int toDelete = Math.min(createdLoops.lightweightByType.get(entry.getKey()), loops.size()) - 1;
         // Last first, as in collapse()
         for (int i = loops.size() - 1, deleted = 0; deleted < toDelete; i--, deleted++)
-          loops.get(i).delete();
+          deleteOrRefuse((DatabaseInternal) context.getDatabase(), loops.get(i));
       }
+  }
+
+  /**
+   * Deletes {@code edge}, or refuses the merge when a before-delete listener vetoes it: the void {@link Edge#delete()} would drop the
+   * veto, and the merge would report the relationships merged while one it had to remove is still there.
+   */
+  private static void deleteOrRefuse(final DatabaseInternal database, final Edge edge) {
+    if (!database.deleteRecordReportingVeto(edge))
+      throw RecordVetoedException.ofDelete(edge.getIdentity());
   }
 
   /** What makes two relationships of the survivor the same one after the merge: type, direction and the node at the other end. */
@@ -459,7 +467,7 @@ public class RefactorMergeNodes implements CypherProcedure {
   }
 
   /** Keeps one edge of {@code group}, with the properties of all of them resolved by {@code policy}, and deletes the others. */
-  private void collapse(final List<Edge> group, final String policy) {
+  private void collapse(final List<Edge> group, final String policy, final DatabaseInternal database) {
     // The edge that stays carries the properties of the others, and a lightweight edge (no record, a negative position) holds
     // none: a record-backed edge leads when the group has one
     int head = 0;
@@ -482,7 +490,7 @@ public class RefactorMergeNodes implements CypherProcedure {
     // Last first: a lightweight edge is told apart from its twins by its number among them, and a delete renumbers the ones after it
     for (int i = group.size() - 1; i >= 0; i--)
       if (i != head)
-        group.get(i).delete();
+        deleteOrRefuse(database, group.get(i));
   }
 
   private Stream<Result> createResultStream(final Vertex node) {
