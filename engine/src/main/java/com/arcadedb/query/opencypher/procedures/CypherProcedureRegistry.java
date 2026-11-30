@@ -106,9 +106,13 @@ import com.arcadedb.query.opencypher.procedures.algo.AlgoWCC;
 import com.arcadedb.query.opencypher.procedures.create.CreateVNodeProcedure;
 import com.arcadedb.query.opencypher.procedures.create.CreateVRelationshipProcedure;
 import com.arcadedb.query.opencypher.procedures.control.DoWhen;
+import com.arcadedb.query.opencypher.procedures.cypher.CypherDoIt;
+import com.arcadedb.query.opencypher.procedures.cypher.CypherRun;
+import com.arcadedb.query.opencypher.procedures.cypher.CypherRunWrite;
 import com.arcadedb.query.opencypher.procedures.dbms.DbmsClientConfig;
 import com.arcadedb.query.opencypher.procedures.dbms.DbmsComponents;
 import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
+import com.arcadedb.query.opencypher.procedures.periodic.PeriodicIterate;
 import com.arcadedb.query.opencypher.procedures.merge.MergeNode;
 import com.arcadedb.query.opencypher.procedures.merge.MergeRelationship;
 import com.arcadedb.query.opencypher.procedures.meta.MetaGraph;
@@ -444,6 +448,10 @@ public final class CypherProcedureRegistry {
 
   private static void registerControlProcedures() {
     register(new DoWhen());
+    register(new CypherRun());
+    register(new CypherDoIt());
+    register(new CypherRunWrite());
+    register(new PeriodicIterate());
   }
 
   private static void registerRefactorProcedures() {
