@@ -19,9 +19,11 @@
 package com.arcadedb.bolt;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.utility.FailPoints;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.neo4j.driver.AuthTokens;
 import org.neo4j.driver.Config;
@@ -142,6 +144,26 @@ public class Bolt12662FirstWriteRetryIT extends BaseBoltServerTest {
   }
 
   /** A retry does not start after the deadline BEGIN's tx_timeout set: the refusal goes to the client instead of a success the COMMIT would contradict. */
+  /** A fresh transaction would drop the snapshot the earlier reads of a REPEATABLE_READ transaction saw, so the refusal goes to the client. */
+  @Test
+  void aFirstWriteIsNotRunAgainUnderRepeatableRead() {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    final Database.TRANSACTION_ISOLATION_LEVEL previous = database.getTransactionIsolationLevel();
+    database.setTransactionIsolationLevel(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try (final Driver driver = getDriver(); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
+      try (final Transaction tx = session.beginTransaction()) {
+        final AtomicInteger refused = refuseRecordCreations(1);
+        assertThatThrownBy(() -> tx.run("CREATE (n:Row {id: 1})").consume()).isInstanceOf(TransientException.class);
+        assertThat(refused.get()).isEqualTo(1);
+      }
+      FailPoints.disarmAll();
+      assertThat(session.run("MATCH (n:Row) RETURN count(n) AS c").single().get("c").asLong()).isEqualTo(0L);
+    } finally {
+      database.setTransactionIsolationLevel(previous);
+    }
+  }
+
+  @Tag("slow")
   @Test
   void aRefusedStatementIsNotRunAgainAfterTheTransactionDeadline() {
     try (final Driver driver = getDriver(); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
