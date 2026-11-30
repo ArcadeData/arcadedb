@@ -173,6 +173,16 @@ class OpenCypherVectorFunctionsComprehensiveTest {
   }
 
   @Test
+  void vectorSimilarityEuclideanIsOneOverOnePlusSquaredDistance() {
+    // Regression for #13450: Neo4j defines the score as 1 / (1 + d^2), so [0,0] vs [3,4] is 1/26, not 1/6
+    final ResultSet result = database.command("opencypher",
+        "RETURN vector.similarity.euclidean([0.0, 0.0], [3.0, 4.0]) AS result");
+    assertThat(result.hasNext()).isTrue();
+    final Double similarity = (Double) result.next().getProperty("result");
+    assertThat(similarity).isCloseTo(1.0 / 26.0, within(1e-9));
+  }
+
+  @Test
   void vectorSimilarityEuclideanWithVectorType() {
     final ResultSet result = database.command("opencypher",
         "RETURN vector.similarity.euclidean(vector([1.0, 4.0, 2.0], 3, FLOAT32), vector([3.0, -2.0, 1.0], 3, FLOAT32)) AS result");

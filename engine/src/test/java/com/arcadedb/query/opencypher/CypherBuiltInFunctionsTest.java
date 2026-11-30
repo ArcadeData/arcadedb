@@ -1517,8 +1517,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final var factory = new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance());
     final var fn = factory.getFunctionExecutor("vector.similarity.euclidean");
     final double sim = (Double) fn.execute(new Object[] { List.of(0.0, 0.0), List.of(3.0, 4.0) }, null);
-    // Distance = 5.0, similarity = 1/(1+5) = 1/6 ≈ 0.1667
-    assertThat(sim).isCloseTo(1.0 / 6.0, within(0.001));
+    // Distance = 5.0, Neo4j similarity = 1/(1+d^2) = 1/26 (#13450)
+    assertThat(sim).isCloseTo(1.0 / 26.0, within(1e-9));
   }
 
   // ===================== POINT.WITHINBBOX FUNCTION TESTS =====================
