@@ -419,7 +419,7 @@ public class DatabaseChecker {
         addWarning("one or more of the records given did not resolve to a RID and were not checked");
 
       if (compress)
-        // COMPRESS is not scoped and cannot be: it works on buckets, not records. Legal and meaningful ("check
+        // COMPRESS cannot be narrowed to a RECORD: it works on buckets, not records. Legal and meaningful ("check
         // this record, then compress the database"), so it is not refused - but naming a record sets an
         // expectation of a bounded run, and this is the one clause that breaks it. Say so rather than surprise.
         addWarning(
@@ -1188,8 +1188,8 @@ public class DatabaseChecker {
   }
 
   /**
-   * Compresses the pages of every bucket, committing a batch of pages at a time, outside the caller's transaction (issue #11781):
-   * it used to roll that transaction back.
+   * Compresses the pages of every bucket in the {@link #setTypes}/{@link #setBuckets} scope, committing a batch of pages at a time,
+   * outside the caller's transaction (issue #11781): it used to roll that transaction back.
    */
   public void compress() {
     OutsideCallerTransaction.execute(database, "CompressDatabase", true, () -> {
@@ -1198,10 +1198,35 @@ public class DatabaseChecker {
     });
   }
 
+  /**
+   * The buckets {@code COMPRESS} rewrites (it used to rewrite all of them, whatever the scope). {@code TYPE} covers every bucket
+   * holding the storage of a named type: its own, the external-property ones and, for a vertex type, the edge-list and super-node
+   * stripe ones. {@code BUCKET} covers the named buckets only. Both together intersect, as in the bucket check.
+   */
+  private List<LocalBucket> bucketsToCompress() {
+    final Schema schema = database.getSchema();
+    final List<LocalBucket> result = new ArrayList<>();
+    for (final Bucket bucket : schema.getBuckets()) {
+      if (buckets != null && !buckets.isEmpty() && !buckets.contains(bucket.getName()))
+        continue;
+
+      if (types != null && !types.isEmpty()) {
+        final DocumentType type = schema.getInvolvedTypeByBucketId(bucket.getFileId());
+        if (type == null || !types.contains(type.getName()))
+          continue;
+      }
+
+      result.add((LocalBucket) bucket);
+    }
+    return result;
+  }
+
   private void compressOutsideAnyTransaction() {
+    final List<LocalBucket> bucketsToCompress = bucketsToCompress();
+
     long totalPagesToCompress = 0;
-    for (final Bucket b : database.getSchema().getBuckets())
-      totalPagesToCompress += ((LocalBucket) b).getTotalPages();
+    for (final LocalBucket bucket : bucketsToCompress)
+      totalPagesToCompress += bucket.getTotalPages();
     stepBegin("Compressing buckets", totalPagesToCompress);
 
     // Issue #6128 (4): the hardcoded 10 made COMPRESS unusable on a replicated database. Every commit is a Raft
@@ -1216,9 +1241,7 @@ public class DatabaseChecker {
     final int pageTxBatch = budget > 0 ? budget : 10;
     int pageBatch = 0;
 
-    for (final Bucket b : database.getSchema().getBuckets()) {
-      final LocalBucket bucket = (LocalBucket) b;
-
+    for (final LocalBucket bucket : bucketsToCompress) {
       database.begin();
 
       final int pages = bucket.getTotalPages();
