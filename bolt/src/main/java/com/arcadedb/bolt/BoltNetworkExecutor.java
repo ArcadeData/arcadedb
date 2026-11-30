@@ -1041,9 +1041,6 @@ public class BoltNetworkExecutor extends Thread {
           statement;
       stream.writeOperation = typedStatement == null || !typedStatement.isReadOnly();
       stream.schemaOperation = typedStatement instanceof CypherDDLStatement;
-      // The engine runs a write to its end inside RUN and holds the rows it answers. A conditional statement counts as a write
-      // when any branch writes, but may run a read whose rows are produced as they are pulled
-      stream.materialized = typedStatement != null && !typedStatement.isReadOnly() && !(typedStatement instanceof ConditionalStatement);
 
       // A write in READ access mode is refused before it runs, as Neo4j refuses it (issue #11392): session.executeRead used
       // to write. An EXPLAIN executes nothing, so it is not a write whatever it explains
@@ -1090,6 +1087,12 @@ public class BoltNetworkExecutor extends Thread {
       } else {
         stream.resultSet = database.query("opencypher", query, params);
       }
+
+      // The engine runs a write to its end inside RUN and holds the rows it answers. A conditional statement counts as a write
+      // when any branch writes: whether the branch it picked did write is told by the statistics of its result, which the
+      // engine attaches to a write that ran and to no read
+      stream.materialized = typedStatement != null && !typedStatement.isReadOnly()
+          && (!(typedStatement instanceof ConditionalStatement) || stream.resultSet.getStatistics().isPresent());
 
       // Capture the plan from the engine. EXPLAIN returns ExplainResultSet (one synthetic row
       // exposing getExecutionPlan()); PROFILE returns InternalResultSet with setPlan() set.
@@ -1168,9 +1171,12 @@ public class BoltNetworkExecutor extends Thread {
           binding.close();
       } finally {
         // Any other way out of the try block that did not register the stream (an Error that ends the connection among them): the
-        // entry of the list of running statements, the result set and the admission slot go back before the exception travels on
+        // entry of the list of running statements, the result set and the admission slot go back before the exception travels on.
+        // A registered stream stays with the connection, but the slot of this RUN never outlives it: closing it again is harmless
         if (!streamRegistered)
           closeFailedRun(stream, admission);
+        else if (admission != null)
+          admission.close();
       }
     }
   }

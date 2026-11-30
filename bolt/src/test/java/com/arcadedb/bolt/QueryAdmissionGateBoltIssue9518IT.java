@@ -271,6 +271,27 @@ public class QueryAdmissionGateBoltIssue9518IT extends BaseBoltServerTest {
     assertThat(gate.getRunning()).isZero();
   }
 
+  /** A conditional statement whose chosen branch wrote ran to its end at RUN, as any write: its rows need no slot. */
+  @Test
+  void theRowsOfAConditionalStatementThatWroteArePulledWithoutASlot() throws Exception {
+    GlobalConfiguration.QUERY_MAX_CONCURRENT.setValue(1);
+    GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(0L);
+
+    try (final BoltWireConnection wire = connection()) {
+      wire.run("WHEN true THEN CREATE (n:" + WRITE_TYPE + " {id: 3}) RETURN n.id AS id ELSE UNWIND range(1, 5) AS id RETURN id",
+          Map.of("db", getDatabaseName()));
+      assertSuccess(wire.readSummary());
+
+      try (final QueryAdmissionGate.Ticket ignored = gate.admit()) {
+        wire.pull(-1, -1);
+        final BoltWireConnection.Summary rows = wire.readSummary();
+        assertSuccess(rows);
+        assertThat(rows.records()).hasSize(1);
+      }
+    }
+    assertThat(getServerDatabase(0, getDatabaseName()).countType(WRITE_TYPE, false)).isEqualTo(1);
+  }
+
   /** The ways a stream ends without being read to its end leave no slot taken and no statement listed. */
   @Test
   void noSlotStaysTakenAfterAResetARollbackOrAClosedConnection() throws Exception {
