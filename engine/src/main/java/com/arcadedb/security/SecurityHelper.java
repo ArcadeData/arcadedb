@@ -174,6 +174,44 @@ public final class SecurityHelper {
   }
 
   /**
+   * Whether the user bound to {@code database}'s context may see {@code index}: the question {@code SELECT FROM schema:indexes}
+   * asks of each of its rows, whether the type the index belongs to is readable. An index bound to no type (a manual one) is
+   * visible. For a route that names an index, or lists the indexes a caller can pick from: an index of a type the caller may not
+   * read is answered exactly as one that does not exist.
+   */
+  public static boolean isReadable(final Database database, final Index index) {
+    return canAccessIndex(database, currentUser(database), index);
+  }
+
+  /**
+   * The rule of {@link #isReadable(Database, Index)} for a name that designates several per-type indexes, such as that of an index
+   * over several types (issue #11137): whether the user bound to {@code database}'s context may see at least one of them. An empty
+   * list designates no type, so nothing in it is hidden.
+   */
+  public static boolean isAnyReadable(final Database database, final List<? extends Index> indexes) {
+    final SecurityDatabaseUser user = currentUser(database);
+    if (user == null || indexes.isEmpty())
+      return true;
+
+    for (final Index index : indexes)
+      if (canAccessIndex(database, user, index))
+        return true;
+    return false;
+  }
+
+  /**
+   * Same as {@link #isReadable(Database, Index)} for a listing that resolved the user once with {@link #currentUser(Database)} and
+   * asks it of each index it walks. A {@code null} user (embedded usage or an internal caller) sees every index.
+   */
+  public static boolean canAccessIndex(final Database database, final SecurityDatabaseUser user, final Index index) {
+    if (user == null)
+      return true;
+
+    final String typeName = index.getTypeName();
+    return typeName == null || canAccessType(user, database.getSchema().getTypeOrNull(typeName), SecurityDatabaseUser.ACCESS.READ_RECORD);
+  }
+
+  /**
    * The type {@code property} is declared of ({@link Property#getOfType()}) as a listing may show it to the user bound to
    * {@code database}'s current context: the declaration itself when it names a scalar type, no type or a type the user may read,
    * {@code null} when it names a type the user may not read. The declared type is a reference to another type, so a route that
