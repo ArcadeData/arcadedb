@@ -29,12 +29,17 @@ import org.apache.ratis.protocol.RaftClientRequest;
 import org.apache.ratis.protocol.RaftGroupId;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.protocol.exceptions.StateMachineException;
+import org.apache.ratis.server.RaftServer;
 import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.raftlog.LogProtoUtils;
 import org.apache.ratis.thirdparty.com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -149,6 +154,41 @@ class ReplicatedEntryFramingHeadroomTest {
     final ArcadeStateMachine stateMachine = new ArcadeStateMachine();
 
     assertThat(stateMachine.startTransaction(request(entry(256 * 1024))).getException()).isNull();
+  }
+
+  @Test
+  void aStateMachineThatCannotReadItsRaftServerRefusesNothingOnSize() throws Exception {
+    final ArcadeStateMachine stateMachine = new ArcadeStateMachine() {
+      @Override
+      public CompletableFuture<RaftServer> getServer() {
+        return CompletableFuture.failedFuture(new IOException("the Raft server did not start"));
+      }
+    };
+
+    assertThat(stateMachine.appenderByteLimit()).as("no limit can be read").isEqualTo(-1L);
+    assertThat(stateMachine.startTransaction(request(entry(256 * 1024))).getException()).isNull();
+  }
+
+  @Test
+  void theAppenderLimitIsReadAgainUntilItIsAvailableAndKeptFromThenOn() throws Exception {
+    final AtomicLong appenderLimit = new AtomicLong(-1L);
+    final ArcadeStateMachine stateMachine = new ArcadeStateMachine() {
+      @Override
+      long appenderByteLimit() {
+        return appenderLimit.get();
+      }
+    };
+    final ByteString entry = entry(128 * 1024);
+
+    assertThat(stateMachine.startTransaction(request(entry)).getException()).as("no limit to read yet").isNull();
+
+    appenderLimit.set(64L * 1024);
+    assertThat(stateMachine.startTransaction(request(entry)).getException()).as("read once it is there")
+        .isInstanceOf(ReplicatedEntryTooLargeException.class);
+
+    appenderLimit.set(-1L);
+    assertThat(stateMachine.startTransaction(request(entry)).getException()).as("and kept")
+        .isInstanceOf(ReplicatedEntryTooLargeException.class);
   }
 
   @Test
