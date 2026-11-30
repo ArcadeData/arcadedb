@@ -86,6 +86,17 @@ public final class ShowCommandTail {
   }
 
   /**
+   * Whether the tail of the command starts with {@code YIELD}, as opposed to a bare {@code WHERE} or no tail at all. Read from the tokens,
+   * so a {@code YIELD} inside a string literal, a comment or a backquoted name does not count.
+   */
+  public static boolean hasYield(final String query) {
+    if (query == null)
+      return false;
+    final List<Token> tail = tailOf(tokenize(query));
+    return tail != null && !tail.isEmpty() && tail.get(0).getType() == Cypher25Lexer.YIELD;
+  }
+
+  /**
    * Applies the command's {@code YIELD}/{@code WHERE} tail to the table it produced.
    *
    * @param database   the database the rewritten query runs against; the rows never touch it, but its query engine,

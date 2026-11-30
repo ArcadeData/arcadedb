@@ -75,6 +75,20 @@ class CypherShowSettingsTest extends TestHelper {
   }
 
   @Test
+  void aYieldInsideALiteralOrACommentIsNotAYield() {
+    for (final String query : new String[] { "SHOW SETTINGS WHERE name <> 'YIELD'", "SHOW SETTINGS /* YIELD */ WHERE name = 'server.name'",
+        "SHOW SETTINGS WHERE name <> `YIELD`" }) {
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        // a query the engine refuses (the backquoted name is no column) never reaches the columns
+        if (rs.hasNext())
+          assertThat(rs.next().getPropertyNames()).as(query).hasSize(5);
+      } catch (final RuntimeException refused) {
+        assertThat(query).contains("`YIELD`");
+      }
+    }
+  }
+
+  @Test
   void isExplicitlySetFollowsTheSettingBeingChanged() {
     final GlobalConfiguration setting = GlobalConfiguration.TX_RETRIES;
     final String key = setting.getKey().substring(GlobalConfiguration.PREFIX.length());
