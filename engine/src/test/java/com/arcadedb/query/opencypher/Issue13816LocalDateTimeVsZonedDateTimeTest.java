@@ -92,6 +92,9 @@ class Issue13816LocalDateTimeVsZonedDateTimeTest {
       // The two stored values against each other
       assertThat(single("MATCH (e:Event) WHERE e.name = 'local' WITH e.at AS at MATCH (f:Event) WHERE f.name = 'zoned' "
           + "RETURN at = f.at AS v")).isEqualTo(false);
+
+      // A local datetime and a zoned datetime are not comparable either: the row of the local datetime is filtered out
+      assertThat(count("MATCH (e:Event) WHERE e.at < datetime('2024-01-16T12:30:45') RETURN count(e) AS c")).isEqualTo(1);
     }
 
     @Test

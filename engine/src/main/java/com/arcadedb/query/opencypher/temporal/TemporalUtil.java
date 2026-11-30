@@ -568,10 +568,15 @@ public final class TemporalUtil {
     // from a localdatetime() holds a local datetime instead, and that is a local datetime and not an instant: it never
     // equals a zoned datetime, as in Neo4j 5.26, where the two are two types (issue #13816). A declared DATETIME column
     // keeps comparing by instant; a schemaless property holding a LocalDateTime is a local datetime.
-    if (value instanceof LocalDateTime ldt && !holdsInstant(document, propertyName))
-      return new CypherLocalDateTime(ldt);
     // A DATE is a Cypher Date whatever Java class arcadedb.dateImplementation reads it into (issue #9647)
-    return convertFromStorage(asDeclaredDate(document, propertyName, value));
+    final Object declared = asDeclaredDate(document, propertyName, value);
+    // A DATETIME column holds an instant: against a zoned datetime it compares as one (issue #10200). A property written
+    // from a localdatetime() holds a local datetime instead, and that is a local datetime and not an instant: it never
+    // equals a zoned datetime, as in Neo4j 5.26, where the two are two types (issue #13816). A declared DATETIME column
+    // keeps comparing by instant; a schemaless property holding a LocalDateTime is a local datetime.
+    if (declared instanceof LocalDateTime ldt && !holdsInstant(document, propertyName))
+      return new CypherLocalDateTime(ldt);
+    return convertFromStorage(declared);
   }
 
   /**
