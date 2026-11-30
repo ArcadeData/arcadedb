@@ -40,7 +40,7 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
  * that holds no database, are not databases: the connection is refused as for any other missing database, and nothing is
  * opened, registered or written on disk, whatever the grants of the user.
  *
- * @author lvca (l.garulli@arcadedata.com)
+ * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 class PostgresDatabaseNameResolutionIT extends PostgresWireProtocolTestBase {
   private static final String   USER          = "pgAnyDatabaseUser";

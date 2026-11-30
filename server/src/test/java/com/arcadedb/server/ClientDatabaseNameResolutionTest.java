@@ -35,7 +35,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * request gives: a name reserved for the server's own use, and a directory that holds no database, are not databases, and naming
  * them opens nothing and creates nothing on disk.
  *
- * @author lvca (l.garulli@arcadedata.com)
+ * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 class ClientDatabaseNameResolutionTest extends BaseGraphServerTest {
   private static final String[] NOT_DATABASES = { ".raft", ".raft-storage", "lost+found", "plainFolder" };
