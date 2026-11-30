@@ -117,6 +117,29 @@ class GremlinArgumentTraversalAnalysisTest {
 
   @ParameterizedTest
   @ValueSource(strings = {//
+      "g.withStrategies(PartitionStrategy(partitionKey: 'name', writePartition: 'a', readPartitions: g.inject(['a']).next())).V()",//
+      "g.withStrategies(PartitionStrategy(partitionKey: 'name', writePartition: 'a', readPartitions: " + NAMES + ".fold().next())).V()",//
+      "g.withStrategies(ProductiveByStrategy(productiveKeys: " + NAMES + ".fold().next())).V()",//
+      "g.withStrategies(ReservedKeysVerificationStrategy(keys: " + NAMES + ".fold().next())).V()" })
+  void aStrategyOptionThatIsACollectionCanComeFromAnArgument(final String script) {
+    assertIsAReadThatReadsNothing(script);
+
+    // AND THE STATEMENT RUNS
+    database.query("gremlin", script).close();
+  }
+
+  @Test
+  void anArgumentThatWritesAfterACollectionOptionIsStillAWrite() {
+    final QueryEngine.AnalyzedQuery analyzed = analyze(
+        "g.withStrategies(PartitionStrategy(partitionKey: 'name', writePartition: 'a', readPartitions: g.inject(['a']).next()))"
+            + ".V(g.addV('Probe').id().next())");
+
+    assertThat(analyzed.getOperationTypes()).contains(OperationType.CREATE).doesNotContain(OperationType.READ);
+    assertThat(database.countType("Probe", true)).isEqualTo(1L);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {//
       "g.mergeV([(T.label): g.V().hasLabel('Probe').label().next()])",//
       "g.addV().property(T.label, g.V().hasLabel('Probe').label().next())",//
       "g.V(g.V().hasLabel('Probe').id().next()).property('name', " + NAMES + ".next())" })

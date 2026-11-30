@@ -113,14 +113,6 @@ final class GremlinStatementAnalyzer {
     return writes.isEmpty() ? read() : result(Set.copyOf(writes));
   }
 
-  /**
-   * {@code source} with {@link ArgumentTraversalStrategy}: running a traversal built from it reads and writes nothing, and one that
-   * would write raises a {@link WriteRefusedException}.
-   */
-  static GraphTraversalSource guarded(final GraphTraversalSource source) {
-    return source.withStrategies(ArgumentTraversalStrategy.INSTANCE);
-  }
-
   static QueryEngine.AnalyzedQuery read() {
     return result(READ);
   }
@@ -131,7 +123,19 @@ final class GremlinStatementAnalyzer {
    */
   static List<Traversal.Admin<?, ?>> traversalsOf(final GraphTraversalSource source, final String query,
       final Map<String, Object> parameters) {
-    final StatementCollector collector = new StatementCollector(guarded(source), resolverOf(parameters));
+    try {
+      return build(source, ArgumentTraversalStrategy.SINGLE, query, parameters);
+    } catch (final IllegalStateException e) {
+      // A STRATEGY OPTION THAT HAS TO BE A COLLECTION (THE readPartitions OF PartitionStrategy...) CAN TAKE ITS VALUE FROM AN ARGUMENT,
+      // AND THE STRATEGY IS NOT BUILT WITH A SINGLE ONE: BUILD AGAIN WITH A COLLECTION. ANY OTHER FAILURE HAPPENS AGAIN
+      return build(source, ArgumentTraversalStrategy.COLLECTION, query, parameters);
+    }
+  }
+
+  private static List<Traversal.Admin<?, ?>> build(final GraphTraversalSource source, final ArgumentTraversalStrategy arguments,
+      final String query, final Map<String, Object> parameters) {
+    // RUNNING A TRAVERSAL SPAWNED FROM THIS SOURCE, AS AN ARGUMENT IS WHILE THE SCRIPT IS BUILT, READS AND WRITES NOTHING
+    final StatementCollector collector = new StatementCollector(source.withStrategies(arguments), resolverOf(parameters));
     GremlinQueryParser.parse(query, collector);
     return collector.traversals;
   }
@@ -340,13 +344,20 @@ final class GremlinStatementAnalyzer {
 
   /**
    * On the source the analysis builds from, so it is applied only to a traversal that is run while the script is built: a terminated
-   * traversal passed as an argument. Its steps give way to a single {@link #ARGUMENT_VALUE}, which is what its terminal step then
-   * answers. One that writes raises a {@link WriteRefusedException} instead. A decoration strategy, so it comes before every strategy
-   * that prepares the steps for running.
+   * traversal passed as an argument. Its steps give way to a single value, which is what its terminal step then answers:
+   * {@link #ARGUMENT_VALUE}, or a collection of it. One that writes raises a {@link WriteRefusedException} instead. A decoration
+   * strategy, so it comes before every strategy that prepares the steps for running.
    */
   private static final class ArgumentTraversalStrategy extends AbstractTraversalStrategy<TraversalStrategy.DecorationStrategy>
       implements TraversalStrategy.DecorationStrategy {
-    private static final ArgumentTraversalStrategy INSTANCE = new ArgumentTraversalStrategy();
+    private static final ArgumentTraversalStrategy SINGLE     = new ArgumentTraversalStrategy(ARGUMENT_VALUE);
+    private static final ArgumentTraversalStrategy COLLECTION = new ArgumentTraversalStrategy(List.of(ARGUMENT_VALUE));
+
+    private final Object value;
+
+    private ArgumentTraversalStrategy(final Object value) {
+      this.value = value;
+    }
 
     @Override
     public void apply(final Traversal.Admin<?, ?> traversal) {
@@ -361,7 +372,7 @@ final class GremlinStatementAnalyzer {
         throw new WriteRefusedException();
 
       TraversalHelper.removeAllSteps(traversal);
-      traversal.addStep(new InjectStep<>(traversal, ARGUMENT_VALUE));
+      traversal.addStep(new InjectStep<>(traversal, value));
     }
   }
 
