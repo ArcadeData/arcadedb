@@ -84,7 +84,7 @@ class Issue13240UpsertNullKeyHttpTest extends BaseGraphServerTest {
   }
 
   private static long count(final Database database, final String type) {
-    try (final ResultSet rs = database.query("sql", "SELECT count(*) AS cnt FROM " + type)) {
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS cnt FROM " + type)) {
       return rs.next().<Number>getProperty("cnt").longValue();
     }
   }

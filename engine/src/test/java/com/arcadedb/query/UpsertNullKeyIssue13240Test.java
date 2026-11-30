@@ -143,7 +143,7 @@ class UpsertNullKeyIssue13240Test extends TestHelper {
   }
 
   private long count(final String type, final String where) {
-    try (final ResultSet rs = database.query("sql", "SELECT count(*) AS cnt FROM " + type + (where != null ? " WHERE " + where : ""))) {
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS cnt FROM " + type + (where != null ? " WHERE " + where : ""))) {
       return rs.next().<Number>getProperty("cnt").longValue();
     }
   }

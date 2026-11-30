@@ -217,7 +217,7 @@ public class InsertStreamMissingKeyIT extends BaseGrpcServerTest {
 
   private long count(final String type, final String where) {
     final ExecuteQueryResponse resp = authenticatedStub.executeQuery(ExecuteQueryRequest.newBuilder().setDatabase(getDatabaseName())
-        .setCredentials(credentials()).setQuery("SELECT count(*) AS cnt FROM " + type + (where != null ? where : "")).build());
+        .setCredentials(credentials()).setQuery("SELECT count(@rid) AS cnt FROM " + type + (where != null ? where : "")).build());
     return resp.getResults(0).getRecords(0).getPropertiesMap().get("cnt").getInt64Value();
   }
 
