@@ -26,6 +26,7 @@ import java.lang.management.ManagementFactory;
 import java.nio.ByteBuffer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -68,6 +69,25 @@ class RecordReadAllocationTest {
 
     final double bytesPerView = (after - before) / (double) MEASURED_ROUNDS;
     assertThat(bytesPerView).as("bytes allocated by one view of a buffer").isLessThan(120);
+  }
+
+  /**
+   * A view of a buffer outside it is refused, as it was when the slice was built by duplicating the buffer.
+   */
+  @Test
+  void aViewOutsideTheBufferIsRefused() {
+    final byte[] content = new byte[64];
+    final Binary binary = new Binary(ByteBuffer.wrap(content));
+
+    assertThatThrownBy(() -> binary.slice(-1)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> binary.slice(65)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> binary.slice(60, 5)).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> binary.slice(0, -1)).isInstanceOf(IllegalArgumentException.class);
+
+    // THE VALID ONES STILL ANSWER A VIEW OF WHAT WAS ASKED FOR
+    assertThat(binary.slice(10).size()).isEqualTo(54);
+    assertThat(binary.slice(10, 5).size()).isEqualTo(5);
+    assertThat(binary.slice().size()).isEqualTo(64);
   }
 
   /**
