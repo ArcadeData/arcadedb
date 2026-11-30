@@ -133,10 +133,10 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class RecordPredicateRidSet extends AbstractSet<RID> implements PredicateRidSet {
-  private static final Lookup  NO_LOOKUP  = new Lookup(Map.of(), false);
+  private static final Lookup  NO_LOOKUP     = new Lookup(Map.of(), false);
   // The longest list of values an IN is looked up by: each is an index read, and a longer one is the walk's to answer
   private static final int     MAX_IN_VALUES = 256;
-  private static final Listing NOT_LISTED = new Listing(Integer.MAX_VALUE, null);
+  private static final Listing NOT_LISTED    = new Listing(Integer.MAX_VALUE, null);
 
   private final BasicDatabase                   database;
   private final CommandContext                  context;
@@ -458,12 +458,32 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
     if (type == null)
       return null;
     IndexInternal best = null;
+    // built once for the call, not once per index
+    final Map<String, Object> binding = equalitiesToLookUp.binding();
     for (final IndexInternal index : type.getPolymorphicBucketIndexByBucketId(bucketId, null))
-      if (bindsEveryKey(db, type, index, equalitiesToLookUp.binding()) && (best == null
+      if (bindsEveryKey(db, type, index, binding) && storesEveryInValue(db, type, index, equalitiesToLookUp) && (best == null
           || index.getPropertyNames().size() > best.getPropertyNames().size()
           || (index.getPropertyNames().size() == best.getPropertyNames().size() && index.isUnique() && !best.isUnique())))
         best = index;
     return best;
+  }
+
+  /**
+   * Whether every value of the {@code IN} has a {@link #storedKey} in {@code index}: one without makes the listing refuse, so
+   * the index is not one that lists. True when there is no {@code IN} or the index does not hold its property.
+   */
+  private static boolean storesEveryInValue(final DatabaseInternal db, final DocumentType type, final IndexInternal index,
+      final Lookup lookup) {
+    if (lookup.inProperty == null)
+      return true;
+    final int inIndex = index.getPropertyNames().indexOf(lookup.inProperty);
+    final Type[] keyTypes = index.getKeyTypes();
+    if (inIndex < 0 || keyTypes == null || inIndex >= keyTypes.length)
+      return true;
+    for (final Object value : lookup.inValues)
+      if (storedKey(db, type, lookup.inProperty, value, keyTypes[inIndex]) == null)
+        return false;
+    return true;
   }
 
   private Listing listThroughIndex(final int bucketId, final int maxCandidates) {
@@ -716,9 +736,14 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
     final Collection<?> values = value instanceof Set ? null
         : value instanceof Collection<?> collection ? collection
         : value instanceof Object[] array ? Arrays.asList(array) : null;
-    if (values == null || values.isEmpty() || values.size() > MAX_IN_VALUES || values.stream().anyMatch(Objects::isNull))
+    if (values == null || values.isEmpty() || values.size() > MAX_IN_VALUES)
       return null;
-    return List.copyOf(values);
+    try {
+      // copyOf refuses a null element: one pass
+      return List.copyOf(values);
+    } catch (final NullPointerException e) {
+      return null;
+    }
   }
 
   /**

@@ -1160,6 +1160,24 @@ class VectorNeighborsPrefilterTest {
       assertThat(answers.get(0)).isEqualTo(answers.get(1));
     }
 
+    /** The IN is on the trailing property of the composite index: the key of each value is built in the second slot. */
+    @Test
+    void anInOnTheTrailingPropertyOfACompositeIndexAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      database.command("sql", "CREATE INDEX ON Doc (tenant, color) NOTUNIQUE");
+
+      // tenant 4 holds red records only (i % 50 == 4 and i even), so the blue key lists nothing
+      final long plansBefore = preFilterSearches();
+      final List<Set<RID>> answers = plannedAndTested("{ where: 'color IN :colors AND tenant = 4' }",
+          Map.of("colors", List.of("blue", "red")));
+
+      assertThat(answers.get(1)).hasSize(RECORDS / TENANTS).containsExactlyInAnyOrderElementsOf(
+          reference("color IN ['blue', 'red'] AND tenant = 4"));
+      assertThat(answers.get(0)).isEqualTo(answers.get(1));
+      assertThat(preFilterSearches() - plansBefore).as("the composite index lists the IN on its second property")
+          .isGreaterThanOrEqualTo(1);
+    }
+
     private List<RID> reference(final List<Integer> tenants) {
       return reference("tenant IN " + tenants);
     }
