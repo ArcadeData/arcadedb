@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.sql.math;
 
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.function.agg.CypherAvgFunction;
@@ -251,7 +252,7 @@ class SQLFunctionMathRegressionTest {
           "SELECT stddevp(['a']) AS r", "SELECT percentile(['a'], 0.5) AS r", "SELECT median(['a']) AS r" })
         assertThatThrownBy(() -> database.query("sql", query).next())
             .as(query)
-            .isInstanceOf(IllegalArgumentException.class)
+            .isInstanceOf(TypeMismatchException.class)
             .hasMessageContaining("requires numeric input");
     }
 
@@ -261,7 +262,7 @@ class SQLFunctionMathRegressionTest {
           "SELECT percentile('a', 0.5) AS r" })
         assertThatThrownBy(() -> database.query("sql", query).next())
             .as(query)
-            .isInstanceOf(IllegalArgumentException.class)
+            .isInstanceOf(TypeMismatchException.class)
             .hasMessageContaining("requires numeric input");
     }
 
@@ -279,7 +280,7 @@ class SQLFunctionMathRegressionTest {
             "SELECT ts.percentile(v, 0.5) AS r FROM Series6390", "SELECT ts.movingAvg(v, 2) AS r FROM Series6390" })
           assertThatThrownBy(() -> database.query("sql", query).next())
               .as(query)
-              .isInstanceOf(IllegalArgumentException.class)
+              .isInstanceOf(TypeMismatchException.class)
               .hasMessageContaining("requires numeric input");
       });
     }
@@ -323,7 +324,7 @@ class SQLFunctionMathRegressionTest {
 
       database.transaction(() -> {
         assertThatThrownBy(() -> database.query("sql", "SELECT ts.interpolate(v, 'linear', ts) AS r FROM Sweep6390").next())
-            .isInstanceOf(IllegalArgumentException.class)
+            .isInstanceOf(TypeMismatchException.class)
             .hasMessageContaining("requires numeric input");
         // ts.rank orders by the timestamp, and a row whose timestamp is null keeps its arrival order at the end
         // rather than NPE the comparator - the ts.lag/ts.lead treatment, which rank had not had either.

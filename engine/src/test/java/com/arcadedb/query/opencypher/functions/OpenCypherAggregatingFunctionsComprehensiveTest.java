@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.functions;
 
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -414,14 +415,14 @@ class OpenCypherAggregatingFunctionsComprehensiveTest extends TestHelper {
   @Test
   void sumRejectsNonNumericStrings() {
     assertThatThrownBy(() -> consume("UNWIND ['1', '2'] AS val RETURN sum(val) AS result"))
-        .isInstanceOf(IllegalArgumentException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("sum()");
   }
 
   @Test
   void sumRejectsBoolean() {
     assertThatThrownBy(() -> consume("UNWIND [true, 1] AS val RETURN sum(val) AS result"))
-        .isInstanceOf(IllegalArgumentException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("sum()");
   }
 
@@ -430,7 +431,7 @@ class OpenCypherAggregatingFunctionsComprehensiveTest extends TestHelper {
     // A partially-valid input must not be silently summed as if the bad values were absent -
     // it must fail loudly rather than return a plausible-looking partial total.
     assertThatThrownBy(() -> consume("UNWIND [1, 'a', 2] AS val RETURN sum(val) AS result"))
-        .isInstanceOf(IllegalArgumentException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("sum()");
   }
 
@@ -439,7 +440,7 @@ class OpenCypherAggregatingFunctionsComprehensiveTest extends TestHelper {
     // sum(<list>) sums the list's own elements (unlike avg(), which has no such fallback), so each
     // element is still held to the numeric domain.
     assertThatThrownBy(() -> consume("RETURN sum(['1', '2']) AS result"))
-        .isInstanceOf(IllegalArgumentException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("sum()");
   }
 
