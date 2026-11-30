@@ -95,11 +95,14 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -2261,7 +2264,16 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
       LogManager.instance().log(this, Level.INFO, "Shutting down the leader: handing off the leadership first (budget %d ms)",
           budgetMs);
       final long start = System.currentTimeMillis();
-      if (transferLeadership(budgetMs, false)) {
+      // The budget plus the settle waits the transfer may add after it (one in the targeted transfer, one in the
+      // candidate loop), which is the bound the setting's description promises.
+      final long boundMs = budgetMs + 2 * clusterManager.leaderConfirmGraceMs;
+      final Boolean handedOff = runHandOffWithinBound(() -> transferLeadership(budgetMs, false), boundMs);
+      if (handedOff == null) {
+        outcome = ShutdownHandOff.NOT_HANDED_OFF;
+        LogManager.instance().log(this, Level.WARNING,
+            "The leadership hand-off before shutdown did not return within %d ms (the transfer RPC got no answer): "
+                + "abandoning it, the followers elect a new leader after their election timeout", boundMs);
+      } else if (handedOff) {
         outcome = ShutdownHandOff.HANDED_OFF;
         LogManager.instance().log(this, Level.INFO, "Leadership handed off to %s before shutdown in %d ms", getLeaderId(),
             System.currentTimeMillis() - start);
@@ -2274,6 +2286,38 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     }
     shutdownHandOff = outcome;
     return outcome;
+  }
+
+  /**
+   * Runs the shutdown hand-off on its own daemon thread and waits for it at most {@code boundMs} (review of PR
+   * #13981). The deadline checks inside the transfer run only between its attempts: the call itself goes through the
+   * shared Raft client, whose {@link #DATA_CLIENT_RETRY_POLICY} re-issues an RPC that gets no answer up to 60 times,
+   * each waiting {@link #CLIENT_REQUEST_TIMEOUT_MS} plus the transfer timeout. A transport that stalls would then hold
+   * {@link #stop()} for minutes, past the time the process is given to stop. An abandoned transfer is interrupted, and
+   * the {@code raftClient.close()} that {@link #stop()} runs next ends any RPC it is still waiting on.
+   *
+   * @return the transfer's answer; {@code false} when it threw; {@code null} when it did not return within
+   *         {@code boundMs}
+   */
+  static Boolean runHandOffWithinBound(final BooleanSupplier transfer, final long boundMs) {
+    final FutureTask<Boolean> task = new FutureTask<>(transfer::getAsBoolean);
+    final Thread thread = new Thread(task, "arcadedb-raft-shutdown-hand-off");
+    thread.setDaemon(true);
+    thread.start();
+    try {
+      return task.get(boundMs, TimeUnit.MILLISECONDS);
+    } catch (final TimeoutException e) {
+      task.cancel(true);
+      return null;
+    } catch (final InterruptedException e) {
+      task.cancel(true);
+      Thread.currentThread().interrupt();
+      return null;
+    } catch (final ExecutionException e) {
+      LogManager.instance().log(RaftHAServer.class, Level.WARNING, "Error on handing off the leadership before shutdown",
+          e.getCause());
+      return false;
+    }
   }
 
   /**
