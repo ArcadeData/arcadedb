@@ -33,6 +33,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -41,6 +42,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
  * {@code SHOW PROCEDURES} and {@code SHOW FUNCTIONS} answered from what is registered (issue #13541): {@link CypherProcedureRegistry}
@@ -99,8 +101,8 @@ public final class CypherRoutineCommands {
    */
   public static ShowCommandTail.Table untailedTable(final DatabaseInternal database, final String query) {
     final String stripped = OpenCypherQueryEngine.stripLeadingComments(query);
-    final String normalized = stripped.toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
-    if (!normalized.startsWith("show "))
+    // asked of the text as it is: no copy of the query is lower-cased and no regular expression is run to find out it is not a SHOW
+    if (stripped.length() < 5 || !stripped.regionMatches(true, 0, "show", 0, 4) || !Character.isWhitespace(stripped.charAt(4)))
       return null;
     final CypherStatement parsed;
     try {
@@ -126,9 +128,16 @@ public final class CypherRoutineCommands {
   private static List<List<Object>> procedureRows(final boolean allColumns) {
     final Map<String, CypherProcedure> byName = new TreeMap<>(Comparator.comparing((String n) -> n.toLowerCase(Locale.ROOT))
         .thenComparing(Comparator.naturalOrder()));
-    for (final CypherProcedure procedure : CypherProcedureRegistry.getAllProcedures())
-      for (final String name : namesOf(procedure.getName()))
-        byName.putIfAbsent(name, procedure);
+    // Every procedure under its own name first, and only then the apoc. names the engine resolves: a procedure registered under an
+    // apoc. name is that name's, and the namesake it would otherwise be resolved to must not describe it
+    final Collection<CypherProcedure> procedures = CypherProcedureRegistry.getAllProcedures();
+    for (final CypherProcedure procedure : procedures)
+      byName.putIfAbsent(procedure.getName(), procedure);
+    for (final CypherProcedure procedure : procedures) {
+      final String alias = apocAliasOf(procedure.getName());
+      if (alias != null && !CypherProcedureRegistry.getProcedureNames().contains(alias.toLowerCase(Locale.ROOT)))
+        byName.putIfAbsent(alias, procedure);
+    }
 
     final List<List<Object>> rows = new ArrayList<>(byName.size());
     for (final Map.Entry<String, CypherProcedure> entry : byName.entrySet()) {
@@ -161,7 +170,7 @@ public final class CypherRoutineCommands {
         .thenComparing(Comparator.naturalOrder()));
 
     if (filter != CypherShowRoutinesStatement.FunctionFilter.USER_DEFINED) {
-      final Set<String> builtIns = new java.util.TreeSet<>(CypherBuiltinFunctions.getNames());
+      final Set<String> builtIns = new TreeSet<>(CypherBuiltinFunctions.getNames());
       for (final String bridged : BRIDGED_AGGREGATES)
         builtIns.add(bridged.toLowerCase(Locale.ROOT));
       for (final String lowerName : builtIns) {
@@ -172,12 +181,23 @@ public final class CypherRoutineCommands {
 
     if (filter != CypherShowRoutinesStatement.FunctionFilter.BUILT_IN) {
       // The functions of the registry are the ones ArcadeDB adds to the language, as APOC does on Neo4j: not built in
-      for (final StatelessFunction function : CypherFunctionRegistry.getAllFunctions())
-        for (final String name : namesOf(function.getName()))
-          byName.putIfAbsent(name, functionRow(name, function.getDescription(), function.getSyntax(), false,
-              function.aggregateResults(), allColumns));
+      // Every function under its own name first, and only then the apoc. names the engine resolves: a function registered under
+      // an apoc. name is that name's (apoc.date.format follows APOC, date.format does not), so the row of apoc.date.format must
+      // not be described by date.format, whichever the registry happens to hand out first
+      final Collection<StatelessFunction> functions = CypherFunctionRegistry.getAllFunctions();
+      for (final StatelessFunction function : functions)
+        byName.putIfAbsent(function.getName(), registeredFunctionRow(function.getName(), function, allColumns));
+      for (final StatelessFunction function : functions) {
+        final String alias = apocAliasOf(function.getName());
+        if (alias != null && !CypherFunctionRegistry.getFunctionNames().contains(alias.toLowerCase(Locale.ROOT)))
+          byName.putIfAbsent(alias, registeredFunctionRow(alias, function, allColumns));
+      }
     }
     return new ArrayList<>(byName.values());
+  }
+
+  private static List<Object> registeredFunctionRow(final String name, final StatelessFunction function, final boolean allColumns) {
+    return functionRow(name, function.getDescription(), function.getSyntax(), false, function.aggregateResults(), allColumns);
   }
 
   private static List<Object> functionRow(final String name, final String description, final String signature, final boolean builtIn,
@@ -198,13 +218,14 @@ public final class CypherRoutineCommands {
   }
 
   /**
-   * The names a registered routine answers to: its own and, when it has not got one, the {@code apoc.} one the engine resolves
-   * it under. The {@code db.} and {@code dbms.} ones are Neo4j's own and have no APOC namesake.
+   * The {@code apoc.} name the engine resolves a registered routine under besides its own, or null when it has none: a name that
+   * is an {@code apoc.} one already, and the {@code db.} and {@code dbms.} ones, which are Neo4j's own and have no APOC namesake.
    */
-  private static List<String> namesOf(final String name) {
-    if (name.startsWith(APOC_PREFIX) || name.startsWith("db.") || name.startsWith("dbms."))
-      return List.of(name);
-    return List.of(name, APOC_PREFIX + name);
+  private static String apocAliasOf(final String name) {
+    final String lowerName = name.toLowerCase(Locale.ROOT);
+    if (lowerName.startsWith(APOC_PREFIX) || lowerName.startsWith("db.") || lowerName.startsWith("dbms."))
+      return null;
+    return APOC_PREFIX + name;
   }
 
   private static Map<String, Object> described(final String name, final String type) {

@@ -1915,7 +1915,7 @@ public class BoltNetworkExecutor extends Thread {
       stream.syntheticResults = new ArrayList<>();
       return true;
 
-    } else if (normalized.startsWith("show ") && (normalized.contains(" procedure") || normalized.contains(" function"))) {
+    } else if (BoltSystemProcedures.isShowRoutinesQuery(normalized)) {
       // SHOW PROCEDURES / SHOW [ALL | BUILT IN | USER DEFINED] FUNCTIONS: the rows are the engine's, from its registries (#13541), plus
       // the dbms.* and db.ping calls this layer answers itself. Served here rather than run as a query so the columns are reported
       // when no row comes back, as Neo4j drivers expect; the tail is applied below like on every other SHOW

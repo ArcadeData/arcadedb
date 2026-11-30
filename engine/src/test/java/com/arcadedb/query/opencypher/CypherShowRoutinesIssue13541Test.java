@@ -28,8 +28,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #13541: {@code SHOW PROCEDURES} and {@code SHOW FUNCTIONS} were answered over Bolt with no row whatever the {@code YIELD} and
@@ -42,7 +44,11 @@ class CypherShowRoutinesIssue13541Test {
 
   @BeforeEach
   void setUp() {
-    database = new DatabaseFactory("./target/databases/cypher-show-routines-13541").create();
+    final DatabaseFactory factory = new DatabaseFactory("./target/databases/cypher-show-routines-13541");
+    // what a run that died before its tearDown left behind
+    if (factory.exists())
+      factory.open().drop();
+    database = factory.create();
   }
 
   @AfterEach
@@ -65,6 +71,55 @@ class CypherShowRoutinesIssue13541Test {
   void aProcedureIsListedUnderTheApocNameItIsResolvedBy() {
     assertThat(names("SHOW PROCEDURES YIELD name WHERE name IN ['merge.relationship', 'apoc.merge.relationship'] RETURN name"))
         .containsExactlyInAnyOrder("merge.relationship", "apoc.merge.relationship");
+  }
+
+  /**
+   * A function registered under its own {@code apoc.} name is described by itself: {@code apoc.date.format} follows APOC and
+   * {@code date.format} does not, so the row of the first must not carry the description of the second, whichever the registry
+   * hands out first.
+   */
+  @Test
+  void aRoutineRegisteredUnderAnApocNameIsNotDescribedByItsNamesake() {
+    try (final ResultSet rows = database.query("opencypher",
+        "SHOW FUNCTIONS YIELD name, description WHERE name IN ['date.format', 'apoc.date.format'] RETURN name, description "
+            + "ORDER BY name")) {
+      final Result apoc = rows.next();
+      assertThat(apoc.<String>getProperty("name")).isEqualTo("apoc.date.format");
+      assertThat(apoc.<String>getProperty("description")).startsWith("Format a timestamp to a string as APOC does");
+      final Result own = rows.next();
+      assertThat(own.<String>getProperty("name")).isEqualTo("date.format");
+      assertThat(own.<String>getProperty("description")).isEqualTo("Format a timestamp to a string using the specified format pattern");
+      assertThat(rows.hasNext()).isFalse();
+    }
+    // a function that has no apoc. registration of its own is still listed under the apoc. name it is resolved by
+    assertThat(names("SHOW FUNCTIONS YIELD name WHERE name IN ['text.indexOf', 'apoc.text.indexOf'] RETURN name ORDER BY name"))
+        .containsExactly("apoc.text.indexOf", "text.indexOf");
+  }
+
+  /**
+   * An explicit projection keeps the order it was written in. (The order of a bare {@code YIELD *} is issue #13861's.)
+   */
+  @Test
+  void anExplicitProjectionKeepsItsOrder() {
+    try (final ResultSet rows = database.query("opencypher", "SHOW PROCEDURES YIELD mode, name")) {
+      assertThat(rows.next().getPropertyNames()).containsExactly("mode", "name");
+    }
+    try (final ResultSet rows = database.query("opencypher", "SHOW FUNCTIONS YIELD signature, name RETURN name, signature")) {
+      assertThat(rows.next().getPropertyNames()).containsExactly("name", "signature");
+    }
+  }
+
+  /** The rows come in name order, case-insensitively, as Neo4j lists them. */
+  @Test
+  void theRoutinesAreListedInNameOrder() {
+    for (final String kind : new String[] { "FUNCTIONS", "PROCEDURES" }) {
+      final List<String> listed = names("SHOW " + kind);
+      final List<String> sorted = new ArrayList<>(listed);
+      sorted.sort(String.CASE_INSENSITIVE_ORDER);
+      assertThat(listed).as(kind).hasSizeGreaterThan(20).doesNotHaveDuplicates();
+      assertThat(listed.stream().map(n -> n.toLowerCase(Locale.ROOT)).toList()).as(kind)
+          .isEqualTo(sorted.stream().map(n -> n.toLowerCase(Locale.ROOT)).toList());
+    }
   }
 
   /** The columns of a result set are a set; their order is checked over Bolt, where a record is a list. */
@@ -99,7 +154,7 @@ class CypherShowRoutinesIssue13541Test {
           final var row = rs.next();
           final String name = row.getProperty("name");
           assertThat((Object) row.getProperty("description")).as(kind + " " + name + " description").isInstanceOf(String.class);
-          assertThat((Object) row.getProperty("argumentDescription")).as(kind + " " + name + " argumentDescription").isInstanceOf(java.util.List.class);
+          assertThat((Object) row.getProperty("argumentDescription")).as(kind + " " + name + " argumentDescription").isInstanceOf(List.class);
           assertThat((Object) row.getProperty("returnDescription")).as(kind + " " + name + " returnDescription").isNotNull();
           ++rows;
         }
@@ -111,7 +166,7 @@ class CypherShowRoutinesIssue13541Test {
   @Test
   void aCommandComposedAfterAShowRoutinesIsRefused() {
     for (final String query : new String[] { "SHOW PROCEDURES SHOW FUNCTIONS", "SHOW FUNCTIONS SHOW PROCEDURES", "SHOW FUNCTIONS SHOW INDEXES" })
-      org.assertj.core.api.Assertions.assertThatThrownBy(() -> database.query("opencypher", query).close())
+      assertThatThrownBy(() -> database.query("opencypher", query).close())
           .as(query).hasMessageContaining("cannot be followed by another command");
   }
 

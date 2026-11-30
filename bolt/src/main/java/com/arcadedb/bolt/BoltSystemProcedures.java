@@ -65,6 +65,8 @@ final class BoltSystemProcedures {
       "'[^'\\\\]*+(?:\\\\.[^'\\\\]*+)*+'|\"[^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+\"|`[^`]*+`|/\\*.*?\\*/");
   private static final Pattern  UNION         = Pattern.compile(" union (?:all )?");
   private static final Pattern  WHITESPACE    = Pattern.compile("\\s+");
+  private static final Pattern  SHOW_ROUTINES = Pattern.compile(
+      "show (?:procedures?|(?:all |built in |user defined )?functions?)(?![a-z0-9_])");
   private static final Pattern  FOREIGN_CLAUSE = Pattern.compile(
       "(?<![\\w$.])(?:create|merge|set|delete|detach|remove|foreach|call|load|match|optional|union|use|finish|insert|drop|alter|grant|deny|revoke|start|stop|terminate|enable|rename)\\b");
   private static final String   LABELS        = DbLabels.NAME.toLowerCase(Locale.ROOT);
@@ -150,6 +152,17 @@ final class BoltSystemProcedures {
   }
 
   /**
+   * Answers whether the normalized query is a {@code SHOW PROCEDURES} or a {@code SHOW [ALL | BUILT IN | USER DEFINED] FUNCTIONS}
+   * command. Anchored on the command itself: a {@code SHOW INDEXES WHERE name CONTAINS ' function'} only mentions the word and
+   * is the index listing's to serve.
+   *
+   * @param normalized a query normalized by {@link #normalize(String)}
+   */
+  static boolean isShowRoutinesQuery(final String normalized) {
+    return SHOW_ROUTINES.matcher(normalized).lookingAt();
+  }
+
+  /**
    * Normalizes a query for the Bolt executor's system-query matching: trimmed, lowercased and with every
    * whitespace run collapsed to a single space.
    * <p>
@@ -175,8 +188,12 @@ final class BoltSystemProcedures {
     while (text.startsWith("//") || text.startsWith("/*")) {
       final int end;
       if (text.startsWith("//")) {
-        final int newline = text.indexOf('\n');
-        end = newline < 0 ? text.length() : newline + 1;
+        // a line comment ends at \n or at a bare \r, as the engine reads it: ended at \n only, a statement after a
+        // \r-terminated comment was taken for a part of the comment and never matched
+        int newline = 2;
+        while (newline < text.length() && text.charAt(newline) != '\n' && text.charAt(newline) != '\r')
+          newline++;
+        end = newline < text.length() ? newline + 1 : text.length();
       } else {
         final int close = text.indexOf("*/");
         end = close < 0 ? text.length() : close + 2;

@@ -79,14 +79,30 @@ public class Issue13541BoltShowRoutinesIT extends BaseBoltServerTest {
   @Test
   void theColumnsAreNeo4jsAndAreReportedWithoutARow() {
     assertThat(keys("SHOW PROCEDURES")).containsExactly("name", "description", "mode", "worksOnSystem");
-    assertThat(keys("SHOW PROCEDURES YIELD *")).containsExactly("name", "description", "mode", "worksOnSystem", "signature",
+    // the order of a bare YIELD * is the one every SHOW command answers, which is issue #13861's to settle
+    assertThat(keys("SHOW PROCEDURES YIELD *")).containsExactlyInAnyOrder("name", "description", "mode", "worksOnSystem", "signature",
         "argumentDescription", "returnDescription", "admin", "rolesExecution", "rolesBoostedExecution", "isDeprecated", "deprecatedBy",
         "option");
     assertThat(keys("SHOW FUNCTIONS")).containsExactly("name", "category", "description");
-    assertThat(keys("SHOW FUNCTIONS YIELD *")).containsExactly("name", "category", "description", "signature", "isBuiltIn",
+    assertThat(keys("SHOW FUNCTIONS YIELD *")).containsExactlyInAnyOrder("name", "category", "description", "signature", "isBuiltIn",
         "argumentDescription", "returnDescription", "aggregating", "rolesExecution", "rolesBoostedExecution", "isDeprecated",
         "deprecatedBy");
+    assertThat(keys("SHOW PROCEDURES YIELD mode, name")).containsExactly("mode", "name");
     assertThat(keys("SHOW PROCEDURES YIELD name WHERE name = 'no.such.procedure'")).containsExactly("name");
+  }
+
+  /** A SHOW INDEXES or SHOW CONSTRAINTS that only mentions the words is still the schema listing's, columns included. */
+  @Test
+  void aSchemaListingThatMentionsARoutineWordIsNotTakenForOne() {
+    assertThat(keys("SHOW INDEXES WHERE name CONTAINS ' function'")).contains("name", "type", "labelsOrTypes");
+    assertThat(keys("SHOW CONSTRAINTS WHERE name CONTAINS ' procedure'")).contains("name", "type", "labelsOrTypes");
+  }
+
+  /** A line comment a tool puts in front ends at a bare carriage return too: the Bolt layer's own calls are still listed. */
+  @Test
+  void aLeadingCommentEndedByACarriageReturnIsStripped() {
+    assertThat(names("// probe\rSHOW PROCEDURES YIELD name WHERE name = 'dbms.components' RETURN name"))
+        .containsExactly("dbms.components");
   }
 
   private List<String> names(final String statement) {
