@@ -138,7 +138,10 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
     for (int i = 0; i < sourceCount; i++)
       sources.add(materializeSource(NAME, params[i], i, carried));
 
-    final HashMap<RID, Float> fused = new HashMap<>();
+    // Accumulated in double, one mutable cell per RID, and narrowed to float once: summed term by term in float, the contributions
+    // of documents with an analytically equal score (RRF ranks that are permutations of each other) came out a few ULPs apart in
+    // the order of the sources, and the RID tie-break below never fired (issue #13453)
+    final HashMap<RID, double[]> fused = new HashMap<>();
     switch (strategy) {
     case RRF -> applyRRF(sources, weights, k, fused);
     case LINEAR -> applyLinear(sources, weights, fused);
@@ -150,8 +153,8 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
       return new ArrayList<>(0);
 
     final ArrayList<RidScore> ranked = new ArrayList<>(fused.size());
-    for (final Map.Entry<RID, Float> e : fused.entrySet())
-      ranked.add(new RidScore(e.getKey(), e.getValue()));
+    for (final Map.Entry<RID, double[]> e : fused.entrySet())
+      ranked.add(new RidScore(e.getKey(), (float) e.getValue()[0]));
     // Equal fused scores are common (RRF ranks sum to the same value): break them by RID, not by the iteration order of `fused`, which
     // is whatever RID.hashCode() makes it
     ranked.sort((a, b) -> {
@@ -273,21 +276,24 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
       carried.put(rid, record);
   }
 
+  /** Adds {@code contribution} to the fused score of {@code rid}, in double. */
+  private static void accumulate(final HashMap<RID, double[]> out, final RID rid, final double contribution) {
+    out.computeIfAbsent(rid, r -> new double[1])[0] += contribution;
+  }
+
   private static void applyRRF(final List<List<RidScore>> sources, final float[] weights, final long k,
-      final HashMap<RID, Float> out) {
+      final HashMap<RID, double[]> out) {
     for (int s = 0; s < sources.size(); s++) {
       final List<RidScore> rows = sources.get(s);
-      final float w = weights[s];
-      for (int rank = 0; rank < rows.size(); rank++) {
+      final double w = weights[s];
+      for (int rank = 0; rank < rows.size(); rank++)
         // Position 0 = rank 1 in the RRF formula.
-        final float contrib = (float) (w / (k + (rank + 1L)));
-        out.merge(rows.get(rank).rid, contrib, Float::sum);
-      }
+        accumulate(out, rows.get(rank).rid, w / (k + (rank + 1L)));
     }
   }
 
   private static void applyLinear(final List<List<RidScore>> sources, final float[] weights,
-      final HashMap<RID, Float> out) {
+      final HashMap<RID, double[]> out) {
     for (int s = 0; s < sources.size(); s++) {
       final List<RidScore> rows = sources.get(s);
       requireScores(rows, "LINEAR", s);
@@ -301,16 +307,16 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
       // In double, as vector.normalizeScores does: max - min of two finite floats can overflow a float (-3e38 .. 3e38),
       // which scored the top row of the source NaN and every other row 0 (#12766)
       final double range = (double) max - min;
-      final float w = weights[s];
+      final double w = weights[s];
       for (final RidScore r : rows) {
-        final float normalized = range == 0.0 ? 1.0f : (float) (((double) r.score() - min) / range);
-        out.merge(r.rid(), w * normalized, Float::sum);
+        final double normalized = range == 0.0 ? 1.0 : ((double) r.score() - min) / range;
+        accumulate(out, r.rid(), w * normalized);
       }
     }
   }
 
   private static void applyDBSF(final List<List<RidScore>> sources, final float[] weights,
-      final HashMap<RID, Float> out) {
+      final HashMap<RID, double[]> out) {
     for (int s = 0; s < sources.size(); s++) {
       final List<RidScore> rows = sources.get(s);
       requireScores(rows, "DBSF", s);
@@ -329,11 +335,11 @@ public class SQLFunctionVectorFuse extends SQLFunctionVectorAbstract {
       final double lo = mean - 3.0 * std;
       final double hi = mean + 3.0 * std;
       final double band = hi - lo;
-      final float w = weights[s];
+      final double w = weights[s];
       for (final RidScore r : rows) {
         final double clipped = Math.max(lo, Math.min(hi, r.score()));
-        final float normalized = band == 0.0 ? 1.0f : (float) ((clipped - lo) / band);
-        out.merge(r.rid(), w * normalized, Float::sum);
+        final double normalized = band == 0.0 ? 1.0 : (clipped - lo) / band;
+        accumulate(out, r.rid(), w * normalized);
       }
     }
   }

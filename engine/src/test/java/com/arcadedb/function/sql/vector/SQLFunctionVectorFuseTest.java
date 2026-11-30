@@ -29,8 +29,10 @@ import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -380,6 +382,99 @@ class SQLFunctionVectorFuseTest extends TestHelper {
     final List<RID> expected = new ArrayList<>(rids);
     expected.sort(null);
     assertThat(ranked).containsExactlyElementsOf(expected);
+  }
+
+  /**
+   * Issue #13453: documents whose ranks across three sources are permutations of each other (A: 1,2,3; B: 2,3,1; C: 3,1,2)
+   * have exactly the same RRF score, 1/61 + 1/62 + 1/63. Summed term by term in float in source order, the three sums differed
+   * in the last bit, so the order of the tie was decided by rounding and not by the RID tie-break.
+   */
+  @Test
+  void rrfAnalyticTieOfPermutedRanksIsRankedByRid() {
+    final List<RID> rids = createTiedDocs(3);
+    final RID a = rids.get(0), b = rids.get(1), c = rids.get(2);
+
+    final List<RID> ranked = new ArrayList<>();
+    final List<Float> scores = new ArrayList<>();
+    fuse("{ fusion: 'RRF' }", ranked, scores, rows(a, b, c), rows(c, a, b), rows(b, c, a));
+
+    assertThat(scores).as("an analytic tie must fuse to the same float").containsOnly((float) (1.0 / 61 + 1.0 / 62 + 1.0 / 63));
+    assertThat(ranked).containsExactly(a, b, c);
+  }
+
+  /**
+   * Issue #13453, LINEAR: each source normalizes its rows to 1, 0.7 and 0.2 (a fourth row scoring 0 holds the bottom of the
+   * range) and the three documents take those values in permuted order. Summed in float in source order, 1 + 0.7 + 0.2 and
+   * 0.7 + 0.2 + 1 are not the same float.
+   */
+  @Test
+  void linearAnalyticTieOfPermutedScoresIsRankedByRid() {
+    final List<RID> rids = createTiedDocs(4);
+    final RID a = rids.get(0), b = rids.get(1), c = rids.get(2), z = rids.get(3);
+
+    final List<RID> ranked = new ArrayList<>();
+    final List<Float> scores = new ArrayList<>();
+    fuse("{ fusion: 'LINEAR' }", ranked, scores, //
+        scored(a, 1.0f, b, 0.7f, c, 0.2f, z, 0f), //
+        scored(b, 1.0f, c, 0.7f, a, 0.2f, z, 0f), //
+        scored(c, 1.0f, a, 0.7f, b, 0.2f, z, 0f));
+
+    assertThat(scores.subList(0, 3)).as("an analytic tie must fuse to the same float").containsOnly(scores.getFirst());
+    assertThat(ranked).containsExactly(a, b, c, z);
+  }
+
+  private List<RID> createTiedDocs(final int count) {
+    database.getSchema().createDocumentType("PermTied");
+    final List<RID> rids = new ArrayList<>();
+    database.transaction(() -> {
+      for (int i = 0; i < count; i++) {
+        final MutableDocument doc = database.newDocument("PermTied");
+        doc.set("n", i);
+        doc.save();
+        rids.add(doc.getIdentity());
+      }
+    });
+    return rids;
+  }
+
+  @SafeVarargs
+  private void fuse(final String options, final List<RID> ranked, final List<Float> scores,
+      final List<Map<String, Object>>... sources) {
+    final StringBuilder sql = new StringBuilder("SELECT @rid AS rid, score FROM (SELECT expand(`vector.fuse`(");
+    final Map<String, Object> params = new HashMap<>();
+    for (int i = 0; i < sources.length; i++) {
+      sql.append(":s").append(i).append(", ");
+      params.put("s" + i, sources[i]);
+    }
+    sql.append(options).append(")))");
+    try (final ResultSet rs = database.query("sql", sql.toString(), params)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        ranked.add((RID) row.getProperty("rid"));
+        scores.add(((Number) row.getProperty("score")).floatValue());
+      }
+    }
+  }
+
+  private static List<Map<String, Object>> rows(final RID... rids) {
+    final List<Map<String, Object>> out = new ArrayList<>();
+    for (final RID rid : rids) {
+      final Map<String, Object> m = new HashMap<>();
+      m.put("@rid", rid);
+      out.add(m);
+    }
+    return out;
+  }
+
+  private static List<Map<String, Object>> scored(final Object... ridScorePairs) {
+    final List<Map<String, Object>> out = new ArrayList<>();
+    for (int i = 0; i < ridScorePairs.length; i += 2) {
+      final Map<String, Object> m = new HashMap<>();
+      m.put("@rid", ridScorePairs[i]);
+      m.put("score", ridScorePairs[i + 1]);
+      out.add(m);
+    }
+    return out;
   }
 
   @Test
