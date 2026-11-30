@@ -100,8 +100,8 @@ public class PercentileDiscFunction implements StatelessFunction, HeapBufferingF
     values.sort(BinaryComparator::compareNumbers);
     final int index = (int) Math.ceil(percentile * values.size()) - 1;
     final Number result = values.get(Math.max(0, Math.min(index, values.size() - 1)));
-    // Return as long if it's an integer type
-    if (result instanceof Long || result instanceof Integer)
+    // Return as long if it's an integer type: a property declared SHORT or BYTE holds a Short or a Byte (issue #13910)
+    if (result instanceof Long || result instanceof Integer || result instanceof Short || result instanceof Byte)
       return result.longValue();
     return result.doubleValue();
   }
