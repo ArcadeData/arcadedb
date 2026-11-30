@@ -83,6 +83,17 @@ class CypherApocNeighborsIssue14012Test extends TestHelper {
   }
 
   @Test
+  void aHugeDistanceStopsWhenNothingIsLeftToReach() {
+    assertThat(values("CALL apoc.neighbors.tohop.count(a, 'R>', 1000000) YIELD value RETURN value AS v")).containsExactly(4L);
+    assertThat(values("CALL apoc.neighbors.athop.count(a, 'R>', 1000000) YIELD value RETURN value AS v")).containsExactly(0L);
+  }
+
+  @Test
+  void anEmptyListFilterFollowsNothingLikeAnEmptyString() {
+    assertThat(values("CALL apoc.neighbors.tohop(a, [], 2) YIELD node RETURN node.n AS v")).isEmpty();
+  }
+
+  @Test
   void aNullNodeIsAnError() {
     assertThatThrownBy(() -> values("CALL apoc.neighbors.tohop(null, 'R>', 1) YIELD node RETURN node AS v")).isInstanceOf(RuntimeException.class);
   }

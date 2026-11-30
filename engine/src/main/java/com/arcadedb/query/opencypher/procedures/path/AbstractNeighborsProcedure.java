@@ -41,7 +41,7 @@ import java.util.stream.Stream;
 abstract class AbstractNeighborsProcedure extends AbstractPathProcedure {
   enum Kind {TO_HOP, AT_HOP, BY_HOP}
 
-  /** A distance past this is read as this: no graph has so many hops, and byhop answers one row per hop. */
+  /** byhop answers one row per hop, so a distance past this is read as this. */
   private static final long MAX_DISTANCE = 100_000;
 
   private final String  name;
@@ -91,11 +91,12 @@ abstract class AbstractNeighborsProcedure extends AbstractPathProcedure {
       throw new IllegalArgumentException(name + "(): distance must be a whole number, got " + args[2]);
     final long distance = number.longValue();
     final Object filter = args[1];
-    final boolean followsNothing = filter instanceof String text && text.isBlank();
+    final boolean followsNothing = filter instanceof String text && text.isBlank() || filter instanceof java.util.Collection<?> list && list.isEmpty();
 
     final List<List<Vertex>> perHop = new ArrayList<>();
     if (distance > 0) {
-      final long levels = Math.min(distance, MAX_DISTANCE);
+      // a walk ends when a level reaches nothing, so a large distance costs nothing for tohop and athop; only byhop answers a row per hop
+      final long levels = Math.min(distance, kind == Kind.BY_HOP ? MAX_DISTANCE : Integer.MAX_VALUE);
       if (followsNothing) {
         // an empty filter follows no relationship: every hop reaches nothing (byhop still answers one empty row per hop)
         if (kind == Kind.BY_HOP)
