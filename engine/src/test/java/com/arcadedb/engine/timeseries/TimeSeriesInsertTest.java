@@ -891,8 +891,9 @@ class TimeSeriesInsertTest extends TestHelper {
       assertThat(report.written()).isEqualTo(2);
       assertThat(report.dropped()).isEqualTo(distinct * 3);
       assertThat(report.written() + report.dropped()).isEqualTo(samples.size());
-      try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM weather")) {
-        assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(2);
+      // The stored rows themselves, not count(*), which answers from the sample counts the engine keeps
+      try (final ResultSet rs = database.query("sql", "SELECT FROM weather")) {
+        assertThat(rs.stream().count()).isEqualTo(2);
       }
     }
 
