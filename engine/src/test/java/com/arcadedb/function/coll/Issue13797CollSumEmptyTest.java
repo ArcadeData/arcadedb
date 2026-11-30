@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.coll;
 
+import com.arcadedb.function.CypherFunctionRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -26,12 +27,12 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Issue #13797: the sum of an empty list is null, as APOC answers it and as apoc.coll.avg /
- * apoc.coll.max / apoc.coll.min already answer it.
+ * Issue #13797: apoc.coll.sum of an empty list is null, as APOC answers it and as apoc.coll.avg / apoc.coll.max / apoc.coll.min
+ * already answer it; the ArcadeDB coll.sum keeps its 0.0.
  */
 class Issue13797CollSumEmptyTest {
 
-  private final CollSum fn = new CollSum();
+  private final CollSum fn = new ApocCollSum();
 
   @Test
   void emptyListAnswersNull() {
@@ -51,5 +52,16 @@ class Issue13797CollSumEmptyTest {
   @Test
   void nullListAnswersNull() {
     assertThat(fn.execute(new Object[] { null }, null)).isNull();
+  }
+
+  @Test
+  void theOwnNamespaceKeepsItsZero() {
+    assertThat(new CollSum().execute(new Object[] { new ArrayList<>() }, null)).isEqualTo(0.0);
+  }
+
+  @Test
+  void theApocNameIsItsOwnFunction() {
+    assertThat(CypherFunctionRegistry.get("apoc.coll.sum")).isInstanceOf(ApocCollSum.class);
+    assertThat(CypherFunctionRegistry.get("coll.sum")).isNotInstanceOf(ApocCollSum.class);
   }
 }

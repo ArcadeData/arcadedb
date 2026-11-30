@@ -282,6 +282,7 @@ public final class CypherFunctionRegistry {
     register(new CollRemove());
     register(new CollSort());
     register(new CollSum());
+    register(new ApocCollSum());
     register(new CollToSet());
     register(new CollUnion());
     register(new CollUnionAll());

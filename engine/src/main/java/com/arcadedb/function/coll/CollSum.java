@@ -57,10 +57,6 @@ public class CollSum extends AbstractCollFunction {
     final List<Object> list = asList(args[0]);
     if (list == null)
       return null;
-    // Issue #13797: the sum of an empty list is null, as in APOC and as apoc.coll.avg / apoc.coll.max /
-    // apoc.coll.min already answer it
-    if (list.isEmpty())
-      return null;
 
     final LongRangeList range = asRange(list);
     if (range != null)
