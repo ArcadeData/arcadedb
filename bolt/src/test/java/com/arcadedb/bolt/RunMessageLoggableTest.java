@@ -52,6 +52,20 @@ class RunMessageLoggableTest {
   }
 
   @Test
+  void everyLiteralOfAPasswordStatementIsRedactedNotOnlyTheOneAfterTheKeyword() {
+    final String logged = RunMessage.loggable("ALTER CURRENT USER SET PASSWORD FROM 'old-pw' TO 'new-pw'", Map.of());
+    assertThat(logged).doesNotContain("old-pw").doesNotContain("new-pw").contains("***");
+    assertThat(RunMessage.loggable("CREATE USER 'alice' SET PASSWORD \"secret-pw\" CHANGE NOT REQUIRED", Map.of())).doesNotContain("secret-pw");
+  }
+
+  @Test
+  void aPasswordStatementWithAStringTheLogCannotCheckIsNotLoggedAtAll() {
+    // an unterminated literal, and an apostrophe in a comment, leave a quote that no redaction accounts for
+    for (final String statement : new String[] { "CREATE USER alice SET PASSWORD 'secret-pw", "CREATE USER alice /* alice's */ SET PASSWORD 'secret-pw'" })
+      assertThat(RunMessage.loggable(statement, Map.of("p", "secret-pw"))).as(statement).doesNotContain("secret-pw").contains("omitted");
+  }
+
+  @Test
   void anOrdinaryStatementIsLoggedAsItIs() {
     assertThat(RunMessage.loggable("MATCH (n:Person {name: $name}) RETURN n", Map.of("name", "Bob")))
         .isEqualTo("query='MATCH (n:Person {name: $name}) RETURN n', parameters={name=Bob}");

@@ -36,8 +36,9 @@ public class RunMessage extends BoltMessage {
   private static final int      MAX_SECRET_STATEMENT_LENGTH = 4096;
   // CREATE/ALTER USER ... PASSWORD: the statement carries a secret, as a literal or as the value of a parameter
   private static final Pattern  PASSWORD_STATEMENT = Pattern.compile("(?is)\\b(?:create|alter)\\b.*?\\buser\\b.*?\\bpassword\\b");
-  // the literal after PASSWORD, which may be separated from it by whitespace and comments
-  private static final Pattern  PASSWORD_LITERAL   = Pattern.compile("(?is)(\\bpassword(?:\\s|/\\*.*?\\*/|//[^\\r\\n]*)++)(?:'(?:[^'\\\\]|\\\\.)*+'|\"(?:[^\"\\\\]|\\\\.)*+\")");
+  // every quoted string of a password statement: the password may follow PASSWORD, FROM or TO (ALTER CURRENT USER SET PASSWORD FROM 'old' TO
+  // 'new') or sit anywhere a future form puts it, so a classified statement is logged with all of its literals redacted, not the one after a keyword
+  private static final Pattern  STRING_LITERAL    = Pattern.compile("'(?:[^'\\\\]|\\\\.)*+'|\"(?:[^\"\\\\]|\\\\.)*+\"");
   private final String              query;
   private final Map<String, Object> extra;
   // Until the first getParameters() call of a parsed message these are the parameters as the request decoded them. A
@@ -114,7 +115,11 @@ public class RunMessage extends BoltMessage {
           "query='" + query + "', parameters=" + parameters;
     if (!PASSWORD_STATEMENT.matcher(query).find())
       return "query='" + query + "', parameters=" + parameters;
-    return "query='" + PASSWORD_LITERAL.matcher(query).replaceAll("$1'" + REDACTED + "'") + "', parameters="
+    // A quote left over once the literals are replaced (an unterminated string) is text this cannot vouch for: nothing of the statement is logged
+    final String redacted = STRING_LITERAL.matcher(query).replaceAll("'" + REDACTED + "'");
+    if (redacted.replace("'" + REDACTED + "'", "").indexOf('\'') >= 0 || redacted.replace("'" + REDACTED + "'", "").indexOf('"') >= 0)
+      return "query=<omitted: a password statement with a string the log cannot check>, parameters=<omitted>";
+    return "query='" + redacted + "', parameters="
         + (parameters == null || parameters.isEmpty() ? parameters : "{" + String.join(", ", parameters.keySet()) + ": " + REDACTED + "}");
   }
 
