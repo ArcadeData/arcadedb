@@ -1290,9 +1290,14 @@ public class BoltNetworkExecutor extends Thread {
         // As BEGIN opened it (issue #10040)
         ((DatabaseInternal) database).getTransaction().setClientManaged(true);
         // The deadline BEGIN's tx_timeout set is the transaction's, not the attempt's: no attempt starts past it, and one that starts
-        // before it has what is left, not the budget the RUN began with. The refusal goes to the client, whose transaction has run out
-        if (transactionTimedOut())
-          throw e;
+        // before it has what is left, not the budget the RUN began with. The transaction has run out, so the client is told so
+        // (TransactionTimedOut, as for a RUN that finds the deadline past), not that the statement lost a conflict it should run again:
+        // the conflict is attached as suppressed, not as the cause, which would make it a transient error a driver retries
+        if (transactionTimedOut()) {
+          final TimeoutException timedOut = new TimeoutException(TRANSACTION_TIMED_OUT_MESSAGE);
+          timedOut.addSuppressed(e);
+          throw timedOut;
+        }
         if (transactionDeadlineNanos != 0L) {
           CommandTimeoutOverride.clear();
           publishStatementTimeout(remainingTransactionMillis());

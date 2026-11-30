@@ -135,7 +135,10 @@ public class Bolt12662FirstWriteRetryIT extends BaseBoltServerTest {
             throw new ConcurrentModificationException("injected refusal");
           }
         });
-        assertThatThrownBy(() -> tx.run("CREATE (n:Row {id: 1})").consume()).isInstanceOf(org.neo4j.driver.exceptions.Neo4jException.class);
+        // TransactionTimedOut, not the transient conflict a driver would run again
+        assertThatThrownBy(() -> tx.run("CREATE (n:Row {id: 1})").consume()).isInstanceOf(org.neo4j.driver.exceptions.ClientException.class)
+            .satisfies(e -> assertThat(((org.neo4j.driver.exceptions.Neo4jException) e).code())
+                .isEqualTo("Neo.ClientError.Transaction.TransactionTimedOut"));
         assertThat(refused.get()).as("the statement ran once, no retry past the deadline").isEqualTo(1);
       }
       FailPoints.disarmAll();
