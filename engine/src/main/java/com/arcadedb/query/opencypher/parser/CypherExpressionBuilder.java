@@ -810,22 +810,26 @@ class CypherExpressionBuilder {
 
     if (ctx.FROM() != null) {
       // Extended syntax: trim(MODE trimChar FROM source)
-      String mode = "BOTH"; // default
-      if (ctx.LEADING() != null)
+      String function = "trim"; // BOTH, the default
+      String mode = "BOTH";
+      if (ctx.LEADING() != null) {
         mode = "LEADING";
-      else if (ctx.TRAILING() != null)
+        function = "ltrim";
+      } else if (ctx.TRAILING() != null) {
         mode = "TRAILING";
+        function = "rtrim";
+      }
+
+      // The trim character may be absent (trim(LEADING FROM source): whitespace), which is the one-argument function of the mode, vs
+      // explicitly null (trim(null FROM source): null per the Cypher spec). An empty string is a character the function refuses (#13949),
+      // so it cannot stand for "absent" any more.
+      if (ctx.trimCharacterString == null) {
+        args.add(parseExpression(ctx.trimSource));
+        return new FunctionCallExpression(function, args, false);
+      }
 
       args.add(new LiteralExpression(mode, mode));
-
-      // trimCharacterString may be absent (e.g., trim(LEADING FROM source) - trim whitespace)
-      // vs explicitly null (e.g., trim(null FROM source) - return null per Cypher spec).
-      // Use empty string to signal "default whitespace" when no character is provided.
-      if (ctx.trimCharacterString != null)
-        args.add(parseExpression(ctx.trimCharacterString));
-      else
-        args.add(new LiteralExpression("", "''"));
-
+      args.add(parseExpression(ctx.trimCharacterString));
       args.add(parseExpression(ctx.trimSource));
     } else {
       // Simple syntax: trim(source)

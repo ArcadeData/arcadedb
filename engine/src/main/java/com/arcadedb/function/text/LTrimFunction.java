@@ -61,8 +61,9 @@ public class LTrimFunction implements StatelessFunction {
       final String trimChar = CypherFunctionHelper.requireStringArgument(args[1], getName());
       if (source == null || trimChar == null)
         return null;
+      // an empty set of characters removes nothing, as in Neo4j (issue #13949)
       if (trimChar.isEmpty())
-        return source.stripLeading();
+        return source;
       return stripLeading(source, trimChar);
     }
     throw FunctionArity.mismatch(getName(), FunctionArity.describe(1, 2), args == null ? 0 : args.length);
