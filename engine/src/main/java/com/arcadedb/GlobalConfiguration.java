@@ -1033,6 +1033,12 @@ public enum GlobalConfiguration {
       NAT, multicast and reserved ranges. Set to an empty string to disable IP filtering (not recommended).""",
       String.class, IPAddressBlocklist.DEFAULT_RESERVED_RANGES),
 
+  OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH("arcadedb.opencypher.loadCsv.maxRecordLength", SCOPE.DATABASE,
+      """
+      Maximum length in characters of a LOAD CSV record whose quoted field spans several lines. A statement reading a longer \
+      record fails. A record on a single line is not affected. Set to 0 for no limit.""",
+      Integer.class, 16 * 1024 * 1024),
+
   OPENCYPHER_LABEL_WRITE_DEGREE_WARNING("arcadedb.opencypher.labelWriteDegreeWarning", SCOPE.DATABASE,
       """
       Degree above which a Cypher label write (SET n:Label / REMOVE n:Label) logs a warning. A record's type comes from the \
@@ -1190,8 +1196,9 @@ public enum GlobalConfiguration {
       may run at once in the JVM, across every database (issue #9518). A request that arrives when this many are running, \
       or when the heap the running queries hold reserved is above arcadedb.queryAdmissionHeapWatermark, waits in a queue \
       and starts in arrival order (FIFO) as soon as both allow it, instead of running at once and risking a refusal from \
-      arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it, and a \
-      query started from inside a running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
+      arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it (except \
+      for a large Bolt PULL, which takes a slot for each batch of rows it reads), and a query started from inside a \
+      running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
       or that finds arcadedb.queryQueueMaxSize requests already waiting, fails with a QueryAdmissionException, which is \
       transient (HTTP answers it with 503). Waiting requests park the thread that received them, so keep \
       arcadedb.queryQueueMaxSize below arcadedb.server.httpWorkerThreads to leave HTTP threads for the other requests. The \
@@ -2677,7 +2684,8 @@ public enum GlobalConfiguration {
   HA_APPEND_BUFFER_SIZE("arcadedb.ha.appendBufferSize", SCOPE.SERVER,
       """
       AppendEntries batch byte limit for replication (e.g. '32MB'). Ratis applies this limit per ENTRY as \
-      well as per batch, so it is also the HARD MAXIMUM SIZE OF A SINGLE REPLICATED TRANSACTION - usually \
+      well as per batch, so it is also the HARD MAXIMUM SIZE OF A SINGLE REPLICATED TRANSACTION (less the 1KB \
+      Ratis wraps around every entry) - usually \
       lower than arcadedb.ha.grpcMessageSizeMax and therefore the limit that actually binds. An entry above \
       it is rejected with a state-machine error that makes the leader step down; the write then fails with \
       ReplicatedEntryTooLargeException naming this setting. The size compared against it is the COMPRESSED \
@@ -4296,8 +4304,28 @@ public enum GlobalConfiguration {
   public static final int MAX_REPLICATED_UNCOMPRESSED_ENTRY_BYTES = 64 * 1024 * 1024;
 
   /**
-   * Maximum size, in bytes, of a SINGLE replicated Raft log entry: the smaller of
-   * {@link #HA_GRPC_MESSAGE_SIZE_MAX} and {@link #HA_APPEND_BUFFER_SIZE}.
+   * Bytes kept free, in every replicated Raft entry, for what Ratis wraps around the payload before the entry is
+   * measured against the appender byte limit and the gRPC frame cap: the term and the index (up to 10 bytes each), the
+   * client id (16 bytes), the call id (up to 10 bytes), the entry type and the length prefixes. That is about 65 bytes
+   * in the worst case; the reserve is deliberately generous because it is subtracted from a limit of megabytes, so
+   * over-reserving costs nothing worth counting, while a payload measured against the bare limit comes out above it once
+   * wrapped and is rejected by the log (issue #4743).
+   */
+  public static final int REPLICATED_ENTRY_FRAMING_BYTES = 1024;
+
+  /**
+   * The largest payload, in bytes, that fits a transport limit of {@code limit} bytes once Ratis has wrapped it in a log
+   * entry: the limit less {@link #REPLICATED_ENTRY_FRAMING_BYTES}. A limit too small to spare the whole reserve gives up
+   * half of itself instead, so a deliberately tiny limit still leaves room for a payload.
+   */
+  public static long replicatedPayloadLimit(final long limit) {
+    return limit - Math.min(REPLICATED_ENTRY_FRAMING_BYTES, Math.max(0L, limit) / 2);
+  }
+
+  /**
+   * Maximum size, in bytes, of the PAYLOAD of a SINGLE replicated Raft log entry: the smaller of
+   * {@link #HA_GRPC_MESSAGE_SIZE_MAX} and {@link #HA_APPEND_BUFFER_SIZE}, less the
+   * {@link #REPLICATED_ENTRY_FRAMING_BYTES} Ratis adds around the payload.
    * <p>
    * Issue #4743: the gRPC frame cap is NOT the effective ceiling. Ratis also enforces the appender
    * buffer byte limit per entry, and rejects an entry above it with a {@code StateMachineException}
@@ -4306,13 +4334,16 @@ public enum GlobalConfiguration {
    * elections while the write never lands. Since the appender default (4MB) is far below the gRPC
    * default (128MB), in practice the appender limit is what binds.
    * <p>
+   * Ratis measures the WRAPPED entry, not the payload, so a payload equal to the bare limit is already
+   * above it; the framing reserve is what keeps a payload at this value inside both limits.
+   * <p>
    * Every component that produces or projects the size of a replicated entry must measure itself
    * against this value, not against either knob alone.
    */
   public static long maxReplicatedRaftEntrySize(final ContextConfiguration configuration) {
     final long grpcMessageSizeMax = configuration.getValueAsLong(HA_GRPC_MESSAGE_SIZE_MAX);
     final long appendBufferSize = FileUtils.getSizeAsNumber(configuration.getValueAsString(HA_APPEND_BUFFER_SIZE));
-    return Math.min(grpcMessageSizeMax, appendBufferSize);
+    return replicatedPayloadLimit(Math.min(grpcMessageSizeMax, appendBufferSize));
   }
 
   /**

@@ -22,6 +22,8 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
@@ -85,8 +87,29 @@ public final class SecurityHelper {
   }
 
   /**
+   * Throws a {@link SecurityException} if the current user (if any) may not read the records of one of the buckets that
+   * {@code bucketIndexes} cover: {@link #checkReadOnTypeAndSubTypes} for a caller that searches the indexes of some buckets
+   * only, such as a vector search. To be called before the first of them is searched.
+   */
+  public static void checkReadOnIndexedBuckets(final DatabaseInternal database, final List<? extends Index> bucketIndexes) {
+    for (int i = 0; i < bucketIndexes.size(); i++) {
+      final Index index = bucketIndexes.get(i);
+      final int bucketId = index.getAssociatedBucketId();
+      if (bucketId >= 0)
+        database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
+      else
+        // an index that does not say which bucket it covers: every bucket of its type is asked
+        checkReadOnTypeAndSubTypes(database, database.getSchema().getType(index.getTypeName()));
+    }
+  }
+
+  /**
    * Same as {@link #checkAccessOnType(DatabaseInternal, DocumentType, SecurityDatabaseUser.ACCESS)}, resolving the
    * type that owns {@code index} first. A manual index (bound to no type) is a no-op: there is no type to gate.
+   * <p>
+   * This asks about the declaring type only: for a caller that loads the record of each entry it reads, so that the bucket
+   * of the record is asked too. A caller that returns, counts or removes the entries themselves uses
+   * {@link #checkAccessOnIndexEntries}.
    */
   public static void checkAccessOnIndex(final DatabaseInternal database, final Index index, final SecurityDatabaseUser.ACCESS access) {
     final String typeName = index.getTypeName();
@@ -94,6 +117,21 @@ public final class SecurityHelper {
       return;
 
     checkAccessOnType(database, database.getSchema().getType(typeName), access);
+  }
+
+  /**
+   * {@link #checkAccessOnIndex}, plus {@code access} on every bucket {@code index} holds entries of: for a caller that works
+   * on the entries without loading their records.
+   */
+  public static void checkAccessOnIndexEntries(final DatabaseInternal database, final Index index,
+      final SecurityDatabaseUser.ACCESS access) {
+    checkAccessOnIndex(database, index, access);
+
+    if (index instanceof TypeIndex typeIndex) {
+      for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+        database.checkPermissionsOnFile(bucketIndex.getAssociatedBucketId(), access);
+    } else if (index.getAssociatedBucketId() >= 0)
+      database.checkPermissionsOnFile(index.getAssociatedBucketId(), access);
   }
 
   /**
@@ -171,6 +209,44 @@ public final class SecurityHelper {
    */
   public static boolean isReadable(final Database database, final DocumentType type) {
     return canAccessType(currentUser(database), type, SecurityDatabaseUser.ACCESS.READ_RECORD);
+  }
+
+  /**
+   * Whether the user bound to {@code database}'s context may see {@code index}: the question {@code SELECT FROM schema:indexes}
+   * asks of each of its rows, whether the type the index belongs to is readable. An index bound to no type (a manual one) is
+   * visible. For a route that names an index, or lists the indexes a caller can pick from: an index of a type the caller may not
+   * read is answered exactly as one that does not exist.
+   */
+  public static boolean isReadable(final Database database, final Index index) {
+    return canAccessIndex(database, currentUser(database), index);
+  }
+
+  /**
+   * The rule of {@link #isReadable(Database, Index)} for a name that designates several per-type indexes, such as that of an index
+   * over several types (issue #11137): whether the user bound to {@code database}'s context may see at least one of them. An empty
+   * list designates no type, so nothing in it is hidden.
+   */
+  public static boolean isAnyReadable(final Database database, final List<? extends Index> indexes) {
+    final SecurityDatabaseUser user = currentUser(database);
+    if (user == null || indexes.isEmpty())
+      return true;
+
+    for (final Index index : indexes)
+      if (canAccessIndex(database, user, index))
+        return true;
+    return false;
+  }
+
+  /**
+   * Same as {@link #isReadable(Database, Index)} for a listing that resolved the user once with {@link #currentUser(Database)} and
+   * asks it of each index it walks. A {@code null} user (embedded usage or an internal caller) sees every index.
+   */
+  public static boolean canAccessIndex(final Database database, final SecurityDatabaseUser user, final Index index) {
+    if (user == null)
+      return true;
+
+    final String typeName = index.getTypeName();
+    return typeName == null || canAccessType(user, database.getSchema().getTypeOrNull(typeName), SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
 
   /**

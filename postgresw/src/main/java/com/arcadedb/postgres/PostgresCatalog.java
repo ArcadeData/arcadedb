@@ -25,6 +25,8 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.FromItem;
 import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.schema.ContinuousAggregate;
@@ -674,6 +676,15 @@ public class PostgresCatalog {
    */
   public static boolean mightBeAnswered(final String query) {
     return mightBeCatalogQuery(query) || mightBeSetOperation(query);
+  }
+
+  /**
+   * Whether answering the query takes any work here: {@link #mightBeAnswered}, less a statement that is no SELECT and merely
+   * holds a set-operation word ({@code INSERT ... 'every row except one'}), which nothing in this catalog reads.
+   */
+  static boolean mightBeEvaluated(final String query) {
+    // startsAsQuery first: it reads a few characters, where the search for the words reads the whole statement
+    return mightBeCatalogQuery(query) || startsAsQuery(query) && mightBeSetOperation(query);
   }
 
   /**
@@ -1974,6 +1985,13 @@ public class PostgresCatalog {
      * sub-select parsed again for a row of the query around it (see {@link PostgresCatalogExpression.StatementPatterns}).
      */
     private final PostgresCatalogExpression.StatementPatterns patterns = new PostgresCatalogExpression.StatementPatterns();
+    /**
+     * What stops the statement besides its {@link #WORK_BUDGET}, which bounds how much it does and not how long it takes: the
+     * command timeout it runs under - the {@code statement_timeout} of the session or {@code arcadedb.command.timeout} - and a
+     * cancel or a termination of its running-statement entry, as for a statement of the query engine. Both are read off the
+     * thread that resolves the statement.
+     */
+    private final WorkGuard                                   guard;
 
     private List<PostgresCatalogIndexes.Info>         indexes;
     private Set<String>                               indexedTypes;
@@ -1986,6 +2004,7 @@ public class PostgresCatalog {
       this.database = database;
       this.userName = userName;
       this.settings = settings;
+      this.guard = WorkGuard.forCommandDeadline(new BasicCommandContext().setDatabase(database));
     }
 
     /** The run-time parameters of the connection that asked, which {@code pg_settings} lists (issue #10591). */
@@ -2115,8 +2134,14 @@ public class PostgresCatalog {
       --nesting;
     }
 
-    /** @throws PostgresCatalogExpression.BudgetExceeded once this statement has spent its {@link #WORK_BUDGET} */
+    /**
+     * Charges the work budget. First fails a statement that was cancelled or has run longer than it may (see {@link #guard}):
+     * a charge of nothing is how a loop that spends no budget asks only that.
+     *
+     * @throws PostgresCatalogExpression.BudgetExceeded once this statement has spent its {@link #WORK_BUDGET}
+     */
     void charge(final int units) {
+      guard.check();
       work += units;
       if (work > WORK_BUDGET)
         throw new PostgresCatalogExpression.BudgetExceeded();
@@ -3286,9 +3311,12 @@ public class PostgresCatalog {
       context.charge(unitsOf((long) result.size() * projection.items.size()));
       final List<Map<String, Object>> distinct = new ArrayList<>(result.size());
       final Set<PostgresCatalogRowKey> seen = new HashSet<>();
-      for (final Map<String, Object> row : result)
+      for (final Map<String, Object> row : result) {
+        // keying a row reads every value of it, however large
+        context.charge(0);
         if (seen.add(PostgresCatalogRowKey.of(row.values())))
           distinct.add(row);
+      }
       result = distinct;
     }
 
@@ -3488,6 +3516,7 @@ public class PostgresCatalog {
             keys.put(index, key);
           }
           partition.sort((left, right) -> {
+            context.charge(0);
             final List<Object> l = keys.get(left);
             final List<Object> r = keys.get(right);
             for (int i = 0; i < l.size(); i++) {
@@ -3687,6 +3716,8 @@ public class PostgresCatalog {
 
     final List<Map<String, Object>> sorted = new ArrayList<>(projected);
     sorted.sort((left, right) -> {
+      // a comparison reads the values of both rows, however large
+      context.charge(0);
       for (int i = 0; i < columns.length; i++) {
         final int comparison = compareValues(left.get(columns[i]), right.get(columns[i]));
         if (comparison != 0)
@@ -3943,6 +3974,11 @@ public class PostgresCatalog {
     }
 
     @Override
+    public void checkStopped(final int iteration) {
+      context.guard.checkPeriodically(iteration);
+    }
+
+    @Override
     public Object window(final PostgresCatalogExpression.WindowCall call) {
       if (windows == null)
         return PostgresCatalogExpression.UNKNOWN;
@@ -4035,7 +4071,7 @@ public class PostgresCatalog {
         }
       }
 
-      return aggregateOf(call.name, values, separators);
+      return aggregateOf(call.name, values, separators, context::charge);
     }
 
     @Override
