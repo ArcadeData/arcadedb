@@ -1190,8 +1190,9 @@ public enum GlobalConfiguration {
       may run at once in the JVM, across every database (issue #9518). A request that arrives when this many are running, \
       or when the heap the running queries hold reserved is above arcadedb.queryAdmissionHeapWatermark, waits in a queue \
       and starts in arrival order (FIFO) as soon as both allow it, instead of running at once and risking a refusal from \
-      arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it, and a \
-      query started from inside a running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
+      arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it (except \
+      for a large Bolt PULL, which takes a slot for each batch of rows it reads), and a query started from inside a \
+      running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
       or that finds arcadedb.queryQueueMaxSize requests already waiting, fails with a QueryAdmissionException, which is \
       transient (HTTP answers it with 503). Waiting requests park the thread that received them, so keep \
       arcadedb.queryQueueMaxSize below arcadedb.server.httpWorkerThreads to leave HTTP threads for the other requests. The \

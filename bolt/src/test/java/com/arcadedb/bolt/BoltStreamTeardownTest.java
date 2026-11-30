@@ -19,8 +19,9 @@
 package com.arcadedb.bolt;
 
 import com.arcadedb.ContextConfiguration;
+import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.RunningQueryRegistry;
 import com.arcadedb.query.sql.executor.IteratorResultSet;
-import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.server.FakeArcadeDBServer;
 import org.junit.jupiter.api.Test;
@@ -37,14 +38,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
- * Closing the result streams of a connection: a stream gives back its admission slot whatever its result set did when it was
+ * Closing the result streams of a connection: a stream ends the entry of its statement whatever its result set did when it was
  * closed, every stream of a connection is closed even when one of them raises an {@link Error}, and the rest of the
  * connection's teardown still runs.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
 class BoltStreamTeardownTest {
-  private final QueryAdmissionGate gate = QueryAdmissionGate.getInstance();
 
   /** A result set that counts its closes and, when told to, raises an {@link Error} from them. */
   private static final class CountingResultSet extends IteratorResultSet {
@@ -65,22 +65,23 @@ class BoltStreamTeardownTest {
   }
 
   @Test
-  void aStreamGivesItsSlotBackWhenItsResultSetRaisesAnErrorOnClose() {
-    final int running = gate.getRunning();
+  void aStreamEndsItsEntryWhenItsResultSetRaisesAnErrorOnClose() {
+    final RunningQueryRegistry registry = new RunningQueryRegistry();
     final BoltQueryStream stream = new BoltQueryStream(0);
-    stream.resultSet = new CountingResultSet(true);
-    stream.admission = gate.admit();
-    assertThat(gate.getRunning()).as("the slot is taken").isEqualTo(running + 1);
+    final CountingResultSet resultSet = new CountingResultSet(true);
+    stream.resultSet = resultSet;
+    final RunningQuery entry = registry.open("db", "root", "bolt", null, null, RunningQuery.Client.NONE);
+    stream.runningQuery = entry;
 
     assertThat(catchThrowable(() -> stream.close(this, "test"))).isInstanceOf(LinkageError.class);
 
-    assertThat(gate.getRunning()).as("the slot is given back").isEqualTo(running);
-    assertThat(stream.admission).isNull();
+    assertThat(entry.isEnded()).as("the entry is ended").isTrue();
+    assertThat(stream.runningQuery).isNull();
     assertThat((Object) stream.resultSet).isNull();
 
     // A SECOND CLOSE FINDS NOTHING LEFT TO RELEASE
     stream.close(this, "test again");
-    assertThat(gate.getRunning()).isEqualTo(running);
+    assertThat(resultSet.closes.get()).isEqualTo(1);
   }
 
   @Test
