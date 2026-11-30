@@ -53,12 +53,8 @@ public class CollIndexOf extends AbstractCollFunction {
   public Object execute(final Object[] args, final CommandContext context) {
     checkArity(args);
     final List<Object> list = asList(args[0]);
-    if (list == null)
+    if (list == null || args[1] == null)
       return null;
-    // Issue #13814: a null value is never found, as in APOC: the answer is the index of a value that is not in the
-    // list, not null
-    if (args[1] == null)
-      return -1L;
     // Elements are compared the way Cypher's = does, so 1 and 1.0 are the same element (issue #8561)
     // Nothing canonicalizes to a different value than itself for a string or the like, so the plain search is exact and
     // allocation-free: only a number or a container can equal an element of another representation

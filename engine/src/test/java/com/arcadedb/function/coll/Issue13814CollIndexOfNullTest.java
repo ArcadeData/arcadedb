@@ -18,45 +18,46 @@
  */
 package com.arcadedb.function.coll;
 
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
-
-import java.util.ArrayList;
-import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Issue #13814: a null value is never found, as APOC answers it: the index of a value that is
- * not in the list, not null.
+ * Issue #13814: {@code apoc.coll.indexOf} answers -1 for a null value, and for a null list, as APOC does: a value that is not in the
+ * list. ArcadeDB's own {@code coll.indexOf} keeps answering null for them (issue #3445).
  */
-class Issue13814CollIndexOfNullTest {
-
-  private final CollIndexOf fn = new CollIndexOf();
+class Issue13814CollIndexOfNullTest extends TestHelper {
 
   @Test
-  void aNullValueIsNotFound() {
-    assertThat(fn.execute(new Object[] { new ArrayList<>(List.of(1, 2, 3)), null }, null)).isEqualTo(-1L);
+  void apocAnswersMinusOneForANullValue() {
+    assertThat(value("RETURN apoc.coll.indexOf([1, 2, 3], null) AS v")).isEqualTo(-1L);
+    assertThat(value("RETURN apoc.coll.indexOf([null], null) AS v")).isEqualTo(-1L);
   }
 
   @Test
-  void aNullValueIsNotFoundInAListThatHoldsOne() {
-    final List<Object> withNull = new ArrayList<>();
-    withNull.add(null);
-    assertThat(fn.execute(new Object[] { withNull, null }, null)).isEqualTo(-1L);
+  void apocAnswersMinusOneForANullList() {
+    assertThat(value("RETURN apoc.coll.indexOf(null, 'a') AS v")).isEqualTo(-1L);
   }
 
   @Test
-  void aValueThatIsNotThereAnswersMinusOne() {
-    assertThat(fn.execute(new Object[] { new ArrayList<>(List.of(1, 2)), 9 }, null)).isEqualTo(-1L);
+  void apocStillFindsAValue() {
+    assertThat(value("RETURN apoc.coll.indexOf([1, 2], 2) AS v")).isEqualTo(1L);
+    assertThat(value("RETURN apoc.coll.indexOf([1, 2], 9) AS v")).isEqualTo(-1L);
   }
 
   @Test
-  void aValueThatIsThereAnswersItsIndex() {
-    assertThat(fn.execute(new Object[] { new ArrayList<>(List.of(1, 2)), 2 }, null)).isEqualTo(1L);
+  void theOwnNamespaceKeepsItsNull() {
+    assertThat(value("RETURN coll.indexOf(['a'], null) AS v")).isNull();
+    assertThat(value("RETURN coll.indexOf(null, 'a') AS v")).isNull();
+    assertThat(value("RETURN coll.indexOf([1, 2], 2) AS v")).isEqualTo(1L);
   }
 
-  @Test
-  void nullListReturnsNull() {
-    assertThat(fn.execute(new Object[] { null, 1 }, null)).isNull();
+  private Object value(final String query) {
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      final Object value = rs.next().getProperty("v");
+      return value instanceof Number n ? (Object) n.longValue() : value;
+    }
   }
 }
