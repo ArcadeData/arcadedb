@@ -206,8 +206,12 @@ public class CastExpression extends MathExpression {
   }
 
   private static Object temporal(final Object value, final Type target, final CommandContext context) {
-    final Object converted = Type.convert(context == null ? null : context.getDatabase(), value, target.getDefaultJavaType());
-    if (converted == null)
+    // a number is a count of milliseconds, read as the engine reads an instant from a number: Type.convert alone takes the low
+    // 64 bits of a decimal or integer beyond the long range and the epoch for NaN, where numberToEpochUnits refuses both
+    final Object source = value instanceof Number number ? Long.valueOf(DateUtils.numberToEpochUnits(number)) : value;
+    final Object converted = Type.convert(context == null ? null : context.getDatabase(), source, target.getDefaultJavaType());
+    // Type.convert hands some values back as they are (a byte[]), so the cast checks that it got a date
+    if (!(converted instanceof Date))
       throw new CommandExecutionException("Cannot cast " + describe(value) + " to " + target.name());
     // Type.convert reads a text with a lenient date format, which turns 2020-02-30 into 2020-03-01 and 25:00:00 into the next day: a
     // cast is strict, so the calendar fields of a text are checked as written, with the format that reads it

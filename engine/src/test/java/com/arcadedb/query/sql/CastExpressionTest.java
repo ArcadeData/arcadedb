@@ -257,6 +257,19 @@ class CastExpressionTest extends TestHelper {
   }
 
   @Test
+  void aNumberOutsideTheInstantRangeOrAValueThatIsNotADateIsRefused() {
+    // 2^64 wraps to 0 through longValue(), and NaN reads as 0: neither is the epoch
+    assertThatThrownBy(() -> value("CAST(CAST('18446744073709551616' AS NUMERIC) AS TIMESTAMP)"))
+        .isInstanceOf(CommandExecutionException.class);
+    assertThatThrownBy(() -> value("$1::TIMESTAMP", Double.NaN)).isInstanceOf(CommandExecutionException.class);
+    assertThatThrownBy(() -> value("$1::DATE", new BigDecimal("-18446744073709551616"))).isInstanceOf(CommandExecutionException.class);
+    assertThatThrownBy(() -> value("$1::TIMESTAMP", (Object) new byte[] { 1, 2, 3 })).isInstanceOf(CommandExecutionException.class);
+    // the epoch itself and a count of milliseconds in range keep their value
+    assertThat(((Date) value("0::TIMESTAMP")).getTime()).isZero();
+    assertThat(((Date) value("$1::TIMESTAMP", new BigDecimal("1577934245000"))).getTime()).isEqualTo(1_577_934_245_000L);
+  }
+
+  @Test
   void aTypeNameThatIsNotAScalarTypeIsRefusedAtParse() {
     final SQLAntlrParser parser = new SQLAntlrParser(null);
     for (final String text : List.of("SELECT 1::FROBNICATE", "SELECT CAST(1 AS FROBNICATE)"))
