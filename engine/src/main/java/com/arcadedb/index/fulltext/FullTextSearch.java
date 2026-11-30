@@ -623,8 +623,8 @@ public class FullTextSearch {
    * Like {@link #resolveFullTextIndex(Database, String)}, for a caller that answers the name to whoever supplied it: an index of a
    * type the user bound to the database's context may not read is answered as one that does not exist, whatever its kind.
    *
-   * @throws com.arcadedb.exception.SchemaException if no index the caller may see carries that name
-   * @throws InvalidArgumentException               if the index exists but is not a full-text type index
+   * @throws SchemaException          if no index the caller may see carries that name
+   * @throws InvalidArgumentException if the index exists but is not a full-text type index
    */
   public static TypeIndex resolveReadableFullTextIndex(final Database database, final String indexName) {
     final TypeIndex typeIndex;
@@ -644,9 +644,9 @@ public class FullTextSearch {
    * designates only indexes of types the caller may not read, one index or an index over several types, is answered as missing.
    * An index over several types of which the caller may read at least one keeps all of its per-type indexes.
    *
-   * @throws com.arcadedb.exception.SchemaException if no index the caller may see carries that name
-   * @throws InvalidArgumentException               if the index exists but is not a full-text type index
-   * @throws CommandExecutionException              if the name is a logical index none of whose per-type indexes is left
+   * @throws SchemaException           if no index the caller may see carries that name
+   * @throws InvalidArgumentException  if the index exists but is not a full-text type index
+   * @throws CommandExecutionException if the name is a logical index none of whose per-type indexes is left
    */
   public static List<TypeIndex> resolveReadableFullTextIndexes(final Database database, final String indexName) {
     final List<TypeIndex> typeIndexes;
