@@ -28,6 +28,7 @@ import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
+import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.ListIndexExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LoadCSVClause;
@@ -37,6 +38,7 @@ import com.arcadedb.query.opencypher.ast.MapProjectionExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.MergeClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
+import com.arcadedb.query.opencypher.ast.OrderByClause;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
@@ -55,6 +57,7 @@ import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -64,6 +67,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -138,6 +142,11 @@ public final class CypherEagernessAnalyzer {
   // row binds, so only a write that NAMES their key conflicts (an opaque map write is left streaming, see observeClause(), and
   // issue #11173)
   private final Set<PropertyReadSite> pendingMatchReads;
+  // The variables the clauses planned since the last barrier read the labels or the identity of per row (labels(n), n:L,
+  // elementId(n), ...), a null element for a read through an expression or a name bound locally. A label write rewrites the
+  // vertex under another type, so it changes both, and the read of a later row runs after the write of an earlier one (issue
+  // #13655). A MATCH's own pattern and WHERE are not among them: they are reads in flight, which anyRead already weighs
+  private final Set<String>           pendingLabelReads;
   // The variables bound to a different entity on every row: a write through one of them cannot reach a read of another row
   private final Set<String> rowUniqueVariables;
   // The variables known never to hold a record (a LOAD CSV row, an UNWIND of a literal list): no record
@@ -168,6 +177,7 @@ public final class CypherEagernessAnalyzer {
     if (tracksPropertyReads) {
       pendingPropertyReads = new HashSet<>();
       pendingMatchReads = new HashSet<>();
+      pendingLabelReads = new HashSet<>();
       rowUniqueVariables = new HashSet<>();
       nonRecordVariables = new HashSet<>();
       projectedProperties = new HashMap<>();
@@ -175,6 +185,7 @@ public final class CypherEagernessAnalyzer {
     } else {
       pendingPropertyReads = Collections.emptySet();
       pendingMatchReads = Collections.emptySet();
+      pendingLabelReads = Collections.emptySet();
       rowUniqueVariables = Collections.emptySet();
       nonRecordVariables = Collections.emptySet();
       projectedProperties = Collections.emptyMap();
@@ -358,6 +369,7 @@ public final class CypherEagernessAnalyzer {
     mergeKeyPairs.clear();
     pendingPropertyReads.clear();
     pendingMatchReads.clear();
+    pendingLabelReads.clear();
   }
 
   /**
@@ -681,7 +693,12 @@ public final class CypherEagernessAnalyzer {
    * that names it as a creation only ever keeps a barrier that is not strictly needed, never drops one.
    */
   public boolean needsBarrier(final ForeachClause foreachClause, final Set<String> boundVariables) {
-    if (!anyRead || foreachClause == null)
+    if (foreachClause == null)
+      return false;
+    // a label write of the body rewrites the vertex as a SET or a REMOVE of the outer query does (issue #13655)
+    if (foreachWritesConflictingLabel(foreachClause, Set.of()))
+      return true;
+    if (!anyRead)
       return false;
     for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
       switch (innerClause.getType()) {
@@ -720,25 +737,93 @@ public final class CypherEagernessAnalyzer {
    * pattern still enumerating, or re-enumerating once per input row, reads from one type reappears in another, or is
    * gone before the scan reaches it (issue #8734: {@code OPTIONAL MATCH (), (n {..}) ... REMOVE n:l9:l8} lost one
    * row per relabelled node). Which record moves where depends on the row, so any read in flight conflicts.
-   * A property-only REMOVE rewrites the record in place and needs nothing.
+   * So does a read of the labels or the identity of a node that a clause ahead of it made for another row, after an
+   * aggregation drained the reads in flight: streamed, the rows of the second pull batch read the record the write of the
+   * first batch replaced the node with (issue #13655: {@code WITH *, labels(n1) AS l REMOVE n1:l9} grouped 100 rows with
+   * l9 and 555 without). A property-only REMOVE rewrites the record in place and needs nothing.
    */
   public boolean needsBarrier(final RemoveClause removeClause) {
-    if (!anyRead || removeClause == null)
-      return false;
-    for (final RemoveClause.RemoveItem item : removeClause.getItems())
-      if (item.getType() == RemoveClause.RemoveItem.RemoveType.LABELS)
-        return true;
-    return false;
+    return removeWritesConflictingLabel(removeClause, Set.of(), true);
   }
 
   /** True when a SET needs the barrier, i.e. when it writes a label: see {@link #needsBarrier(RemoveClause)}. */
   public boolean needsBarrier(final SetClause setClause) {
-    if (!anyRead || setClause == null || setClause.isEmpty())
+    return setWritesConflictingLabel(setClause, Set.of(), true);
+  }
+
+  /**
+   * Whether a REMOVE writes a label while a read is in flight, or a label a clause ahead of it read for another row: the
+   * write rewrites the vertex under another type, and a later row reads the replacement (issue #13655, see
+   * {@link #observeClause}).
+   *
+   * @param inFlight whether a read in flight conflicts too: not for the actions of a MERGE, whose pattern is weighed instead
+   */
+  private boolean removeWritesConflictingLabel(final RemoveClause removeClause, final Set<String> shadowed, final boolean inFlight) {
+    if (removeClause == null || !(inFlight && anyRead) && pendingLabelReads.isEmpty())
       return false;
-    for (final SetClause.SetItem item : setClause.getItems())
-      if (item.getType() == SetClause.SetType.LABELS)
+    for (final RemoveClause.RemoveItem item : removeClause.getItems())
+      if (item.getType() == RemoveClause.RemoveItem.RemoveType.LABELS && labelWriteConflicts(item.getVariable(), shadowed, inFlight))
         return true;
     return false;
+  }
+
+  /** The SET counterpart of {@link #removeWritesConflictingLabel}. */
+  private boolean setWritesConflictingLabel(final SetClause setClause, final Set<String> shadowed, final boolean inFlight) {
+    if (setClause == null || setClause.isEmpty() || !(inFlight && anyRead) && pendingLabelReads.isEmpty())
+      return false;
+    for (final SetClause.SetItem item : setClause.getItems())
+      if (item.getType() == SetClause.SetType.LABELS && labelWriteConflicts(item.getVariable(), shadowed, inFlight))
+        return true;
+    return false;
+  }
+
+  private boolean mergeWritesConflictingLabel(final MergeClause mergeClause, final Set<String> shadowed) {
+    return setWritesConflictingLabel(mergeClause.getOnCreateSet(), shadowed, false)
+        || setWritesConflictingLabel(mergeClause.getOnMatchSet(), shadowed, false);
+  }
+
+  /** A FOREACH whose body, at any nesting depth, writes a label that conflicts, see {@link #removeWritesConflictingLabel}. */
+  private boolean foreachWritesConflictingLabel(final ForeachClause foreachClause, final Set<String> shadowed) {
+    if (!anyRead && pendingLabelReads.isEmpty())
+      return false;
+    // the loop variable is a name of the body: a write through it is not a write through the outer variable it may shadow
+    final Set<String> bodyShadowed = new HashSet<>(shadowed);
+    bodyShadowed.add(foreachClause.getVariable());
+    for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
+      final boolean conflicts = switch (innerClause.getType()) {
+        case SET -> setWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed, true);
+        case REMOVE -> removeWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed, true);
+        case MERGE -> mergeWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed);
+        case FOREACH -> foreachWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed);
+        default -> false;
+      };
+      if (conflicts)
+        return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether a label write through {@code variable} (null: an expression) conflicts: any read in flight does, as a pending label
+   * read of another row does. A read through the same variable is safe when that variable holds a different entity on every row.
+   */
+  private boolean labelWriteConflicts(final String variable, final Set<String> shadowed, final boolean inFlight) {
+    if (inFlight && anyRead)
+      return true;
+    final boolean ownRowOnly = variable != null && !shadowed.contains(variable) && rowUniqueVariables.contains(variable);
+    for (final String read : pendingLabelReads)
+      if (!ownRowOnly || !variable.equals(read))
+        return true;
+    return false;
+  }
+
+  /**
+   * True when the {@code ON CREATE SET} / {@code ON MATCH SET} of a MERGE writes a label a clause ahead of it read for another
+   * row, see {@link #removeWritesConflictingLabel}. A label write of a MERGE action while a read is in flight is weighed by the
+   * MERGE's own pattern, as before.
+   */
+  public boolean needsBarrierForLabelWrites(final MergeClause mergeClause) {
+    return mergeClause != null && !pendingLabelReads.isEmpty() && mergeWritesConflictingLabel(mergeClause, Set.of());
   }
 
   /**
@@ -841,6 +926,180 @@ public final class CypherEagernessAnalyzer {
     return false;
   }
 
+  // The names bound ahead of a clause when the planner does not track them: every name, so that no variable is taken for one
+  // a clause binds anew on every row (a CREATE of a bound node creates nothing for it). Only contains() answers: observeClause()
+  // asks nothing else of its boundVariables, and the set must never be iterated, sized or copied
+  private static final Set<String> EVERY_NAME_BOUND = new AbstractSet<>() {
+    @Override
+    public boolean contains(final Object name) {
+      return true;
+    }
+
+    @Override
+    public Iterator<String> iterator() {
+      return Collections.emptyIterator();
+    }
+
+    @Override
+    public int size() {
+      return 0;
+    }
+  };
+
+  /**
+   * Whether a clause after the SET, REMOVE or MERGE at {@code writeIndex} reads per row a property or a label that write writes,
+   * or an entity whole ({@code RETURN n}, {@code properties(n)}, a node handed to a function), so that the write must run for
+   * every row before the first row moves on (issue #12656). When nothing after it does, the write hands its rows out as it writes
+   * them and the rows run clause after clause in their order, as in Neo4j, which plants its {@code Eager} only where a later
+   * read conflicts with an earlier write: in {@code SET n.a = row.v FOREACH (_ IN CASE WHEN row.v IS NULL THEN [1] ELSE [] END |
+   * REMOVE n.a)} the FOREACH of a row no longer runs after the SET of every later row (issue #13120).
+   * <p>
+   * Reads are weighed by key, as {@link #needsBarrierForPropertyWrites(SetClause)} weighs them in the other direction: a read of
+   * {@code row.v} does not conflict with a write of {@code n.a}, and a read of a variable known to hold no record (an UNWIND of a
+   * literal list or of a parameter of plain maps) conflicts with nothing. The graph reads of the clauses after it (a MATCH, a
+   * MERGE, a procedure, a subquery) are not weighed here: {@code GraphReadAnalysis.graphReadFollows} answers them. A LIMIT or a
+   * statement-level WHERE after it keeps it draining, as does anything this method cannot see, so an unsure answer costs the
+   * streaming and never the order the reads see.
+   *
+   * @param statement  the statement whose clauses these are, for its RETURN, ORDER BY, WHERE and LIMIT
+   * @param clauses    the statement's clauses in textual order
+   * @param writeIndex the index of the write clause in {@code clauses}
+   * @param parameters the parameters of the execution being planned, or null
+   */
+  public static boolean writeIsReadLater(final CypherStatement statement, final List<ClauseEntry> clauses, final int writeIndex,
+      final Map<String, Object> parameters) {
+    if (clauses == null || writeIndex < 0 || writeIndex >= clauses.size())
+      return true;
+    if (statement != null && (statement.getLimit() != null || statement.getWhereClause() != null))
+      return true;
+    final ClauseEntry write = clauses.get(writeIndex);
+    final CypherEagernessAnalyzer reads = new CypherEagernessAnalyzer(true, parameters);
+    // what the clauses up to the write bind (the variables that hold no record), without the reads they make
+    for (int i = 0; i <= writeIndex; i++)
+      reads.observeClause(clauses.get(i), false, EVERY_NAME_BOUND);
+    reads.clearReadFootprint();
+
+    boolean drained = false;
+    for (int i = writeIndex + 1; i < clauses.size() && !drained; i++) {
+      final ClauseEntry entry = clauses.get(i);
+      if (entry.getType() == ClauseEntry.ClauseType.WITH) {
+        final WithClause withClause = entry.getTypedClause();
+        if (withClause.getLimit() != null)
+          return true;
+        reads.observeWholeEntityReads(withClause);
+        // an aggregation reads its whole input before it hands out a row: what follows it reads the writes of every row
+        drained = withClause.hasAggregations();
+      } else
+        CypherExpressionWalker.walk(entry, reads.new WholeEntityReadCollector(false, Set.of()));
+      reads.observeClause(entry, false, EVERY_NAME_BOUND);
+    }
+
+    if (!drained && statement != null) {
+      final List<Expression> statementReads = new ArrayList<>();
+      if (statement.getReturnClause() != null)
+        for (final ReturnClause.ReturnItem item : statement.getReturnClause().getReturnItems())
+          statementReads.add(item.getExpression());
+      if (statement.getOrderByClause() != null)
+        for (final OrderByClause.OrderByItem item : statement.getOrderByClause().getItems())
+          statementReads.add(item.getExpressionAST());
+      for (final Expression expression : statementReads)
+        reads.observeExpressionReads(expression);
+    }
+
+    if (reads.anyRead)
+      return true;
+    return switch (write.getType()) {
+      case SET -> reads.setIsRead(write.getTypedClause());
+      case REMOVE -> {
+        final RemoveClause removeClause = write.getTypedClause();
+        yield reads.needsBarrierForPropertyWrites(removeClause) || reads.needsBarrier(removeClause);
+      }
+      case MERGE -> {
+        final MergeClause mergeClause = write.getTypedClause();
+        // a SET right after the MERGE can be absorbed by its step, which then writes it too
+        final ClauseEntry next = writeIndex + 1 < clauses.size() ? clauses.get(writeIndex + 1) : null;
+        yield reads.needsBarrierForPropertyWrites(mergeClause) || reads.needsBarrierForLabelWrites(mergeClause)
+            || reads.setIsRead(mergeClause.getOnCreateSet()) || reads.setIsRead(mergeClause.getOnMatchSet())
+            || (next != null && next.getType() == ClauseEntry.ClauseType.SET && reads.setIsRead(next.getTypedClause()));
+      }
+      default -> true;
+    };
+  }
+
+  private boolean setIsRead(final SetClause setClause) {
+    return setClause != null && (needsBarrierForPropertyWrites(setClause) || needsBarrier(setClause));
+  }
+
+  /** The reads of a WITH: its items but the ones that forward a variable as it is, its WHERE and its ORDER BY. */
+  private void observeWholeEntityReads(final WithClause withClause) {
+    final WholeEntityReadCollector collector = new WholeEntityReadCollector(false, Set.of());
+    for (final ReturnClause.ReturnItem item : withClause.getItems())
+      if (!(item.getExpression() instanceof VariableExpression))
+        CypherExpressionWalker.walk(item.getExpression(), collector);
+    if (withClause.getWhereClause() != null && withClause.getWhereClause().getConditionExpression() != null)
+      CypherExpressionWalker.walk(withClause.getWhereClause().getConditionExpression(), collector);
+    if (withClause.getOrderByClause() != null)
+      for (final OrderByClause.OrderByItem item : withClause.getOrderByClause().getItems())
+        CypherExpressionWalker.walk(item.getExpressionAST(), collector);
+  }
+
+  /** Every read of one expression the statement evaluates after its clauses (a RETURN item, an ORDER BY key). */
+  private void observeExpressionReads(final Expression expression) {
+    if (expression == null)
+      return;
+    CypherExpressionWalker.walk(expression, collectorFor(List.of()));
+    CypherExpressionWalker.walk(expression, new PropertyReadCollector(pendingPropertyReads, false, Set.of(), List.of(), Map.of()));
+    CypherExpressionWalker.walk(expression, new LabelReadCollector(false, Set.of(), List.of()));
+    CypherExpressionWalker.walk(expression, new WholeEntityReadCollector(false, Set.of()));
+  }
+
+  /**
+   * Collects a variable an expression reads whole, as a read of every key and of the labels: {@code RETURN n},
+   * {@code properties(n)}, {@code collect(n)}, {@code DELETE n}. A property access reads through the name and is not one.
+   */
+  private final class WholeEntityReadCollector implements CypherExpressionWalker.Visitor {
+    private final boolean     nested;
+    private final Set<String> shadowed;
+
+    private WholeEntityReadCollector(final boolean nested, final Set<String> shadowed) {
+      this.nested = nested;
+      this.shadowed = shadowed;
+    }
+
+    @Override
+    public void visit(final Expression expression) {
+      if (!(expression instanceof VariableExpression variable))
+        return;
+      final String name = variable.getVariableName();
+      final boolean known = !nested && name != null && !shadowed.contains(name);
+      observePropertyRead(pendingPropertyReads, known ? name : null, null, null);
+      if (!known || !nonRecordVariables.contains(name))
+        pendingLabelReads.add(known ? name : null);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      return new WholeEntityReadCollector(true, shadowed);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forLocalBindings(final String... variables) {
+      final Set<String> local = new HashSet<>(shadowed);
+      local.addAll(Arrays.asList(variables));
+      return new WholeEntityReadCollector(nested, local);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
+      if (entry.getType() == ClauseEntry.ClauseType.FOREACH) {
+        final Set<String> local = new HashSet<>(shadowed);
+        local.add(((ForeachClause) entry.getClause()).getVariable());
+        return new WholeEntityReadCollector(nested, local);
+      }
+      return this;
+    }
+  }
+
   private void observePropertyWrite(final String property, final Expression keyExpression) {
     if (property == null || keyExpression != null)
       writesAnyPropertyKey = true;
@@ -902,6 +1161,7 @@ public final class CypherEagernessAnalyzer {
           Set.of(((ForeachClause) entry.getClause()).getVariable()) :
           Set.of();
       CypherExpressionWalker.walk(entry, new PropertyReadCollector(pendingPropertyReads, false, shadowed, ownPatterns, Map.of()));
+      CypherExpressionWalker.walk(entry, new LabelReadCollector(false, shadowed, ownPatterns));
     }
 
     switch (entry.getType()) {
@@ -1256,6 +1516,17 @@ public final class CypherEagernessAnalyzer {
 
     forgetRenamedVariables(pendingPropertyReads, star, forwarded, rebound);
     forgetRenamedVariables(pendingMatchReads, star, forwarded, rebound);
+    // a label read through a name that no longer means the same entity is a read through an unknown one
+    boolean labelReadRenamed = false;
+    for (final Iterator<String> it = pendingLabelReads.iterator(); it.hasNext(); ) {
+      final String name = it.next();
+      if (name != null && isRenamed(name, star, forwarded, rebound)) {
+        it.remove();
+        labelReadRenamed = true;
+      }
+    }
+    if (labelReadRenamed)
+      pendingLabelReads.add(null);
   }
 
   private static void forgetRenamedVariables(final Set<PropertyReadSite> reads, final boolean star, final Set<String> forwarded,
@@ -1425,6 +1696,83 @@ public final class CypherEagernessAnalyzer {
     private void read(final String variable, final String key, final String pair) {
       final boolean known = !nested && variable != null && !shadowed.contains(variable);
       observePropertyRead(sink, known ? variable : null, key, known && pair != null && !shadowed.contains(pair) ? pair : null);
+    }
+  }
+
+  /**
+   * Collects into {@link #pendingLabelReads} what one clause reads per row that a label write changes: the labels of a node
+   * ({@code labels(n)}, a label predicate {@code n:L}, the labels a pattern predicate requires of a bound node) and, since the
+   * write moves the vertex to a record of another type, any function handed a whole entity ({@code elementId(n)},
+   * {@code toJson(n)}, ...). Inside a nested statement, or for a name bound locally, the variable is recorded as unknown.
+   */
+  private final class LabelReadCollector implements CypherExpressionWalker.Visitor {
+    private final boolean           nested;
+    private final Set<String>       shadowed;
+    // the patterns the clause itself creates or merges: their labels are written, not read
+    private final List<PathPattern> ownPatterns;
+
+    private LabelReadCollector(final boolean nested, final Set<String> shadowed, final List<PathPattern> ownPatterns) {
+      this.nested = nested;
+      this.shadowed = shadowed;
+      this.ownPatterns = ownPatterns;
+    }
+
+    @Override
+    public void visit(final Expression expression) {
+      if (!(expression instanceof FunctionCallExpression call) || call.isAggregation())
+        return;
+      final boolean readsLabels = call.getFunctionName() != null && call.getFunctionName().toLowerCase(Locale.ROOT).contains("label");
+      for (final Expression argument : call.getArguments())
+        if (argument instanceof VariableExpression variable)
+          read(variable.getVariableName());
+        else if (readsLabels && !(argument instanceof LiteralExpression))
+          read(null);
+    }
+
+    @Override
+    public void visitPredicate(final BooleanExpression predicate) {
+      if (predicate instanceof LabelCheckExpression labelCheck)
+        read(labelCheck.getVariableExpression() instanceof VariableExpression variable ? variable.getVariableName() : null);
+    }
+
+    @Override
+    public void visitPattern(final PathPattern pattern) {
+      for (final PathPattern own : ownPatterns)
+        if (own == pattern)
+          return;
+      for (final NodePattern node : pattern.getNodes())
+        if (node.hasLabels() || node.hasDynamicLabels())
+          read(node.getVariable());
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      return new LabelReadCollector(true, shadowed, List.of());
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forLocalBindings(final String... variables) {
+      final Set<String> local = new HashSet<>(shadowed);
+      local.addAll(Arrays.asList(variables));
+      return new LabelReadCollector(nested, local, ownPatterns);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
+      if (entry.getType() == ClauseEntry.ClauseType.FOREACH) {
+        final Set<String> local = new HashSet<>(shadowed);
+        local.add(((ForeachClause) entry.getClause()).getVariable());
+        return new LabelReadCollector(nested, local, ownPatterns);
+      }
+      return this;
+    }
+
+    private void read(final String variable) {
+      if (variable != null && !nested && !shadowed.contains(variable)) {
+        if (!nonRecordVariables.contains(variable))
+          pendingLabelReads.add(variable);
+      } else
+        pendingLabelReads.add(null);
     }
   }
 

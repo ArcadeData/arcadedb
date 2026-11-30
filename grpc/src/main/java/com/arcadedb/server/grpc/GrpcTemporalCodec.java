@@ -28,6 +28,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.time.OffsetTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -49,7 +50,9 @@ import java.util.logging.Level;
  *   <li>A value that holds more than an instant - a {@link ZonedDateTime}, an {@link OffsetTime}, a {@link LocalTime} - as
  *   its ISO text tagged {@value #ZONED_DATETIME}, {@value #OFFSET_TIME} or {@value #LOCAL_TIME}. A {@code ZONED_DATETIME}
  *   compares by instant, then offset, then zone id, so a bare instant cannot be written back as a predicate that matches the
- *   stored value; the text is the shape the JSON and Bolt surfaces already carry.</li>
+ *   stored value; the text is the shape the JSON and Bolt surfaces already carry. An {@link OffsetDateTime} travels as the
+ *   same tagged text, its offset being the zone, and is decoded as the {@link ZonedDateTime} of the same instant and offset,
+ *   which the engine binds in a predicate as it binds the {@link OffsetDateTime} itself (issue #13181).</li>
  *   <li>A {@link CypherDuration} - months, days, seconds and nanoseconds, with no epoch form - as its ISO text tagged
  *   {@value #DURATION} (issue #10034). The text is the storage encoding ({@code toString()} / {@code parse()}), which keeps
  *   all four components apart and round-trips every value, including a negative number of seconds with a positive
@@ -91,6 +94,8 @@ public final class GrpcTemporalCodec {
       return timestamp(instant.getEpochSecond(), instant.getNano(), DATETIME);
     if (o instanceof ZonedDateTime zdt)
       return text(DateTimeFormatter.ISO_ZONED_DATE_TIME.format(zdt), ZONED_DATETIME);
+    if (o instanceof OffsetDateTime odt)
+      return text(DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(odt), ZONED_DATETIME);
     if (o instanceof OffsetTime ot)
       return text(DateTimeFormatter.ISO_OFFSET_TIME.format(ot), OFFSET_TIME);
     if (o instanceof LocalTime lt)
