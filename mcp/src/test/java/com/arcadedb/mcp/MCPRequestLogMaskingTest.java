@@ -166,6 +166,41 @@ class MCPRequestLogMaskingTest {
     assertThat(logged).doesNotContain(VALUE).doesNotContain("first");
   }
 
+  /** The JSON text of a record escapes quotes and line breaks, so a text inside a record is masked as it was sent. */
+  @Test
+  void aTextInsideARecordIsMaskedAsItWasSent() {
+    final JSONObject properties = new JSONObject()
+        .put("note", "ALTER USER bob SET PASSWORD \"first second-" + VALUE + "\" CHANGE NOT REQUIRED")
+        .put("lines", new JSONArray().put("SET PASSWORD\n'third fourth-" + VALUE + "'"))
+        .put("kept", "plain \"quoted\" text");
+    final JSONObject args = new JSONObject().put("setProperties", properties);
+    final String before = args.toString();
+
+    final String logged = MCPDispatcher.formatArgs("upsert_entity", args);
+
+    assertThat(logged).doesNotContain(VALUE).doesNotContain("second").doesNotContain("fourth");
+    assertThat(logged).contains("SET PASSWORD *** CHANGE NOT REQUIRED").contains("\"kept\":\"plain \\\"quoted\\\" text\"");
+    assertThat(args.toString()).as("the arguments the tool runs with are not touched").isEqualTo(before);
+  }
+
+  /** A member name is recognized as it was sent, not as the JSON text of the record escapes it. */
+  @Test
+  void aMemberNameThatTheRecordTextEscapesIsRecognized() {
+    final String logged = MCPDispatcher.formatArgs("upsert_entity", new JSONObject().put("setProperties", new JSONObject()
+        .put("identified\tby", VALUE)
+        .put("nested", new JSONArray().put(new JSONObject().put("identified\nby", "second-" + VALUE)))));
+
+    assertThat(logged).doesNotContain(VALUE).contains("***");
+  }
+
+  /** The line is written before the tool runs: a record it cannot copy is left out of it, and the tool answers for the value. */
+  @Test
+  void aRecordWithANumberTooLargeToReadIsLeftOutOfTheLine() {
+    final JSONObject args = new JSONObject("{\"setProperties\":{\"note\":\"a\\nb\",\"n\":1e5000},\"database\":\"db\"}");
+
+    assertThat(MCPDispatcher.formatArgs("upsert_entity", args)).contains("setProperties=...").contains("database=\"db\"");
+  }
+
   @Test
   void anArgumentNameWithALineBreakStaysOnItsLine() {
     final String logged = MCPDispatcher.formatArgs("query", new JSONObject().put("limit\n2026-11-27 forged", 5));

@@ -77,9 +77,10 @@ public class MCPDispatcher {
   private static final int    LOGGED_TEXT_LENGTH = 100;
   /** How far past {@link #LOGGED_TEXT_LENGTH} the request log looks for a value that starts before the cut and ends after it. */
   private static final int    LOGGED_TEXT_MARGIN = 256;
-  /** How deep the request log follows a record argument to replace the members named like a credential; deeper is not shown. */
+  /** How deep the request log follows a record argument to mask the copy it writes; deeper is not shown. */
   private static final int    MAX_LOGGED_DEPTH   = 32;
-  private static final String LOGGED_TOO_DEEP    = "...";
+  /** What the request log writes in place of a part of a record argument it does not show. */
+  private static final String LOGGED_NOT_SHOWN   = "...";
 
   /** What a reply says about a value nested too deeply to be written out: the call fails, the transport goes on serving. */
   static final String NESTING_TOO_DEEP_MESSAGE = "the value is nested too deeply to be processed";
@@ -755,22 +756,32 @@ public class MCPDispatcher {
   }
 
   /**
-   * A record argument as the request log carries it: its JSON text, masked. When the mask finds something, the members whose name
-   * is a credential keyword are also replaced whole, in a copy (the arguments of the call are not touched): a member such as
-   * {@code "password":["a","b"]} has no single delimiter a text mask could end its value on. A record with nothing to mask is
-   * rendered as it is, with no copy.
+   * A record argument as the request log carries it: its JSON text, masked. That text escapes the quotes and the line breaks the
+   * mask reads a value by, and a member such as {@code "password":["a","b"]} has no single delimiter a text mask could end its
+   * value on. So when the text holds an escape, or the mask finds something in it, what is written is a copy made for the log
+   * (the arguments of the call are not touched), where a member whose name is a credential keyword is replaced whole and every
+   * text value is masked as it was sent. Otherwise the record is rendered as it is, with no copy: a JSON text without an escape
+   * holds every name and text value as it is.
    */
   private static String loggedRecord(final JSONObject record) {
     final String text = record.toString();
-    if (RunningQuery.maskCredentials(text).equals(text))
+    if (text.indexOf('\\') < 0 && RunningQuery.maskCredentials(text).equals(text))
       return text;
-    return RunningQuery.maskCredentials(withoutCredentialMembers(record, 0).toString());
+    try {
+      return RunningQuery.maskCredentials(withoutCredentialMembers(record, 0).toString());
+    } catch (final JSONException | NumberFormatException e) {
+      // A number the copy cannot read (more digits, or a larger exponent, than JSONObject accepts). This line is written before
+      // the tool runs, so the record is left out of it rather than failing the call here: the tool answers for the value
+      return LOGGED_NOT_SHOWN;
+    }
   }
 
   private static Object withoutCredentialMembers(final Object value, final int depth) {
+    if (value instanceof String text)
+      return RunningQuery.maskCredentials(text);
     if (value instanceof JSONObject record) {
       if (depth >= MAX_LOGGED_DEPTH)
-        return LOGGED_TOO_DEEP;
+        return LOGGED_NOT_SHOWN;
       final JSONObject copy = new JSONObject();
       for (final String name : record.keySet())
         copy.put(name, isCredentialName(name) ? "***" : withoutCredentialMembers(record.get(name), depth + 1));
@@ -778,7 +789,7 @@ public class MCPDispatcher {
     }
     if (value instanceof JSONArray list) {
       if (depth >= MAX_LOGGED_DEPTH)
-        return LOGGED_TOO_DEEP;
+        return LOGGED_NOT_SHOWN;
       final JSONArray copy = new JSONArray(list.length());
       for (int i = 0; i < list.length(); i++)
         copy.put(withoutCredentialMembers(list.get(i), depth + 1));
