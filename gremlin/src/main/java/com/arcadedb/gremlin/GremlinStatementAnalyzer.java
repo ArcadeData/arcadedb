@@ -20,6 +20,7 @@ package com.arcadedb.gremlin;
 
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
+import org.antlr.v4.runtime.tree.ParseTree;
 import org.apache.commons.configuration2.Configuration;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinAntlrToJava;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinParser;
@@ -38,6 +39,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddEdgeStepContra
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddVertexStepContract;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.MergeStepContract;
 import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.AddPropertyStepContract;
+import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.InjectStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.IoStep;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
@@ -59,9 +61,11 @@ import java.util.Set;
  * <ul>
  * <li>a terminal step is never applied, and neither is a transaction control ({@code g.tx().commit()})</li>
  * <li>every statement of a script counts, while the script engine answers only the last one, so a write before a read is a write</li>
- * <li>a traversal that has to run to build another one, a terminated traversal passed as an argument
- * ({@code g.V(g.V().has('name','a').id().next())}), runs only when it reads: the source it is built from carries
- * {@link WriteRefusingStrategy}, which stops one that writes before its first step, and the script is then a write</li>
+ * <li>nor is a traversal that execution runs to build another one, a terminated traversal passed as an argument
+ * ({@code g.V(g.V().has('name','a').id().next())}): the source it is built from carries {@link ArgumentTraversalStrategy}, which
+ * puts a constant in place of its steps, so building reads nothing. The value of an argument does not change what the traversal
+ * that takes it does, unless it is a traversal itself, written as a value inside the argument: each of those is read too. An
+ * argument that writes stops the building, and the script is then a write</li>
  * <li>the strategies are not applied either, so a traversal that a strategy holds in its configuration
  * ({@code g.withStrategies(SubgraphStrategy(vertices: ...))}), which only becomes steps when they are, is read from there</li>
  * </ul>
@@ -76,6 +80,9 @@ final class GremlinStatementAnalyzer {
   private static final Set<OperationType> ANY_OPERATION = Set.of(OperationType.values());
   // DEEPER THAN THE CONFIGURATION OF A STRATEGY IS BUILT ON PURPOSE: BEYOND IT THE CONFIGURATION IS TAKEN FOR A WRITE
   private static final int                MAX_CONFIGURATION_DEPTH = 32;
+  // STANDS FOR THE VALUE OF A TRAVERSAL PASSED AS AN ARGUMENT. NOT null, WHICH tryNext() AND SEVERAL ARGUMENTS REFUSE. A STRING, AS THE
+  // LABEL OF mergeV()/mergeE() HAS TO BE, AND ONE THAT READS AS THE NUMBER SeedStrategy ASKS FOR
+  private static final String             ARGUMENT_VALUE          = "0";
 
   private GremlinStatementAnalyzer() {
   }
@@ -107,11 +114,11 @@ final class GremlinStatementAnalyzer {
   }
 
   /**
-   * {@code source} with {@link WriteRefusingStrategy}: a traversal built from it that writes is stopped before its first step, with
-   * a {@link WriteRefusedException}.
+   * {@code source} with {@link ArgumentTraversalStrategy}: running a traversal built from it reads and writes nothing, and one that
+   * would write raises a {@link WriteRefusedException}.
    */
   static GraphTraversalSource guarded(final GraphTraversalSource source) {
-    return source.withStrategies(WriteRefusingStrategy.INSTANCE);
+    return source.withStrategies(ArgumentTraversalStrategy.INSTANCE);
   }
 
   static QueryEngine.AnalyzedQuery read() {
@@ -119,7 +126,8 @@ final class GremlinStatementAnalyzer {
   }
 
   /**
-   * The traversal of every statement of {@code query}, built and not run. Package-private for the tests.
+   * The traversal of every statement of {@code query}, and every traversal written as a value inside an argument that is a
+   * terminated traversal, built and not run. Package-private for the tests.
    */
   static List<Traversal.Admin<?, ?>> traversalsOf(final GraphTraversalSource source, final String query,
       final Map<String, Object> parameters) {
@@ -302,30 +310,58 @@ final class GremlinStatementAnalyzer {
 
     @Override
     public Object visitQuery(final GremlinParser.QueryContext ctx) {
-      if (ctx.rootTraversal() != null)
+      if (ctx.rootTraversal() != null) {
         // WITH OR WITHOUT ITS TERMINAL STEP, WHICH IS WHAT WOULD RUN IT
         traversals.add(new TraversalRootVisitor<>(this).visitRootTraversal(ctx.rootTraversal()).asAdmin());
-      else if (ctx.query() != null)
+        addTraversalValuesOfArguments(ctx.rootTraversal(), false);
+      } else if (ctx.query() != null)
         // <query>.toString()
         visitQuery(ctx.query());
       // A BARE TRAVERSAL SOURCE, A TRANSACTION CONTROL OR AN EMPTY STATEMENT: NOTHING THAT READS OR WRITES THE GRAPH
       return null;
     }
+
+    /**
+     * Adds the traversals written as values inside the arguments that are terminated traversals. Such an argument can answer one of
+     * them ({@code g.inject(__.drop()).next()}), which the step that takes the argument then runs, while the analysis gives that
+     * step {@link #ARGUMENT_VALUE}: what they write counts for the statement. Built and not run, as the others are.
+     */
+    private void addTraversalValuesOfArguments(final ParseTree tree, final boolean inArgument) {
+      for (int i = 0; i < tree.getChildCount(); i++) {
+        final ParseTree child = tree.getChild(i);
+        // A TRAVERSAL THAT IS A VALUE IS A LITERAL: THE ONE A STEP RUNS AS ITS CHILD IS PART OF THE ARGUMENT, CHECKED WITH IT
+        if (inArgument && tree instanceof GremlinParser.GenericLiteralContext
+            && child instanceof GremlinParser.NestedTraversalContext nested)
+          traversals.add(new TraversalRootVisitor<>(this).visitNestedTraversal(nested).asAdmin());
+        addTraversalValuesOfArguments(child, inArgument || child instanceof GremlinParser.TerminatedTraversalContext);
+      }
+    }
   }
 
   /**
-   * On the source the analysis builds from, so it runs only for a traversal that is executed while the script is built: a terminated
-   * traversal passed as an argument. One that writes is stopped before its first step.
+   * On the source the analysis builds from, so it is applied only to a traversal that is run while the script is built: a terminated
+   * traversal passed as an argument. Its steps give way to a single {@link #ARGUMENT_VALUE}, which is what its terminal step then
+   * answers. One that writes raises a {@link WriteRefusedException} instead. A decoration strategy, so it comes before every strategy
+   * that prepares the steps for running.
    */
-  private static final class WriteRefusingStrategy extends AbstractTraversalStrategy<TraversalStrategy.VerificationStrategy>
-      implements TraversalStrategy.VerificationStrategy {
-    private static final WriteRefusingStrategy INSTANCE = new WriteRefusingStrategy();
+  private static final class ArgumentTraversalStrategy extends AbstractTraversalStrategy<TraversalStrategy.DecorationStrategy>
+      implements TraversalStrategy.DecorationStrategy {
+    private static final ArgumentTraversalStrategy INSTANCE = new ArgumentTraversalStrategy();
 
     @Override
     public void apply(final Traversal.Admin<?, ?> traversal) {
-      // THE CHILDREN ARE READ FROM THEIR ROOT
-      if (traversal.isRoot() && collectWrites(traversal, EnumSet.noneOf(OperationType.class)))
+      // THE CHILDREN ARE READ FROM THEIR ROOT, AND GO WITH ITS STEPS
+      if (!traversal.isRoot())
+        return;
+
+      // THE CONFIGURATION OF THE STRATEGIES IS READ TOO: THE ORDER AMONG DECORATION STRATEGIES IS NOT FIXED, SO ONE MAY NOT HAVE ADDED
+      // ITS STEPS YET
+      final EnumSet<OperationType> writes = EnumSet.noneOf(OperationType.class);
+      if (collectWrites(traversal, writes) || collectStrategyWrites(traversal, writes, 0))
         throw new WriteRefusedException();
+
+      TraversalHelper.removeAllSteps(traversal);
+      traversal.addStep(new InjectStep<>(traversal, ARGUMENT_VALUE));
     }
   }
 
