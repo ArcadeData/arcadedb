@@ -1508,14 +1508,14 @@ class CypherMergeSemanticsTest {
     }
 
     @Test
-    void aDynamicLabelThatIsNullContributesNothingAndLeavesTheNodeInTheNoLabelType() {
-      // the same contract as SET n:$(null): null adds no label, so with no static label the node lands in ~NO_LABEL~
-      database.transaction(() -> {
-        database.command("opencypher", "CREATE (n:$(null) {uuid: 'cn'})").close();
-        database.command("opencypher", "MERGE (n:$(null) {uuid: 'mn'})").close();
-      });
+    void aDynamicLabelThatIsNullIsATypeErrorAndCreatesNothing() {
+      // as SET n:$(null), MATCH n:$(null) and Neo4j do (issue #13983): it used to add no label and land the node in ~NO_LABEL~
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", "CREATE (n:$(null) {uuid: 'cn'})").close()))
+          .hasMessageContaining("null");
+      assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", "MERGE (n:$(null) {uuid: 'mn'})").close()))
+          .hasMessageContaining("null");
 
-      assertThat(noLabelUuids()).containsExactlyInAnyOrder("cn", "mn");
+      assertThat(database.getSchema().existsType(Labels.NO_LABEL_TYPE)).as("no node was created").isFalse();
       assertThat(schemaTypeNames()).noneMatch(name -> name.contains("$("));
     }
 

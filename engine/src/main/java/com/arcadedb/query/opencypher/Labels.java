@@ -760,7 +760,9 @@ public final class Labels {
    * evaluated to, validating each one as a name a type can actually be created under.
    * <p>
    * The contract on the value follows Neo4j: a string is one label, a list (or array) of strings is that many
-   * labels, and {@code null} contributes nothing. Anything else is refused rather than coerced.
+   * labels. {@code null}, or a {@code null} entry of a list, is refused as anything else is, rather than contributing nothing: a
+   * missing {@code $label} parameter would otherwise create an unlabelled node, set nothing, and make {@code MERGE (n:$($label)
+   * {id: 5})} match a node of any label (issue #13983); the read paths refuse it since #12338.
    * <p>
    * The write clauses validate where the read clauses ({@code MatchNodeStep} and friends) deliberately do not:
    * a nonsense label in a pattern matches nothing and is harmless, whereas the same value on a write path becomes
@@ -776,20 +778,15 @@ public final class Labels {
    * @throws CommandSemanticException when the value, or an entry of it, cannot be used as a label
    */
   public static void appendDynamicLabels(final List<String> target, final Object value, final String clause) {
-    if (value == null)
-      return;
-
     if (value instanceof Iterable<?> iterable) {
       for (final Object item : iterable)
-        if (item != null)
-          target.add(requireUsableLabel(item, clause));
+        target.add(requireUsableLabel(item, clause));
       return;
     }
 
     if (value instanceof Object[] array) {
       for (final Object item : array)
-        if (item != null)
-          target.add(requireUsableLabel(item, clause));
+        target.add(requireUsableLabel(item, clause));
       return;
     }
 
@@ -797,6 +794,9 @@ public final class Labels {
   }
 
   private static String requireUsableLabel(final Object value, final String clause) {
+    if (value == null)
+      throw new CommandSemanticException("A dynamic label expression in " + clause + " must evaluate to a string or a "
+          + "list of strings, but it evaluated to null");
     if (!(value instanceof String label))
       throw new CommandSemanticException("A dynamic label expression in " + clause + " must evaluate to a string or a "
           + "list of strings, but it evaluated to " + value.getClass().getSimpleName() + " (" + value + ")");

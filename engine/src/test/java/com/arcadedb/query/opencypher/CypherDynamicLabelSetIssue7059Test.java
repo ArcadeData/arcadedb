@@ -179,13 +179,13 @@ class CypherDynamicLabelSetIssue7059Test extends TestHelper {
     assertThat(schemaTypeNames()).noneMatch(name -> name.equals("42"));
   }
 
-  /** A dynamic label that evaluates to null contributes nothing, matching the read-path contract. */
+  /** A dynamic label that evaluates to null is a type error, as it is on the read paths (#12338) and in Neo4j; nothing is written (#13983). */
   @Test
-  void aNullDynamicLabelContributesNothing() {
-    database.transaction(() -> {
-      database.command("opencypher", "CREATE (:Entity {uuid: 'a'})").close();
-      database.command("opencypher", "MATCH (n:Entity {uuid: 'a'}) SET n:$(n.missing)").close();
-    });
+  void aNullDynamicLabelIsATypeError() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:Entity {uuid: 'a'})").close());
+
+    assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher",
+        "MATCH (n:Entity {uuid: 'a'}) SET n:$(n.missing)").close())).hasMessageContaining("null");
 
     final ResultSet rs = database.query("opencypher", "MATCH (n:Entity {uuid: 'a'}) RETURN labels(n) AS l");
     assertThat(rs.next().<List<String>>getProperty("l")).containsExactly("Entity");
