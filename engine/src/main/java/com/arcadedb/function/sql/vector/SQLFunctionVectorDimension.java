@@ -20,7 +20,6 @@ package com.arcadedb.function.sql.vector;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSQLParsingException;
-import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.util.List;
@@ -67,9 +66,6 @@ public class SQLFunctionVectorDimension extends SQLFunctionVectorAbstract {
       case short[] shortArray -> shortArray.length;
       case Object[] objArray -> objArray.length;
       case List<?> list -> list.size();
-      // A vector.toString() image ('[1.0, 2.0]', '1.0 2.0', ...) is parsed by VectorUtils.toFloatArray for every other vector.* function,
-      // so its dimension is the one that parse reads
-      case String string -> VectorUtils.toFloatArray(string).length;
       default ->
           throw new CommandSQLParsingException("Vector must be an array or list, found: " + vector.getClass().getSimpleName());
     };

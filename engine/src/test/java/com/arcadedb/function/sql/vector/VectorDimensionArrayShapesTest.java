@@ -60,18 +60,6 @@ class VectorDimensionArrayShapesTest extends TestHelper {
   }
 
   @Test
-  void aStringVectorHasTheDimensionItsSiblingsRead() {
-    // VectorUtils.toFloatArray also parses the vector.toString formats, so vector.magnitude('[3, 4]') is 5: the dimension of the same
-    // string must be read the same way rather than refused
-    assertThat(magnitude("[3, 4]")).isEqualTo(5.0f);
-    assertThat(dimension("[3, 4]")).isEqualTo(2);
-    assertThat(dimension("[0.1, 0.2, 0.3]")).isEqualTo(3);
-    assertThat(dimension("0.1 0.2 0.3 0.4")).isEqualTo(4);
-    assertThat(dimension("[]")).isEqualTo(0);
-    assertThatThrownBy(() -> dimension("[1, abc]")).isInstanceOf(Exception.class);
-  }
-
-  @Test
   void listsAndBoxedArraysKeepTheirDimension() {
     assertThat(dimension(List.of(1, 2, 3, 4))).isEqualTo(4);
     assertThat(dimension(new Object[] { 1.5, 2.5 })).isEqualTo(2);
