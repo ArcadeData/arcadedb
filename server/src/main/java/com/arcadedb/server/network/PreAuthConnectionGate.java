@@ -351,7 +351,8 @@ public class PreAuthConnectionGate {
     for (int i = 0; i < args.length; i++)
       if (args[i] instanceof String text) {
         final String shown = ErrorConcealment.singleLine(text);
-        if (shown != text) {
+        // singleLine() hands back the same instance when nothing changed, which equals() answers without reading the text
+        if (!shown.equals(text)) {
           if (result == args)
             result = args.clone();
           result[i] = shown;

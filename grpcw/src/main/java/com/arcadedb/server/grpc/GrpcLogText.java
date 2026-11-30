@@ -27,7 +27,10 @@ import com.arcadedb.server.ErrorConcealment;
  * @author lvca (l.garulli@arcadedata.com)
  */
 final class GrpcLogText {
-  /** The most characters of one text a log record shows, enough for the words of an error around the names it repeats. */
+  /**
+   * The most characters of one text a log record shows, enough for the words of an error around the names it repeats. The
+   * bound of {@link GrpcErrorMapper#MAX_ENCODED_DESCRIPTION} is another measure: the bytes a client accepts on the wire.
+   */
   static final int MAX_LENGTH = 1024;
 
   /** The causes of a throwable that are copied: a chain longer than this, or one that loops, is cut. */
