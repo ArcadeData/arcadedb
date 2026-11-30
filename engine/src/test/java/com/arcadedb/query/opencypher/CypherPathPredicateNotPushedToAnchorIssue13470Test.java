@@ -67,4 +67,10 @@ class CypherPathPredicateNotPushedToAnchorIssue13470Test extends TestHelper {
     assertThat(lengths("WHERE img.id = 'i' AND length(p) = 2")).containsExactly(2L);
     assertThat(lengths("WHERE img.id = 'i' AND length(p) = 3")).isEmpty();
   }
+
+  @Test
+  void aPathPredicateComparingTheAnchorPropertyIsDecidedOnThePath() {
+    assertThat(lengths("WHERE ALL(x IN nodes(p) WHERE x.id <> img.id)")).containsExactly(2L);
+    assertThat(lengths("WHERE img.id = 'i' AND size([x IN nodes(p) WHERE x.id = img.id]) = 0")).containsExactly(2L);
+  }
 }
