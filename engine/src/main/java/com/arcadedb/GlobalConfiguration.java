@@ -3881,6 +3881,36 @@ public enum GlobalConfiguration {
       (topology plus the directed metric) and 20 more once undirected (BOTH) queries are served too, so the worst \
       case at the default is about 830 bytes, or 1.2 KB, per routed edge""",
       Integer.class, 16),
+
+  GAV_AUTO_CREATE("arcadedb.gavAutoCreate", SCOPE.DATABASE,
+      """
+      When true, opening a database that has no Graph Analytical View (GAV/CSR) of its own builds one automatically, named \
+      '_auto', so traversals, counts and the algo.* procedures are accelerated without a CREATE GRAPH ANALYTICAL VIEW. Only \
+      a small graph gets one: it must hold at least one edge, at most arcadedb.gavAutoCreateMaxEdges edges, and its \
+      estimated view must fit in arcadedb.gavAutoCreateMaxHeapPercent of the heap. The view covers every vertex and edge \
+      type, copies no property (topology only), and is kept up to date on every commit (SYNCHRONOUS). Its definition is \
+      not stored in the schema: the decision is taken again at every open, so the view (and its persisted CSR file) goes \
+      away once the graph has grown past the limits or the setting is turned off, and a database with a view created by \
+      hand never gets one. For the same reason DROP GRAPH ANALYTICAL VIEW _auto frees it only until the next open: turn \
+      the setting off for the database to keep it without one. \
+      Like any view, it is persisted on a clean close and reused on the next open when nothing was committed in between \
+      (see arcadedb.gavPersistCsr). The size and memory are checked when the database opens, not while it grows. A \
+      database that keeps ingesting edges pays for keeping the view up to date (the overlay, and a background rebuild \
+      every 10,000 changed edges), so leave the setting off for write-heavy loads (issue #11439)""",
+      Boolean.class, false),
+
+  GAV_AUTO_CREATE_MAX_EDGES("arcadedb.gavAutoCreateMaxEdges", SCOPE.DATABASE,
+      """
+      Largest graph, as its number of edges (every edge type counted), that gets an automatic Graph Analytical View when \
+      arcadedb.gavAutoCreate is on. Checked when the database opens. Lightweight edges have no record and are not counted""",
+      Long.class, 1_000_000L),
+
+  GAV_AUTO_CREATE_MAX_HEAP_PERCENT("arcadedb.gavAutoCreateMaxHeapPercent", SCOPE.DATABASE,
+      """
+      Memory budget of an automatic Graph Analytical View (arcadedb.gavAutoCreate), as a percentage of the maximum heap. \
+      When the view estimated from the vertex and edge counts at open (about 8 bytes per edge, plus 16 bytes per vertex \
+      and 8 more per vertex and edge type) does not fit, no view is built. Checked when the database opens""",
+      Integer.class, 10),
   ;
 
   /**

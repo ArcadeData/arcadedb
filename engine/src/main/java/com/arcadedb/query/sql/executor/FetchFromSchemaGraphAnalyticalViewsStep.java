@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.olap.ContractionHierarchy;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.graph.olap.GraphAnalyticalViewAutoCreate;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.serializer.json.JSONArray;
@@ -55,7 +56,8 @@ public class FetchFromSchemaGraphAnalyticalViewsStep extends AbstractFetchFromSc
    * built. Shared with the Cypher procedure {@code db.analyticalView.list} (issue #11438), so both list the same figures.
    */
   public static void describeAll(final Database database, final Consumer<ResultInternal> sink) {
-    final JSONObject extension = database.getSchema().getExtension(GraphAnalyticalViewPersistence.EXTENSION_KEY);
+    final JSONObject extension = withAutomaticView(database,
+        database.getSchema().getExtension(GraphAnalyticalViewPersistence.EXTENSION_KEY));
     if (extension != null) {
       final List<String> names = new ArrayList<>(extension.keySet());
       Collections.sort(names, String::compareToIgnoreCase);
@@ -125,6 +127,19 @@ public class FetchFromSchemaGraphAnalyticalViewsStep extends AbstractFetchFromSc
         sink.accept(r);
       }
     }
+  }
+
+  /**
+   * The automatic view (arcadedb.gavAutoCreate, issue #11439) has no definition in the schema, which a reopen re-decides: it is
+   * listed from the live view, so the heap it takes is visible like any other view's.
+   */
+  private static JSONObject withAutomaticView(final Database database, final JSONObject extension) {
+    final JSONObject automatic = GraphAnalyticalViewAutoCreate.definitionOf(database);
+    if (automatic == null)
+      return extension;
+    final JSONObject all = extension != null ? new JSONObject(extension.toString()) : new JSONObject();
+    all.put(GraphAnalyticalViewAutoCreate.VIEW_NAME, automatic);
+    return all;
   }
 
   private static List<String> jsonArrayToList(final JSONArray array) {
