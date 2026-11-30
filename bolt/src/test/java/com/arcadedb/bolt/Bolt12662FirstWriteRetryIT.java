@@ -27,10 +27,13 @@ import org.neo4j.driver.AuthTokens;
 import org.neo4j.driver.Config;
 import org.neo4j.driver.Driver;
 import org.neo4j.driver.GraphDatabase;
+import org.neo4j.driver.Result;
 import org.neo4j.driver.Session;
 import org.neo4j.driver.SessionConfig;
 import org.neo4j.driver.TransactionConfig;
 import org.neo4j.driver.Transaction;
+import org.neo4j.driver.exceptions.ClientException;
+import org.neo4j.driver.exceptions.Neo4jException;
 import org.neo4j.driver.exceptions.TransientException;
 
 import java.time.Duration;
@@ -108,6 +111,25 @@ public class Bolt12662FirstWriteRetryIT extends BaseBoltServerTest {
     }
   }
 
+  /** A fresh transaction would orphan the result set still open on the old one, so the refusal goes to the client. */
+  @Test
+  void aWriteIsNotRunAgainWhileAnotherStreamIsOpen() {
+    try (final Driver driver = getDriver();
+        final Session session = driver.session(SessionConfig.builder().withDatabase(getDatabaseName()).withFetchSize(2).build())) {
+      final Transaction tx = session.beginTransaction();
+      // 100 rows with a fetch size of 2: the stream stays open, unconsumed
+      final Result open = tx.run("UNWIND range(1, 100) AS i RETURN i");
+      assertThat(open.next().get("i").asLong()).isEqualTo(1L);
+      final AtomicInteger refused = refuseRecordCreations(1);
+      assertThatThrownBy(() -> tx.run("CREATE (n:Row {id: 1})").consume()).isInstanceOf(TransientException.class);
+      assertThat(refused.get()).isEqualTo(1);
+      // Closing the failed transaction reports it terminated, through the unconsumed stream
+      assertThatThrownBy(tx::close).isInstanceOf(Neo4jException.class);
+      FailPoints.disarmAll();
+      assertThat(session.run("MATCH (n:Row) RETURN count(n) AS c").single().get("c").asLong()).isEqualTo(0L);
+    }
+  }
+
   @Test
   void aStatementRefusedAtEveryAttemptGoesBackToTheDriver() {
     try (final Driver driver = getDriver(); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
@@ -123,12 +145,13 @@ public class Bolt12662FirstWriteRetryIT extends BaseBoltServerTest {
   @Test
   void aRefusedStatementIsNotRunAgainAfterTheTransactionDeadline() {
     try (final Driver driver = getDriver(); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
-      try (final Transaction tx = session.beginTransaction(TransactionConfig.builder().withTimeout(Duration.ofMillis(500)).build())) {
+      // A timeout with room for a JVM stall between BEGIN and RUN, and a sleep well past it
+      try (final Transaction tx = session.beginTransaction(TransactionConfig.builder().withTimeout(Duration.ofSeconds(4)).build())) {
         final AtomicInteger refused = new AtomicInteger();
         FailPoints.arm(FailPoints.BUCKET_CREATE_RECORD, point -> {
           if (refused.getAndIncrement() == 0) {
             try {
-              Thread.sleep(800);
+              Thread.sleep(6000);
             } catch (final InterruptedException e) {
               Thread.currentThread().interrupt();
             }
@@ -136,8 +159,8 @@ public class Bolt12662FirstWriteRetryIT extends BaseBoltServerTest {
           }
         });
         // TransactionTimedOut, not the transient conflict a driver would run again
-        assertThatThrownBy(() -> tx.run("CREATE (n:Row {id: 1})").consume()).isInstanceOf(org.neo4j.driver.exceptions.ClientException.class)
-            .satisfies(e -> assertThat(((org.neo4j.driver.exceptions.Neo4jException) e).code())
+        assertThatThrownBy(() -> tx.run("CREATE (n:Row {id: 1})").consume()).isInstanceOf(ClientException.class)
+            .satisfies(e -> assertThat(((Neo4jException) e).code())
                 .isEqualTo("Neo.ClientError.Transaction.TransactionTimedOut"));
         assertThat(refused.get()).as("the statement ran once, no retry past the deadline").isEqualTo(1);
       }
