@@ -1145,11 +1145,11 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     final List<Callable<long[]>> counts = new ArrayList<>(typeIndexes.size());
     for (final LSMSparseVectorIndex bucketIndex : typeIndexes)
       counts.add(() -> bucketIndex.countPostings(queryIndices, queryValues, countGuard));
-    final boolean serial = SparseVectorScoringPool.callerHoldsUncommittedChanges(
-        underlyingIndex.getMutableIndex().getDatabase().getDatabasePath());
+    final DatabaseInternal database = underlyingIndex.getMutableIndex().getDatabase();
+    final boolean serial = SparseVectorScoringPool.callerHoldsUncommittedChanges(database.getDatabasePath());
 
     final long[] documentFrequency = new long[queryIndices.length];
-    for (final long[] partial : SparseVectorScoringPool.runAll(counts, serial, guard))
+    for (final long[] partial : SparseVectorScoringPool.runAll(database, counts, serial, guard))
       for (int i = 0; i < documentFrequency.length; i++)
         documentFrequency[i] += partial[i];
 
