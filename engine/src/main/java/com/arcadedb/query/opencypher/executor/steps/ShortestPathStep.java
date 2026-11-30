@@ -117,8 +117,13 @@ public class ShortestPathStep extends AbstractExecutionStep {
     this.targetVariable = targetVariable;
     this.pathVariable = pathVariable;
     this.pattern = pattern;
-    this.pathPredicate = pathVariable == null || pathVariable.isEmpty() ? null : pathPredicate;
-    this.relationshipVariable = pattern != null && pattern.getRelationshipCount() == 1 && pattern.getRelationship(0).isVariableLength()
+    this.relationshipVariable = relationshipVariableOf(pattern);
+    this.pathPredicate = (pathVariable == null || pathVariable.isEmpty()) && relationshipVariable == null ? null : pathPredicate;
+  }
+
+  /** The variable of the variable-length relationship of {@code pattern}, or {@code null} when it names none. */
+  public static String relationshipVariableOf(final ShortestPathPattern pattern) {
+    return pattern != null && pattern.getRelationshipCount() == 1 && pattern.getRelationship(0).isVariableLength()
         && pattern.getRelationship(0).getVariable() != null && !pattern.getRelationship(0).getVariable().isEmpty() ?
         pattern.getRelationship(0).getVariable() : null;
   }
@@ -594,7 +599,14 @@ public class ShortestPathStep extends AbstractExecutionStep {
   }
 
   private boolean passes(final ResultInternal evalRow, final List<Object> path, final CommandContext context) {
-    evalRow.setProperty(pathVariable, TraversalPath.ofWalk(path));
+    if (pathVariable != null && !pathVariable.isEmpty())
+      evalRow.setProperty(pathVariable, TraversalPath.ofWalk(path));
+    if (relationshipVariable != null) {
+      final List<Object> relationships = new ArrayList<>(path.size() / 2);
+      for (int i = 1; i < path.size(); i += 2)
+        relationships.add(path.get(i));
+      evalRow.setProperty(relationshipVariable, relationships);
+    }
     return pathPredicate.evaluate(evalRow, context);
   }
 

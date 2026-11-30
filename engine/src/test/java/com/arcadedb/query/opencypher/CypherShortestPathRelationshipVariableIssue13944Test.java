@@ -75,6 +75,28 @@ class CypherShortestPathRelationshipVariableIssue13944Test extends TestHelper {
     }
   }
 
+  /**
+   * A WHERE conjunct that reads the relationship variable limits the search, as one on the path variable does (#13574): the shortest path
+   * whose relationships pass, not the first shortest path tested afterwards.
+   */
+  @Test
+  void aPredicateOnTheRelationshipVariableRestrictsTheSearch() {
+    database.transaction(() -> database.command("opencypher", """
+        MATCH (a:SPR {n: 'A'}), (b:SPR {n: 'B'}) CREATE (a)-[:R {w: 1}]->(:SPR {n: 'D1'})-[:R {w: 1}]->(:SPR {n: 'D2'})-[:R {w: 1}]->(b)"""));
+    // the 2-hop paths through M and X carry w = 1/2 and 9/8; the only path whose relationships are all below 5 and avoid w = 2 is the 3-hop one
+    assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WHERE all(x IN r WHERE toInteger(x.w) = 1) "
+        + "RETURN size(r) AS v")).isEqualTo(3L);
+    assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WHERE all(x IN r WHERE toInteger(x.w) < 5) "
+        + "RETURN size(r) AS v")).isEqualTo(2L);
+    // without a path variable
+    assertThat(value("MATCH (a:SPR {n: 'A'}), (b:SPR {n: 'B'}) MATCH shortestPath((a)-[r:R*]->(b)) WHERE all(x IN r WHERE toInteger(x.w) = 1) "
+        + "RETURN size(r) AS v")).isEqualTo(3L);
+    try (final ResultSet rs = database.query("opencypher",
+        "MATCH (a:SPR {n: 'A'}), (b:SPR {n: 'B'}) MATCH p = allShortestPaths((a)-[r:R*]->(b)) WHERE all(x IN r WHERE toInteger(x.w) = 1) RETURN size(r) AS n")) {
+      assertThat(rs.stream().map(row -> row.<Number>getProperty("n").longValue()).toList()).containsExactly(3L);
+    }
+  }
+
   private Object value(final String query) {
     try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
       return rs.next().getProperty("v");

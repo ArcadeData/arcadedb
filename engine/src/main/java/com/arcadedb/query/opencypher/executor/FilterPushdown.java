@@ -99,18 +99,25 @@ final class FilterPushdown {
    * @param matchVariables variables bound earlier in the current MATCH clause, the pattern's endpoints included
    */
   static BooleanExpression extractShortestPathPredicate(final WhereClause whereClause, final String pathVariable,
-      final Set<String> boundVariables, final Set<String> matchVariables) {
-    if (pathVariable == null || pathVariable.isEmpty() || whereClause == null || whereClause.getConditionExpression() == null)
+      final String relationshipVariable, final Set<String> boundVariables, final Set<String> matchVariables) {
+    final boolean hasPath = pathVariable != null && !pathVariable.isEmpty();
+    final boolean hasRelationships = relationshipVariable != null && !relationshipVariable.isEmpty();
+    if ((!hasPath && !hasRelationships) || whereClause == null || whereClause.getConditionExpression() == null)
       return null;
 
     final Set<String> available = new HashSet<>(boundVariables);
     available.addAll(matchVariables);
-    available.add(pathVariable);
+    if (hasPath)
+      available.add(pathVariable);
+    if (hasRelationships)
+      available.add(relationshipVariable);
 
     BooleanExpression result = null;
     for (final BooleanExpression conjunct : WhereClause.conjuncts(whereClause.getConditionExpression())) {
       final Set<String> vars = WhereClause.collectVariables(conjunct);
-      if (!vars.contains(pathVariable) || !available.containsAll(vars))
+      // a conjunct that reads the path, or the relationships of the path, limits the search (a WHERE all(x IN r WHERE ...) is read by Neo4j as
+      // part of the shortest-path search, not as a filter of the one path found first: issue #13944)
+      if (!(hasPath && vars.contains(pathVariable) || hasRelationships && vars.contains(relationshipVariable)) || !available.containsAll(vars))
         continue;
       // A conjunct that may answer differently on a second evaluation (rand(), a pattern or subquery that reads the graph) is
       // left to the clause's filter alone: the search and the filter would otherwise decide it twice, and could disagree
