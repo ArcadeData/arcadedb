@@ -4871,11 +4871,17 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   }
 
   /**
-   * Visit LIMIT clause.
+   * Visit LIMIT clause. {@code LIMIT ALL} is no limit, so it builds none: the statement reads exactly as if it had no LIMIT.
+   * {@code FETCH FIRST|NEXT [n] ROW|ROWS ONLY} is {@code LIMIT n}, with {@code n} defaulting to 1 (issue #13772).
    */
   @Override
   public Limit visitLimit(final SQLParser.LimitContext ctx) {
+    if (ctx.ALL() != null)
+      return null;
+
     final Limit limit = new Limit();
+    if (ctx.expression() == null)
+      return limit.setValue(1);
 
     // The limit expression can be a number or an input parameter
     final Expression expr = (Expression) visit(ctx.expression());
