@@ -276,10 +276,12 @@ public final class CypherFunctionRegistry {
     register(new CollFlatten());
     register(new CollIndexOf());
     register(new CollInsert());
+    register(new ApocCollInsert());
     register(new CollMax());
     register(new CollMin());
     register(new CollPairsMin());
     register(new CollRemove());
+    register(new ApocCollRemove());
     register(new CollSort());
     register(new CollSum());
     register(new CollToSet());
