@@ -108,6 +108,7 @@ import com.arcadedb.query.opencypher.procedures.merge.MergeNode;
 import com.arcadedb.query.opencypher.procedures.merge.MergeRelationship;
 import com.arcadedb.query.opencypher.procedures.meta.MetaData;
 import com.arcadedb.query.opencypher.procedures.meta.MetaGraph;
+import com.arcadedb.query.opencypher.procedures.meta.MetaSubGraph;
 import com.arcadedb.query.opencypher.procedures.meta.MetaNodeTypeProperties;
 import com.arcadedb.query.opencypher.procedures.meta.MetaRelTypeProperties;
 import com.arcadedb.query.opencypher.procedures.meta.MetaSchema;
@@ -436,6 +437,7 @@ public final class CypherProcedureRegistry {
 
   private static void registerMetaProcedures() {
     register(new MetaGraph());
+    register(new MetaSubGraph());
     register(new MetaData());
     register(new MetaSchema());
     register(new MetaStats());
