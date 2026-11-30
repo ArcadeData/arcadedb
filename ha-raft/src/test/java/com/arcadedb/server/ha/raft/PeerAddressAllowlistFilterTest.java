@@ -18,17 +18,34 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.server.ArcadeDBServer;
+import com.arcadedb.server.TestServerHelper;
+import com.arcadedb.utility.StallAwareStopwatch;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.fail;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Unit tests for {@link PeerAddressAllowlistFilter} focusing on host extraction parsing
@@ -239,6 +256,21 @@ class PeerAddressAllowlistFilterTest {
     return new PeerAddressAllowlistFilter(hosts, refreshMs, graceMs, stickyMs, clock::get, resolver);
   }
 
+  /**
+   * Sends one connection from {@code ip}, lets the re-resolution its miss started finish, and returns whether the
+   * address is admitted then. The connection itself waits for that re-resolution only for a bounded time, so on a
+   * loaded machine its own answer can come before the resolver thread has published the address.
+   */
+  private static boolean admittedAfterMiss(final PeerAddressAllowlistFilter f, final String ip) {
+    f.isAllowed(ip);
+    awaitNoMissResolution(f);
+    return f.isAllowed(ip);
+  }
+
+  private static void awaitNoMissResolution(final PeerAddressAllowlistFilter f) {
+    await().atMost(10, TimeUnit.SECONDS).until(() -> !f.isMissResolutionInProgress());
+  }
+
   @Test
   void failsOpenWhilePeersUnresolvableDuringStartupGrace() {
     final AtomicLong clock = new AtomicLong(0);
@@ -318,7 +350,7 @@ class PeerAddressAllowlistFilterTest {
     clock.set(1_100);
 
     // Because the allowlist is still incomplete, the miss re-resolves on the short floor and converges.
-    assertThat(f.isAllowed("10.1.13.9")).isTrue();
+    assertThat(admittedAfterMiss(f, "10.1.13.9")).isTrue();
     assertThat(f.isEverCompletelyResolved()).isTrue();
   }
 
@@ -382,7 +414,7 @@ class PeerAddressAllowlistFilterTest {
     // peerA pod restarts with a new IP; DNS now points to it.
     dns.table.put("peerA", List.of("10.1.13.50"));
     clock.set(31_000); // past the steady-state refresh interval
-    assertThat(f.isAllowed("10.1.13.50")).isTrue();
+    assertThat(admittedAfterMiss(f, "10.1.13.50")).isTrue();
   }
 
   // ---------------------------------------------------------------------------
@@ -498,8 +530,8 @@ class PeerAddressAllowlistFilterTest {
     dns.table.put("peerB", List.of("10.0.0.99"));
     clock.set(5_000); // past the 1s miss floor, well inside the 30s refresh interval
 
-    assertThat(f.isAllowed("10.0.0.99"))
-        .as("a connection from an unknown IP must re-resolve peer DNS before rejecting")
+    assertThat(admittedAfterMiss(f, "10.0.0.99"))
+        .as("a connection from an unknown IP must re-resolve peer DNS")
         .isTrue();
   }
 
@@ -509,24 +541,484 @@ class PeerAddressAllowlistFilterTest {
     // from a non-peer cannot hammer DNS: within the floor a genuinely-unknown IP is rejected against
     // the cached allowlist without another resolution.
     final AtomicLong clock = new AtomicLong(0);
-    final int[] resolutions = { 0 };
+    final AtomicInteger resolutions = new AtomicInteger();
     final FakeResolver dns = new FakeResolver();
     dns.table.put("peerA", List.of("10.0.0.1"));
     final PeerAddressAllowlistFilter.HostResolver counting = host -> {
-      resolutions[0]++;
+      resolutions.incrementAndGet();
       return dns.resolve(host);
     };
     final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
         clock::get, counting);
-    final int afterConstruction = resolutions[0];
+    final int afterConstruction = resolutions.get();
 
     clock.set(2_000);
     assertThat(f.isAllowed("10.9.9.9")).isFalse(); // miss past the floor: one re-resolve
-    final int afterFirstMiss = resolutions[0];
+    awaitNoMissResolution(f);
+    final int afterFirstMiss = resolutions.get();
     assertThat(afterFirstMiss).isGreaterThan(afterConstruction);
 
     clock.set(2_500); // within the 1s floor of the previous re-resolve
     assertThat(f.isAllowed("10.9.9.8")).isFalse();
-    assertThat(resolutions[0]).as("misses inside the floor must not re-resolve again").isEqualTo(afterFirstMiss);
+    assertThat(f.isMissResolutionInProgress()).as("misses inside the floor must not start a re-resolution").isFalse();
+    assertThat(resolutions.get()).as("misses inside the floor must not re-resolve again").isEqualTo(afterFirstMiss);
+  }
+
+  /**
+   * Regression tests for issue #7132: {@link PeerAddressAllowlistFilter} was built once from the STATIC
+   * {@code arcadedb.ha.serverList} and its host list was immutable for the life of the filter, so it never
+   * learned a peer that joined at runtime. Since the allowlist defaults to enabled and stops failing open as
+   * soon as a quorum of the static peers resolves, the Kubernetes scale-up auto-join of #4836 could not
+   * complete: the new pod's inbound Raft gRPC connections were rejected by every existing pod, so it never
+   * joined and stayed NOT_READY - and the rejection was logged on the RECEIVING pods, not on the new one.
+   * <p>
+   * Two things were wrong and both are covered here: the frozen host list, and the fact that on Kubernetes the
+   * configured hosts were resolved WITHOUT the DNS suffix {@code parsePeerList} applies to the peer addresses.
+   */
+  @Nested
+  class LearnsRuntimePeers {
+
+    // Regression for #7132: a peer that joined after startup is admitted once its host is learned
+    @Test
+    void aPeerThatJoinedAfterStartupIsAdmittedOnceItsHostIsLearned() {
+      final AtomicLong clock = new AtomicLong(0);
+      final PeerAddressAllowlistFilterTest.FakeResolver dns = new PeerAddressAllowlistFilterTest.FakeResolver();
+      dns.table.put("arcadedb-0", List.of("10.1.13.1"));
+      dns.table.put("arcadedb-1", List.of("10.1.13.2"));
+      dns.table.put("arcadedb-2", List.of("10.1.13.3"));
+
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(
+          List.of("arcadedb-0", "arcadedb-1", "arcadedb-2"), 30_000L, 60_000L, 300_000L, clock::get, dns);
+
+      // The static peers all resolve, so the fail-open grace has already ended: this is the steady state a
+      // healthy cluster reaches about a second after startup.
+      assertThat(f.isQuorumResolved()).isTrue();
+      assertThat(f.isEverCompletelyResolved()).isTrue();
+
+      // The StatefulSet is scaled to 4. Pod 3 dials this node to join; its host is in nobody's server list.
+      dns.table.put("arcadedb-3", List.of("10.1.13.4"));
+      clock.set(120_000); // well past the grace window
+      assertThat(f.isAllowed("10.1.13.4")).as("the frozen allowlist could never admit an unknown host").isFalse();
+
+      // The health monitor tick feeds the live Raft configuration in; the joiner is admitted from here on.
+      assertThat(f.learnPeerHosts(List.of("arcadedb-0", "arcadedb-1", "arcadedb-2", "arcadedb-3"))).isTrue();
+      assertThat(f.getLearnedHosts()).containsExactly("arcadedb-3");
+      assertThat(f.isAllowed("10.1.13.4")).isTrue();
+    }
+
+    // Regression for #7132: learning is idempotent and never relearns a configured host
+    @Test
+    void learningIsIdempotentAndNeverRelearnsAConfiguredHost() {
+      final AtomicLong clock = new AtomicLong(0);
+      final PeerAddressAllowlistFilterTest.FakeResolver dns = new PeerAddressAllowlistFilterTest.FakeResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, dns);
+
+      assertThat(f.learnPeerHosts(List.of("peerA"))).as("a configured host is not a new host").isFalse();
+      assertThat(f.learnPeerHosts(List.of())).isFalse();
+      assertThat(f.learnPeerHosts(null)).isFalse();
+
+      dns.table.put("peerB", List.of("10.0.0.2"));
+      assertThat(f.learnPeerHosts(List.of("peerB"))).isTrue();
+      assertThat(f.learnPeerHosts(List.of("peerB"))).as("a second tick with the same membership is a no-op").isFalse();
+      assertThat(f.isAllowed("10.0.0.2")).isTrue();
+    }
+
+    /**
+     * The quorum and completeness latches describe the CONFIGURED cluster (issue #4828). A learned host that
+     * does not resolve - a scale-up pod that has not been created yet - must not hold the fail-open window
+     * open, and one that does resolve must not widen the quorum a returning peer has to clear.
+     */
+    // Regression for #7132: learned hosts do not count towards the quorum and completeness latches
+    @Test
+    void learnedHostsDoNotCountTowardsTheQuorumAndCompletenessLatches() {
+      final AtomicLong clock = new AtomicLong(0);
+      final PeerAddressAllowlistFilterTest.FakeResolver dns = new PeerAddressAllowlistFilterTest.FakeResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 60_000L,
+          300_000L, clock::get, dns);
+      assertThat(f.isEverCompletelyResolved()).isTrue();
+
+      // A host that does not resolve at all: no warning, no effect on the latches, no effect on the allowlist.
+      assertThat(f.learnPeerHosts(List.of("does-not-exist"))).isTrue();
+      assertThat(f.isEverCompletelyResolved()).isTrue();
+      assertThat(f.isQuorumResolved()).isTrue();
+      assertThat(f.getAllowedIps()).contains("10.0.0.1");
+    }
+
+    /** A freshly started node whose configured peers do not resolve yet must still not latch on a learned host. */
+    // Regression for #7132: a learned host does not trip the quorum latch of an incomplete allowlist
+    @Test
+    void aLearnedHostDoesNotTripTheQuorumLatchOfAnIncompleteAllowlist() {
+      final AtomicLong clock = new AtomicLong(0);
+      final PeerAddressAllowlistFilterTest.FakeResolver dns = new PeerAddressAllowlistFilterTest.FakeResolver();
+      dns.table.put("learned", List.of("10.0.9.9"));
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA", "peerB", "peerC"),
+          30_000L, 60_000L, 300_000L, clock::get, dns);
+      assertThat(f.isQuorumResolved()).isFalse();
+
+      f.learnPeerHosts(List.of("learned"));
+
+      assertThat(f.isQuorumResolved()).as("a learned host is not a configured peer").isFalse();
+      assertThat(f.isEverCompletelyResolved()).isFalse();
+      assertThat(f.getAllowedIps()).contains("10.0.9.9");
+    }
+
+    // ---------------------------------------------------------------------------
+    // Wiring in RaftHAServer
+    // ---------------------------------------------------------------------------
+
+    // Regression for #7132: the allowlist resolves kubernetes peer hosts with the configured dns suffix
+    @Test
+    void theAllowlistResolvesKubernetesPeerHostsWithTheConfiguredDnsSuffix() {
+      final ContextConfiguration config = kubernetesConfiguration();
+      final RaftHAServer server = detachedServer(config);
+
+      server.buildParameters(config);
+
+      final PeerAddressAllowlistFilter filter = server.allowlistFilterForTest();
+      assertThat(filter).isNotNull();
+      assertThat(filter.toString())
+          .as("the bare pod name from the server list only resolves when the namespace happens to match the "
+              + "headless service name; the suffix is what makes it resolve everywhere")
+          .contains("arcadedb-0.arcadedb.myns.svc.cluster.local");
+    }
+
+    /**
+     * The headless service domain is the StatefulSet's own membership record: it resolves to every pod backing
+     * it, at any replica count, which is what lets a scale-up pod's very first inbound connection through.
+     */
+    // Regression for #7132: the allowlist seeds the headless service domain on kubernetes
+    @Test
+    void theAllowlistSeedsTheHeadlessServiceDomainOnKubernetes() {
+      final ContextConfiguration config = kubernetesConfiguration();
+      final RaftHAServer server = detachedServer(config);
+
+      server.buildParameters(config);
+
+      assertThat(server.allowlistFilterForTest().getLearnedHosts())
+          .containsExactly("arcadedb.myns.svc.cluster.local");
+    }
+
+    // Regression for #7132: nothing is seeded when not running under kubernetes
+    @Test
+    void nothingIsSeededWhenNotRunningUnderKubernetes() {
+      final ContextConfiguration config = new ContextConfiguration();
+      config.setValue(GlobalConfiguration.HA_SERVER_LIST, "localhost:2434:2480,localhost:2435:2481");
+      final RaftHAServer server = detachedServer(config);
+
+      server.buildParameters(config);
+
+      assertThat(server.allowlistFilterForTest().getLearnedHosts()).isEmpty();
+    }
+
+    // Regression for #7132: headless service domain strips the leading dot and rejects blanks
+    @Test
+    void headlessServiceDomainStripsTheLeadingDotAndRejectsBlanks() {
+      assertThat(RaftTransportSetup.headlessServiceDomain(".arcadedb.myns.svc.cluster.local"))
+          .isEqualTo("arcadedb.myns.svc.cluster.local");
+      assertThat(RaftTransportSetup.headlessServiceDomain("arcadedb.myns.svc.cluster.local"))
+          .isEqualTo("arcadedb.myns.svc.cluster.local");
+      assertThat(RaftTransportSetup.headlessServiceDomain("")).isNull();
+      assertThat(RaftTransportSetup.headlessServiceDomain("   ")).isNull();
+      assertThat(RaftTransportSetup.headlessServiceDomain(".")).isNull();
+      assertThat(RaftTransportSetup.headlessServiceDomain(null)).isNull();
+    }
+
+    /** The resolver takes a host, not an address, and rejects the brackets of an IPv6 literal. */
+    // Regression for #7132: member addresses are reduced to resolvable hosts
+    @Test
+    void memberAddressesAreReducedToResolvableHosts() {
+      assertThat(RaftTransportSetup.allowlistHostOf("arcadedb-3.arcadedb.myns.svc.cluster.local:2434"))
+          .isEqualTo("arcadedb-3.arcadedb.myns.svc.cluster.local");
+      assertThat(RaftTransportSetup.allowlistHostOf("10.1.13.4:2434")).isEqualTo("10.1.13.4");
+      assertThat(RaftTransportSetup.allowlistHostOf("[fd00::4]:2434")).isEqualTo("fd00::4");
+      assertThat(RaftTransportSetup.allowlistHostOf("")).isNull();
+      assertThat(RaftTransportSetup.allowlistHostOf(null)).isNull();
+    }
+
+    private static ContextConfiguration kubernetesConfiguration() {
+      final ContextConfiguration config = new ContextConfiguration();
+      config.setValue(GlobalConfiguration.HA_SERVER_LIST, "arcadedb-0:2434:2480");
+      config.setValue(GlobalConfiguration.HA_K8S, true);
+      config.setValue(GlobalConfiguration.HA_K8S_DNS_SUFFIX, ".arcadedb.myns.svc.cluster.local");
+      return config;
+    }
+
+    /** A {@link RaftHAServer} whose constructor has run but whose Ratis server was never started. */
+    private static RaftHAServer detachedServer(final ContextConfiguration config) {
+      final ArcadeDBServer arcadeServer = TestServerHelper.unstartedServer("arcadedb-0");
+      return new RaftHAServer(arcadeServer, config);
+    }
+  }
+
+  /**
+   * The decision on a connection from an address outside the allowlist runs on a gRPC event loop, which also carries
+   * the Raft traffic of the admitted peers. The re-resolution such a connection asks for must therefore not hold that
+   * thread for as long as the name server takes to answer, nor queue it behind another resolution's lookups.
+   */
+  @Nested
+  class ReResolutionOnAnUnknownAddress {
+
+    // Generous on purpose: it separates a wait of MISS_RESOLVE_WAIT_MS from one that lasts until the lookups answer,
+    // which in these tests is never.
+    private static final long DECISION_BOUND_MS = 5_000L;
+
+    @Test
+    void anUnknownAddressIsDecidedWhileTheLookupsDoNotAnswer() throws Exception {
+      final AtomicLong clock = new AtomicLong(0);
+      final StalledResolver dns = new StalledResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, dns);
+      final ExecutorService callers = Executors.newSingleThreadExecutor();
+      try {
+        dns.stall();
+        clock.set(5_000); // past the miss floor
+
+        final StallAwareStopwatch watch = StallAwareStopwatch.start();
+        assertThat(decide(callers, f, "10.9.9.9")).isFalse();
+        watch.assertGaveUpWithin(DECISION_BOUND_MS, "a bounded wait for the re-resolution from one lasting until the "
+            + "lookups answer");
+        await().atMost(10, TimeUnit.SECONDS).until(() -> dns.stalledLookups.get() >= 1);
+        assertThat(dns.stalledLookups.get()).as("one re-resolution was started").isEqualTo(1);
+        assertThat(f.isAllowed("10.0.0.1")).as("a listed address is still answered at once").isTrue();
+      } finally {
+        dns.resume();
+        callers.shutdownNow();
+      }
+    }
+
+    @Test
+    void concurrentUnknownAddressesShareOneReResolution() throws Exception {
+      final AtomicLong clock = new AtomicLong(0);
+      final StalledResolver dns = new StalledResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, dns);
+      final int connections = 8;
+      final ExecutorService callers = Executors.newFixedThreadPool(connections);
+      try {
+        dns.stall();
+        clock.set(5_000);
+
+        final StallAwareStopwatch watch = StallAwareStopwatch.start();
+        final List<Future<Boolean>> decisions = new ArrayList<>();
+        for (int i = 0; i < connections; i++) {
+          final String ip = "10.9.9." + (10 + i);
+          decisions.add(callers.submit(() -> f.isAllowed(ip)));
+        }
+        for (final Future<Boolean> decision : decisions)
+          assertThat(awaitDecision(decision)).isFalse();
+        watch.assertGaveUpWithin(DECISION_BOUND_MS, "decisions that do not queue behind the lookups from ones that "
+            + "wait for them one after the other");
+        await().atMost(10, TimeUnit.SECONDS).until(() -> dns.stalledLookups.get() >= 1);
+        assertThat(dns.stalledLookups.get()).as("one re-resolution serves every concurrent connection").isEqualTo(1);
+      } finally {
+        dns.resume();
+        callers.shutdownNow();
+      }
+    }
+
+    @Test
+    void anUnknownAddressDoesNotWaitForAHealthMonitorResolutionInProgress() throws Exception {
+      final AtomicLong clock = new AtomicLong(0);
+      final StalledResolver dns = new StalledResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, dns);
+      final ExecutorService healthMonitor = Executors.newSingleThreadExecutor();
+      final ExecutorService callers = Executors.newSingleThreadExecutor();
+      try {
+        dns.stall();
+        clock.set(31_000); // past the refresh interval, so the periodic refresh resolves
+        healthMonitor.submit(f::proactiveRefresh);
+        await().atMost(10, TimeUnit.SECONDS).until(() -> dns.stalledLookups.get() == 1);
+
+        final StallAwareStopwatch watch = StallAwareStopwatch.start();
+        assertThat(decide(callers, f, "10.9.9.9")).isFalse();
+        watch.assertGaveUpWithin(DECISION_BOUND_MS, "a decision that does not wait for the periodic refresh from one "
+            + "that waits for its lookups to answer");
+      } finally {
+        dns.resume();
+        healthMonitor.shutdownNow();
+        callers.shutdownNow();
+      }
+    }
+
+    @Test
+    void theMissFloorIsMeasuredFromTheEndOfAResolution() {
+      final AtomicLong clock = new AtomicLong(0);
+      final FakeResolver dns = new FakeResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final AtomicInteger resolutions = new AtomicInteger();
+      final AtomicBoolean slowLookups = new AtomicBoolean();
+      final PeerAddressAllowlistFilter.HostResolver timed = host -> {
+        resolutions.incrementAndGet();
+        if (slowLookups.get())
+          clock.addAndGet(5_000); // each lookup takes 5s on the filter's clock
+        return dns.resolve(host);
+      };
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, timed);
+      assertThat(resolutions.get()).isEqualTo(1);
+
+      slowLookups.set(true);
+      clock.set(2_000);
+      assertThat(f.isAllowed("10.9.9.9")).isFalse(); // re-resolves from t=2000 to t=7000
+      // Finished, not merely started: the resolution records its end only after its last lookup, and a second miss
+      // arriving before that would join it instead of meeting the floor.
+      await().atMost(10, TimeUnit.SECONDS).until(() -> resolutions.get() == 2 && !f.isMissResolutionInProgress());
+      assertThat(clock.get()).isEqualTo(7_000L);
+
+      clock.addAndGet(500); // half a floor after that resolution ended, 5.5s after it began
+      assertThat(f.isAllowed("10.9.9.8")).isFalse();
+      assertThat(f.isMissResolutionInProgress()).as("a miss inside the floor must not start a re-resolution").isFalse();
+      assertThat(resolutions.get())
+          .as("a resolution that ended less than the miss floor ago must not be repeated")
+          .isEqualTo(2);
+    }
+
+    @Test
+    void aReResolutionThatFailsDoesNotStayInProgress() {
+      final AtomicLong clock = new AtomicLong(0);
+      final FakeResolver dns = new FakeResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final AtomicBoolean failing = new AtomicBoolean();
+      final AtomicInteger resolutions = new AtomicInteger();
+      final PeerAddressAllowlistFilter.HostResolver resolver = host -> {
+        resolutions.incrementAndGet();
+        if (failing.get())
+          throw new IllegalStateException("resolver failure");
+        return dns.resolve(host);
+      };
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, resolver);
+      assertThat(resolutions.get()).isEqualTo(1);
+
+      failing.set(true);
+      clock.set(5_000); // past the miss floor
+      assertThat(f.isAllowed("10.0.0.2")).isFalse();
+      await().atMost(10, TimeUnit.SECONDS).until(() -> resolutions.get() == 2 && !f.isMissResolutionInProgress());
+      assertThat(f.getAllowedIps()).as("a failed re-resolution keeps the allowlist as it was").contains("10.0.0.1")
+          .doesNotContain("10.0.0.2");
+
+      // The miss floor counts from the failure too, so a resolver that keeps failing is not asked again per connection.
+      clock.set(5_500);
+      assertThat(f.isAllowed("10.0.0.3")).isFalse();
+      assertThat(f.isMissResolutionInProgress()).as("a miss inside the floor of a failure starts no re-resolution")
+          .isFalse();
+      assertThat(resolutions.get()).isEqualTo(2);
+
+      // Past that floor the next miss re-resolves again and admits the new address.
+      failing.set(false);
+      dns.table.put("peerA", List.of("10.0.0.1", "10.0.0.2"));
+      clock.set(6_100);
+      assertThat(admittedAfterMiss(f, "10.0.0.2")).isTrue();
+      assertThat(resolutions.get()).isEqualTo(3);
+    }
+
+    @Test
+    void anInterruptedCallerIsDecidedAtOnceAndKeepsItsInterruptStatus() throws Exception {
+      final AtomicLong clock = new AtomicLong(0);
+      final StalledResolver dns = new StalledResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, dns);
+      final ExecutorService callers = Executors.newSingleThreadExecutor();
+      try {
+        dns.stall();
+        clock.set(5_000);
+
+        final Future<boolean[]> outcome = callers.submit(() -> {
+          Thread.currentThread().interrupt();
+          final boolean allowed = f.isAllowed("10.9.9.9");
+          return new boolean[] { allowed, Thread.interrupted() };
+        });
+        final boolean[] result = outcome.get(10, TimeUnit.SECONDS);
+        assertThat(result[0]).isFalse();
+        assertThat(result[1]).as("the caller's interrupt status is restored").isTrue();
+        await().atMost(10, TimeUnit.SECONDS).until(() -> dns.stalledLookups.get() >= 1);
+        assertThat(f.isMissResolutionInProgress()).as("the re-resolution goes on without the interrupted caller")
+            .isTrue();
+      } finally {
+        dns.resume();
+        callers.shutdownNow();
+      }
+    }
+
+    @Test
+    void aCallerArrivingAfterTheWaitEndedDoesNotWaitAgain() throws Exception {
+      final AtomicLong clock = new AtomicLong(0);
+      final StalledResolver dns = new StalledResolver();
+      dns.table.put("peerA", List.of("10.0.0.1"));
+      final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
+          clock::get, dns);
+      final ExecutorService callers = Executors.newSingleThreadExecutor();
+      try {
+        dns.stall();
+        clock.set(5_000);
+
+        // The first caller waits out the bounded window of the re-resolution it started, which does not finish.
+        assertThat(decide(callers, f, "10.9.9.9")).isFalse();
+        assertThat(f.isMissResolutionInProgress()).isTrue();
+
+        // A later caller joins the same re-resolution, whose window is over, so it is decided without waiting.
+        final StallAwareStopwatch watch = StallAwareStopwatch.start();
+        assertThat(decide(callers, f, "10.9.9.8")).isFalse();
+        watch.assertGaveUpWithin(DECISION_BOUND_MS, "a caller that joins an expired window from one that waits for "
+            + "the lookups to answer");
+        assertThat(dns.stalledLookups.get()).as("the later caller started no re-resolution of its own").isEqualTo(1);
+      } finally {
+        dns.resume();
+        callers.shutdownNow();
+      }
+    }
+
+    private static boolean decide(final ExecutorService callers, final PeerAddressAllowlistFilter f, final String ip)
+        throws Exception {
+      return awaitDecision(callers.submit(() -> f.isAllowed(ip)));
+    }
+
+    private static boolean awaitDecision(final Future<Boolean> decision) throws Exception {
+      try {
+        return decision.get(10, TimeUnit.SECONDS);
+      } catch (final TimeoutException e) {
+        return fail("the decision on an unknown address waited for lookups that do not answer");
+      }
+    }
+  }
+
+  /** A {@link FakeResolver} whose lookups can be made to stop answering until {@link #resume()} is called. */
+  static final class StalledResolver implements PeerAddressAllowlistFilter.HostResolver {
+    private final FakeResolver      answers        = new FakeResolver();
+    final Map<String, List<String>> table          = answers.table;
+    final AtomicInteger             stalledLookups = new AtomicInteger();
+    private final CountDownLatch    resumed        = new CountDownLatch(1);
+    private volatile boolean        stalled;
+
+    void stall() {
+      stalled = true;
+    }
+
+    void resume() {
+      stalled = false;
+      resumed.countDown();
+    }
+
+    @Override
+    public InetAddress[] resolve(final String host) throws UnknownHostException {
+      if (stalled) {
+        stalledLookups.incrementAndGet();
+        try {
+          // Capped so a test that fails cannot leave the thread behind for the rest of the run.
+          resumed.await(60, TimeUnit.SECONDS);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      return answers.resolve(host);
+    }
   }
 }
