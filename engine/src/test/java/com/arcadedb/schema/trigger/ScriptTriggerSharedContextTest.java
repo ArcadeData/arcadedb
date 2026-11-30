@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -34,9 +35,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /**
  * A JavaScript trigger keeps one script context for all its firings, whichever thread fires it. The record a firing sees
@@ -190,7 +193,13 @@ class ScriptTriggerSharedContextTest extends TestHelper {
           () -> database.newDocument("Held").set("inside", inside).set("release", release).save()));
       assertThat(inside.await(60, TimeUnit.SECONDS)).isTrue();
 
-      final Future<?> waiter = executor.submit(() -> database.transaction(() -> database.newDocument("Held").save()));
+      final AtomicReference<Thread> waiting = new AtomicReference<>();
+      final Future<?> waiter = executor.submit(() -> {
+        waiting.set(Thread.currentThread());
+        database.transaction(() -> database.newDocument("Held").save());
+      });
+      // Only once it is parked on the busy script does the time it spends there say something
+      await().atMost(60, TimeUnit.SECONDS).until(() -> isParkedOnTheTrigger(waiting.get()));
       // Several times the commit lock timeout: still waiting, not failed
       assertThatThrownBy(() -> waiter.get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
 
@@ -215,6 +224,13 @@ class ScriptTriggerSharedContextTest extends TestHelper {
         database.newDocument("%s").save();\
         return false;\
         })()'""".formatted(name, type, otherType));
+  }
+
+  private static boolean isParkedOnTheTrigger(final Thread thread) {
+    if (thread == null || (thread.getState() != Thread.State.WAITING && thread.getState() != Thread.State.TIMED_WAITING))
+      return false;
+    return Arrays.stream(thread.getStackTrace())
+        .anyMatch(frame -> ScriptTriggerExecutor.class.getName().equals(frame.getClassName()));
   }
 
   /** The message the write failed with, empty when it went through. Not returning at all fails the test. */
