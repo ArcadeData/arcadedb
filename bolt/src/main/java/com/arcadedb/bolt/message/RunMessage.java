@@ -32,13 +32,10 @@ import java.util.regex.Pattern;
  */
 public class RunMessage extends BoltMessage {
   private static final String   REDACTED          = "***";
-  // The statements of user management are short; a longer one is not scanned, which bounds the regex work on client input
+  // The statements of user management are short; a longer one is classified by a plain scan for the words, which bounds the regex work on client input
   private static final int      MAX_SECRET_STATEMENT_LENGTH = 4096;
   // CREATE/ALTER USER ... PASSWORD: the statement carries a secret, as a literal or as the value of a parameter
   private static final Pattern  PASSWORD_STATEMENT = Pattern.compile("(?is)\\b(?:create|alter)\\b.*?\\buser\\b.*?\\bpassword\\b");
-  // every quoted string of a password statement: the password may follow PASSWORD, FROM or TO (ALTER CURRENT USER SET PASSWORD FROM 'old' TO
-  // 'new') or sit anywhere a future form puts it, so a classified statement is logged with all of its literals redacted, not the one after a keyword
-  private static final Pattern  STRING_LITERAL    = Pattern.compile("'(?:[^'\\\\]|\\\\.)*+'|\"(?:[^\"\\\\]|\\\\.)*+\"");
   private final String              query;
   private final Map<String, Object> extra;
   // Until the first getParameters() call of a parsed message these are the parameters as the request decoded them. A
@@ -99,27 +96,22 @@ public class RunMessage extends BoltMessage {
   }
 
   /**
-   * The statement and its parameters as they may be written to a log: a statement that sets a user's password (the literal after
-   * {@code PASSWORD}, and every parameter, since any of them may be the password) is logged without them. Like the credentials of a
-   * HELLO (issue #6801), the password of {@code CREATE USER} / {@code ALTER USER} would otherwise reach the log of an operator who
-   * turned {@code arcadedb.bolt.debug} on to troubleshoot (issue #13593).
+   * The statement and its parameters as they may be written to a log. A statement that sets a user's password ({@code CREATE USER} /
+   * {@code ALTER USER} ... {@code PASSWORD}, or one too long to be classified that talks of the three) is logged as
+   * {@code <password statement omitted>} with the names of its parameters and none of their values: no redaction is attempted on its text,
+   * because a pattern cannot tell a string literal from a quote in a comment or in a backquoted name ({@code CREATE USER `a'` SET PASSWORD
+   * 'secret' SET HOME DATABASE `'b`}), and every such bypass writes the password to the log. Like the credentials of a HELLO (issue #6801),
+   * the password would otherwise reach the log of an operator who turned {@code arcadedb.bolt.debug} on to troubleshoot (issue #13593).
    */
   public static String loggable(final String query, final Map<String, Object> parameters) {
     if (query == null)
       return "query='" + query + "', parameters=" + parameters;
-    // A statement too long to scan that talks of a user and a password is not logged at all, neither its text nor its parameters: failing
-    // open here would hand the password of a padded CREATE USER to the log
-    if (query.length() > MAX_SECRET_STATEMENT_LENGTH)
-      return mentions(query, "password") && mentions(query, "user") ?
-          "query=<omitted: too long to be checked for a password>, parameters=<omitted>" :
-          "query='" + query + "', parameters=" + parameters;
-    if (!PASSWORD_STATEMENT.matcher(query).find())
+    final boolean classified = query.length() > MAX_SECRET_STATEMENT_LENGTH ?
+        mentions(query, "password") && mentions(query, "user") && (mentions(query, "create") || mentions(query, "alter")) :
+        PASSWORD_STATEMENT.matcher(query).find();
+    if (!classified)
       return "query='" + query + "', parameters=" + parameters;
-    // A quote left over once the literals are replaced (an unterminated string) is text this cannot vouch for: nothing of the statement is logged
-    final String redacted = STRING_LITERAL.matcher(query).replaceAll("'" + REDACTED + "'");
-    if (redacted.replace("'" + REDACTED + "'", "").indexOf('\'') >= 0 || redacted.replace("'" + REDACTED + "'", "").indexOf('"') >= 0)
-      return "query=<omitted: a password statement with a string the log cannot check>, parameters=<omitted>";
-    return "query='" + redacted + "', parameters="
+    return "query=<password statement omitted>, parameters="
         + (parameters == null || parameters.isEmpty() ? parameters : "{" + String.join(", ", parameters.keySet()) + ": " + REDACTED + "}");
   }
 

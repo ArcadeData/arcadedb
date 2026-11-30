@@ -26,43 +26,25 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * What a RUN may write to a log: the password of a {@code CREATE USER} / {@code ALTER USER} never reaches it, whatever separates {@code PASSWORD} from
- * its literal and however long the statement is (issue #13593).
+ * What a RUN may write to a log: a {@code CREATE USER} / {@code ALTER USER} that sets a password is logged without its text and without its parameter
+ * values, whatever the statement looks like (issue #13593): no redaction of the text is attempted, so no quote in a comment or in a backquoted name can
+ * make one.
  */
 class RunMessageLoggableTest {
   @Test
-  void aPasswordLiteralIsRedactedWhateverSeparatesItFromTheKeyword() {
-    for (final String statement : new String[] { "CREATE USER alice SET PASSWORD 'secret-pw'", "CREATE USER alice SET PASSWORD   \"secret-pw\"",
-        "CREATE USER alice SET PASSWORD /* rotation */ 'secret-pw'", "CREATE USER alice SET PASSWORD // note\n 'secret-pw' CHANGE NOT REQUIRED",
-        "ALTER USER alice SET PASSWORD /* a */ /* b */ 'secret-pw'" })
-      assertThat(RunMessage.loggable(statement, Map.of())).as(statement).doesNotContain("secret-pw").contains("***");
+  void everyPasswordStatementIsOmittedWhateverItLooksLike() {
+    for (final String statement : new String[] { "CREATE USER alice SET PASSWORD 'secret-pw'", "CREATE USER alice SET PASSWORD   \"secret-pw\"", "CREATE USER alice SET PASSWORD\n'secret-pw' CHANGE NOT REQUIRED",
+        "ALTER CURRENT USER SET PASSWORD FROM 'old-pw' TO 'secret-pw'", "CREATE USER alice SET PASSWORD /* rotation */ 'secret-pw'", "CREATE USER alice SET PASSWORD // note\n 'secret-pw'",
+        "CREATE USER a /*'*/ SET PASSWORD 'secret-pw' /*'*/", "CREATE USER a -- '\n SET PASSWORD 'secret-pw' --'", "CREATE USER `a'` SET PASSWORD 'secret-pw' SET HOME DATABASE `'b`",
+        "create user alice set password 'secret-pw", "CREATE OR REPLACE USER alice SET PASSWORD 'secret-pw'" })
+      assertThat(RunMessage.loggable(statement, Map.of("p", "secret-pw"))).as(statement).doesNotContain("secret-pw").doesNotContain("alice")
+          .contains("omitted").contains("{p: ***}");
   }
 
   @Test
-  void theParametersOfAPasswordStatementAreNeverLogged() {
-    final String logged = RunMessage.loggable("CREATE USER alice SET PASSWORD $password", Map.of("password", "secret-pw"));
-    assertThat(logged).doesNotContain("secret-pw").contains("password");
-  }
-
-  @Test
-  void aStatementTooLongToBeCheckedIsNotLoggedAtAll() {
+  void aPasswordStatementTooLongToBeClassifiedByThePatternIsOmittedToo() {
     final String padded = " ".repeat(5000) + "CREATE USER alice SET PASSWORD $password";
-    final String logged = RunMessage.loggable(padded, Map.of("password", "secret-pw"));
-    assertThat(logged).doesNotContain("secret-pw").doesNotContain("CREATE USER").contains("omitted");
-  }
-
-  @Test
-  void everyLiteralOfAPasswordStatementIsRedactedNotOnlyTheOneAfterTheKeyword() {
-    final String logged = RunMessage.loggable("ALTER CURRENT USER SET PASSWORD FROM 'old-pw' TO 'new-pw'", Map.of());
-    assertThat(logged).doesNotContain("old-pw").doesNotContain("new-pw").contains("***");
-    assertThat(RunMessage.loggable("CREATE USER 'alice' SET PASSWORD \"secret-pw\" CHANGE NOT REQUIRED", Map.of())).doesNotContain("secret-pw");
-  }
-
-  @Test
-  void aPasswordStatementWithAStringTheLogCannotCheckIsNotLoggedAtAll() {
-    // an unterminated literal, and an apostrophe in a comment, leave a quote that no redaction accounts for
-    for (final String statement : new String[] { "CREATE USER alice SET PASSWORD 'secret-pw", "CREATE USER alice /* alice's */ SET PASSWORD 'secret-pw'" })
-      assertThat(RunMessage.loggable(statement, Map.of("p", "secret-pw"))).as(statement).doesNotContain("secret-pw").contains("omitted");
+    assertThat(RunMessage.loggable(padded, Map.of("password", "secret-pw"))).doesNotContain("secret-pw").doesNotContain("CREATE USER").contains("omitted");
   }
 
   @Test
