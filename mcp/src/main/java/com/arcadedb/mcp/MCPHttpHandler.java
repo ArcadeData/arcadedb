@@ -152,14 +152,14 @@ public class MCPHttpHandler extends AbstractServerHttpHandler {
 
     final String originHost = hostOf(origin);
     if (originHost == null) {
-      LogManager.instance().log(this, Level.FINE, "MCP[http] rejected malformed Origin '%s'", origin);
+      LogManager.instance().log(this, Level.FINE, "MCP[http] rejected malformed Origin '%s'", MCPDispatcher.nameForLog(origin));
       return false;
     }
 
     if (isLoopback(originHost))
       return true;
 
-    LogManager.instance().log(this, Level.FINE, "MCP[http] rejected cross-origin request from '%s'", origin);
+    LogManager.instance().log(this, Level.FINE, "MCP[http] rejected cross-origin request from '%s'", MCPDispatcher.nameForLog(origin));
     return false;
   }
 

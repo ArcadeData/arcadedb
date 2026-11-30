@@ -53,6 +53,7 @@ import com.arcadedb.server.security.ServerSecurityUser;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
@@ -194,6 +195,11 @@ public class MCPDispatcher {
    */
   private static final MCPResponse NO_RESPONSE = new MCPResponse(202, null);
 
+  /** How many characters of a name or a URI sent by the client a log line carries. */
+  private static final int LOGGED_NAME_LENGTH   = 200;
+  /** The same for the longer texts: the arguments of a call and the message of a failure, which can quote the request. */
+  private static final int LOGGED_DETAIL_LENGTH = 2_000;
+
   private final ArcadeDBServer   server;
   private final MCPConfiguration config;
   private final String           transport;
@@ -268,7 +274,8 @@ public class MCPDispatcher {
       return error(id, -32600, "Invalid Request: 'method' must be a string and 'params' an object", 200);
     }
 
-    LogManager.instance().log(this, Level.INFO, "MCP[%s] %s (user=%s)", transport, method, user.getName());
+    final String loggedMethod = nameForLog(method);
+    LogManager.instance().log(this, Level.INFO, "MCP[%s] %s (user=%s)", transport, loggedMethod, user.getName());
 
     // Tagged as the client request it is (issue #10094), here because both transports pass through this one method. The tag
     // is what tells a client from the engine's own work: under HA, RaftReplicatedDatabase refuses a CLIENT request on a
@@ -291,7 +298,7 @@ public class MCPDispatcher {
       };
     } catch (final StackOverflowError e) {
       // The last guard of every method: a message that cannot be processed is answered, and the transport goes on serving
-      LogManager.instance().log(this, Level.WARNING, "MCP[%s] %s -> error: %s", transport, method, NESTING_TOO_DEEP_MESSAGE);
+      LogManager.instance().log(this, Level.WARNING, "MCP[%s] %s -> error: %s", transport, loggedMethod, NESTING_TOO_DEEP_MESSAGE);
       return error(id, -32603, "Internal error: " + NESTING_TOO_DEEP_MESSAGE, 200);
     } finally {
       // A tool or resource read binds the authenticated principal onto this thread's DatabaseContext (so the engine
@@ -352,7 +359,7 @@ public class MCPDispatcher {
       return error(id, -32602, "Invalid params: 'uri' must be a string", 200);
     }
 
-    LogManager.instance().log(this, Level.INFO, "MCP[%s] resources/read '%s' (user=%s)", transport, uri, user.getName());
+    LogManager.instance().log(this, Level.INFO, "MCP[%s] resources/read '%s' (user=%s)", transport, nameForLog(uri), user.getName());
 
     // The same work as get_schema, listed and stopped like it (issue #10928). A URI that names no database opens nothing
     final String databaseName = MCPResources.parseSchemaURI(uri);
@@ -392,7 +399,7 @@ public class MCPDispatcher {
       final String name = stringMember(params, "name", "");
       final JSONObject args = params.getJSONObject("arguments", new JSONObject());
 
-      LogManager.instance().log(this, Level.INFO, "MCP[%s] prompts/get '%s' (user=%s)", transport, name, user.getName());
+      LogManager.instance().log(this, Level.INFO, "MCP[%s] prompts/get '%s' (user=%s)", transport, nameForLog(name), user.getName());
 
       return result(id, MCPPrompts.get(config, toolAllowed, name, args));
     } catch (final SecurityException e) {
@@ -467,8 +474,11 @@ public class MCPDispatcher {
       return error(id, -32602, "Invalid params: 'name' must be a string and 'arguments' an object", 200);
     }
 
-    LogManager.instance()
-        .log(this, Level.INFO, "MCP[%s] tools/call '%s' %s (user=%s)", transport, toolName, formatArgs(toolName, args), user.getName());
+    // Until the registration check below has passed, the name is any text the client sent. The arguments are bounded and kept on
+    // one line as a whole too: formatArgs works value by value, not on their names, a record value or their number
+    final String loggedToolName = nameForLog(toolName);
+    LogManager.instance().log(this, Level.INFO, "MCP[%s] tools/call '%s' %s (user=%s)", transport, loggedToolName,
+        detailForLog(formatArgs(toolName, args)), user.getName());
 
     try {
       if (!REGISTERED_TOOL_NAMES.contains(toolName))
@@ -517,8 +527,8 @@ public class MCPDispatcher {
       // The tools' own argument validation ("'database' is required", "Unknown tool"): text this server words about the
       // request, which the caller needs to correct it, so it is kept in every mode. An IllegalArgumentException of any
       // other origin - the engine's - is engine text, and goes through the concealment below (issue #8749)
-      LogManager.instance().log(this, Level.WARNING, "MCP[%s] tools/call '%s' -> error: %s", transport, toolName,
-          RunningQuery.maskCredentials(ErrorConcealment.describe(e)));
+      LogManager.instance().log(this, Level.WARNING, "MCP[%s] tools/call '%s' -> error: %s", transport, loggedToolName,
+          detailForLog(RunningQuery.maskCredentials(ErrorConcealment.describe(e))));
       return toolError(id, ErrorConcealment.describe(e));
     } catch (final Exception e) {
       return toolError(id, failureMessage("tools/call '" + toolName + "'", e));
@@ -592,7 +602,7 @@ public class MCPDispatcher {
     final String detail = ErrorConcealment.describe(e);
     if (e instanceof MCPRefusalException || !ErrorConcealment.isConcealing(server)) {
       LogManager.instance().log(this, Level.INFO, "MCP[%s] %s -> permission denied: %s", transport, operation,
-          RunningQuery.maskCredentials(detail));
+          detailForLog(RunningQuery.maskCredentials(detail)));
       return detail;
     }
     return clientMessage(operation + " -> permission denied: " + detail, e);
@@ -619,7 +629,7 @@ public class MCPDispatcher {
       // The trace when the message cannot say where it came from: a failure with none, or a fault of the server's own
       final boolean named = e.getMessage() != null && !e.getMessage().isBlank();
       final Throwable trace = !named || ErrorCategory.of(e) == ErrorCategory.SERVER ? maskedForTrace(e) : null;
-      final String logged = named ? maskedForLog(detail, e) : e.getClass().getName();
+      final String logged = named ? detailForLog(maskedForLog(detail, e)) : e.getClass().getName();
       LogManager.instance().log(this, Level.WARNING, "MCP[%s] %s -> error: %s", trace, transport, operation, logged);
       text = detail;
     }
@@ -861,8 +871,55 @@ public class MCPDispatcher {
     return asText.equals(published) ? raw : published;
   }
 
+  /** A name or a URI the client sent, as a log line carries it. */
+  static String nameForLog(final String name) {
+    return abbreviateForLog(name, LOGGED_NAME_LENGTH);
+  }
+
+  /** The arguments of a call or the message of a failure, as a log line carries them. */
+  private static String detailForLog(final String detail) {
+    return abbreviateForLog(detail, LOGGED_DETAIL_LENGTH);
+  }
+
+  /**
+   * The first {@code maxLength} characters of {@code text}, followed by {@code ...} when there is more, on one line
+   * ({@link #sanitizeForLog}). Only the part that is kept is looked at.
+   */
+  private static String abbreviateForLog(final String text, final int maxLength) {
+    return text.length() <= maxLength ? sanitizeForLog(text) : sanitizeForLog(text.substring(0, maxLength)) + "...";
+  }
+
+  /**
+   * {@code value} with every control character and every Unicode line or paragraph separator written as an escape, so that it
+   * stays on the line it is written to. The same instance when it has none.
+   */
   private static String sanitizeForLog(final String value) {
-    return value.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
+    final int length = value.length();
+    int i = 0;
+    while (i < length && !isEscapedInLog(value.charAt(i)))
+      ++i;
+    if (i == length)
+      return value;
+
+    final StringBuilder escaped = new StringBuilder(length + 16).append(value, 0, i);
+    for (; i < length; i++) {
+      final char c = value.charAt(i);
+      if (c == '\n')
+        escaped.append("\\n");
+      else if (c == '\r')
+        escaped.append("\\r");
+      else if (c == '\t')
+        escaped.append("\\t");
+      else if (isEscapedInLog(c))
+        escaped.append("\\u").append(HexFormat.of().toHexDigits(c));
+      else
+        escaped.append(c);
+    }
+    return escaped.toString();
+  }
+
+  private static boolean isEscapedInLog(final char c) {
+    return Character.isISOControl(c) || c == '\u2028' || c == '\u2029';
   }
 
   private static String formatResult(final String toolName, final JSONObject result) {
