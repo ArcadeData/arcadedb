@@ -122,11 +122,11 @@ import com.arcadedb.function.vector.VectorSimilarityCosineFunction;
 import com.arcadedb.function.vector.VectorSimilarityEuclideanFunction;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.ast.CallClause;
-import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.ConditionalStatement;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
-import com.arcadedb.query.opencypher.ast.SubqueryClause;
+import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.UnionStatement;
+import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.parser.FunctionValidator;
 import com.arcadedb.query.sql.executor.SQLFunction;
 
@@ -391,8 +391,12 @@ public class CypherFunctionFactory {
    * idempotent" by {@code Database.query()} and "Writing in read access mode not allowed" by Bolt, hiding the mistake behind
    * a write the statement does not make (issue #13564). A name that resolves keeps the refusal.
    * <p>
-   * Reads the calls that decide the classification: the statement's own, the ones of its {@code CALL { ... }} subqueries and
-   * of the branches of a UNION or a conditional query. The resolution is the chain of {@code CallStep.executeCall}: a
+   * Also asked for every {@code EXPLAIN}, which runs nothing and so never reaches a {@code CALL}: Neo4j resolves the name
+   * while it plans (issue #13721).
+   * <p>
+   * Reads the statement's own calls, the ones of every statement nested in it ({@code CALL { ... }} subqueries and
+   * {@code EXISTS}/{@code COUNT}/{@code COLLECT} subquery expressions, at any depth) and of the branches of a UNION or a
+   * conditional query. The resolution is the chain of {@code CallStep.executeCall}: a
    * registered procedure, a registered function, a user-defined function of {@code database}, then the SQL function the name
    * spells in full or behind the {@code sql.} prefix.
    */
@@ -410,21 +414,39 @@ public class CypherFunctionFactory {
       return;
     }
 
+    checkOwnCallsResolve(statement, database);
+
+    // Every statement nested in this one, at any depth: a CALL { ... } body, and the body of an EXISTS / COUNT / COLLECT
+    // subquery expression wherever it is written (a WHERE, a projection, an argument), which no clause list shows. The walk
+    // is the one every "wherever it appears" check of the parse goes through, so the EXPLAIN of such a CALL is refused as
+    // the run refuses it (issue #13721)
+    CypherExpressionWalker.walk(statement, new CypherExpressionWalker.Visitor() {
+      @Override
+      public void visit(final Expression expression) {
+        // only the nested statements matter
+      }
+
+      @Override
+      public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
+        if (nested instanceof ConditionalStatement) {
+          // the walk does not open a conditional query's branches
+          checkCalledProceduresResolve(nested, database);
+          return null;
+        }
+        // a UNION's own calls are its branches', which the walk enters one by one
+        if (!(nested instanceof UnionStatement))
+          checkOwnCallsResolve(nested, database);
+        return this;
+      }
+    });
+  }
+
+  private void checkOwnCallsResolve(final CypherStatement statement, final Database database) {
     final List<CallClause> calls = statement.getCallClauses();
     for (int i = 0; i < calls.size(); i++) {
       final CallClause call = calls.get(i);
       if (!answersCall(call, database))
         throw new UnknownProcedureException(call.getProcedureName(), "Unknown procedure/function: " + call.getProcedureName());
-    }
-
-    final List<ClauseEntry> clauses = statement.getClausesInOrder();
-    for (int i = 0; i < clauses.size(); i++) {
-      final ClauseEntry entry = clauses.get(i);
-      if (entry.getType() != ClauseEntry.ClauseType.SUBQUERY)
-        continue;
-      final CypherStatement inner = entry.<SubqueryClause>getTypedClause().getInnerStatement();
-      if (inner != null)
-        checkCalledProceduresResolve(inner, database);
     }
   }
 
