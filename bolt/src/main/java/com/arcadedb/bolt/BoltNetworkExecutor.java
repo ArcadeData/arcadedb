@@ -1560,12 +1560,15 @@ public class BoltNetworkExecutor extends Thread {
 
     try {
       database.begin();
-      if (isImplicitTransactionType(beginMessage.getExtra()))
+      if (isImplicitTransactionType(beginMessage.getExtra())) {
         // An unconstrained transaction, what a driver sends for one auto-commit statement (the neo4j JDBC driver does for every
         // statement of a connection in auto-commit mode): it is the auto-commit transaction of that statement, so a CALL { ... } IN
-        // TRANSACTIONS runs in it, as in Neo4j (issue #13913)
-        ((DatabaseInternal) database).getTransaction().setImplicit(true);
-      else
+        // TRANSACTIONS runs in it, as in Neo4j (issue #13913). The client still ends it with its own COMMIT/ROLLBACK, which an HA
+        // replica has to know (issue #10040) without the transaction ceasing to be implicit: that is what "ended as one block" says
+        final var transaction = ((DatabaseInternal) database).getTransaction();
+        transaction.setImplicit(true);
+        transaction.setEndedAsOneBlock(true);
+      } else
         // The client ends this transaction with its own COMMIT/ROLLBACK: an HA replica runs its writes in it (issue #10040)
         ((DatabaseInternal) database).getTransaction().setClientManaged(true);
       explicitTransaction = true;
