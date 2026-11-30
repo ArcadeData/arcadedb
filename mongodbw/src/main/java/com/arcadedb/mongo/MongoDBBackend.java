@@ -313,7 +313,7 @@ public class MongoDBBackend extends AbstractMongoBackend {
     // getMore, killCursors, dropDatabase...) touches the server's databases or another client's cursors and needs a login
     if (!ADMIN_HANDSHAKE_COMMANDS.contains(normalizedCommand)) {
       final ServerSecurityUser user = authenticated(channel, COMMAND, command);
-      // answered here: the library's own reply names every database a client has opened, whoever the user is
+      // answered here, where the logged-in user is known, so that its grants apply to the names
       if ("listdatabases".equals(normalizedCommand))
         return listAuthorizedDatabases(user);
       // these two resolve the database the library is told about, which for the admin namespace is one named "admin"
@@ -327,8 +327,8 @@ public class MongoDBBackend extends AbstractMongoBackend {
   /**
    * The reply to a {@code listDatabases}: the databases the library holds open for the clients of this server that {@code user} has a
    * grant on, sorted by name, in the shape the library answers ({@code name} and {@code empty} of each, which a database never is
-   * here, as {@link MongoDBDatabaseWrapper#isEmpty} answers). The names are the library's, as before; only the user's grants narrow them,
-   * as they do the list of the HTTP, Bolt and gRPC protocols. No wrapper is built to answer.
+   * here, as {@link MongoDBDatabaseWrapper#isEmpty} answers). The grants apply to the names as they do to the list of the HTTP, Bolt
+   * and gRPC protocols. No wrapper is built to answer.
    */
   private Document listAuthorizedDatabases(final ServerSecurityUser user) {
     final List<String> names = new ArrayList<>();
