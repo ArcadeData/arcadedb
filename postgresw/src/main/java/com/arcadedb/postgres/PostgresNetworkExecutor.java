@@ -2226,7 +2226,8 @@ public class PostgresNetworkExecutor extends Thread {
 
   /**
    * The schema type a SELECT statement's simple FROM target names, or null when the target is not a plain
-   * "FROM &lt;type&gt;" (a subquery, a function call, a RID, a MATCH, ...) or does not resolve to a known type.
+   * "FROM &lt;type&gt;" (a subquery, a function call, a RID, a MATCH, ...), does not resolve to a known type, or names
+   * a type whose declarations are not used for this user ({@link #mayDescribeFrom}).
    * Resolved once per query and passed into {@link #getColumns(List, DocumentType)} as the fallback source for
    * a row that is not itself an element (issue #6447).
    */
@@ -2242,7 +2243,21 @@ public class PostgresNetworkExecutor extends Thread {
     // getTypeOrNull, not getType: the identifier is very often not a registered type name at all (a bucket, a
     // catalog target, a typo, a RID-producing expression, ...), which getType() reports by throwing - control
     // flow this resolution runs on every query and so should not pay exception overhead for.
-    return database.getSchema().getTypeOrNull(item.getIdentifier().getStringValue());
+    final DocumentType type = database.getSchema().getTypeOrNull(item.getIdentifier().getStringValue());
+    return type != null && mayDescribeFrom(type) ? type : null;
+  }
+
+  /**
+   * Whether the columns announced to the session's user may be named and typed from what {@code type} declares: the user may
+   * read the type, or a type below it, whose own declarations include them. Answered from the grants alone, so it holds for
+   * every type, whatever its records and buckets are.
+   * <p>
+   * For a readable type nothing is allocated: the sub types are walked only when the type itself is not readable.
+   */
+  private boolean mayDescribeFrom(final DocumentType type) {
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    return SecurityHelper.canAccessType(user, type, SecurityDatabaseUser.ACCESS.READ_RECORD) || TypeHierarchy.anySubType(type,
+        subType -> SecurityHelper.canAccessType(user, subType, SecurityDatabaseUser.ACCESS.READ_RECORD));
   }
 
   /**
@@ -2601,13 +2616,14 @@ public class PostgresNetworkExecutor extends Thread {
   /**
    * Discovers the columns of a type from a sample row (ArcadeDB is schema-less, so actual data may carry
    * dynamically-added properties) or, when the type is empty, from the declared properties plus the system
-   * columns. Returns null when the name does not identify a type.
+   * columns. Returns null when the name does not identify a type, or one whose declarations are not used for this
+   * user ({@link #mayDescribeFrom}): the two are answered alike.
    */
   private Map<String, PostgresType> getColumnsFromType(final String typeName) {
     try {
       // First verify the type exists
       final DocumentType docType = database.getSchema().getType(typeName);
-      if (docType == null) {
+      if (docType == null || !mayDescribeFrom(docType)) {
         return null;
       }
 
