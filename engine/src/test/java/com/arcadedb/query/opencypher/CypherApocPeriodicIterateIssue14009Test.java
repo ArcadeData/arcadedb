@@ -30,7 +30,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Issue #14009: {@code apoc.periodic.iterate}. The counts below were read from a live Neo4j 5.26.33 with APOC 5.26.33.
+ * Issue #14009: {@code apoc.periodic.iterate} and {@code apoc.periodic.commit}. The counts below were read from a live Neo4j 5.26.33 with APOC 5.26.33.
  */
 class CypherApocPeriodicIterateIssue14009Test extends TestHelper {
   private static final String YIELDS = " YIELD batches, total, committedOperations, failedOperations, failedBatches, retries RETURN batches, total, committedOperations, failedOperations, failedBatches, retries";
@@ -115,6 +115,39 @@ class CypherApocPeriodicIterateIssue14009Test extends TestHelper {
     assertThatThrownBy(() -> first("CALL apoc.periodic.iterate(5, 'RETURN 1', {}) YIELD batches RETURN batches")).isInstanceOf(RuntimeException.class);
     assertThatThrownBy(() -> first("CALL apoc.periodic.iterate('RETURN 1 AS x', 'RETURN 1', {batchSize: 0}) YIELD batches RETURN batches")).hasMessageContaining("batchSize");
     assertThatThrownBy(() -> first("CALL apoc.periodic.iterate('bad cypher', 'RETURN 1', {}) YIELD batches RETURN batches")).isInstanceOf(RuntimeException.class);
+  }
+
+  @Test
+  void commitRunsTheStatementUntilItAnswersZero() {
+    database.command("opencypher", "UNWIND range(1,14) AS i CREATE (:PIT {i: i})").close();
+    final Result row = first("CALL apoc.periodic.commit('MATCH (n:PIT) WITH n LIMIT $limit DETACH DELETE n RETURN count(*)', {limit: 5}) YIELD updates, executions, batches, failedBatches, batchErrors, failedCommits, wasTerminated RETURN updates, executions, batches, failedBatches, batchErrors, failedCommits, wasTerminated");
+    assertThat(row.<Object>getProperty("updates")).isEqualTo(14L);
+    assertThat(row.<Object>getProperty("executions")).isEqualTo(3L);
+    assertThat(row.<Object>getProperty("batches")).isEqualTo(4L);
+    assertThat(row.<Object>getProperty("failedBatches")).isEqualTo(0L);
+    assertThat(row.<Object>getProperty("batchErrors")).isEqualTo(Map.of());
+    assertThat(row.<Object>getProperty("wasTerminated")).isEqualTo(false);
+    assertThat(count("MATCH (n:PIT) RETURN count(n) AS c")).isEqualTo(0L);
+  }
+
+  @Test
+  void commitCountsAFailedRunAndStops() {
+    final Result row = first("CALL apoc.periodic.commit('RETURN 1/0 AS c LIMIT 1', {}) YIELD updates, executions, batches, failedBatches RETURN updates, executions, batches, failedBatches");
+    assertThat(row.<Object>getProperty("updates")).isEqualTo(0L);
+    assertThat(row.<Object>getProperty("batches")).isEqualTo(1L);
+    assertThat(row.<Object>getProperty("failedBatches")).isEqualTo(1L);
+    assertThat(first("CALL apoc.periodic.commit('RETURN 0 AS c LIMIT 1', {}) YIELD executions, batches RETURN executions, batches").<Object>getProperty("batches")).isEqualTo(1L);
+  }
+
+  @Test
+  void commitNeedsALimitAndAnImplicitTransaction() {
+    assertThatThrownBy(() -> first("CALL apoc.periodic.commit('RETURN 1 AS c', {}) YIELD updates RETURN updates")).hasMessageContaining("limit");
+    database.begin();
+    try {
+      assertThatThrownBy(() -> first("CALL apoc.periodic.commit('RETURN 0 AS c LIMIT 1', {}) YIELD updates RETURN updates")).hasMessageContaining("cannot run inside a transaction");
+    } finally {
+      database.rollback();
+    }
   }
 
   private List<Object> counts(final String query) {

@@ -112,6 +112,7 @@ import com.arcadedb.query.opencypher.procedures.cypher.CypherRunWrite;
 import com.arcadedb.query.opencypher.procedures.dbms.DbmsClientConfig;
 import com.arcadedb.query.opencypher.procedures.dbms.DbmsComponents;
 import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
+import com.arcadedb.query.opencypher.procedures.periodic.PeriodicCommit;
 import com.arcadedb.query.opencypher.procedures.periodic.PeriodicIterate;
 import com.arcadedb.query.opencypher.procedures.merge.MergeNode;
 import com.arcadedb.query.opencypher.procedures.merge.MergeRelationship;
@@ -452,6 +453,7 @@ public final class CypherProcedureRegistry {
     register(new CypherDoIt());
     register(new CypherRunWrite());
     register(new PeriodicIterate());
+    register(new PeriodicCommit());
   }
 
   private static void registerRefactorProcedures() {

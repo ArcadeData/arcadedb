@@ -105,18 +105,7 @@ public class PeriodicIterate implements CypherProcedure {
     final Map<String, Object> params = config.get("params") instanceof Map<?, ?> map ? castMap(map) : Map.of();
 
     final Database database = context.getDatabase();
-    final DatabaseInternal internal = (DatabaseInternal) database;
-    final TransactionContext tx = internal.getTransactionIfExists();
-    if (internal.getNestedTransactions() != 1 || tx == null || !tx.isActive() || !tx.isImplicit())
-      throw new CommandExecutionException(NAME + "() commits batch by batch and cannot run inside a transaction the caller opened: run it as its own statement");
-
-    // What the call wrote so far is committed, as a batch of CALL { } IN TRANSACTIONS does it: the batches do not see the statement's uncommitted writes
-    final Database.TRANSACTION_ISOLATION_LEVEL isolation = tx.getIsolationLevel();
-    if (!tx.hasChangedNothing()) {
-      database.commit();
-      database.begin(isolation);
-      internal.getTransaction().setImplicit(true);
-    }
+    commitWhatTheCallWrote(database, NAME);
 
     final long started = System.nanoTime();
     final QueryEngine engine = database.getQueryEngine("opencypher");
@@ -251,6 +240,23 @@ public class PeriodicIterate implements CypherProcedure {
     map.put("failed", failed);
     map.put("errors", new LinkedHashMap<String, Object>(errors));
     return map;
+  }
+
+  /**
+   * The batches of a call commit from the implicit transaction of the statement: refuses a transaction the caller opened, and commits what the call wrote so far
+   * (as a batch of {@code CALL { } IN TRANSACTIONS} does, the batches do not see the statement's uncommitted writes) before beginning an implicit transaction again.
+   */
+  static void commitWhatTheCallWrote(final Database database, final String procedure) {
+    final DatabaseInternal internal = (DatabaseInternal) database;
+    final TransactionContext tx = internal.getTransactionIfExists();
+    if (internal.getNestedTransactions() != 1 || tx == null || !tx.isActive() || !tx.isImplicit())
+      throw new CommandExecutionException(procedure + "() commits batch by batch and cannot run inside a transaction the caller opened: run it as its own statement");
+    final Database.TRANSACTION_ISOLATION_LEVEL isolation = tx.getIsolationLevel();
+    if (!tx.hasChangedNothing()) {
+      database.commit();
+      database.begin(isolation);
+      internal.getTransaction().setImplicit(true);
+    }
   }
 
   private static String requireStatement(final Object value, final String name) {
