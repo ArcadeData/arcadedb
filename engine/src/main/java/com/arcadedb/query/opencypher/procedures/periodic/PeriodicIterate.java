@@ -178,6 +178,7 @@ public class PeriodicIterate implements CypherProcedure {
       final QueryStatistics total) {
     final QueryStatistics own = new QueryStatistics();
     database.begin();
+    boolean committing = false;
     try {
       for (final Map<String, Object> row : batch) {
         // The columns of the iterate row are VARIABLES of the action (CREATE (:L {x: x})), bound by a WITH ahead of it, next to the config params ($k)
@@ -185,7 +186,10 @@ public class PeriodicIterate implements CypherProcedure {
         final StringBuilder statement = new StringBuilder();
         int i = 0;
         for (final Map.Entry<String, Object> column : row.entrySet()) {
-          final String parameter = "__periodic_column_" + i++;
+          String parameter = "__periodic_column_" + i++;
+          // never over a parameter the config passed under the same name
+          while (actionParams.containsKey(parameter))
+            parameter = "_" + parameter;
           actionParams.put(parameter, column.getValue());
           statement.append(statement.isEmpty() ? "WITH " : ", ").append('$').append(parameter).append(" AS ").append(Identifier.quote(column.getKey()));
         }
@@ -196,9 +200,11 @@ public class PeriodicIterate implements CypherProcedure {
           rs.getStatistics().ifPresent(statistics -> add(own, statistics));
         }
       }
+      committing = true;
       database.commit();
     } catch (final Throwable e) {
-      if (database.isTransactionActive())
+      // a commit pops the batch's transaction whether or not it succeeds: what is open after a failed commit is the enclosing transaction, not the batch
+      if (!committing && database.isTransactionActive())
         database.rollback();
       final String message = e.getMessage();
       return message != null ? message : e.getClass().getSimpleName();
