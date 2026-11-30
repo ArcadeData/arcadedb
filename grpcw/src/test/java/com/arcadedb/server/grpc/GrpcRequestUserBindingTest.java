@@ -131,12 +131,7 @@ class GrpcRequestUserBindingTest extends BaseGraphServerTest {
     acrossAUsersListChange(() -> service.beginTransaction(
         BeginTransactionRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).build(), begun));
 
-    // A refused begin is a correct answer too: what a transaction must never do is run as anyone but the user that began it
-    if (begun.failure != null) {
-      assertThat(Status.fromThrowable(begun.failure).getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
-      return;
-    }
-
+    assertThat(begun.failure).isNull();
     createUser();
 
     final Outcome<ExecuteQueryResponse> ungranted = new Outcome<>();
