@@ -22,9 +22,12 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -221,5 +224,56 @@ class RidSetTest extends TestHelper {
     assertThat(set.contains(rid1)).isFalse();
     assertThat(set.contains(rid2)).isTrue();
     assertThat(set.contains(rid3)).isFalse();
+  }
+
+  @Test
+  void scatteredRidsTakeMemoryByTheirNumberNotByTheirHighestPosition() {
+    final RidSet set = new RidSet();
+    for (int bucket = 0; bucket < 8; bucket++)
+      for (int i = 0; i < 12; i++)
+        set.add(bucket, i * 400_000L);
+
+    // 96 pages of 512 bytes and 8 directories of 2,048 references: a bitmap reaching position 4.4M in 8 buckets would take 8 MB
+    assertThat(set.getAllocatedBytes()).isLessThan(256 * 1024L);
+  }
+
+  @Test
+  void denseRidsTakeAboutABitEach() {
+    final RidSet set = new RidSet();
+    final int count = 1_000_000;
+    for (int i = 0; i < count; i++)
+      set.add(2, i);
+
+    assertThat(set.size()).isEqualTo(count);
+    assertThat(set.getAllocatedBytes()).isBetween(count / 8L, count / 8L + 16 * 1024);
+  }
+
+  @Test
+  void behavesAsASetOfRidsAcrossPagesAndBuckets() {
+    final RidSet set = new RidSet();
+    final Set<RID> model = new HashSet<>();
+    final Random random = new Random(42);
+    // positions around the page edges, in buckets past the initial directory, growing up and down
+    final long[] bases = { 0, 4_095, 4_096, 8_191, 1_000_000, 70_000, 5, 1L << 30 };
+    for (int i = 0; i < 20_000; i++) {
+      final int bucket = random.nextInt(20);
+      final long position = bases[random.nextInt(bases.length)] + random.nextInt(200);
+      final RID rid = new RID(bucket, position);
+      if (random.nextInt(4) == 0)
+        assertThat(set.remove(rid)).isEqualTo(model.remove(rid));
+      else
+        assertThat(set.add(rid)).isEqualTo(model.add(rid));
+      assertThat(set.contains(rid)).isEqualTo(model.contains(rid));
+    }
+
+    assertThat(set.size()).isEqualTo(model.size());
+    final List<RID> iterated = new ArrayList<>();
+    for (final RID rid : set)
+      iterated.add(rid);
+    assertThat(iterated).doesNotHaveDuplicates().containsExactlyInAnyOrderElementsOf(model);
+    // bucket by bucket, in position order
+    assertThat(iterated).isSortedAccordingTo(Comparator.comparingInt(RID::getBucketId).thenComparingLong(RID::getPosition));
+    assertThat(set.contains(19, 2L << 30)).isFalse();
+    assertThat(set.contains(500, 0)).isFalse();
   }
 }

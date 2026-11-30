@@ -119,6 +119,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/GAVVertex#providerCovers", GAV_INTERNAL),
       Map.entry("graph/olap/CSRBuilder#concreteEdgeTypes", GAV_INTERNAL),
       Map.entry("graph/olap/CSRBuilder#concreteVertexTypes", GAV_INTERNAL),
+      Map.entry("graph/olap/GraphAnalyticalViewAutoCreate#createIfEligible",
+          "runs when a database opens: counts the records of the types to decide whether to build the automatic view, answers no "
+              + "caller (issue #11439)"),
       Map.entry("graph/olap/GraphAnalyticalView#coversEdgeType", GAV_INTERNAL),
       Map.entry("graph/olap/GraphAnalyticalView#coveredBucketIds",
           "resolves the buckets of the types the view covers, to check the bound user against each: answers a yes/no, describes no type"),

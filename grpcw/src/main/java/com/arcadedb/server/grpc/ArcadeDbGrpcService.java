@@ -4727,8 +4727,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private void configureGraphBatchOptions(final GraphBatch.Builder builder, final GraphBatchOptions opts) {
     if (opts == null)
       return;
-    if (opts.getBatchSize() > 0)
-      builder.withBatchSize(opts.getBatchSize());
+    if (opts.getBatchSize() > 0) {
+      final int requested = opts.getBatchSize();
+      final int batchSize = Math.min(requested, GraphBatch.Builder.MAX_BATCH_SIZE);
+      if (batchSize != requested)
+        LogManager.instance().log(this, Level.WARNING,
+            "graphBatchLoad: requested batchSize %d exceeds the server-side cap, clamping to %d", null, requested, batchSize);
+      builder.withBatchSize(batchSize);
+    }
     if (opts.getLightEdges())
       builder.withLightEdges(true);
     if (opts.getWal())
@@ -5222,6 +5228,17 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     }
   }
 
+  /**
+   * The first of the key columns the row leaves absent or null, the value the key lookup would bind, or null when every key
+   * column has a value (issue #13240). A composite key with any part null is as unmatchable as a single null key.
+   */
+  private String missingKeyColumn(final InsertContext ctx, final GrpcRecord r) {
+    for (final String key : ctx.keyCols)
+      if (recordValue(r, key) == null)
+        return key;
+    return null;
+  }
+
   private boolean keyExistsByRecord(final InsertContext ctx, final GrpcRecord r) {
     if (ctx.keyCols.isEmpty())
       return false;
@@ -5360,12 +5377,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       final long insertedBefore = c.inserted;
       final long updatedBefore = c.updated;
       try {
-        if (ctx.opts.getValidateOnly())
-          continue;
-
         final ConflictMode mode = ctx.opts.getConflictMode();
 
-        if (isVertex) {
+        // An upsert or ignore matches by key, and a null key matches nothing: inserting the row would write a keyless record
+        // on every send, which a UNIQUE index does not stop. Refused as a Cypher MERGE on a null property is (issue #13240)
+        final String missingKey = mode == ConflictMode.CONFLICT_UPDATE || mode == ConflictMode.CONFLICT_IGNORE ?
+            missingKeyColumn(ctx, r) :
+            null;
+
+        if (missingKey != null)
+          c.err(c.received - 1, "MISSING_KEY", "Key column '" + missingKey + "' is null or absent: " + mode
+              + " matches records by key_columns and a null key matches none, so the row is refused", missingKey);
+        else if (ctx.opts.getValidateOnly())
+          continue;
+        else if (isVertex) {
           if (mode == ConflictMode.CONFLICT_UPDATE && c.upserted(tryUpsertByRecord(ctx, r, false))) {
             // matched: counted as updated, or as ignored when a listener vetoed the update
           } else if (mode == ConflictMode.CONFLICT_IGNORE && keyExistsByRecord(ctx, r)) {

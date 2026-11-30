@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.olap.ContractionHierarchy;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.graph.olap.GraphAnalyticalViewAutoCreate;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.security.SecurityDatabaseUser;
@@ -60,7 +61,8 @@ public class FetchFromSchemaGraphAnalyticalViewsStep extends AbstractFetchFromSc
    * The definition names only the types and the properties the user bound to the database may read.
    */
   public static void describeAll(final Database database, final Consumer<ResultInternal> sink) {
-    final JSONObject extension = database.getSchema().getExtension(GraphAnalyticalViewPersistence.EXTENSION_KEY);
+    final JSONObject extension = withAutomaticView(database,
+        database.getSchema().getExtension(GraphAnalyticalViewPersistence.EXTENSION_KEY));
     if (extension != null) {
       final List<String> names = new ArrayList<>(extension.keySet());
       Collections.sort(names, String::compareToIgnoreCase);
@@ -145,6 +147,19 @@ public class FetchFromSchemaGraphAnalyticalViewsStep extends AbstractFetchFromSc
   /** {@code list} without the names that are not in {@code retained}, or as it is when there is nothing to retain by. */
   private static List<String> retainNames(final List<String> list, final Set<String> retained) {
     return retained == null ? list : list.stream().filter(retained::contains).toList();
+  }
+
+  /**
+   * The automatic view (arcadedb.gavAutoCreate, issue #11439) has no definition in the schema, which a reopen re-decides: it is
+   * listed from the live view, so the heap it takes is visible like any other view's.
+   */
+  private static JSONObject withAutomaticView(final Database database, final JSONObject extension) {
+    final JSONObject automatic = GraphAnalyticalViewAutoCreate.definitionOf(database);
+    if (automatic == null)
+      return extension;
+    final JSONObject all = extension != null ? new JSONObject(extension.toString()) : new JSONObject();
+    all.put(GraphAnalyticalViewAutoCreate.VIEW_NAME, automatic);
+    return all;
   }
 
   private static List<String> jsonArrayToList(final JSONArray array) {

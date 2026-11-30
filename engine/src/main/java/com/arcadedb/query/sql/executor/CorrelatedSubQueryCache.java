@@ -147,7 +147,7 @@ public final class CorrelatedSubQueryCache {
     return cacheable;
   }
 
-  private static boolean isNodeCacheable(final SimpleNode node) {
+  static boolean isNodeCacheable(final SimpleNode node) {
     if (node instanceof Statement statement)
       return statement.isIdempotent();
 
