@@ -114,6 +114,14 @@ public class UnionStatement implements CypherStatement {
   }
 
   @Override
+  public boolean hasBatchCommittingProcedure() {
+    for (final CypherStatement query : queries)
+      if (query.hasBatchCommittingProcedure())
+        return true;
+    return false;
+  }
+
+  @Override
   public boolean hasSubqueryInTransactions() {
     for (final CypherStatement query : queries)
       if (query.hasSubqueryInTransactions())
