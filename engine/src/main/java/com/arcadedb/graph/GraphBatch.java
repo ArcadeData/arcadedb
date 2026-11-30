@@ -201,6 +201,12 @@ public class GraphBatch implements AutoCloseable {
    */
   private static final int DEFAULT_MAX_DEFERRED_INCOMING_EDGES = 5_000_000;
 
+  /**
+   * Edges the per-edge buffers have room for when the batch is built. They double from here up to the batch size, as edges
+   * are handed over.
+   */
+  private static final int INITIAL_EDGE_BUFFER_CAPACITY = 4_096;
+
   /** {@link #declaredPropertyFlags}: the edge type declares at least one property, own or inherited. */
   private static final int TYPE_DECLARES_PROPERTIES = 1;
 
@@ -259,7 +265,7 @@ public class GraphBatch implements AutoCloseable {
   private final AtomicInteger incomingEdgeCommitAttempt = new AtomicInteger(0);
 
   // --- Edge buffer: flat arrays for minimal GC pressure ---
-  // Each edge occupies one slot across these parallel arrays.
+  // Each edge occupies one slot across these parallel arrays. They grow up to batchSize, see growEdgeBuffers().
   private int[]      edgeSrcBucketIds;
   private long[]     edgeSrcPositions;
   private int[]      edgeDstBucketIds;
@@ -479,32 +485,23 @@ public class GraphBatch implements AutoCloseable {
     this.preAllocateEdgeChunks = preAllocateEdgeChunks;
     this.parallelFlush = parallelFlush;
 
-    // Allocate edge buffers
-    edgeSrcBucketIds = new int[batchSize];
-    edgeSrcPositions = new long[batchSize];
-    edgeDstBucketIds = new int[batchSize];
-    edgeDstPositions = new long[batchSize];
-    edgeTypeBucketIds = new int[batchSize];
-    edgeHasProperties = new boolean[batchSize];
-    edgeIsLightweight = new boolean[batchSize];
-    edgeIsBidirectional = new boolean[batchSize];
-    edgeEndpointHints = new byte[batchSize];
-    edgeProperties = new Object[batchSize][];
-    sortIndex = new int[batchSize];
-    mergeTmp = new int[batchSize / 2 + 1];
+    // Allocate edge buffers: the batch size is when to flush, not what to set aside before any edge has arrived
+    final int capacity = Math.min(batchSize, INITIAL_EDGE_BUFFER_CAPACITY);
+    edgeSrcBucketIds = new int[capacity];
+    edgeSrcPositions = new long[capacity];
+    edgeDstBucketIds = new int[capacity];
+    edgeDstPositions = new long[capacity];
+    edgeTypeBucketIds = new int[capacity];
+    edgeHasProperties = new boolean[capacity];
+    edgeIsLightweight = new boolean[capacity];
+    edgeIsBidirectional = new boolean[capacity];
+    edgeEndpointHints = new byte[capacity];
+    edgeProperties = new Object[capacity][];
+    sortIndex = new int[capacity];
+    mergeTmp = new int[capacity / 2 + 1];
     edgeCount = 0;
 
-    // Allocate deferred incoming edge buffers (start with batchSize, grows dynamically)
-    if (bidirectional) {
-      final int initialInCapacity = batchSize;
-      inEdgeBucketIds = new int[initialInCapacity];
-      inEdgePositions = new long[initialInCapacity];
-      inVertexBucketIds = new int[initialInCapacity];
-      inVertexPositions = new long[initialInCapacity];
-      inDstBucketIds = new int[initialInCapacity];
-      inDstPositions = new long[initialInCapacity];
-      inDstHasNoInEdges = new boolean[initialInCapacity];
-    }
+    // The deferred incoming edge buffers are allocated by the first flush that has something to defer
     inEdgeCount = 0;
 
     // Allocate temp arrays for vectorized segment writes
@@ -877,13 +874,6 @@ public class GraphBatch implements AutoCloseable {
           + "' does not declare LIGHTWEIGHT, so a batch built with withLightEdges(true) cannot store its property-less edges as light edges. "
           + "Declare the type with CREATE EDGE TYPE " + edgeTypeName + " LIGHTWEIGHT, or build the batch without withLightEdges(true)");
 
-    final int idx = edgeCount;
-    edgeSrcBucketIds[idx] = sourceVertexRID.getBucketId();
-    edgeSrcPositions[idx] = sourceVertexRID.getPosition();
-    edgeDstBucketIds[idx] = destVertexRID.getBucketId();
-    edgeDstPositions[idx] = destVertexRID.getPosition();
-    edgeTypeBucketIds[idx] = typeBucketId;
-
     // an empty Map is how a caller sends no properties, as on Vertex.newEdge() (issue #8934)
     final boolean hasProps = GraphEngine.describesProperties(edgeProperties);
     if (typeIsLightweight && hasProps)
@@ -911,6 +901,16 @@ public class GraphBatch implements AutoCloseable {
     if (typeIsBidirectional && destVertexRID.getBucketId() != sourceVertexRID.getBucketId())
       database.checkPermissionsOnFile(destVertexRID.getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
 
+    // After the check: only an edge that is going to be buffered makes the buffers grow
+    if (edgeCount == edgeSrcBucketIds.length)
+      growEdgeBuffers();
+
+    final int idx = edgeCount;
+    edgeSrcBucketIds[idx] = sourceVertexRID.getBucketId();
+    edgeSrcPositions[idx] = sourceVertexRID.getPosition();
+    edgeDstBucketIds[idx] = destVertexRID.getBucketId();
+    edgeDstPositions[idx] = destVertexRID.getPosition();
+    edgeTypeBucketIds[idx] = typeBucketId;
     edgeHasProperties[idx] = hasProps;
     this.edgeProperties[idx] = hasProps ? propertyPairs(edgeProperties) : null;
     edgeIsLightweight[idx] = isLightweight;
@@ -921,6 +921,33 @@ public class GraphBatch implements AutoCloseable {
 
     if (edgeCount >= batchSize)
       flush();
+  }
+
+  /**
+   * Doubles the per-edge buffers, up to {@link #batchSize}.
+   * <p>
+   * {@code edgeSrcBucketIds} is replaced last: its length is what {@link #newEdgeWithHints} compares against, so an
+   * allocation that fails leaves the capacity as it was.
+   */
+  private void growEdgeBuffers() {
+    final int capacity = (int) Math.min(batchSize, edgeSrcBucketIds.length * 2L);
+
+    edgeSrcPositions = Arrays.copyOf(edgeSrcPositions, capacity);
+    edgeDstBucketIds = Arrays.copyOf(edgeDstBucketIds, capacity);
+    edgeDstPositions = Arrays.copyOf(edgeDstPositions, capacity);
+    edgeTypeBucketIds = Arrays.copyOf(edgeTypeBucketIds, capacity);
+    edgeHasProperties = Arrays.copyOf(edgeHasProperties, capacity);
+    edgeIsLightweight = Arrays.copyOf(edgeIsLightweight, capacity);
+    edgeIsBidirectional = Arrays.copyOf(edgeIsBidirectional, capacity);
+    edgeEndpointHints = Arrays.copyOf(edgeEndpointHints, capacity);
+    edgeProperties = Arrays.copyOf(edgeProperties, capacity);
+
+    // Scratch space of a flush: nothing to carry over
+    sortIndex = new int[capacity];
+    if (mergeTmp.length < capacity / 2 + 1)
+      mergeTmp = new int[capacity / 2 + 1];
+
+    edgeSrcBucketIds = Arrays.copyOf(edgeSrcBucketIds, capacity);
   }
 
   /**
@@ -2320,10 +2347,10 @@ public class GraphBatch implements AutoCloseable {
       final boolean throughSortIndex) {
     if (from >= to)
       return;
-    // An earlier in-flush drain (issue #5664) frees these arrays at the end of connectDeferredIncomingEdges();
-    // re-allocate at the same initial size the constructor would have used.
+    // Allocated by the first flush, and again after a drain released them (issue #5664 frees these arrays at the end of
+    // connectDeferredIncomingEdges()): as big as the edge buffers, which hold every range a flush can pass here.
     if (inEdgeBucketIds == null) {
-      final int initialInCapacity = batchSize;
+      final int initialInCapacity = edgeSrcBucketIds.length;
       inEdgeBucketIds = new int[initialInCapacity];
       inEdgePositions = new long[initialInCapacity];
       inVertexBucketIds = new int[initialInCapacity];
@@ -3962,7 +3989,12 @@ public class GraphBatch implements AutoCloseable {
 
   public static class Builder {
     private static final int MIN_BATCH_SIZE = 100_000;
-    private static final int MAX_BATCH_SIZE = 5_000_000;
+
+    /**
+     * Largest batch size {@link #withExpectedEdgeCount(int)} picks, and the largest one the server protocols take from a
+     * client. An embedded application can ask for more with {@link #withBatchSize(int)}.
+     */
+    public static final int MAX_BATCH_SIZE = 5_000_000;
 
     private final DatabaseInternal database;
     private final LocalDatabase    guardOwner;
@@ -3991,7 +4023,8 @@ public class GraphBatch implements AutoCloseable {
 
     /**
      * Maximum number of edges buffered before an automatic flush. Default: 100,000.
-     * Overrides any auto-tuning from {@link #withExpectedEdgeCount(int)}.
+     * Overrides any auto-tuning from {@link #withExpectedEdgeCount(int)}. The buffers grow as edges arrive: a batch
+     * that receives fewer edges does not take the memory of this size.
      */
     public Builder withBatchSize(final int batchSize) {
       if (batchSize <= 0)

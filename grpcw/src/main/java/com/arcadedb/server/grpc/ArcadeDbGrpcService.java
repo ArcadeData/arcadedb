@@ -4727,8 +4727,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private void configureGraphBatchOptions(final GraphBatch.Builder builder, final GraphBatchOptions opts) {
     if (opts == null)
       return;
-    if (opts.getBatchSize() > 0)
-      builder.withBatchSize(opts.getBatchSize());
+    if (opts.getBatchSize() > 0) {
+      final int requested = opts.getBatchSize();
+      final int batchSize = Math.min(requested, GraphBatch.Builder.MAX_BATCH_SIZE);
+      if (batchSize != requested)
+        LogManager.instance().log(this, Level.WARNING,
+            "graphBatchLoad: requested batchSize %d exceeds the server-side cap, clamping to %d", null, requested, batchSize);
+      builder.withBatchSize(batchSize);
+    }
     if (opts.getLightEdges())
       builder.withLightEdges(true);
     if (opts.getWal())
