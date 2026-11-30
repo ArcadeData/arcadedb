@@ -631,6 +631,15 @@ public final class LabelReplacements {
     vertex.delete();
 
     newVertex.save();
+    // The vertex at the other end of each edge is named by the RID read from the edge list, before this vertex was created. When a
+    // concurrent label write moved that vertex and committed, its RID is free, and the new vertex can have taken it: the edges
+    // would then join the new vertex to itself, and the commit accepts them (a vertex created on a RID freed since the transaction
+    // began is taken for the transaction's own, issue #11592). The neighbour is gone: a conflict with that commit (issue #14065)
+    final RID createdRid = newVertex.getIdentity();
+    for (final EdgeToMigrate edge : toMigrate)
+      if (createdRid.equals(edge.from) || createdRid.equals(edge.to))
+        throw new ConcurrentModificationException("A vertex at the other end of " + originalRid
+            + " was moved or deleted by a concurrent transaction before its label write, and its RID taken by the moved vertex. Please retry the operation");
     for (final EdgeToMigrate edge : toMigrate) {
       final Edge replacement;
       if (edge.from == null)
