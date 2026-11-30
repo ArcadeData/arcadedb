@@ -38,6 +38,8 @@ public class FetchFromSchemaContinuousAggregatesStep extends AbstractFetchFromSc
   protected void fetchListing(final CommandContext context) {
     final DatabaseInternal database = context.getDatabase();
     final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    // asked once for the whole listing: a user who reads every type is given every query
+    final boolean readsEveryType = SecurityHelper.canReadEveryType(database, user);
     final ContinuousAggregate[] aggregates = database.getSchema().getContinuousAggregates();
 
     final List<ContinuousAggregate> ordered = Arrays.stream(aggregates)
@@ -53,7 +55,7 @@ public class FetchFromSchemaContinuousAggregatesStep extends AbstractFetchFromSc
       result.add(r);
 
       r.setProperty("name", ca.getName());
-      if (SecurityHelper.canReadQuery(database, user, ca.getQuery()))
+      if (readsEveryType || SecurityHelper.canReadQuery(database, user, ca.getQuery()))
         r.setProperty("query", ca.getQuery());
       r.setProperty("backingType", ca.getBackingType().getName());
       if (SecurityHelper.canAccessType(user, database.getSchema().getTypeOrNull(ca.getSourceTypeName()),

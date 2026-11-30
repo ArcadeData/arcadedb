@@ -41,6 +41,8 @@ public class FetchFromSchemaMaterializedViewsStep extends AbstractFetchFromSchem
   protected void fetchListing(final CommandContext context) {
     final DatabaseInternal database = context.getDatabase();
     final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    // asked once for the whole listing: a user who reads every type is given every query
+    final boolean readsEveryType = SecurityHelper.canReadEveryType(database, user);
     final MaterializedView[] views = database.getSchema().getMaterializedViews();
 
     final List<MaterializedView> orderedViews = Arrays.stream(views)
@@ -56,7 +58,7 @@ public class FetchFromSchemaMaterializedViewsStep extends AbstractFetchFromSchem
       result.add(r);
 
       r.setProperty("name", view.getName());
-      if (SecurityHelper.canReadQuery(database, user, view.getQuery()))
+      if (readsEveryType || SecurityHelper.canReadQuery(database, user, view.getQuery()))
         r.setProperty("query", view.getQuery());
       r.setProperty("backingType", view.getBackingType().getName());
       r.setProperty("refreshMode", view.getRefreshMode().name());

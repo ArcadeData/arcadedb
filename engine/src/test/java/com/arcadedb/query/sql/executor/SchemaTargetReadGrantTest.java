@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -210,6 +211,19 @@ class SchemaTargetReadGrantTest {
     bindUserWithoutReadOn();
     for (final String view : List.of("LedgerView", "NestedView", "BucketView", "CatalogView"))
       assertThat(viewRow(view).<String>getProperty("query")).as(view).isNotBlank();
+  }
+
+  @Test
+  void aQueryThatDoesNotParseIsShownOnlyToAUserWhoReadsEveryType() {
+    final String query = "NOT A QUERY OF " + CATALOG;
+
+    bindUserWithoutReadOn(LEDGER);
+    assertThat(SecurityHelper.canReadQuery(database, SecurityHelper.currentUser(database), query)).isFalse();
+
+    bindUserWithoutReadOn();
+    assertThat(SecurityHelper.canReadQuery(database, SecurityHelper.currentUser(database), query)).isTrue();
+
+    assertThat(SecurityHelper.canReadQuery(database, null, query)).isTrue();
   }
 
   @Test

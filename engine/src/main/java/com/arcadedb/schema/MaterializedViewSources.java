@@ -44,6 +44,8 @@ import java.util.Set;
  * <p>
  * Values reached by following a link or an edge from a tracked record (a {@code address.city} projection, an {@code out()}
  * call) are not sources either: no static reading of the query can tell a link from an embedded value.
+ * <p>
+ * Internal to the engine, not part of its API: it is public only for {@link com.arcadedb.security.SecurityHelper}.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
