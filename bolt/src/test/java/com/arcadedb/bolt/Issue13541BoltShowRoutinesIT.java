@@ -64,7 +64,7 @@ public class Issue13541BoltShowRoutinesIT extends BaseBoltServerTest {
   @Test
   void theCallsOfTheBoltLayerAreListedToo() {
     assertThat(names("SHOW PROCEDURES YIELD name WHERE name STARTS WITH 'dbms.' OR name = 'db.ping' RETURN name ORDER BY name"))
-        .contains("db.ping", "dbms.components", "dbms.info");
+        .contains("db.ping", "dbms.components", "dbms.info", "dbms.listDatabases", "dbms.showDatabase");
     assertThat(names("SHOW PROCEDURES YIELD name WHERE name = 'dbms.components' RETURN name")).containsExactly("dbms.components");
   }
 

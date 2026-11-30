@@ -62,8 +62,8 @@ class Issue13541BoltShowRoutinesTest {
     final List<List<Object>> merged = BoltSystemProcedures.withBoltProcedures(fields, engineRows);
 
     assertThat(merged.stream().map(r -> (String) r.getFirst()).toList()).containsExactly("algo.bfs", "db.labels", "db.ping",
-        "dbms.clientConfig", "dbms.components", "dbms.info", "dbms.licenseAgreementDetails", "dbms.showCurrentUser", "dbms.zeta",
-        "merge.node");
+        "dbms.clientConfig", "dbms.components", "dbms.info", "dbms.licenseAgreementDetails", "dbms.listDatabases",
+        "dbms.showCurrentUser", "dbms.showDatabase", "dbms.zeta", "merge.node");
     for (final List<Object> row : merged)
       assertThat(row).as((String) row.getFirst()).hasSize(fields.size());
     final List<Object> ping = merged.get(2);
@@ -82,7 +82,7 @@ class Issue13541BoltShowRoutinesTest {
 
     final List<List<Object>> merged = BoltSystemProcedures.withBoltProcedures(fields, List.of());
 
-    assertThat(merged).hasSize(6);
+    assertThat(merged).hasSize(8);
     final List<Object> components = merged.stream().filter(r -> "dbms.components".equals(r.get(1))).findFirst().orElseThrow();
     assertThat(components.get(0)).isEqualTo("dbms.components() :: (name :: ANY, versions :: ANY, edition :: ANY)");
     assertThat((List<?>) components.get(2)).hasSize(3);

@@ -176,7 +176,8 @@ class CypherShowRoutinesIssue13541Test {
     for (final String query : new String[] { "EXPLAIN SHOW FUNCTIONS", "EXPLAIN SHOW PROCEDURES" })
       try (final ResultSet rs = database.command("opencypher", query)) {
         while (rs.hasNext())
-          assertThat(rs.next().getPropertyNames()).as(query).doesNotContain("category", "signature", "returnDescription");
+          assertThat(rs.next().getPropertyNames()).as(query).doesNotContain("category", "signature", "returnDescription", "mode",
+              "worksOnSystem");
       }
   }
 

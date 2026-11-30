@@ -93,6 +93,10 @@ final class BoltSystemProcedures {
   private record BoltProcedure(String name, String description, String mode, List<String> yields) {
   }
 
+  /** What the database listing answers, as {@code SHOW DATABASES} and the two calls that are the same listing report it. */
+  private static final List<String> DATABASE_COLUMNS = List.of("name", "type", "aliases", "access", "address", "role", "writer",
+      "requestedStatus", "currentStatus", "statusMessage", "default", "home", "constituents");
+
   private static final List<BoltProcedure> BOLT_PROCEDURES = List.of(
       new BoltProcedure("db.ping", "This procedure can be used by client side tooling to test whether they are correctly connected to a "
           + "database. The procedure is available in all databases and always returns true. A faulty connection can be detected by not "
@@ -101,8 +105,10 @@ final class BoltSystemProcedures {
           List.of("name", "value")),
       new BoltProcedure("dbms.components", "List DBMS components and their versions.", "DBMS", List.of("name", "versions", "edition")),
       new BoltProcedure("dbms.info", "Provides information regarding the DBMS.", "DBMS", List.of("id", "name", "creationDate")),
+      new BoltProcedure("dbms.listDatabases", "Lists the databases the current user may access.", "DBMS", DATABASE_COLUMNS),
       new BoltProcedure("dbms.licenseAgreementDetails", "Returns the license agreement the server runs under.", "DBMS",
           List.of("name", "status", "version")),
+      new BoltProcedure("dbms.showDatabase", "Lists the databases the current user may access.", "DBMS", DATABASE_COLUMNS),
       new BoltProcedure("dbms.showCurrentUser", "Provides attributes for the current user.", "DBMS",
           List.of("user", "roles", "passwordChangeRequired", "suspended", "home")));
 
