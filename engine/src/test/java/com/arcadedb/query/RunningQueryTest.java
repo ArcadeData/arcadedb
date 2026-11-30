@@ -322,6 +322,74 @@ class RunningQueryTest {
     }
 
     @Test
+    void aCommentBetweenTheKeywordAndItsValueIsMaskedWithIt() {
+      assertThat(RunningQuery.maskCredentials("CREATE USER bob SET PASSWORD /* note */ 'Secret1' CHANGE NOT REQUIRED"))//
+          .isEqualTo("CREATE USER bob SET PASSWORD *** CHANGE NOT REQUIRED");
+      assertThat(RunningQuery.maskCredentials("CREATE USER bob SET PASSWORD // note\n'Secret1'")).isEqualTo("CREATE USER bob SET PASSWORD ***");
+      assertThat(RunningQuery.maskCredentials("UPDATE User SET password = -- note\n'Secret1' WHERE x = 1"))//
+          .isEqualTo("UPDATE User SET password = *** WHERE x = 1");
+      assertThat(RunningQuery.maskCredentials("SET password /* a */ = /* b */ 'Secret1'")).isEqualTo("SET password /* a */ = ***");
+      assertThat(RunningQuery.maskCredentials("CREATE USER bob IDENTIFIED /* c */ BY Secret1 ROLE admin"))//
+          .isEqualTo("CREATE USER bob IDENTIFIED /* c */ BY *** ROLE admin");
+      assertThat(RunningQuery.maskCredentials("{authorization: /* a */ Bearer /* b */ abc123}")).doesNotContain("abc123");
+      // a comment never closed, and one longer than the mask walks: everything after the keyword is hidden
+      assertThat(RunningQuery.maskCredentials("SET PASSWORD /* 'Secret1'")).isEqualTo("SET PASSWORD ***");
+      final String lengthy = "/*" + "x".repeat(1_000) + "*/";
+      assertThat(RunningQuery.maskCredentials("SET PASSWORD " + lengthy + " 'Secret1'")).isEqualTo("SET PASSWORD ***");
+      assertThat(RunningQuery.maskCredentials("IDENTIFIED " + lengthy + " BY Secret1")).doesNotContain("Secret1");
+      assertThat(RunningQuery.maskCredentials("SET password " + lengthy + " = 'Secret1'")).doesNotContain("Secret1");
+      assertThat(RunningQuery.maskCredentials("SET u['password'] " + lengthy + " = 'Secret1'")).doesNotContain("Secret1");
+    }
+
+    @Test
+    void bothValuesOfAPasswordChangeAreMasked() {
+      assertThat(RunningQuery.maskCredentials("ALTER CURRENT USER SET PASSWORD FROM 'Secret0' TO 'Secret1'"))//
+          .isEqualTo("ALTER CURRENT USER SET PASSWORD FROM *** TO ***");
+      assertThat(RunningQuery.maskCredentials("ALTER CURRENT USER SET PASSWORD FROM $old TO 'Secret 1' END"))//
+          .isEqualTo("ALTER CURRENT USER SET PASSWORD FROM *** TO *** END");
+      assertThat(RunningQuery.maskCredentials("SET PASSWORD FROM /* a */ 'Secret0' /* b */ TO // c\n'Secret1'"))//
+          .doesNotContain("Secret0").doesNotContain("Secret1");
+      assertThat(RunningQuery.maskCredentials("SET PASSWORD FROM 'Secret0' /*" + "x".repeat(1_000) + "*/ TO 'Secret1'"))//
+          .doesNotContain("Secret0").doesNotContain("Secret1");
+      // a projection of a property of that name is not a password change
+      assertThat(RunningQuery.maskCredentials("SELECT password FROM User WHERE name = 'bob'")).isEqualTo("SELECT password *** User WHERE name = 'bob'");
+    }
+
+    @Test
+    void theValueAfterAQuotedKeyOrAComparisonIsMasked() {
+      assertThat(RunningQuery.maskCredentials("MATCH (u) SET u.`password` = 'Secret1'")).isEqualTo("MATCH (u) SET u.`password` = ***");
+      assertThat(RunningQuery.maskCredentials("CREATE (:User {`password`: 'Secret1'})")).isEqualTo("CREATE (:User {`password`: ***})");
+      assertThat(RunningQuery.maskCredentials("MATCH (u) SET u['password'] = 'Secret1'")).isEqualTo("MATCH (u) SET u['password'] = ***");
+      for (final String operator : new String[] { "==", "!=", "<>", "=~", "+=", "<=", ">", "<" })
+        assertThat(RunningQuery.maskCredentials("WHERE password " + operator + " 'Secret1' END")).as(operator)
+            .isEqualTo("WHERE password " + operator + " *** END");
+      // an unquoted value that starts like an operator, or like a comment, is hidden whole
+      assertThat(RunningQuery.maskCredentials("password=!Secret1")).isEqualTo("password=***");
+      assertThat(RunningQuery.maskCredentials("token=//Secret1")).doesNotContain("Secret1");
+      // a quote doubled inside the value does not end it
+      assertThat(RunningQuery.maskCredentials("SET PASSWORD 'ab''Secret1' END")).isEqualTo("SET PASSWORD *** END");
+      // the word alone, as the last element of a list, introduces nothing
+      final String list = "MATCH (n) WHERE n.field IN ['password'] RETURN n";
+      assertThat(RunningQuery.maskCredentials(list)).isSameAs(list);
+    }
+
+    @Test
+    void aKeywordTakenForAValueStillHidesItsOwnValue() {
+      assertThat(RunningQuery.maskCredentials("-- reset the password\npassword = 'Secret1'")).isEqualTo("-- reset the password\n*** = ***");
+      assertThat(RunningQuery.maskCredentials("SET PASSWORD token = 'Secret1'")).doesNotContain("Secret1");
+      assertThat(RunningQuery.maskCredentials("password /*" + "x".repeat(100) + "*/ password = 'Secret1'")).doesNotContain("Secret1");
+      // a long run of keywords with nothing between them is walked once
+      assertThat(RunningQuery.maskCredentials("pwd:".repeat(500_000))).isEqualTo("pwd:***");
+      assertThat(RunningQuery.maskCredentials("pwd ".repeat(500_000))).startsWith("pwd ***");
+    }
+
+    @Test
+    void aVeryLongRunOfCommentsIsMaskedWithoutGrowingTheStack() {
+      assertThat(RunningQuery.maskCredentials("SET PASSWORD " + "/**/".repeat(1_000_000) + "'Secret1'")).isEqualTo("SET PASSWORD ***");
+      assertThat(RunningQuery.maskCredentials("identified // password FROM // ".repeat(100_000))).isEqualTo("identified ***");
+    }
+
+    @Test
     void anEntryIsPublishedOnlyOnceRegistered() {
       assertThat(RunningQuery.current()).isNull();
       final RunningQuery q = registry.register("db", "root", "http", null, null, RunningQuery.Client.NONE);
