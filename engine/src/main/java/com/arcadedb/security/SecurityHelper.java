@@ -22,6 +22,8 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
@@ -104,6 +106,10 @@ public final class SecurityHelper {
   /**
    * Same as {@link #checkAccessOnType(DatabaseInternal, DocumentType, SecurityDatabaseUser.ACCESS)}, resolving the
    * type that owns {@code index} first. A manual index (bound to no type) is a no-op: there is no type to gate.
+   * <p>
+   * This asks about the declaring type only: for a caller that loads the record of each entry it reads, so that the bucket
+   * of the record is asked too. A caller that returns, counts or removes the entries themselves uses
+   * {@link #checkAccessOnIndexEntries}.
    */
   public static void checkAccessOnIndex(final DatabaseInternal database, final Index index, final SecurityDatabaseUser.ACCESS access) {
     final String typeName = index.getTypeName();
@@ -111,6 +117,21 @@ public final class SecurityHelper {
       return;
 
     checkAccessOnType(database, database.getSchema().getType(typeName), access);
+  }
+
+  /**
+   * {@link #checkAccessOnIndex}, plus {@code access} on every bucket {@code index} holds entries of: for a caller that works
+   * on the entries without loading their records.
+   */
+  public static void checkAccessOnIndexEntries(final DatabaseInternal database, final Index index,
+      final SecurityDatabaseUser.ACCESS access) {
+    checkAccessOnIndex(database, index, access);
+
+    if (index instanceof TypeIndex typeIndex) {
+      for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+        database.checkPermissionsOnFile(bucketIndex.getAssociatedBucketId(), access);
+    } else if (index.getAssociatedBucketId() >= 0)
+      database.checkPermissionsOnFile(index.getAssociatedBucketId(), access);
   }
 
   /**
