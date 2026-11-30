@@ -81,6 +81,11 @@ public class ProfiledQueryEntry {
     return deserializationNanos + engineNanos + serializationNanos;
   }
 
+  /**
+   * The text as it is when it is within {@value #MAX_QUERY_TEXT_LENGTH} chars. A longer one is cut and closed by its total length
+   * and a hash of the whole of it: the results group the entries by the kept text, so statements that differ only past the cut are
+   * still listed separately.
+   */
   static String limitQueryText(final String text) {
     if (text == null || text.length() <= MAX_QUERY_TEXT_LENGTH)
       return text;
@@ -89,7 +94,8 @@ public class ProfiledQueryEntry {
     int end = MAX_QUERY_TEXT_LENGTH;
     if (Character.isHighSurrogate(text.charAt(end - 1)))
       end--;
-    return text.substring(0, end) + "... [truncated, " + text.length() + " chars in total]";
+    return text.substring(0, end) + "... [truncated, " + text.length() + " chars in total, hash " + Integer.toHexString(text.hashCode())
+        + "]";
   }
 
   private static String limitName(final String name) {

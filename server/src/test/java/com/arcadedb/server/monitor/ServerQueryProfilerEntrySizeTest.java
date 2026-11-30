@@ -90,6 +90,21 @@ class ServerQueryProfilerEntrySizeTest {
   }
 
   @Test
+  void longStatementsThatDifferOnlyNearTheirEndAreListedSeparately() {
+    // same length and same beginning: only what comes after the kept part tells the two apart
+    final String beginning = "SELECT FROM Person WHERE name = '" + "x".repeat(TEXT_LIMIT * 2);
+
+    profiler.recordQuery("testdb", "sql", beginning + "a'", 1_000_000L, null);
+    profiler.recordQuery("testdb", "sql", beginning + "b'", 3_000_000L, null);
+
+    final JSONArray queries = profiler.getResults().getJSONArray("queries");
+    assertThat(queries.length()).isEqualTo(2);
+    assertThat(queries.getJSONObject(0).getInt("executionCount")).isEqualTo(1);
+    assertThat(queries.getJSONObject(1).getInt("executionCount")).isEqualTo(1);
+    assertThat(queries.getJSONObject(0).getString("queryText")).isNotEqualTo(queries.getJSONObject(1).getString("queryText"));
+  }
+
+  @Test
   void aStatementWithinTheLimitIsKeptAsWritten() {
     final String query = "SELECT FROM Person WHERE name = '" + "y".repeat(2_000) + "'";
 
