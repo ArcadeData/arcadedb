@@ -33,7 +33,9 @@ import com.arcadedb.query.sql.executor.CommandContext;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class NullIfFunction implements StatelessFunction {
-  private final ComparisonExpression equality = ComparisonExpression.valueComparator(ComparisonExpression.Operator.EQUALS);
+  // One comparator for every call: the executor is shared by the workers of a parallel scan and holds no instance state, and the
+  // memos of the comparator are volatile pairs made for that sharing (issue #14030)
+  private static final ComparisonExpression EQUALITY = ComparisonExpression.valueComparator(ComparisonExpression.Operator.EQUALS);
 
   @Override
   public String getName() {
@@ -53,7 +55,7 @@ public class NullIfFunction implements StatelessFunction {
   @Override
   public Object execute(final Object[] args, final CommandContext context) {
     checkArity(args);
-    if (Boolean.TRUE.equals(equality.evaluateWithValues(args[0], args[1])))
+    if (Boolean.TRUE.equals(EQUALITY.evaluateWithValues(args[0], args[1])))
       return null;
     return args[0];
   }
