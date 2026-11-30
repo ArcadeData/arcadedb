@@ -835,11 +835,9 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice() {
-    // Use duplicate() to create independent ByteBuffer with own position/limit
-    // This fixes issue #1509: prevents concurrent threads from interfering with each other
-    final ByteBuffer duplicate = buffer.duplicate();
-    duplicate.rewind();
-    return new Binary(duplicate.slice());
+    // THE ABSOLUTE SLICE GIVES A VIEW WITH ITS OWN POSITION AND LIMIT, SO THE DUPLICATE THAT USED TO KEEP THE SHARED
+    // BUFFER'S POSITION OUT OF IT IS NOT NEEDED (#1509): THE SHARED BUFFER IS NOT TOUCHED AT ALL
+    return new Binary(buffer.slice(0, buffer.limit()));
   }
 
   /**
@@ -850,11 +848,8 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice(final int position) {
-    // Use duplicate() to create independent ByteBuffer with own position/limit
-    // This fixes issue #1509: prevents concurrent threads from interfering with each other
-    final ByteBuffer duplicate = buffer.duplicate();
-    duplicate.position(position);
-    return new Binary(duplicate.slice());
+    // THE ABSOLUTE SLICE, AS ABOVE: ONE BUFFER INSTEAD OF TWO
+    return new Binary(buffer.slice(position, buffer.limit() - position));
   }
 
   /**
@@ -866,14 +861,8 @@ public class Binary implements BinaryStructure, Comparable<Binary> {
    * @return the binary copy
    */
   public Binary slice(final int position, final int length) {
-    // Use duplicate() to create independent ByteBuffer with own position/limit
-    // This fixes issue #1509: prevents concurrent threads from interfering with each other
-    final ByteBuffer duplicate = buffer.duplicate();
-    duplicate.position(position);
-    final ByteBuffer result = duplicate.slice();
-    result.position(length);
-    result.flip();
-    return new Binary(result);
+    // THE ABSOLUTE SLICE, AS ABOVE: ONE BUFFER INSTEAD OF TWO, AND THE SHARED BUFFER'S POSITION IS NOT MOVED
+    return new Binary(buffer.slice(position, length));
   }
 
   @Override
