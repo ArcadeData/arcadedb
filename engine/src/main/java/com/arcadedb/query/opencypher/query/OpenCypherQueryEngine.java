@@ -282,6 +282,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // A namespaced function no built-in answers is refused before anything runs, as an unknown plain one is at parse time
       // (issue #11115); before the idempotency refusal below, which such a call would otherwise trip first
       CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
+      // So is a procedure no registry answers, whether or not a row reaches the CALL: Neo4j refuses the name when it plans the
+      // statement, and a misspelt one after a MATCH that finds nothing otherwise reads as "no data" (issue #13919)
+      CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
 
       // Make any session parameters (SESSION SET) visible to this query as $name.
       final QuerySession session = currentQuerySession();
@@ -553,6 +556,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // A namespaced function no built-in answers is refused before anything runs, as an unknown plain one is at parse time
       // (issue #11115); before the idempotency refusal below, which such a call would otherwise trip first
       CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
+      // So is a procedure no registry answers, whether or not a row reaches the CALL: Neo4j refuses the name when it plans the
+      // statement, and a misspelt one after a MATCH that finds nothing otherwise reads as "no data" (issue #13919)
+      CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
 
       // Make any session parameters (SESSION SET) visible to this command as $name. Resolve the session
       // once and thread it to the merge, the parameter check and executeSession (avoids repeated
