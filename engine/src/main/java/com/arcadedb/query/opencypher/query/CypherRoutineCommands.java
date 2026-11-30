@@ -136,7 +136,7 @@ public final class CypherRoutineCommands {
       final String mode = procedure.isSchemaProcedure() ? "SCHEMA" : procedure.isWriteProcedure() ? "WRITE" : "READ";
       final String name = entry.getKey();
       if (!allColumns) {
-        rows.add(Arrays.asList(name, procedure.getDescription(), mode, false));
+        rows.add(Arrays.asList(name, descriptionOf(procedure), mode, false));
         continue;
       }
       final List<Map<String, Object>> returned = new ArrayList<>();
@@ -148,7 +148,7 @@ public final class CypherRoutineCommands {
       // the registry knows how many arguments a procedure takes, not what they are called or what type they are
       final String signature = name + (procedure.getMaxArgs() == 0 ? "()" : "(...)") + " :: ("
           + String.join(", ", signatureColumns) + ")";
-      rows.add(Arrays.asList(name, procedure.getDescription(), mode, false, signature, List.of(), returned, false, null, null, false,
+      rows.add(Arrays.asList(name, descriptionOf(procedure), mode, false, signature, List.of(), returned, false, null, null, false,
           null, Map.of("deprecated", false)));
     }
     return rows;
@@ -182,12 +182,20 @@ public final class CypherRoutineCommands {
 
   private static List<Object> functionRow(final String name, final String description, final String signature, final boolean builtIn,
       final boolean aggregating, final boolean allColumns) {
+    // Neo4j answers a text for the description and the returned type of every function, and the neo4j JDBC driver puts them in a Map.of()
+    // (a null there is a NullPointerException in prepareCall): a function that has none answers an empty description and the type ANY
+    final String text = description == null ? "" : description;
     if (!allColumns)
-      return Arrays.asList(name, null, description);
-    return Arrays.asList(name, null, description, signature, builtIn, List.of(), null, aggregating, null, null, false, null);
+      return Arrays.asList(name, null, text);
+    return Arrays.asList(name, null, text, signature, builtIn, List.of(), "ANY", aggregating, null, null, false, null);
   }
 
   // --------------------------------------------------------------------------------------------------------------------- HELPERS
+
+  private static String descriptionOf(final CypherProcedure procedure) {
+    final String description = procedure.getDescription();
+    return description == null ? "" : description;
+  }
 
   /**
    * The names a registered routine answers to: its own and, when it has not got one, the {@code apoc.} one the engine resolves

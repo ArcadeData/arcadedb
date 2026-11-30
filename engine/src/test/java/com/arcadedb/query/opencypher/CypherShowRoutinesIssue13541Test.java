@@ -88,6 +88,26 @@ class CypherShowRoutinesIssue13541Test {
     }
   }
 
+  /** The neo4j JDBC driver reads these four columns of every routine into a {@code Map.of()}: a null is a NullPointerException in prepareCall. */
+  @Test
+  void everyRoutineAnswersATextDescriptionAndAReturnedType() {
+    for (final String kind : new String[] { "FUNCTIONS", "PROCEDURES" }) {
+      int rows = 0;
+      try (final ResultSet rs = database.query("opencypher",
+          "SHOW " + kind + " YIELD name, description, argumentDescription, returnDescription RETURN name, description, argumentDescription, returnDescription")) {
+        while (rs.hasNext()) {
+          final var row = rs.next();
+          final String name = row.getProperty("name");
+          assertThat((Object) row.getProperty("description")).as(kind + " " + name + " description").isInstanceOf(String.class);
+          assertThat((Object) row.getProperty("argumentDescription")).as(kind + " " + name + " argumentDescription").isInstanceOf(java.util.List.class);
+          assertThat((Object) row.getProperty("returnDescription")).as(kind + " " + name + " returnDescription").isNotNull();
+          ++rows;
+        }
+      }
+      assertThat(rows).as(kind).isGreaterThan(100);
+    }
+  }
+
   @Test
   void theModeOfAProcedureSaysWhetherItWrites() {
     try (final ResultSet rows = database.query("opencypher",
