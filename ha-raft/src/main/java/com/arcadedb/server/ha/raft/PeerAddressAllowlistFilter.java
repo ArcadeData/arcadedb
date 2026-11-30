@@ -219,6 +219,10 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
   // The miss-triggered re-resolution in progress, or null. One at a time: every miss that arrives while one runs waits
   // on it instead of starting another, so a burst of unknown addresses costs one round of lookups.
   private final AtomicReference<MissResolution> missResolution = new AtomicReference<>();
+  // When the last miss-triggered re-resolution ended with an exception, which records no resolution in lastResolveMs.
+  // The miss floor counts from it too, so a resolver that keeps failing costs one attempt per floor rather than one
+  // thread per connection. Read by the miss path only: the periodic refresh keeps its own floor on lastResolveMs.
+  private volatile long                         lastMissFailureMs;
 
   /**
    * Convenience form for a caller with no server configuration in reach - the tests; {@code RaftHAServer} passes
@@ -652,12 +656,13 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
    * stands. A lookup that answers finishes long before that, so the decision is the one the inline resolution gave. A
    * slower one leaves a recreated peer's first connection refused and its retry admitted, since the re-resolution
    * still completes and publishes the new address, as the health-monitor refresh does too (issue #5268). The floor is
-   * read without the monitor: a resolution finished less than {@code missResolveFloor()} ago starts nothing.
+   * read without the monitor: a resolution finished less than {@code missResolveFloor()} ago starts nothing, and
+   * neither does a miss re-resolution that failed less than that ago.
    */
   private void awaitMissResolution() {
     MissResolution flight = missResolution.get();
     if (flight == null) {
-      if (clock.getAsLong() - lastResolveMs < missResolveFloor())
+      if (clock.getAsLong() - Math.max(lastResolveMs, lastMissFailureMs) < missResolveFloor())
         return;
       final MissResolution started = new MissResolution(System.nanoTime() + MISS_RESOLVE_WAIT_NANOS);
       if (missResolution.compareAndSet(null, started)) {
@@ -679,6 +684,7 @@ final class PeerAddressAllowlistFilter extends ServerTransportFilter {
         // meanwhile is not repeated; it also dispatches what the resolution revoked.
         resolveIfStale(missResolveFloor());
       } catch (final RuntimeException e) {
+        lastMissFailureMs = clock.getAsLong();
         LogManager.instance().log(this, Level.WARNING, "Re-resolution of the Raft gRPC peer allowlist failed", e);
       } finally {
         missResolution.compareAndSet(flight, null);

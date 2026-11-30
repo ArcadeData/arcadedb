@@ -905,11 +905,19 @@ class PeerAddressAllowlistFilterTest {
       assertThat(f.getAllowedIps()).as("a failed re-resolution keeps the allowlist as it was").contains("10.0.0.1")
           .doesNotContain("10.0.0.2");
 
-      // The failure recorded no resolution, so the next miss re-resolves straight away and admits the new address.
+      // The miss floor counts from the failure too, so a resolver that keeps failing is not asked again per connection.
+      clock.set(5_500);
+      assertThat(f.isAllowed("10.0.0.3")).isFalse();
+      assertThat(f.isMissResolutionInProgress()).as("a miss inside the floor of a failure starts no re-resolution")
+          .isFalse();
+      assertThat(resolutions.get()).isEqualTo(2);
+
+      // Past that floor the next miss re-resolves again and admits the new address.
       failing.set(false);
       dns.table.put("peerA", List.of("10.0.0.1", "10.0.0.2"));
-      await().atMost(10, TimeUnit.SECONDS).until(() -> f.isAllowed("10.0.0.2"));
-      assertThat(resolutions.get()).isGreaterThanOrEqualTo(3);
+      clock.set(6_100);
+      assertThat(admittedAfterMiss(f, "10.0.0.2")).isTrue();
+      assertThat(resolutions.get()).isEqualTo(3);
     }
 
     @Test
