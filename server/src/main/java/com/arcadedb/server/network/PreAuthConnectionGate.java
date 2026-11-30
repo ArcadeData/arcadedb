@@ -347,18 +347,18 @@ public class PreAuthConnectionGate {
     if (args == null)
       return null;
 
-    Object[] result = args;
+    Object[] copy = null;
     for (int i = 0; i < args.length; i++)
       if (args[i] instanceof String text) {
         final String shown = ErrorConcealment.singleLine(text);
         // singleLine() hands back the same instance when nothing changed, which equals() answers without reading the text
         if (!shown.equals(text)) {
-          if (result == args)
-            result = args.clone();
-          result[i] = shown;
+          if (copy == null)
+            copy = args.clone();
+          copy[i] = shown;
         }
       }
-    return result;
+    return copy == null ? args : copy;
   }
 
   /** Whether the caller may write the record a throttled log is about, claiming the slot of this interval if so. */

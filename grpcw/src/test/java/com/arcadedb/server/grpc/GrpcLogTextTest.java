@@ -96,7 +96,8 @@ class GrpcLogTextTest {
     for (Throwable current = GrpcLogText.forLog(first); current != null; current = current.getCause())
       length++;
 
-    assertThat(length).isEqualTo(9);
+    // The throwable itself and the causes that are copied
+    assertThat(length).isEqualTo(GrpcLogText.MAX_CAUSES + 1);
   }
 
   private static String traceOf(final Throwable throwable) {

@@ -34,7 +34,7 @@ final class GrpcLogText {
   static final int MAX_LENGTH = 1024;
 
   /** The causes of a throwable that are copied: a chain longer than this, or one that loops, is cut. */
-  private static final int MAX_CAUSES = 8;
+  static final int MAX_CAUSES = 8;
 
   private GrpcLogText() {
   }
