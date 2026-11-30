@@ -78,6 +78,19 @@ class CypherApocPeriodicIterateIssue14009Test extends TestHelper {
   }
 
   @Test
+  void aNegativeRetriesCountStillRunsTheBatchOnce() {
+    assertThat(counts("CALL apoc.periodic.iterate('RETURN 1 AS x', 'CREATE (:PIT {x: x})', {retries: -1})" + YIELDS)).containsExactly(1L, 1L, 1L, 0L, 0L, 0L);
+    assertThat(count("MATCH (n:PIT) RETURN count(n) AS c")).isEqualTo(1L);
+  }
+
+  @Test
+  void theColumnsAreVariablesOfTheActionNotParameters() {
+    // as in APOC: the action sees x as a variable, $x is not bound (Neo4j: "Expected parameter(s): x"), so the batch fails
+    assertThat(counts("CALL apoc.periodic.iterate('RETURN 7 AS x', 'CREATE (:PIT {x: $x})', {})" + YIELDS)).containsExactly(1L, 1L, 0L, 1L, 1L, 0L);
+    assertThat(count("MATCH (n:PIT) RETURN count(n) AS c")).isEqualTo(0L);
+  }
+
+  @Test
   void itReportsTheUpdateStatistics() {
     final Result row = first("CALL apoc.periodic.iterate('UNWIND range(1,5) AS x RETURN x', 'CREATE (:PIT {x: x})', {batchSize: 2}) YIELD updateStatistics RETURN updateStatistics");
     final Map<?, ?> stats = (Map<?, ?>) row.getProperty("updateStatistics");

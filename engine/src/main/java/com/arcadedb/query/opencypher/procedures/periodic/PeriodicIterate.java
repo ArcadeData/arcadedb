@@ -100,7 +100,8 @@ public class PeriodicIterate implements CypherProcedure {
     final long batchSize = longConfig(config, "batchSize", DEFAULT_BATCH_SIZE);
     if (batchSize < 1)
       throw new CommandSemanticException(NAME + "(): batchSize must be at least 1, got " + batchSize);
-    final long retries = longConfig(config, "retries", 0L);
+    // a negative count runs the batch once, as APOC does (retries: -1 commits the batch), not zero times
+    final long retries = Math.max(0L, longConfig(config, "retries", 0L));
     final Map<String, Object> params = config.get("params") instanceof Map<?, ?> map ? castMap(map) : Map.of();
 
     final Database database = context.getDatabase();
