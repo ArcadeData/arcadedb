@@ -136,6 +136,11 @@ public class PathPattern {
     return new PathPattern(newNodes, relationships, pathVariable, pathMode);
   }
 
+  /** A copy of this pattern over other relationship patterns, keeping everything else (the dynamic types of a write clause are resolved with it). */
+  public PathPattern withRelationships(final List<RelationshipPattern> newRelationships) {
+    return new PathPattern(nodes, newRelationships, pathVariable, pathMode);
+  }
+
   /**
    * Returns the effective path mode: the explicit mode if set, otherwise TRAIL (the GQL default).
    */

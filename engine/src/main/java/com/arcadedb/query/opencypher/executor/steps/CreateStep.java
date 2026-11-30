@@ -498,8 +498,10 @@ public class CreateStep extends AbstractExecutionStep {
   /**
    * Creates an edge between two vertices.
    */
-  private Edge createEdge(final Vertex fromVertex, final Vertex toVertex, final RelationshipPattern relPattern, final Result currentResult) {
+  private Edge createEdge(final Vertex fromVertex, final Vertex toVertex, final RelationshipPattern declaredPattern, final Result currentResult) {
     final long startEdge = context.isProfiling() ? System.nanoTime() : 0;
+    // a dynamic type ($($t)) is decided by the row, as the dynamic labels of the nodes are (issue #13982)
+    final RelationshipPattern relPattern = DynamicNodeLabels.resolve(declaredPattern, currentResult, evaluator, context, "CREATE");
 
     final String type = relPattern.hasTypes() ? relPattern.getFirstType() : "EDGE";
 
