@@ -32,8 +32,8 @@ public final class CypherStatisticsHelper {
   }
 
   /**
-   * Counts pre-existing properties (every one but a reserved metadata name, see {@link MutableDocument#isReservedName}) that a replace-map (SET n = {..} / MERGE ... = {..})
-   * does not re-set with a non-null value. Neo4j counts these removals toward properties-set.
+   * Counts pre-existing properties (every one but a reserved metadata name, see {@link MutableDocument#isReservedName}) that a
+   * replace-map (SET n = {..} / MERGE ... = {..}) does not re-set with a non-null value. Neo4j counts these removals toward properties-set.
    */
   public static int countRemovedProperties(final Set<String> existingProps, final Map<String, Object> replacementMap) {
     int removed = 0;
