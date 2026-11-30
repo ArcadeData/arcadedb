@@ -119,10 +119,15 @@ public class MapProjectionExpression implements Expression {
 
     final Map<String, Object> projectedMap = new LinkedHashMap<>();
 
+    // .* is applied before every other item, wherever it is written: the explicit entries and the selectors after it override it, and one written before it
+    // is not overwritten by it, as in Neo4j (n {a: 9, .*} keeps a = 9, issue #14017)
+    for (final ProjectionElement element : elements)
+      if (element.isAllProperties())
+        addAllProperties(variable, projectedMap);
+
     for (final ProjectionElement element : elements) {
       if (element.isAllProperties()) {
-        // Add all properties from the source
-        addAllProperties(variable, projectedMap);
+        continue;
       } else if (element.isPropertySelector()) {
         // Add single property: .propertyName
         final Object value = getProperty(variable, element.getPropertyName());
