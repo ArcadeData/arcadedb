@@ -482,8 +482,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
       if (statement instanceof CypherShowSchemaStatement show)
         return CypherSchemaCommands.execute(database, show, actualQuery, effectiveParameters);
 
-      // SHOW PROCEDURES / SHOW FUNCTIONS are answered from the registries (issue #13541)
-      if (statement instanceof CypherShowRoutinesStatement show)
+      // SHOW PROCEDURES / SHOW FUNCTIONS are answered from the registries (issue #13541); an EXPLAIN of one lists nothing
+      if (!explain && statement instanceof CypherShowRoutinesStatement show)
         return CypherRoutineCommands.execute(database, show, actualQuery, effectiveParameters);
 
       // Admin statements (user management) are executed directly against the security manager

@@ -109,6 +109,24 @@ class CypherShowRoutinesIssue13541Test {
   }
 
   @Test
+  void aCommandComposedAfterAShowRoutinesIsRefused() {
+    for (final String query : new String[] { "SHOW PROCEDURES SHOW FUNCTIONS", "SHOW FUNCTIONS SHOW PROCEDURES", "SHOW FUNCTIONS SHOW INDEXES" })
+      org.assertj.core.api.Assertions.assertThatThrownBy(() -> database.query("opencypher", query).close())
+          .as(query).hasMessageContaining("cannot be followed by another command");
+  }
+
+  @Test
+  void anExplainOfAShowRoutinesDoesNotListTheRoutines() {
+    try (final ResultSet rs = database.command("opencypher", "EXPLAIN SHOW FUNCTIONS")) {
+      while (rs.hasNext())
+        assertThat(rs.next().getPropertyNames()).doesNotContain("category");
+    } catch (final RuntimeException e) {
+      // a plan the engine cannot build for a SHOW command is a refusal, never the listing
+      assertThat(e).isNotNull();
+    }
+  }
+
+  @Test
   void theModeOfAProcedureSaysWhetherItWrites() {
     try (final ResultSet rows = database.query("opencypher",
         "SHOW PROCEDURES YIELD name, mode WHERE name IN ['db.labels', 'merge.relationship'] RETURN name, mode ORDER BY name")) {

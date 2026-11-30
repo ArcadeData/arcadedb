@@ -124,8 +124,11 @@ final class CypherCommandBuilder {
       return new CypherAdminStatement(CypherAdminStatement.Kind.SHOW_CURRENT_USER, null, null, false, false);
     if (ctx.showTransactions() != null)
       return handleShowTransactions(ctx.showTransactions());
-    if (ctx.showProcedures() != null)
+    if (ctx.showProcedures() != null) {
+      if (ctx.showProcedures().composableCommandClauses() != null)
+        throw new CommandParsingException("SHOW PROCEDURES cannot be followed by another command");
       return new CypherShowRoutinesStatement(CypherShowRoutinesStatement.Kind.PROCEDURES, null);
+    }
     if (ctx.showFunctions() != null)
       return handleShowFunctions(ctx.showFunctions());
     throw new CommandParsingException("Only SHOW USERS, SHOW CURRENT USER, SHOW TRANSACTIONS, SHOW CONSTRAINTS, SHOW INDEXES, "
@@ -134,6 +137,8 @@ final class CypherCommandBuilder {
 
   /** {@code SHOW [ALL | BUILT IN | USER DEFINED] FUNCTIONS} (#13541). */
   private CypherShowRoutinesStatement handleShowFunctions(final Cypher25Parser.ShowFunctionsContext ctx) {
+    if (ctx.composableCommandClauses() != null)
+      throw new CommandParsingException("SHOW FUNCTIONS cannot be followed by another command");
     final Cypher25Parser.ShowFunctionsTypeContext type = ctx.showFunctionsType();
     final CypherShowRoutinesStatement.FunctionFilter filter = type == null || type.ALL() != null ?
         CypherShowRoutinesStatement.FunctionFilter.ALL :
