@@ -73,6 +73,7 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.opencypher.ast.ConditionalStatement;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.query.CypherSchemaCommands;
@@ -228,6 +229,8 @@ public class BoltNetworkExecutor extends Thread {
   private static final String STACK_EXHAUSTED_MESSAGE =
       "The statement is too deeply nested to be evaluated (stack exhausted): simplify the query";
   private static final AtomicLong LAST_CONNECTION_ID = new AtomicLong();
+  /** How many bytes of encoded rows a PULL gathers under one query admission slot before it gives it back to write them. */
+  private static final int PULL_BATCH_BYTES = 64 * 1024;
   /** What every bookmark this server issues starts with; a bookmark that does not is refused (issue #13680). */
   private static final String BOOKMARK_PREFIX = "arcade:tx:";
   /** How {@code SHOW TRANSACTIONS} and {@code list queries} name this connection (issue #9689). */
@@ -1008,6 +1011,8 @@ public class BoltNetworkExecutor extends Thread {
     }
 
     RunningQuery.Binding binding = null;
+    // The slot of this RUN (issue #9518): given back before anything is written to the client, on every way out
+    QueryAdmissionGate.Ticket admission = null;
     // Set once the stream is registered with the connection: from then on its release is the job of the teardown paths (PULL,
     // DISCARD, RESET, ROLLBACK, connection close). Until then this method owns it, on every way out of it
     boolean streamRegistered = false;
@@ -1052,10 +1057,9 @@ public class BoltNetworkExecutor extends Thread {
         return;
       }
 
-      // Waits for the query admission gate (issue #9518). The slot belongs to the stream and goes back when the stream is closed -
-      // drained by PULL, discarded, reset or dropped with the connection - so the rows still to send keep it, as they keep the
-      // heap their buffers reserved. A second stream of the same transaction runs on this connection's thread and shares it
-      stream.admission = QueryAdmissionGate.getInstance().admit();
+      // Waits for the query admission gate (issue #9518). The slot covers the work of this message only: the stream RUN leaves
+      // open holds none, and each PULL or DISCARD that reads it on is admitted on its own
+      admission = QueryAdmissionGate.getInstance().admit();
 
       // Listed and terminable from now until the stream is closed, after the last PULL (issue #9689). Bound to this
       // thread only while RUN, PULL or DISCARD do its work: between messages the thread serves the other streams of the
@@ -1083,6 +1087,12 @@ public class BoltNetworkExecutor extends Thread {
       } else {
         stream.resultSet = database.query("opencypher", query, params);
       }
+
+      // The engine runs a write to its end inside RUN and holds the rows it answers. A conditional statement counts as a write
+      // when any branch writes: whether the branch it picked did write is told by the statistics of its result, which the
+      // engine attaches to a write that ran and to no read
+      stream.materialized = typedStatement != null && !typedStatement.isReadOnly()
+          && (!(typedStatement instanceof ConditionalStatement) || stream.resultSet.getStatistics().isPresent());
 
       // Capture the plan from the engine. EXPLAIN returns ExplainResultSet (one synthetic row
       // exposing getExecutionPlan()); PROFILE returns InternalResultSet with setPlan() set.
@@ -1125,26 +1135,26 @@ public class BoltNetworkExecutor extends Thread {
       }
       addQidMetadata(metadata, stream);
 
+      admission.close();
       sendSuccess(metadata);
       state = explicitTransaction ? State.TX_STREAMING : State.STREAMING;
 
     } catch (final CommandParsingException e) {
-      stream.close(this, "RUN failure");
+      closeFailedRun(stream, admission);
       final String parseMsg = failureText(e, "Query parsing error");
       // Through the category, as the system-query catch does (issue #10553)
       sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), clientMessage(parseMsg, e), e);
       state = State.FAILED;
     } catch (final Exception e) {
+      closeFailedRun(stream, admission);
       if (readAccessMode && CauseChain.contains(e, QueryNotIdempotentException.class)) {
         // A write the analyzer could not see in advance, refused by query() in READ access mode (issue #11392)
-        stream.close(this, "RUN failure");
         sendFailure(BoltErrorCodes.ACCESS_MODE_ERROR, "Writing in read access mode not allowed");
         state = State.FAILED;
         return;
       }
       // MVCC conflicts (NeedRetryException) are expected under contention and auto-retried by the driver,
       // so log them at FINE to avoid flooding WARNING with normal, recoverable flow; genuine errors stay WARNING.
-      stream.close(this, "RUN failure");
       LogManager.instance().log(this, isRetryableConflict(e) ? Level.FINE : Level.WARNING, "BOLT query error", e);
       final String errorMsg = failureText(e, "Database error");
       sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), loggedClientMessage(errorMsg), e);
@@ -1152,7 +1162,7 @@ public class BoltNetworkExecutor extends Thread {
     } catch (final StackOverflowError e) {
       // A statement whose evaluation needs more stack than the thread has is a failed statement like any other: released first,
       // answered, and the connection goes on serving
-      stream.close(this, "RUN failure");
+      closeFailedRun(stream, admission);
       answerStackExhausted("RUN");
     } finally {
       try {
@@ -1161,10 +1171,26 @@ public class BoltNetworkExecutor extends Thread {
           binding.close();
       } finally {
         // Any other way out of the try block that did not register the stream (an Error that ends the connection among them): the
-        // admission slot, the entry of the list of running statements and the result set go back before the exception travels on
+        // entry of the list of running statements, the result set and the admission slot go back before the exception travels on.
+        // A registered stream stays with the connection, but the slot of this RUN never outlives it: closing it again is harmless
         if (!streamRegistered)
-          stream.close(this, "RUN failure");
+          closeFailedRun(stream, admission);
+        else if (admission != null)
+          admission.close();
       }
+    }
+  }
+
+  /**
+   * Releases what a failed RUN holds, before its FAILURE is written: the stream, then the admission slot, so the next query
+   * starts once this one has given back the heap its buffers reserved. Harmless when run twice.
+   */
+  private void closeFailedRun(final BoltQueryStream stream, final QueryAdmissionGate.Ticket admission) {
+    try {
+      stream.close(this, "RUN failure");
+    } finally {
+      if (admission != null)
+        admission.close();
     }
   }
 
@@ -1286,32 +1312,23 @@ public class BoltNetworkExecutor extends Thread {
     // The statement's work goes on while its rows are pulled: its entry is this thread's meanwhile (issue #9689)
     try (final RunningQuery.Binding ignored = stream.bind()) {
       final long n = message.getN();
-      long count = 0;
+      final Map<String, Object> metadata;
 
       // Handle synthetic results (from system queries)
       if (stream.syntheticResults != null) {
+        long count = 0;
         while (!stream.syntheticResults.isEmpty() && (n < 0 || count < n)) {
           sendRecord(stream.syntheticResults.remove(0));
           count++;
         }
-      } else {
-        // First, return the buffered first result if present
-        if (stream.firstResult != null && (n < 0 || count < n)) {
-          sendRecord(extractRecordValues(stream.firstResult, stream.fields));
-          count++;
-          stream.firstResult = null;
-        }
-
-        // Then continue with the rest of the result set
-        while (stream.resultSet.hasNext() && (n < 0 || count < n)) {
-          sendRecord(extractRecordValues(stream.resultSet.next(), stream.fields));
-          count++;
-        }
-      }
-
-      final boolean hasMore = stream.hasMore();
-      final Map<String, Object> metadata = hasMore ? new LinkedHashMap<>() : completeStream(stream, "PULL completion");
-      metadata.put("has_more", hasMore);
+        metadata = pullSummary(stream);
+      } else if (stream.materialized) {
+        // RUN holds every row already: handing them out is no work for the admission gate
+        for (long count = 0; (n < 0 || count < n) && stream.hasMore(); count++)
+          sendRecord(nextRecordValues(stream));
+        metadata = pullSummary(stream);
+      } else
+        metadata = pullAdmitted(stream, n);
 
       sendSuccess(metadata);
 
@@ -1321,8 +1338,8 @@ public class BoltNetworkExecutor extends Thread {
       LogManager.instance().log(this, isRetryableConflict(e) ? Level.FINE : Level.WARNING, "BOLT PULL error", e);
       final String errorMsg = failureText(e, "Error fetching records");
       sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), loggedClientMessage(errorMsg), e);
-      // The failed stream can neither be pulled nor discarded any more: released now, with its admission slot (issue #9518),
-      // rather than held until the client RESETs or disconnects
+      // The failed stream can neither be pulled nor discarded any more: released now rather than held until the client RESETs
+      // or disconnects. A PULL the admission gate does not start (issue #9518) ends here too, with the transient code
       closeStream(stream, "PULL failure");
       state = State.FAILED;
     } catch (final StackOverflowError e) {
@@ -1331,6 +1348,53 @@ public class BoltNetworkExecutor extends Thread {
       closeStream(stream, "PULL failure");
       answerStackExhausted("PULL");
     }
+  }
+
+  /**
+   * Sends up to {@code n} rows (all of them when negative) of a stream whose rows the engine produces as they are read, and
+   * answers the summary of the PULL. The rows are read and encoded a batch at a time under a slot of the query admission gate
+   * (issue #9518), and written once the slot is back: the slot covers the engine's work, not the writes to the connection.
+   * The rows read before a failure are written ahead of it.
+   */
+  private Map<String, Object> pullAdmitted(final BoltQueryStream stream, final long n) throws IOException {
+    final List<byte[]> batch = new ArrayList<>();
+    long count = 0;
+    while (true) {
+      try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
+        for (int bytes = 0; bytes < PULL_BATCH_BYTES && (n < 0 || count < n) && stream.hasMore(); count++) {
+          final byte[] record = encode(new RecordMessage(nextRecordValues(stream)));
+          batch.add(record);
+          bytes += record.length;
+        }
+        // Under the slot: asking whether a row is left reads on, and the last batch releases the stream's engine resources
+        if (count == n || !stream.hasMore())
+          return pullSummary(stream);
+      } finally {
+        // The ticket is closed by the time this runs
+        for (final byte[] record : batch)
+          output.writeMessage(record, false);
+        batch.clear();
+      }
+    }
+  }
+
+  /** The values of the next row of an engine-backed stream: the row RUN peeked first, then those of the result set. */
+  private static List<Object> nextRecordValues(final BoltQueryStream stream) {
+    final Result row;
+    if (stream.firstResult != null) {
+      row = stream.firstResult;
+      stream.firstResult = null;
+    } else
+      row = stream.resultSet.next();
+    return extractRecordValues(row, stream.fields);
+  }
+
+  /** The summary of a PULL: {@code has_more}, after the completion of the stream when it has no row left. */
+  private Map<String, Object> pullSummary(final BoltQueryStream stream) {
+    final boolean hasMore = stream.hasMore();
+    final Map<String, Object> metadata = hasMore ? new LinkedHashMap<>() : completeStream(stream, "PULL completion");
+    metadata.put("has_more", hasMore);
+    return metadata;
   }
 
   /**
@@ -1356,22 +1420,26 @@ public class BoltNetworkExecutor extends Thread {
       if (stream.syntheticResults != null) {
         final int size = stream.syntheticResults.size();
         stream.syntheticResults.subList(0, n < 0 ? size : (int) Math.min(n, size)).clear();
+        hasMore = stream.hasMore();
       } else {
-        long count = 0;
-        if (stream.firstResult != null && (n < 0 || count < n)) {
-          stream.firstResult = null;
-          count++;
-        }
-        if (stream.resultSet != null)
-          while ((n < 0 || count < n) && stream.resultSet.hasNext()) {
-            stream.resultSet.next();
+        // Skipping rows is the statement's work too, admitted as a PULL is (issue #9518), unless RUN holds the rows already
+        try (final QueryAdmissionGate.Ticket ignoredSlot = stream.materialized ? null : QueryAdmissionGate.getInstance().admit()) {
+          long count = 0;
+          if (stream.firstResult != null && (n < 0 || count < n)) {
+            stream.firstResult = null;
             count++;
           }
+          if (stream.resultSet != null)
+            while ((n < 0 || count < n) && stream.resultSet.hasNext()) {
+              stream.resultSet.next();
+              count++;
+            }
+          hasMore = stream.hasMore();
+        }
       }
-      hasMore = stream.hasMore();
     } catch (final RuntimeException e) {
-      // ANSWERED AS A FAILED PULL IS (issue #11392): A TIMEOUT OR A RETRYABLE CONFLICT MET WHILE SKIPPING ROWS KEEPS ITS CODE, AND THE
-      // STREAM AND ITS ADMISSION SLOT (ISSUE #9518) GO NOW, NOT AT THE CLIENT'S RESET
+      // ANSWERED AS A FAILED PULL IS (issue #11392): A TIMEOUT, A RETRYABLE CONFLICT MET WHILE SKIPPING ROWS OR A DISCARD THE ADMISSION
+      // GATE DOES NOT START (ISSUE #9518) KEEPS ITS CODE, AND THE STREAM GOES NOW, NOT AT THE CLIENT'S RESET
       LogManager.instance().log(this, isRetryableConflict(e) ? Level.FINE : Level.WARNING, "BOLT DISCARD error", e);
       final String errorMsg = failureText(e, "Error discarding records");
       sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), loggedClientMessage(errorMsg), e);
@@ -1758,7 +1826,7 @@ public class BoltNetworkExecutor extends Thread {
    * listings itself. Fails closed on a connection with no authenticated user.
    * <p>
    * A refusal releases what the connection holds open - its result streams and its explicit transaction - so none of
-   * it can be read from or committed afterwards, and the admission slots of the streams go back at once.
+   * it can be read from or committed afterwards.
    */
   private boolean authorizeDatabase(final String databaseName) throws IOException {
     if (user != null) {
@@ -2798,13 +2866,18 @@ public class BoltNetworkExecutor extends Thread {
    * Send a message to the client. RECORDs are sent unflushed: the SUCCESS/FAILURE that ends the PULL flushes them all.
    */
   private void sendMessage(final BoltMessage message, final boolean flush) throws IOException {
+    output.writeMessage(encode(message), flush);
+  }
+
+  /** The bytes of a message, before the chunked framing. */
+  private byte[] encode(final BoltMessage message) throws IOException {
     if (debug) {
       LogManager.instance().log(this, Level.FINE, "BOLT >> %s", message);
     }
 
     final PackStreamWriter writer = new PackStreamWriter().boltMajorVersion(getMajorVersion(protocolVersion));
     message.writeTo(writer);
-    output.writeMessage(writer.toByteArray(), flush);
+    return writer.toByteArray();
   }
 
   /**
