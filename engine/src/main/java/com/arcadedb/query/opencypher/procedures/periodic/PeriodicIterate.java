@@ -21,7 +21,7 @@ package com.arcadedb.query.opencypher.procedures.periodic;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.TransactionContext;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.parser.Identifier;
@@ -256,7 +256,7 @@ public class PeriodicIterate implements CypherProcedure {
     final DatabaseInternal internal = (DatabaseInternal) database;
     final TransactionContext tx = internal.getTransactionIfExists();
     if (internal.getNestedTransactions() != 1 || tx == null || !tx.isActive() || !tx.isImplicit())
-      throw new CommandExecutionException(procedure + "() commits batch by batch and cannot run inside a transaction the caller opened: run it as its own statement");
+      throw new ImplicitTransactionRequiredException(procedure + "() commits batch by batch and cannot run inside a transaction the caller opened: run it as its own statement");
     final Database.TRANSACTION_ISOLATION_LEVEL isolation = tx.getIsolationLevel();
     if (!tx.hasChangedNothing()) {
       database.commit();
