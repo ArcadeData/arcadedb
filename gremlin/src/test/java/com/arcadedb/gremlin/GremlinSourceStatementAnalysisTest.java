@@ -34,9 +34,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * The analysis of a Gremlin script reads every part of it that is built when it is evaluated, not only its traversals. A statement
  * that is a traversal source on its own ({@code g.withSideEffect(...)}, {@code g.withSack(...)}, {@code g.with(...)}), or a source
- * followed by a transaction control, has no traversal of its own, but the arguments of its configuration methods are built when the
- * statement is evaluated, and one of them can be a terminated traversal that runs at that moment. The analysis answered "read" for
- * such a statement whatever that argument did; it now answers by what the argument does, as it does for the arguments of a traversal.
+ * followed by a transaction control, has no traversal of its own, but the arguments of its configuration methods are built with it:
+ * it is classified by what they do, as the arguments of a traversal are.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -68,7 +67,9 @@ class GremlinSourceStatementAnalysisTest {
       "g.withSideEffect('a', 1).withSack(g.addV('Probe').next())",//
       "g.withSideEffect('k', g.addV('Probe').next()).toString()",//
       "g.withSideEffect('k', g.addV('Probe').property('name', 'p').hasNext())",//
-      "g.withSideEffect('k', g.V().hasLabel('Probe').drop().iterate())" })
+      "g.withSideEffect('k', g.V().hasLabel('Probe').drop().iterate())",//
+      // THE WRITE IS HELD BY THE CONFIGURATION OF A STRATEGY OF THE ARGUMENT, WHICH RUNS WHEN THE SOURCE IS BUILT
+      "g.withSideEffect('k', g.withStrategies(SubgraphStrategy(vertices: __.addV('Probe'))).V().toList())" })
   void aStatementThatIsASourceWithAWritingArgumentIsAWrite(final String statement) {
     final QueryEngine.AnalyzedQuery analyzed = analyzeInATransaction(statement);
 
@@ -103,7 +104,8 @@ class GremlinSourceStatementAnalysisTest {
   void aSourceWithAReadingArgumentIsStillARead() {
     for (final String statement : new String[] { "g.withSideEffect('k', 1)", "g.withSideEffect('k', g.V().hasLabel('Probe').count().next())",
         "g.withSack(g.V().hasLabel('Probe').count().next())", "g.with('k', 'v')", "g.withSideEffect('k', __.addV('Probe'))",
-        "g.withSideEffect('k', g.V().hasLabel('Probe').count().next()).tx().commit()", "g.tx().commit()" }) {
+        "g.withSideEffect('k', g.V().hasLabel('Probe').count().next()).tx().commit()", "g.tx().commit()",
+        "g.withStrategies(SubgraphStrategy(vertices: __.addV('Probe')))" }) {
       final QueryEngine.AnalyzedQuery analyzed = analyzeInATransaction(statement);
 
       assertThat(analyzed.isIdempotent()).as("'%s' only reads", statement).isTrue();
@@ -121,7 +123,7 @@ class GremlinSourceStatementAnalysisTest {
 
   @Test
   void theReadOnlyQueryPathRefusesASourceWithAWritingArgumentBeforeATransactionControl() {
-    // THE TRANSACTION OF THE QUERY PATH IS ROLLED BACK WHEN ITS RESULT ENDS, UNLESS THE SCRIPT COMMITS IT ITSELF
+    // THE QUERY PATH REFUSES THE WHOLE SCRIPT BEFORE ANY OF ITS STATEMENTS RUNS, A TRANSACTION CONTROL INCLUDED
     assertThatThrownBy(() -> database.query("gremlin", "g.withSideEffect('k', " + WRITING_ARGUMENT + "); g.tx().commit()").close())
         .isInstanceOf(QueryNotIdempotentException.class);
 
@@ -132,6 +134,8 @@ class GremlinSourceStatementAnalysisTest {
   void aNestedTraversalPassedAsAValueIsNotRun() {
     // THE ANALYSIS ANSWERS "READ" FOR IT BECAUSE NOTHING RUNS IT: THE COMMAND DOES NOT EITHER
     database.transaction(() -> database.command("gremlin", "g.withSideEffect('k', __.addV('Probe')); g.withSack(__.addV('Probe'))").close());
+    // THE STRATEGIES OF A SOURCE ARE APPLIED TO THE TRAVERSALS IT RUNS, AND A STATEMENT THAT IS ONLY A SOURCE RUNS NONE
+    database.transaction(() -> database.command("gremlin", "g.withStrategies(SubgraphStrategy(vertices: __.addV('Probe')))").close());
 
     assertThat(database.countType("Probe", true)).isZero();
   }
