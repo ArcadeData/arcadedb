@@ -22,7 +22,9 @@ import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import org.apache.commons.configuration2.Configuration;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinAntlrToJava;
+import org.apache.tinkerpop.gremlin.language.grammar.GremlinBaseVisitor;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinParser;
+import org.apache.tinkerpop.gremlin.language.grammar.GremlinParserException;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinQueryParser;
 import org.apache.tinkerpop.gremlin.language.grammar.TraversalRootVisitor;
 import org.apache.tinkerpop.gremlin.language.grammar.VariableResolver;
@@ -66,7 +68,9 @@ import java.util.Set;
  * ({@code g.withStrategies(SubgraphStrategy(vertices: ...))}), which only becomes steps when they are, is read from there</li>
  * </ul>
  * A script the grammar cannot read is Groovy, which only the {@code auto} and {@code groovy} engines run: it is code, which only
- * running tells what it does, so {@code ArcadeGremlin} does not evaluate it and answers {@link #anyOperation()} for it.
+ * running tells what it does, so {@code ArcadeGremlin} does not evaluate it and answers {@link #anyOperation()} for it. The
+ * {@code groovy} engine runs every script as Groovy, so it gets that answer for every script: what is read here is what the
+ * gremlin-lang engine runs.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -76,8 +80,31 @@ final class GremlinStatementAnalyzer {
   private static final Set<OperationType> ANY_OPERATION = Set.of(OperationType.values());
   // DEEPER THAN THE CONFIGURATION OF A STRATEGY IS BUILT ON PURPOSE: BEYOND IT THE CONFIGURATION IS TAKEN FOR A WRITE
   private static final int                MAX_CONFIGURATION_DEPTH = 32;
+  // VISITS NOTHING BELOW THE ROOT OF THE PARSE TREE: WHAT IS LEFT OF GremlinQueryParser.parse() IS THE GRAMMAR
+  private static final GremlinBaseVisitor<Object> GRAMMAR_ONLY = new GremlinBaseVisitor<>() {
+    @Override
+    public Object visitQueryList(final GremlinParser.QueryListContext ctx) {
+      return null;
+    }
+  };
 
   private GremlinStatementAnalyzer() {
+  }
+
+  /**
+   * Whether the gremlin-lang grammar reads {@code query}, which is what tells a gremlin-lang script from a Groovy one for the
+   * {@code auto} engine. It is asked of the text alone: nothing is built and nothing is run, so the answer is the same when the
+   * script is analysed and when it is executed. A {@link GremlinParserException} does not tell by itself: the parser also raises it
+   * while it builds or runs the traversal of a script the grammar reads (a parameter of the wrong class, a
+   * {@link ClassCastException} of a running step).
+   */
+  static boolean isReadByGrammar(final String query) {
+    try {
+      GremlinQueryParser.parse(query, GRAMMAR_ONLY);
+      return true;
+    } catch (final GremlinParserException e) {
+      return false;
+    }
   }
 
   /**

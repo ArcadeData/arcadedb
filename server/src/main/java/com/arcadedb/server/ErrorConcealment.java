@@ -143,7 +143,7 @@ public final class ErrorConcealment {
    * and paragraph separators) that would start a forged entry, and the others (the ESC of a terminal escape sequence,
    * NUL) that would rewrite what an operator's terminal shows. The same instance when it has none.
    */
-  static String singleLine(final String text) {
+  public static String singleLine(final String text) {
     if (text == null)
       return null;
     int i = 0;
