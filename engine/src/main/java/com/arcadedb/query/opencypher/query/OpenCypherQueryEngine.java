@@ -67,6 +67,7 @@ import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.CypherTransactionStatement;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
+import com.arcadedb.query.opencypher.executor.OpenCypherExplainExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser.ParsedQuery;
@@ -77,6 +78,7 @@ import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.parser.ExplainResultSet;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.schema.DocumentType;
@@ -309,6 +311,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       if (!explain && statement instanceof CypherAdminStatement admin && admin.isTransactionsCommand())
         return executeAdmin(admin, actualQuery, effectiveParameters);
 
+      // An EXPLAIN of a schema or user command describes it and runs nothing, as in Neo4j (issue #13927)
+      if (explain && (statement instanceof CypherDDLStatement || statement instanceof CypherAdminStatement))
+        return explainCommandOnly(statement);
+
       // SHOW CONSTRAINTS / SHOW INDEXES are answered from the schema (issue #9706)
       if (!explain && statement instanceof CypherShowSchemaStatement show)
         return CypherSchemaCommands.execute(database, show, actualQuery, effectiveParameters);
@@ -326,6 +332,17 @@ public class OpenCypherQueryEngine implements QueryEngine {
   @Override
   public ResultSet query(final String query, final ContextConfiguration configuration, final Object... parameters) {
     return query(query, configuration, convertPositionalParameters(parameters));
+  }
+
+  /**
+   * The plan of an EXPLAIN of a schema or user command: the command, and the fact that nothing was executed. The statement is not
+   * handed to the executor that would run it.
+   */
+  private static ResultSet explainCommandOnly(final CypherStatement statement) {
+    final String command = statement instanceof CypherDDLStatement ddl ? "DDL " + ddl.getKind() :
+        "ADMIN " + ((CypherAdminStatement) statement).getKind();
+    return new ExplainResultSet(new OpenCypherExplainExecutionPlan("OpenCypher Query Plan\n=====================\n" + command
+        + "\nThe command is described, not executed: EXPLAIN runs nothing.\n"));
   }
 
   /**
@@ -566,6 +583,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // See the EXPLAIN note in query(): a plan can be inspected before the values are known.
       if (!explain)
         checkParametersAreBound(parsed.parameters(), effectiveParameters);
+
+      // An EXPLAIN of a schema or user command describes it and runs nothing, as in Neo4j (issue #13927)
+      if (explain && (statement instanceof CypherDDLStatement || statement instanceof CypherAdminStatement))
+        return explainCommandOnly(statement);
 
       // DDL statements (constraints) are executed directly without the planner pipeline
       if (statement instanceof CypherDDLStatement)
