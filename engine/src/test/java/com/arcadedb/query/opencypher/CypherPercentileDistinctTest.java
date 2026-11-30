@@ -36,12 +36,15 @@ class CypherPercentileDistinctTest extends TestHelper {
     assertThat(single("UNWIND [1, 1, 2, 3, 4, 5] AS x RETURN percentileDisc(DISTINCT x, 0.5) AS v")).isEqualTo(3L);
     // distinct values 1,2,3: the nearest rank of 0.5 is the 2nd, not the 1st of the seven rows
     assertThat(single("UNWIND [1, 1, 1, 1, 2, 2, 3] AS x RETURN percentileDisc(DISTINCT x, 0.5) AS v")).isEqualTo(2L);
+    // 5.0e-324 is Double.MIN_VALUE, the smallest positive double: it must stay a value of its own (not be keyed as 0), so the
+    // distinct values are 5.0e-324, 1.0, 2.5, 3.0 and the nearest rank of 0.5 is the 2nd
     assertThat(single("UNWIND [3.0, 3.0, 2.5, 1.0, 5.0e-324] AS x RETURN percentileDisc(DISTINCT x, 0.5) AS v")).isEqualTo(1.0);
   }
 
   @Test
   void percentileContOverDistinctValues() {
     assertThat(single("UNWIND [1, 1, 2, 3, 4, 5] AS x RETURN percentileCont(DISTINCT x, 0.5) AS v")).isEqualTo(3.0);
+    // distinct values 5.0e-324 (Double.MIN_VALUE), 1.0, 2.5, 3.0: halfway between the 2nd and the 3rd
     assertThat(single("UNWIND [3.0, 3.0, 2.5, 1.0, 5.0e-324] AS x RETURN percentileCont(DISTINCT x, 0.5) AS v")).isEqualTo(1.75);
   }
 
