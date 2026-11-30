@@ -494,9 +494,17 @@ public class InExpression implements BooleanExpression {
    * parameter is not one: it is one object already, which {@link #lookupFor} recognizes on its own.
    */
   private static boolean isConstantPerExecution(final List<Expression> list) {
-    if (list.size() != 1)
-      return false;
-    final Expression rightSide = list.get(0);
+    return list.size() == 1 && isConstantList(list.get(0));
+  }
+
+  /**
+   * Whether {@code rightSide}, the whole right side of an IN, gives the same list on every row of an execution and is built only
+   * from literals, parameters, the {@link #PURE_EXPRESSIONS} and the {@link #PURE_FUNCTIONS}: {@code range(1, 3)},
+   * {@code [1, 2] + [3]}, {@code [x IN range(1, 3) | x * 10]}. The rule this node evaluates such a right side once per execution
+   * by, shared with the planner, which seeks an index with it (issue #11890). Its items are numbers, texts, booleans or what the
+   * parameters hold: none of the {@link #PURE_FUNCTIONS} builds a Cypher temporal. A bare parameter is not one.
+   */
+  public static boolean isConstantList(final Expression rightSide) {
     if (rightSide instanceof ListExpression literal && onlyLiteralsAndParameters(literal))
       return true;
     if (!(rightSide instanceof ListExpression) && !(rightSide instanceof ListComprehensionExpression)
