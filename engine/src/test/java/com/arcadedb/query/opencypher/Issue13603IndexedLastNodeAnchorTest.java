@@ -106,6 +106,15 @@ class Issue13603IndexedLastNodeAnchorTest {
     assertThat(rows(where)).isEqualTo(rows(with));
   }
 
+  /** An IN-list seeks once per element and its size is not known at planning: it is not the one-value seek an equality is, so the written order stays. */
+  @Test
+  void anInListOnTheLastNodeStaysInTheWrittenOrderAndAnswersTheSameRows() {
+    final String in = "UNWIND ['tag5'] AS v MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag) WHERE t.name IN [v, 'tag6'] "
+        + "RETURN p.id AS p, m.id AS m ORDER BY m";
+    assertThat(profile(in)).contains("MATCH NODE (p:Person");
+    assertThat(rows(in)).isEqualTo(rows("UNWIND ['tag5', 'tag6'] AS v " + WRITTEN_FROM_TAG));
+  }
+
   @Test
   void aSingleHopAndAnAnonymousLastNode() {
     final String single = "UNWIND ['tag5'] AS v MATCH (m:Message)-[:HAS_TAG]->(:Tag {name: v}) RETURN m.id AS m ORDER BY m";

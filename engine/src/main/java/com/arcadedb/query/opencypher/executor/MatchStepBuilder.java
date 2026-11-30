@@ -1129,11 +1129,14 @@ final class MatchStepBuilder {
       pinned.addAll(wherePinnedProperties(lastVar, where, value -> valueReadsOnlyEarlierClauses(value, boundVariables)));
     if (pinned.isEmpty())
       return false;
+    // An IN-list seeks once per element, and the size of a parameter's or variable's list is not known when the plan is made: a key it pins
+    // is not the one row a seek of an equality reads, so it does not make the seek cheaper than the scan (a review of #13710)
+    final Set<String> listed = lastVar != null ? whereListedProperties(lastVar, where) : Set.of();
     boolean unique = false;
     boolean seekable = false;
     for (final TypeIndex index : lastType.getAllIndexes(true)) {
       final List<String> keys = index.isReadyForQueries() ? index.getPropertyNamesIfExactKeyLookup() : null;
-      if (keys != null && pinned.containsAll(keys)) {
+      if (keys != null && pinned.containsAll(keys) && keys.stream().noneMatch(listed::contains)) {
         seekable = true;
         unique |= index.isUnique();
       }
@@ -1220,6 +1223,32 @@ final class MatchStepBuilder {
         return true;
     }
     return false;
+  }
+
+  /** The properties of {@code variable} that an IN-list of the {@code WHERE} clause pins (and no equality does). */
+  private static Set<String> whereListedProperties(final String variable, final BooleanExpression where) {
+    final Set<String> listed = new HashSet<>();
+    if (where == null)
+      return listed;
+    final Map<String, Object> rowIndependent = new LinkedHashMap<>();
+    EdgeIndexSeedPlanner.collectWherePredicates(variable, where, rowIndependent);
+    rowIndependent.forEach((name, value) -> {
+      if (value instanceof InListValues)
+        listed.add(name);
+    });
+    for (final BooleanExpression conjunct : CountPushDownPredicates.conjuncts(where))
+      if (conjunct instanceof InExpression in && in.getExpression() instanceof PropertyAccessExpression property
+          && variable.equals(property.getVariableName()))
+        listed.add(property.getPropertyName());
+    // an equality on the same property, as a conjunct, pins one value whatever the list says
+    for (final BooleanExpression conjunct : CountPushDownPredicates.conjuncts(where))
+      if (conjunct instanceof ComparisonExpression comparison && comparison.getOperator() == ComparisonExpression.Operator.EQUALS) {
+        if (comparison.getLeft() instanceof PropertyAccessExpression left && variable.equals(left.getVariableName()))
+          listed.remove(left.getPropertyName());
+        else if (comparison.getRight() instanceof PropertyAccessExpression right && variable.equals(right.getVariableName()))
+          listed.remove(right.getPropertyName());
+      }
+    return listed;
   }
 
   /**
