@@ -67,6 +67,11 @@ final class VariableScopeValidator {
       open = true;
     }
 
+    /** Whether a clause bound the name: unlike {@link #contains(Object)}, it does not answer for the open state. */
+    boolean isBound(final String name) {
+      return super.contains(name);
+    }
+
     @Override
     public boolean contains(final Object name) {
       return open || super.contains(name);
@@ -105,6 +110,14 @@ final class VariableScopeValidator {
         case MATCH:
           final MatchClause matchClause = entry.getTypedClause();
           if (matchClause.hasPathPatterns()) {
+            // a path variable declares a name, so one that is already bound is refused as Neo4j does (issue #13880)
+            final Set<String> pathVariables = new HashSet<>();
+            for (final PathPattern path : matchClause.getPathPatterns())
+              if (path.hasPathVariable()) {
+                checkNotAlreadyBound(path.getPathVariable(), scope);
+                checkNotAlreadyBound(path.getPathVariable(), pathVariables);
+                pathVariables.add(path.getPathVariable());
+              }
             for (final PathPattern path : matchClause.getPathPatterns())
               VariableBindingValidator.addBoundVarsFromPattern(path, scope);
             for (final PathPattern path : matchClause.getPathPatterns())
@@ -129,10 +142,14 @@ final class VariableScopeValidator {
           // The list is evaluated before the loop variable exists, so it reads the incoming scope only. It was never walked:
           // UNWIND foo answered no row and UNWIND [foo] one row of null instead of an error (issue #13848)
           checkExpressionScope(unwindClause.getListExpression(), scope);
+          // the unwind variable itself is new: a name that is already bound is refused, it used to replace the binding
+          // on every row (issue #13880)
+          checkNotAlreadyBound(unwindClause.getVariable(), scope);
           scope.add(unwindClause.getVariable());
           break;
         case LOAD_CSV:
           final LoadCSVClause loadCSVClause = entry.getTypedClause();
+          checkNotAlreadyBound(loadCSVClause.getVariable(), scope);
           scope.add(loadCSVClause.getVariable());
           break;
         case WITH:
@@ -262,8 +279,12 @@ final class VariableScopeValidator {
                 // known only when it runs: any name is accepted until a projection closes the scope (issue #12124)
                 open.open();
             } else
-              for (final CallClause.YieldItem item : callClause.getYieldItems())
+              for (final CallClause.YieldItem item : callClause.getYieldItems()) {
+                // a SEARCH clause restricts the node variable an earlier MATCH bound to the hits of the index, it does not declare it
+                if (!(callClause instanceof SearchCallClause && "node".equals(item.getFieldName())))
+                  checkNotAlreadyBound(item.getOutputName(), scope);
                 scope.add(item.getOutputName());
+              }
             // and so does the WHERE of the YIELD, once the yielded names are bound
             if (callClause.getYieldWhere() != null)
               checkBooleanExpressionScope(callClause.getYieldWhere().getConditionExpression(), scope);
@@ -1098,6 +1119,16 @@ final class VariableScopeValidator {
       if (rel instanceof QuantifiedPathPattern group)
         checkPatternPropertyScope(group.getInnerPattern(), scope);
     }
+  }
+
+  /**
+   * A clause that declares a variable (UNWIND, LOAD CSV, the YIELD of a CALL, the path variable of a MATCH) must declare a new name:
+   * one the scope already holds used to be replaced on every row instead of being refused (issue #13880). An open scope cannot tell
+   * whether a name is new, so it stays unchecked.
+   */
+  private static void checkNotAlreadyBound(final String name, final Set<String> scope) {
+    if (name != null && CypherSemanticValidator.isValidVariableName(name) && (scope instanceof Scope tracked ? tracked.isBound(name) : scope.contains(name)))
+      throw new CommandParsingException("VariableAlreadyBound: Variable '" + name + "' already declared");
   }
 
   /**

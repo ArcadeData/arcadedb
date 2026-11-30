@@ -76,8 +76,8 @@ class CypherMergeSetPairedKeyIssue12640Test extends TestHelper {
     // a WITH can rebind the map variable
     assertThat(explain("UNWIND $rows AS row MERGE (n:Entity {uuid: row.uuid}) WITH n, row AS r, {uuid: 'x'} AS row SET n = row"))
         .contains("EAGER");
-    // an UNWIND binds the map variable anew
-    assertThat(explain("UNWIND $rows AS row MERGE (n:Entity {uuid: row.uuid}) UNWIND [{uuid: 'x'}] AS row SET n = row"))
+    // an UNWIND binds the map variable anew (the name is free once a WITH dropped it: UNWIND of a name still in scope is refused)
+    assertThat(explain("UNWIND $rows AS row MERGE (n:Entity {uuid: row.uuid}) WITH n, row AS r UNWIND [{uuid: 'x'}] AS row SET n = row"))
         .contains("EAGER");
     // the FOREACH variable shadows the row the key came from
     assertThat(explain("UNWIND $rows AS row MERGE (n:Entity {uuid: row.uuid}) FOREACH (row IN [{uuid: 'x'}] | SET n = row)"))
@@ -185,10 +185,10 @@ class CypherMergeSetPairedKeyIssue12640Test extends TestHelper {
   void aReadThroughANameAnUnwindRebindsKeepsTheBarrier() {
     final Vertex[] entity = new Vertex[1];
     database.transaction(() -> entity[0] = database.newVertex("Entity").set("uuid", "u").save());
-    // r is a relationship for the MATCH, and a node of the list after the UNWIND: the SET of n can change what r.uuid reads for
-    // the next row
-    final String query = "EXPLAIN MATCH ()-[r:RELATES_TO]->() UNWIND $nodes AS r MATCH (n:Entity) WITH n, r, r.uuid AS id "
-        + "SET n.uuid = 'x' RETURN id";
+    // r is a relationship for the MATCH, and a node of the list after the UNWIND (the WITH dropped the relationship's name first):
+    // the SET of n can change what r.uuid reads for the next row
+    final String query = "EXPLAIN MATCH ()-[r:RELATES_TO]->() WITH r AS rel UNWIND $nodes AS r MATCH (n:Entity) "
+        + "WITH n, r, r.uuid AS id SET n.uuid = 'x' RETURN id";
     try (final ResultSet rs = database.command("opencypher", query, Map.of("nodes", List.of(entity[0])))) {
       assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("EAGER");
     }
