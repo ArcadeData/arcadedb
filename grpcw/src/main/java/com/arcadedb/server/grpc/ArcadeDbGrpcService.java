@@ -5794,7 +5794,15 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (excluded == null && res.getPropertyNames().equals(element.getPropertyNames()))
           return toGrpcValue(element, pc, budget);
         // A row with columns of its own besides the record (SELECT *, name AS alias; a Cypher RETURN n row): its columns, with the
-        // record's @rid and @type, as the HTTP serializer sends it
+        // record's @rid, @type, @cat and, for an edge, @out and @in, as the HTTP serializer sends it (issue #13545)
+        if (!isExcluded(excluded, Property.CAT_PROPERTY))
+          mb.putEntries(Property.CAT_PROPERTY, chargedCategoryOf(element, budget));
+        if (element instanceof Edge edge) {
+          if (edge.getOut() != null && !isExcluded(excluded, Property.OUT_PROPERTY))
+            mb.putEntries(Property.OUT_PROPERTY, chargedRidValue(edge.getOut(), budget));
+          if (edge.getIn() != null && !isExcluded(excluded, Property.IN_PROPERTY))
+            mb.putEntries(Property.IN_PROPERTY, chargedRidValue(edge.getIn(), budget));
+        }
         if (element.getIdentity() != null && element.getIdentity().isValid() && !isExcluded(excluded, Property.RID_PROPERTY))
           mb.putEntries(Property.RID_PROPERTY, GrpcValue.newBuilder()
               .setLinkValue(GrpcLink.newBuilder().setRid(element.getIdentity().toString()).build()).setLogicalType("rid").build());
@@ -7139,6 +7147,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private static GrpcValue ridValue(final RID rid) {
     return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(rid.toString()).build()).setLogicalType("rid")
         .build();
+  }
+
+  /** A link charged to {@code budget} as a value of the message. */
+  private static GrpcValue chargedRidValue(final RID rid, final GrpcEncodingBudget budget) {
+    budget.chargeValue();
+    return ridValue(rid);
   }
 
   /**

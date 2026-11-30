@@ -646,6 +646,32 @@ public class GrpcQueryExecutionIT extends BaseGrpcServerTest {
       assertThat(row.getEntriesMap().get("@type").getStringValue()).isEqualTo(VERTEX);
     }
 
+    // Regression: #13545
+    @Test
+    void aNestedRowWithColumnsOfItsOwnCarriesTheMetadataOfItsRecord() {
+      // The row is not collapsed to its record, so it is encoded by an arm of its own: the same metadata, as HTTP sends it
+      final GrpcValue vertices = project("(SELECT *, name AS alias FROM " + VERTEX + " WHERE name = 'b')", "a", null);
+      final GrpcMap vertex = vertices.getListValue().getValues(0).getMapValue();
+      assertThat(vertex.getEntriesMap().get("alias").getStringValue()).isEqualTo("b");
+      assertThat(vertex.getEntriesMap().get("@cat").getStringValue()).isEqualTo("v");
+      assertThat(vertex.getEntriesMap()).as("a node has no endpoints").doesNotContainKeys("@out", "@in");
+
+      final GrpcValue edges = project("(SELECT *, 1 AS alias FROM " + EDGE + ")", "a", null);
+      assertThat(edges.getListValue().getValuesCount()).isEqualTo(1);
+      final GrpcMap edge = edges.getListValue().getValues(0).getMapValue();
+      assertThat(edge.getEntriesMap()).containsKey("alias");
+      assertThat(edge.getEntriesMap().get("@rid").getLinkValue().getRid()).isEqualTo(ridEdge);
+      assertThat(edge.getEntriesMap().get("@cat").getStringValue()).isEqualTo("e");
+      assertThat(edge.getEntriesMap().get("@out").getLinkValue().getRid()).isEqualTo(ridA);
+      assertThat(edge.getEntriesMap().get("@out").getLogicalType()).isEqualTo("rid");
+      assertThat(edge.getEntriesMap().get("@in").getLinkValue().getRid()).isEqualTo(ridB);
+
+      // A nested SELECT *, !@cat row keeps its exclusions, as it does for @rid and @type
+      final GrpcValue excluded = project("(SELECT *, !@cat, !@out, 1 AS alias FROM " + EDGE + ")", "a", null);
+      final GrpcMap bare = excluded.getListValue().getValues(0).getMapValue();
+      assertThat(bare.getEntriesMap()).containsKeys("alias", "@in").doesNotContainKeys("@cat", "@out");
+    }
+
     @Test
     void theSoftLimitIsOneBudgetForEveryRecordOfTheList() {
       final Database database = getServerDatabase(0, getDatabaseName());
