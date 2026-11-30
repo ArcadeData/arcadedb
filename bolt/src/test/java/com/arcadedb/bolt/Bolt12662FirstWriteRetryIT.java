@@ -29,9 +29,11 @@ import org.neo4j.driver.Driver;
 import org.neo4j.driver.GraphDatabase;
 import org.neo4j.driver.Session;
 import org.neo4j.driver.SessionConfig;
+import org.neo4j.driver.TransactionConfig;
 import org.neo4j.driver.Transaction;
 import org.neo4j.driver.exceptions.TransientException;
 
+import java.time.Duration;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -114,6 +116,30 @@ public class Bolt12662FirstWriteRetryIT extends BaseBoltServerTest {
         assertThatThrownBy(() -> tx.run("CREATE (n:Row {id: 1})").consume()).isInstanceOf(TransientException.class);
         assertThat(refused.get()).isEqualTo(GlobalConfiguration.TX_RETRIES.getValueAsInteger());
       }
+    }
+  }
+
+  /** A retry does not start after the deadline BEGIN's tx_timeout set: the refusal goes to the client instead of a success the COMMIT would contradict. */
+  @Test
+  void aRefusedStatementIsNotRunAgainAfterTheTransactionDeadline() {
+    try (final Driver driver = getDriver(); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
+      try (final Transaction tx = session.beginTransaction(TransactionConfig.builder().withTimeout(Duration.ofMillis(500)).build())) {
+        final AtomicInteger refused = new AtomicInteger();
+        FailPoints.arm(FailPoints.BUCKET_CREATE_RECORD, point -> {
+          if (refused.getAndIncrement() == 0) {
+            try {
+              Thread.sleep(800);
+            } catch (final InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            throw new ConcurrentModificationException("injected refusal");
+          }
+        });
+        assertThatThrownBy(() -> tx.run("CREATE (n:Row {id: 1})").consume()).isInstanceOf(org.neo4j.driver.exceptions.Neo4jException.class);
+        assertThat(refused.get()).as("the statement ran once, no retry past the deadline").isEqualTo(1);
+      }
+      FailPoints.disarmAll();
+      assertThat(session.run("MATCH (n:Row) RETURN count(n) AS c").single().get("c").asLong()).isEqualTo(0L);
     }
   }
 }

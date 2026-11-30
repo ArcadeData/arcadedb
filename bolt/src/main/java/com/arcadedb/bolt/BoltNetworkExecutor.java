@@ -1289,6 +1289,14 @@ public class BoltNetworkExecutor extends Thread {
         database.begin();
         // As BEGIN opened it (issue #10040)
         ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+        // The deadline BEGIN's tx_timeout set is the transaction's, not the attempt's: no attempt starts past it, and one that starts
+        // before it has what is left, not the budget the RUN began with. The refusal goes to the client, whose transaction has run out
+        if (transactionTimedOut())
+          throw e;
+        if (transactionDeadlineNanos != 0L) {
+          CommandTimeoutOverride.clear();
+          publishStatementTimeout(remainingTransactionMillis());
+        }
       }
     }
   }
