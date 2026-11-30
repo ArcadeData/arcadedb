@@ -354,15 +354,18 @@ class QueryHeapBudgetTest {
   void aRidBitmapReportsWhatItsWordsTake() {
     final RidSet rids = new RidSet();
     rids.add(new RID(0, 1));
-    assertThat(rids.getAllocatedBytes()).as("the first block").isEqualTo(4096L * Long.BYTES);
+    final long onePage = rids.getAllocatedBytes();
+    assertThat(onePage).as("one page and its directory").isBetween(512L, 1024L);
 
-    // ONE RID FAR AWAY GROWS THE BITMAP OF ITS BUCKET UP TO ITS POSITION
+    // ONE RID FAR AWAY TAKES ITS OWN PAGE, NOT EVERY WORD UP TO ITS POSITION: ONLY THE DIRECTORY GROWS WITH THE POSITION
     rids.add(new RID(0, 1L << 24));
-    assertThat(rids.getAllocatedBytes()).isGreaterThanOrEqualTo((1L << 24) / 64 * Long.BYTES);
+    final long twoPages = rids.getAllocatedBytes();
+    assertThat(twoPages).isBetween(onePage + 512L, 128L * 1024);
     rids.add(new RID(1, 1));
     final long twoBuckets = rids.getAllocatedBytes();
+    assertThat(twoBuckets).isGreaterThan(twoPages);
     rids.add(new RID(1, 2));
-    assertThat(rids.getAllocatedBytes()).as("a RID in an allocated word takes nothing more").isEqualTo(twoBuckets);
+    assertThat(rids.getAllocatedBytes()).as("a RID in an allocated page takes nothing more").isEqualTo(twoBuckets);
 
     rids.clear();
     assertThat(rids.getAllocatedBytes()).isZero();
