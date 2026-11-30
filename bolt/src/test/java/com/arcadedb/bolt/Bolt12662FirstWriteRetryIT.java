@@ -143,7 +143,6 @@ public class Bolt12662FirstWriteRetryIT extends BaseBoltServerTest {
     }
   }
 
-  /** A retry does not start after the deadline BEGIN's tx_timeout set: the refusal goes to the client instead of a success the COMMIT would contradict. */
   /** A fresh transaction would drop the snapshot the earlier reads of a REPEATABLE_READ transaction saw, so the refusal goes to the client. */
   @Test
   void aFirstWriteIsNotRunAgainUnderRepeatableRead() {
@@ -163,6 +162,21 @@ public class Bolt12662FirstWriteRetryIT extends BaseBoltServerTest {
     }
   }
 
+  /** A retry inside a transaction whose tx_timeout deadline is not reached yet succeeds, and the transaction still commits. */
+  @Test
+  void aFirstWriteIsRunAgainBeforeTheTransactionDeadline() {
+    try (final Driver driver = getDriver(); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
+      try (final Transaction tx = session.beginTransaction(TransactionConfig.builder().withTimeout(Duration.ofSeconds(60)).build())) {
+        final AtomicInteger refused = refuseRecordCreations(1);
+        tx.run("UNWIND [1, 2, 3] AS row CREATE (n:Row {id: row})").consume();
+        assertThat(refused.get()).isEqualTo(1);
+        tx.commit();
+      }
+      assertThat(session.run("MATCH (n:Row) RETURN count(n) AS c").single().get("c").asLong()).isEqualTo(3L);
+    }
+  }
+
+  /** A retry does not start after the deadline BEGIN's tx_timeout set: the refusal goes to the client instead of a success the COMMIT would contradict. */
   @Tag("slow")
   @Test
   void aRefusedStatementIsNotRunAgainAfterTheTransactionDeadline() {
