@@ -117,13 +117,12 @@ class CypherShowRoutinesIssue13541Test {
 
   @Test
   void anExplainOfAShowRoutinesDoesNotListTheRoutines() {
-    try (final ResultSet rs = database.command("opencypher", "EXPLAIN SHOW FUNCTIONS")) {
-      while (rs.hasNext())
-        assertThat(rs.next().getPropertyNames()).doesNotContain("category");
-    } catch (final RuntimeException e) {
-      // a plan the engine cannot build for a SHOW command is a refusal, never the listing
-      assertThat(e).isNotNull();
-    }
+    // no catch: an exception out of EXPLAIN fails the test, and the plan it answers never lists a routine
+    for (final String query : new String[] { "EXPLAIN SHOW FUNCTIONS", "EXPLAIN SHOW PROCEDURES" })
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        while (rs.hasNext())
+          assertThat(rs.next().getPropertyNames()).as(query).doesNotContain("category", "signature", "returnDescription");
+      }
   }
 
   @Test
