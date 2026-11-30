@@ -74,11 +74,37 @@ class Issue13851ScalarPropertyAsListTest extends TestHelper {
   }
 
   @Test
-  void aParameterOrAScalarExpressionStaysRefused() {
-    // Neo4j types a parameter before the run and refuses it at compile time
-    assertThatThrownBy(() -> one("RETURN [x IN $p | x] AS v", Map.of("p", 5L))).isInstanceOf(RuntimeException.class);
-    assertThatThrownBy(() -> one("RETURN any(x IN $p WHERE x > 1) AS v", Map.of("p", 5L))).isInstanceOf(RuntimeException.class);
-    assertThatThrownBy(() -> one("MATCH (n:Item) RETURN [x IN toInteger(n.i) | x] AS v")).isInstanceOf(RuntimeException.class);
+  void aParameterALiteralOrAScalarExpressionStaysRefused() {
+    // Neo4j types a parameter and a literal before the run and refuses them at compile time
+    assertRefused("RETURN [x IN $p | x] AS v", Map.of("p", 5L), "requires an iterable");
+    assertRefused("RETURN any(x IN $p WHERE x > 1) AS v", Map.of("p", 5L), "requires an iterable");
+    assertRefused("RETURN reduce(a = 0, x IN $p | a + x) AS v", Map.of("p", 5L), "requires a list");
+    assertRefused("RETURN [x IN 5 | x] AS v", Map.of(), "requires an iterable");
+    assertRefused("RETURN any(x IN 'ab' WHERE true) AS v", Map.of(), "requires an iterable");
+    assertRefused("MATCH (n:Item) RETURN [x IN toInteger(n.i) | x] AS v", Map.of(), "requires an iterable");
+  }
+
+  @Test
+  void aValueBoundByWithIsNotCoercedYet() {
+    // Neo4j also reads WITH n.i AS l as a one-element list; that needs the type tracked across WITH and is not covered here, as for x IN l
+    assertRefused("MATCH (n:Item) WITH n.i AS l RETURN [x IN l | x] AS v", Map.of(), "requires an iterable");
+  }
+
+  @Test
+  void aStoredBinaryValueStaysOneOpaqueValueNotAList() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:Bin {b: $b})", Map.of("b", new byte[] { 1, 2, 3 })).close());
+
+    assertBinaryRefused("MATCH (n:Bin) RETURN [x IN n.b | x] AS v", "requires an iterable");
+    assertBinaryRefused("MATCH (n:Bin) RETURN any(x IN n.b WHERE x > 0) AS v", "requires an iterable");
+    assertBinaryRefused("MATCH (n:Bin) RETURN reduce(a = 0, x IN n.b | a + x) AS v", "requires a list");
+  }
+
+  private void assertRefused(final String query, final Map<String, Object> params, final String message) {
+    assertThatThrownBy(() -> one(query, params)).as(query).isInstanceOf(RuntimeException.class).hasMessageContaining(message);
+  }
+
+  private void assertBinaryRefused(final String query, final String message) {
+    assertThatThrownBy(() -> one(query)).as(query).isInstanceOf(RuntimeException.class).hasMessageContaining(message);
   }
 
   private Object one(final String query) {
