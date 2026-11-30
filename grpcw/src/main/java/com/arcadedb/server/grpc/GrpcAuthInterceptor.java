@@ -141,6 +141,11 @@ class GrpcAuthInterceptor implements ServerInterceptor {
         .register(meterRegistry);
   }
 
+  /** Whether the method belongs to the health service or to the reflection service, which ask for no credentials. */
+  static boolean isHealthOrReflection(final String methodName) {
+    return methodName.startsWith("grpc.health.") || methodName.startsWith("grpc.reflection.");
+  }
+
   @Override
   public <ReqT, RespT> ServerCall.Listener<ReqT> interceptCall(
       ServerCall<ReqT, RespT> call,
@@ -150,10 +155,8 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     String methodName = call.getMethodDescriptor().getFullMethodName();
 
     // Skip auth for health check and reflection
-    if (methodName.startsWith("grpc.health.") ||
-        methodName.startsWith("grpc.reflection.")) {
+    if (isHealthOrReflection(methodName))
       return next.startCall(call, headers);
-    }
 
     // The two container probes, exempt for the same reason the HTTP ones are: GetHealthHandler and
     // GetReadyHandler both return false from isRequireAuthentication(), so an orchestrator can probe
@@ -347,7 +350,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     final HttpAuthSession session = clusterResolver.sessionFor(token, false, true);
     if (session == null) {
       LogManager.instance().log(this, Level.FINE,
-          "Invalid or expired token for database: %s", database);
+          "Invalid or expired token for database: %s", GrpcLogText.clean(database));
       return null;
     }
 
@@ -363,7 +366,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     if (security != null && security.getUser(session.getUser().getName()) == null) {
       authSessionManager.removeSession(token);
       LogManager.instance().log(this, Level.FINE,
-          "Token of a principal that no longer exists, rejected for database: %s", database);
+          "Token of a principal that no longer exists, rejected for database: %s", GrpcLogText.clean(database));
       return null;
     }
 
@@ -396,14 +399,16 @@ class GrpcAuthInterceptor implements ServerInterceptor {
       // Expected refusal (bad password, missing grant, lockout): FINE, not SEVERE, and the caller is told
       // which of them it was. A blank message would read as SUCCESS to the caller of this method, so it
       // falls back to the generic wording rather than to null.
-      LogManager.instance().log(this, Level.FINE, "Failed to authenticate user: %s for database: %s", username, database);
+      LogManager.instance().log(this, Level.FINE, "Failed to authenticate user: %s for database: %s",
+          GrpcLogText.clean(username), GrpcLogText.clean(database));
       final String reason = e.getMessage();
       return reason == null || reason.isBlank() ? "Invalid credentials" : reason;
     } catch (final Exception e) {
       // Not a credential refusal: the security layer itself failed, so the caller is told so rather than that its
       // password was wrong (issue #10142)
       authenticateFaults.increment();
-      LogManager.instance().log(this, Level.SEVERE, "Failed to authenticate user: %s for database: %s", e, username, database);
+      LogManager.instance().log(this, Level.SEVERE, "Failed to authenticate user: %s for database: %s", e,
+          GrpcLogText.clean(username), GrpcLogText.clean(database));
       return AUTHENTICATE_FAULT;
     }
   }
