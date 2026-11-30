@@ -98,7 +98,7 @@ public class MaxMinFromIndexStep extends AbstractExecutionStep {
         try {
           // Reading the index's own key range directly never loads a record through its bucket, so apply the same
           // per-type read check a normal record load would go through.
-          SecurityHelper.checkAccessOnIndex((DatabaseInternal) context.getDatabase(), index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+          checkReadAccess((DatabaseInternal) context.getDatabase());
 
           Object resultValue = null;
 
@@ -158,6 +158,20 @@ public class MaxMinFromIndexStep extends AbstractExecutionStep {
   }
 
   /**
+   * Asks the read grant on every bucket whose entries the step reads, the buckets of the target's subtypes included, as the scan
+   * the step replaces does. A sibling of the target is not asked: its entries are not read.
+   */
+  private void checkReadAccess(final DatabaseInternal database) {
+    if (bucketIds == null)
+      SecurityHelper.checkAccessOnIndexEntries(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    else {
+      SecurityHelper.checkAccessOnIndex(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+      for (final int bucketId : bucketIds)
+        database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    }
+  }
+
+  /**
    * The cursor over the target's entries: of a type index, the merge of the sub-indexes on the target's buckets only, so the entries
    * of a sibling type are not even walked. Null when the index has no sub-index on any of them: the target holds no entry.
    */
@@ -188,5 +202,10 @@ public class MaxMinFromIndexStep extends AbstractExecutionStep {
   @Override
   public boolean canBeCached() {
     return true;
+  }
+
+  @Override
+  public ExecutionStep copy(final CommandContext context) {
+    return new MaxMinFromIndexStep(index, alias, max, bucketIds, context);
   }
 }

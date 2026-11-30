@@ -19,6 +19,7 @@
 package com.arcadedb.index.sparsevector;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.CallerUser;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
@@ -752,7 +753,7 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     for (int i = 1; i < partitions; i++) {
       final RID start = boundaries[i - 1];
       final RID end = i == partitions - 1 ? null : boundaries[i];
-      futures.add(pool.submit(() -> {
+      futures.add(pool.submit(CallerUser.bind(database, () -> {
         // A worker thread carries no database context of its own, and the block decoder borrows its
         // scratch buffer from one, so without this the first page read fails with "Transaction
         // context not found on current thread". Establishing it explicitly rather than relying on
@@ -774,6 +775,8 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
         // it hands out in plain HashMaps, so several workers sharing one would corrupt it. Reading
         // committed pages through a fresh context is equivalent here because a caller holding
         // uncommitted changes is not allowed to fan out at all - see planPartitionBoundaries.
+        //
+        // When the query runs as a user, CallerUser has made the context already and bound the user to it.
         final boolean contextCreated = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath()) == null;
         if (contextCreated)
           DatabaseContext.INSTANCE.init(database);
@@ -783,7 +786,7 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
           if (contextCreated)
             DatabaseContext.INSTANCE.removeContext(database.getDatabasePath());
         }
-      }));
+      })));
     }
 
     final int timeoutSeconds = GlobalConfiguration.SPARSE_VECTOR_SCORING_TIMEOUT_SECONDS.getValueAsInteger();

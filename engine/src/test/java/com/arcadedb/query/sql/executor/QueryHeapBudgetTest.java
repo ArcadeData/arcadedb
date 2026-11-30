@@ -354,15 +354,18 @@ class QueryHeapBudgetTest {
   void aRidBitmapReportsWhatItsWordsTake() {
     final RidSet rids = new RidSet();
     rids.add(new RID(0, 1));
-    assertThat(rids.getAllocatedBytes()).as("the first block").isEqualTo(4096L * Long.BYTES);
+    final long onePage = rids.getAllocatedBytes();
+    assertThat(onePage).as("one page and its directory").isBetween(512L, 1024L);
 
-    // ONE RID FAR AWAY GROWS THE BITMAP OF ITS BUCKET UP TO ITS POSITION
+    // ONE RID FAR AWAY TAKES ITS OWN PAGE, NOT EVERY WORD UP TO ITS POSITION: ONLY THE DIRECTORY GROWS WITH THE POSITION
     rids.add(new RID(0, 1L << 24));
-    assertThat(rids.getAllocatedBytes()).isGreaterThanOrEqualTo((1L << 24) / 64 * Long.BYTES);
+    final long twoPages = rids.getAllocatedBytes();
+    assertThat(twoPages).isBetween(onePage + 512L, 128L * 1024);
     rids.add(new RID(1, 1));
     final long twoBuckets = rids.getAllocatedBytes();
+    assertThat(twoBuckets).isGreaterThan(twoPages);
     rids.add(new RID(1, 2));
-    assertThat(rids.getAllocatedBytes()).as("a RID in an allocated word takes nothing more").isEqualTo(twoBuckets);
+    assertThat(rids.getAllocatedBytes()).as("a RID in an allocated page takes nothing more").isEqualTo(twoBuckets);
 
     rids.clear();
     assertThat(rids.getAllocatedBytes()).isZero();
@@ -411,16 +414,15 @@ class QueryHeapBudgetTest {
     row.setProperty("age", 42);
     assertThat(HeapEstimator.estimate(row)).isEqualTo(HeapEstimator.RESULT_BYTES + 2L * HeapEstimator.HASH_ENTRY_BYTES + 50 + 16);
 
-    // Nested values count, down to a depth
-    final List<Object> deep = new ArrayList<>();
-    List<Object> level = deep;
+    // Nested values count at every level: a string of 1000 characters held by ten lists, one inside the other
+    final String text = "x".repeat(1000);
+    Object deep = text;
     for (int i = 0; i < 10; i++) {
-      final List<Object> next = new ArrayList<>();
-      next.add("x".repeat(1000));
-      level.add(next);
-      level = next;
+      final List<Object> list = new ArrayList<>();
+      list.add(deep);
+      deep = list;
     }
-    assertThat(HeapEstimator.estimate(deep)).isLessThan(10_000);
+    assertThat(HeapEstimator.estimate(deep)).isGreaterThanOrEqualTo(HeapEstimator.estimate(text));
   }
 
   private static void abandonTrackerHolding(final long bytes) {
@@ -497,6 +499,7 @@ class QueryHeapBudgetTest {
         "SELECT percentile(k, 0.5) FROM D",//
         "SELECT median(k) FROM D",//
         "SELECT mode(k) FROM D",//
+        "SELECT concat(k, ',') FROM D",//
         "SELECT ts.percentile(k, 0.5) FROM D",//
         "SELECT ts.rank(k, t) FROM D",//
         "SELECT ts.movingAvg(k, 3) FROM D",//
@@ -505,7 +508,8 @@ class QueryHeapBudgetTest {
         "SELECT ts.rate(k, t) FROM D",//
         "SELECT ts.interpolate(k, 'prev', t) FROM D",//
         "SELECT g, list(k) FROM D GROUP BY g",//
-        "SELECT g, percentile(k, 0.5) FROM D GROUP BY g");
+        "SELECT g, percentile(k, 0.5) FROM D GROUP BY g",//
+        "SELECT g, concat(k, ',') FROM D GROUP BY g");
 
     private static final List<String> CYPHER_OVER_CAP = List.of(//
         // the controls
@@ -518,11 +522,13 @@ class QueryHeapBudgetTest {
         // the same SQL aggregates, reached from openCypher
         "MATCH (d:D) RETURN sql.list(d.k)",//
         "MATCH (d:D) RETURN d.g AS g, sql.list(d.k) AS l",//
-        "MATCH (d:D) RETURN sql.mode(d.k)");
+        "MATCH (d:D) RETURN sql.mode(d.k)",//
+        "MATCH (d:D) RETURN sql.concat(d.k, ',')");
 
     /** The aggregates the statements above cover; a newly registered one that keeps every value must be added there. */
     private static final Set<String> COVERED_AGGREGATES = Set.of("list", "set", "unionall", "intersect", "symmetricdifference", "map",
-        "percentile", "median", "mode", "ts.percentile", "ts.rank", "ts.movingavg", "ts.lead", "ts.lag", "ts.rate", "ts.interpolate");
+        "percentile", "median", "mode", "concat", "ts.percentile", "ts.rank", "ts.movingavg", "ts.lead", "ts.lag", "ts.rate",
+        "ts.interpolate");
 
     @AfterEach
     void resetBudget() {

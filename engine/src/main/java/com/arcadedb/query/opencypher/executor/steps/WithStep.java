@@ -104,11 +104,20 @@ public class WithStep extends AbstractExecutionStep {
       private final OperationHeapLimit distinctLimit = withClause.isDistinct() ? distinctHeapLimit(context, "WITH DISTINCT") : null;
       private int skipped = 0;
       private int returned = 0;
+      // The failure of a row met after others were projected into the buffer: raised once those are consumed (issue #13683)
+      private RuntimeException pendingFailure;
 
       @Override
       public boolean hasNext() {
         if (bufferIndex < buffer.size()) {
           return true;
+        }
+
+        if (pendingFailure != null) {
+          final RuntimeException failure = pendingFailure;
+          pendingFailure = null;
+          finish();
+          throw failure;
         }
 
         if (finished) {
@@ -182,7 +191,24 @@ public class WithStep extends AbstractExecutionStep {
           return;
         }
 
-        // Fetch up to n results from previous step
+        try {
+          fillBuffer(n, limit, skipVal);
+        } catch (final RuntimeException e) {
+          // The rows projected before the failing one are the consumer's first: the failure is raised when it reaches it, as a
+          // streaming executor does (issue #13683). A failure on the first row of the batch has nothing to hold back
+          if (buffer.isEmpty())
+            throw e;
+          pendingFailure = e;
+          return;
+        }
+
+        if (!prevResults.hasNext() || (limit != null && returned >= limit)) {
+          finish();
+        }
+      }
+
+      /** Projects up to {@code n} rows of the previous step into the buffer, under the WHERE, DISTINCT, SKIP and LIMIT. */
+      private void fillBuffer(final int n, final Integer limit, final Integer skipVal) {
         while (buffer.size() < n && prevResults.hasNext()) {
           if (limit != null && returned >= limit)
             break;
@@ -262,10 +288,6 @@ public class WithStep extends AbstractExecutionStep {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
           }
-        }
-
-        if (!prevResults.hasNext() || (limit != null && returned >= limit)) {
-          finish();
         }
       }
 
