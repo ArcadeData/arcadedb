@@ -61,7 +61,8 @@ class Issue13575SetVectorPropertyTest extends TestHelper {
     run("MATCH (e:E) CALL db.create.setNodeVectorProperty(e, 'v', [0.1, 0.2, 0.3])");
     final Object stored = run("MATCH (e:E) RETURN e.v AS v").getFirst().get("v");
     // Neo4j answers [0.10000000149011612, 0.20000000298023224, 0.30000001192092896]
-    assertThat(floats(stored)).containsExactly(0.1f, 0.2f, 0.3f);
+    // as doubles, not narrowed to float first: an unrounded [0.1d, 0.2d, 0.3d] must fail here
+    assertThat(doubles(stored)).containsExactly((double) 0.1f, (double) 0.2f, (double) 0.3f);
   }
 
   @Test
@@ -167,6 +168,20 @@ class Issue13575SetVectorPropertyTest extends TestHelper {
       }
     });
     return rows;
+  }
+
+  /** The numbers of a stored vector as doubles, exactly as they come back. */
+  private static List<Double> doubles(final Object value) {
+    final List<Double> out = new ArrayList<>();
+    if (value instanceof float[] f)
+      for (final float x : f)
+        out.add((double) x);
+    else if (value instanceof List<?> list)
+      for (final Object x : list)
+        out.add(((Number) x).doubleValue());
+    else
+      throw new AssertionError("not a vector: " + value);
+    return out;
   }
 
   private static List<Float> floats(final Object value) {
