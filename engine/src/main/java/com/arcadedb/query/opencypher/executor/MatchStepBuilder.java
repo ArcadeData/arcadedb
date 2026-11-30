@@ -1166,7 +1166,7 @@ final class MatchStepBuilder {
   private boolean shouldReverseVariableLengthPathFromIndexedAnchor(final MatchClause matchClause,
       final PathPattern pathPattern) {
     if (physicalPlan == null || physicalPlan.getAnchor() == null || !physicalPlan.getAnchor().useIndex()
-        || physicalPlan.getAnchor().isRangeScan() || physicalPlan.getAnchor().getIndex() == null
+        || physicalPlan.getAnchor().isRangeScan() || physicalPlan.getAnchor().isTextSearch() || physicalPlan.getAnchor().getIndex() == null
         || physicalPlan.getAnchor().getIndex().getPropertyNames() == null
         || physicalPlan.getAnchor().getIndex().getPropertyNames().size() != 1)
       return false;

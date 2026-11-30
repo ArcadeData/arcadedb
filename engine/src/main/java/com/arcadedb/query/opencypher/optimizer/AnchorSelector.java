@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.optimizer;
 
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
@@ -202,6 +203,9 @@ public class AnchorSelector {
     // Check for range predicates (>, <, >=, <=, STARTS WITH) in WHERE clause
     final Map<String, List<RangePredicate>> rangePredicates = extractRangePredicates(variable, plan);
 
+    // CONTAINS, STARTS WITH and ENDS WITH a TEXT index answers by the trigrams of the pattern (issue #13472)
+    final Map<String, AnchorSelection.TextSearch> textPredicates = extractTextPredicates(variable, plan);
+
     // Every index-backed access path the predicates allow is a candidate, and the anchor is the cheapest of them
     // (issue #10775). Returning the first indexed property found made a non-unique index beat a UNIQUE one on the same
     // node depending on the property names, an equality on any index beat an IN-list on a unique one, and an equality
@@ -210,7 +214,7 @@ public class AnchorSelector {
     // the best so far, so a tie is decided by that order.
     AnchorSelection best = null;
 
-    if (!allPredicates.isEmpty() || !inListPredicates.isEmpty() || !rangePredicates.isEmpty()) {
+    if (!allPredicates.isEmpty() || !inListPredicates.isEmpty() || !rangePredicates.isEmpty() || !textPredicates.isEmpty()) {
       final List<IndexStatistics> indexes = statisticsProvider.getIndexesForType(label);
 
       for (final Map.Entry<String, Object> property : allPredicates.entrySet()) {
@@ -279,6 +283,10 @@ public class AnchorSelector {
 
       for (final Map.Entry<String, List<RangePredicate>> rangeEntry : rangePredicates.entrySet())
         best = cheaper(best, tryRangeScan(node, label, typeCount, indexes, rangeEntry.getKey(), rangeEntry.getValue()));
+
+      // after the range: a prefix both can answer is cheaper in key order, and a tie keeps the earlier candidate
+      for (final Map.Entry<String, AnchorSelection.TextSearch> textEntry : textPredicates.entrySet())
+        best = cheaper(best, tryTextSearch(node, label, typeCount, textEntry.getKey(), textEntry.getValue()));
     }
 
     if (orBranches != null)
@@ -380,6 +388,74 @@ public class AnchorSelector {
     final double cost = costModel.estimateIndexRangeScanCost(label, propertyName, selectivity);
 
     return new AnchorSelection(node.getVariable(), node, indexStats, propertyName, predicates, cost, estimatedRows);
+  }
+
+  /**
+   * A search of the TEXT index on {@code propertyName} (issue #13472): the records holding every trigram of the pattern are the
+   * candidates, and the predicate, which stays in the WHERE, is evaluated on each of them. Null when the type has no TEXT index on
+   * the property, or when the pattern is a literal too short to hold a trigram, which the index cannot narrow.
+   */
+  private AnchorSelection tryTextSearch(final LogicalNode node, final String label, final long typeCount, final String propertyName,
+      final AnchorSelection.TextSearch search) {
+    IndexStatistics indexStats = null;
+    for (final IndexStatistics candidate : statisticsProvider.getTextIndexesForType(label))
+      if (candidate.getPropertyNames().size() == 1 && candidate.getPropertyNames().getFirst().equals(propertyName)) {
+        indexStats = candidate;
+        break;
+      }
+    if (indexStats == null)
+      return null;
+
+    // A parameter is known at execution only. It is costed as a pattern of two trigrams, the fewest of a pattern of four characters:
+    // a search is worth planning for a pattern a few characters long, and one with a single trigram, the cheapest, is the rarer case
+    int lookups = 2;
+    if (search.pattern() instanceof LiteralExpression literal) {
+      lookups = TextTrigramAnalyzer.distinctTrigrams((String) literal.getValue()).size();
+      if (lookups == 0)
+        return null;
+    }
+
+    final double selectivity = CostModel.SELECTIVITY_EQUALITY;
+    final double cost = costModel.estimateTextIndexSearchCost(label, lookups, selectivity);
+    // every lookup reads the postings of its trigram: past a few of them, on a small label, reading the label costs less
+    if (cost >= costModel.estimateScanCost(label))
+      return null;
+    return new AnchorSelection(node.getVariable(), node, indexStats, propertyName, search, cost, (long) (typeCount * selectivity));
+  }
+
+  /**
+   * The {@code CONTAINS}, {@code STARTS WITH} and {@code ENDS WITH} of the WHERE on a property of {@code variable} whose pattern
+   * is a string literal or a parameter, the first one per property, from the conjuncts of the WHERE only: a disjunct does not
+   * narrow the rows.
+   */
+  private Map<String, AnchorSelection.TextSearch> extractTextPredicates(final String variable, final LogicalPlan plan) {
+    if (plan.getWhereFilters() == null || plan.getWhereFilters().isEmpty())
+      return Map.of();
+    Map<String, AnchorSelection.TextSearch> predicates = null;
+    for (final WhereClause whereClause : plan.getWhereFilters()) {
+      final BooleanExpression condition = whereClause.getConditionExpression();
+      if (condition != null)
+        predicates = extractTextPredicates(variable, condition, predicates);
+    }
+    return predicates != null ? predicates : Map.of();
+  }
+
+  private static Map<String, AnchorSelection.TextSearch> extractTextPredicates(final String variable,
+      final BooleanExpression expression, Map<String, AnchorSelection.TextSearch> predicates) {
+    if (expression instanceof StringMatchExpression match && match.getExpression() instanceof PropertyAccessExpression propAccess
+        && propAccess.getVariableName().equals(variable)) {
+      final Expression pattern = match.getPattern();
+      if ((pattern instanceof LiteralExpression literal && literal.getValue() instanceof String) || pattern instanceof ParameterExpression) {
+        if (predicates == null)
+          predicates = new LinkedHashMap<>();
+        predicates.putIfAbsent(propAccess.getPropertyName(), new AnchorSelection.TextSearch(match.getMatchType(), pattern));
+      }
+    } else if (expression instanceof LogicalExpression logical && logical.getOperator() == LogicalExpression.Operator.AND) {
+      predicates = extractTextPredicates(variable, logical.getLeft(), predicates);
+      if (logical.getRight() != null)
+        predicates = extractTextPredicates(variable, logical.getRight(), predicates);
+    }
+    return predicates;
   }
 
   /**

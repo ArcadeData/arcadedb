@@ -2484,7 +2484,7 @@ public class CypherExecutionPlan {
     final LogicalNode firstNode = plan.getPatternNodes().values().iterator().next();
     final AnchorSelection anchor = new AnchorSelector(statistics, new CostModel(statistics)).evaluateNodeDirect(firstNode, plan);
     // the node step seeks an equality, never a range
-    return anchor != null && !anchor.isRangeScan() && isSelectiveSeek(anchor, statistics, context);
+    return anchor != null && !anchor.isRangeScan() && !anchor.isTextSearch() && isSelectiveSeek(anchor, statistics, context);
   }
 
   /**
@@ -2503,7 +2503,8 @@ public class CypherExecutionPlan {
    */
   private static boolean isSelectiveSeek(final AnchorSelection anchor, final StatisticsProvider statistics,
       final CommandContext context) {
-    if (anchor == null || !anchor.useIndex() || anchor.getNode() == null)
+    // a TEXT index search is costed at a fixed share of the label, and its candidates are known only once its trigrams are read
+    if (anchor == null || !anchor.useIndex() || anchor.isTextSearch() || anchor.getNode() == null)
       return false;
     final LogicalNode node = anchor.getNode();
     final long labelVertices = statistics.getMatchingVertexCardinality(node.getLabels(), node.isLabelDisjunction());
