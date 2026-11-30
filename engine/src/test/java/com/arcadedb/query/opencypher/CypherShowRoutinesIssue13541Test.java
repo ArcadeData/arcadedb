@@ -151,7 +151,7 @@ class CypherShowRoutinesIssue13541Test {
       try (final ResultSet rs = database.query("opencypher",
           "SHOW " + kind + " YIELD name, description, argumentDescription, returnDescription RETURN name, description, argumentDescription, returnDescription")) {
         while (rs.hasNext()) {
-          final var row = rs.next();
+          final Result row = rs.next();
           final String name = row.getProperty("name");
           assertThat((Object) row.getProperty("description")).as(kind + " " + name + " description").isInstanceOf(String.class);
           assertThat((Object) row.getProperty("argumentDescription")).as(kind + " " + name + " argumentDescription").isInstanceOf(List.class);
@@ -212,11 +212,11 @@ class CypherShowRoutinesIssue13541Test {
     try (final ResultSet rows = database.query("opencypher",
         "SHOW FUNCTIONS YIELD name, aggregating, isBuiltIn WHERE name IN ['collect', 'abs'] RETURN name, aggregating, isBuiltIn "
             + "ORDER BY name")) {
-      Result abs = rows.next();
+      final Result abs = rows.next();
       assertThat(abs.<String>getProperty("name")).isEqualTo("abs");
       assertThat(abs.<Boolean>getProperty("aggregating")).isFalse();
       assertThat(abs.<Boolean>getProperty("isBuiltIn")).isTrue();
-      Result collect = rows.next();
+      final Result collect = rows.next();
       assertThat(collect.<Boolean>getProperty("aggregating")).isTrue();
     }
   }

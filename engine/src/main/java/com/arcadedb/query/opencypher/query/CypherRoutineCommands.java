@@ -108,7 +108,7 @@ public final class CypherRoutineCommands {
     try {
       parsed = database.getCypherStatementCache().getAsWritten(stripped).statement().statement();
     } catch (final CommandParsingException e) {
-      // not ours to report: run as a query, the command fails there with the error any other client gets
+      // not ours to report: the caller runs it as a query, where the command fails with the parse error any other client gets
       return null;
     }
     if (!(parsed instanceof CypherShowRoutinesStatement show))
@@ -133,9 +133,10 @@ public final class CypherRoutineCommands {
     final Collection<CypherProcedure> procedures = CypherProcedureRegistry.getAllProcedures();
     for (final CypherProcedure procedure : procedures)
       byName.putIfAbsent(procedure.getName(), procedure);
+    final Set<String> registered = CypherProcedureRegistry.getProcedureNames();
     for (final CypherProcedure procedure : procedures) {
       final String alias = apocAliasOf(procedure.getName());
-      if (alias != null && !CypherProcedureRegistry.getProcedureNames().contains(alias.toLowerCase(Locale.ROOT)))
+      if (alias != null && !registered.contains(alias.toLowerCase(Locale.ROOT)))
         byName.putIfAbsent(alias, procedure);
     }
 
@@ -187,9 +188,10 @@ public final class CypherRoutineCommands {
       final Collection<StatelessFunction> functions = CypherFunctionRegistry.getAllFunctions();
       for (final StatelessFunction function : functions)
         byName.putIfAbsent(function.getName(), registeredFunctionRow(function.getName(), function, allColumns));
+      final Set<String> registered = CypherFunctionRegistry.getFunctionNames();
       for (final StatelessFunction function : functions) {
         final String alias = apocAliasOf(function.getName());
-        if (alias != null && !CypherFunctionRegistry.getFunctionNames().contains(alias.toLowerCase(Locale.ROOT)))
+        if (alias != null && !registered.contains(alias.toLowerCase(Locale.ROOT)))
           byName.putIfAbsent(alias, registeredFunctionRow(alias, function, allColumns));
       }
     }
