@@ -131,7 +131,9 @@ final class CypherCommandBuilder {
     }
     if (ctx.showFunctions() != null)
       return handleShowFunctions(ctx.showFunctions());
-    throw new CommandParsingException("Only SHOW USERS, SHOW CURRENT USER, SHOW TRANSACTIONS, SHOW CONSTRAINTS, SHOW INDEXES, "
+    if (ctx.showSettings() != null)
+      return handleShowSettings(ctx.showSettings());
+    throw new CommandParsingException("Only SHOW USERS, SHOW CURRENT USER, SHOW TRANSACTIONS, SHOW SETTINGS, SHOW CONSTRAINTS, SHOW INDEXES, "
         + "SHOW PROCEDURES and SHOW FUNCTIONS are currently supported");
   }
 
@@ -146,6 +148,17 @@ final class CypherCommandBuilder {
             CypherShowRoutinesStatement.FunctionFilter.BUILT_IN :
             CypherShowRoutinesStatement.FunctionFilter.USER_DEFINED;
     return new CypherShowRoutinesStatement(CypherShowRoutinesStatement.Kind.FUNCTIONS, filter);
+  }
+
+  /**
+   * {@code SHOW SETTINGS [YIELD ...|WHERE ...]} - the server's configuration, in the columns Neo4j answers it in. A client
+   * written for Neo4j reads a server setting through it (the neo4j JDBC driver reads the Bolt thread-pool size this way),
+   * so refusing the statement breaks those clients on a server that has the setting to answer with.
+   */
+  private CypherAdminStatement handleShowSettings(final Cypher25Parser.ShowSettingsContext ctx) {
+    if (ctx.namesAndClauses().composableCommandClauses() != null)
+      throw new CommandParsingException("SHOW SETTINGS cannot be followed by another command");
+    return new CypherAdminStatement(CypherAdminStatement.Kind.SHOW_SETTINGS, null, null, false, false);
   }
 
   /** {@code SHOW [ALL | [NODE | RELATIONSHIP] (UNIQUE | EXIST | KEY | PROPERTY TYPE)] CONSTRAINTS} (#9706). */

@@ -1,0 +1,100 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * {@code SHOW SETTINGS} answers the server's configuration, in the columns Neo4j answers it in.
+ */
+class CypherShowSettingsTest extends TestHelper {
+
+  @Test
+  void aBareShowAnswersNeo4jsDefaultColumns() {
+    try (final ResultSet rs = database.command("opencypher", "SHOW SETTINGS")) {
+      assertThat(rs.hasNext()).isTrue();
+      final var first = rs.next();
+      assertThat(first.getPropertyNames()).containsExactly("name", "value", "isDynamic", "defaultValue", "description");
+      assertThat((String) first.getProperty("name")).isNotEmpty();
+    }
+  }
+
+  @Test
+  void aShowAnswersEverySetting() {
+    final List<String> names = new ArrayList<>();
+    try (final ResultSet rs = database.command("opencypher", "SHOW SETTINGS")) {
+      while (rs.hasNext())
+        names.add((String) rs.next().getProperty("name"));
+    }
+    assertThat(names).isNotEmpty();
+    assertThat(names).doesNotHaveDuplicates();
+  }
+
+  @Test
+  void aYieldReachesTheOtherColumns() {
+    try (final ResultSet rs = database.command("opencypher", "SHOW SETTINGS YIELD *")) {
+      assertThat(rs.hasNext()).isTrue();
+      final var first = rs.next();
+      // The columns a YIELD * reaches, as a set: the order is the one the SHOW tail's projection gives every SHOW
+      // command (SHOW USERS and SHOW TRANSACTIONS order theirs the same way), not the order Neo4j prints them in
+      assertThat(first.getPropertyNames()).containsExactlyInAnyOrder("name", "value", "isDynamic", "defaultValue",
+          "description", "startupValue", "isExplicitlySet", "validValues", "isDeprecated");
+    }
+  }
+
+  @Test
+  void aWhereFiltersTheSettings() {
+    final List<String> names = new ArrayList<>();
+    try (final ResultSet rs = database.command("opencypher",
+        "SHOW SETTINGS YIELD name WHERE name =~ 'server\\.name'")) {
+      while (rs.hasNext())
+        names.add((String) rs.next().getProperty("name"));
+    }
+    assertThat(names).containsExactly("server.name");
+  }
+
+  @Test
+  void aWhereOnTheValueFiltersTheSettings() {
+    try (final ResultSet rs = database.command("opencypher",
+        "SHOW SETTINGS YIELD name, value WHERE name = 'server.defaultDatabases'")) {
+      assertThat(rs.hasNext()).isTrue();
+      assertThat((String) rs.next().getProperty("name")).isEqualTo("server.defaultDatabases");
+    }
+  }
+
+  @Test
+  void aSettingThatHoldsASecretIsNotPublished() {
+    try (final ResultSet rs = database.command("opencypher", "SHOW SETTINGS YIELD name, value")) {
+      while (rs.hasNext()) {
+        final var row = rs.next();
+        final String name = (String) row.getProperty("name");
+        final String value = (String) row.getProperty("value");
+        if (name.toLowerCase().contains("password"))
+          assertThat(value).as("%s must not publish its value", name).isEqualTo("*****");
+      }
+    }
+  }
+}
