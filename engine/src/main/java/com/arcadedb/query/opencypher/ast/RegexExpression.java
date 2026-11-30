@@ -68,7 +68,13 @@ public class RegexExpression implements BooleanExpression {
     if (patternObj == null)
       return null;
 
-    final String patternStr = patternObj.toString();
+    // A non-string operand matches nothing, so the match is unknown (null), the way STARTS WITH, ENDS WITH and
+    // CONTAINS answer it (see StringMatchExpression). Coercing the operand to text instead would make a regular
+    // expression match a number or a boolean that Neo4j does not match: 42 =~ '4.*' is true here and unknown there.
+    if (!(value instanceof String) || !(patternObj instanceof String))
+      return null;
+
+    final String patternStr = (String) patternObj;
 
     // Compile pattern if not already compiled or if pattern changed
     Pattern compiled = compiledPattern;
@@ -88,7 +94,7 @@ public class RegexExpression implements BooleanExpression {
     // RegexExpression is, in practice, only ever constructed by the openCypher parser and evaluated with one
     // already bound). See MatchesCondition.matches() for why context.getConfiguration() would silently ignore a
     // per-database override here.
-    final String valueStr = value.toString();
+    final String valueStr = (String) value;
     return TimeBoundRegex.matchesUntil(compiled, valueStr, context.getRegexDeadline());
   }
 
