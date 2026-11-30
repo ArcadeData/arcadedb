@@ -1169,6 +1169,16 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * The instant a clock function given a timezone answers, seen from {@code zone}: the statement's pinned instant
+   * ({@link #getStatementTime(CommandContext, ZoneId)}) for {@code X()}, {@code X.statement()} and {@code X.transaction()},
+   * and the wall clock at this very evaluation for {@code X.realtime()}, which exists to move inside a statement
+   * (issue #13853).
+   */
+  public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final boolean realtime) {
+    return realtime ? ZonedDateTime.now(zone) : getStatementTime(context, zone);
+  }
+
+  /**
    * Makes a nested plan share the enclosing statement's clock instead of freezing one of its own.
    * <p>
    * A {@code CALL { }} body and every UNION branch run on a {@link CommandContext} built for them, so without
