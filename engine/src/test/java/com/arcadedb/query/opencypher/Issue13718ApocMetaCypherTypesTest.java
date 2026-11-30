@@ -101,6 +101,17 @@ class Issue13718ApocMetaCypherTypesTest extends TestHelper {
     assertThat(value("RETURN meta.cypher.isType('x', 'STRING') AS v")).isEqualTo(true);
   }
 
+  /** A DATETIME property of a database set to java.time.Instant holds an Instant: the type of the default setting's LocalDateTime. */
+  @Test
+  void anInstantIsALocalDateTimeLikeTheDefaultSettingsDatetime() {
+    try (final ResultSet rs = database.query("opencypher", "RETURN apoc.meta.cypher.type($i) AS t, apoc.meta.cypher.types({k: $i}) AS ts",
+        Map.of("i", java.time.Instant.parse("2020-01-01T10:00:00Z")))) {
+      final var row = rs.next();
+      assertThat(row.<String>getProperty("t")).isEqualTo("LOCAL_DATE_TIME");
+      assertThat(row.<Map<String, Object>>getProperty("ts")).isEqualTo(Map.of("k", "LOCAL_DATE_TIME"));
+    }
+  }
+
   private Object value(final String query) {
     try (final ResultSet results = database.query("opencypher", query)) {
       final List<Object> rows = results.stream().map(row -> row.getProperty("v")).toList();

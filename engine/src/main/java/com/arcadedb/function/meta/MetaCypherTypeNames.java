@@ -70,7 +70,8 @@ final class MetaCypherTypeNames {
     return switch (CypherFunctionHelper.cypherTypeName(value)) {
       // Cypher's own names of the temporal types, as the engine reports them in valueType(), are not APOC's
       case "ZONED DATETIME" -> "DATE_TIME";
-      case "LOCAL DATETIME" -> "LOCAL_DATE_TIME";
+      // a DATETIME property of a database set to java.time.Instant is one: the instant is the local date and time of the default setting
+      case "LOCAL DATETIME", "INSTANT" -> "LOCAL_DATE_TIME";
       case "ZONED TIME" -> "TIME";
       case "LOCAL TIME" -> "LOCAL_TIME";
       case final String name -> name;
