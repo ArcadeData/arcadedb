@@ -1906,7 +1906,8 @@ public class ArcadeDBServer {
    * {@code SHOW DATABASES}): with {@link GlobalConfiguration#SERVER_DATABASE_LOADATSTARTUP} off, or once a database was closed
    * for idleness, a listing of the open ones only would answer as if those did not exist. A database an operator holds (closed
    * by {@code close database}, being restored or dropped) is left out, as it was before: it is not available until the operator
-   * gives it back.
+   * gives it back. A reserved name (see {@link #isReservedDatabaseName}) is left out too, even when an operator's step opened it:
+   * {@link #getDatabaseForClient} refuses it, so a client that picks a database from this listing must not be offered it.
    * <p>
    * Lock-free and without a look at the disk on each call, like {@link #isDatabaseOfServer}: the part not open is answered from
    * the listing of the database directory kept in memory.
@@ -1914,12 +1915,16 @@ public class ArcadeDBServer {
   public Set<String> getAvailableDatabaseNames() {
     final DatabaseDirectoryNames names = databaseDirectoryNames;
     final Set<String> onDisk = names != null ? names.names() : Set.of();
+    final Set<String> result;
     if (onDisk.isEmpty())
-      return getDatabaseNames();
-    final Set<String> result = new HashSet<>(databases.keySet());
-    for (final String name : onDisk)
-      if (!isDatabaseHeld(name) && !isReservedDatabaseName(name))
-        result.add(name);
+      result = new LinkedHashSet<>(getDatabaseNames());
+    else {
+      result = new HashSet<>(databases.keySet());
+      for (final String name : onDisk)
+        if (!isDatabaseHeld(name))
+          result.add(name);
+    }
+    result.removeIf(ArcadeDBServer::isReservedDatabaseName);
     return Collections.unmodifiableSet(result);
   }
 
@@ -1931,10 +1936,9 @@ public class ArcadeDBServer {
    * {@link #isDatabaseOfServer} (issue #11310).
    */
   public boolean isDatabaseAvailable(final String databaseName) {
-    if (databaseName == null || databaseName.isEmpty())
+    if (databaseName == null || databaseName.isEmpty() || isReservedDatabaseName(databaseName))
       return false;
-    return existsDatabase(databaseName) || (!isDatabaseHeld(databaseName) && !isReservedDatabaseName(databaseName)
-        && isDatabaseOfServer(databaseName));
+    return existsDatabase(databaseName) || (!isDatabaseHeld(databaseName) && isDatabaseOfServer(databaseName));
   }
 
   /** The instance registered under {@code databaseName}, open or not, or {@code null}: never opens anything. */

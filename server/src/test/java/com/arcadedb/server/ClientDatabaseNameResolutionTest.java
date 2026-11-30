@@ -86,6 +86,11 @@ class ClientDatabaseNameResolutionTest extends BaseGraphServerTest {
           .isInstanceOf(DatabaseNotFoundException.class);
       assertThatThrownBy(() -> server.getDatabaseForRequest(RESERVED_COPY)).as("HTTP")
           .isInstanceOf(DatabaseNotFoundException.class);
+
+      // What a client is offered is what it can open: a default picked from the listing must not be a name it is then refused
+      assertThat(server.getAvailableDatabaseNames()).as("listed to a client").contains(getDatabaseName())
+          .doesNotContain(RESERVED_COPY);
+      assertThat(server.isDatabaseAvailable(RESERVED_COPY)).as("available to a client").isFalse();
     } finally {
       if (server.existsDatabase(RESERVED_COPY)) {
         server.getRegisteredDatabase(RESERVED_COPY).getEmbedded().close();
