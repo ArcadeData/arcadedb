@@ -118,6 +118,12 @@ class CypherApocPeriodicIterateIssue14009Test extends TestHelper {
   }
 
   @Test
+  void aConfigParamIsNeverOverwrittenByTheColumnBindings() {
+    assertThat(counts("CALL apoc.periodic.iterate('RETURN 7 AS x', 'CREATE (:PIT {x: x, k: $__periodic_column_0})', {params: {__periodic_column_0: 99}})" + YIELDS)).containsExactly(1L, 1L, 1L, 0L, 0L, 0L);
+    assertThat(count("MATCH (n:PIT {x: 7, k: 99}) RETURN count(n) AS c")).isEqualTo(1L);
+  }
+
+  @Test
   void commitRunsTheStatementUntilItAnswersZero() {
     database.command("opencypher", "UNWIND range(1,14) AS i CREATE (:PIT {i: i})").close();
     final Result row = first("CALL apoc.periodic.commit('MATCH (n:PIT) WITH n LIMIT $limit DETACH DELETE n RETURN count(*)', {limit: 5}) YIELD updates, executions, batches, failedBatches, batchErrors, failedCommits, wasTerminated RETURN updates, executions, batches, failedBatches, batchErrors, failedCommits, wasTerminated");
