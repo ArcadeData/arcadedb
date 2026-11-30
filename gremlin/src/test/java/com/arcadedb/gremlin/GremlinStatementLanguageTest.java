@@ -35,6 +35,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Map;
+import java.util.NoSuchElementException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -117,7 +118,7 @@ class GremlinStatementLanguageTest {
     bindUser(userOfTheDatabase());
 
     assertThatThrownBy(() -> graph.gremlin("g.V().has('name', 'missing').next()").execute()).isInstanceOf(
-        CommandExecutionException.class).hasRootCauseInstanceOf(java.util.NoSuchElementException.class);
+        CommandExecutionException.class).hasRootCauseInstanceOf(NoSuchElementException.class);
   }
 
   @Test
