@@ -416,7 +416,7 @@ class CypherExpressionTest {
     @Test
     void slicingRejectsIt() {
       assertThatThrownBy(() -> database.query("opencypher", "MATCH (b:Blob) RETURN b.data[0..1]").next())
-          .isInstanceOf(IllegalArgumentException.class);
+          .isInstanceOf(TypeMismatchException.class);
     }
 
     /** Control: an ordinary numeric array is unaffected and still iterates element by element. */

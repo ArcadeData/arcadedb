@@ -32,6 +32,7 @@ import com.arcadedb.query.opencypher.ast.ComparisonExpressionWrapper;
 import com.arcadedb.query.opencypher.ast.ListComprehensionExpression;
 import com.arcadedb.query.opencypher.ast.ListExpression;
 import com.arcadedb.query.opencypher.ast.ListIndexExpression;
+import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.ast.ListSliceExpression;
 import com.arcadedb.query.opencypher.ast.MapExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
@@ -286,7 +287,7 @@ public class ExpressionEvaluator {
     }
 
     // The slicing itself belongs to the AST node, so the two paths cannot answer differently (issue #6323).
-    return ListSliceExpression.slice(listValue, from, to);
+    return ListSliceExpression.slice(listValue, from, to, InExpression.isTypedAtRunTime(expression.getListExpression()));
   }
 
   /**
