@@ -46,9 +46,6 @@ final class LSMVectorIndexSegments {
   /** Searchers kept idle per segment. */
   private static final int POOL_SIZE = 4;
 
-  /** The beam is this many times k: a beam of k alone gave ~0.81 recall@10 on 32-dimensional uniform random data. */
-  private static final int BEAM_FACTOR = 4;
-
   /** A segment is immutable, so the searcher pool epoch never moves. */
   private static final long EPOCH = 0L;
 
@@ -102,12 +99,12 @@ final class LSMVectorIndexSegments {
   }
 
   /**
-   * Searches every segment of {@code segments} for the {@code k} nearest vectors to {@code query}. An ordinal is accepted only when its
+   * Searches every segment of {@code segments} for the {@code k} nearest vectors to {@code query}, with a beam of {@code max(k, efSearch)}. An ordinal is accepted only when its
    * id is not negative (a compaction tombstone), live, not covered by the main graph, and its RID is allowed ({@code null} = all). Hits are
    * scored with the exact vectors stored inline in the segment graph.
    */
   void search(final Segment[] segments, final VectorFloat<?> query, final VectorSimilarityFunction similarity, final int k,
-      final IntPredicate liveVectorId, final IntPredicate coveredByMain, final Set<RID> allowedRIDs,
+      final int efSearch, final IntPredicate liveVectorId, final IntPredicate coveredByMain, final Set<RID> allowedRIDs,
       final IntFunction<RID> ridOfVectorId, final SegmentHitConsumer out) {
     for (final Segment segment : segments) {
       final int[] ids = segment.loaded.ordinalToVectorId();
@@ -127,7 +124,7 @@ final class LSMVectorIndexSegments {
       try {
         final OnDiskGraphIndex.View view = (OnDiskGraphIndex.View) searcher.getView();
         final DefaultSearchScoreProvider scores = DefaultSearchScoreProvider.exact(query, similarity, view);
-        final SearchResult result = searcher.search(scores, k, Math.max(k, k * BEAM_FACTOR), 0.0f, 0.0f, accept);
+        final SearchResult result = searcher.search(scores, k, Math.max(k, efSearch), 0.0f, 0.0f, accept);
         searched = true;
         for (final SearchResult.NodeScore hit : result.getNodes()) {
           final int id = ids[hit.node];

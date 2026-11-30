@@ -111,7 +111,7 @@ class LSMVectorIndexSegmentsTest {
       final IntPredicate live, final IntPredicate covered, final Set<RID> allowed) {
     final List<Integer> hits = new ArrayList<>();
     final Map<Integer, Float> scores = new HashMap<>();
-    segments.search(segments.snapshot(), query, SIMILARITY, k, live, covered, allowed, LSMVectorIndexSegmentsTest::ridOf,
+    segments.search(segments.snapshot(), query, SIMILARITY, k, 4 * k, live, covered, allowed, LSMVectorIndexSegmentsTest::ridOf,
         (id, rid, score) -> {
           assertThat(rid).isEqualTo(ridOf(id));
           hits.add(id);
@@ -121,6 +121,7 @@ class LSMVectorIndexSegmentsTest {
     return hits;
   }
 
+  // The graph search is approximate: asserts recall@10 >= 0.95 against brute force, not exact equality.
   @Test
   void searchReturnsTheExactTopKAcrossTwoSegments() throws Exception {
     final LSMVectorIndexSegments segments = new LSMVectorIndexSegments();
@@ -155,6 +156,7 @@ class LSMVectorIndexSegmentsTest {
     assertThat(run(segments, query, 5, id -> id % 2 == 0, id -> false, null)).allMatch(id -> id % 2 == 0).isNotEmpty();
   }
 
+  // The tombstoned Segment shares the graph and reader of the original; only the original is closed in teardown, so nothing closes twice.
   @Test
   void negativeIdsAreTombstonesAndNeverReachTheLivenessCheck() throws Exception {
     final LSMVectorIndexSegments.Segment seg = segment(1, 0, 1);
@@ -195,7 +197,7 @@ class LSMVectorIndexSegmentsTest {
     assertThat(segments.snapshot()).isNotSameAs(before);
     assertThat(segments.count()).isEqualTo(1);
     final List<Integer> hits = new ArrayList<>();
-    segments.search(before, byId.get(10), SIMILARITY, 5, id -> true, id -> false, null, LSMVectorIndexSegmentsTest::ridOf,
+    segments.search(before, byId.get(10), SIMILARITY, 5, 20, id -> true, id -> false, null, LSMVectorIndexSegmentsTest::ridOf,
         (id, rid, score) -> hits.add(id));
     assertThat(hits).contains(10);
   }
