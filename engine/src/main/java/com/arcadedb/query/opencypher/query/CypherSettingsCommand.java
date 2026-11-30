@@ -52,6 +52,9 @@ final class CypherSettingsCommand {
   static final List<String> SHOW_ALL_COLUMNS = List.of("name", "value", "isDynamic", "defaultValue", "description",
       "startupValue", "isExplicitlySet", "validValues", "isDeprecated");
 
+  /** The YIELD keyword of a SHOW tail: it is what reaches the columns a bare SHOW does not answer. */
+  private static final java.util.regex.Pattern YIELD = java.util.regex.Pattern.compile("\\bYIELD\\b", java.util.regex.Pattern.CASE_INSENSITIVE);
+
   private final DatabaseInternal    database;
   private final String              query;
   private final Map<String, Object> parameters;
@@ -65,14 +68,14 @@ final class CypherSettingsCommand {
   ResultSet execute(final CypherAdminStatement statement) {
     final InternalResultSet resultSet = new InternalResultSet();
 
-    // A bare SHOW answers Neo4j's default columns; YIELD reaches every column
-    final boolean hasTail = ShowCommandTail.hasTail(query);
-    final List<String> columns = hasTail ? SHOW_ALL_COLUMNS : SHOW_DEFAULT_COLUMNS;
+    // A bare SHOW, or one with only a WHERE, answers Neo4j's default columns; YIELD reaches every column
+    final boolean yielded = ShowCommandTail.hasTail(query) && YIELD.matcher(query).find();
+    final List<String> columns = yielded ? SHOW_ALL_COLUMNS : SHOW_DEFAULT_COLUMNS;
 
     final List<List<Object>> rows = new ArrayList<>();
     for (final GlobalConfiguration setting : GlobalConfiguration.values()) {
       final List<Object> all = allColumns(setting);
-      rows.add(hasTail ? all : all.subList(0, SHOW_DEFAULT_COLUMNS.size()));
+      rows.add(yielded ? all : all.subList(0, SHOW_DEFAULT_COLUMNS.size()));
     }
 
     final ShowCommandTail.Table table = ShowCommandTail.apply(database, query, columns, rows, parameters);
@@ -108,7 +111,7 @@ final class CypherSettingsCommand {
         publishedDefault,
         description,
         published,
-        !setting.isChanged(),
+        setting.isChanged(),
         validValues,
         Boolean.FALSE);
   }

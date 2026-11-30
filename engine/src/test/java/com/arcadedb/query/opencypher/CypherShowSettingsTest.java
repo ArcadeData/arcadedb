@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -62,6 +63,36 @@ class CypherShowSettingsTest extends TestHelper {
       // command (SHOW USERS and SHOW TRANSACTIONS order theirs the same way), not the order Neo4j prints them in
       assertThat(first.getPropertyNames()).containsExactlyInAnyOrder("name", "value", "isDynamic", "defaultValue",
           "description", "startupValue", "isExplicitlySet", "validValues", "isDeprecated");
+    }
+  }
+
+  @Test
+  void aWhereWithoutYieldAnswersTheDefaultColumnsOnly() {
+    try (final ResultSet rs = database.command("opencypher", "SHOW SETTINGS WHERE name = 'server.name'")) {
+      assertThat(rs.hasNext()).isTrue();
+      assertThat(rs.next().getPropertyNames()).containsExactlyInAnyOrder("name", "value", "isDynamic", "defaultValue", "description");
+    }
+  }
+
+  @Test
+  void isExplicitlySetFollowsTheSettingBeingChanged() {
+    final GlobalConfiguration setting = GlobalConfiguration.TX_RETRIES;
+    final String key = setting.getKey().substring(GlobalConfiguration.PREFIX.length());
+    final String query = "SHOW SETTINGS YIELD name, isExplicitlySet WHERE name = '" + key + "'";
+    setting.reset();
+    try {
+      assertThat(explicitlySet(query)).as("a setting nobody changed").isFalse();
+      setting.setValue(setting.getValueAsInteger() + 1);
+      assertThat(explicitlySet(query)).as("a setting that was set").isTrue();
+    } finally {
+      setting.reset();
+    }
+  }
+
+  private boolean explicitlySet(final String query) {
+    try (final ResultSet rs = database.command("opencypher", query)) {
+      assertThat(rs.hasNext()).isTrue();
+      return (Boolean) rs.next().getProperty("isExplicitlySet");
     }
   }
 
