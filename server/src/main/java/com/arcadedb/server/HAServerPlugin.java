@@ -672,7 +672,8 @@ public interface HAServerPlugin extends ServerPlugin {
   void shutdownRemoteServer(String serverName);
 
   /**
-   * Disconnects this node from the cluster (closes Raft server and client).
+   * Disconnects this node from the cluster (closes Raft server and client). On the leader this first hands the
+   * leadership to a follower, as a graceful shutdown does ({@code arcadedb.ha.leaderHandOffOnShutdown}).
    */
   void disconnectCluster();
 
