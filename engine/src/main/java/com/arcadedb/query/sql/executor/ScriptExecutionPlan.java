@@ -367,6 +367,10 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
 
         lastResult = step.syncPull(context, DEFAULT_FETCH_RECORDS_PER_PULL);
       }
+      // The line is not the answer of the script and was read to the end: the rows an UPDATE holds give their heap back, so
+      // the iterations of a loop do not add up
+      if (step.plan instanceof UpdateExecutionPlan update)
+        update.discardAnswer();
       return null;
     } finally {
       context.setCommandDeadline(deadline, deadlineDescription, deadlinePartial);

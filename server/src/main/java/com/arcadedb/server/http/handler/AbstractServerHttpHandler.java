@@ -836,17 +836,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
                 // issued by another node of the cluster - the token names it - and a copy this node holds is
                 // a lease the issuer renews (issue #7424).
                 final ClusterAuthSessionResolver clusterResolver = httpServer.getClusterAuthSessionResolver();
-                HttpAuthSession authSession = httpServer.getAuthSessionManager().getSessionByToken(token);
-                // Either call below asks the issuing node over the network. handleRequest moved the request to a
-                // worker thread before it got here whenever one of them was about to (issue #9864), so on the IO
-                // thread neither has to. What is left is the request whose answer changed in between, and mayDial
-                // keeps that one off the network too: a lease that fell due is served as it stands and renewed by
-                // the next request, a token that would now need its issuer is refused as it is when the lookups
-                // are saturated.
+                // Looking the token up may ask the issuing node over the network, to resolve a token this node has
+                // never seen or to renew a copy whose lease is due. handleRequest moved the request to a worker
+                // thread before it got here whenever one of them was about to (issue #9864), so on the IO thread
+                // neither has to. What is left is the request whose answer changed in between, and mayDial keeps
+                // that one off the network too: a lease that fell due is served as it stands and renewed by the next
+                // request, a token that would now need its issuer is refused as it is when the lookups are
+                // saturated. The same lookup serves the gRPC endpoint, so both apply one set of lease rules.
                 final boolean mayDial = !exchange.isInIoThread();
-                if (authSession == null)
-                  authSession = clusterResolver.resolve(token, mayDial);
-                if (authSession == null || !clusterResolver.renew(authSession, mayDial)) {
+                final HttpAuthSession authSession = clusterResolver.sessionFor(token, true, mayDial);
+                if (authSession == null) {
                   exchange.setStatusCode(401);
                   sendErrorResponse(exchange, 401, "Invalid or expired authentication token", null, null);
                   return;

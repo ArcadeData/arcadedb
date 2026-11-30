@@ -124,7 +124,7 @@ public final class GrpcErrorMapper {
    */
   static final int MAX_ENCODED_DUPLICATED_KEY_TRAILERS = 1024;
 
-  private static final String TRUNCATED_MARK = "... (truncated)";
+  static final String TRUNCATED_MARK = "... (truncated)";
 
   /**
    * The description, cut at a whole code point so its encoded {@code grpc-message} fits {@link #MAX_ENCODED_DESCRIPTION},
