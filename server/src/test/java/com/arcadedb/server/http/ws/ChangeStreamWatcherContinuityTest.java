@@ -26,6 +26,8 @@ import com.arcadedb.database.MutableDocument;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
 import java.util.UUID;
@@ -69,13 +71,14 @@ class ChangeStreamWatcherContinuityTest {
       factory.close();
   }
 
-  @Test
-  void aChangeThatCannotBeSerializedIsDroppedAndTheNextOneIsPublished() throws Exception {
+  @ParameterizedTest(name = "withError={0}")
+  @ValueSource(booleans = { false, true })
+  void aChangeThatCannotBeSerializedIsDroppedAndTheNextOneIsPublished(final boolean withError) throws Exception {
     final WebSocketEventBus bus = new WebSocketEventBus(null);
     final CopyOnWriteArrayList<ChangeEvent> reached = new CopyOnWriteArrayList<>();
     injectSubscription(bus, reached);
 
-    assertThatCode(() -> bus.publish(failingEvent())).doesNotThrowAnyException();
+    assertThatCode(() -> bus.publish(failingEvent(withError))).doesNotThrowAnyException();
     assertThat(reached).as("the change that could not be serialized reaches no subscriber").isEmpty();
 
     final ChangeEvent next = new ChangeEvent(ChangeEvent.TYPE.UPDATE, record);
@@ -83,9 +86,10 @@ class ChangeStreamWatcherContinuityTest {
     assertThat(reached).containsExactly(next);
   }
 
-  @Test
-  void theWatcherKeepsRunningAfterAChangeThatFailsToPublish() throws Exception {
-    final ChangeEvent failing = failingEvent();
+  @ParameterizedTest(name = "withError={0}")
+  @ValueSource(booleans = { false, true })
+  void theWatcherKeepsRunningAfterAChangeThatFailsToPublish(final boolean withError) throws Exception {
+    final ChangeEvent failing = failingEvent(withError);
     final ChangeEvent next = new ChangeEvent(ChangeEvent.TYPE.UPDATE, record);
     final CopyOnWriteArrayList<ChangeEvent> published = new CopyOnWriteArrayList<>();
     final CountDownLatch nextPublished = new CountDownLatch(1);
@@ -94,7 +98,7 @@ class ChangeStreamWatcherContinuityTest {
       @Override
       public void publish(final ChangeEvent event) {
         if (event == failing)
-          throw new IllegalStateException("The change cannot be published");
+          failConversion(withError);
         published.add(event);
         nextPublished.countDown();
       }
@@ -132,13 +136,20 @@ class ChangeStreamWatcherContinuityTest {
   }
 
   /** A change whose record cannot be serialized. */
-  private ChangeEvent failingEvent() {
+  private ChangeEvent failingEvent(final boolean withError) {
     return new ChangeEvent(ChangeEvent.TYPE.CREATE, record) {
       @Override
       public String toJSON() {
-        throw new IllegalStateException("The record cannot be serialized");
+        return failConversion(withError);
       }
     };
+  }
+
+  /** The two ways the conversion of one change can fail: with an exception, or with an error of the converting thread. */
+  private static String failConversion(final boolean withError) {
+    if (withError)
+      throw new StackOverflowError();
+    throw new IllegalStateException("The record cannot be serialized");
   }
 
   /** One subscriber that records the changes reaching it and takes none of them. */

@@ -128,7 +128,7 @@ final public class DatabaseEventWatcherThread extends Thread {
 
         try {
           this.eventBus.publish(event);
-        } catch (final RuntimeException e) {
+        } catch (final RuntimeException | StackOverflowError e) {
           // ONE CHANGE THAT FAILS TO PUBLISH MUST NOT END THE CHANGE STREAM OF THE WHOLE DATABASE: IT IS DROPPED, THE NEXT ONE IS TAKEN
           LogManager.instance().log(this, Level.SEVERE, "Error while publishing a change event of database '%s'", e, database.getName());
         }
