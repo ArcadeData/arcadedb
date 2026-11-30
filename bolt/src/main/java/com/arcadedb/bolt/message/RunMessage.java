@@ -36,7 +36,8 @@ public class RunMessage extends BoltMessage {
   private static final int      MAX_SECRET_STATEMENT_LENGTH = 4096;
   // CREATE/ALTER USER ... PASSWORD: the statement carries a secret, as a literal or as the value of a parameter
   private static final Pattern  PASSWORD_STATEMENT = Pattern.compile("(?is)\\b(?:create|alter)\\b.*?\\buser\\b.*?\\bpassword\\b");
-  private static final Pattern  PASSWORD_LITERAL   = Pattern.compile("(?is)(\\bpassword\\s+)(?:'(?:[^'\\\\]|\\\\.)*+'|\"(?:[^\"\\\\]|\\\\.)*+\")");
+  // the literal after PASSWORD, which may be separated from it by whitespace and comments
+  private static final Pattern  PASSWORD_LITERAL   = Pattern.compile("(?is)(\\bpassword(?:\\s|/\\*.*?\\*/|//[^\\r\\n]*)++)(?:'(?:[^'\\\\]|\\\\.)*+'|\"(?:[^\"\\\\]|\\\\.)*+\")");
   private final String              query;
   private final Map<String, Object> extra;
   // Until the first getParameters() call of a parsed message these are the parameters as the request decoded them. A
@@ -103,10 +104,26 @@ public class RunMessage extends BoltMessage {
    * turned {@code arcadedb.bolt.debug} on to troubleshoot (issue #13593).
    */
   public static String loggable(final String query, final Map<String, Object> parameters) {
-    if (query == null || query.length() > MAX_SECRET_STATEMENT_LENGTH || !PASSWORD_STATEMENT.matcher(query).find())
+    if (query == null)
+      return "query='" + query + "', parameters=" + parameters;
+    // A statement too long to scan that talks of a user and a password is not logged at all, neither its text nor its parameters: failing
+    // open here would hand the password of a padded CREATE USER to the log
+    if (query.length() > MAX_SECRET_STATEMENT_LENGTH)
+      return mentions(query, "password") && mentions(query, "user") ?
+          "query=<omitted: too long to be checked for a password>, parameters=<omitted>" :
+          "query='" + query + "', parameters=" + parameters;
+    if (!PASSWORD_STATEMENT.matcher(query).find())
       return "query='" + query + "', parameters=" + parameters;
     return "query='" + PASSWORD_LITERAL.matcher(query).replaceAll("$1'" + REDACTED + "'") + "', parameters="
         + (parameters == null || parameters.isEmpty() ? parameters : "{" + String.join(", ", parameters.keySet()) + ": " + REDACTED + "}");
+  }
+
+  private static boolean mentions(final String text, final String word) {
+    final int last = text.length() - word.length();
+    for (int i = 0; i <= last; i++)
+      if (text.regionMatches(true, i, word, 0, word.length()))
+        return true;
+    return false;
   }
 
   @Override
