@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ArithmeticErrorException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
@@ -140,7 +141,7 @@ class CypherFollowUpsIssue5602Test extends TestHelper {
   @Test
   void isNormalizedRejectsANonStringAsAClientError() {
     assertThatThrownBy(() -> consume("RETURN isNormalized(42) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("isNormalized")
         .hasMessageContaining("STRING");
   }
@@ -150,7 +151,7 @@ class CypherFollowUpsIssue5602Test extends TestHelper {
     // The pair has to agree on its input domain, not only on the form names: normalize() used to toString() whatever
     // arrived, so normalize(123) answered '123' instead of raising the type error Neo4j raises.
     assertThatThrownBy(() -> consume("RETURN normalize(42) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("normalize")
         .hasMessageContaining("STRING");
     // Null still propagates, in both.

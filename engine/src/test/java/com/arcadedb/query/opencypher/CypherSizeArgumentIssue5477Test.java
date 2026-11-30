@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -73,7 +74,7 @@ class CypherSizeArgumentIssue5477Test extends TestHelper {
   void sizeOfNodeIsATypeError() {
     database.transaction(() -> database.command("opencypher", "CREATE (:Issue5477 {name: 'a', age: 42})"));
     assertThatThrownBy(() -> consume("MATCH (n:Issue5477) RETURN size(n) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("size()");
   }
 
@@ -83,7 +84,7 @@ class CypherSizeArgumentIssue5477Test extends TestHelper {
     // statically-known-argument check in the validator.
     database.transaction(() -> database.command("opencypher", "CREATE (:Issue5477 {name: 'a', age: 42})"));
     assertThatThrownBy(() -> consume("MATCH (n:Issue5477) RETURN size(n.age) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("size()")
         .hasMessageContaining("INTEGER");
   }
@@ -146,7 +147,7 @@ class CypherSizeArgumentIssue5477Test extends TestHelper {
     // isEmpty() already rejected the argument, but as a CommandExecutionException, which the HTTP layer reports as a
     // 500 server failure. An argument outside the input domain is the client's mistake: 400.
     assertThatThrownBy(() -> consume("RETURN isEmpty(42) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("isEmpty()");
   }
 
@@ -160,7 +161,7 @@ class CypherSizeArgumentIssue5477Test extends TestHelper {
   @Test
   void rangeWithFloatBoundIsAClientTypeError() {
     assertThatThrownBy(() -> consume("RETURN range(1.5, 3) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("range()")
         .hasMessageContaining("FLOAT");
   }

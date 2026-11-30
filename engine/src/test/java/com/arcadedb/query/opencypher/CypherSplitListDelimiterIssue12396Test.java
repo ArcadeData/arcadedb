@@ -19,7 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -100,7 +100,7 @@ class CypherSplitListDelimiterIssue12396Test extends TestHelper {
   @Test
   void aNullElementAnswersNullAtTheFirstNullAsNeo4jDoes() {
     assertThat(split("split('a', [null, 1]) AS r")).isNull();
-    assertThatThrownBy(() -> split("split('a', [1, null]) AS r")).isInstanceOf(CommandSemanticException.class);
+    assertThatThrownBy(() -> split("split('a', [1, null]) AS r")).isInstanceOf(TypeMismatchException.class);
   }
 
   /** Neo4j 5.26.33: cutting the other delimiters out leaves nothing, and the characters of nothing are no piece. */
@@ -127,20 +127,20 @@ class CypherSplitListDelimiterIssue12396Test extends TestHelper {
   @Test
   void aDelimiterThatIsNotAStringIsAClientTypeError() {
     assertThatThrownBy(() -> split("split('abc', [1]) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("split()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> split("split('abc', [1,'b']) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("split()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> split("split('abc', true) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("split()")
         .hasMessageContaining("STRING");
     // the primary argument keeps its own type check
     assertThatThrownBy(() -> split("split(5, ['1']) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("split()")
         .hasMessageContaining("STRING");
   }

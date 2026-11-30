@@ -348,13 +348,13 @@ final class FunctionArgumentValidator {
       case "size":
         // size() counts characters of a STRING and entries of a LIST or a MAP.
         if (!isMap && !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch("size", "a STRING, a LIST<ANY> or a MAP", literal);
+          throw CypherFunctionHelper.staticTypeMismatch("size", "a STRING, a LIST<ANY> or a MAP", literal);
         break;
       case "head":
       case "last":
       case "tail":
         // LIST-only: even a string literal is a type error.
-        throw CypherFunctionHelper.typeMismatch(functionName, "a LIST<ANY>", isMap ? Map.of() : literal);
+        throw CypherFunctionHelper.staticTypeMismatch(functionName, "a LIST<ANY>", isMap ? Map.of() : literal);
       case "toupper":
       case "upper":
       case "tolower":
@@ -368,7 +368,7 @@ final class FunctionArgumentValidator {
         // same spelling the runtime check in CypherFunctionHelper#requireStringArgument uses, so the client sees one
         // message whichever path caught the mistake.
         if (isMap || !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch(canonicalStringFunctionName(functionName), CypherFunctionHelper.STRING_DOMAIN,
+          throw CypherFunctionHelper.staticTypeMismatch(canonicalStringFunctionName(functionName), CypherFunctionHelper.STRING_DOMAIN,
               isMap ? Map.of() : literal);
         break;
       default:
@@ -426,10 +426,10 @@ final class FunctionArgumentValidator {
 
       if (signature.isNumericPosition(i)) {
         if (isMap || isList || !(literal instanceof Number))
-          throw CypherFunctionHelper.typeMismatch(signature.name(), CypherFunctionHelper.NUMERIC_DOMAIN, rendered);
+          throw CypherFunctionHelper.staticTypeMismatch(signature.name(), CypherFunctionHelper.NUMERIC_DOMAIN, rendered);
       } else if (i < signature.startArg()) {
         if (isMap || isList || !(literal instanceof CharSequence))
-          throw CypherFunctionHelper.typeMismatch(signature.name(), CypherFunctionHelper.STRING_DOMAIN, rendered);
+          throw CypherFunctionHelper.staticTypeMismatch(signature.name(), CypherFunctionHelper.STRING_DOMAIN, rendered);
       } else if ("round".equals(signature.name()))
         // A map or list literal names no rounding mode either, so it is rejected here too rather than only once the
         // query runs.

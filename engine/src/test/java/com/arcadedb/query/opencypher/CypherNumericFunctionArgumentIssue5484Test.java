@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
@@ -98,7 +99,7 @@ class CypherNumericFunctionArgumentIssue5484Test extends TestHelper {
     // statically-known-argument check in the validator.
     database.transaction(() -> database.command("opencypher", "CREATE (:Issue5484 {name: 'a', age: 42})"));
     assertThatThrownBy(() -> consume("MATCH (n:Issue5484) RETURN abs(n.name) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("abs()")
         .hasMessageContaining("STRING");
   }
@@ -107,7 +108,7 @@ class CypherNumericFunctionArgumentIssue5484Test extends TestHelper {
   void absOfNodeIsAClientTypeError() {
     database.transaction(() -> database.command("opencypher", "CREATE (:Issue5484 {name: 'a', age: 42})"));
     assertThatThrownBy(() -> consume("MATCH (n:Issue5484) RETURN abs(n) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("abs()");
   }
 
@@ -339,7 +340,7 @@ class CypherNumericFunctionArgumentIssue5484Test extends TestHelper {
         .hasMessageContaining("'hello'")
         .hasMessageNotContaining("Type mismatch");
     assertThatThrownBy(() -> consume("RETURN math.sigmoid(true) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("math.sigmoid()")
         .hasMessageContaining("BOOLEAN");
   }
