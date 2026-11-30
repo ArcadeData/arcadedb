@@ -204,6 +204,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateDeleteClauseScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateRemoveClauseScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateSetClauseScope", VARIABLE),
+      Map.entry("query/opencypher/parser/VariableScopeValidator#validateSubqueryBranchScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateSubqueryScope", VARIABLE),
       Map.entry("query/sql/parser/CreateIndexStatement#executeDDL", VARIABLE),
       Map.entry("query/sql/parser/CreatePropertyStatement#resolveTypeName", VARIABLE),
