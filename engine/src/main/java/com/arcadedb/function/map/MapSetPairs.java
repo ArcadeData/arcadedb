@@ -55,9 +55,10 @@ public class MapSetPairs extends AbstractMapFunction {
     checkArity(args);
     final Map<String, Object> result = copyOf(asMap(args[0]));
     for (final Object pair : requireList(args[1], "pairs")) {
-      if (pair == null || CypherFunctionHelper.asListOrNull(pair) == null)
+      // converted once: a one-shot iterator would be drained by a second conversion
+      final List<Object> entry = pair == null ? null : CypherFunctionHelper.asListOrNull(pair);
+      if (entry == null)
         throw new IllegalArgumentException(getName() + "() every pair must be a list [key, value]");
-      final List<Object> entry = CypherFunctionHelper.asListOrNull(pair);
       // an empty pair is skipped, as in APOC
       if (entry.isEmpty())
         continue;
