@@ -25,6 +25,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.utility.StringUtils;
+import com.arcadedb.server.http.ClusterAuthSessionResolver;
 import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.network.MultiAddressServerSocket;
@@ -345,14 +346,16 @@ public class GrpcServerPlugin implements ServerPlugin {
     final ServerSecurity serverSecurity = arcadeServer.getSecurity();
     if (serverSecurity != null) {
       HttpAuthSessionManager authSessionManager = null;
+      ClusterAuthSessionResolver clusterResolver = null;
       final HttpServer httpServer = arcadeServer.getHttpServer();
       if (httpServer != null) {
         authSessionManager = httpServer.getAuthSessionManager();
+        clusterResolver = httpServer.getClusterAuthSessionResolver();
       } else {
         LogManager.instance().log(this, Level.INFO,
             "HTTP server not available - token authentication disabled for gRPC");
       }
-      serverBuilder.intercept(new GrpcAuthInterceptor(serverSecurity, authSessionManager));
+      serverBuilder.intercept(new GrpcAuthInterceptor(serverSecurity, authSessionManager, clusterResolver));
     }
 
     // Bounds the description of every status to what a client's metadata limit lets through (issue #13440). LAST, so it runs
