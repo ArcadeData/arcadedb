@@ -42,6 +42,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -1100,6 +1101,63 @@ class VectorNeighborsPrefilterTest {
 
       assertThat(preFilterSearches() - plansBefore).as("more than 256 values are not listed through the index").isZero();
       assertThat(rows).hasSize(2 * RECORDS / TENANTS).containsExactlyInAnyOrderElementsOf(reference(List.of(3, 7)));
+    }
+
+    /**
+     * A FLOAT or DOUBLE value against a DECIMAL key is not one key: {@code =} reads a DECIMAL against a float or a double as that
+     * number, which many decimals share. The listing is left to the test, for an equality and for an IN alike.
+     */
+    @Test
+    void aFloatOrDoubleAgainstADecimalKeyAnswersWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      database.command("sql", "CREATE PROPERTY Doc.price DECIMAL");
+      final Random random = new Random(12578);
+      final RID[] exact = new RID[1];
+      database.transaction(() -> {
+        final String[] prices = { "3.0", "3.00000001", "3.5", "7.0" };
+        for (int i = 0; i < prices.length; i++) {
+          final RID rid = database.newDocument("Doc").set("tenant", 800 + i).set("color", "red").set("weight", 2000d + i)
+              .set("serial", 0L).set("day", LocalDate.of(2024, 1, 1)).set("price", new BigDecimal(prices[i]))
+              .set("embedding", new float[] { random.nextFloat(), random.nextFloat(), random.nextFloat(), random.nextFloat() })
+              .save().getIdentity();
+          if (i == 0)
+            exact[0] = rid;
+        }
+      });
+      database.command("sql", "CREATE INDEX ON Doc (price) NOTUNIQUE");
+
+      final Object[][] cases = {
+          { "price IN :values", List.of(3.0f) }, { "price IN :values", List.of(3.0d) }, { "price IN :values", List.of(3.0f, 7.0d) },
+          { "price IN :values", new LinkedHashSet<>(List.of(3.0d, 7.0d)) }, { "price = :values", 3.0f }, { "price = :values", 3.0d } };
+      for (final Object[] c : cases) {
+        final List<Set<RID>> answers = plannedAndTested("{ where: '" + c[0] + "' }", Map.of("values", c[1]));
+        assertThat(answers.get(0)).as("%s with %s", c[0], c[1]).isEqualTo(answers.get(1));
+      }
+      assertThat(plannedAndTested("{ where: 'price IN :values' }", Map.of("values", List.of(3.0d))).get(1))
+          .as("the test accepts the decimal 3.0 for the double 3.0").contains(exact[0]);
+    }
+
+    /**
+     * Only one IN is looked up; a second one, on another property, stays the test's. The listing must not be taken as exact then,
+     * or the second filter would be dropped.
+     */
+    @Test
+    void twoInsOnDifferentPropertiesAnswerWhatThePredicateTestedOnEachRecordAnswers() {
+      seed();
+      final String where = "{ where: 'tenant IN :tenants AND color IN :colors' }";
+      // tenant 3 holds blue records only and tenant 4 red ones only (i % 50 == t, i even is red)
+      final Map<String, Object> params = Map.of("tenants", List.of(3, 4), "colors", List.of("red"));
+      final String condition = "tenant IN [3, 4] AND color IN ['red']";
+
+      List<Set<RID>> answers = plannedAndTested(where, params);
+      assertThat(answers.get(1)).hasSize(RECORDS / TENANTS).containsExactlyInAnyOrderElementsOf(reference(condition));
+      assertThat(answers.get(0)).isEqualTo(answers.get(1));
+
+      // with an index over both properties nothing binds the second IN either
+      database.command("sql", "CREATE INDEX ON Doc (tenant, color) NOTUNIQUE");
+      answers = plannedAndTested(where, params);
+      assertThat(answers.get(1)).hasSize(RECORDS / TENANTS).containsExactlyInAnyOrderElementsOf(reference(condition));
+      assertThat(answers.get(0)).isEqualTo(answers.get(1));
     }
 
     private List<RID> reference(final List<Integer> tenants) {
