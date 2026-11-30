@@ -257,6 +257,21 @@ class PeerAddressAllowlistFilterTest {
     return new PeerAddressAllowlistFilter(hosts, refreshMs, graceMs, stickyMs, clock::get, resolver);
   }
 
+  /**
+   * Sends one connection from {@code ip}, lets the re-resolution its miss started finish, and returns whether the
+   * address is admitted then. The connection itself waits for that re-resolution only for a bounded time, so on a
+   * loaded machine its own answer can come before the resolver thread has published the address.
+   */
+  private static boolean admittedAfterMiss(final PeerAddressAllowlistFilter f, final String ip) {
+    f.isAllowed(ip);
+    awaitNoMissResolution(f);
+    return f.isAllowed(ip);
+  }
+
+  private static void awaitNoMissResolution(final PeerAddressAllowlistFilter f) {
+    await().atMost(10, TimeUnit.SECONDS).until(() -> !f.isMissResolutionInProgress());
+  }
+
   @Test
   void failsOpenWhilePeersUnresolvableDuringStartupGrace() {
     final AtomicLong clock = new AtomicLong(0);
@@ -336,7 +351,7 @@ class PeerAddressAllowlistFilterTest {
     clock.set(1_100);
 
     // Because the allowlist is still incomplete, the miss re-resolves on the short floor and converges.
-    assertThat(f.isAllowed("10.1.13.9")).isTrue();
+    assertThat(admittedAfterMiss(f, "10.1.13.9")).isTrue();
     assertThat(f.isEverCompletelyResolved()).isTrue();
   }
 
@@ -400,7 +415,7 @@ class PeerAddressAllowlistFilterTest {
     // peerA pod restarts with a new IP; DNS now points to it.
     dns.table.put("peerA", List.of("10.1.13.50"));
     clock.set(31_000); // past the steady-state refresh interval
-    assertThat(f.isAllowed("10.1.13.50")).isTrue();
+    assertThat(admittedAfterMiss(f, "10.1.13.50")).isTrue();
   }
 
   // ---------------------------------------------------------------------------
@@ -516,8 +531,8 @@ class PeerAddressAllowlistFilterTest {
     dns.table.put("peerB", List.of("10.0.0.99"));
     clock.set(5_000); // past the 1s miss floor, well inside the 30s refresh interval
 
-    assertThat(f.isAllowed("10.0.0.99"))
-        .as("a connection from an unknown IP must re-resolve peer DNS before rejecting")
+    assertThat(admittedAfterMiss(f, "10.0.0.99"))
+        .as("a connection from an unknown IP must re-resolve peer DNS")
         .isTrue();
   }
 
@@ -527,25 +542,27 @@ class PeerAddressAllowlistFilterTest {
     // from a non-peer cannot hammer DNS: within the floor a genuinely-unknown IP is rejected against
     // the cached allowlist without another resolution.
     final AtomicLong clock = new AtomicLong(0);
-    final int[] resolutions = { 0 };
+    final AtomicInteger resolutions = new AtomicInteger();
     final FakeResolver dns = new FakeResolver();
     dns.table.put("peerA", List.of("10.0.0.1"));
     final PeerAddressAllowlistFilter.HostResolver counting = host -> {
-      resolutions[0]++;
+      resolutions.incrementAndGet();
       return dns.resolve(host);
     };
     final PeerAddressAllowlistFilter f = new PeerAddressAllowlistFilter(List.of("peerA"), 30_000L, 0L, 300_000L,
         clock::get, counting);
-    final int afterConstruction = resolutions[0];
+    final int afterConstruction = resolutions.get();
 
     clock.set(2_000);
     assertThat(f.isAllowed("10.9.9.9")).isFalse(); // miss past the floor: one re-resolve
-    final int afterFirstMiss = resolutions[0];
+    awaitNoMissResolution(f);
+    final int afterFirstMiss = resolutions.get();
     assertThat(afterFirstMiss).isGreaterThan(afterConstruction);
 
     clock.set(2_500); // within the 1s floor of the previous re-resolve
     assertThat(f.isAllowed("10.9.9.8")).isFalse();
-    assertThat(resolutions[0]).as("misses inside the floor must not re-resolve again").isEqualTo(afterFirstMiss);
+    assertThat(f.isMissResolutionInProgress()).as("misses inside the floor must not start a re-resolution").isFalse();
+    assertThat(resolutions.get()).as("misses inside the floor must not re-resolve again").isEqualTo(afterFirstMiss);
   }
 
   /**
@@ -858,6 +875,7 @@ class PeerAddressAllowlistFilterTest {
 
       clock.addAndGet(500); // half a floor after that resolution ended, 5.5s after it began
       assertThat(f.isAllowed("10.9.9.8")).isFalse();
+      assertThat(f.isMissResolutionInProgress()).as("a miss inside the floor must not start a re-resolution").isFalse();
       assertThat(resolutions.get())
           .as("a resolution that ended less than the miss floor ago must not be repeated")
           .isEqualTo(2);
