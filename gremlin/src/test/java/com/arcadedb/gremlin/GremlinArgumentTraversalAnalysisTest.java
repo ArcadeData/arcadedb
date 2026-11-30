@@ -32,6 +32,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -180,6 +181,23 @@ class GremlinArgumentTraversalAnalysisTest {
       assertThat(file).doesNotExist();
     } finally {
       file.delete();
+    }
+  }
+
+  @Test
+  void aParameterOfAnArgumentIsAnalysedWithOrWithoutItsValue() {
+    final String script = "g.V(g.V().hasLabel('Probe').has('name', p0).id().next()).values('name')";
+
+    // WITHOUT THE BINDINGS, AS AN HA FOLLOWER ANALYSES A STATEMENT
+    assertIsAReadThatReadsNothing(script);
+
+    final ArcadeGremlin gremlin = graph.gremlin(script);
+    gremlin.setParameters(Map.of("p0", "stored"));
+    assertThat(gremlin.parse().getOperationTypes()).containsExactly(OperationType.READ);
+    assertThat(recordsRead).hasValue(0);
+
+    try (final ResultSet result = database.query("gremlin", script, Map.of("p0", "stored"))) {
+      assertThat(result.next().<String>getProperty("result")).isEqualTo("stored");
     }
   }
 
