@@ -56,10 +56,8 @@ public class MapGet extends AbstractMapFunction {
     final Map<String, Object> map = asMap(args[0]);
     if (map == null)
       throw new IllegalArgumentException(getName() + "() the map cannot be null");
-    if (args[1] == null)
-      throw new IllegalArgumentException(getName() + "() the key cannot be null");
     final Object value = args.length > 2 ? args[2] : null;
     final boolean fail = args.length > 3 ? requireBoolean(args[3]) : true;
-    return get(map, String.valueOf(args[1]), value, fail);
+    return get(map, requireKey(args[1]), value, fail);
   }
 }

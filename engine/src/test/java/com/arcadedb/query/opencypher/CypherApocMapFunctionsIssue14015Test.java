@@ -86,6 +86,28 @@ class CypherApocMapFunctionsIssue14015Test extends TestHelper {
       assertThatThrownBy(() -> value(query)).as(query).isInstanceOf(RuntimeException.class);
   }
 
+  @Test
+  void nullKeysFollowTheDefaultPolicyAndNonStringKeysAreTypeErrors() {
+    // read from Neo4j 5.26.33 with the arguments as parameters, so its planner cannot decide them
+    assertThat(value("RETURN apoc.map.get({}, $k, 7) AS v", params("k", null))).isEqualTo(7L);
+    assertThat(value("RETURN apoc.map.mget({}, [null], [7]) AS v", Map.of())).isEqualTo(List.of(7L));
+    assertThat(value("RETURN apoc.map.setPairs({a:1}, [[], ['b', 2]]) AS v", Map.of())).isEqualTo(mapOf("a", 1L, "b", 2L));
+    for (final Object[] row : new Object[][] { { "RETURN apoc.map.get({}, $k) AS v", params("k", null) }, { "RETURN apoc.map.get({`1`: 2}, $k) AS v", params("k", 1L) },
+        { "RETURN apoc.map.mget({}, [null]) AS v", Map.of() }, { "RETURN apoc.map.mget({}, $k) AS v", params("k", 42L) },
+        { "RETURN apoc.map.mget({a: 1}, ['a'], $k) AS v", params("k", 42L) }, { "RETURN apoc.map.mget({`1`: 2}, $k) AS v", params("k", List.of(1L)) },
+        { "RETURN apoc.map.setLists({}, $k, [3, 4]) AS v", params("k", List.of(1L, 2L)) }, { "RETURN apoc.map.setPairs({a: 1}, $p) AS v", params("p", List.of(1L)) } }) {
+      @SuppressWarnings("unchecked")
+      final Map<String, Object> parameters = (Map<String, Object>) row[1];
+      assertThatThrownBy(() -> value((String) row[0], parameters)).as((String) row[0] + " " + parameters).isInstanceOf(RuntimeException.class);
+    }
+  }
+
+  private static Map<String, Object> params(final String name, final Object value) {
+    final Map<String, Object> parameters = new LinkedHashMap<>();
+    parameters.put(name, value);
+    return parameters;
+  }
+
   private static Map<String, Object> mapOf(final Object... keysAndValues) {
     final Map<String, Object> map = new LinkedHashMap<>();
     for (int i = 0; i < keysAndValues.length; i += 2)
@@ -95,7 +117,11 @@ class CypherApocMapFunctionsIssue14015Test extends TestHelper {
 
   /** The value of the statement, integers widened to Long. */
   private Object value(final String query) {
-    try (final ResultSet rs = database.command("opencypher", query, Map.of())) {
+    return value(query, Map.of());
+  }
+
+  private Object value(final String query, final Map<String, Object> parameters) {
+    try (final ResultSet rs = database.command("opencypher", query, parameters)) {
       return normalize(rs.next().getProperty("v"));
     }
   }
