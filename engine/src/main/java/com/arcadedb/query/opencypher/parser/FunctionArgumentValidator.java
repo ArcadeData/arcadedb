@@ -73,6 +73,23 @@ final class FunctionArgumentValidator {
    * the correct starting scope; {@link FunctionArgumentChecks#forClauseEntry} builds every declaration back up as
    * the walk reaches it.
    */
+  /**
+   * Whether the argument is a FLOAT written in the query text: a float literal, or one with a sign ({@code -3.0}, which the builder
+   * reads as {@code 0 - 3.0}). A signed value that arrives at run time ({@code -$f}) is not one.
+   */
+  private static boolean isFloatLiteral(final Expression arg) {
+    if (arg instanceof LiteralExpression literal)
+      return literal.getValue() instanceof Double || literal.getValue() instanceof Float;
+    if (arg instanceof ArithmeticExpression arithmetic && arithmetic.getOperator() == ArithmeticExpression.Operator.SUBTRACT
+        && arithmetic.getLeft() instanceof LiteralExpression zero && Long.valueOf(0L).equals(zero.getValue()))
+      return isFloatLiteral(arithmetic.getRight());
+    return false;
+  }
+
+  private static Object floatLiteralValue(final Expression arg) {
+    return arg instanceof LiteralExpression literal ? literal.getValue() : 0.0;
+  }
+
   static void validateFunctionArgumentTypes(final CypherStatement statement) {
     CypherExpressionWalker.walk(statement, new FunctionArgumentChecks(Map.of()));
   }
@@ -289,8 +306,8 @@ final class FunctionArgumentValidator {
     // is made here, where a literal can be told from a run-time value, and not inside RangeFunction (issue #13830).
     if ("range".equals(name))
       for (final Expression arg : args)
-        if (arg instanceof LiteralExpression literal && (literal.getValue() instanceof Double || literal.getValue() instanceof Float))
-          throw CypherFunctionHelper.typeMismatch("range", "an INTEGER", literal.getValue());
+        if (isFloatLiteral(arg))
+          throw CypherFunctionHelper.typeMismatch("range", "an INTEGER", floatLiteralValue(arg));
     if (args.size() == 1) {
       final Expression arg = args.get(0);
       if (numeric == null)

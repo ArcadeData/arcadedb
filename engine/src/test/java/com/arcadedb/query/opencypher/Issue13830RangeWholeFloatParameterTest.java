@@ -75,6 +75,15 @@ class Issue13830RangeWholeFloatParameterTest extends TestHelper {
   }
 
   @Test
+  void aSignedFloatLiteralIsRefusedToo() {
+    // the builder reads -3.0 as 0 - 3.0: still a FLOAT written in the query text (review of this change)
+    for (final String call : new String[] { "range(-3.0, -1)", "range(1, -3.0)", "range(1, 10, -2.0)", "range(1, -(-3.0))" })
+      assertThatThrownBy(() -> consume("RETURN " + call + " AS r", Map.of()))
+          .as(call)
+          .isInstanceOf(CommandSemanticException.class);
+  }
+
+  @Test
   void aFloatLiteralIsRefusedEvenWhenNoRowMatches() {
     // The refusal is a property of the statement, not of a row: nothing matches, and the projection never runs.
     assertThatThrownBy(() -> consume("MATCH (n:Issue13830Nothing) RETURN range(1, 3.0) AS r", Map.of()))
