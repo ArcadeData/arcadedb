@@ -109,7 +109,7 @@ class GrpcTypeConverter {
       // DATETIME_NANOS column's precision when storing. Issue #11956: a timestamp tagged "date" is a LocalDate
       return GrpcTemporalCodec.decodeTimestamp(v.getTimestampValue(), v.getLogicalType());
     case LINK_VALUE:
-      return new RID(v.getLinkValue().getRid());
+      return GrpcRidParser.parse(v.getLinkValue().getRid());
     case DECIMAL_VALUE: {
       final var d = v.getDecimalValue();
       return toBigDecimal(d);

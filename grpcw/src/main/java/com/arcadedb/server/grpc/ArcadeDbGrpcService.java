@@ -1364,8 +1364,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (outStr == null || inStr == null)
           throw new IllegalArgumentException("Edge requires 'out' and 'in' RIDs");
 
-        final var outEl = db.lookupByRID(new RID(outStr), false);
-        final var inEl = db.lookupByRID(new RID(inStr), false);
+        final var outEl = db.lookupByRID(GrpcRidParser.parse(outStr), false);
+        final var inEl = db.lookupByRID(GrpcRidParser.parse(inStr), false);
         final Vertex outV = outEl.asVertex(false);
 
         // The properties are set on the edge BEFORE it is saved, so they are part of the create: a listener's veto and a unique index
@@ -1467,11 +1467,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   private LookupByRidResponse lookupByRidInternal(final LookupByRidRequest req, final Database db) {
-    final String ridStr = req.getRid();
-    if (ridStr == null || ridStr.isBlank())
-      throw new IllegalArgumentException("rid is required");
-
-    final var el = db.lookupByRID(new RID(ridStr), true);
+    final var el = db.lookupByRID(GrpcRidParser.parse(req.getRid()), true);
 
     return LookupByRidResponse.newBuilder().setFound(true).setRecord(convertToGrpcRecord(el.getRecord(), db)).build();
   }
@@ -1540,6 +1536,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       if (ridStr == null || ridStr.isEmpty())
         throw new IllegalArgumentException("rid is required");
+      // The shape is checked here, before the transaction is opened, so a malformed record id is refused without
+      // opening (and rolling back) a transaction for it
+      final RID rid = GrpcRidParser.parse(ridStr);
 
       // Begin transaction if requested by inline tx flags (not external transaction)
       final boolean hasTx = req.hasTransaction();
@@ -1554,7 +1553,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       }
 
       // Lookup the record by RID. BaseRecord upgrades the stored identity to a DatabaseRID at construction, so modify()/getPageId() stay correct.
-      var el = db.lookupByRID(new RID(ridStr), true);
+      var el = db.lookupByRID(rid, true);
 
       final var dbRef = db;
       // What the engine answered to the save: false when a BeforeRecordUpdateListener vetoed it (issue #10084)
@@ -1725,6 +1724,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final String ridStr = req.getRid();
     if (ridStr == null || ridStr.isBlank())
       throw new IllegalArgumentException("rid is required");
+    // The shape is checked here, before the transaction is opened, so a malformed record id is refused without
+    // opening (and rolling back) a transaction for it
+    final RID rid = GrpcRidParser.parse(ridStr);
 
     final boolean hasTx = req.hasTransaction();
     final boolean beganHere;
@@ -1740,7 +1742,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     }
 
     try {
-      final var el = db.lookupByRID(new RID(ridStr), false);
+      final var el = db.lookupByRID(rid, false);
       // what the engine answered, which el.delete() throws away: a delete a before-delete listener vetoed was replied as
       // deleted, so the client counted it and returned normally (issue #10230)
       final boolean deleted = ((DatabaseInternal) db).deleteRecordReportingVeto(el);
@@ -5337,13 +5339,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               c.errors.add(InsertError.newBuilder().setRowIndex(c.received - 1).setCode("MISSING_ENDPOINTS")
                   .setMessage("Edge requires 'out' and 'in'").build());
             } else {
-              final var outV = ctx.db.lookupByRID(new RID(outRid), false).asVertex(false);
+              final var outV = ctx.db.lookupByRID(GrpcRidParser.parse(outRid), false).asVertex(false);
+              // The `in` RID is bound to this database, so the edge can resolve its endpoint across threads. The shape is
+              // checked first, so a malformed endpoint is refused instead of reaching the engine's own parser.
+              final var inRidBound = ctx.db.newRID(GrpcRidParser.parse(inRid).toString());
 
               // Create edge from the OUT vertex. The `in` RID is stored in the edge record; use DatabaseRID so edge.getIn() resolves across threads.
               // The properties go INTO the creation, so one a unique index refuses refuses the create and a listener's veto is the answer
               // to the whole edge: created and then updated, a refusal arrived at the update with the edge already wired (issue #10085)
               c.inserted(((DatabaseInternal) ctx.db).getGraphEngine()
-                  .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null);
+                  .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), inRidBound, edgeProperties(r)) != null);
             }
           }
         } else {
@@ -5488,7 +5493,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // tagged "date" is a LocalDate
         return dbgDec("fromGrpcValue", v, GrpcTemporalCodec.decodeTimestamp(v.getTimestampValue(), v.getLogicalType()), null);
       case LINK_VALUE:
-        return dbgDec("fromGrpcValue", v, new RID(v.getLinkValue().getRid()), null);
+        return dbgDec("fromGrpcValue", v, GrpcRidParser.parse(v.getLinkValue().getRid()), null);
 
       case DECIMAL_VALUE: {
         var d = v.getDecimalValue();
@@ -6853,8 +6858,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       case LINK:
         return switch (v.getKindCase()) {
-          case LINK_VALUE -> new RID(v.getLinkValue().getRid());
-          case STRING_VALUE -> new RID(v.getStringValue());
+          case LINK_VALUE -> GrpcRidParser.parse(v.getLinkValue().getRid());
+          case STRING_VALUE -> GrpcRidParser.parse(v.getStringValue());
           default -> throw cannotConvert(propName, t, v);
         };
 
