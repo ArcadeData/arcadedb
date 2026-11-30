@@ -2042,7 +2042,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     boolean responded = false;
 
     try {
-      final Database database = getDatabase(reqDb, request.getCredentials());
+      // The user the call is authorized as, applied again to the thread of the transaction further down
+      final ServerSecurityUser principal = authorizeDatabase(reqDb, request.getCredentials());
+      final Database database = openDatabaseAs(reqDb, principal);
 
       // Honor the isolation level requested by the client (defaults to READ_COMMITTED). This is required so that
       // REPEATABLE_READ transactions track the version of the records they read and a write-write conflict raises a
@@ -2068,7 +2070,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       final String transactionId = generateTransactionId();
 
       // Bind the transaction to the authenticated principal so a transaction-scoped RPC can later reject
-      // any caller other than the owner (getDatabase() above already authenticated/authorized this user).
+      // any caller other than the owner (authorizeDatabase() above already authenticated/authorized this user).
       owner = resolvedUsername(request.getCredentials());
 
       // Enforce the concurrent-transaction caps BEFORE allocating the dedicated executor thread, so a
@@ -2095,7 +2097,6 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       // Begin transaction ON THE DEDICATED THREAD - this is critical because ArcadeDB
       // transactions are thread-local
-      final String txOwner = owner;
       // txCtx is cleared to null once the transaction is registered, so the task below cannot close over it.
       final TransactionContext startedTxCtx = txCtx;
       Future<?> beginFuture = txCtx.executor.submit(() -> {
@@ -2111,7 +2112,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // Binding once here is sufficient and permanent for the transaction's lifetime: the executor is single-threaded
         // and dedicated to this transaction, resolveAuthorizedTransaction() rejects any caller other than the owner,
         // and DatabaseContext.init() does not clear an already-bound user.
-        bindPrincipalToCurrentThread(database, txOwner);
+        bindPrincipalToCurrentThread(database, principal);
 
         // A client request, on a thread no listener callback runs on (issue #8363): see submitToActiveTransaction.
         ProtocolContext.set(GRPC_PROTOCOL);
@@ -6370,14 +6371,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   // Helper methods
 
-  private Database getDatabase(String databaseName, DatabaseCredentials credentials) {
+  private Database getDatabase(final String databaseName, final DatabaseCredentials credentials) {
+    return openDatabaseAs(databaseName, authorizeDatabase(databaseName, credentials));
+  }
+
+  /**
+   * Validates the database name, then authenticates the caller and authorizes it for that database.
+   *
+   * @return the user to apply to every thread that runs the work of this call, as {@link #validateCredentials} resolved it:
+   *         {@code null} only when no users are configured
+   */
+  private ServerSecurityUser authorizeDatabase(final String databaseName, final DatabaseCredentials credentials) {
 
     // Reject path-traversal / path-bearing database names before any filesystem access, so a
     // request-supplied name can never escape the configured databases directory.
     validateDatabaseName(databaseName);
 
     // Authenticate the caller and authorize access to the requested database.
-    validateCredentials(credentials, databaseName);
+    return validateCredentials(credentials, databaseName);
+  }
+
+  /** Resolves the database, opening it when needed, and sets up the calling thread to run on it as {@code user}. */
+  private Database openDatabaseAs(final String databaseName, final ServerSecurityUser user) {
 
     // Use the same approach as Postgres/Redis plugins
     if (arcadeServer != null) {
@@ -6394,7 +6409,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // since gRPC reuses threads from its pool and a stale context may exist.
         DatabaseContext.INSTANCE.init((DatabaseInternal) db);
 
-        bindPrincipalToCurrentThread(db, resolvedUsername(credentials));
+        bindPrincipalToCurrentThread(db, user);
 
         // The call's read consistency, on the thread that runs its statements, and the database whose applied index
         // its response carries (issue #11948). GrpcReadConsistencyInterceptor clears it when the callback ends
@@ -6466,9 +6481,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   /**
    * Resolves the authenticated username for the current request. Prefers the interceptor-set
    * gRPC context (Bearer or basic auth flows) and falls back to the credentials carried by the
-   * request payload. Single source of truth for username precedence; both
-   * {@link #validateCredentials(DatabaseCredentials, String)} and {@link #getDatabase(String, DatabaseCredentials)}
-   * delegate here so the rule cannot drift between callers.
+   * request payload. Single source of truth for username precedence; every caller that needs the name
+   * delegates here, {@link #validateCredentials(DatabaseCredentials, String)} first of all, so the rule
+   * cannot drift between callers.
    */
   private String resolvedUsername(final DatabaseCredentials credentials) {
     final String contextUser = GrpcAuthInterceptor.USER_CONTEXT_KEY.get();
@@ -6497,24 +6512,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    *   the {@code X-ArcadeDB-Forwarded-User} header; without it every command issued through a follower fails.</li>
    * </ul>
    * Mirrors {@code DatabaseAbstractHandler} (HTTP) and {@code PostgresNetworkExecutor.openDatabase()}.
+   *
+   * @param principal the user {@link #validateCredentials} resolved for the call, {@code null} when no users are configured
    */
-  private void bindPrincipalToCurrentThread(final Database db, final String authenticatedUser) {
-    if (authenticatedUser == null || arcadeServer == null || arcadeServer.getSecurity() == null)
-      return;
-
+  private void bindPrincipalToCurrentThread(final Database db, final ServerSecurityUser principal) {
     final DatabaseContext.DatabaseContextTL ctx = DatabaseContext.INSTANCE.getContextIfExists(db.getDatabasePath());
-    if (ctx == null)
-      return;
-
-    final ServerSecurityUser secUser = arcadeServer.getSecurity().getUser(authenticatedUser);
-    if (secUser != null)
-      ctx.setCurrentUser(secUser.getDatabaseUser(db));
-    else
-      // A race between credential validation and concurrent user mutation can land here. Leaving the user unset would
-      // silently disable the permission gates (and break HA leader-forwarding), so surface it.
-      LogManager.instance().log(this, Level.WARNING,
-          "gRPC request authenticated as '%s' but server security has no matching user; permission checks and HA leader-forwarding will not work for this request",
-          authenticatedUser);
+    if (ctx != null)
+      ctx.setCurrentUser(principal != null ? principal.getDatabaseUser(db) : null);
   }
 
   /**
@@ -6598,19 +6602,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * </ul>
    * When no users are configured the server is intentionally open (security disabled) and only the
    * presence of a username is required, matching the auth interceptor's {@code securityEnabled} gate.
+   *
+   * @return the user that was authenticated and authorized, never {@code null} when users are configured; {@code null} when
+   *         none is
    */
-  private void validateCredentials(final DatabaseCredentials credentials, final String databaseName) {
+  private ServerSecurityUser validateCredentials(final DatabaseCredentials credentials, final String databaseName) {
     final String authenticatedUser = resolvedUsername(credentials);
     if (authenticatedUser == null)
       throw Status.UNAUTHENTICATED.withDescription("Invalid credentials").asRuntimeException();
 
     final ServerSecurity security = arcadeServer != null ? arcadeServer.getSecurity() : null;
+    ServerSecurityUser user = null;
     if (security != null && security.getUsers() != null && !security.getUsers().isEmpty()) {
       final String contextUser = GrpcAuthInterceptor.USER_CONTEXT_KEY.get();
       if (contextUser != null && !contextUser.isEmpty()) {
         // The auth interceptor already verified the password for this connection; only authorize the
         // already-authenticated user for the specific database named in the request.
-        final ServerSecurityUser user = security.getUser(contextUser);
+        user = security.getUser(contextUser);
         if (user == null)
           throw Status.UNAUTHENTICATED.withDescription("User/Password not valid").asRuntimeException();
         final Set<String> allowedDatabases = user.getAuthorizedDatabases();
@@ -6624,14 +6632,17 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (password == null || password.isEmpty())
           throw Status.UNAUTHENTICATED.withDescription("Authentication required").asRuntimeException();
         try {
-          security.authenticate(authenticatedUser, password, databaseName);
+          user = security.authenticate(authenticatedUser, password, databaseName);
         } catch (final ServerSecurityException e) {
           throw Status.PERMISSION_DENIED.withDescription(e.getMessage()).asRuntimeException();
         }
+        if (user == null)
+          throw Status.UNAUTHENTICATED.withDescription("User/Password not valid").asRuntimeException();
       }
     }
 
     LogManager.instance().log(this, Level.FINE, "validateCredentials(): resolved user '%s'", authenticatedUser);
+    return user;
   }
 
   /**
