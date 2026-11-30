@@ -1033,6 +1033,12 @@ public enum GlobalConfiguration {
       NAT, multicast and reserved ranges. Set to an empty string to disable IP filtering (not recommended).""",
       String.class, IPAddressBlocklist.DEFAULT_RESERVED_RANGES),
 
+  OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH("arcadedb.opencypher.loadCsv.maxRecordLength", SCOPE.DATABASE,
+      """
+      Maximum length in characters of a LOAD CSV record whose quoted field spans several lines. A statement reading a longer \
+      record fails. A record on a single line is not affected. Set to 0 for no limit.""",
+      Integer.class, 16 * 1024 * 1024),
+
   OPENCYPHER_LABEL_WRITE_DEGREE_WARNING("arcadedb.opencypher.labelWriteDegreeWarning", SCOPE.DATABASE,
       """
       Degree above which a Cypher label write (SET n:Label / REMOVE n:Label) logs a warning. A record's type comes from the \
