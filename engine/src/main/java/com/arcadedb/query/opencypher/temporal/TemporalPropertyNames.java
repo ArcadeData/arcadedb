@@ -112,8 +112,13 @@ public final class TemporalPropertyNames {
     if (!changed)
       return map;
     final Map<String, Object> copy = new LinkedHashMap<>(map.size() * 2);
-    for (final Map.Entry<String, Object> entry : map.entrySet())
-      copy.put(entry.getKey() == null ? null : canonical(entry.getKey()), entry.getValue());
+    for (final Map.Entry<String, Object> entry : map.entrySet()) {
+      final String key = entry.getKey() == null ? null : canonical(entry.getKey());
+      // two spellings of one key (seconds and SECONDS) would keep whichever came last: refused, as Neo4j refuses year and YEAR
+      if (copy.containsKey(key))
+        throw new IllegalArgumentException("cannot re-assign " + key);
+      copy.put(key, entry.getValue());
+    }
     return copy;
   }
 }

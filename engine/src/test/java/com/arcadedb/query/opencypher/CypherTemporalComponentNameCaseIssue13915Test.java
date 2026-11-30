@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,7 +56,7 @@ class CypherTemporalComponentNameCaseIssue13915Test extends TestHelper {
       for (final String name : entry.getValue()) {
         final Object expected = value(entry.getKey() + "." + name);
         assertThat(expected).as(entry.getKey() + "." + name).isNotNull();
-        for (final String spelling : new String[] { name.toUpperCase(), Character.toUpperCase(name.charAt(0)) + name.substring(1) })
+        for (final String spelling : new String[] { name.toUpperCase(Locale.ROOT), Character.toUpperCase(name.charAt(0)) + name.substring(1) })
           assertThat(value(entry.getKey() + "." + spelling)).as(entry.getKey() + "." + spelling).isEqualTo(expected);
       }
     }
@@ -103,6 +104,18 @@ class CypherTemporalComponentNameCaseIssue13915Test extends TestHelper {
   void anUnknownKeyIsStillRefusedWhateverItsCase() {
     org.assertj.core.api.Assertions.assertThatThrownBy(() -> value("date({YEAR: 2020, FOO: 3})")).hasMessageContaining("FOO");
     org.assertj.core.api.Assertions.assertThatThrownBy(() -> value("duration({DAYZ: 2})")).hasMessageContaining("DAYZ");
+  }
+
+  @Test
+  void aTimezoneOnlyMapIsReadWhateverTheCaseOfItsKey() {
+    for (final String function : new String[] { "date", "datetime", "localdatetime", "localtime", "time" })
+      assertThat(value(function + "({TIMEZONE: 'UTC'})")).as(function).isNotNull();
+  }
+
+  @Test
+  void twoSpellingsOfOneKeyAreRefused() {
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> value("duration({seconds: 1, SECONDS: 2})")).hasMessageContaining("re-assign seconds");
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> value("date({year: 2020, YEAR: 2021})")).hasMessageContaining("re-assign year");
   }
 
   private Object value(final String expression) {
