@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.procedures.create;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
@@ -43,7 +44,7 @@ public class CreateNode extends AbstractCreateProcedure {
     validateArgs(args);
     final Database database = context.getDatabase();
     final List<String> labels = strings(args[0], "labels");
-    com.arcadedb.query.opencypher.Labels.requireUsableLabelNames(labels, "a label of " + NAME);
+    Labels.requireUsableLabelNames(labels, "a label of " + NAME);
     final Object node = createNode(database, labels, map(args[1], "props"), context);
     return rows("node", node == null ? List.of() : List.of(node));
   }

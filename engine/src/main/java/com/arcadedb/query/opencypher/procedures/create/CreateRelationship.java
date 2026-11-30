@@ -20,6 +20,11 @@ package com.arcadedb.query.opencypher.procedures.create;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.graph.MutableEdge;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
@@ -46,21 +51,21 @@ public class CreateRelationship extends AbstractCreateProcedure {
     final List<Document> from = targets(args[0], database, false);
     final List<Document> to = targets(args[3], database, false);
     if (from.size() != 1 || to.size() != 1)
-      throw new com.arcadedb.exception.CommandSemanticException(NAME + "(): from and to must each be one node");
-    com.arcadedb.query.opencypher.Labels.requireUsableRelationshipTypeName(type);
+      throw new CommandSemanticException(NAME + "(): from and to must each be one node");
+    Labels.requireUsableRelationshipTypeName(type);
     if (!database.getSchema().existsType(type))
       database.getSchema().getOrCreateEdgeType(type);
     final List<Object> properties = new ArrayList<>();
     for (final Map.Entry<String, Object> entry : map(args[2], "props").entrySet()) {
-      final Object value = com.arcadedb.query.opencypher.executor.CypherValues.coerceAndValidatePropertyValue(entry.getValue(), entry.getKey(), null);
+      final Object value = CypherValues.coerceAndValidatePropertyValue(entry.getValue(), entry.getKey(), null);
       if (value != null) {
         properties.add(entry.getKey());
         properties.add(value);
       }
     }
-    final com.arcadedb.graph.MutableEdge edge = properties.isEmpty() ?
-        ((com.arcadedb.graph.Vertex) from.getFirst()).newEdge(type, (com.arcadedb.graph.Vertex) to.getFirst()) :
-        ((com.arcadedb.graph.Vertex) from.getFirst()).newEdge(type, (com.arcadedb.graph.Vertex) to.getFirst(), properties.toArray());
+    final MutableEdge edge = properties.isEmpty() ?
+        ((Vertex) from.getFirst()).newEdge(type, (Vertex) to.getFirst()) :
+        ((Vertex) from.getFirst()).newEdge(type, (Vertex) to.getFirst(), properties.toArray());
     context.getStatistics().incRelationshipsCreated();
     context.getStatistics().addPropertiesSet(properties.size() / 2);
     return rows("rel", List.of(edge));

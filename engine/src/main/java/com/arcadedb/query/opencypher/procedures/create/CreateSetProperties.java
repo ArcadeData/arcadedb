@@ -20,10 +20,13 @@ package com.arcadedb.query.opencypher.procedures.create;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -43,10 +46,10 @@ public class CreateSetProperties extends AbstractCreateProcedure {
     validateArgs(args);
     final Database database = context.getDatabase();
     final List<String> keys = strings(args[1], "keys");
-    final List<?> values = args[2] instanceof java.util.Collection<?> collection ? new ArrayList<>(collection) : args[2] == null ? List.of() : List.of(args[2]);
+    final List<?> values = args[2] instanceof Collection<?> collection ? new ArrayList<>(collection) : args[2] == null ? List.of() : List.of(args[2]);
     if (keys.size() != values.size())
-      throw new com.arcadedb.exception.CommandSemanticException(NAME + "(): keys and values must have the same size, got " + keys.size() + " and " + values.size());
-    final Map<String, Object> properties = new java.util.LinkedHashMap<>();
+      throw new CommandSemanticException(NAME + "(): keys and values must have the same size, got " + keys.size() + " and " + values.size());
+    final Map<String, Object> properties = new LinkedHashMap<>();
     for (int i = 0; i < keys.size(); i++)
       properties.put(keys.get(i), values.get(i));
     final List<Object> written = new ArrayList<>();

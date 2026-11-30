@@ -25,10 +25,13 @@ import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.RowAliases;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
@@ -161,14 +164,14 @@ abstract class AbstractCreateProcedure implements CypherProcedure {
   }
 
   /** A vertex of the composite type of {@code labels} (the unlabelled type for none) with the properties, a null value not stored; null when a listener vetoed the creation. */
-  com.arcadedb.graph.MutableVertex createNode(final Database database, final List<String> labels, final Map<String, Object> properties,
-      final com.arcadedb.query.sql.executor.CommandContext context) {
+  MutableVertex createNode(final Database database, final List<String> labels, final Map<String, Object> properties,
+      final CommandContext context) {
     final String typeName = labels.isEmpty() ?
-        com.arcadedb.query.opencypher.Labels.NO_LABEL_TYPE :
-        com.arcadedb.query.opencypher.Labels.ensureCompositeType(database.getSchema(), labels);
+        Labels.NO_LABEL_TYPE :
+        Labels.ensureCompositeType(database.getSchema(), labels);
     if (labels.isEmpty())
       database.getSchema().getOrCreateVertexType(typeName);
-    final com.arcadedb.graph.MutableVertex vertex = database.newVertex(typeName);
+    final MutableVertex vertex = database.newVertex(typeName);
     int set = 0;
     for (final Map.Entry<String, Object> entry : properties.entrySet()) {
       final Object value = CypherValues.coerceAndValidatePropertyValue(entry.getValue(), entry.getKey(), null);

@@ -20,10 +20,13 @@ package com.arcadedb.query.opencypher.procedures.create;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -43,16 +46,16 @@ public class CreateNodes extends AbstractCreateProcedure {
     validateArgs(args);
     final Database database = context.getDatabase();
     final List<String> labels = strings(args[0], "labels");
-    com.arcadedb.query.opencypher.Labels.requireUsableLabelNames(labels, "a label of " + NAME);
+    Labels.requireUsableLabelNames(labels, "a label of " + NAME);
     final List<Object> nodes = new ArrayList<>();
-    if (args[1] instanceof java.util.Collection<?> collection) {
+    if (args[1] instanceof Collection<?> collection) {
       for (final Object properties : collection) {
         final Object node = createNode(database, labels, map(properties, "props"), context);
         if (node != null)
           nodes.add(node);
       }
     } else if (args[1] != null)
-      throw new com.arcadedb.exception.CommandSemanticException(NAME + "(): props must be a list of maps, got " + args[1].getClass().getSimpleName());
+      throw new CommandSemanticException(NAME + "(): props must be a list of maps, got " + args[1].getClass().getSimpleName());
     return rows("node", nodes);
   }
 }
