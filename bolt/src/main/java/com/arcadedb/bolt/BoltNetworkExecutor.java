@@ -1307,6 +1307,11 @@ public class BoltNetworkExecutor extends Thread {
     }
   }
 
+  /** True for a BEGIN whose extra map carries {@code tx_type: "IMPLICIT"}. */
+  private static boolean isImplicitTransactionType(final Map<String, Object> extra) {
+    return extra != null && extra.get("tx_type") instanceof String type && "IMPLICIT".equalsIgnoreCase(type);
+  }
+
   /** Whether the Bolt {@code mode} of a BEGIN or an auto-commit RUN asks for READ access ({@code "r"}; the default is write). */
   private static boolean isReadAccessMode(final Map<String, Object> extra) {
     return "r".equals(extra.get("mode"));
@@ -1555,8 +1560,14 @@ public class BoltNetworkExecutor extends Thread {
 
     try {
       database.begin();
-      // The client ends this transaction with its own COMMIT/ROLLBACK: an HA replica runs its writes in it (issue #10040)
-      ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+      if (isImplicitTransactionType(beginMessage.getExtra()))
+        // An unconstrained transaction, what a driver sends for one auto-commit statement (the neo4j JDBC driver does for every
+        // statement of a connection in auto-commit mode): it is the auto-commit transaction of that statement, so a CALL { ... } IN
+        // TRANSACTIONS runs in it, as in Neo4j (issue #13913)
+        ((DatabaseInternal) database).getTransaction().setImplicit(true);
+      else
+        // The client ends this transaction with its own COMMIT/ROLLBACK: an HA replica runs its writes in it (issue #10040)
+        ((DatabaseInternal) database).getTransaction().setClientManaged(true);
       explicitTransaction = true;
       nextQid = 0; // qids are numbered per explicit transaction
       // What session.executeRead and TransactionConfig.withTimeout send (issue #11392): enforced by RUN and COMMIT
