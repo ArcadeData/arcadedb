@@ -22,6 +22,7 @@ import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.IndexCursor;
@@ -36,6 +37,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.BaseExpression;
@@ -77,7 +79,9 @@ import java.util.logging.Level;
  * The predicate is either a map of property to value, every entry of which must hold with the SQL {@code =} semantics
  * ({@code where: { embed_space: :space }}), or a SQL condition evaluated on the record ({@code where: "year >= :minYear"}),
  * whose parameters must be named: a positional {@code ?} is refused, since the condition is parsed on its own and could not tell
- * which of the query's positional values it meant. The {@code WHERE} of the Cypher {@code SEARCH} clause hands its own
+ * which of the query's positional values it meant, and a named one must be among the query's parameters under its name, as
+ * every placeholder of a statement must (issue #13232). A SQL condition only reads: a statement nested in it that writes is
+ * refused. The {@code WHERE} of the Cypher {@code SEARCH} clause hands its own
  * predicate instead ({@link #matching}, issue #10782). A
  * {@code filter} given as well restricts the candidates further, and is checked first, so a candidate outside it is never
  * loaded.
@@ -207,16 +211,19 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
   /**
    * Builds the allow-list of a {@code where} option, or answers {@code filter} as it is when there is none.
    *
-   * @param where        the option's value: a map of property to value, or a SQL condition; null when the option is absent
+   * @param where        the option's value: a map of property to value, or a SQL condition; null when the option is absent,
+   *                     or given as null, which reads the same (the contract pinned with issue #8959)
    * @param filter       the RIDs of the {@code filter} option, or null when it is absent
    * @param functionName the function the option belongs to, for the error messages
+   *
+   * @throws CommandParameterMissingException when a SQL condition names a parameter the caller's context holds no key for
    */
   public static Set<RID> of(final Object where, final Set<RID> filter, final String functionName, final CommandContext context) {
     if (where == null)
       return filter;
-    if (filter != null && filter.isEmpty())
-      // nothing can satisfy the filter: there is nothing to test
-      return filter;
+    // Nothing can satisfy an empty filter, so there is nothing to test: it is answered as it is, but only once the predicate
+    // was read, so a `where` that is refused is refused whatever the filter holds (issue #13232)
+    final boolean nothingToTest = filter != null && filter.isEmpty();
 
     if (where instanceof Map<?, ?> map) {
       if (map.isEmpty())
@@ -224,6 +231,8 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       final LinkedHashMap<String, Object> equalities = new LinkedHashMap<>(map.size());
       for (final Map.Entry<?, ?> e : map.entrySet())
         equalities.put(String.valueOf(e.getKey()), e.getValue());
+      if (nothingToTest)
+        return filter;
       return new RecordPredicateRidSet(context, equalities, null, null, filter, null);
     }
     if (where instanceof String text) {
@@ -242,6 +251,15 @@ public final class RecordPredicateRidSet extends AbstractSet<RID> implements Pre
       } catch (final Exception e) {
         throw new CommandSQLParsingException(functionName + " 'where' is not a valid condition: " + text, e);
       }
+      // The enclosing statement checked its own placeholders (issue #11098), and this text was not among them: a `:name`
+      // nobody supplied read as NULL, so a misspelled parameter answered no rows without a word (issue #13232). Checked
+      // before the subqueries are lifted out of the condition, so theirs are checked with it
+      condition.checkNamedParametersBound(context.getInputParameters());
+      // A condition only reads, whatever statements it nests. They are checked here, where the text is first parsed
+      if (!SqlAstInspector.allNodesMatch(condition, node -> !(node instanceof Statement statement) || statement.isIdempotent()))
+        throw new CommandSQLParsingException(functionName + " 'where' condition cannot contain a statement that writes");
+      if (nothingToTest)
+        return filter;
       return new RecordPredicateRidSet(context, null, condition, null, filter, liftSubqueries(condition));
     }
     throw new CommandSQLParsingException(

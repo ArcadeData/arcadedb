@@ -1967,9 +1967,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * joins the client's transaction, whose commit replicates through Raft like any other follower commit - the leader
    * refuses a stale base page there, which reaches the client as a retryable conflict at COMMIT.
    * <p>
-   * Only a transaction the CLIENT opened counts ({@link TransactionContext#isClientManaged()}): the HTTP auto-commit
-   * wrapper and the gRPC auto-wrap open one around a single request too, and those keep forwarding, which is what gives a
-   * retried request its exactly-once execution on the leader (#8323, #8347).
+   * Only a transaction that ends as one block of several statements counts ({@link TransactionContext#isEndedAsOneBlock()}): one
+   * the CLIENT opened, or the implicit block of a Postgres pipeline, which its Sync commits or discards as a whole (issue #13760).
+   * The HTTP auto-commit wrapper and the gRPC auto-wrap open one around a single request too, and those keep forwarding, which is
+   * what gives a retried request its exactly-once execution on the leader (#8323, #8347).
    * <p>
    * A script (an engine the leader executes) that writes nothing keeps being forwarded, as before this rule existed.
    * <p>
@@ -1979,7 +1980,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   private boolean runsInTheClientTransaction(final QueryEngine queryEngine, final QueryEngine.AnalyzedQuery analyzed) {
     final TransactionContext tx = proxied.getTransactionIfExists();
-    if (tx == null || !tx.isActive() || !tx.isClientManaged())
+    if (tx == null || !tx.isActive() || !tx.isEndedAsOneBlock())
       return false;
     if (queryEngine.isExecutedByTheLeader() && analyzed.isIdempotent())
       // A script that writes nothing has nothing to keep in the transaction, and may hold an operation that belongs on the
@@ -2026,7 +2027,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return false;
     final TransactionContext tx = proxied.getTransactionIfExists();
     final RaftHAServer raft = raftHAServer;
-    if (raft == null || tx == null || !tx.isActive() || !tx.isClientManaged())
+    if (raft == null || tx == null || !tx.isActive() || !tx.isEndedAsOneBlock())
       return false;
 
     // Built only now that this node is going to send it; a description with no SQL form is left to the refusal that stands

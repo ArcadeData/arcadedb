@@ -46,6 +46,10 @@ import java.util.concurrent.locks.ReentrantLock;
  * waiting query holds nothing. Running queries keep growing after they were admitted, so the watermark is headroom and
  * not a guarantee: the heap budget stays the safety net that refuses the query that would exceed it.
  * <p>
+ * <b>A result read over several messages</b> - a Postgres cursor, a Bolt result stream - is admitted for each message that
+ * reads it on, and holds no slot in between. A large Bolt PULL is admitted again for each batch of rows, and writes each
+ * batch without a slot.
+ * <p>
  * <b>Arrival order.</b> Only the head of the queue can be admitted, and a query that arrives while others wait queues
  * behind them even when it could start at once. Each waiter parks on its own condition, so a query that ends wakes the
  * head alone rather than every waiter. The heap is given back by queries the gate never sees end - a query run by the

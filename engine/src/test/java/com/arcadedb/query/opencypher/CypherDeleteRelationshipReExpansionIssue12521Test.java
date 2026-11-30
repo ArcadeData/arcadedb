@@ -101,6 +101,17 @@ class CypherDeleteRelationshipReExpansionIssue12521Test extends TestHelper {
     return rows[0];
   }
 
+  /** The single count {@code c} the statement answers. */
+  private long countedBy(final String cypher) {
+    final long[] count = { 0 };
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher", cypher)) {
+        count[0] = rs.next().<Number>getProperty("c").longValue();
+      }
+    });
+    return count[0];
+  }
+
   /** The {@code eagerMaterialize} flag of the DELETE the statement is planned with, which no result shows by itself. */
   private boolean eagerMaterializeOf(final String cypher) {
     final boolean[] eager = { false };
@@ -219,9 +230,12 @@ class CypherDeleteRelationshipReExpansionIssue12521Test extends TestHelper {
   @Test
   void foreachBodyOverASinglePatternStaysStreaming() {
     createFan(5);
-    // the FOREACH is no DeleteStep: reading its rows first is what the heap limit would refuse
+    // the FOREACH is no DeleteStep: reading its rows first is what the heap limit would refuse. The rows a FOREACH followed by
+    // a RETURN holds until every row has written (issue #13141) are turned off here, so only the read ahead of the MATCH is
+    // what the limit can refuse
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 3L);
-    assertThat(rowsOf("MATCH (a:V {k: 0})-[r:F]->(b) FOREACH (x IN [r] | DELETE x) RETURN 1 AS one")).isEqualTo(5);
+    database.getConfiguration().setValue(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ, false);
+    assertThat(countedBy("MATCH (a:V {k: 0})-[r:F]->(b) FOREACH (x IN [r] | DELETE x) RETURN count(*) AS c")).isEqualTo(5);
     assertThat(countEdges()).isZero();
   }
 
@@ -297,7 +311,8 @@ class CypherDeleteRelationshipReExpansionIssue12521Test extends TestHelper {
   void bulkDeleteOfEveryRelationshipStaysStreaming() {
     createFan(FAN_OUT);
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 10L);
-    assertThat(rowsOf("MATCH ()-[r:F]->() DELETE r RETURN 1 AS one")).isEqualTo(FAN_OUT);
+    // counted in the statement: a row per relationship in the answer would be held under the same limit
+    assertThat(countedBy("MATCH ()-[r:F]->() DELETE r RETURN count(*) AS c")).isEqualTo(FAN_OUT);
     assertThat(countEdges()).isZero();
   }
 
@@ -305,7 +320,7 @@ class CypherDeleteRelationshipReExpansionIssue12521Test extends TestHelper {
   void bulkDetachDeleteOfEveryRelationshipStaysStreaming() {
     createFan(FAN_OUT);
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 10L);
-    assertThat(rowsOf("MATCH (a:V {k: 0})-[r:F]->(b) DETACH DELETE r RETURN 1 AS one")).isEqualTo(FAN_OUT);
+    assertThat(countedBy("MATCH (a:V {k: 0})-[r:F]->(b) DETACH DELETE r RETURN count(*) AS c")).isEqualTo(FAN_OUT);
     assertThat(countEdges()).isZero();
   }
 

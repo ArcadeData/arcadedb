@@ -19,8 +19,10 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.olap.ContractionHierarchy;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.graph.olap.GraphAnalyticalViewAutoCreate;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.serializer.json.JSONArray;
@@ -54,7 +56,8 @@ public class FetchFromSchemaGraphAnalyticalViewsStep extends AbstractFetchFromSc
    * built. Shared with the Cypher procedure {@code db.analyticalView.list} (issue #11438), so both list the same figures.
    */
   public static void describeAll(final Database database, final Consumer<ResultInternal> sink) {
-    final JSONObject extension = database.getSchema().getExtension(GraphAnalyticalViewPersistence.EXTENSION_KEY);
+    final JSONObject extension = withAutomaticView(database,
+        database.getSchema().getExtension(GraphAnalyticalViewPersistence.EXTENSION_KEY));
     if (extension != null) {
       final List<String> names = new ArrayList<>(extension.keySet());
       Collections.sort(names, String::compareToIgnoreCase);
@@ -79,7 +82,17 @@ public class FetchFromSchemaGraphAnalyticalViewsStep extends AbstractFetchFromSc
         if (liveView != null)
           liveView.startPendingRestore();
         final GraphAnalyticalView.Status liveStatus = liveView != null ? liveView.getStatus() : null;
-        if (liveView != null && liveView.isBuilt()) {
+        // Asked once: a first build can publish the snapshot meanwhile, and the figures are read only for the view found built here
+        final boolean built = liveView != null && liveView.isBuilt();
+        // The figures of the view describe the records it holds: listed only for a user who may read all of them, the rule
+        // queries are answered from the view on
+        if (built && !GraphTraversalProviderRegistry.isReadableByCurrentUser(database, liveView)) {
+          r.setProperty("status", liveStatus.name());
+          r.setProperty("nodeCount", 0);
+          r.setProperty("edgeCount", 0);
+          r.setProperty("memoryUsageBytes", 0L);
+          r.setProperty("buildDurationMs", 0L);
+        } else if (built) {
           r.setProperty("status", liveView.getStatus().name());
           r.setProperty("nodeCount", liveView.getNodeCount());
           r.setProperty("edgeCount", liveView.getEdgeCount());
@@ -114,6 +127,19 @@ public class FetchFromSchemaGraphAnalyticalViewsStep extends AbstractFetchFromSc
         sink.accept(r);
       }
     }
+  }
+
+  /**
+   * The automatic view (arcadedb.gavAutoCreate, issue #11439) has no definition in the schema, which a reopen re-decides: it is
+   * listed from the live view, so the heap it takes is visible like any other view's.
+   */
+  private static JSONObject withAutomaticView(final Database database, final JSONObject extension) {
+    final JSONObject automatic = GraphAnalyticalViewAutoCreate.definitionOf(database);
+    if (automatic == null)
+      return extension;
+    final JSONObject all = extension != null ? new JSONObject(extension.toString()) : new JSONObject();
+    all.put(GraphAnalyticalViewAutoCreate.VIEW_NAME, automatic);
+    return all;
   }
 
   private static List<String> jsonArrayToList(final JSONArray array) {

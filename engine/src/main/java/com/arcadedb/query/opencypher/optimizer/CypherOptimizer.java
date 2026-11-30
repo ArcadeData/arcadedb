@@ -66,6 +66,7 @@ import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionSc
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
+import com.arcadedb.query.opencypher.executor.operators.NodeTextIndexSearch;
 import com.arcadedb.query.opencypher.executor.operators.PhysicalOperator;
 import com.arcadedb.query.opencypher.executor.operators.RelationshipAnchor;
 import com.arcadedb.query.opencypher.executor.operators.SeekOrWalkExpand;
@@ -1433,7 +1434,7 @@ public class CypherOptimizer {
     if (farNode == null || farNode.getLabels().size() != 1)
       return null;
     final AnchorSelection seek = anchorSelector.evaluateNodeDirect(farNode, logicalPlan);
-    if (!seek.useIndex() || seek.isRangeScan() || seek.isDisjunctionIndexSeek() || seek.isUnionIndexSeek()
+    if (!seek.useIndex() || seek.isRangeScan() || seek.isTextSearch() || seek.isDisjunctionIndexSeek() || seek.isUnionIndexSeek()
         || seek.getIndex() == null || !seek.getIndex().isUnique()
         || seek.getKeyValues().size() != seek.getIndex().getPropertyNames().size())
       return null;
@@ -1742,6 +1743,9 @@ public class CypherOptimizer {
           filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, scan::pushDownFilter);
         else if (anchorOperator instanceof NodeIndexSeek seek)
           filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, seek::pushDownFilter);
+        // a TEXT index search evaluates them once per candidate, the CONTAINS it was built from included (issue #13472)
+        else if (anchorOperator instanceof NodeTextIndexSearch search)
+          filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, search::pushDownFilter);
         // An adaptive range scan that is the whole pattern too (issue #11873): when it gives way to a label scan, the workers of
         // a parallel scan evaluate them, where a Filter above evaluated them on every vertex of the label on the calling thread.
         // Under an expansion the hops keep placing them, as before
@@ -2325,6 +2329,13 @@ public class CypherOptimizer {
     final LogicalNode targetNode = logicalPlan.getPatternNode(expandTargetVariable);
 
     if (targetNode == null || !targetNode.hasLabels())
+      return input;
+
+    // A label disjunction does not fit the single targetLabel of the expand operators: pushing its first label would drop the rows that matched a
+    // later alternative. Every other node that carries one made the plan decline (hasUnanchoredLabelDisjunction), so this one is the anchor, which
+    // the disjunction scan has already filtered on every alternative - when the hop ends where it started, as (n:A|C)-[*0..1]->(n) does, there is
+    // nothing left to check here.
+    if (targetNode.isLabelDisjunction() && targetNode.getLabels().size() > 1)
       return input;
 
     // Get the first label (for now we only support single labels)
