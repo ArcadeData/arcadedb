@@ -309,6 +309,8 @@ final class MatchStepBuilder {
         currentStep = shortestStep;
         if (pathVariable != null)
           matchVariables.add(pathVariable);
+        if (shortestStep.getRelationshipVariable() != null)
+          matchVariables.add(shortestStep.getRelationshipVariable());
 
         if (isOptional && matchChainStart == null) {
           matchChainStart = shortestStep;
