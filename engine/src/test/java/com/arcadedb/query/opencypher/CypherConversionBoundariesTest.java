@@ -84,7 +84,10 @@ class CypherConversionBoundariesTest extends TestHelper {
   }
 
   private long longValue(final String expression, final String text) {
-    return ((Number) value(expression, text)).longValue();
+    // toInteger answers an INTEGER: a BigDecimal or Double that longValue() would truncate must fail here, not pass
+    final Object value = value(expression, text);
+    assertThat(value).as(expression + " of '" + text + "'").isInstanceOfAny(Long.class, Integer.class);
+    return ((Number) value).longValue();
   }
 
   private double doubleValue(final String expression, final String text) {
