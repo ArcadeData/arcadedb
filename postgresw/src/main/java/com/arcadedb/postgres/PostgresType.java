@@ -1871,6 +1871,22 @@ public enum PostgresType {
   }
 
   /**
+   * A parameter bound under a type OID this protocol does not decode (issue #12312): a type the server does not implement, which
+   * PostgreSQL answers {@code 0A000} feature_not_supported, not a server fault ({@code XX000} internal_error, what it was answered
+   * with before). The message names only the OID the client sent: every built-in type pg_type lists here is one of this enum's
+   * constants, which this method decodes, so a built-in type refused here has no pg_type row to take a name from. The row type of a
+   * relation (issue #10873) is the exception: pg_type names it, but this method has no database to resolve it from, so its name is
+   * left out (issue #13978). Text the protocol layer wrote, with no stored value in it, so production mode does not conceal it.
+   */
+  public static final class UnsupportedTypeException extends PostgresProtocolException {
+    public static final String SQLSTATE = "0A000";
+
+    UnsupportedTypeException(final long code) {
+      super("Parameter type with OID " + code + " is not supported");
+    }
+  }
+
+  /**
    * Deserializes a value based on the PostgreSQL type code and format code.
    *
    * @param code         The PostgreSQL type code
@@ -1906,10 +1922,9 @@ public enum PostgresType {
     if (code == UUID_CODE)
       return parseUuidText(str);
 
-    PostgresType type = CODE_MAP.get((int) code);
-    if (type == null) {
-      throw new PostgresProtocolException("Type with code " + code + " not supported for deserializing");
-    }
+    final PostgresType type = CODE_MAP.get((int) code);
+    if (type == null)
+      throw new UnsupportedTypeException(code);
 
     return type.textParser.apply(str);
   }
@@ -1973,11 +1988,9 @@ public enum PostgresType {
       return new UUID(buffer.getLong(), buffer.getLong()).toString();
     }
 
-    PostgresType type = CODE_MAP.get((int) code);
-
-    if (type == null) {
-      throw new PostgresProtocolException("Type with code " + code + " not supported for deserializing");
-    }
+    final PostgresType type = CODE_MAP.get((int) code);
+    if (type == null)
+      throw new UnsupportedTypeException(code);
 
     return switch (type) {
       case VARCHAR, TEXT, BPCHAR -> {
