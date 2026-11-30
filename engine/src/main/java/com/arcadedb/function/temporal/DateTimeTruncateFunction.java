@@ -24,6 +24,7 @@ import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
+import com.arcadedb.query.opencypher.temporal.TemporalPropertyNames;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -83,7 +84,7 @@ public class DateTimeTruncateFunction implements StatelessFunction {
     if (CypherFunctionHelper.isExplicitNull(args, 2))
       return null;
     if (args.length >= 3 && args[2] instanceof Map) {
-      final Map<String, Object> adjustMap = (Map<String, Object>) args[2];
+      final Map<String, Object> adjustMap = TemporalPropertyNames.canonicalKeys((Map<String, Object>) args[2]);
       truncated = CypherFunctionHelper.applyDateTimeMap(truncated, adjustMap, true);
       final Object timezone = adjustMap.get("timezone");
       // A null timezone names no zone: refused as Neo4j refuses it, as an invalid zone is

@@ -98,7 +98,8 @@ public class CypherDateTime implements CypherTemporalValue {
    * {@code timezone}. A map holding nothing but a {@code timezone} is the current datetime in that zone, which needs the
    * statement clock and is answered by the {@code datetime()} function.
    */
-  public static CypherDateTime fromMap(final Map<String, Object> map) {
+  public static CypherDateTime fromMap(final Map<String, Object> given) {
+    final Map<String, Object> map = TemporalPropertyNames.canonicalKeys(given);
     TemporalMapFields.checkKeys(map, true, true, DATETIME_SELECTIONS);
 
     // Epoch-based construction: the instant, read in the map's timezone (UTC without one), then every field the map also

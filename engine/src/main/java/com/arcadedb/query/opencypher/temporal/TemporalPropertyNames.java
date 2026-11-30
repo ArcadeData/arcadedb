@@ -19,15 +19,17 @@
 package com.arcadedb.query.opencypher.temporal;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 
 /**
- * The names of the components of a temporal value ({@code date.year}, {@code duration.minutesOfHour}). The reference implementation reads them
- * case-insensitively ({@code date().YEAR}, {@code datetime().Hour}, which is what the neo4j JDBC driver's {@code EXTRACT} translation writes), so
- * every spelling is mapped to the one the accessors of the temporal values switch on.
+ * The names of the components of a temporal value ({@code date.year}, {@code duration.minutesOfHour}) and the keys of the maps that build one
+ * ({@code datetime({epochMillis: ...})}). The reference implementation reads them case-insensitively ({@code date().YEAR}, {@code datetime().Hour},
+ * {@code duration({DAYS: 2})}; the neo4j JDBC driver's {@code EXTRACT} translation writes the first, the neo4j-migrations tool the second), so
+ * every spelling is mapped to the one the accessors and the constructors switch on.
  */
-final class TemporalPropertyNames {
+public final class TemporalPropertyNames {
   private static final String[] NAMES = {
       "year",
       "month",
@@ -71,7 +73,9 @@ final class TemporalPropertyNames {
       "secondsOfMinute",
       "millisecondsOfSecond",
       "microsecondsOfSecond",
-      "nanosecondsOfSecond"
+      "nanosecondsOfSecond",
+      // the other keys of a constructor map: a base value to start from
+      "date", "time", "datetime"
   };
 
   private static final Map<String, String> BY_LOWER_CASE = new HashMap<>();
@@ -85,10 +89,31 @@ final class TemporalPropertyNames {
   }
 
   /** The name as the accessors spell it, whatever its case; a name no component has is returned as it is. */
-  static String canonical(final String name) {
+  public static String canonical(final String name) {
     if (name == null)
       return null;
     final String canonical = BY_LOWER_CASE.get(name.toLowerCase(Locale.ROOT));
     return canonical != null ? canonical : name;
+  }
+
+  /**
+   * The keys of a constructor or adjustment map in the spelling the constructors read: the map itself when each key already is, otherwise a
+   * copy (a key that is no name stays as it is, so the constructor refuses it as it did).
+   */
+  public static Map<String, Object> canonicalKeys(final Map<String, Object> map) {
+    if (map == null)
+      return null;
+    boolean changed = false;
+    for (final String key : map.keySet())
+      if (key != null && !canonical(key).equals(key)) {
+        changed = true;
+        break;
+      }
+    if (!changed)
+      return map;
+    final Map<String, Object> copy = new LinkedHashMap<>(map.size() * 2);
+    for (final Map.Entry<String, Object> entry : map.entrySet())
+      copy.put(entry.getKey() == null ? null : canonical(entry.getKey()), entry.getValue());
+    return copy;
   }
 }

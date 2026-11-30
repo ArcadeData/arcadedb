@@ -194,7 +194,8 @@ public class CypherDuration implements CypherTemporalValue {
     return component == null ? 0L : Long.parseLong(component);
   }
 
-  public static CypherDuration fromMap(final Map<String, Object> map) {
+  public static CypherDuration fromMap(final Map<String, Object> given) {
+    final Map<String, Object> map = TemporalPropertyNames.canonicalKeys(given);
     try {
       return fromMapInternal(map);
     } catch (final ArithmeticException e) {

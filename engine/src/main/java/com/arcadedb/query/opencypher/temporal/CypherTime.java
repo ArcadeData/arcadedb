@@ -57,7 +57,8 @@ public class CypherTime implements CypherTemporalValue {
    * see {@link TemporalMapFields} (issue #12297). A map holding nothing but a {@code timezone} is the current time in that
    * zone, which needs the statement clock and is answered by the {@code time()} function.
    */
-  public static CypherTime fromMap(final Map<String, Object> map) {
+  public static CypherTime fromMap(final Map<String, Object> given) {
+    final Map<String, Object> map = TemporalPropertyNames.canonicalKeys(given);
     TemporalMapFields.checkKeys(map, false, true, TIME_SELECTIONS);
     OffsetTime base = null;
     boolean baseHasTimezone = false;
