@@ -280,23 +280,6 @@ public final class LabelReplacements {
   }
 
   /**
-   * Points every row a statement is about to answer at the live records, when the statement replaced any (issue #10614).
-   * A row leaves the write step as soon as it is written, so a LATER row's label write can delete a record it still holds:
-   * a row waiting in a barrier further down (an ORDER BY, a DISTINCT, the drain of the statement itself) kept the deleted
-   * vertex and the deleted re-attached edges of its path, and the client was answered with records that no longer exist -
-   * the Bolt serializer failed on them with a {@code RecordNotFoundException}. Called once the statement has produced every
-   * row and before {@link #endOfStatement}, while the map still answers for the replaced RIDs. Free for a statement that
-   * replaced nothing: no map was ever created, or it is empty.
-   */
-  public static void redirectRows(final CommandContext context, final Iterable<? extends Result> rows) {
-    final LabelReplacements replacements = existing(context);
-    if (replacements == null || replacements.isEmpty())
-      return;
-    for (final Result row : rows)
-      replacements.redirect(row);
-  }
-
-  /**
    * Makes a nested plan's context answer {@link #of} with the enclosing statement's map, so a label write inside a
    * {@code CALL { }} body is seen by the next outer row even though the body is re-planned for each one.
    */

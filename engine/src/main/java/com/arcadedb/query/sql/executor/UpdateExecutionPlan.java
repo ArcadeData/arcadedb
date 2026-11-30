@@ -37,9 +37,38 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
 
   final List<Result> result = new ArrayList<>();
   int next = 0;
+  // Set by limitAnswer() only: the rows in result then count against both heap limits until the plan is closed
+  private OperationHeapLimit answerLimit;
 
   public UpdateExecutionPlan(final CommandContext context, final int limit) {
     super(context, limit);
+  }
+
+  /**
+   * Counts the rows the statement answers against the element cap of one operation and their estimated size against the heap
+   * budget of the query. For an UPDATE, whose planner calls it: the other statements run on this plan are not bounded here.
+   */
+  void limitAnswer(final CommandContext context) {
+    answerLimit = OperationHeapLimit.of(context, "UPDATE result");
+  }
+
+  /** Drops the rows of a plan nothing will read again, and gives back their heap. Only a limited answer is dropped. */
+  void discardAnswer() {
+    if (answerLimit != null) {
+      result.clear();
+      answerLimit.release();
+    }
+  }
+
+  @Override
+  public void close() {
+    releaseAnswer();
+    super.close();
+  }
+
+  private void releaseAnswer() {
+    if (answerLimit != null)
+      answerLimit.release();
   }
 
   @Override
@@ -56,6 +85,7 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
   @Override
   public void reset(final CommandContext context) {
     result.clear();
+    releaseAnswer();
     next = 0;
     super.reset(context);
     executeInternal();
@@ -85,8 +115,12 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
         if (!nextBlock.hasNext())
           return;
 
-        while (nextBlock.hasNext())
-          result.add(nextBlock.next());
+        while (nextBlock.hasNext()) {
+          final Result row = nextBlock.next();
+          result.add(row);
+          if (answerLimit != null)
+            answerLimit.add(result.size(), row);
+        }
       }
     } catch (final StaleIndexException e) {
       // Issue #11835: a write is not planned again on a stale index as a SELECT is, it may already have written. It is refused
@@ -97,8 +131,12 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
       failure = e;
       throw e;
     } finally {
+      // The rows of a failed statement are answered to no one
+      if (failure != null)
+        discardAnswer();
       try {
-        close();
+        // The steps only: the rows stay charged until the caller closes the plan
+        super.close();
       } catch (final RuntimeException closeFailure) {
         if (failure != null)
           failure.addSuppressed(closeFailure);
