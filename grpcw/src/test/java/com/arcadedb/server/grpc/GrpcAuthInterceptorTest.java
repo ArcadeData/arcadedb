@@ -298,11 +298,6 @@ class GrpcAuthInterceptorTest {
       return headers;
     }
 
-    /**
-     * The mock authenticates only at server level, exactly like a principal granted {@code graph7320}
-     * and nothing else: any grant check against another name throws. Before the fix the interceptor
-     * asked for {@code "default"} and the call was closed.
-     */
     /** The call carries the object its credential was verified as, which a long lived stream compares with later. */
     @Test
     void theCallCarriesTheUserItsCredentialWasVerifiedAs() {
@@ -317,6 +312,11 @@ class GrpcAuthInterceptorTest {
       assertThat(carried.get()).isSameAs(scopedUser);
     }
 
+    /**
+     * The mock authenticates only at server level, exactly like a principal granted {@code graph7320}
+     * and nothing else: any grant check against another name throws. Before the fix the interceptor
+     * asked for {@code "default"} and the call was closed.
+     */
     @Test
     void absentHeaderAuthenticatesAtServerLevel() {
 
