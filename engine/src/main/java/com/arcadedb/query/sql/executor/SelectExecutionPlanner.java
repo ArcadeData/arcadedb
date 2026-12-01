@@ -7724,7 +7724,7 @@ public class SelectExecutionPlanner {
   }
 
   private boolean allowsRangeQueries(final Index index) {
-    return index.supportsOrderedIterations() && !holdsTextOfUndeclaredValues(index);
+    return index.supportsOrderedIterations() && !holdsTextOfNonTextProperty(index);
   }
 
   /**
@@ -7770,21 +7770,18 @@ public class SelectExecutionPlanner {
     return false;
   }
 
-  /**
-   * Whether any key of the index is stored case-folded: its iteration order is that of the folded keys, so it can neither
-   * stand in for a sort nor answer min() / max() with a key. Deliberately conservative for a composite index with one
-   * folded column: it is refused even when the ORDER BY only reads a column that is not folded.
-   */
+  /** Whether the keys of the index iterate in an order other than that of the values: case-folded, or the text of undeclared values. */
   public static boolean keysOrderOtherThanValues(final Index index) {
-    return holdsFoldedKeys(index) || holdsTextOfUndeclaredValues(index);
+    return holdsFoldedKeys(index) || holdsTextOfNonTextProperty(index);
   }
 
   /**
-   * Whether a key of the index is the text of a property its type does not declare. Such an index (openCypher CREATE INDEX on a
-   * property with no schema type) keys every value by its text, which orders 12 before 7: neither a range of its keys nor its
-   * iteration order is that of the values, so only the scan answers a range or a sort on it. An equality still seeks it.
+   * Whether a key of the index is the text of a property that is not declared STRING. Such an index (openCypher CREATE INDEX on
+   * a property with no schema type, kept after a later CREATE PROPERTY) keys every value by its text, which orders 12 before 7:
+   * neither a range of its keys nor its iteration order is that of the values, so only the scan answers a range or a sort on
+   * it. An equality still seeks it.
    */
-  public static boolean holdsTextOfUndeclaredValues(final Index index) {
+  public static boolean holdsTextOfNonTextProperty(final Index index) {
     final TypeIndex typeIndex = index instanceof TypeIndex t ? t : index instanceof IndexInternal i ? i.getTypeIndex() : null;
     if (typeIndex == null)
       return false;
@@ -7794,11 +7791,19 @@ public class SelectExecutionPlanner {
     if (type == null || keyTypes == null || properties == null)
       return false;
     for (int i = 0; i < keyTypes.length && i < properties.size(); i++)
-      if (keyTypes[i] == Type.STRING && type.getPolymorphicPropertyIfExists(Index.basePropertyName(properties.get(i))) == null)
-        return true;
+      if (keyTypes[i] == Type.STRING) {
+        final Property property = type.getPolymorphicPropertyIfExists(Index.basePropertyName(properties.get(i)));
+        if (property == null || property.getType() != Type.STRING)
+          return true;
+      }
     return false;
   }
 
+  /**
+   * Whether any key of the index is stored case-folded: its iteration order is that of the folded keys, so it can neither
+   * stand in for a sort nor answer min() / max() with a key. Deliberately conservative for a composite index with one
+   * folded column: it is refused even when the ORDER BY only reads a column that is not folded.
+   */
   public static boolean holdsFoldedKeys(final Index index) {
     if (!(index instanceof IndexInternal internal))
       return false;
