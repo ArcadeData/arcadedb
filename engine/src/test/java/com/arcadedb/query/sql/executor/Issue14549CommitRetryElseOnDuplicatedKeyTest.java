@@ -47,8 +47,8 @@ class Issue14549CommitRetryElseOnDuplicatedKeyTest extends TestHelper {
   @ParameterizedTest
   @ValueSource(ints = { 1, 2, 3 })
   void elseAndContinueRunsOnADuplicatedKey(final int retries) {
-    database.command("sqlscript", "BEGIN; INSERT INTO T SET k = 1; COMMIT RETRY " + retries
-        + " ELSE { INSERT INTO DLQ SET n = " + retries + "; } AND CONTINUE; INSERT INTO T SET k = 100;").close();
+    script("BEGIN; INSERT INTO T SET k = 1; COMMIT RETRY " + retries + " ELSE { INSERT INTO DLQ SET n = " + retries
+        + "; } AND CONTINUE; INSERT INTO T SET k = 100;");
 
     assertThat(database.countType("DLQ", false)).isEqualTo(1);
     assertThat(database.query("sql", "SELECT FROM T WHERE k = 100").stream().count()).isEqualTo(1);
@@ -57,16 +57,26 @@ class Issue14549CommitRetryElseOnDuplicatedKeyTest extends TestHelper {
   @ParameterizedTest
   @ValueSource(ints = { 1, 2, 3 })
   void elseFailRunsTheElseBodyAndFails(final int retries) {
-    assertThatThrownBy(() -> database.command("sqlscript", "BEGIN; INSERT INTO T SET k = 1; COMMIT RETRY " + retries
-        + " ELSE { INSERT INTO DLQ SET n = " + retries + "; } AND FAIL;").close()).isInstanceOf(DuplicatedKeyException.class);
+    assertThatThrownBy(() -> script("BEGIN; INSERT INTO T SET k = 1; COMMIT RETRY " + retries + " ELSE { INSERT INTO DLQ SET n = "
+        + retries + "; } AND FAIL;")).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  @Test
+  void withoutElseTheDuplicatedKeyIsStillThrown() {
+    assertThatThrownBy(() -> script("BEGIN; INSERT INTO T SET k = 1; COMMIT RETRY 3;")).isInstanceOf(DuplicatedKeyException.class);
+    assertThat(database.countType("T", false)).isEqualTo(1);
   }
 
   @Test
   void aBlockWithoutDuplicatedKeyStillCommits() {
-    database.command("sqlscript", "BEGIN; INSERT INTO T SET k = 2; COMMIT RETRY 3 ELSE { INSERT INTO DLQ SET n = 0; } AND CONTINUE;")
-        .close();
+    script("BEGIN; INSERT INTO T SET k = 2; COMMIT RETRY 3 ELSE { INSERT INTO DLQ SET n = 0; } AND CONTINUE;");
 
     assertThat(database.countType("DLQ", false)).isZero();
     assertThat(database.countType("T", false)).isEqualTo(2);
+  }
+
+  /** As the server runs a script: inside the request's transaction. */
+  private void script(final String script) {
+    database.transaction(() -> database.command("sqlscript", script).close());
   }
 }
