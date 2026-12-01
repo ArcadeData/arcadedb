@@ -23,6 +23,8 @@ import com.arcadedb.TestHelper;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -97,8 +99,19 @@ class Issue14522IndexTargetCompositeKeyTest extends TestHelper {
     final List<Object> keys = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", sql)) {
       while (rs.hasNext())
-        keys.add(rs.next().getProperty("key"));
+        keys.add(normalized(rs.next().getProperty("key")));
     }
     return keys;
+  }
+
+  /** The key as a list of Integer and String, whatever array or number class the cursor answers it with. */
+  private static Object normalized(final Object key) {
+    final Collection<?> items = key instanceof Object[] array ? Arrays.asList(array) : key instanceof Collection<?> c ? c : null;
+    if (items == null)
+      return key;
+    final List<Object> list = new ArrayList<>(items.size());
+    for (final Object item : items)
+      list.add(item instanceof Number n ? (Object) n.intValue() : item);
+    return list;
   }
 }
