@@ -1,0 +1,110 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.schema;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.exception.DatabaseIsReadOnlyException;
+import com.arcadedb.graph.MutableVertex;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
+import org.junit.jupiter.api.Test;
+
+import java.io.File;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.stream.Collectors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * A database opened READ_ONLY refuses every write. The SQL statements and the record writes did, but the Java schema API
+ * (dropType, dropIndex, createVertexType, createEdgeType, createBucket, ...) was not asked: a drop deleted the bucket and the index
+ * files of the type from the directory (the next read-write open found a schema naming files that are gone and the type empty), and a
+ * create left new files in a directory the handle does not own.
+ */
+class ReadOnlySchemaChangesRefusedTest extends TestHelper {
+  @Override
+  protected void beginTest() {
+    database.getSchema().createVertexType("Person");
+    database.getSchema().createEdgeType("Knows");
+    final DocumentType doc = database.getSchema().createDocumentType("Note");
+    doc.createProperty("rank", Type.INTEGER);
+    database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "Note", "rank");
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("Person").set("name", "a").save();
+      final MutableVertex b = database.newVertex("Person").set("name", "b").save();
+      a.newEdge("Knows", b);
+      database.newDocument("Note").set("rank", 1).save();
+    });
+  }
+
+  @Test
+  void dropTypeIsRefusedAndKeepsTheFiles() {
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().dropType("Note"));
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().dropType("Person"));
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().dropType("Knows"));
+  }
+
+  @Test
+  void dropIndexIsRefusedAndKeepsTheFile() {
+    assertRefusedWithoutTouchingTheDirectory(
+        () -> database.getSchema().dropIndex(database.getSchema().getType("Note").getAllIndexes(false).iterator().next().getName()));
+  }
+
+  @Test
+  void typeAndBucketCreationsAreRefusedAndLeaveNoFile() {
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().createVertexType("Other"));
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().createEdgeType("Other"));
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().createDocumentType("Other"));
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().getOrCreateEdgeType("Other"));
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().createBucket("other_bucket"));
+  }
+
+  @Test
+  void propertyAndTypeAttributeChangesAreRefused() {
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().getType("Note").createProperty("title", Type.STRING));
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().getType("Note").setCustomValue("key", "value"));
+  }
+
+  /**
+   * The refusal leaves the directory as it was, and a read-write open finds every record in place.
+   */
+  private void assertRefusedWithoutTouchingTheDirectory(final ThrowingCallable schemaChange) {
+    reopenDatabaseInReadOnlyMode();
+    final List<String> before = listDirectory();
+
+    assertThatThrownBy(schemaChange).isInstanceOf(DatabaseIsReadOnlyException.class);
+
+    assertThat(listDirectory()).as("the files of a database open in read-only mode").isEqualTo(before);
+
+    reopenDatabase();
+    assertThat(database.countType("Person", true)).isEqualTo(2);
+    assertThat(database.countType("Knows", true)).isEqualTo(1);
+    assertThat(database.countType("Note", true)).isEqualTo(1);
+    assertThat(database.getSchema().existsType("Other")).isFalse();
+  }
+
+  private List<String> listDirectory() {
+    final File[] files = new File(database.getDatabasePath()).listFiles();
+    assertThat(files).isNotNull();
+    return Arrays.stream(files).sorted(Comparator.comparing(File::getName)).map(f -> f.getName() + ":" + f.length())
+        .collect(Collectors.toList());
+  }
+}
