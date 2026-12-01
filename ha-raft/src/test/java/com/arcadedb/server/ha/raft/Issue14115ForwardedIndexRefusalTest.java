@@ -1,0 +1,45 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.server.ha.raft;
+
+import com.arcadedb.exception.TransactionException;
+import com.arcadedb.index.IndexBuildRefusedException;
+import com.arcadedb.serializer.json.JSONObject;
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Issues #14102 and #14115: a CREATE INDEX a follower forwards to the leader is refused there for the definition or a key the caller wrote
+ * ({@link IndexBuildRefusedException}, answered 400). The follower rebuilds the exception from the answer by its class name: without an
+ * entry it fell to the generic {@link TransactionException}, which the follower answers 500.
+ */
+class Issue14115ForwardedIndexRefusalTest {
+
+  @Test
+  void aRefusedIndexBuildIsRebuiltAsTheRefusalTheLeaderRaised() {
+    final String body = new JSONObject().put("error", "Cannot execute command").put("exception", IndexBuildRefusedException.class.getName())
+        .put("detail", "Error on creating index on type 'P', properties [a]: Full text index can only be defined on STRING properties").toString();
+
+    final RuntimeException rebuilt = RaftReplicatedDatabase.reconstructLeaderException(400, body, null);
+
+    assertThat(rebuilt).isInstanceOf(IndexBuildRefusedException.class).isNotInstanceOf(TransactionException.class)
+        .hasMessageContaining("Full text index can only be defined on STRING properties");
+  }
+}
