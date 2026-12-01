@@ -5052,7 +5052,11 @@ public class TransactionContext implements Transaction {
         txId = database.getTransactionManager().getNextTransactionId();
         //LogManager.instance().log(this, Level.FINE, "Creating buffer for TX %d (threadId=%d)", txId, Thread.currentThread().threadId());
         result = database.getTransactionManager().createTransactionBuffer(txId, pages);
-      }
+      } else
+        // A commit that is not logged still takes an id: the counter is the freshness certificate of what is kept beside the
+        // database (a Graph Analytical View's persisted CSR, the columnar index manifests), and a counter that stood still
+        // across such a commit lets a file that does not hold its records be reused as current after the next reopen
+        database.getTransactionManager().getNextTransactionId();
 
       return new TransactionPhase1(result, pages);
 
