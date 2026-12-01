@@ -333,15 +333,17 @@ public class RemoteDocumentType implements DocumentType {
     return TypeHierarchy.anySuperType(this, s -> s.existsProperty(propertyName));
   }
 
+  /**
+   * As {@code LocalDocumentType.isSubTypeOf}: a type is a sub type of itself, of a type above it at any depth, and the names compare
+   * without regard to case.
+   */
   @Override
   public boolean isSubTypeOf(final String type) {
-    if (parentTypes != null) {
-      if (parentTypes.contains(type))
-        return true;
-
-      return TypeHierarchy.anySuperType(this, s -> s.getName().equals(type));
-    }
-    return false;
+    if (type == null)
+      return false;
+    if (name.equalsIgnoreCase(type))
+      return true;
+    return TypeHierarchy.anySuperType(this, s -> s.getName().equalsIgnoreCase(type));
   }
 
   @Override
@@ -354,22 +356,31 @@ public class RemoteDocumentType implements DocumentType {
     return properties.get(propertyName);
   }
 
+  /** As {@code LocalDocumentType.isSuperTypeOf}: a type is a super type of itself, and a name no type has is no sub type: false, not an exception. */
   @Override
   public boolean isSuperTypeOf(final String type) {
-    return remoteDatabase.getSchema().getType(type).isSubTypeOf(name);
+    if (type == null)
+      return false;
+    if (name.equalsIgnoreCase(type))
+      return true;
+    final DocumentType candidate = remoteDatabase.getSchema().getTypeOrNull(type);
+    return candidate != null && candidate.isSubTypeOf(name);
   }
 
+  /**
+   * As {@code LocalDocumentType.getBuckets}: the polymorphic buckets of a type are its own and the ones of every type BELOW it, the
+   * buckets a record of this type can live in. (This used to add the buckets of the types above, which hold records that are not
+   * instances of this type.) The server tells a type its parents only, so the sub types are the types of the schema that list this one
+   * above them.
+   */
   @Override
   public List<Bucket> getBuckets(final boolean polymorphic) {
-    if (!polymorphic)
-      return buckets.stream().map(bucketName -> getSchema().getBucketByName(bucketName)).collect(Collectors.toList());
-
-    final List<Bucket> result = new ArrayList<>();
-    result.addAll(buckets.stream().map(bucketName -> getSchema().getBucketByName(bucketName)).collect(Collectors.toList()));
-    // each type above once, whatever the number of paths that lead up to it
-    for (final DocumentType superType : TypeHierarchy.allSuperTypes(this))
-      result.addAll(superType.getBuckets(false));
-    return result;
+    final Set<String> names = new LinkedHashSet<>(buckets);
+    if (polymorphic)
+      for (final DocumentType type : getSchema().getTypes())
+        if (!type.getName().equals(name) && type.isSubTypeOf(name))
+          names.addAll(((RemoteDocumentType) type).buckets);
+    return names.stream().map(bucketName -> getSchema().getBucketByName(bucketName)).collect(Collectors.toList());
   }
 
   // Issue #12193: the index lookups answer from the server's schema:indexes, as RemoteSchema.existsIndex() does, with the
@@ -572,8 +583,9 @@ public class RemoteDocumentType implements DocumentType {
       return getPropertyNames();
 
     final Set<String> allProperties = new HashSet<>(getPropertyNames());
-    for (final String parentName : parentTypes)
-      allProperties.addAll(getSchema().getType(parentName).getPropertyNames());
+    // the whole hierarchy, as getPolymorphicProperties() and existsPolymorphicProperty() read it: not only the direct parents
+    for (final DocumentType superType : TypeHierarchy.allSuperTypes(this))
+      allProperties.addAll(superType.getPropertyNames());
     return allProperties;
   }
 
