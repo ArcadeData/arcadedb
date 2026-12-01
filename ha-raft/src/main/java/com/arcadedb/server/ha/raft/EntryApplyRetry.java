@@ -397,7 +397,16 @@ final class EntryApplyRetry {
       // Bounded escalation: a node that can never resync (no stable leader) must not swallow
       // errors forever and degrade silently. Once the swallow count exceeds the threshold, let
       // the error propagate to the fatal halt path so a truly stuck node surfaces loudly.
-      if (sm.quarantine.divergedSwallowedErrors.incrementAndGet() > ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS) {
+      //
+      // While no leader is known the budget is not charged. A restarted node replays the log it retained, up to the commit
+      // index it persisted, BEFORE the first heartbeat of the leader names the leader, so a database whose copy is missing or
+      // damaged fails once per replayed entry, in milliseconds, and the targeted resync of the first failure was refused
+      // ("the leader is unknown"). Nothing could have been resynced yet, the retained log is finite and no new entry arrives
+      // without a leader, so the budget would only count the length of the replay: it halted the node on every restart, the
+      // quarantine persisted by the first halt included. The election of the leader re-drives the refused resync
+      // (ArcadeStateMachine.notifyLeaderChanged).
+      final boolean leaderKnown = raftHA == null || raftHA.getLeaderId() != null;
+      if (leaderKnown && sm.quarantine.divergedSwallowedErrors.incrementAndGet() > ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS) {
         LogManager.instance().log(sm, Level.SEVERE,
             "Quarantined database '%s' swallowed over %d unexpected errors without resyncing (index %d); escalating to fatal halt: %s",
             databaseName, ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS, index, t.getMessage());
