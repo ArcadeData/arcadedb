@@ -139,12 +139,11 @@ public class InsertContentListParamTest extends TestHelper {
   }
 
   /**
-   * An empty-list {@code CONTENT :param} deliberately keeps the pre-existing {@code tot = 1} sizing of the
-   * equivalent empty JSON-array literal ({@code CONTENT []}), rather than creating zero records. This pins that
-   * documented edge case down (see the PR description for #6463).
+   * An empty-list {@code CONTENT :param} inserts no record, one record per element as for any other list. It used to insert one
+   * empty record, as the empty JSON-array literal {@code CONTENT []} did (issue #14546).
    */
   @Test
-  void insertContentWithEmptyListParamStillCreatesOneRecord() {
+  void insertContentWithEmptyListParamCreatesNoRecord() {
     final String typeName = "Issue6463EmptyListParam";
     database.getSchema().createDocumentType(typeName);
 
@@ -152,15 +151,12 @@ public class InsertContentListParamTest extends TestHelper {
     params.put("people", new ArrayList<Map<String, Object>>());
 
     final ResultSet result = database.command("sql", "INSERT INTO " + typeName + " CONTENT :people", params);
-
-    assertThat(result.hasNext()).isTrue();
-    result.next();
     assertThat(result.hasNext()).isFalse();
     result.close();
 
     final ResultSet count = database.query("sql", "SELECT count(*) as total FROM " + typeName);
     assertThat(count.hasNext()).isTrue();
-    assertThat(count.next().<Long>getProperty("total")).isEqualTo(1L);
+    assertThat(count.next().<Long>getProperty("total")).isEqualTo(0L);
     count.close();
   }
 
