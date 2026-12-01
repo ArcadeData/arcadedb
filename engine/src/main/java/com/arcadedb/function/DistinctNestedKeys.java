@@ -114,7 +114,7 @@ final class DistinctNestedKeys {
     }
 
     private boolean equalLists(final ListKey first, final ListKey second) {
-      if (first.items.length != second.items.length || first.hashed && second.hashed && first.hash != second.hash)
+      if (first.items.length != second.items.length || first.hash != 0 && second.hash != 0 && first.hash != second.hash)
         return false;
       if (isKnownEqual(first, second))
         return true;
@@ -126,7 +126,7 @@ final class DistinctNestedKeys {
     }
 
     private boolean equalMaps(final MapKey first, final MapKey second) {
-      if (first.entries.size() != second.entries.size() || first.hashed && second.hashed && first.hash != second.hash)
+      if (first.entries.size() != second.entries.size() || first.hash != 0 && second.hash != 0 && first.hash != second.hash)
         return false;
       if (isKnownEqual(first, second))
         return true;
@@ -174,8 +174,8 @@ final class DistinctNestedKeys {
    */
   static final class ListKey extends AbstractList<Object> implements RandomAccess {
     private final Object[] items;
+    // 0 until computed, as the hash of a String is: a hash that is 0 is computed again, which costs the same as the first time
     private       int      hash;
-    private       boolean  hashed;
 
     private ListKey(final Object[] items) {
       this.items = items;
@@ -194,14 +194,14 @@ final class DistinctNestedKeys {
     /** Computed on the first call, from the hashes the items carry, and kept: a key that is only compared never pays for it. */
     @Override
     public int hashCode() {
-      if (!hashed) {
-        int h = 1;
+      int h = hash;
+      if (h == 0) {
+        h = 1;
         for (final Object item : items)
           h = 31 * h + (item == null ? 0 : item.hashCode());
         hash = h;
-        hashed = true;
       }
-      return hash;
+      return h;
     }
 
     @Override
@@ -217,8 +217,8 @@ final class DistinctNestedKeys {
   /** The key of a map: the canonical values under their keys, with the hash of {@link Map} read from the values' own, once. */
   static final class MapKey extends AbstractMap<Object, Object> {
     private final LinkedHashMap<Object, Object> entries;
+    // 0 until computed, as the hash of a String is: a hash that is 0 is computed again, which costs the same as the first time
     private       int                           hash;
-    private       boolean                       hashed;
 
     private MapKey(final LinkedHashMap<Object, Object> entries) {
       this.entries = entries;
@@ -247,14 +247,13 @@ final class DistinctNestedKeys {
     /** Computed on the first call, from the hashes the values carry, and kept: a key that is only compared never pays for it. */
     @Override
     public int hashCode() {
-      if (!hashed) {
-        int h = 0;
+      int h = hash;
+      if (h == 0) {
         for (final Map.Entry<Object, Object> entry : entries.entrySet())
           h += (entry.getKey() == null ? 0 : entry.getKey().hashCode()) ^ (entry.getValue() == null ? 0 : entry.getValue().hashCode());
         hash = h;
-        hashed = true;
       }
-      return hash;
+      return h;
     }
 
     @Override

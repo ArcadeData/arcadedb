@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function;
 
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.utility.LongRangeList;
 import com.arcadedb.utility.StallAwareStopwatch;
 import org.junit.jupiter.api.Test;
@@ -250,6 +251,14 @@ class DistinctNumericKeySharedNestedValueTest {
         .equals(DistinctNumericKey.canonicalize(List.of(List.of(range))));
     stopwatch.assertStayedUnder(2_000, "keys that hold one lazy range are compared without reading its elements");
     assertThat(equal).isTrue();
+  }
+
+  @Test
+  void memberOfASharedNestedItemIsFoundByItsKey() {
+    final boolean[] answers = bounded(() -> new boolean[] { MultiValue.sameItem(sharedLists(DEPTH, 1), sharedLists(DEPTH, 1)),
+        MultiValue.sameItem(sharedLists(DEPTH, 1), sharedLists(DEPTH, 2)), MultiValue.sameItem(sharedMaps(DEPTH, 1), sharedMaps(DEPTH, 1)),
+        MultiValue.sameItem(List.of(1, 2), List.of(1L, 2L)), MultiValue.sameItem(List.of(1, 2), new ArrayList<>(List.of(1, 2))) });
+    assertThat(answers).containsExactly(true, false, true, true, true);
   }
 
   @Test
