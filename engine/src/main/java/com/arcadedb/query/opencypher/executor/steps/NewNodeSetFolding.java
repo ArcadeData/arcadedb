@@ -28,6 +28,7 @@ import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
 
 import java.util.Collection;
 import java.util.HashSet;
@@ -106,15 +107,36 @@ final class NewNodeSetFolding {
    */
   static int applyAndSave(final List<SetClause.SetItem> items, final MutableVertex vertex, final Result result,
       final ExpressionEvaluator evaluator, final CommandContext context) {
-    if (!fillsDefaults(vertex.getType())) {
-      final int counted = apply(items, vertex, result, evaluator, context);
-      vertex.save();
-      return counted;
-    }
+    if (!fillsDefaults(vertex.getType()))
+      return applyThenSave(items, vertex, result, evaluator, context);
     vertex.save();
+    // The second save completes the creation, so a READONLY property it writes is allowed as it is when the SET is folded into the
+    // first save (#14551)
+    final Set<String> readonly = readonlyProperties(vertex.getType());
+    if (readonly == null)
+      return applyThenSave(items, vertex, result, evaluator, context);
+    try (final DocumentValidator.ReadonlyDeferral ignored = DocumentValidator.deferReadonlyChecks(vertex, readonly)) {
+      return applyThenSave(items, vertex, result, evaluator, context);
+    }
+  }
+
+  private static int applyThenSave(final List<SetClause.SetItem> items, final MutableVertex vertex, final Result result,
+      final ExpressionEvaluator evaluator, final CommandContext context) {
     final int counted = apply(items, vertex, result, evaluator, context);
     vertex.save();
     return counted;
+  }
+
+  /** The READONLY properties of {@code type}, or {@code null} when it has none, the common case, which allocates nothing. */
+  private static Set<String> readonlyProperties(final DocumentType type) {
+    Set<String> names = null;
+    for (final Property p : type.getPolymorphicProperties())
+      if (p.isReadonly()) {
+        if (names == null)
+          names = new HashSet<>();
+        names.add(p.getName());
+      }
+    return names;
   }
 
   /**
