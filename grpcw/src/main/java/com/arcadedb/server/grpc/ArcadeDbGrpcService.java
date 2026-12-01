@@ -5209,7 +5209,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       return UpsertOutcome.NO_MATCH;
 
     final String where = String.join(" AND ", keys.stream().map(k -> quoteName(k) + " = ?").toList());
-    final Object[] params = keys.stream().map(k -> recordValue(r, k)).toArray();
+    final Object[] params = keyValues(ctx, r);
 
     try (final ResultSet rs = ctx.db.query("sql", "SELECT FROM " + quoteName(ctx.opts.getTargetClass()) + " WHERE " + where, params)) {
       if (!rs.hasNext())
@@ -5243,9 +5243,37 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (ctx.keyCols.isEmpty())
       return false;
     final String where = String.join(" AND ", ctx.keyCols.stream().map(k -> quoteName(k) + " = ?").toList());
-    final Object[] params = ctx.keyCols.stream().map(k -> recordValue(r, k)).toArray();
+    final Object[] params = keyValues(ctx, r);
     try (final ResultSet rs = ctx.db.query("sql", "SELECT FROM " + quoteName(ctx.opts.getTargetClass()) + " WHERE " + where, params)) {
       return rs.hasNext();
+    }
+  }
+
+  /**
+   * The values of the key columns of a row as the columns STORE them, which is what a key lookup has to compare. The insert applies the
+   * declared type of each column to the value it writes: a DATETIME keeps milliseconds, a DATETIME_SECOND seconds, a DATETIME_MICROS
+   * microseconds. A key looked up as the row sent it, an {@link java.time.Instant} with nanoseconds, equals no stored value, so an
+   * upsert (CONFLICT_UPDATE) or an ignore (CONFLICT_IGNORE) of a row it has stored already did not find it and inserted it again on every
+   * send.
+   */
+  private Object[] keyValues(final InsertContext ctx, final GrpcRecord r) {
+    final DocumentType type = ctx.db.getSchema().getType(ctx.opts.getTargetClass());
+    final Object[] values = new Object[ctx.keyCols.size()];
+    for (int i = 0; i < values.length; i++) {
+      final String column = ctx.keyCols.get(i);
+      final Object value = recordValue(r, column);
+      final Property property = value == null ? null : type.getPolymorphicPropertyIfExists(column);
+      values[i] = property == null ? value : storedValue(ctx.db, value, property);
+    }
+    return values;
+  }
+
+  private static Object storedValue(final Database db, final Object value, final Property property) {
+    try {
+      return Type.convert(db, value, property.getType().getJavaImplementation(db), property);
+    } catch (final RuntimeException e) {
+      // A value the column cannot hold matches nothing, and the insert that follows refuses it with the engine's own message
+      return value;
     }
   }
 
