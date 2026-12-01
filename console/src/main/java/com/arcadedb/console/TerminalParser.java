@@ -62,6 +62,13 @@ public class TerminalParser extends DefaultParser {
   private boolean blockCommentOpen      = false;
   private int     unbalancedBraceOffset = -1;
 
+  public TerminalParser() {
+    // THE BACK-TICK QUOTES AN IDENTIFIER IN SQL AND IN CYPHER, AND WHAT IS INSIDE IT IS NAME, NOT SYNTAX: A ';', A QUOTE CHARACTER, A
+    // COMMENT MARKER OR A BRACE IN A `QUOTED NAME` MUST NOT SPLIT THE STATEMENT, HIDE THE REST OF THE LINE OR MAKE THE FOLLOWING
+    // STATEMENTS PART OF A STRING. THE DEFAULT QUOTE CHARACTERS OF THE PARSER ARE ONLY ' AND "
+    setQuoteChars(new char[] { '\'', '"', '`' });
+  }
+
   /**
    * Returns true if the text of the last parse ends inside a block comment, so the following lines are still part of it. Valid
    * only right after a call to {@link #parse(String, int, ParseContext)}, it is used to load scripts line by line (issue #5457).
