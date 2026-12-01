@@ -22,6 +22,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.Json;
@@ -99,7 +100,7 @@ public class UpdateMergeStep extends AbstractExecutionStep {
     // A sub-query payload evaluates to a collection: accept it only when it identifies a single record
     if (value instanceof Collection<?> collection) {
       if (collection.size() != 1)
-        throw new CommandExecutionException(
+        throw new InvalidArgumentException(
             "Invalid value for UPDATE MERGE, expected a single map but found " + collection.size() + " items");
       value = collection.iterator().next();
     }
@@ -113,14 +114,14 @@ public class UpdateMergeStep extends AbstractExecutionStep {
     else if (value instanceof Result result)
       // The rule every statement that writes a row follows
       return CopyDocumentStep.propertiesToWrite(result);
-    throw new CommandExecutionException("Invalid value for UPDATE MERGE, expected a map but found: " + value);
+    throw new InvalidArgumentException("Invalid value for UPDATE MERGE, expected a map but found: " + value);
   }
 
   @SuppressWarnings("unchecked")
   private static Map<String, Object> checkStringKeys(final Map<?, ?> map) {
     for (final Object key : map.keySet())
       if (!(key instanceof String))
-        throw new CommandExecutionException("Invalid value for UPDATE MERGE, expected a map with string keys but found: " + key);
+        throw new InvalidArgumentException("Invalid value for UPDATE MERGE, expected a map with string keys but found: " + key);
     return (Map<String, Object>) map;
   }
 
