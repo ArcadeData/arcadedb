@@ -369,7 +369,8 @@ final class CypherStepBuilder {
         case MERGE: {
           final MergeClause mergeClause = entry.getTypedClause();
           if (eagerness.needsBarrier(mergeClause, optimizerBoundVariables) || eagerness.needsBarrierAfterMerge(mergeClause)
-              || eagerness.needsBarrierForPropertyWrites(mergeClause) || eagerness.needsBarrierForLabelWrites(mergeClause))
+              || eagerness.needsBarrierForPropertyWrites(mergeClause) || eagerness.needsBarrierForLabelWrites(mergeClause)
+              || eagerness.needsBarrierForCreatedReads(mergeClause, optimizerBoundVariables))
             currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final MergeStep mergeStep = new MergeStep(mergeClause, context, functionFactory);
           if (streamsOneRowAtATime(mergeStep, clausesInOrder, entryIndex))
@@ -882,7 +883,7 @@ final class CypherStepBuilder {
         final MergeClause mergeClause = entry.getTypedClause();
         if (currentStep != null && (eagerness.needsBarrier(mergeClause, boundVariables)
             || eagerness.needsBarrierAfterMerge(mergeClause) || eagerness.needsBarrierForPropertyWrites(mergeClause)
-            || eagerness.needsBarrierForLabelWrites(mergeClause)))
+            || eagerness.needsBarrierForLabelWrites(mergeClause) || eagerness.needsBarrierForCreatedReads(mergeClause, boundVariables)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         // A MERGE that starts the statement runs its lookup once: no later write can change what it finds (issue #10889)
         final boolean mergeRunsPerRow = currentStep != null && currentStep != singleRowSource;
@@ -895,7 +896,7 @@ final class CypherStepBuilder {
         }
         currentStep = mergeStep;
         eagerness.observeWrite(mergeClause);
-        eagerness.observeCreation(List.of(mergeClause.getPathPattern()), boundVariables);
+        eagerness.observeMergeCreation(mergeClause, boundVariables);
         if (mergeRunsPerRow)
           eagerness.observeMergeRead(mergeClause);
         eagerness.observeClause(entry, false, boundVariables);

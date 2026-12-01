@@ -121,6 +121,10 @@ public final class CypherEagernessAnalyzer {
   // add to the graph, the labels and relationship types of their patterns. A MATCH that comes after them reads the graph the
   // creations of every row made, however many rows the pipeline carried past the write by the time the MATCH opens its scan.
   private final Set<String> createdNodeLabels         = new HashSet<>();
+  // the labels something other than a MERGE (CREATE, FOREACH, a subquery body) adds nodes of, and for each label a MERGE adds the
+  // sets of property keys it looked the node up by: a later MERGE that looks up by one of those key sets is an upsert of the same key
+  private final Set<String>                      createdOtherwiseLabels = new HashSet<>();
+  private final Map<String, Set<Set<String>>> mergedKeySets          = new HashMap<>();
   private final Set<String> createdRelationshipTypes  = new HashSet<>();
   private       boolean     createsNodes              = false;
   private       boolean     createsDynamicNodeLabel   = false;
@@ -366,6 +370,8 @@ public final class CypherEagernessAnalyzer {
 
   private void clearReadFootprint() {
     createdNodeLabels.clear();
+    createdOtherwiseLabels.clear();
+    mergedKeySets.clear();
     createdRelationshipTypes.clear();
     createsNodes = false;
     createsDynamicNodeLabel = false;
@@ -1816,6 +1822,15 @@ public final class CypherEagernessAnalyzer {
    * @param boundVariables the names already bound when the clause runs
    */
   public void observeCreation(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
+    observeCreation(pathPatterns, boundVariables, false);
+  }
+
+  /** {@link #observeCreation(List, Set)} for the pattern of a MERGE, which also remembers the keys it looks each created node up by. */
+  public void observeMergeCreation(final MergeClause mergeClause, final Set<String> boundVariables) {
+    observeCreation(List.of(mergeClause.getPathPattern()), boundVariables, true);
+  }
+
+  private void observeCreation(final List<PathPattern> pathPatterns, final Set<String> boundVariables, final boolean viaMerge) {
     if (pathPatterns == null)
       return;
     for (final PathPattern pathPattern : pathPatterns) {
@@ -1826,6 +1841,11 @@ public final class CypherEagernessAnalyzer {
         if (node.hasDynamicLabels())
           createsDynamicNodeLabel = true;
         createdNodeLabels.addAll(node.getLabels());
+        if (viaMerge && node.getPropertiesParameterName() == null && node.getProperties() != null && !node.getProperties().isEmpty())
+          for (final String label : node.getLabels())
+            mergedKeySets.computeIfAbsent(label, k -> new HashSet<>()).add(new HashSet<>(node.getProperties().keySet()));
+        else
+          createdOtherwiseLabels.addAll(node.getLabels());
       }
       for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
         if (relationship.getVariable() != null && boundVariables != null && boundVariables.contains(relationship.getVariable()))
@@ -1958,6 +1978,41 @@ public final class CypherEagernessAnalyzer {
       }
     });
     return patternsReadCreated(predicatePatterns, boundVariables);
+  }
+
+  /**
+   * True when a MERGE needs the barrier in FRONT of it because its pattern looks up a label or a relationship type that a CREATE,
+   * a MERGE or a subquery before it adds to: the lookup is a read, and Cypher runs the clause ahead for every row before it. Streamed,
+   * the lookup of a row already finds what the rows before it created, so
+   * {@code UNWIND range(1, 250) AS i MERGE (:C {id: i, g: i % 4}) WITH i MERGE (c:C {g: i % 4}) RETURN count(*)} answered 14376 rows
+   * where Neo4j answers 15626 (the second MERGE matches the nodes of the rows already merged, and no more once the pipeline has
+   * carried the first two pull batches past the first one). A pattern element that names a bound variable is a lookup of an entity
+   * that exists and conflicts with nothing, as for {@link #needsBarrierForCreatedReads(MatchClause, Set)}.
+   *
+   * @param boundVariables the names already bound when the MERGE runs
+   */
+  public boolean needsBarrierForCreatedReads(final MergeClause mergeClause, final Set<String> boundVariables) {
+    if (mergeClause == null || mergeClause.getPathPattern() == null || !(createsNodes || createsRelationships || deletes))
+      return false;
+    final PathPattern pathPattern = mergeClause.getPathPattern();
+    // The upsert of a bulk load, MERGE (a:P {id: i}) MERGE (b:P {id: i + 1}): looking a label up by the very keys an earlier MERGE
+    // merged it by finds the one node of that key whenever the keys are unique, so the pattern keeps streaming. Another set of keys
+    // (or a node something else created) can match any number of the nodes the earlier rows added.
+    if (!deletes && !createsDynamicNodeLabel && !createsRelationships && pathPattern.isSingleNode()) {
+      final NodePattern node = pathPattern.getNodes().get(0);
+      if (node.hasLabels() && !node.hasDynamicLabels() && node.getPropertiesParameterName() == null && node.getProperties() != null
+          && !node.getProperties().isEmpty() && (node.getVariable() == null || boundVariables == null || !boundVariables.contains(node.getVariable()))) {
+        boolean upsert = true;
+        for (final String label : node.getLabels()) {
+          if (createdNodeLabels.contains(label)
+              && (createdOtherwiseLabels.contains(label) || !mergedKeySets.getOrDefault(label, Set.of()).contains(node.getProperties().keySet())))
+            upsert = false;
+        }
+        if (upsert)
+          return false;
+      }
+    }
+    return patternsReadCreated(List.of(pathPattern), boundVariables);
   }
 
   private boolean patternsReadCreated(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
