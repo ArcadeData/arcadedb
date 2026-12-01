@@ -272,7 +272,7 @@ public class MongoDBCollectionWrapper implements MongoCollection<Long> {
           lock.writeLock().unlock();
         }
       }
-      return insertInTransaction(list);
+      return MongoWriteConflicts.retry(database, () -> insertInTransaction(list));
     } finally {
       lock.readLock().unlock();
     }
