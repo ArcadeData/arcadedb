@@ -227,8 +227,10 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     final float[] values  = toFloatArray(keys[1]);
     if (indices == null || values == null)
       return;
+    // The checks of the caller's data refuse it as the dense index does, with an IllegalArgumentException that every wire
+    // protocol answers as the caller's mistake (issue #14526), not as an internal error
     if (indices.length != values.length)
-      throw new IndexException(
+      throw new IllegalArgumentException(
           "Sparse vector indices and weights must have the same length (got " + indices.length + " and " + values.length + ")");
 
     // dimensions=0 leaves the index open ended (informational metadata only).
@@ -237,9 +239,9 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     for (int i = 0; i < indices.length; i++) {
       final int dim = indices[i];
       if (dim < 0)
-        throw new IndexException("Sparse vector dimension must be >= 0, found: " + dim);
+        throw new IllegalArgumentException("Sparse vector dimension must be >= 0, found: " + dim);
       if (declaredDimensions > 0 && dim >= declaredDimensions)
-        throw new IndexException(
+        throw new IllegalArgumentException(
             "Sparse vector dimension " + dim + " is out of range for index '" + getName()
                 + "' with declared dimensions=" + declaredDimensions);
       final float w = values[i];
@@ -249,7 +251,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       // bound is the maximum stored weight, used as a pruning ceiling). Reject anything else at
       // write time so a misconfigured client cannot silently corrupt scoring.
       if (w < 0.0f || Float.isNaN(w) || Float.isInfinite(w))
-        throw new IndexException(
+        throw new IllegalArgumentException(
             "Sparse vector weight must be a non-negative finite number, found: " + w + " at dimension " + dim);
 
       for (final RID rid : rids)
