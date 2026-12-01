@@ -22,7 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.Record;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
@@ -39,55 +39,45 @@ public class InstanceofCondition extends BooleanExpression {
   public InstanceofCondition() {
   }
 
+  /**
+   * Whether the LEFT operand is an instance of the type: a record, or a row holding one, whose type is the type or one of its
+   * sub-types (an alias included), on every path. A string is read as a type name, so {@code @type INSTANCEOF 'E'} keeps its
+   * meaning. Any other value is not an instance of a type. Both overloads used to test the current record, whatever the left
+   * operand was, and the record path compared the type name exactly (issue #14532).
+   */
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    if (currentRecord == null) {
-      return false;
-    }
-    final Record record = currentRecord.getRecord();
-    if (record == null) {
-      return false;
-    }
-    if (!(record instanceof final Document doc)) {
-      return false;
-    }
-    final String typez = doc.getTypeName();
-    if (typez == null) {
-      return false;
-    }
-    if (right != null) {
-      return typez.equals(right.getStringValue());
-    } else if (rightString != null) {
-      return typez.equals(decode(rightString));
-    }
-    return false;
+    return isInstance(left != null ? left.execute(currentRecord, context) : currentRecord, context);
   }
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
-    if (currentRecord == null)
+    return isInstance(left != null ? left.execute(currentRecord, context) : currentRecord, context);
+  }
+
+  private boolean isInstance(final Object value, final CommandContext context) {
+    final String typeName = right != null ? right.getStringValue() : decode(rightString);
+    if (typeName == null)
       return false;
+    final DocumentType type = typeOf(value, context);
+    return type != null && type.isSubTypeOf(typeName);
+  }
 
-    if (!currentRecord.isElement())
-      return false;
-
-    final Record record = currentRecord.getElement().get().getRecord();
-    if (record == null)
-      return false;
-
-    if (!(record instanceof final Document doc))
-      return false;
-
-    final DocumentType typez = doc.getType();
-    if (typez == null)
-      return false;
-
-    if (right != null)
-      return typez.isSubTypeOf(right.getStringValue());
-    else if (rightString != null)
-      return typez.isSubTypeOf(decode(rightString));
-
-    return false;
+  private static DocumentType typeOf(final Object value, final CommandContext context) {
+    if (value instanceof Result result)
+      return result.isElement() ? typeOf(result.getElement().get(), context) : null;
+    if (value instanceof Identifiable identifiable) {
+      try {
+        return identifiable.getRecord() instanceof Document doc ? doc.getType() : null;
+      } catch (final RecordNotFoundException e) {
+        // a link to a record that is gone is an instance of nothing
+        return null;
+      }
+    }
+    if (value instanceof String name && context != null && context.getDatabase() != null
+        && context.getDatabase().getSchema().existsType(name))
+      return context.getDatabase().getSchema().getType(name);
+    return null;
   }
 
   private String decode(final String rightString) {
