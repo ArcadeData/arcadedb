@@ -26,6 +26,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.IsolationLevels;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.async.AsyncResultsetCallback;
 import com.arcadedb.engine.ComponentFile;
@@ -376,8 +377,8 @@ public class Console {
                 return false;
             } else if ("help".equals(lineLowerCase) || "?".equals(line))
                 executeHelp();
-            else if (lineLowerCase.startsWith("begin"))
-                executeBegin();
+            else if (isCommandWord(lineLowerCase, "begin"))
+                executeBegin(lineTrimmed.substring("begin".length()).trim());
             else if (lineLowerCase.startsWith("close"))
                 executeClose();
             else if (lineLowerCase.startsWith("commit"))
@@ -400,7 +401,7 @@ public class Console {
                 executeDropUser(lineTrimmed.substring("drop user".length()).trim());
             else if (lineLowerCase.startsWith("info"))
                 executeInfo(lineTrimmed.substring("info".length()).trim());
-            else if (lineLowerCase.startsWith("load"))
+            else if (isCommandWord(lineLowerCase, "load") && !isCypherLoadCsv(lineLowerCase))
                 executeLoad(lineTrimmed.substring("load".length()).trim());
             else if (lineLowerCase.startsWith("set ") && !lineLowerCase.startsWith("set global"))
                 executeSet(lineTrimmed.substring("set".length()).trim());
@@ -553,9 +554,41 @@ public class Console {
         }
     }
 
-    private void executeBegin() {
+    /**
+     * Whether the statement starts with the console command {@code command} as a whole word. A prefix test also took a statement
+     * that merely begins with the letters of a command for that command.
+     */
+    private static boolean isCommandWord(final String lineLowerCase, final String command) {
+        return lineLowerCase.startsWith(command)
+                && (lineLowerCase.length() == command.length() || Character.isWhitespace(lineLowerCase.charAt(command.length())));
+    }
+
+    /**
+     * Whether the statement is an openCypher {@code LOAD CSV} clause, which the query engine runs: the console's own {@code load
+     * <file>} command must not take it, or it looks for a file named "csv from ...". Only for the languages other than SQL, as the
+     * SQL grammar has no such statement.
+     */
+    private boolean isCypherLoadCsv(final String lineLowerCase) {
+        return !language.toLowerCase(Locale.ENGLISH).startsWith("sql") && lineLowerCase.matches("(?s)load\\s+csv\\b.*");
+    }
+
+    /**
+     * {@code begin} or {@code begin isolation <level>}: the level is the one the SQL statement takes and is refused the same way when
+     * the engine does not provide it, instead of the statement being run as a plain {@code begin}.
+     */
+    private void executeBegin(final String arguments) {
         checkDatabaseIsOpen();
-        databaseProxy.begin();
+
+        if (arguments.isEmpty()) {
+            databaseProxy.begin();
+            return;
+        }
+
+        final String[] words = arguments.split("\\s+");
+        if (words.length != 2 || !"isolation".equalsIgnoreCase(words[0]))
+            throw new ConsoleException("Invalid syntax for BEGIN, use BEGIN [ISOLATION <level>]");
+
+        databaseProxy.begin(IsolationLevels.parse(words[1].toUpperCase(Locale.ENGLISH)));
     }
 
     private void executeCommit() {
