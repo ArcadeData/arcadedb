@@ -137,6 +137,26 @@ class LSMVectorIndexMetrics {
   // nodes are charged to mutationsSinceRebuild, so the ordinary threshold folds them out on its own schedule.
   private final AtomicLong graphReusesWithTombstonedNodes = new AtomicLong(0);
   private final AtomicLong graphLoadsFromOrdinalMap = new AtomicLong(0);
+  // Delta segments cut out of the delta buffer (issue #13954), the cuts the segment build pool refused because every one of its
+  // threads was busy (retried by the next write, the buffer meanwhile grows past the segment size), and the time the cuts took
+  private final AtomicLong segmentCuts = new AtomicLong(0);
+  private final AtomicLong segmentCutsSkipped = new AtomicLong(0);
+  private final AtomicLong segmentCutTimeMs = new AtomicLong(0);
+  // Merges of the smallest segments into one once there are more than maxSegments, and segments a full rebuild dropped because
+  // its new main graph covers every vector they held
+  private final AtomicLong segmentMerges = new AtomicLong(0);
+  private final AtomicLong segmentsDroppedByRebuild = new AtomicLong(0);
+  // Segments the open dropped: unreadable, built for another index, or covered by the main graph loaded from disk
+  private final AtomicLong segmentsDroppedAtOpen = new AtomicLong(0);
+  // Searches that read at least one published segment, and the rows the segments offered them to merge (issue #13954). A search
+  // reads every segment, so segmentSearches tracks the search rate while segments exist; segmentHits per search says how much of
+  // an answer comes from vectors no full rebuild has absorbed yet
+  private final AtomicLong segmentSearches = new AtomicLong(0);
+  private final AtomicLong segmentHits = new AtomicLong(0);
+  // Graph walks of a segment (a first walk or a resumption, per segment) and allow-list reads of the segments member by member: what
+  // the segments cost the searches that read them
+  private final AtomicLong segmentWalks = new AtomicLong(0);
+  private final AtomicLong segmentMemberReads = new AtomicLong(0);
 
   // Vector fetch source tracking
   private final AtomicLong vectorFetchFromQuantized = new AtomicLong(0);
@@ -153,6 +173,40 @@ class LSMVectorIndexMetrics {
   private final AtomicLong insertLatencyMs = new AtomicLong(0);
 
   // Operation tracking methods
+
+  void addSegmentCut(final long elapsedMs) {
+    segmentCuts.incrementAndGet();
+    segmentCutTimeMs.addAndGet(elapsedMs);
+  }
+
+  void incrementSegmentMerges() {
+    segmentMerges.incrementAndGet();
+  }
+
+  void addSegmentsDroppedByRebuild(final int dropped) {
+    segmentsDroppedByRebuild.addAndGet(dropped);
+  }
+
+  void addSegmentsDroppedAtOpen(final int dropped) {
+    segmentsDroppedAtOpen.addAndGet(dropped);
+  }
+
+  void incrementSegmentCutsSkipped() {
+    segmentCutsSkipped.incrementAndGet();
+  }
+
+  void addSegmentSearch(final int hits) {
+    segmentSearches.incrementAndGet();
+    segmentHits.addAndGet(hits);
+  }
+
+  void addSegmentWalks(final int walks) {
+    segmentWalks.addAndGet(walks);
+  }
+
+  void incrementSegmentMemberReads() {
+    segmentMemberReads.incrementAndGet();
+  }
 
   void incrementSearchOperations() {
     searchOperations.incrementAndGet();
@@ -377,6 +431,16 @@ class LSMVectorIndexMetrics {
     stats.put("graphReusesWithTombstonedNodes", graphReusesWithTombstonedNodes.get());
     stats.put("graphLoadsFromOrdinalMap", graphLoadsFromOrdinalMap.get());
     stats.put("compactionCount", compactionCount.get());
+    stats.put("segmentCuts", segmentCuts.get());
+    stats.put("segmentCutsSkipped", segmentCutsSkipped.get());
+    stats.put("segmentCutTimeMs", segmentCutTimeMs.get());
+    stats.put("segmentMerges", segmentMerges.get());
+    stats.put("segmentsDroppedByRebuild", segmentsDroppedByRebuild.get());
+    stats.put("segmentsDroppedAtOpen", segmentsDroppedAtOpen.get());
+    stats.put("segmentSearches", segmentSearches.get());
+    stats.put("segmentHits", segmentHits.get());
+    stats.put("segmentWalks", segmentWalks.get());
+    stats.put("segmentMemberReads", segmentMemberReads.get());
 
     stats.put("vectorFetchFromQuantized", vectorFetchFromQuantized.get());
     stats.put("vectorFetchFromDocuments", vectorFetchFromDocuments.get());
@@ -412,6 +476,16 @@ class LSMVectorIndexMetrics {
     graphReusesWithTombstonedNodes.set(0);
     graphLoadsFromOrdinalMap.set(0);
     compactionCount.set(0);
+    segmentCuts.set(0);
+    segmentCutsSkipped.set(0);
+    segmentCutTimeMs.set(0);
+    segmentMerges.set(0);
+    segmentsDroppedByRebuild.set(0);
+    segmentsDroppedAtOpen.set(0);
+    segmentSearches.set(0);
+    segmentHits.set(0);
+    segmentWalks.set(0);
+    segmentMemberReads.set(0);
     vectorFetchFromQuantized.set(0);
     vectorFetchFromDocuments.set(0);
     vectorFetchFromGraph.set(0);

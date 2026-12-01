@@ -18,6 +18,8 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.utility.FileUtils;
 import io.github.jbellis.jvector.graph.GraphIndexBuilder;
 import io.github.jbellis.jvector.graph.GraphSearcher;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
@@ -33,13 +35,21 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.IntFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 class LSMVectorIndexSegmentFileTest {
   private static final VectorTypeSupport          VTS        = VectorizationProvider.getInstance().getVectorTypeSupport();
@@ -70,7 +80,7 @@ class LSMVectorIndexSegmentFileTest {
   }
 
   private static List<Integer> top(final ImmutableGraphIndex graph, final VectorFloat<?> query, final int k,
-      final java.util.function.IntFunction<VectorFloat<?>> vectorOf) throws Exception {
+      final IntFunction<VectorFloat<?>> vectorOf) throws Exception {
     try (final GraphSearcher searcher = new GraphSearcher(graph)) {
       final ScoreFunction.ExactScoreFunction exact = node -> SIMILARITY.compare(query, vectorOf.apply(node));
       final SearchResult result = searcher.search(new DefaultSearchScoreProvider(exact, exact), k, Bits.ALL);
@@ -83,6 +93,12 @@ class LSMVectorIndexSegmentFileTest {
 
   /** Writes a small segment and returns its checksum. */
   private long writeSegment(final LSMVectorIndexSegmentFile file, final int count, final long seed) throws Exception {
+    return writeSegment(file, count, seed, false);
+  }
+
+  /** Writes a small segment, under the writer's staging names only when {@code staged}, and returns its checksum. */
+  private long writeSegment(final LSMVectorIndexSegmentFile file, final int count, final long seed, final boolean staged)
+      throws Exception {
     final Random rng = new Random(seed);
     final JVectorIncrementalBuildTest.InMemoryVectorValues values = new JVectorIncrementalBuildTest.InMemoryVectorValues(DIMENSIONS);
     vectors.clear();
@@ -96,7 +112,32 @@ class LSMVectorIndexSegmentFileTest {
       for (int i = 0; i < count; i++)
         builder.addGraphNode(i, vectors.get(i));
       builder.cleanup();
-      return file.write(builder.getGraph(), values, ids(count), DIMENSIONS, SIMILARITY);
+      return staged ?
+          file.writeStaged(builder.getGraph(), values, ids(count), DIMENSIONS, SIMILARITY) :
+          file.write(builder.getGraph(), values, ids(count), DIMENSIONS, SIMILARITY);
+    }
+  }
+
+  /**
+   * Two writers of the same segment number (an index and its schema-reload successor, say): the one that is discarded removes
+   * only its own staged files, never what the other one published under the final names.
+   */
+  @Test
+  void aDiscardedWriterLeavesTheOtherWritersPublishedFilesIntact() throws Exception {
+    final LSMVectorIndexSegmentFile discarded = new LSMVectorIndexSegmentFile(base(), 5);
+    final LSMVectorIndexSegmentFile published = new LSMVectorIndexSegmentFile(base(), 5);
+
+    writeSegment(discarded, 100, 1, true);
+    final long checksum = writeSegment(published, 120, 2, true);
+    published.publishStaged();
+    discarded.discardStaged();
+
+    try (final var listing = Files.list(dir)) {
+      assertThat(listing.map(p -> p.getFileName().toString()).sorted().toList()).containsExactly("idx.5.vecseg", "idx.5.vecsegord");
+    }
+    try (final LSMVectorIndexSegmentFile.Loaded loaded = published.load(DIMENSIONS, SIMILARITY, checksum)) {
+      assertThat(loaded).isNotNull();
+      assertThat(loaded.ordinalToVectorId()).isEqualTo(ids(120));
     }
   }
 
@@ -206,7 +247,7 @@ class LSMVectorIndexSegmentFileTest {
     final LSMVectorIndexSegmentList list = new LSMVectorIndexSegmentList(base());
     final LSMVectorIndexSegmentList.Content content = new LSMVectorIndexSegmentList.Content(5, List.of(
         new LSMVectorIndexSegmentList.Entry(2, 100, 0, 198, 123456789012345L),
-        new LSMVectorIndexSegmentList.Entry(4, 7, 3, 9, -42L)));
+        new LSMVectorIndexSegmentList.Entry(4, 7, 3, 9, -42L)), 12);
     list.write(content);
     assertThat(dir.resolve("idx.vecsegs")).exists();
     assertThat(list.read()).isEqualTo(content);
@@ -223,5 +264,107 @@ class LSMVectorIndexSegmentFileTest {
   void segmentListUnreadableReadsNull() throws Exception {
     Files.writeString(dir.resolve("idx.vecsegs"), "not json");
     assertThat(new LSMVectorIndexSegmentList(base()).read()).isNull();
+  }
+
+  /** A graph file cut short (a torn write, a full disk) is dropped at load rather than read past its end by a search. */
+  @Test
+  void loadRejectsATruncatedGraphFile() throws Exception {
+    final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
+    final long checksum = writeSegment(file, 200, 1);
+    final long length = Files.size(file.graphPath());
+    try (final FileChannel channel = FileChannel.open(file.graphPath(), StandardOpenOption.WRITE)) {
+      channel.truncate(length - 64);
+    }
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum)).as("segment whose graph file lost its tail").isNull();
+  }
+
+  /** A graph file longer than the one the ids file was written for is not the segment's graph either. */
+  @Test
+  void loadRejectsAGraphFileOfAnotherLength() throws Exception {
+    final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
+    final long checksum = writeSegment(file, 200, 1);
+    Files.write(file.graphPath(), new byte[64], StandardOpenOption.APPEND);
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum)).as("segment whose graph file grew").isNull();
+  }
+
+  /**
+   * A graph file that lost a stretch of its body but kept its header and its footer (a partially persisted write): JVector's own
+   * footer check cannot tell, the length recorded in the ids file can.
+   */
+  @Test
+  void loadRejectsAGraphFileMissingPartOfItsBody() throws Exception {
+    final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
+    final long checksum = writeSegment(file, 200, 1);
+    final byte[] bytes = Files.readAllBytes(file.graphPath());
+    final int cut = bytes.length / 2;
+    final byte[] shorter = new byte[bytes.length - 4096];
+    System.arraycopy(bytes, 0, shorter, 0, cut);
+    System.arraycopy(bytes, cut + 4096, shorter, cut, bytes.length - cut - 4096);
+    Files.write(file.graphPath(), shorter);
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum)).as("segment whose graph file lost part of its body").isNull();
+  }
+
+  /**
+   * Both staged files are forced before they are renamed into place: the rename alone makes a name durable whose content may never
+   * have reached the disk.
+   */
+  @Test
+  void stagedFilesAreForcedBeforeTheyArePublished() throws Exception {
+    final Set<String> synced = ConcurrentHashMap.newKeySet();
+    // The unit-test lanes turn fsync off (arcadedb.fileSync), and with it every flush this test counts. Restored to the lane's value,
+    // not reset(): the declared default is on, and every later test of the JVM would then pay an fsync per flush
+    final boolean fileSync = GlobalConfiguration.FILE_SYNC.getValueAsBoolean();
+    GlobalConfiguration.FILE_SYNC.setValue(true);
+    FileUtils.TEST_FILE_SYNC_HOOK = path -> {
+      if (path.toAbsolutePath().startsWith(dir.toAbsolutePath()))
+        synced.add(path.getFileName().toString());
+    };
+    try {
+      writeSegment(new LSMVectorIndexSegmentFile(base(), 4), 100, 1);
+      new LSMVectorIndexSegmentList(base()).write(new LSMVectorIndexSegmentList.Content(5, List.of(), 1));
+    } finally {
+      FileUtils.TEST_FILE_SYNC_HOOK = null;
+      GlobalConfiguration.FILE_SYNC.setValue(fileSync);
+    }
+    assertThat(synced).as("files forced").anyMatch(name -> name.startsWith("idx.4.vecseg.") && name.endsWith(".tmp"))
+        .anyMatch(name -> name.startsWith("idx.4.vecsegord.") && name.endsWith(".tmp")).contains("idx.vecsegs");
+  }
+
+  /** The ids file of a segment names a similarity this JVM does not know: rewriting it fails as an I/O error, not out of bounds. */
+  @Test
+  void writeIdsRefusesAnUnknownSimilarity() throws Exception {
+    final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
+    writeSegment(file, 50, 1);
+    final byte[] bytes = Files.readAllBytes(file.idsPath());
+    ByteBuffer.wrap(bytes).putInt(3 * Integer.BYTES, 99);
+    Files.write(file.idsPath(), bytes);
+    assertThat(catchThrowable(() -> file.writeIds(ids(50)))).as("rewrite of an ids file with an unknown similarity")
+        .isInstanceOf(IOException.class);
+  }
+
+  /**
+   * Two lists of one base written at once (an index and its schema-reload successor) never share a staging file: a leftover under
+   * the old fixed staging name does not stand in the way of a write.
+   */
+  @Test
+  void segmentListWritesThroughAStagingNameOfItsOwn() throws Exception {
+    Files.createDirectory(dir.resolve("idx.vecsegs.tmp"));
+    final LSMVectorIndexSegmentList list = new LSMVectorIndexSegmentList(base());
+    final LSMVectorIndexSegmentList.Content content = new LSMVectorIndexSegmentList.Content(3, List.of(
+        new LSMVectorIndexSegmentList.Entry(2, 10, 0, 18, 7L)), 4);
+    assertThat(catchThrowable(() -> list.write(content))).as("write next to a stray fixed staging name").isNull();
+    assertThat(list.read()).isEqualTo(content);
+  }
+
+  /** A list written by a newer format reads as absent, and the open sweep deletes none of the files it may name. */
+  @Test
+  void segmentListOfAnUnknownVersionReadsAsAbsentAndSweepsNothing() throws Exception {
+    writeSegment(new LSMVectorIndexSegmentFile(base(), 3), 50, 1);
+    Files.writeString(dir.resolve("idx.vecsegs"),
+        "{\"version\":2,\"nextNumber\":4,\"dataFileId\":1,\"segments\":[],\"segmentsV2\":[{\"number\":3}]}");
+    assertThat(new LSMVectorIndexSegmentList(base()).read()).as("list of a newer format").isNull();
+    assertThat(LSMVectorIndexSegments.sweepOrphanFiles(base())).as("files the sweep deleted").isZero();
+    assertThat(dir.resolve("idx.3.vecseg")).exists();
+    assertThat(dir.resolve("idx.3.vecsegord")).exists();
   }
 }

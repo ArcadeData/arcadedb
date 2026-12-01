@@ -29,6 +29,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -38,9 +39,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntPredicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 class LSMVectorIndexSegmentsTest {
   private static final VectorTypeSupport        VTS        = VectorizationProvider.getInstance().getVectorTypeSupport();
@@ -174,6 +177,44 @@ class LSMVectorIndexSegmentsTest {
     assertThat(hits).doesNotContain(500).isNotEmpty();
   }
 
+  /**
+   * A compaction renumbers a segment's ids (issue #13954): dead ones become -1 and the live ones are reissued, ascending. The id array
+   * is no longer binary searchable, so the member read goes through the segment's own lookup and finds each member at its ordinal.
+   */
+  @Test
+  void memberReadsFindRenumberedIdsPastTombstones() throws Exception {
+    final LSMVectorIndexSegments.Segment seg = segment(1, 100, 1);
+    // Ordinals 0, 7 and 500 die; every other id is reissued densely from 0 in ordinal order, as a compaction does
+    final int[] renumbered = new int[PER_SEG];
+    final Map<Integer, VectorFloat<?>> vectorOfNewId = new HashMap<>();
+    for (int ordinal = 0, next = 0; ordinal < PER_SEG; ordinal++)
+      if (ordinal == 0 || ordinal == 7 || ordinal == 500)
+        renumbered[ordinal] = -1;
+      else {
+        vectorOfNewId.put(next, byId.get(100 + ordinal));
+        renumbered[ordinal] = next++;
+      }
+    final LSMVectorIndexSegments.Segment remapped = seg.withIds(
+        new LSMVectorIndexSegmentList.Entry(1, PER_SEG, 0, PER_SEG - 4, 0L), renumbered);
+
+    assertThat(remapped.ordinalOf(-1)).as("a tombstone is no id").isEqualTo(-1);
+    assertThat(remapped.ordinalOf(0)).isEqualTo(1);
+    assertThat(remapped.ordinalOf(6)).isEqualTo(8);
+    assertThat(remapped.ordinalOf(PER_SEG - 4)).isEqualTo(PER_SEG - 1);
+    assertThat(remapped.ordinalOf(PER_SEG - 3)).as("past the live ids").isEqualTo(-1);
+
+    final LSMVectorIndexSegments segments = new LSMVectorIndexSegments();
+    final int[] members = { 0, 6, 498, PER_SEG - 4, PER_SEG + 50 };
+    final VectorFloat<?> query = byId.get(100 + 1);
+    final Map<Integer, Float> scored = new HashMap<>();
+    segments.collectMembers(new LSMVectorIndexSegments.Segment[] { remapped }, query, SIMILARITY, members, members.length,
+        id -> true, id -> false, LSMVectorIndexSegmentsTest::ridOf, (id, rid, score) -> scored.put(id, score));
+    assertThat(scored.keySet()).as("members the segment holds").containsExactlyInAnyOrder(0, 6, 498, PER_SEG - 4);
+    for (final Map.Entry<Integer, Float> e : scored.entrySet())
+      assertThat(e.getValue()).as("score of member %d, read at its own ordinal", e.getKey())
+          .isEqualTo(SIMILARITY.compare(query, vectorOfNewId.get(e.getKey())));
+  }
+
   @Test
   void allowListFiltersByRid() throws Exception {
     final LSMVectorIndexSegments segments = new LSMVectorIndexSegments();
@@ -207,5 +248,158 @@ class LSMVectorIndexSegmentsTest {
     final LSMVectorIndexSegments.Segment seg = segment(1, 0, 1);
     seg.close();
     seg.close();
+  }
+
+  @Test
+  void classifyDropsOnlySegmentsWhoseEveryIdIsCoveredOrDead() throws Exception {
+    final LSMVectorIndexSegments.Segment covered = segment(1, 0, 1);
+    final LSMVectorIndexSegments.Segment partly = segment(2, 10_000, 2);
+    final LSMVectorIndexSegments.Segment untouched = segment(3, 20_000, 3);
+
+    // Ids below 10,500 covered or dead, the rest uncovered and live
+    final LSMVectorIndexSegments.Classified classified = LSMVectorIndexSegments.classify(
+        new LSMVectorIndexSegments.Segment[] { covered, partly, untouched }, id -> id < 10_500);
+
+    assertThat(classified.drop()).containsExactly(covered);
+    assertThat(classified.keep()).containsExactly(partly, untouched);
+  }
+
+  @Test
+  void classifyKeepsEverythingWhenNothingIsCovered() throws Exception {
+    final LSMVectorIndexSegments.Segment[] current = { segment(1, 0, 1) };
+    final LSMVectorIndexSegments.Classified classified = LSMVectorIndexSegments.classify(current, id -> false);
+    assertThat(classified.drop()).isEmpty();
+    assertThat(classified.keep()).containsExactly(current);
+  }
+
+  @Test
+  void mergeVictimsAreTheSmallestSegments() {
+    final LSMVectorIndexSegments.Segment[] current = new LSMVectorIndexSegments.Segment[6];
+    final int[] counts = { 500, 100, 300, 100, 900, 200 };
+    for (int i = 0; i < counts.length; i++)
+      // Only the entry counts here: a stub with no graph, never searched nor closed
+      current[i] = new LSMVectorIndexSegments.Segment(new LSMVectorIndexSegmentList.Entry(i, counts[i], 0, 0, 0L),
+          new LSMVectorIndexSegmentFile.Loaded(null, null, new int[0]));
+
+    // Six segments down to two: five merged into one, the largest left alone
+    final LSMVectorIndexSegments.Segment[] victims = LSMVectorIndexSegments.mergeVictims(current, 2, Long.MAX_VALUE);
+    assertThat(victims).containsExactly(current[1], current[3], current[5], current[2], current[0]);
+    assertThat(LSMVectorIndexSegments.mergeVictims(current, 6, Long.MAX_VALUE)).as("already at the target").isEmpty();
+    assertThat(LSMVectorIndexSegments.mergeVictims(current, 5, Long.MAX_VALUE)).as("at least two are merged").hasSize(2);
+    // The vector bound stops the pick first: 100 + 100 + 200 = 400, and the next (300) would take it past 500
+    assertThat(LSMVectorIndexSegments.mergeVictims(current, 2, 500)).containsExactly(current[1], current[3], current[5]);
+    // Never fewer than two, whatever the bound
+    assertThat(LSMVectorIndexSegments.mergeVictims(current, 2, 1)).containsExactly(current[1], current[3]);
+  }
+
+  /**
+   * Two instances on one base (a schema-reload successor, a reopened database) never get the same segment number, whatever the
+   * {@code .vecsegs} each of them read says: a publish of one could otherwise rename over the files the other published.
+   */
+  @Test
+  void segmentNumbersAreReservedOncePerBaseAcrossInstances() {
+    final String base = dir.resolve("reserved").toString();
+    assertThat(LSMVectorIndexSegments.reserveNumber(base, 0)).isEqualTo(0);
+    // A second instance that read the same stale list
+    assertThat(LSMVectorIndexSegments.reserveNumber(base, 0)).isEqualTo(1);
+    // A list that says more than the counter wins
+    assertThat(LSMVectorIndexSegments.reserveNumber(base, 7)).isEqualTo(7);
+    assertThat(LSMVectorIndexSegments.reserveNumber(base, 3)).isEqualTo(8);
+    assertThat(LSMVectorIndexSegments.nextNumber(base, 0)).as("the counter to persist").isEqualTo(9);
+    assertThat(LSMVectorIndexSegments.reserveNumber(dir.resolve("other").toString(), 0)).as("another base").isEqualTo(0);
+  }
+
+  @Test
+  void theOpenSweepSparesListedFilesAndWritersInFlight() throws Exception {
+    final String base = dir.resolve("swept").toString();
+    final int listed = LSMVectorIndexSegments.reserveNumber(base, 0);
+    final int inFlight = LSMVectorIndexSegments.reserveNumber(base, 0);
+    final int orphan = LSMVectorIndexSegments.reserveNumber(base, 0);
+    LSMVectorIndexSegments.releaseNumber(base, listed);
+    LSMVectorIndexSegments.releaseNumber(base, orphan);
+    new LSMVectorIndexSegmentList(base).write(new LSMVectorIndexSegmentList.Content(3,
+        List.of(new LSMVectorIndexSegmentList.Entry(listed, 1, 0, 0, 0L)), 7));
+
+    final List<Path> kept = new ArrayList<>();
+    final List<Path> deleted = new ArrayList<>();
+    for (final int number : new int[] { listed, inFlight, orphan })
+      for (final String ext : new String[] { LSMVectorIndexSegmentFile.GRAPH_EXT, LSMVectorIndexSegmentFile.IDS_EXT }) {
+        final Path finalName = Path.of(base + "." + number + "." + ext);
+        final Path staged = Path.of(base + "." + number + "." + ext + ".77-1.tmp");
+        Files.write(finalName, new byte[] { 1 });
+        Files.write(staged, new byte[] { 1 });
+        if (number == inFlight) {
+          kept.add(finalName);
+          kept.add(staged);
+        } else if (number == listed) {
+          kept.add(finalName);
+          deleted.add(staged);
+        } else {
+          deleted.add(finalName);
+          deleted.add(staged);
+        }
+      }
+    // Not segment files of this base
+    final Path otherBase = Path.of(base + "x." + orphan + "." + LSMVectorIndexSegmentFile.GRAPH_EXT);
+    final Path notASegment = Path.of(base + "." + orphan + "." + LSMVectorIndexSegmentFile.GRAPH_EXT + "x");
+    Files.write(otherBase, new byte[] { 1 });
+    Files.write(notASegment, new byte[] { 1 });
+    kept.add(otherBase);
+    kept.add(notASegment);
+
+    assertThat(LSMVectorIndexSegments.sweepOrphanFiles(base)).as("files swept").isEqualTo(deleted.size());
+    for (final Path path : kept)
+      assertThat(path).as("kept").exists();
+    for (final Path path : deleted)
+      assertThat(path).as("swept").doesNotExist();
+
+    // Once its writer ended without listing it, the in-flight number's files are orphans too
+    LSMVectorIndexSegments.releaseNumber(base, inFlight);
+    assertThat(LSMVectorIndexSegments.sweepOrphanFiles(base)).isEqualTo(4);
+    assertThat(LSMVectorIndexSegments.isNumberInFlight(base, inFlight)).isFalse();
+  }
+
+  @Test
+  void anUnreadableListStopsTheSweep() throws Exception {
+    final String base = dir.resolve("unreadable").toString();
+    Files.writeString(Path.of(base + "." + LSMVectorIndexSegmentList.FILE_EXT), "{ not json");
+    final Path segment = Path.of(base + ".0." + LSMVectorIndexSegmentFile.GRAPH_EXT);
+    Files.write(segment, new byte[] { 1 });
+    assertThat(LSMVectorIndexSegments.sweepOrphanFiles(base)).isZero();
+    assertThat(segment).exists();
+  }
+
+  @Test
+  void segmentNumbersAreParsedFromFinalAndStagedNamesOnly() {
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("12.vecseg")).isEqualTo(12);
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("12.vecsegord")).isEqualTo(12);
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("3.vecseg.123-4.tmp")).isEqualTo(3);
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("3.vecsegord.123-4.tmp")).isEqualTo(3);
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("vecsegs")).isEqualTo(-1);
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("vecsegs.tmp")).isEqualTo(-1);
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("3.vecsegx")).isEqualTo(-1);
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("3.vecseg.tmp")).isEqualTo(-1);
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("3a.vecseg")).isEqualTo(-1);
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("1234567890.vecseg")).isEqualTo(-1);
+    assertThat(LSMVectorIndexSegments.segmentNumberOf("vecgraphfp")).isEqualTo(-1);
+  }
+
+  /**
+   * The executor of the build pool fails to start a worker for a reason other than a rejection (no native thread left): the
+   * submission fails to the submitter and the admission it took is given back, so the pool does not lose its thread for good.
+   */
+  @Test
+  void aSubmissionThatFailsGivesItsAdmissionBackAndEnds() {
+    final LSMVectorIndexSegments.BuildPool pool = new LSMVectorIndexSegments.BuildPool(1, r -> {
+      throw new OutOfMemoryError("unable to create native thread");
+    });
+    final AtomicInteger ran = new AtomicInteger();
+    final AtomicInteger ended = new AtomicInteger();
+    final Throwable failure = catchThrowable(() -> pool.trySubmit(ran::incrementAndGet, ended::incrementAndGet));
+
+    assertThat(failure).as("the submission's failure reaches the submitter").isInstanceOf(OutOfMemoryError.class);
+    assertThat(ran.get()).as("task runs").isZero();
+    assertThat(ended.get()).as("worker end callbacks run").isZero();
+    assertThat(pool.getPoolStats().queueCapacityRemaining()).as("admissions available after the failure").isEqualTo(1);
   }
 }

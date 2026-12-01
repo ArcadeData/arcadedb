@@ -22,9 +22,11 @@ import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.FileUtils;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -33,10 +35,14 @@ import java.util.logging.Level;
 
 /**
  * The {@code .vecsegs} file of an LSM vector index: which delta segments exist, plus the counter that numbers the next
- * one. A plain JSON file written through a temporary name and renamed into place, node-local like the segments it lists.
+ * one. A plain JSON file written through a temporary name of its own writer, forced and renamed into place (see
+ * {@link FileUtils#atomicWriteFile}), node-local like the segments it lists.
  */
 public class LSMVectorIndexSegmentList {
   public static final String FILE_EXT = "vecsegs";
+
+  /** The format this class writes, and the only one it reads: a list of another version reads as absent. */
+  static final int VERSION = 1;
 
   /**
    * @param number   the segment number
@@ -48,7 +54,14 @@ public class LSMVectorIndexSegmentList {
   public record Entry(int number, int count, int minId, int maxId, long checksum) {
   }
 
-  public record Content(int nextNumber, List<Entry> entries) {
+  /**
+   * @param nextNumber the next segment number to hand out
+   * @param entries    the segments, in publish order
+   * @param dataFileId the file id of the index data file whose vector ids the segments hold (issue #13954): a compaction renumbers
+   *                   the ids into a new data file, so a list stamped with another file id names ids that file does not, and is
+   *                   discarded whole at open. -1 when unknown, which matches no data file
+   */
+  public record Content(int nextNumber, List<Entry> entries, int dataFileId) {
   }
 
   private final Path path;
@@ -61,19 +74,28 @@ public class LSMVectorIndexSegmentList {
     return path;
   }
 
-  /** @return the list, or {@code null} when absent or unreadable */
+  /**
+   * @return the list, or {@code null} when absent, unreadable, or of a format version this one does not know (a newer release wrote
+   * it): the caller then serves no segment, and the open sweep, which finds a list file it could not read, deletes nothing
+   */
   public Content read() {
     if (!Files.exists(path))
       return null;
     try {
       final JSONObject json = new JSONObject(Files.readString(path, StandardCharsets.UTF_8));
+      final int version = json.getInt("version", -1);
+      if (version != VERSION) {
+        LogManager.instance().log(this, Level.WARNING, "Vector segment list '%s' has the unknown format version %d: ignoring it", path,
+            version);
+        return null;
+      }
       final JSONArray array = json.getJSONArray("segments");
       final List<Entry> entries = new ArrayList<>(array.length());
       for (int i = 0; i < array.length(); i++) {
         final JSONObject e = array.getJSONObject(i);
         entries.add(new Entry(e.getInt("number"), e.getInt("count"), e.getInt("minId"), e.getInt("maxId"), e.getLong("checksum")));
       }
-      return new Content(json.getInt("nextNumber"), entries);
+      return new Content(json.getInt("nextNumber"), entries, json.getInt("dataFileId", -1));
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Could not read the vector segment list '%s': %s", path, e.getMessage());
       return null;
@@ -85,29 +107,28 @@ public class LSMVectorIndexSegmentList {
     for (final Entry e : content.entries())
       array.put(new JSONObject().put("number", e.number()).put("count", e.count()).put("minId", e.minId())
           .put("maxId", e.maxId()).put("checksum", e.checksum()));
-    final JSONObject json = new JSONObject().put("version", 1).put("nextNumber", content.nextNumber()).put("segments", array);
+    final JSONObject json = new JSONObject().put("version", VERSION).put("nextNumber", content.nextNumber())
+        .put("dataFileId", content.dataFileId()).put("segments", array);
 
-    final Path tmp = path.resolveSibling(path.getFileName() + ".tmp");
     try {
-      final Path parent = path.getParent();
-      if (parent != null)
-        Files.createDirectories(parent);
-      Files.writeString(tmp, json.toString(), StandardCharsets.UTF_8);
-      LSMVectorIndexSegmentFile.moveIntoPlace(tmp, path);
+      // A staging name unique to this write, forced before the rename and the directory after it: two instances of one index (a
+      // schema-reload successor and its predecessor) never write through the same staging file
+      FileUtils.atomicWriteFile(path.toFile(), json.toString());
     } catch (final IOException e) {
-      try {
-        Files.deleteIfExists(tmp);
-      } catch (final IOException ignored) {
-        // NOTHING ELSE TO DO
-      }
       throw new ArcadeDBException("Could not write the vector segment list '" + path + "'", e);
     }
   }
 
+  /** Removes the list, and the staging files a crash in the middle of a write left behind. */
   public void delete() {
     try {
       Files.deleteIfExists(path);
-      Files.deleteIfExists(path.resolveSibling(path.getFileName() + ".tmp"));
+      final Path parent = path.getParent();
+      if (parent != null && Files.isDirectory(parent))
+        try (final DirectoryStream<Path> leftovers = Files.newDirectoryStream(parent, path.getFileName() + ".*.tmp")) {
+          for (final Path leftover : leftovers)
+            Files.deleteIfExists(leftover);
+        }
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING, "Could not remove the vector segment list '%s': %s", path, e.getMessage());
     }

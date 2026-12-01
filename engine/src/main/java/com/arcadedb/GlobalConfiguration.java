@@ -1647,9 +1647,11 @@ public enum GlobalConfiguration {
 
   VECTOR_INDEX_MAX_SEGMENTS("arcadedb.vectorIndex.maxSegments", SCOPE.DATABASE,
       """
-      Maximum number of delta segments an LSM vector index keeps before they are merged away by a full graph \
-      rebuild. Every segment is searched on every query, so this bounds the per-query fan-out: a lower value favors \
-      query latency, a higher one favors ingest throughput (issue #13954).""",
+      Maximum number of delta segments an LSM vector index keeps. Past it, the smallest segments are merged into one \
+      on the segment build pool until half as many are left (a cost proportional to the merged segments, not to the \
+      index); a full graph rebuild drops every segment its new graph covers. Every segment is searched on every query, \
+      so this bounds the per-query fan-out: a lower value favors query latency, a higher one favors ingest throughput \
+      (issue #13954).""",
       Integer.class, 8),
 
   VECTOR_INDEX_SEGMENT_BUILD_THREADS("arcadedb.vectorIndex.segmentBuildThreads", SCOPE.JVM,

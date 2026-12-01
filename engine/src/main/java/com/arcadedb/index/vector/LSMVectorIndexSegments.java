@@ -18,20 +18,52 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.RID;
+import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.utility.DedicatedThreadPool.PoolStats;
+import io.github.jbellis.jvector.graph.GraphIndexBuilder;
 import io.github.jbellis.jvector.graph.GraphSearcher;
+import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.SearchResult;
 import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
+import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.io.IOException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinWorkerThread;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
+import java.util.logging.Level;
 
 /**
  * The published set of delta segments of an LSM vector index and the search over them.
@@ -39,9 +71,429 @@ import java.util.function.IntPredicate;
  * The set is an immutable array replaced wholesale (under the index write lock, by the caller). A reader takes a
  * {@link #snapshot()} and searches it; replacing the array never closes anything, so a snapshot taken before a
  * {@link #publish} stays searchable. Closing a replaced segment is up to the caller, after the publish.
+ * <p>
+ * A schema reload leaves a window in which two instances of one index share a base: the predecessor can still publish a cut or a
+ * merge between the moment its successor loaded the segment list and its own {@code onSuperseded()}. No vector is lost then (the
+ * successor's gap rebuild puts back into its buffer whatever its loaded segments do not hold, and segment numbers are unique in the
+ * JVM, so no file is overwritten). Such a segment is listed, not orphaned: the predecessor's publish rewrote {@code .vecsegs}
+ * naming it, so the next open loads it, unless a later rewrite of the list by the successor (which names only the segments it
+ * publishes) left it out, in which case that open sweeps its files.
  */
-final class LSMVectorIndexSegments {
-  private static final Segment[] NONE = new Segment[0];
+public final class LSMVectorIndexSegments {
+  private static final Segment[]         NONE = new Segment[0];
+  private static final VectorTypeSupport VTS  = VectorizationProvider.getInstance().getVectorTypeSupport();
+
+  /** The JVM-wide pool every vector index cuts its delta segments on. */
+  public static final BuildPool BUILD_POOL = new BuildPool(
+      Math.max(1, GlobalConfiguration.VECTOR_INDEX_SEGMENT_BUILD_THREADS.getValueAsInteger()));
+
+  /**
+   * The dedicated pool that builds delta segments (issue #13954), shared by all the vector indexes of the JVM and sized by
+   * {@code arcadedb.vectorIndex.segmentBuildThreads}. Daemon threads named {@code ArcadeDB-VectorSegmentBuild-N}.
+   * <p>
+   * <b>Deviation from the {@code DedicatedThreadPool} checklist, argued:</b> no task waits for a thread (at most one task per
+   * thread is admitted, by a semaphore) and a refused task is neither queued nor run on the submitter. The submitter is a writer that has just committed (or a replication apply), and a
+   * segment build there would put seconds of graph construction on a commit thread, which caller-runs would do. A queue would
+   * only hold a cut of a buffer that the next write asks for again anyway, so a refusal is counted as a skipped cut and the next
+   * write of that index retries; meanwhile the buffer grows past the segment size and the delta scan budget is the backstop.
+   * {@link #getRejectedCount()} is the saturation signal ({@code pool=vector_segment_build}, {@code tasks.rejected}).
+   * <p>
+   * Admission is a semaphore rather than a {@code SynchronousQueue}: a worker finishing a task is not yet back polling the queue,
+   * so a task submitted right after the previous one ended would be refused by a pool with a free thread. The permit is released
+   * before the submitter's {@code afterRelease} callback runs, which is where an index clears its "cut in flight" flag, so the
+   * next cut of the same index always finds the permit its previous cut held.
+   * <p>
+   * The JVector builder needs fork-join executors for its SIMD and cleanup work. They are a fork-join pool of the same size that
+   * this pool owns, never {@code ForkJoinPool.commonPool()}.
+   */
+  public static final class BuildPool {
+    private final ThreadPoolExecutor executor;
+    private final Semaphore          admitted;
+    private final ForkJoinPool       forkJoin;
+    private final AtomicLong         rejected = new AtomicLong();
+
+    BuildPool(final int threads) {
+      this(threads, workerFactory());
+    }
+
+    /** @param workers the factory of the pool's worker threads, a test's own to make thread creation fail */
+    BuildPool(final int threads, final ThreadFactory workers) {
+      this.admitted = new Semaphore(threads);
+      // The queue only ever holds a task admitted while its worker is still returning from the previous one: the semaphore bounds
+      // the tasks in the pool to the thread count
+      this.executor = new ThreadPoolExecutor(threads, threads, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), workers,
+          new ThreadPoolExecutor.AbortPolicy());
+      this.executor.allowCoreThreadTimeOut(true);
+
+      final AtomicInteger forkSeq = new AtomicInteger();
+      this.forkJoin = new ForkJoinPool(threads, pool -> {
+        final ForkJoinWorkerThread t = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool);
+        t.setName("ArcadeDB-VectorSegmentBuild-FJ-" + forkSeq.incrementAndGet());
+        t.setDaemon(true);
+        return t;
+      }, null, false);
+    }
+
+    /**
+     * @param afterRelease run on the worker once the task ended and its admission was given back; never run when the task was
+     *                     not taken, nor when the submission failed
+     *
+     * @return whether the task was taken; {@code false} when every thread is taken, counted as a rejection
+     *
+     * @throws Error or RuntimeException when the submission itself fails (the executor could not start a worker): the admission is
+     *               given back first, and the submitter ends what it began
+     */
+    boolean trySubmit(final Runnable task, final Runnable afterRelease) {
+      if (!admitted.tryAcquire()) {
+        rejected.incrementAndGet();
+        return false;
+      }
+      try {
+        executor.execute(() -> {
+          try {
+            task.run();
+          } finally {
+            admitted.release();
+            afterRelease.run();
+          }
+        });
+        return true;
+      } catch (final RejectedExecutionException e) {
+        admitted.release();
+        rejected.incrementAndGet();
+        return false;
+      } catch (final Throwable e) {
+        // Anything else (no native thread left for a worker): the task never runs, so its admission is given back here, or the pool
+        // would lose a thread for good
+        admitted.release();
+        throw e;
+      }
+    }
+
+    private static ThreadFactory workerFactory() {
+      final AtomicInteger workerSeq = new AtomicInteger();
+      return r -> {
+        final Thread t = new Thread(r, "ArcadeDB-VectorSegmentBuild-" + workerSeq.incrementAndGet());
+        t.setDaemon(true);
+        return t;
+      };
+    }
+
+    ForkJoinPool forkJoin() {
+      return forkJoin;
+    }
+
+    public PoolStats getPoolStats() {
+      return new PoolStats(executor.getPoolSize(), executor.getActiveCount(), executor.getQueue().size(), admitted.availablePermits(),
+          executor.getCompletedTaskCount(), 0L, 0L);
+    }
+
+    /** Cuts refused because every thread was busy, which nothing ran in their place. */
+    public long getRejectedCount() {
+      return rejected.get();
+    }
+  }
+
+  /**
+   * Builds the graph of one segment over {@code vectors} (ordinal i = {@code vectors.get(i)}) with the graph parameters of the
+   * index, single pass on the calling thread, and writes it with its ids under the file's staging names (see
+   * {@link LSMVectorIndexSegmentFile#writeStaged}): nothing is visible under the final names until the caller publishes it.
+   *
+   * @param cancelled polled between insertions: a build of an index that is closing stops early
+   *
+   * @return the checksum of the ids file, or {@code null} when the build was cancelled (nothing written)
+   */
+  static Long buildAndWrite(final LSMVectorIndexSegmentFile file, final List<VectorFloat<?>> vectors, final int[] ids,
+      final int dimensions, final VectorSimilarityFunction similarity, final int maxConnections, final int beamWidth,
+      final float neighborOverflow, final float alpha, final boolean addHierarchy, final BooleanSupplier cancelled)
+      throws IOException {
+    final ListRandomAccessVectorValues values = new ListRandomAccessVectorValues(vectors, dimensions);
+    final ForkJoinPool pool = BUILD_POOL.forkJoin();
+    try (final GraphIndexBuilder builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(values, similarity),
+        dimensions, maxConnections, beamWidth, neighborOverflow, alpha, addHierarchy, true, pool, pool)) {
+      for (int i = 0; i < vectors.size(); i++) {
+        if ((i & 255) == 0 && cancelled.getAsBoolean())
+          return null;
+        builder.addGraphNode(i, vectors.get(i));
+      }
+      if (cancelled.getAsBoolean())
+        return null;
+      builder.cleanup();
+      return file.writeStaged(builder.getGraph(), values, ids, dimensions, similarity);
+    }
+  }
+
+  /**
+   * The next segment number of each index base, for the whole JVM (issue #13954). Two instances of one index can be alive on the
+   * same base at once (a schema-reload successor and the instance it replaces, a closed instance whose cut outlived the close and
+   * the reopened one), each with the {@code .vecsegs} it read. A segment's files are renamed into place with REPLACE_EXISTING, so
+   * two of them handing out the same number could overwrite each other's published files; reserving every number here means no
+   * two writers of the JVM ever share one, and a segment's final names belong to it alone (which is also what lets a merge or a
+   * rebuild delete them by number). Seeded from the list each reserver read, the larger of the two winning, so a number persisted
+   * by an earlier run is never handed out again. One small entry per base the JVM ever cut a segment of.
+   */
+  private static final ConcurrentHashMap<String, AtomicInteger> NEXT_NUMBER = new ConcurrentHashMap<>();
+
+  /**
+   * Reserves a segment number of {@code base}, never handed out before in this JVM and not below {@code listedNext} (the
+   * {@code nextNumber} of the {@code .vecsegs} the caller read).
+   */
+  static int reserveNumber(final String base, final int listedNext) {
+    final AtomicInteger counter = NEXT_NUMBER.computeIfAbsent(base, k -> new AtomicInteger());
+    final Set<Integer> inFlight = IN_FLIGHT.computeIfAbsent(base, k -> ConcurrentHashMap.newKeySet());
+    while (true) {
+      final int current = counter.get();
+      final int number = Math.max(current, listedNext);
+      if (counter.compareAndSet(current, number + 1)) {
+        // Before the caller writes a byte under it: the open sweep of a sibling instance never deletes the files of a number in flight
+        inFlight.add(number);
+        return number;
+      }
+    }
+  }
+
+  /**
+   * The numbers of each base reserved by a writer that has not ended yet (issue #13954): its files may be on disk under staged or
+   * final names without being listed. Added by {@link #reserveNumber}, removed by {@link #releaseNumber} once the writer listed its
+   * segment or removed its files.
+   */
+  private static final ConcurrentHashMap<String, Set<Integer>> IN_FLIGHT = new ConcurrentHashMap<>();
+
+  /** The writer of {@code number} ended: its segment is listed, or its files are gone. */
+  static void releaseNumber(final String base, final int number) {
+    final Set<Integer> inFlight = IN_FLIGHT.get(base);
+    if (inFlight != null)
+      inFlight.remove(number);
+  }
+
+  /**
+   * Marks {@code number} of {@code base}, a number already listed, as in flight while its files are rewritten (a compaction's
+   * {@code writeIds} stages a file under it, a re-key moves its files to the base): the open sweep of a sibling instance leaves them.
+   *
+   * @return whether this call marked it, i.e. whether the caller has to {@link #releaseNumber} it
+   */
+  static boolean holdNumber(final String base, final int number) {
+    return IN_FLIGHT.computeIfAbsent(base, k -> ConcurrentHashMap.newKeySet()).add(number);
+  }
+
+  /** Raises the next number of {@code base} to at least {@code next}: a base the segments of another one move to never reuses theirs. */
+  static void seedNumber(final String base, final int next) {
+    NEXT_NUMBER.computeIfAbsent(base, k -> new AtomicInteger()).accumulateAndGet(next, Math::max);
+  }
+
+  /** Whether a writer of this JVM still holds {@code number} of {@code base}. */
+  static boolean isNumberInFlight(final String base, final int number) {
+    final Set<Integer> inFlight = IN_FLIGHT.get(base);
+    return inFlight != null && inFlight.contains(number);
+  }
+
+  /**
+   * Deletes the segment files of {@code base} that no list names and no writer of this JVM holds (issue #13954): the final names
+   * ({@code <base>.<n>.vecseg}, {@code <base>.<n>.vecsegord}) of a number the list on disk does not name, and the staged names
+   * ({@code <base>.<n>.vecseg.<writer>.tmp}, {@code <base>.<n>.vecsegord.<writer>.tmp}) of any number, left by a crash between
+   * a write and its publish. A listed file is never deleted.
+   * <p>
+   * The order is what keeps a live writer's files safe: the directory is listed first, so a file in it belongs to a number reserved
+   * before; the writers in flight are asked next, so one still running is skipped; the list is read last, so a writer that ended
+   * since had its segment listed already (or removed its files itself).
+   *
+   * @return the files deleted
+   */
+  static int sweepOrphanFiles(final String base) {
+    final Path basePath = Path.of(base);
+    final Path directory = basePath.getParent();
+    if (directory == null || !Files.isDirectory(directory))
+      return 0;
+    final String prefix = basePath.getFileName().toString() + ".";
+
+    final List<Path> candidates = new ArrayList<>();
+    final List<Integer> candidateNumbers = new ArrayList<>();
+    try (final DirectoryStream<Path> files = Files.newDirectoryStream(directory,
+        file -> file.getFileName().toString().startsWith(prefix))) {
+      for (final Path file : files) {
+        final int number = segmentNumberOf(file.getFileName().toString().substring(prefix.length()));
+        if (number >= 0) {
+          candidates.add(file);
+          candidateNumbers.add(number);
+        }
+      }
+    } catch (final IOException | RuntimeException e) {
+      LogManager.instance().log(LSMVectorIndexSegments.class, Level.WARNING, "Could not list the segment files of '%s': %s", base,
+          e.getMessage());
+      return 0;
+    }
+    if (candidates.isEmpty())
+      return 0;
+
+    final Set<Integer> inFlight = IN_FLIGHT.get(base);
+    final Set<Integer> inFlightNow = inFlight != null ? Set.copyOf(inFlight) : Set.of();
+    final LSMVectorIndexSegmentList list = new LSMVectorIndexSegmentList(base);
+    final LSMVectorIndexSegmentList.Content listed = list.read();
+    // A list on disk that cannot be read names nothing this sweep can trust: leave everything for an open that can read it
+    if (listed == null && Files.exists(list.getFilePath()))
+      return 0;
+    final Set<Integer> listedNumbers = new HashSet<>();
+    if (listed != null)
+      for (final LSMVectorIndexSegmentList.Entry entry : listed.entries())
+        listedNumbers.add(entry.number());
+
+    int deleted = 0;
+    for (int i = 0; i < candidates.size(); i++) {
+      final Path file = candidates.get(i);
+      final int number = candidateNumbers.get(i);
+      if (inFlightNow.contains(number))
+        continue;
+      final boolean staged = file.getFileName().toString().endsWith(".tmp");
+      if (!staged && listedNumbers.contains(number))
+        continue;
+      try {
+        if (Files.deleteIfExists(file))
+          deleted++;
+      } catch (final IOException e) {
+        LogManager.instance().log(LSMVectorIndexSegments.class, Level.WARNING, "Could not remove the orphan segment file '%s': %s",
+            file, e.getMessage());
+      }
+    }
+    return deleted;
+  }
+
+  /**
+   * The segment number of a file name past {@code <base>.}: {@code <n>.vecseg}, {@code <n>.vecsegord}, or either followed by
+   * {@code .<writer>.tmp}; -1 for anything else.
+   */
+  static int segmentNumberOf(final String rest) {
+    final int dot = rest.indexOf('.');
+    if (dot < 1 || dot > 9)
+      return -1;
+    int number = 0;
+    for (int i = 0; i < dot; i++) {
+      final char c = rest.charAt(i);
+      if (c < '0' || c > '9')
+        return -1;
+      number = number * 10 + (c - '0');
+    }
+    final String kind = rest.substring(dot + 1);
+    for (final String ext : new String[] { LSMVectorIndexSegmentFile.GRAPH_EXT, LSMVectorIndexSegmentFile.IDS_EXT }) {
+      if (kind.equals(ext))
+        return number;
+      if (kind.startsWith(ext + ".") && kind.endsWith(".tmp") && kind.length() > ext.length() + ".tmp".length() + 1)
+        return number;
+    }
+    return -1;
+  }
+
+  /** Forgets the numbers of {@code base}, whose index was dropped: its segment files and list are gone with it. */
+  static void forgetNumbers(final String base) {
+    NEXT_NUMBER.remove(base);
+    final Set<Integer> inFlight = IN_FLIGHT.get(base);
+    if (inFlight != null && inFlight.isEmpty())
+      IN_FLIGHT.remove(base, inFlight);
+  }
+
+  /** The {@code nextNumber} to persist in the {@code .vecsegs} of {@code base}: past every number reserved and every one listed. */
+  static int nextNumber(final String base, final int listedNext) {
+    final AtomicInteger counter = NEXT_NUMBER.get(base);
+    return Math.max(listedNext, counter != null ? counter.get() : 0);
+  }
+
+  /**
+   * The segments a full rebuild keeps and the ones it drops: a segment is dropped when every id it holds is covered or dead, i.e. a
+   * tombstone (negative id) or an id {@code coveredOrDead} accepts. The caller's predicate says "present in the new main graph's
+   * ordinal map, or no longer live"; a segment holding one live id the new main graph lacks (a vector the build missed, one cut
+   * while it ran) stays, and its searches skip the covered ids as they already do. Nothing is closed here.
+   */
+  static Classified classify(final Segment[] current, final IntPredicate coveredOrDead) {
+    int dropped = 0;
+    final boolean[] drop = new boolean[current.length];
+    for (int s = 0; s < current.length; s++) {
+      boolean everyIdGone = true;
+      for (final int id : current[s].loaded.ordinalToVectorId())
+        if (id >= 0 && !coveredOrDead.test(id)) {
+          everyIdGone = false;
+          break;
+        }
+      if (everyIdGone) {
+        drop[s] = true;
+        dropped++;
+      }
+    }
+    if (dropped == 0)
+      return new Classified(current, NONE);
+    final Segment[] keep = new Segment[current.length - dropped];
+    final Segment[] gone = new Segment[dropped];
+    int k = 0;
+    int g = 0;
+    for (int s = 0; s < current.length; s++)
+      if (drop[s])
+        gone[g++] = current[s];
+      else
+        keep[k++] = current[s];
+    return new Classified(keep, gone);
+  }
+
+  /** What {@link #classify} decided: the segments to keep published, in their order, and the ones to drop. */
+  record Classified(Segment[] keep, Segment[] drop) {
+  }
+
+  /**
+   * The segments a merge replaces with one: the smallest by vector count (the oldest first among equals), taken until merging them
+   * leaves {@code target} segments or one more would take their vectors past {@code maxVectors}, whichever comes first, and always
+   * at least two. The bound keeps one merge's cost (and its transient heap) to a few segments' worth, whatever the backlog; the
+   * cut task merges again while the count is still past the bound. Empty when there are no more than {@code target}.
+   */
+  static Segment[] mergeVictims(final Segment[] current, final int target, final long maxVectors) {
+    final int goal = Math.max(1, target);
+    if (current.length <= goal)
+      return NONE;
+    final Segment[] bySize = current.clone();
+    Arrays.sort(bySize, Comparator.comparingInt((Segment s) -> s.entry.count()).thenComparingInt(s -> s.entry.number()));
+    final int wanted = current.length - goal + 1;
+    int taken = 0;
+    long vectors = 0;
+    while (taken < wanted) {
+      final long withNext = vectors + bySize[taken].entry.count();
+      if (taken >= 2 && withNext > maxVectors)
+        break;
+      vectors = withNext;
+      taken++;
+    }
+    return Arrays.copyOf(bySize, taken);
+  }
+
+  /**
+   * Reads the vectors of the ordinals {@code [fromOrdinal, toOrdinal)} of {@code segment} whose id is not a tombstone and that
+   * {@code keep} accepts, appending the ids to {@code ids} from {@code at} and a copy of each vector to {@code vectors}. <b>The
+   * caller holds the index read lock</b>: a segment is closed only under the write lock.
+   *
+   * @return the new fill of {@code ids}
+   */
+  static int readVectors(final Segment segment, final int fromOrdinal, final int toOrdinal, final IntPredicate keep, final int[] ids,
+      final int at, final List<VectorFloat<?>> vectors) {
+    final int[] own = segment.loaded.ordinalToVectorId();
+    final OnDiskGraphIndex graph = segment.loaded.graph();
+    int fill = at;
+    final GraphSearcher searcher = segment.pool.borrow(graph, EPOCH);
+    boolean read = false;
+    try {
+      final OnDiskGraphIndex.View view = (OnDiskGraphIndex.View) searcher.getView();
+      for (int ordinal = Math.max(0, fromOrdinal); ordinal < Math.min(own.length, toOrdinal); ordinal++) {
+        final int id = own[ordinal];
+        if (id < 0 || !keep.test(id))
+          continue;
+        final VectorFloat<?> vector = VTS.createFloatVector(graph.getDimension());
+        view.getVectorInto(ordinal, vector, 0);
+        ids[fill++] = id;
+        vectors.add(vector);
+      }
+      read = true;
+    } finally {
+      if (read)
+        segment.pool.release(searcher, graph, EPOCH);
+      else
+        segment.pool.discard(searcher);
+    }
+    return fill;
+  }
 
   /** Searchers kept idle per segment. */
   private static final int POOL_SIZE = 4;
@@ -55,12 +507,72 @@ final class LSMVectorIndexSegments {
   static final class Segment implements AutoCloseable {
     final LSMVectorIndexSegmentList.Entry      entry;
     final LSMVectorIndexSegmentFile.Loaded     loaded;
-    final GraphSearcherPool                    pool = new GraphSearcherPool(POOL_SIZE);
-    private final AtomicBoolean                closed = new AtomicBoolean();
+    final GraphSearcherPool                    pool;
+    private final AtomicBoolean                closed;
+    // The reverse lookup when the id array cannot be binary searched itself (a compaction left tombstones in it): its live ids,
+    // ascending, and the ordinal of each. Both null when the id array is strictly ascending
+    private final int[]                        liveIds;
+    private final int[]                        liveOrdinals;
 
     Segment(final LSMVectorIndexSegmentList.Entry entry, final LSMVectorIndexSegmentFile.Loaded loaded) {
+      this(entry, loaded, new GraphSearcherPool(POOL_SIZE), new AtomicBoolean());
+    }
+
+    private Segment(final LSMVectorIndexSegmentList.Entry entry, final LSMVectorIndexSegmentFile.Loaded loaded,
+        final GraphSearcherPool pool, final AtomicBoolean closed) {
       this.entry = entry;
       this.loaded = loaded;
+      this.pool = pool;
+      this.closed = closed;
+      final int[] ids = loaded.ordinalToVectorId();
+      boolean ascending = true;
+      for (int i = 0; i < ids.length && ascending; i++)
+        ascending = ids[i] >= 0 && (i == 0 || ids[i] > ids[i - 1]);
+      if (ascending) {
+        this.liveIds = null;
+        this.liveOrdinals = null;
+      } else {
+        // (id << 32) | ordinal, sorted: the live ids ascending whatever the order of the map, without boxing
+        int live = 0;
+        for (final int id : ids)
+          if (id >= 0)
+            live++;
+        final long[] keys = new long[live];
+        for (int ordinal = 0, i = 0; ordinal < ids.length; ordinal++)
+          if (ids[ordinal] >= 0)
+            keys[i++] = ((long) ids[ordinal] << 32) | ordinal;
+        Arrays.sort(keys);
+        this.liveIds = new int[live];
+        this.liveOrdinals = new int[live];
+        for (int i = 0; i < live; i++) {
+          liveIds[i] = (int) (keys[i] >>> 32);
+          liveOrdinals[i] = (int) keys[i];
+        }
+      }
+    }
+
+    /**
+     * The same segment naming its ordinals by {@code ordinalToVectorId} (a compaction renumbered the ids, issue #13954): the graph,
+     * its file handle and the searcher pool are shared, as is the closed flag, so closing either closes the graph once. The segment
+     * this one replaces is no longer published and is never closed on its own.
+     */
+    Segment withIds(final LSMVectorIndexSegmentList.Entry entry, final int[] ordinalToVectorId) {
+      return new Segment(entry, loaded.withIds(ordinalToVectorId), pool, closed);
+    }
+
+    /** The ordinal holding {@code vectorId}, or -1 when the segment does not hold it (a tombstone never matches). */
+    int ordinalOf(final int vectorId) {
+      if (vectorId < 0)
+        return -1;
+      if (liveIds != null) {
+        final int position = Arrays.binarySearch(liveIds, vectorId);
+        return position < 0 ? -1 : liveOrdinals[position];
+      }
+      final int[] ids = loaded.ordinalToVectorId();
+      if (ids.length == 0 || vectorId < ids[0] || vectorId > ids[ids.length - 1])
+        return -1;
+      final int ordinal = Arrays.binarySearch(ids, vectorId);
+      return ordinal < 0 ? -1 : ordinal;
     }
 
     @Override
@@ -127,6 +639,10 @@ final class LSMVectorIndexSegments {
         final SearchResult result = searcher.search(scores, k, Math.max(k, efSearch), 0.0f, 0.0f, accept);
         searched = true;
         for (final SearchResult.NodeScore hit : result.getNodes()) {
+          // Checked again: the filter is the contract here, not an assumption about which nodes the walk can return (an entry
+          // node, a result evicted earlier and handed back by a later pass)
+          if (!accept.get(hit.node))
+            continue;
           final int id = ids[hit.node];
           out.accept(id, ridOfVectorId.apply(id), hit.score);
         }
@@ -135,6 +651,290 @@ final class LSMVectorIndexSegments {
           segment.pool.release(searcher, graph, EPOCH);
         else
           segment.pool.discard(searcher);
+      }
+    }
+  }
+
+  /**
+   * The members {@code vectorIds} of an allow-list that the segments of {@code segments} hold, scored exactly against {@code query} on
+   * the vectors stored inline in the segment graph, without a walk: an allow-list small next to the segments is read member by member,
+   * because a filtered walk of a whole segment for it costs more and is only approximate. An id is handed over only when it is not
+   * negative, live and not covered by the main graph. {@code vectorIds} need not be sorted; each one costs a binary search per
+   * segment ({@link Segment#ordinalOf}: the id array itself, or the live-id lookup of a segment a compaction left tombstones in). The vectors are read into one scratch vector, so nothing is allocated per member.
+   */
+  void collectMembers(final Segment[] segments, final VectorFloat<?> query, final VectorSimilarityFunction similarity, final int[] vectorIds,
+      final int count, final IntPredicate liveVectorId, final IntPredicate coveredByMain, final IntFunction<RID> ridOfVectorId,
+      final SegmentHitConsumer out) {
+    if (count == 0)
+      return;
+    VectorFloat<?> scratch = null;
+    for (final Segment segment : segments) {
+      final int[] ids = segment.loaded.ordinalToVectorId();
+      if (ids.length == 0)
+        continue;
+      final OnDiskGraphIndex graph = segment.loaded.graph();
+      GraphSearcher searcher = null;
+      boolean read = false;
+      try {
+        for (int i = 0; i < count; i++) {
+          final int id = vectorIds[i];
+          // Through the segment's lookup: after a compaction its id array holds tombstones and is no longer binary searchable
+          final int ordinal = segment.ordinalOf(id);
+          if (ordinal < 0 || !liveVectorId.test(id) || coveredByMain.test(id))
+            continue;
+          if (searcher == null)
+            searcher = segment.pool.borrow(graph, EPOCH);
+          final OnDiskGraphIndex.View view = (OnDiskGraphIndex.View) searcher.getView();
+          if (scratch == null)
+            scratch = VTS.createFloatVector(query.length());
+          view.getVectorInto(ordinal, scratch, 0);
+          out.accept(id, ridOfVectorId.apply(id), similarity.compare(query, scratch));
+        }
+        read = true;
+      } finally {
+        if (searcher != null) {
+          if (read)
+            segment.pool.release(searcher, graph, EPOCH);
+          else
+            segment.pool.discard(searcher);
+        }
+      }
+    }
+  }
+
+  /**
+   * Opens a resumable walk of every segment of {@code segments}, for a search that deepens its walks pass by pass (the grouped search,
+   * whose main graph walk resumes until the groups fill). The walk holds one searcher per segment until {@link SegmentWalk#close}.
+   *
+   * @param scorer the score of a vector id on the scale of the caller's own search, when that is not the exact similarity (a BINARY
+   *               index walks its graph on its one-bit codes): the segments are then walked and scanned on that scale too, so
+   *               their rows, how deep they are walked and the caller's candidates are compared on one scale. {@code null} for the
+   *               exact similarity on the vectors stored inline
+   * @param guard  the bound of the caller's search, checked at each resumption and periodically by the scan; {@code null} for none
+   */
+  SegmentWalk openWalk(final Segment[] segments, final VectorFloat<?> query, final VectorSimilarityFunction similarity,
+      final IntPredicate liveVectorId, final IntPredicate coveredByMain, final Set<RID> allowedRIDs, final IntFunction<RID> ridOfVectorId,
+      final VectorIdScorer scorer, final WorkGuard guard) {
+    return new SegmentWalk(segments, query, similarity, liveVectorId, coveredByMain, allowedRIDs, ridOfVectorId, scorer, guard);
+  }
+
+  /** The score of a vector id on the scale of a search; {@code NaN} when it cannot be scored. */
+  @FunctionalInterface
+  interface VectorIdScorer {
+    float score(int vectorId);
+  }
+
+  /**
+   * A walk of every segment that can be deepened in step with a resumed main graph walk, and finished by a scan of what it did not
+   * reach. Every vector is offered at most once: {@link #first} and {@link #deepenTo} hand over the nodes of a JVector walk and its
+   * resumptions, which never return a node twice, and {@link #drainRest} only the ordinals neither of them handed over. Single
+   * thread, one query.
+   */
+  static final class SegmentWalk {
+    private final Segment[]                segments;
+    private final VectorFloat<?>           query;
+    private final VectorSimilarityFunction similarity;
+    private final IntPredicate             liveVectorId;
+    private final IntPredicate             coveredByMain;
+    private final Set<RID>                 allowedRIDs;
+    private final IntFunction<RID>         ridOfVectorId;
+    private final VectorIdScorer           scorer;
+    private final WorkGuard                guard;
+    private final GraphSearcher[]          searchers;
+    // The ordinals each segment's walk handed over, so the final scan offers only the others
+    private final int[][]                  offered;
+    private final int[]                    offeredCount;
+    // Whether the last walk of a segment came back full: only then can a deeper walk find more
+    private final boolean[]                full;
+    // The lowest score each segment's walks handed over: the walk has offered every row nearer than that
+    private final float[]                  lowest;
+    private final boolean[]                drained;
+    private       int                      walks;
+    private       int                      handed;
+
+    private SegmentWalk(final Segment[] segments, final VectorFloat<?> query, final VectorSimilarityFunction similarity,
+        final IntPredicate liveVectorId, final IntPredicate coveredByMain, final Set<RID> allowedRIDs, final IntFunction<RID> ridOfVectorId,
+        final VectorIdScorer scorer, final WorkGuard guard) {
+      this.segments = segments;
+      this.scorer = scorer;
+      this.guard = guard;
+      this.query = query;
+      this.similarity = similarity;
+      this.liveVectorId = liveVectorId;
+      this.coveredByMain = coveredByMain;
+      this.allowedRIDs = allowedRIDs;
+      this.ridOfVectorId = ridOfVectorId;
+      this.searchers = new GraphSearcher[segments.length];
+      this.offered = new int[segments.length][];
+      this.offeredCount = new int[segments.length];
+      this.full = new boolean[segments.length];
+      this.lowest = new float[segments.length];
+      Arrays.fill(lowest, Float.POSITIVE_INFINITY);
+      this.drained = new boolean[segments.length];
+    }
+
+    private boolean accepts(final int[] ids, final int ordinal) {
+      if (ordinal < 0 || ordinal >= ids.length)
+        return false;
+      final int id = ids[ordinal];
+      if (id < 0 || !liveVectorId.test(id) || coveredByMain.test(id))
+        return false;
+      return allowedRIDs == null || allowedRIDs.contains(ridOfVectorId.apply(id));
+    }
+
+    /** The first walk of every segment, for {@code topK} vectors with a beam of {@code max(topK, efSearch)}. */
+    void first(final int topK, final int efSearch, final SegmentHitConsumer out) {
+      for (int s = 0; s < segments.length; s++) {
+        final Segment segment = segments[s];
+        final int[] ids = segment.loaded.ordinalToVectorId();
+        final Bits accept = ordinal -> accepts(ids, ordinal);
+        final GraphSearcher searcher = segment.pool.borrow(segment.loaded.graph(), EPOCH);
+        searchers[s] = searcher;
+        final OnDiskGraphIndex.View view = (OnDiskGraphIndex.View) searcher.getView();
+        final SearchResult result = searcher.search(scoreProvider(ids, view), topK, Math.max(topK, efSearch), 0.0f, 0.0f, accept);
+        walks++;
+        hand(s, result, topK, out);
+      }
+    }
+
+    /**
+     * The walk's score provider: the exact similarity on the inline vectors, or the caller's {@link VectorIdScorer} by the vector id of
+     * each ordinal (an unscorable one scoring 0, as an unreadable node of the main graph does).
+     */
+    private DefaultSearchScoreProvider scoreProvider(final int[] ids, final OnDiskGraphIndex.View view) {
+      if (scorer == null)
+        return DefaultSearchScoreProvider.exact(query, similarity, view);
+      final ScoreFunction.ExactScoreFunction byId = ordinal -> {
+        if (ordinal < 0 || ordinal >= ids.length || ids[ordinal] < 0)
+          return 0.0f;
+        final float score = scorer.score(ids[ordinal]);
+        return Float.isNaN(score) ? 0.0f : score;
+      };
+      return new DefaultSearchScoreProvider(byId, byId);
+    }
+
+    /**
+     * Deepens, by {@code step} vectors at a time, the walk of every segment whose last walk came back full and has not yet offered a
+     * row as far as {@code score} (on the walk's scale), until it has or the segment runs dry. A caller about to admit a candidate of that score
+     * from another source asks this first, so no nearer row of a segment is still unseen when the candidate takes its place: what the
+     * buffer's scan, scored whole, guarantees by construction. A segment is walked no deeper than the rows nearer than the candidates
+     * the caller actually admits, which is at most what that scan cost before the cut.
+     */
+    void deepenTo(final float score, final int step, final SegmentHitConsumer out) {
+      for (int s = 0; s < segments.length; s++) {
+        while (full[s] && !drained[s] && searchers[s] != null && lowest[s] > score) {
+          if (guard != null)
+            guard.check();
+          final SearchResult result = searchers[s].resume(step, step);
+          walks++;
+          hand(s, result, step, out);
+        }
+      }
+    }
+
+    /**
+     * Offers every acceptable vector the walks of a segment cut short did not hand over, scored on the walk's scale (exactly on the
+     * vectors stored inline, or by the caller's scorer): the scan the buffer would have been given had the vectors never been cut out
+     * of it. Checks the guard periodically, as the buffer's scan does.
+     */
+    void drainRest(final SegmentHitConsumer out) {
+      VectorFloat<?> scratch = null;
+      int scanned = 0;
+      for (int s = 0; s < segments.length; s++) {
+        // A segment walked to the end of what it holds has nothing left; one never walked (a search with no graph to walk) is
+        // scanned whole
+        if (drained[s] || (searchers[s] != null && !full[s]))
+          continue;
+        drained[s] = true;
+        if (searchers[s] == null)
+          searchers[s] = segments[s].pool.borrow(segments[s].loaded.graph(), EPOCH);
+        final int[] ids = segments[s].loaded.ordinalToVectorId();
+        final BitSet seen = new BitSet(ids.length);
+        for (int i = 0; i < offeredCount[s]; i++)
+          seen.set(offered[s][i]);
+        final OnDiskGraphIndex.View view = (OnDiskGraphIndex.View) searchers[s].getView();
+        if (scratch == null && scorer == null)
+          scratch = VTS.createFloatVector(query.length());
+        for (int ordinal = seen.nextClearBit(0); ordinal < ids.length; ordinal = seen.nextClearBit(ordinal + 1)) {
+          if (guard != null)
+            guard.checkPeriodically(++scanned);
+          final int id = ids[ordinal];
+          if (id < 0 || !liveVectorId.test(id) || coveredByMain.test(id))
+            continue;
+          // Resolved once, for the allow-list and for the row
+          final RID rid = ridOfVectorId.apply(id);
+          if (rid == null || (allowedRIDs != null && !allowedRIDs.contains(rid)))
+            continue;
+          final float score;
+          if (scorer != null)
+            score = scorer.score(id);
+          else {
+            view.getVectorInto(ordinal, scratch, 0);
+            score = similarity.compare(query, scratch);
+          }
+          if (Float.isNaN(score))
+            continue;
+          handed++;
+          out.accept(id, rid, score);
+        }
+      }
+    }
+
+    /** Whether a segment's walk is still cut at its depth: a deeper walk could have offered more of it. */
+    boolean cutShort() {
+      for (int s = 0; s < segments.length; s++)
+        if (full[s] && !drained[s])
+          return true;
+      return false;
+    }
+
+    /** Vectors offered so far, by the walks and the scan. */
+    int handed() {
+      return handed;
+    }
+
+    /** Segment walks performed, a first walk and each resumption counting one. */
+    int walks() {
+      return walks;
+    }
+
+    private void hand(final int s, final SearchResult result, final int asked, final SegmentHitConsumer out) {
+      final SearchResult.NodeScore[] nodes = result.getNodes();
+      full[s] = nodes.length >= asked;
+      final int[] ids = segments[s].loaded.ordinalToVectorId();
+      int[] list = offered[s];
+      if (list == null)
+        list = offered[s] = new int[Math.max(16, nodes.length)];
+      for (final SearchResult.NodeScore hit : nodes) {
+        if (offeredCount[s] == list.length)
+          list = offered[s] = Arrays.copyOf(list, list.length * 2);
+        list[offeredCount[s]++] = hit.node;
+        if (hit.score < lowest[s])
+          lowest[s] = hit.score;
+        // Walked, so neither offered again by the scan nor counted as a row unless the filter accepts it now: a resumption hands back
+        // results a previous pass kept aside, judged against the filter as it stood then
+        if (!accepts(ids, hit.node))
+          continue;
+        handed++;
+        final int id = ids[hit.node];
+        out.accept(id, ridOfVectorId.apply(id), hit.score);
+      }
+    }
+
+    /**
+     * Hands every searcher back to its segment's pool, or discards them all when the search did not complete: a walk stopped halfway
+     * must not be handed to the next query.
+     */
+    void close(final boolean completed) {
+      for (int s = 0; s < segments.length; s++) {
+        final GraphSearcher searcher = searchers[s];
+        if (searcher == null)
+          continue;
+        searchers[s] = null;
+        if (!completed)
+          segments[s].pool.discard(searcher);
+        else
+          segments[s].pool.release(searcher, segments[s].loaded.graph(), EPOCH);
       }
     }
   }

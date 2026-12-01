@@ -25,6 +25,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.index.sparsevector.SparseVectorScoringPool;
 import com.arcadedb.index.columnar.ColumnarApplyPool;
 import com.arcadedb.index.columnar.ColumnarMaintenancePool;
+import com.arcadedb.index.vector.LSMVectorIndexSegments;
 import com.arcadedb.query.ParallelScanProducerPool;
 import com.arcadedb.query.QueryEngineManager;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
@@ -117,6 +118,18 @@ public final class PoolMetrics implements MeterBinder {
         ColumnarApplyPool.getInstance()::getPoolStats);
     bindPool(registry, "columnar_maintenance", "ColumnarMaintenancePool columnar flush/merge/rebuild pool",
         ColumnarMaintenancePool.getInstance()::getPoolStats);
+
+    // The pool that cuts the delta segments of the LSM vector indexes (issue #13954). Admission by a semaphore sized to the thread
+    // count, so no task ever waits in its queue for a thread, and no caller-runs by design: a cut refused because every thread is
+    // busy is skipped and asked for again by the next write, so tasks.rejected is the signal
+    final LSMVectorIndexSegments.BuildPool segmentPool = LSMVectorIndexSegments.BUILD_POOL;
+    final List<Meter> segmentMeters = bindPool(registry, "vector_segment_build",
+        "LSM vector index delta segment build pool", segmentPool::getPoolStats);
+    segmentMeters.add(Gauge.builder(REJECTED_GAUGE, segmentPool::getRejectedCount)
+        .description("LSM vector index delta segment build pool: cumulative segment cuts refused because every thread was busy. "
+            + "Each is retried by the next write of its index, the delta buffer meanwhile growing past the segment size; sustained "
+            + "growth means arcadedb.vectorIndex.segmentBuildThreads is too low for the ingest")
+        .tags(Tags.of(Tag.of("pool", "vector_segment_build"))).register(registry));
 
     bindQueryAdmissionGate(registry, QueryAdmissionGate.getInstance());
 

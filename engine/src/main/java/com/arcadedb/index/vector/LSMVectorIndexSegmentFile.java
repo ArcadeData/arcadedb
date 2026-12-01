@@ -19,6 +19,7 @@
 package com.arcadedb.index.vector;
 
 import com.arcadedb.log.LogManager;
+import com.arcadedb.utility.FileUtils;
 import io.github.jbellis.jvector.disk.ReaderSupplier;
 import io.github.jbellis.jvector.disk.ReaderSupplierFactory;
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
@@ -39,6 +40,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.EnumMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
 import java.util.logging.Level;
 
@@ -46,24 +48,30 @@ import java.util.logging.Level;
  * One delta segment of an LSM vector index: a small immutable JVector graph with its vectors inline ({@code .vecseg}) and
  * the ordinal to vector id array that says what each ordinal means ({@code .vecsegord}).
  * <p>
- * Both are plain files written to a temporary name and renamed into place, never registered page components, so they are
- * node-local like {@code .vecordmap} (see {@code NodeLocalFiles}). The ids file is written last: a crash between the two
- * renames leaves a graph without ids, which {@link #load} reads as "no segment".
+ * Both are plain files written to a temporary name, forced, and renamed into place (the directory forced after the renames), never
+ * registered page components, so they are node-local like {@code .vecordmap} (see {@code NodeLocalFiles}). The ids file is written
+ * last: a crash between the two renames leaves a graph without ids, which {@link #load} reads as "no segment".
  * <p>
- * {@code .vecsegord} layout (big-endian): magic, format version, dimensions, similarity ordinal, count, then {@code count}
- * ints, then an FNV-1a checksum of everything before it. The ids are plain ints and are not required to be ascending: a
- * negative id marks an ordinal that compaction found dead.
+ * {@code .vecsegord} layout (big-endian): magic, format version, dimensions, similarity ordinal, the length of the graph file it
+ * was written with (a long), count, then {@code count} ints, then an FNV-1a checksum of everything before it. A graph file of
+ * another length is not the one the ids describe, and the segment is dropped. The ids are plain ints and are not required to be
+ * ascending: a negative id marks an ordinal that compaction found dead.
  */
 public class LSMVectorIndexSegmentFile {
   public static final String GRAPH_EXT = "vecseg";
   public static final String IDS_EXT   = "vecsegord";
 
   static final         int  MAGIC          = 0x56534547; // "VSEG"
-  static final         int  FORMAT_VERSION = 1;
-  private static final int  HEADER_BYTES   = 5 * Integer.BYTES;
+  static final         int  FORMAT_VERSION = 2;
+  static final         int  HEADER_BYTES   = 5 * Integer.BYTES + Long.BYTES;
+
+  /** Makes the staging names of every writer of the JVM unique, see {@link #writeStaged}. */
+  private static final AtomicLong STAGING_SEQUENCE = new AtomicLong();
 
   private final Path graphPath;
   private final Path idsPath;
+  private final Path graphStaged;
+  private final Path idsStaged;
 
   /**
    * @param indexBasePath the base the {@code .vecordmap} and {@code .vecpq} files of the index derive from
@@ -72,12 +80,29 @@ public class LSMVectorIndexSegmentFile {
   public LSMVectorIndexSegmentFile(final String indexBasePath, final int number) {
     this.graphPath = Path.of(indexBasePath + "." + number + "." + GRAPH_EXT);
     this.idsPath = Path.of(indexBasePath + "." + number + "." + IDS_EXT);
+    // Unique to this writer: two writers of the same number (an index and its schema-reload successor, a closed instance whose
+    // cut outlived the close and the reopened one) never share a staging file, and discarding one never touches the other's
+    final String staging = "." + ProcessHandle.current().pid() + "-" + STAGING_SEQUENCE.incrementAndGet() + ".tmp";
+    this.graphStaged = graphPath.resolveSibling(graphPath.getFileName() + staging);
+    this.idsStaged = idsPath.resolveSibling(idsPath.getFileName() + staging);
   }
 
   /**
    * An opened segment. Closing it releases the graph and its file handle.
+   *
+   * @param graphLength the length of the graph file, which its ids file records; -1 when unknown (a stub of a test)
    */
-  public record Loaded(OnDiskGraphIndex graph, ReaderSupplier reader, int[] ordinalToVectorId) implements AutoCloseable {
+  public record Loaded(OnDiskGraphIndex graph, ReaderSupplier reader, int[] ordinalToVectorId, long graphLength)
+      implements AutoCloseable {
+    public Loaded(final OnDiskGraphIndex graph, final ReaderSupplier reader, final int[] ordinalToVectorId) {
+      this(graph, reader, ordinalToVectorId, -1L);
+    }
+
+    /** The same segment naming its ordinals by {@code ids}. */
+    public Loaded withIds(final int[] ids) {
+      return new Loaded(graph, reader, ids, graphLength);
+    }
+
     @Override
     public void close() throws IOException {
       try {
@@ -97,19 +122,31 @@ public class LSMVectorIndexSegmentFile {
   }
 
   /**
-   * Writes the graph with its vectors inline, then the ids.
+   * Writes the graph with its vectors inline, then the ids, and renames both into place.
    *
    * @return the checksum of the ids file, to be recorded in the segment list
    */
   public long write(final ImmutableGraphIndex graph, final RandomAccessVectorValues vectors, final int[] ordinalToVectorId,
       final int dimensions, final VectorSimilarityFunction similarity) throws IOException {
+    final long checksum = writeStaged(graph, vectors, ordinalToVectorId, dimensions, similarity);
+    publishStaged();
+    return checksum;
+  }
+
+  /**
+   * Writes the graph and the ids under staging names unique to this writer, leaving the final names untouched. Followed by
+   * {@link #publishStaged()} or {@link #discardStaged()}.
+   *
+   * @return the checksum of the ids file
+   */
+  public long writeStaged(final ImmutableGraphIndex graph, final RandomAccessVectorValues vectors, final int[] ordinalToVectorId,
+      final int dimensions, final VectorSimilarityFunction similarity) throws IOException {
     final Path parent = graphPath.getParent();
     if (parent != null)
       Files.createDirectories(parent);
 
-    final Path graphTmp = tmpOf(graphPath);
     try {
-      try (final OnDiskGraphIndexWriter writer = new OnDiskGraphIndexWriter.Builder(graph, graphTmp).with(
+      try (final OnDiskGraphIndexWriter writer = new OnDiskGraphIndexWriter.Builder(graph, graphStaged).with(
           new InlineVectors(dimensions)).build()) {
         final Map<FeatureId, IntFunction<Feature.State>> states = new EnumMap<>(FeatureId.class);
         states.put(FeatureId.INLINE_VECTORS, ordinal -> {
@@ -118,12 +155,29 @@ public class LSMVectorIndexSegmentFile {
         });
         writer.write(states);
       }
-      moveIntoPlace(graphTmp, graphPath);
+      // The rename only makes the name durable: the content behind it must be on the disk first
+      FileUtils.syncFile(graphStaged.toFile());
+      return writeIdsFile(ordinalToVectorId, dimensions, similarity, Files.size(graphStaged), idsStaged);
     } catch (final IOException | RuntimeException e) {
-      Files.deleteIfExists(graphTmp);
+      discardStaged();
       throw e;
     }
-    return writeIdsFile(ordinalToVectorId, dimensions, similarity);
+  }
+
+  /**
+   * Renames the staged files to the final names, the ids last: a crash in between leaves a graph without ids, read as none. The
+   * directory is forced after both renames, so the names survive a power failure and not only a process crash.
+   */
+  public void publishStaged() throws IOException {
+    moveIntoPlace(graphStaged, graphPath);
+    moveIntoPlace(idsStaged, idsPath);
+    FileUtils.forceDirectory(idsPath.getParent());
+  }
+
+  /** Removes this writer's staged files, quietly. Never the final names, which another writer may have published. */
+  public void discardStaged() {
+    deleteQuietly(graphStaged);
+    deleteQuietly(idsStaged);
   }
 
   /**
@@ -143,7 +197,14 @@ public class LSMVectorIndexSegmentFile {
       throw new IOException("Segment ids file '" + idsPath + "' has no readable header");
     final int dimensions = header.getInt();
     final int similarityOrdinal = header.getInt();
-    return writeIdsFile(ordinalToVectorId, dimensions, VectorSimilarityFunction.values()[similarityOrdinal]);
+    final VectorSimilarityFunction[] similarities = VectorSimilarityFunction.values();
+    if (similarityOrdinal < 0 || similarityOrdinal >= similarities.length)
+      throw new IOException("Segment ids file '" + idsPath + "' names an unknown similarity " + similarityOrdinal);
+    final long graphLength = header.getLong();
+    final long checksum = writeIdsFile(ordinalToVectorId, dimensions, similarities[similarityOrdinal], graphLength, idsStaged);
+    moveIntoPlace(idsStaged, idsPath);
+    FileUtils.forceDirectory(idsPath.getParent());
+    return checksum;
   }
 
   /**
@@ -154,7 +215,15 @@ public class LSMVectorIndexSegmentFile {
     if (!Files.exists(graphPath) || !Files.exists(idsPath))
       return null;
 
-    final int[] ids = readIds(expectedDimensions, expectedSimilarity, expectedChecksum);
+    final long graphLength;
+    try {
+      graphLength = Files.size(graphPath);
+    } catch (final IOException e) {
+      LogManager.instance().log(this, Level.WARNING, "Could not read the length of the vector segment '%s': %s", graphPath,
+          e.getMessage());
+      return null;
+    }
+    final int[] ids = readIds(expectedDimensions, expectedSimilarity, expectedChecksum, graphLength);
     if (ids == null)
       return null;
 
@@ -168,7 +237,7 @@ public class LSMVectorIndexSegmentFile {
         reader.close();
         return null;
       }
-      return new Loaded(graph, reader, ids);
+      return new Loaded(graph, reader, ids, graphLength);
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Could not open the vector segment '%s': %s", graphPath, e.getMessage());
       if (reader != null)
@@ -181,15 +250,29 @@ public class LSMVectorIndexSegmentFile {
     }
   }
 
-  /** Removes both files, quietly. */
+  /**
+   * Moves both final files to the same segment number of {@code otherBase} (the index's files took a new base, issue #13954), the
+   * graph first: a crash in between leaves a graph without ids at the new base, read as none, and the ids still at this one.
+   *
+   * @return the segment at its new place
+   */
+  public LSMVectorIndexSegmentFile moveTo(final String otherBase, final int number) throws IOException {
+    final LSMVectorIndexSegmentFile target = new LSMVectorIndexSegmentFile(otherBase, number);
+    moveIntoPlace(graphPath, target.graphPath);
+    moveIntoPlace(idsPath, target.idsPath);
+    FileUtils.forceDirectory(target.idsPath.getParent());
+    return target;
+  }
+
+  /** Removes both final files and this writer's staged ones, quietly. */
   public void delete() {
     deleteQuietly(graphPath);
     deleteQuietly(idsPath);
-    deleteQuietly(tmpOf(graphPath));
-    deleteQuietly(tmpOf(idsPath));
+    discardStaged();
   }
 
-  private int[] readIds(final int expectedDimensions, final VectorSimilarityFunction expectedSimilarity, final long expectedChecksum) {
+  private int[] readIds(final int expectedDimensions, final VectorSimilarityFunction expectedSimilarity, final long expectedChecksum,
+      final long graphLength) {
     try {
       final byte[] bytes = Files.readAllBytes(idsPath);
       if (bytes.length < HEADER_BYTES + Long.BYTES)
@@ -207,6 +290,13 @@ public class LSMVectorIndexSegmentFile {
         return null;
       if (buffer.getInt() != expectedDimensions || buffer.getInt() != expectedSimilarity.ordinal())
         return null;
+      final long writtenLength = buffer.getLong();
+      if (writtenLength != graphLength) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Vector segment '%s' is %d bytes long where its ids were written for %d: ignoring the segment", graphPath, graphLength,
+            writtenLength);
+        return null;
+      }
       final int count = buffer.getInt();
       if (count < 0 || (long) count * Integer.BYTES != payload - HEADER_BYTES)
         return null;
@@ -220,28 +310,42 @@ public class LSMVectorIndexSegmentFile {
     }
   }
 
-  private long writeIdsFile(final int[] ids, final int dimensions, final VectorSimilarityFunction similarity) throws IOException {
+  /**
+   * The checksum the ids file of {@code ordinalToVectorId} has for a segment of these dimensions and similarity whose graph file is
+   * {@code graphLength} bytes long, without writing it: what the segment list records for it.
+   */
+  public static long checksumOfIds(final int[] ordinalToVectorId, final int dimensions, final VectorSimilarityFunction similarity,
+      final long graphLength) {
+    final byte[] bytes = idsBytes(ordinalToVectorId, dimensions, similarity, graphLength);
+    return ByteBuffer.wrap(bytes).getLong(bytes.length - Long.BYTES);
+  }
+
+  /** The content of an ids file: header, ids, and the checksum of both in the last 8 bytes. */
+  private static byte[] idsBytes(final int[] ids, final int dimensions, final VectorSimilarityFunction similarity,
+      final long graphLength) {
     final int payload = HEADER_BYTES + ids.length * Integer.BYTES;
     final byte[] bytes = new byte[payload + Long.BYTES];
     final ByteBuffer buffer = ByteBuffer.wrap(bytes);
-    buffer.putInt(MAGIC).putInt(FORMAT_VERSION).putInt(dimensions).putInt(similarity.ordinal()).putInt(ids.length);
+    buffer.putInt(MAGIC).putInt(FORMAT_VERSION).putInt(dimensions).putInt(similarity.ordinal()).putLong(graphLength)
+        .putInt(ids.length);
     buffer.asIntBuffer().put(ids);
-    final long checksum = LSMVectorIndexOrdinalMapFile.hashOf(bytes, payload);
-    buffer.putLong(payload, checksum);
+    buffer.putLong(payload, LSMVectorIndexOrdinalMapFile.hashOf(bytes, payload));
+    return bytes;
+  }
 
-    final Path tmp = tmpOf(idsPath);
+  private long writeIdsFile(final int[] ids, final int dimensions, final VectorSimilarityFunction similarity, final long graphLength,
+      final Path target) throws IOException {
+    final byte[] bytes = idsBytes(ids, dimensions, similarity, graphLength);
+    final long checksum = ByteBuffer.wrap(bytes).getLong(bytes.length - Long.BYTES);
+
     try {
-      Files.write(tmp, bytes);
-      moveIntoPlace(tmp, idsPath);
+      Files.write(target, bytes);
+      FileUtils.syncFile(target.toFile());
     } catch (final IOException | RuntimeException e) {
-      Files.deleteIfExists(tmp);
+      Files.deleteIfExists(target);
       throw e;
     }
     return checksum;
-  }
-
-  private static Path tmpOf(final Path path) {
-    return path.resolveSibling(path.getFileName() + ".tmp");
   }
 
   static void moveIntoPlace(final Path from, final Path to) throws IOException {
