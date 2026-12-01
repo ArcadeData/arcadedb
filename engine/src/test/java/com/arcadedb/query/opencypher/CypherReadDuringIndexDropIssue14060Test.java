@@ -19,6 +19,8 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CauseChain;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -34,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Issue #14060: a read answered through an index while another thread drops and creates indexes of the type does not fail: the
  * statement is planned again when its index is gone by the time it reads it, as a SQL SELECT is (issues #9331, #9615). What such a
- * read answers is not asserted here, only that it answers.
+ * read answers is not asserted here, only that it answers, or is refused as stale after the three attempts a statement gets.
  */
 @Tag("slow")
 class CypherReadDuringIndexDropIssue14060Test extends TestHelper {
@@ -47,8 +49,12 @@ class CypherReadDuringIndexDropIssue14060Test extends TestHelper {
     final AtomicBoolean stop = new AtomicBoolean();
     final AtomicInteger reads = new AtomicInteger();
     final List<Throwable> failures = new CopyOnWriteArrayList<>();
-    final String[] readers = { "MATCH (n:L {p: 5}) RETURN count(n) AS c", "MATCH (n:L) WHERE n.p > 90 RETURN count(n) AS c",
-        "MATCH (n:L) WHERE n.p IN [1, 2, 3] RETURN count(n) AS c", "MATCH (n:L) RETURN max(n.p) AS c", "MATCH (n:L) WHERE n.p >= 95 RETURN n.id AS id ORDER BY n.p LIMIT 5" };
+    final String[] readers = {
+        "MATCH (n:L {p: 5}) RETURN count(n) AS c",
+        "MATCH (n:L) WHERE n.p > 90 RETURN count(n) AS c",
+        "MATCH (n:L) WHERE n.p IN [1, 2, 3] RETURN count(n) AS c",
+        "MATCH (n:L) RETURN max(n.p) AS c",
+        "MATCH (n:L) WHERE n.p >= 95 RETURN n.id AS id ORDER BY n.p LIMIT 5" };
     final List<Thread> threads = new ArrayList<>();
     for (final String reader : readers)
       threads.add(new Thread(() -> {
@@ -58,7 +64,11 @@ class CypherReadDuringIndexDropIssue14060Test extends TestHelper {
               rs.next();
             reads.incrementAndGet();
           } catch (final Throwable e) {
-            failures.add(e);
+            // Three attempts in all is the limit (StaleIndexRetryResultSet.MAX_ATTEMPTS), and the DDL below never rests, so a read can meet
+            // a dropped index on every one of them: that StaleIndexException is the documented answer, not a failure. Any other error
+            // is: a retry that does not apply to it, a refusal that is not a stale index.
+            if (CauseChain.find(e, StaleIndexException.class) == null)
+              failures.add(e);
           }
       }));
     threads.forEach(Thread::start);

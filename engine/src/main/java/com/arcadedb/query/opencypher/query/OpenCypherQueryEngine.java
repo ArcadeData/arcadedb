@@ -764,7 +764,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // one of its own, so the whole statement is covered by this single pair.
     if (statement.isReadOnly())
       // A plan that reads an index a concurrent DDL drops or rebuilds before the first row is planned again (issues #9331, #9615 for
-      // SQL): the request was fine and the same statement succeeds once the schema has settled. The next attempts plan past the cache
+      // SQL): the request was fine and the same statement succeeds once the schema has settled. The first attempt runs the plan
+      // above, which may be a cached one that predates the DDL, so the next attempts plan afresh, past the cache
       return new StaleIndexRetryResultSet(attempt -> {
         final CypherExecutionPlan attemptPlan =
             attempt == 1 ? plan : planStatement(null, statement, configuration, parameters, execDb, false, profile);
