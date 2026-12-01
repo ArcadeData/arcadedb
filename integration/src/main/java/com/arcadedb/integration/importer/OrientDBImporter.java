@@ -627,6 +627,11 @@ public class OrientDBImporter {
             final RID converted = convertRIDs(pValue);
             if (converted != null)
               record.set(pName, converted);
+            else if (pValue instanceof RID)
+              // A LINK TO A RECORD THAT IS NOT IN THE EXPORT (DELETED WITHOUT CLEANING THE LINK, OR OF AN EXCLUDED CLASS SUCH AS OUser)
+              // KEPT THE RID OF THE SOURCE DATABASE, WHICH IN THIS ONE NAMES A BUCKET THAT DOES NOT EXIST OR AN UNRELATED RECORD. THE
+              // ELEMENTS OF A LINK LIST OR MAP ALREADY BECOME null IN THAT CASE (convertRIDs), SO A SINGLE LINK DOES TOO
+              record.set(pName, null);
           }
           record.save();
 
