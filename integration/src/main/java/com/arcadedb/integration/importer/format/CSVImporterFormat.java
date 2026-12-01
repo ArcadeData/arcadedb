@@ -1334,6 +1334,11 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
     parserSettings.setReadInputOnSeparateThread(false);
 
+    // univocity's own comment character is '#': WITHOUT THIS, EVERY ROW WHOSE FIRST VALUE IS NOT QUOTED AND STARTS WITH '#' (A HEX
+    // COLOUR, A "#1" TICKET ID, A HASHTAG) IS DROPPED WITHOUT A WORD, ANYWHERE BELOW THE HEADER. THE COMMENT BLOCK THE IMPORTER
+    // SUPPORTS IS THE LEADING ONE, WHICH Parser REMOVES BEFORE ANY FORMAT SEES THE SOURCE
+    parserSettings.getFormat().setComment('\0');
+
     final int maxProperties = settings.getIntValue("maxProperties", 0);
     if (maxProperties > 0)
       parserSettings.setMaxColumns(maxProperties);
@@ -1474,6 +1479,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       final TsvParserSettings tsvParserSettings = new TsvParserSettings();
       tsvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", tsvParserSettings.getMaxColumns()));
       tsvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", tsvParserSettings.getMaxCharsPerColumn()));
+      tsvParserSettings.getFormat().setComment('\0');
       return new TsvParser(tsvParserSettings);
     } else {
       final CsvParserSettings csvParserSettings = new CsvParserSettings();
@@ -1490,6 +1496,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         applyDelimiter(csvParserSettings, delimiter);
       csvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", csvParserSettings.getMaxColumns()));
       csvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", csvParserSettings.getMaxCharsPerColumn()));
+      // AFTER setFormat() ABOVE, WHICH BRINGS THE COMMENT CHARACTER OF THE DETECTED FORMAT ALONG: SEE analyze()
+      csvParserSettings.getFormat().setComment('\0');
       return new CsvParser(csvParserSettings);
     }
 
