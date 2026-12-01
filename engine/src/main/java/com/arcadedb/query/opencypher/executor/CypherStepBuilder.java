@@ -74,6 +74,7 @@ import com.arcadedb.query.opencypher.executor.steps.ProjectReturnStep;
 import com.arcadedb.query.opencypher.executor.steps.QuantifiedPathStep;
 import com.arcadedb.query.opencypher.executor.steps.RemoveStep;
 import com.arcadedb.query.opencypher.executor.steps.RowAtATimeStep;
+import com.arcadedb.query.opencypher.executor.steps.SeededBindingsStep;
 import com.arcadedb.query.opencypher.executor.steps.SemiJoinStep;
 import com.arcadedb.query.opencypher.executor.steps.SetStep;
 import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep;
@@ -100,6 +101,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Chains the execution steps of a statement, clause by clause, along one of three paths: on top of the optimizer's
@@ -127,6 +129,11 @@ final class CypherStepBuilder {
 
   // Set when a semi-join chain was planned but did not read the row it is handed: the plan is then built without one
   private boolean semiJoinDisabled = false;
+
+  // The seed of the body being built and its names, when they are global to it: the variables a CALL (x) { } scope clause imports,
+  // the outer variables of an EXISTS / COUNT / COLLECT body. A WITH of the body gives them back to the rows it projects (issue #14315)
+  private Set<String>      bodySeedNames = Set.of();
+  private Supplier<Result> bodySeed;
 
   CypherStepBuilder(final CypherExecutionPlan plan, final DatabaseInternal database, final CypherStatement statement,
       final Map<String, Object> parameters, final PhysicalPlan physicalPlan, final ExpressionEvaluator expressionEvaluator,
@@ -607,7 +614,7 @@ final class CypherStepBuilder {
    */
   AbstractExecutionStep buildExecutionStepsWithOrder(final CommandContext context,
       final List<ClauseEntry> clausesInOrder) {
-    return buildExecutionStepsWithOrder(context, clausesInOrder, null, SeedCorrelation.UNCORRELATED, Set.of());
+    return buildExecutionStepsWithOrder(context, clausesInOrder, null, SeedCorrelation.UNCORRELATED, Set.of(), null);
   }
 
   /**
@@ -625,8 +632,30 @@ final class CypherStepBuilder {
    *                           relationship in particular - see #5696) is not fresh but already carries the outer
    *                           binding, because {@link CypherVariableUsage#isEdgeVariableReferenced} only sees this
    *                           body's own text, never the enclosing query that actually names it again.
+   * @param seedSource         the outer row the body runs for, when its seeded names are global to the body (the variables a
+   *                           {@code CALL (x) { }} scope clause imports, the outer variables of an EXISTS / COUNT / COLLECT body)
+   *                           and a WITH that does not list them leaves them readable (issue #14315); null otherwise. A WITH of
+   *                           the body then gives its projected rows those names again, and the names stay bound for the clauses
+   *                           after it, so a MATCH of such a name starts at the outer row's value and not over the whole graph.
    */
   AbstractExecutionStep buildExecutionStepsWithOrder(final CommandContext context,
+      final List<ClauseEntry> clausesInOrder,
+      final AbstractExecutionStep initialStep, final SeedCorrelation correlation, final Set<String> seedVariableNames,
+      final Supplier<Result> seedSource) {
+    final Set<String> previousNames = bodySeedNames;
+    final Supplier<Result> previousSeed = bodySeed;
+    // seedSource: the outer row the body runs for, when its names are global to the body (CypherExecutionPlan#withSeedGlobalToBody)
+    bodySeedNames = seedSource != null ? seedVariableNames : Set.of();
+    bodySeed = seedSource;
+    try {
+      return buildSeededSteps(context, clausesInOrder, initialStep, correlation, seedVariableNames);
+    } finally {
+      bodySeedNames = previousNames;
+      bodySeed = previousSeed;
+    }
+  }
+
+  private AbstractExecutionStep buildSeededSteps(final CommandContext context,
       final List<ClauseEntry> clausesInOrder,
       final AbstractExecutionStep initialStep, final SeedCorrelation correlation, final Set<String> seedVariableNames) {
     AbstractExecutionStep currentStep = initialStep;
@@ -855,6 +884,8 @@ final class CypherStepBuilder {
         eagerness.observeClause(entry, false, boundVariables);
         // An explicit WITH resets the scope to its own output variables; WITH * forwards the incoming one
         applyProjectionToScope(withClause.getItems(), boundVariables);
+        // The names the body was seeded with are global to it: a WITH does not drop them (issue #14315)
+        boundVariables.addAll(bodySeedNames);
         // A WITH boundary starts a new segment (issue #6631) - but a WITH that plainly forwards a
         // variable bound by a disconnected-pattern MATCH (e.g. WITH n, o) does not resolve the #6491
         // hazard for that variable, since rows still flow through it one at a time rather than being
@@ -1093,7 +1124,7 @@ final class CypherStepBuilder {
         // A step that started a source of its own instead of reading the row it was handed would answer the same for
         // every input row: plan the statement again without the semi-join rather than risk it
         semiJoinDisabled = true;
-        return buildExecutionStepsWithOrder(context, clausesInOrder, initialStep, correlation, seedVariableNames);
+        return buildSeededSteps(context, clausesInOrder, initialStep, correlation, seedVariableNames);
       }
       final SemiJoinStep semiJoinStep = new SemiJoinStep(semiJoinInput, currentStep, semiJoin.distinctKey(),
           semiJoin.memoKey(), context);
@@ -1207,7 +1238,7 @@ final class CypherStepBuilder {
         if (currentStep != null) {
           groupByStep.setPrevious(currentStep);
         }
-        currentStep = groupByStep;
+        currentStep = withSeededBindings(groupByStep, context);
       } else {
         final AggregationStep aggStep =
             new AggregationStep(
@@ -1216,7 +1247,7 @@ final class CypherStepBuilder {
         if (currentStep != null) {
           aggStep.setPrevious(currentStep);
         }
-        currentStep = aggStep;
+        currentStep = withSeededBindings(aggStep, context);
       }
 
       // Apply WHERE clause after aggregation (post-aggregation filtering, like SQL HAVING), or after the paging (issue #11762)
@@ -1232,10 +1263,24 @@ final class CypherStepBuilder {
       if (currentStep != null) {
         withStep.setPrevious(currentStep);
       }
-      currentStep = withStep;
+      currentStep = withSeededBindings(withStep, context);
     }
+    // A sort re-projects what it sorts to the items of the WITH, so the names the WITH did not list are given back once more after it
+    return withSeededBindings(addWithOrderSkipLimit(withClause, currentStep, context, functionFactory), context);
+  }
 
-    return addWithOrderSkipLimit(withClause, currentStep, context, functionFactory);
+  /**
+   * The step that gives the rows {@code projection} emits the names the body was seeded with and the projection did not list, when
+   * those names are global to the body (see {@code bodySeed}); the projection itself otherwise. It sits straight after the
+   * projection, so the WHERE, the ORDER BY, the SKIP and the LIMIT of the WITH read them too, and after an aggregation, whose row
+   * over no input rows then has them as well (issue #14315).
+   */
+  private AbstractExecutionStep withSeededBindings(final AbstractExecutionStep projection, final CommandContext context) {
+    if (bodySeed == null || bodySeedNames.isEmpty())
+      return projection;
+    final SeededBindingsStep step = new SeededBindingsStep(bodySeed, bodySeedNames, context);
+    step.setPrevious(projection);
+    return step;
   }
 
   /** The items the RETURN projects, which the sort behind it reads its repeated keys from (issue #12368), or null. */

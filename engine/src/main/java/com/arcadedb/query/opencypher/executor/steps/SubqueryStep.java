@@ -890,7 +890,7 @@ public class SubqueryStep extends AbstractExecutionStep {
       refreshWrittenBindings(outerRow);
     if (innerPlan == null)
       innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, database.getConfiguration(),
-          null, expressionEvaluator);
+          null, expressionEvaluator).withSeedGlobalToBody(subqueryClause.getScopeVariables() != null);
     return innerPlan.executeWithSeedRow(filterSeedRow(outerRow), context, batchSize);
   }
 

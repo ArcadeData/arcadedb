@@ -52,19 +52,37 @@ final class VariableScopeValidator {
    * {@code contains}.
    */
   static final class Scope extends HashSet<String> {
-    private boolean open;
+    private boolean     open;
+    // The names a projection does not drop: the variables a CALL (x) { } scope clause imports into its body, and the outer variables
+    // an EXISTS / COUNT / COLLECT body is seeded with. They are global to the body's scope, so a WITH that does not list them
+    // leaves them readable (issue #14315)
+    private Set<String> kept = Set.of();
 
     Scope() {
     }
 
     Scope(final Collection<String> names) {
       super(names);
-      if (names instanceof Scope scope)
+      if (names instanceof Scope scope) {
         open = scope.open;
+        kept = scope.kept;
+      }
     }
 
     void open() {
       open = true;
+    }
+
+    /** Adds {@code names} to the scope and keeps them there across every {@link #clear()}, as the reset of a WITH does. */
+    Scope keeping(final Collection<String> names) {
+      kept = new HashSet<>(names);
+      super.addAll(kept);
+      return this;
+    }
+
+    /** The names {@code scope} keeps across a projection, none unless it is a {@link Scope} that was told to. */
+    static Set<String> keptBy(final Set<String> scope) {
+      return scope instanceof Scope s ? s.kept : Set.of();
     }
 
     @Override
@@ -76,6 +94,7 @@ final class VariableScopeValidator {
     public void clear() {
       open = false;
       super.clear();
+      super.addAll(kept);
     }
   }
 
@@ -181,7 +200,7 @@ final class VariableScopeValidator {
               // A collapsing WITH restricts ORDER BY to the projected columns, exactly as the
               // matching RETURN form does (issues #5286, #5287)
               validateCollapsedOrderByScope(withClause.getItems(), withClause.getOrderByClause(),
-                  withClause.hasAggregations());
+                  withClause.hasAggregations(), scope);
             } else
               // Non-aggregating WITH: ORDER BY can reference both original scope + aliases
               validatePlainOrderByScope(withClause.getItems(), withClause.getOrderByClause(), scope);
@@ -224,11 +243,11 @@ final class VariableScopeValidator {
                 validatePlainOrderByScope(statement.getReturnClause().getReturnItems(), statement.getOrderByClause(), scope);
               } else if (statement.getReturnClause().isDistinct()) {
                 // After DISTINCT, ORDER BY can only reference returned columns
-                validateCollapsedOrderByScope(statement.getReturnClause().getReturnItems(), statement.getOrderByClause(), false);
+                validateCollapsedOrderByScope(statement.getReturnClause().getReturnItems(), statement.getOrderByClause(), false, scope);
               } else if (statement.getReturnClause().hasAggregations()) {
                 // Likewise after aggregation: what the projection did not keep, ORDER BY cannot sort
                 // on. Reporting it beats the sort silently doing nothing (issue #5286).
-                validateCollapsedOrderByScope(statement.getReturnClause().getReturnItems(), statement.getOrderByClause(), true);
+                validateCollapsedOrderByScope(statement.getReturnClause().getReturnItems(), statement.getOrderByClause(), true, scope);
               } else {
                 // A plain RETURN keeps its input rows, so its ORDER BY sees the scope that reached the
                 // RETURN plus the columns the RETURN projects - the same rule the non-aggregating WITH
@@ -472,7 +491,9 @@ final class VariableScopeValidator {
     final Set<String> imported;
     Set<String> plainlyImported = null;
     if (explicitSeed != null) {
-      seed = new Scope(explicitSeed);
+      // The names the scope clause imports are global to the body: a WITH that does not list them leaves them in scope (issue #14315).
+      // The old-style importing WITH below is a projection of its own and keeps nothing
+      seed = new Scope(explicitSeed).keeping(explicitSeed);
       imported = explicitSeed;
     } else if (startsWithImportingWith(branch)) {
       // The importing WITH sees only the outer variables it imports, which is what SubqueryStep imports at run time
@@ -689,9 +710,10 @@ final class VariableScopeValidator {
    *                    the scope of ORDER BY items that contain an aggregation
    */
   private static void validateCollapsedOrderByScope(final List<ReturnClause.ReturnItem> items, final OrderByClause orderBy,
-      final boolean aggregating) {
+      final boolean aggregating, final Set<String> scope) {
     final Set<String> projectedNames = new HashSet<>();
-    final Set<String> orderByScope = new HashSet<>();
+    // what the enclosing subquery makes global to its body stays readable, as in the WITH that precedes (issue #14315)
+    final Set<String> orderByScope = new HashSet<>(Scope.keptBy(scope));
     for (final ReturnClause.ReturnItem item : items) {
       projectedNames.add(item.getOutputName());
       if (item.getAlias() != null)
@@ -768,7 +790,7 @@ final class VariableScopeValidator {
    */
   private static Set<String> withWhereScope(final WithClause withClause, final Set<String> scope, final boolean hasWildcard) {
     final boolean collapsing = !hasWildcard && (withClause.hasAggregations() || withClause.isDistinct());
-    final Set<String> whereScope = collapsing ? new Scope() : new Scope(scope);
+    final Set<String> whereScope = collapsing ? new Scope().keeping(Scope.keptBy(scope)) : new Scope(scope);
     for (final ReturnClause.ReturnItem item : withClause.getItems())
       if (item.getAlias() != null)
         whereScope.add(item.getAlias());
@@ -937,11 +959,12 @@ final class VariableScopeValidator {
     if (parsedSubquery == null)
       // Best-effort AST build declined the body (#5626 case): nothing to statically check, falls back to text execution.
       return;
+    // The outer variables are global to the body: a WITH of the body that does not list them leaves them readable (issue #14315)
     if (parsedSubquery instanceof UnionStatement union) {
       for (final CypherStatement branch : union.getQueries())
-        validateVariableScope(branch, new Scope(outerScope), Set.of());
+        validateVariableScope(branch, new Scope(outerScope).keeping(outerScope), Set.of());
     } else
-      validateVariableScope(parsedSubquery, new Scope(outerScope), Set.of());
+      validateVariableScope(parsedSubquery, new Scope(outerScope).keeping(outerScope), Set.of());
   }
 
   private static void checkBooleanExpressionScope(final BooleanExpression boolExpr, final Set<String> scope) {
