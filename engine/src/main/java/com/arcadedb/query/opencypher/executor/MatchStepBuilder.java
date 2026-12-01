@@ -150,10 +150,11 @@ final class MatchStepBuilder {
     // outer row; writing a cheap standalone node first would otherwise re-run an expensive traversal
     // once per node. The passes that rank independent components are scoped to a leading, non-optional MATCH (no prior input
     // row) so they never interact with input-driven reverse-traversal or OPTIONAL null semantics; the connectivity order of the
-    // parts of one component (issue #14373) also applies to a MATCH after another clause, which knows the variables that
-    // clause bound. Cartesian product is commutative, so the result set is unchanged.
-    List<PathPattern> pathPatterns = (!isOptional && matchClause.getPathPatterns().size() > 1)
-        ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null ? null : boundVariables)
+    // parts of one component (issue #14373) also applies to a MATCH after another clause and to an OPTIONAL MATCH, whose
+    // matches are the same whatever order its patterns are walked in, and which know the variables the earlier clauses bound.
+    // Cartesian product is commutative, so the result set is unchanged.
+    List<PathPattern> pathPatterns = matchClause.getPathPatterns().size() > 1
+        ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null && !isOptional ? null : boundVariables)
         : matchClause.getPathPatterns();
     // Never written back to the parsed clause: the patterns this clause walks back to front go in a copy
     boolean pathPatternsCopied = false;

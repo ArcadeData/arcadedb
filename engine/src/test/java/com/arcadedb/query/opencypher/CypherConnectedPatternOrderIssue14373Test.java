@@ -19,12 +19,14 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.event.AfterRecordReadListener;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -128,6 +130,20 @@ class CypherConnectedPatternOrderIssue14373Test extends TestHelper {
   }
 
   @Test
+  void anOptionalMatchIsOrderedToo() {
+    final String last = FIRST_CHAIN + ", " + SECOND_CHAIN + ", " + CONNECTING;
+    final String second = FIRST_CHAIN + ", " + CONNECTING + ", " + SECOND_CHAIN;
+    // the keyword of the helpers' MATCH becomes OPTIONAL MATCH
+    final String before = "MATCH (zz:G {name: 'g1'}) OPTIONAL ";
+    assertThat(pairs(before, last)).hasSize(PAIRS).isEqualTo(pairs(before, second));
+    assertThat(readsOfL(before, last)).as("records of L read: the order of the connecting pattern second does the same work")
+        .isEqualTo(readsOfL(before, second));
+    // nothing matches: the one row of zz stays, with nulls
+    assertThat(pairs("MATCH (zz:G {name: 'g1'}) OPTIONAL ", "(x:L)-[:IN]->(gx:G {name: 'none'}), (y:L)-[:IN]->(gy:G {name: 'g2'}), (x)-[:KNOWS]-(y)"))
+        .containsExactly("null>null");
+  }
+
+  @Test
   void thePatternThatSharesAVariableTheRowHoldsGoesFirst() {
     // a0 is the first L; its one KNOWS partner y fixes g, and the other PAIRS - 1 nodes z of g answer (z = y would use the IN
     // relationship of y twice), whichever order the patterns are written in
@@ -143,6 +159,29 @@ class CypherConnectedPatternOrderIssue14373Test extends TestHelper {
     });
     assertThat(rows).hasSize(PAIRS - 1).first().isEqualTo(String.valueOf(PAIRS + 2));
     assertThat(profileTotalRows(before, patterns, " OPTIONAL MATCH (a0)-[:LIKES]->(l) RETURN count(*) AS c")).isLessThan((long) PAIRS * PAIRS);
+  }
+
+  /**
+   * The records of type L a statement reads (the PROFILE of an OPTIONAL MATCH shows only the first step of its chain, and a
+   * record the transaction already holds is not read again, so this tells the plans apart rather than measuring their cost).
+   */
+  private long readsOfL(final String before, final String patterns) {
+    final AtomicLong reads = new AtomicLong();
+    final AfterRecordReadListener listener = record -> {
+      reads.incrementAndGet();
+      return record;
+    };
+    database.getSchema().getType("L").getEvents().registerListener(listener);
+    try {
+      database.transaction(() -> {
+        final ResultSet rs = database.query("opencypher", before + "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN count(*) AS c");
+        while (rs.hasNext())
+          rs.next();
+      });
+    } finally {
+      database.getSchema().getType("L").getEvents().unregisterListener(listener);
+    }
+    return reads.get();
   }
 
   private List<String> pairs(final String patterns) {
