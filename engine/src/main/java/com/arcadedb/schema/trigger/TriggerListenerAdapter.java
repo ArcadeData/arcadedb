@@ -30,6 +30,7 @@ import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordReadListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
+import com.arcadedb.event.NamedListener;
 import com.arcadedb.schema.Trigger;
 
 /**
@@ -40,7 +41,7 @@ import com.arcadedb.schema.Trigger;
  */
 public class TriggerListenerAdapter implements
     BeforeRecordCreateListener, BeforeRecordReadListener, BeforeRecordUpdateListener, BeforeRecordDeleteListener,
-    AfterRecordCreateListener, AfterRecordReadListener, AfterRecordUpdateListener, AfterRecordDeleteListener {
+    AfterRecordCreateListener, AfterRecordReadListener, AfterRecordUpdateListener, AfterRecordDeleteListener, NamedListener {
 
   private final Trigger trigger;
   private final TriggerExecutor executor;
@@ -54,6 +55,11 @@ public class TriggerListenerAdapter implements
 
   public Trigger getTrigger() {
     return trigger;
+  }
+
+  @Override
+  public String getListenerName() {
+    return trigger.getName();
   }
 
   public void cleanup() {
