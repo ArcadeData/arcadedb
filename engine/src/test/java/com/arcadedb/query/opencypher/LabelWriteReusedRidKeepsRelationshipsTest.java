@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -58,7 +59,7 @@ class LabelWriteReusedRidKeepsRelationshipsTest extends TestHelper {
           try {
             database.transaction(() -> database.command("opencypher", statement, Map.of("id", id)).close(), true, 0);
           } catch (final Exception e) {
-            // A REFUSED WRITE IS CONTENTION (A FAILURE MODE OF ITS OWN IS THE SUBJECT OF #14066): ONLY THE STATE IT LEAVES IS CHECKED
+            // A refused write is contention (a failure mode of its own is the subject of #14066): only the state it leaves is checked
           }
         }
       }, "label-writer-" + t));
@@ -70,7 +71,7 @@ class LabelWriteReusedRidKeepsRelationshipsTest extends TestHelper {
     final List<String> pairs = new ArrayList<>();
     try (final ResultSet rs = database.query("opencypher", "MATCH (a:V)-[:R]->(b:V) RETURN a.id AS a, b.id AS b ORDER BY a, b")) {
       while (rs.hasNext()) {
-        final var row = rs.next();
+        final Result row = rs.next();
         pairs.add(row.<Integer>getProperty("a") + "->" + row.<Integer>getProperty("b"));
       }
     }
