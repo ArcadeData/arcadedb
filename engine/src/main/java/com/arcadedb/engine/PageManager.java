@@ -52,12 +52,14 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.logging.Level;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 /**
  * Manages pages from disk to RAM. Each page can have different size.
@@ -2194,9 +2196,14 @@ public class PageManager extends LockContext {
   }
 
   public void overwritePage(final MutablePage page) throws IOException {
-    readCache.remove(page.pageId);
+    final int stripe = beginVersionPublication(page.pageId);
+    try {
+      readCache.remove(page.pageId);
 
-    flushPage(page);
+      flushPage(page);
+    } finally {
+      endVersionPublication(stripe);
+    }
 
     if (LogManager.instance().isLoggable(this, Level.FINE))
       LogManager.instance().log(this, Level.FINE, "Overwritten page %s (size=%d threadId=%d)", null, page, page.getPhysicalSize(),
@@ -2695,10 +2702,15 @@ public class PageManager extends LockContext {
     boolean handedOver = false;
     // the page after which midway runs: the first half of the pages is in the read cache then, the second half is not
     final int half = midway == null ? -1 : (updatedPages.size() + 1) / 2 - 1;
+    // the publications this call started, closed in the finally once every page is in the flush pipeline or on disk
+    final int[] stripes = new int[updatedPages.size()];
+    int started = 0;
     try {
       if (asyncFlush) {
         int i = 0;
         for (final MutablePage page : updatedPages) {
+          stripes[i] = beginVersionPublication(page.getPageId());
+          started = i + 1;
           putPageInReadCache(new CachedPage(page, true));
           if (i++ == half)
             midway.run();
@@ -2718,6 +2730,8 @@ public class PageManager extends LockContext {
         final List<MutablePage> pages = updatedPages instanceof ArrayList ? new ArrayList<>(updatedPages) : updatedPages;
         int i = 0;
         for (final MutablePage page : pages) {
+          stripes[i] = beginVersionPublication(page.getPageId());
+          started = i + 1;
           // An older copy of this page can still be in the asynchronous pipeline: committed before the database
           // switched to synchronous flush, or by a commit that asked for async flush. Written after this page it would
           // revert it on disk (issue #13441). The write is therefore recorded under the page's I/O lock, which makes the
@@ -2741,6 +2755,8 @@ public class PageManager extends LockContext {
         }
       }
     } finally {
+      for (int k = 0; k < started; k++)
+        endVersionPublication(stripes[k]);
       if (flushSlotReserved && !handedOver)
         // The read-cache loop above threw, or anything a later refactor puts before the hand-off does: the enqueue
         // was never reached, so the slot goes back rather than being held by a publication that is not going to
@@ -3008,6 +3024,38 @@ public class PageManager extends LockContext {
 
   private CachedPage loadPage(final PageId pageId, final int size, final boolean createIfNotExists, final boolean cache)
       throws IOException {
+    if (!cache)
+      return readPageImage(pageId, size, createIfNotExists, false);
+
+    // An image that came from the queue or the file is offered to the read cache only if no publication of a version of this
+    // page's stripe started after the first look (see publicationsStarted). Otherwise the image may already be superseded by a
+    // version that was committed, evicted again and not yet (or no longer) visible to the look, and it is read again
+    final int stripe = publicationStripe(pageId);
+    for (int attempt = 1; ; attempt++) {
+      final int finishedBefore = publicationsFinished.get(stripe);
+      final boolean quiet = publicationsStarted.get(stripe) == finishedBefore;
+
+      final CachedPage page = readPageImage(pageId, size, createIfNotExists, true);
+      if (page == null)
+        return null;
+
+      final Consumer<PageId> hook = TEST_LOADED_IMAGE_HOOK;
+      if (hook != null)
+        hook.accept(pageId);
+
+      if (quiet && putLoadedPageInReadCache(page, stripe, finishedBefore))
+        return page;
+
+      // Served to this caller, not cached: caching it could poison the cache with a superseded version
+      if (attempt >= LOAD_ATTEMPTS)
+        return page;
+      Thread.yield();
+    }
+  }
+
+  /** The newest image of the page the flush queue or the file holds. Nothing is cached here. */
+  private CachedPage readPageImage(final PageId pageId, final int size, final boolean createIfNotExists, final boolean cache)
+      throws IOException {
     final DatabaseInternal database = (DatabaseInternal) pageId.getDatabase();
 
     // ASSURE THE PAGE IS NOT IN THE FLUSHING QUEUE. A single read with no null check: the page belongs to an OPEN
@@ -3056,9 +3104,6 @@ public class PageManager extends LockContext {
 
     totalPagesRead.incrementAndGet();
     totalPagesReadSize.addAndGet(page.getPhysicalSize());
-
-    if (cache)
-      putPageInReadCache(page);
 
     return page;
   }
@@ -3199,6 +3244,39 @@ public class PageManager extends LockContext {
     lastCheckForRAM = CoarseClock.currentTimeMillis();
   }
 
+  // Publication stripes (seqlock per group of pages). Every path that makes a NEW version of a page visible - the commit's cache put
+  // followed by the flush enqueue, the synchronous write, the replay's file write followed by its cache put - counts itself in
+  // publicationsStarted BEFORE the first step and in publicationsFinished AFTER the last. A reader that loaded an image from the
+  // file (or the flush queue) may cache it only if no publication of its stripe started since it looked, see loadPage. Without it a
+  // committed version that was evicted from the cache before it reached the flush queue (or that was flushed and evicted while
+  // the reader was between its file read and its cache put) could be replaced in the cache by the older image the reader holds, and
+  // that image then answered getMostRecentVersionOfPage, so a transaction built on it passed the version check and overwrote the
+  // committed version.
+  private static final int PUBLICATION_STRIPES = 4096;
+  private static final int LOAD_ATTEMPTS       = 4;
+
+  private final AtomicIntegerArray publicationsStarted  = new AtomicIntegerArray(PUBLICATION_STRIPES);
+  private final AtomicIntegerArray publicationsFinished = new AtomicIntegerArray(PUBLICATION_STRIPES);
+
+  /** Test-only: called once per loadPage attempt, after the image was read and before it is offered to the read cache. */
+  static volatile Consumer<PageId> TEST_LOADED_IMAGE_HOOK = null;
+
+  private static int publicationStripe(final PageId pageId) {
+    final int h = pageId.getFileId() * 0x9E3779B1 + pageId.getPageNumber();
+    return (h ^ (h >>> 16)) & (PUBLICATION_STRIPES - 1);
+  }
+
+  /** Marks a publication of a new version of {@code pageId} as started. Pair with {@link #endVersionPublication} in a finally. */
+  int beginVersionPublication(final PageId pageId) {
+    final int stripe = publicationStripe(pageId);
+    publicationsStarted.incrementAndGet(stripe);
+    return stripe;
+  }
+
+  void endVersionPublication(final int stripe) {
+    publicationsFinished.incrementAndGet(stripe);
+  }
+
   // Reused per-thread slot for the RAM delta decided inside VERSION_MONOTONIC_MERGE: keeps the put hot
   // path allocation-free (a capturing lambda + holder array per call would rely on escape analysis that is
   // not guaranteed under a megamorphic merge call site).
@@ -3245,6 +3323,41 @@ public class PageManager extends LockContext {
       removeOwnPageFromCache(page);
 
     checkForPageDisposal();
+  }
+
+  /**
+   * Offers an image loaded from the file or the flush queue to the read cache. Unlike {@link #putPageInReadCache} it is refused, and
+   * answers {@code false}, when a publication of the page's stripe started after {@code finishedBefore} was read: the check runs
+   * INSIDE the compute, so it is atomic with the publisher's own put and with an eviction of the same key (both are bin-locked on it).
+   */
+  private boolean putLoadedPageInReadCache(final CachedPage page, final int stripe, final int finishedBefore) {
+    final BasicDatabase database = page.getPageId().getDatabase();
+    if (!database.isOpen())
+      return true;
+
+    final long[] ramDelta = PUT_RAM_DELTA.get();
+    ramDelta[0] = 0;
+    final boolean[] accepted = new boolean[1];
+    readCache.compute(page.getPageId(), (id, prev) -> {
+      if (publicationsStarted.get(stripe) != finishedBefore)
+        return prev;
+      accepted[0] = true;
+      if (prev == null) {
+        ramDelta[0] = page.getPhysicalSize();
+        return page;
+      }
+      return VERSION_MONOTONIC_MERGE.apply(prev, page);
+    });
+    if (!accepted[0])
+      return false;
+    if (ramDelta[0] != 0)
+      totalReadCacheRAM.addAndGet(ramDelta[0]);
+
+    if (!database.isOpen())
+      removeOwnPageFromCache(page);
+
+    checkForPageDisposal();
+    return true;
   }
 
   /** Removes {@code page} from the read cache only if the cache still holds that very instance (#12244). */
