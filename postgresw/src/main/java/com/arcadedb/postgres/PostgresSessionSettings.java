@@ -269,7 +269,7 @@ final class PostgresSessionSettings {
 
   /**
    * A text the client sent as a log record shows it: on one line and no longer than {@link #MAX_LOGGED_TEXT} characters, the
-   * cut marked. The same instance when there is nothing to change.
+   * cut marked. The same instance when there is nothing to change. Package-private so that a test states its limits.
    */
   static String loggedText(final String text) {
     if (text == null || text.length() <= MAX_LOGGED_TEXT)

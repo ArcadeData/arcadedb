@@ -636,7 +636,9 @@ class PostgresSessionSettingsIT extends PostgresWireProtocolTestBase {
       }
     }
 
-    assertThat(records).isNotEmpty();
+    assertThat(records).as("the refusal of the role parameter is reported").anyMatch(record -> record.contains("marker-wire-one"));
+    assertThat(records).as("the refusal of the parameter named by options is reported")
+        .anyMatch(record -> record.contains("marker-wire-three"));
     for (final String record : records)
       assertThat(record).doesNotContain("\n", "\r");
     assertThat(records.stream().filter(record -> record.contains("DateStyle output")).count()).isLessThanOrEqualTo(1);

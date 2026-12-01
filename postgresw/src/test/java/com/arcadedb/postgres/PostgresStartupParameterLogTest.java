@@ -37,19 +37,29 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PostgresStartupParameterLogTest {
   private static final Level[] LEVELS = { Level.SEVERE, Level.WARNING, Level.INFO, Level.CONFIG, Level.FINE, Level.FINER, Level.FINEST };
 
+  // The characters that end a line or rewrite a terminal, spelled by code so that none of them sits in this source file
+  private static final char   LINE_SEPARATOR = (char) 0x2028;
+  private static final char   NEXT_LINE      = (char) 0x0085;
+  private static final char   ESCAPE         = (char) 0x001B;
+  private static final char[] LINE_BREAKS    = { '\n', '\r', LINE_SEPARATOR, NEXT_LINE, ESCAPE };
+
   @Test
   void aRefusedValueIsLoggedOnOneLine() {
     final PostgresSessionSettings settings = new PostgresSessionSettings();
 
     final List<String> records;
     try (final LogCapture capture = new LogCapture()) {
-      settings.setFromStartup("role", "marker-line-one\r\nmarker-line-two marker-line-three\u0085marker-line-four\u001b[0m");
+      settings.setFromStartup("role",
+          "marker-line-one\r\nmarker-line-two" + LINE_SEPARATOR + "marker-line-three" + NEXT_LINE + "marker-line-four" + ESCAPE + "[0m");
       records = recordsContaining(capture, "marker-line-one");
     }
 
     assertThat(records).as("the refusal is still reported").isNotEmpty();
-    for (final String record : records)
-      assertThat(record).doesNotContain("\n", "\r", " ", "\u0085", "\u001b");
+    for (final String record : records) {
+      assertOneLine(record);
+      assertThat(record).as("each character that ended a line is replaced, not dropped")
+          .contains("marker-line-one  marker-line-two marker-line-three marker-line-four [0m");
+    }
   }
 
   @Test
@@ -64,7 +74,7 @@ class PostgresStartupParameterLogTest {
 
     assertThat(records).isNotEmpty();
     for (final String record : records)
-      assertThat(record).doesNotContain("\n", "\r");
+      assertOneLine(record);
   }
 
   @Test
@@ -91,7 +101,8 @@ class PostgresStartupParameterLogTest {
     assertThat(cut).hasSize(PostgresSessionSettings.MAX_LOGGED_TEXT).endsWith("...").startsWith("xxx");
 
     // The cut falls between the two halves of a surrogate pair: the pair is dropped whole
-    final String pairs = "x".repeat(PostgresSessionSettings.MAX_LOGGED_TEXT - 4) + "😀😀😀";
+    final String pair = new String(Character.toChars(0x1F600));
+    final String pairs = "x".repeat(PostgresSessionSettings.MAX_LOGGED_TEXT - 4) + pair + pair + pair;
     final String cutBeforePair = PostgresSessionSettings.loggedText(pairs);
     assertThat(cutBeforePair.length()).isLessThanOrEqualTo(PostgresSessionSettings.MAX_LOGGED_TEXT);
     assertThat(cutBeforePair).endsWith("x...");
@@ -158,6 +169,11 @@ class PostgresStartupParameterLogTest {
 
     assertThat(settings.show("datestyle")).isEqualTo("ISO, DMY");
     assertThat(settings.show("application_name")).isEqualTo("marker-accepted");
+  }
+
+  private static void assertOneLine(final String record) {
+    for (final char c : LINE_BREAKS)
+      assertThat(record.indexOf(c)).as("the record holds the character U+%04X: %s", (int) c, record).isNegative();
   }
 
   private static List<String> recordsContaining(final LogCapture capture, final String text) {
