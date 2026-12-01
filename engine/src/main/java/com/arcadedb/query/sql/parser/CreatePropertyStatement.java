@@ -110,52 +110,60 @@ public class CreatePropertyStatement extends DDLStatement {
           "Property '" + typeName + "." + propertyName.getStringValue() + "' already exists");
 
     final Type type = Type.valueOf(propertyType.getStringValue().toUpperCase(Locale.ENGLISH));
-
-    // CREATE IT LOCALLY
     final String ofTypeAsString = ofType != null ? ofType.getStringValue() : null;
-    final Property internalProp;
-    try {
-      internalProp = typez.createProperty(propertyName.getStringValue(), type, ofTypeAsString);
-    } catch (final AlreadyExistsException e) {
-      // The check above ran outside the schema write lock: a concurrent statement can create the property between it
-      // and the creation, which re-checks under the lock. IF NOT EXISTS answers the same row as when it saw the property
-      // (issue #11040)
-      if (ifNotExists && typez.existsPolymorphicProperty(propertyName.getStringValue())) {
-        result.setProperty("created", false);
-        return;
-      }
-      throw e;
-    }
-    result.setProperty("created", true);
-    try {
-      for (final CreatePropertyAttributeStatement attr : attributes) {
-        final Object val = attr.setOnProperty(internalProp, context);
-        result.setProperty(attr.settingName.getStringValue(), val);
-      }
 
-      // The documentation promises that the creation fails over incompatible stored data (#9112), and the planners trust
-      // MANDATORY + NOTNULL to mean that an index on the property holds every record (#8943)
-      ExistingRecordsCheck.requireDeclaration(db, typez, internalProp);
-    } catch (final RuntimeException e) {
-      // LEAVE THE SCHEMA AS IT WAS BEFORE THE STATEMENT
+    // The CUSTOM values are computed BEFORE anything is created, as CREATE TYPE computes its own: a value that cannot be computed refuses
+    // the statement before it has changed the schema, and a user expression never runs under the write lock the frame below holds
+    final Map<String, Object> customValues = new LinkedHashMap<>();
+    for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet())
+      customValues.put(entry.getKey().getStringValue(), entry.getValue().execute((Identifiable) null, context));
+
+    // ONE SCHEMA PUBLICATION FOR THE WHOLE STATEMENT, as for CREATE TYPE (issue #10147): the property, each attribute, the check of the
+    // stored records and the CUSTOM values used to be a publication of schema.json of their own, so a process that died between them left
+    // the property created without the attributes the statement asked for (MANDATORY, READONLY, REGEXP, MIN, MAX), and the retry of the
+    // statement was refused because the property exists. Nothing is written until the frame ends, and a refusal inside it is undone
+    // before it ends, so the file holds the schema as it was or the property with everything the statement set
+    context.getDatabase().getSchema().bulkChange(() -> {
+      // CREATE IT LOCALLY
+      final Property internalProp;
       try {
-        typez.dropProperty(propertyName.getStringValue());
-      } catch (final RuntimeException dropFailure) {
-        e.addSuppressed(dropFailure);
+        internalProp = typez.createProperty(propertyName.getStringValue(), type, ofTypeAsString);
+      } catch (final AlreadyExistsException e) {
+        // The check above ran outside the schema write lock: a concurrent statement can create the property between it
+        // and the creation, which re-checks under the lock. IF NOT EXISTS answers the same row as when it saw the property
+        // (issue #11040)
+        if (ifNotExists && typez.existsPolymorphicProperty(propertyName.getStringValue())) {
+          result.setProperty("created", false);
+          return;
+        }
+        throw e;
       }
-      throw e;
-    }
+      result.setProperty("created", true);
+      try {
+        for (final CreatePropertyAttributeStatement attr : attributes) {
+          final Object val = attr.setOnProperty(internalProp, context);
+          result.setProperty(attr.settingName.getStringValue(), val);
+        }
 
-    if (!customProperties.isEmpty()) {
-      final Map<String, Object> applied = new LinkedHashMap<>();
-      for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet()) {
-        final String key = entry.getKey().getStringValue();
-        final Object value = entry.getValue().execute((Identifiable) null, context);
-        internalProp.setCustomValue(key, value);
-        applied.put(key, value);
+        // The documentation promises that the creation fails over incompatible stored data (#9112), and the planners trust
+        // MANDATORY + NOTNULL to mean that an index on the property holds every record (#8943)
+        ExistingRecordsCheck.requireDeclaration(db, typez, internalProp);
+      } catch (final RuntimeException e) {
+        // LEAVE THE SCHEMA AS IT WAS BEFORE THE STATEMENT
+        try {
+          typez.dropProperty(propertyName.getStringValue());
+        } catch (final RuntimeException dropFailure) {
+          e.addSuppressed(dropFailure);
+        }
+        throw e;
       }
-      result.setProperty("custom", applied);
-    }
+
+      if (!customValues.isEmpty()) {
+        for (final Map.Entry<String, Object> entry : customValues.entrySet())
+          internalProp.setCustomValue(entry.getKey(), entry.getValue());
+        result.setProperty("custom", new LinkedHashMap<>(customValues));
+      }
+    });
   }
 
   @Override
