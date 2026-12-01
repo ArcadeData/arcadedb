@@ -61,6 +61,7 @@ public class TerminalParser extends DefaultParser {
   private boolean scriptBlocks          = true;
   private boolean blockCommentOpen      = false;
   private int     unbalancedBraceOffset = -1;
+  private long    examinedCharacters    = 0L;
 
   /**
    * Returns true if the text of the last parse ends inside a block comment, so the following lines are still part of it. Valid
@@ -78,6 +79,14 @@ public class TerminalParser extends DefaultParser {
    */
   public int getUnbalancedBraceOffset() {
     return unbalancedBraceOffset;
+  }
+
+  /**
+   * How many characters {@link #parse(String, int, ParseContext)} was given in all, so that a caller (and its test) can tell how much
+   * text it made the parser go through, which the clock cannot say reliably.
+   */
+  long getExaminedCharacters() {
+    return examinedCharacters;
   }
 
   /**
@@ -165,6 +174,7 @@ public class TerminalParser extends DefaultParser {
     if (line == null)
       return null;
 
+    examinedCharacters += line.length();
     final List<String> words = new LinkedList();
     final StringBuilder current = new StringBuilder();
     int wordCursor = -1;
