@@ -319,6 +319,20 @@ public class TraversalPath {
   }
 
   /**
+   * Returns an independent copy of this path: it holds lists of its own, so a later {@link #addStep} or {@link #removeLastStep()}
+   * of this path cannot change what the copy reads.
+   */
+  TraversalPath copy() {
+    return new TraversalPath(new ArrayList<>(vertices), new ArrayList<>(edges), deletions);
+  }
+
+  /** Removes the last step added by {@link #addStep}: the walks that extend and retract one working path use it to backtrack. */
+  void removeLastStep() {
+    edges.remove(edges.size() - 1);
+    vertices.remove(vertices.size() - 1);
+  }
+
+  /**
    * Adds a step to this path (mutates the path).
    *
    * @param edge   edge to add
