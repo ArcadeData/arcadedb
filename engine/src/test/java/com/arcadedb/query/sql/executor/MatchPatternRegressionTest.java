@@ -1165,4 +1165,95 @@ class MatchPatternRegressionTest extends TestHelper {
         "1.1@1[1.1]", "2.1@2[1.1, 2.1]", "2.0@2[1.1, 2.0]", //
         "1.0@1[1.0]", "2.1@2[1.0, 2.1]", "2.0@2[1.0, 2.0]");
   }
+
+  // ---- #13766: the walk saves and restores the context once per row, not once per vertex ----
+  private static final String BINDING_PROBE = "issue13766BindingProbe";
+
+  /**
+   * Regression test for issue #13766.
+   * <p>
+   * The walk binds {@code $depth} and {@code $currentMatch} at every vertex and {@code $matched} once per row. The filter
+   * rejects depths 0 and 1, so one row is the end of several visits: each of them still sees its own vertex and depth.
+   */
+  @Test
+  void everyVertexOfTheWalkSeesItsOwnBindings() {
+    whileLazyPathsGraph();
+    assertThat(ids("MATCH {type: N, where: (layer = 0 AND k = 0), as: a}.out('E'){while: ($depth < 3), "
+        + "where: ($depth = 2 AND $currentMatch.layer = $depth AND $matched.a.k = 0), as: b} RETURN b.layer AS id"))
+        .containsExactly(2, 2, 2, 2);
+    // THE SAME ON THE CYCLE, WHERE A VERTEX COMES BACK AT EVERY OTHER DEPTH
+    assertThat(ids("MATCH {type: C, where: (id = 0), as: a}.out('CE'){while: ($depth < 5), "
+        + "where: ($currentMatch.id = $depth % 2 AND $matched.a.id = 0), as: b} RETURN b.id AS id"))
+        .containsExactly(0, 1, 0, 1, 0, 1);
+  }
+
+  /**
+   * Regression test for issue #13766.
+   * <p>
+   * The walk's bindings are given back before every row leaves the step: what the rest of the plan evaluates for a row does
+   * not see the {@code $depth} or {@code $currentMatch} of the vertex the walk stopped at.
+   */
+  @Test
+  void theWalkLeavesNoBindingBehindForTheRows() {
+    whileLazyPathsGraph();
+    final List<String> seen = Collections.synchronizedList(new ArrayList<>());
+    final SQLQueryEngine sql = (SQLQueryEngine) database.getQueryEngine("sql");
+    sql.getFunctionFactory().register(new SQLFunctionAbstract(BINDING_PROBE) {
+      @Override
+      public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
+          final CommandContext context) {
+        seen.add(params[0] + ":" + context.getVariable("depth") + ":" + (context.getVariable("currentMatch") != null));
+        return true;
+      }
+
+      @Override
+      public String getSyntax() {
+        return BINDING_PROBE + "(<where>)";
+      }
+    });
+    try {
+      try (final ResultSet rs = database.query("sql", "MATCH {type: C, where: (id = 0), as: a}.out('CE'){while: ($depth < 2 AND "
+          + BINDING_PROBE + "('walk')), as: b} RETURN b.id AS id, " + BINDING_PROBE + "('row') AS probe")) {
+        assertThat(rs.stream().map(r -> r.<Integer>getProperty("id")).toList()).containsExactly(0, 1, 0);
+      }
+      // THE CONTROL: INSIDE THE WALK THE BINDINGS ARE THERE
+      assertThat(seen.stream().filter(s -> s.startsWith("walk:")).toList()).containsExactly("walk:0:true", "walk:1:true");
+      assertThat(seen.stream().filter(s -> s.startsWith("row:")).toList()).containsExactly("row:null:false", "row:null:false",
+          "row:null:false");
+    } finally {
+      sql.getFunctionFactory().unregister(BINDING_PROBE);
+    }
+  }
+
+  /**
+   * Regression test for issue #13766.
+   * <p>
+   * A neighbour that becomes a frame is no longer released and charged again: the element cap still counts the current path
+   * and the neighbours pending on it. Down the ladder to depth 10 that is 11 frames and one pending neighbour on each of the
+   * first 10, so a cap of 21 lets the walk finish and a cap of 20 stops it.
+   */
+  @Test
+  void theElementCapCountsTheCurrentPathAndItsPendingNeighbours() {
+    whileLazyPathsGraph();
+    final String query = "MATCH {type: N, where: (layer = 0 AND k = 0), as: a}.out('E'){while: ($depth < 10), as: b} RETURN b";
+    final Object previousCap = database.getConfiguration().getValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP);
+    try {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 21L);
+      try (final ResultSet rs = database.query("sql", query)) {
+        // 2^0 + 2^1 + ... + 2^10 PATHS
+        assertThat(rs.stream().count()).isEqualTo(2047L);
+      }
+
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 20L);
+      assertThatThrownBy(() -> {
+        try (final ResultSet rs = database.query("sql", query)) {
+          while (rs.hasNext())
+            rs.next();
+        }
+      }).isInstanceOf(HeapLimitExceededException.class).hasMessageContaining("MATCH while/maxDepth traversal")
+          .hasMessageContaining("(20)");
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, previousCap);
+    }
+  }
 }
