@@ -20,10 +20,12 @@ package com.arcadedb.integration.importer;
 
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 public class AnalyzedSchema {
   private final Map<String, AnalyzedEntity> entities = new LinkedHashMap<>();
+  private final Map<String, List<String>>  headerNames = new LinkedHashMap<>();
   private final long                        maxValueSampling;
 
   public AnalyzedSchema(final long maxValueSampling) {
@@ -42,6 +44,19 @@ public class AnalyzedSchema {
 
   public Collection<AnalyzedEntity> getEntities() {
     return entities.values();
+  }
+
+  /**
+   * Remembers the column names the header of the source of {@code entityName} declares. They exist even when no row ever
+   * created the entity, or when the rows sampled by the analysis left a column without a property.
+   */
+  public void setHeaderNames(final String entityName, final List<String> names) {
+    headerNames.put(entityName, List.copyOf(names));
+  }
+
+  /** @return the column names the header declares, {@code null} when the analysis saw no header */
+  public List<String> getHeaderNames(final String entityName) {
+    return headerNames.get(entityName);
   }
 
   public AnalyzedEntity getEntity(final String name) {

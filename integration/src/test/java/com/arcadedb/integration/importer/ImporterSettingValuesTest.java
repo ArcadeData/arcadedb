@@ -54,7 +54,11 @@ class ImporterSettingValuesTest {
   }
 
   private void importDocuments(final String... extraArgs) throws Exception {
-    Files.writeString(FILE.toPath(), "id,name\n1,A\n2,B\n", StandardCharsets.UTF_8);
+    importDocumentsOf("id,name\n1,A\n2,B\n", extraArgs);
+  }
+
+  private void importDocumentsOf(final String content, final String... extraArgs) throws Exception {
+    Files.writeString(FILE.toPath(), content, StandardCharsets.UTF_8);
     final String[] base = { "-documents", "file://" + FILE.getAbsolutePath(), "-database", DATABASE, "-forceDatabaseCreate", "true",
         "-documentType", "Doc" };
     final String[] args = new String[base.length + extraArgs.length];
@@ -86,5 +90,22 @@ class ImporterSettingValuesTest {
     try (final var database = new DatabaseFactory(DATABASE).open()) {
       assertThat(database.countType("Doc", false)).isEqualTo(2L);
     }
+  }
+
+  @Test
+  void aHeaderOnlySourceIsCheckedAgainstItsHeader() throws Exception {
+    assertThatThrownBy(() -> importDocumentsOf("id,name\n", "-typeIdProperty", "nosuch")).hasStackTraceContaining(
+        "Property Id 'Doc.nosuch' is null");
+
+    importDocumentsOf("id,name\n", "-typeIdProperty", "id");
+  }
+
+  @Test
+  void aColumnTheSampledRowsLeftEmptyIsStillAColumn() throws Exception {
+    // the sampled first row is short, so the analysis derives no property for "id", which the header declares
+    importDocumentsOf("name,id\nA\nB,2\n", "-typeIdProperty", "id", "-analysisLimitEntries", "1");
+
+    assertThatThrownBy(() -> importDocumentsOf("name,id\nA\nB,2\n", "-typeIdProperty", "nosuch", "-analysisLimitEntries", "1"))
+        .hasStackTraceContaining("Property Id 'Doc.nosuch' is null");
   }
 }
