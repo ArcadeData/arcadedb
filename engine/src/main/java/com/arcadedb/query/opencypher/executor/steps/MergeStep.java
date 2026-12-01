@@ -53,6 +53,7 @@ import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.CypherVertexReload;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
@@ -234,9 +235,11 @@ public class MergeStep extends AbstractExecutionStep {
                 // pattern of the MERGE then starts from: merged against the live record, not the deleted one (issue #13655).
                 // Free while the statement replaced nothing
                 labelReplacements.redirect(inputResult);
-                // ...and a node the pattern only reads ({v: x.c}) is read as the earlier rows left it, not as the row got it
-                // (issue #14500). Free while the transaction has written nothing
-                SetClauseApplier.alignAliasesWithWrittenDocs(inputResult, Map.of());
+                // ...and a node the pattern only reads ({v: x.c}), or reads through a list or a map the row holds
+                // ({v: held.n.c}), is read as the earlier rows left it, not as the row got it (issue #14500). Free while the
+                // transaction has written nothing
+                SetClauseApplier.alignAliasesWithWrittenDocs(inputResult, Map.of(), context);
+                HeldCollectionRefresher.of(context).refresh(inputResult);
                 final List<Result> mergedResults = executeMerge(inputResult, labelReplacements);
                 buffer.addAll(mergedResults);
                 if (heapLimit != null)

@@ -160,7 +160,7 @@ public final class SetClauseApplier {
     labelReplacements.redirect(result);
     // ...and every node or relationship the row binds at what an earlier row wrote to it, not only the targets: a variable
     // the clause only reads ("SET b.bal = b.bal + a.bal") held the copy from before that write (issue #14500)
-    alignAliasesWithWrittenDocs(result, writtenDocs);
+    alignAliasesWithWrittenDocs(result, writtenDocs, context);
     // ...and the records the row holds in a list or a map at what this statement wrote so far, so the right-hand sides read
     // it: an UNWIND hands the same list to every row, and the copy an earlier row lined up is not that list (issue #11754)
     heldCollections = HeldCollectionRefresher.of(context);
@@ -589,23 +589,16 @@ public final class SetClauseApplier {
   }
 
   /**
-   * #8538: points every alias of the row that binds the record of a variable target at that target's own instance
-   * (MATCH (d) MERGE (c) binds the same record twice, possibly read at different times). The no-op decision of a MERGE
-   * action compares a value with the target, which is only sound when the right-hand side read the same image of the
-   * record: "ON MATCH SET c.n = d.n + 1" with a stale d and a fresh c computes exactly the value c already holds, and
-   * the skipped write would lose the increment.
-   */
-  /**
    * Points each node, relationship and path the row binds at the copy the statement wrote so far, so a right-hand side reads
    * that write (issue #14500). The step writes one row at a time, so what the transaction wrote is what the rows before this
    * one wrote: never a later row's write. The caller's map is asked first (a write of this clause not saved yet), then the
    * transaction, which also covers a MERGE action and a FOREACH body, whose map is new for each row, and the pattern of a
-   * MERGE ({@link MergeStep}). One hash lookup per
-   * record, nothing while the transaction has written nothing; the records in the row's lists and maps are the
-   * {@link HeldCollectionRefresher}'s.
+   * MERGE ({@link MergeStep}). One hash lookup per record, and nothing at all while neither has written anything. The records
+   * in the row's lists and maps are the {@link HeldCollectionRefresher}'s.
    */
-  static void alignAliasesWithWrittenDocs(final Result result, final Map<RID, MutableDocument> writtenDocs) {
-    if (!(result instanceof ResultInternal row))
+  static void alignAliasesWithWrittenDocs(final Result result, final Map<RID, MutableDocument> writtenDocs,
+      final CommandContext context) {
+    if (!(result instanceof ResultInternal row) || writtenDocs.isEmpty() && !WrittenCopy.resolves(context))
       return;
     final UnaryOperator<Document> latest = doc -> {
       final MutableDocument written = doc.getIdentity() != null ? writtenDocs.get(doc.getIdentity()) : null;
@@ -621,6 +614,13 @@ public final class SetClauseApplier {
     }
   }
 
+  /**
+   * #8538: points every alias of the row that binds the record of a variable target at that target's own instance
+   * (MATCH (d) MERGE (c) binds the same record twice, possibly read at different times). The no-op decision of a MERGE
+   * action compares a value with the target, which is only sound when the right-hand side read the same image of the
+   * record: "ON MATCH SET c.n = d.n + 1" with a stale d and a fresh c computes exactly the value c already holds, and
+   * the skipped write would lose the increment.
+   */
   private void alignAliasesOfTargets(final List<SetClause.SetItem> items, final Result result,
       final Map<RID, MutableDocument> writtenDocs) {
     for (final SetClause.SetItem item : items) {

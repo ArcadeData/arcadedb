@@ -72,12 +72,25 @@ class Issue14500SetReadsEarlierRowWriteTest extends TestHelper {
   void mergePatternPropertiesReadWhatTheEarlierRowsWrote() {
     command(CHAIN + "MERGE (b)-[:LOG]->(l:Log {v: a.bal}) ON CREATE SET b.bal = b.bal + a.bal");
     assertThat(balances()).containsExactly(1L, 2L, 3L);
-    final List<Long> logs = new ArrayList<>();
-    try (final ResultSet rs = database.query("opencypher", "MATCH (l:Log) RETURN l.v AS v ORDER BY v")) {
-      while (rs.hasNext())
-        logs.add(rs.next().<Number>getProperty("v").longValue());
-    }
-    assertThat(logs).containsExactly(1L, 2L);
+    assertThat(logs("l.v")).containsExactly(1L, 2L);
+  }
+
+  /** A node the MERGE pattern reads through a map the row holds is read as the earlier rows left it, as the alias is. */
+  @Test
+  void mergePatternReadsAHeldMapAsTheEarlierRowsLeftIt() {
+    command(CHAIN.replace("WITH a, b ", "WITH a, b, {n: a} AS held ")
+        + "MERGE (b)-[:LOG]->(:Log {v: a.bal, nested: held.n.bal}) ON CREATE SET b.bal = b.bal + a.bal");
+    assertThat(balances()).containsExactly(1L, 2L, 3L);
+    assertThat(logs("l.v")).containsExactly(1L, 2L);
+    assertThat(logs("l.nested")).containsExactly(1L, 2L);
+  }
+
+  /** A node an earlier row's ON CREATE moved to another type (a label write, #13655) and wrote is read with that write. */
+  @Test
+  void mergePatternReadsANodeAnEarlierRowRelabelledAndWrote() {
+    command(CHAIN + "MERGE (b)-[:LOG]->(:Log {v: a.bal}) ON CREATE SET b.bal = b.bal + a.bal, b:Seen");
+    assertThat(balances()).containsExactly(1L, 2L, 3L);
+    assertThat(logs("l.v")).containsExactly(1L, 2L);
   }
 
   @Test
@@ -120,6 +133,15 @@ class Issue14500SetReadsEarlierRowWriteTest extends TestHelper {
 
   private void command(final String cypher) {
     database.transaction(() -> database.command("opencypher", cypher).close());
+  }
+
+  private List<Long> logs(final String expression) {
+    final List<Long> values = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", "MATCH (l:Log) RETURN " + expression + " AS v ORDER BY v")) {
+      while (rs.hasNext())
+        values.add(rs.next().<Number>getProperty("v").longValue());
+    }
+    return values;
   }
 
   private List<Long> balances() {
