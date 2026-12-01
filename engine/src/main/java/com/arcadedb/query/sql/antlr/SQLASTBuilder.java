@@ -2209,23 +2209,39 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   private Identifier optionalAsAlias(final SQLParser.IdentifierContext alias, final TerminalNode as) {
     if (as == null && isBareClauseKeyword(alias.getStart()))
       throw new CommandSQLParsingException(
-          "Syntax error: '" + alias.getText() + "' is a clause keyword and nothing valid follows it, so it would be read as an alias and the clause ignored. "
+          "Syntax error: '" + alias.getText() + "' is a clause keyword, so written without AS it is read as an alias of what precedes it and the clause it stands for is lost. "
               + "Complete the clause, or to use it as an alias write AS " + alias.getText() + " or quote it with backticks");
     return (Identifier) visit(alias);
   }
 
   /**
-   * Refuses a RETURN BEFORE|AFTER|COUNT projection item that is nothing but a clause keyword (issue #13439). That projection is
-   * optional and the clauses come right after it, so in {@code UPDATE person SET a = 1 RETURN AFTER WHERE} the dangling WHERE is
-   * not an alias: it is read as the property to return, and the UPDATE runs on every record. Quoted with backticks, or as part
-   * of a longer expression, the word is a property as before.
+   * Refuses a projection item of an UPDATE or DELETE RETURN or RETURNING that is a clause keyword written without {@code AS}
+   * (issue #13439). The RETURN BEFORE|AFTER|COUNT projection is optional and the clauses come right after it, and RETURNING is
+   * the last clause of the statement, so in {@code UPDATE person SET a = 1 RETURN AFTER WHERE} or {@code DELETE FROM person
+   * RETURNING WHERE} the dangling WHERE is not an alias: it is read as the property to return, and the statement runs on every
+   * record. The same reading wins over the clause when the condition is a bare property, {@code RETURN AFTER WHERE active}: the
+   * item is the property WHERE aliased {@code active}, and the clause is dropped. With AS, with backticks, or as part of a longer
+   * expression, the word is a property as before.
    */
   private static void refuseBareClauseKeywordAsReturnItem(final SQLParser.ProjectionContext projection) {
-    for (final SQLParser.ProjectionItemContext item : projection.projectionItem())
-      if (item.getStart() == item.getStop() && isBareClauseKeyword(item.getStart()))
-        throw new CommandSQLParsingException(
-            "Syntax error: '" + item.getText() + "' is a clause keyword and nothing valid follows it, so it would be read as the property to return and the clause ignored. "
-                + "Complete the clause, or to return a property with that name quote it with backticks");
+    for (final SQLParser.ProjectionItemContext item : projection.projectionItem()) {
+      final SQLParser.ExpressionContext expression = item.expression();
+      if (item.BANG() != null || item.AS() != null || item.nestedProjection() != null || expression.getStart() != expression.getStop()
+          || !isBareClauseKeyword(expression.getStart()))
+        continue;
+
+      final String keyword = expression.getText();
+      if (item.identifier() == null)
+        throw new CommandSQLParsingException("Syntax error: '" + keyword
+            + "' is a clause keyword and nothing valid follows it, so it would be read as the property to return and the clause ignored. "
+            + "Complete the clause, or to return a property with that name quote it with backticks");
+
+      final String name = item.identifier().getText();
+      throw new CommandSQLParsingException("Syntax error: '" + keyword + "' is a clause keyword followed by '" + name
+          + "', so it would be read as the property to return under the name '" + name + "' and the clause ignored. "
+          + "If it starts a clause, write a condition that is more than a bare name (for example " + keyword + " " + name
+          + " = true); to return a property with that name quote it with backticks or write AS");
+    }
   }
 
   /**
@@ -5523,6 +5539,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       if (updateCtx.RETURN() != null)
         throw new CommandSQLParsingException("UPDATE cannot have both RETURN and RETURNING: use one of them");
       stmt.returnAfter = true;
+      refuseBareClauseKeywordAsReturnItem(updateCtx.returningClause().projection());
       stmt.returnProjection = (Projection) visit(updateCtx.returningClause().projection());
     }
 
@@ -5744,6 +5761,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       if (stmt.returnBefore)
         throw new CommandSQLParsingException("DELETE cannot have both RETURN BEFORE and RETURNING: use one of them");
       stmt.returnBefore = true;
+      refuseBareClauseKeywordAsReturnItem(deleteCtx.returningClause().projection());
       stmt.returnProjection = (Projection) visit(deleteCtx.returningClause().projection());
     }
 

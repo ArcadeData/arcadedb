@@ -48,7 +48,7 @@ class DanglingClauseKeywordAliasIssue13439Test extends TestHelper {
     database.command("sql", "CREATE EDGE TYPE " + EDGE);
     database.transaction(() -> {
       for (final int age : new int[] { 10, 20, 30 }) {
-        database.command("sql", "INSERT INTO " + DOC + " SET age = " + age + ", tags = ['a', 'b']");
+        database.command("sql", "INSERT INTO " + DOC + " SET age = " + age + ", tags = ['a', 'b'], active = " + (age == 20));
         database.command("sql", "CREATE VERTEX " + VERTEX + " SET age = " + age);
       }
       database.command("sql",
@@ -82,6 +82,25 @@ class DanglingClauseKeywordAliasIssue13439Test extends TestHelper {
         .isInstanceOf(CommandSQLParsingException.class)
         .hasMessageContaining("'" + keyword + "'")
         .hasMessageContaining("alias");
+    assertNothingChanged();
+  }
+
+  private void assertRefusedAsReturnItem(final String sql, final String keyword) {
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", sql).close()))
+        .as(sql)
+        .isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("'" + keyword + "'")
+        .hasMessageContaining("backticks");
+    assertNothingChanged();
+  }
+
+  private void assertRefusedAsAliasedReturnItem(final String sql, final String keyword, final String name) {
+    assertThatThrownBy(() -> database.transaction(() -> database.command("sql", sql).close()))
+        .as(sql)
+        .isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("'" + keyword + "'")
+        .hasMessageContaining("'" + name + "'")
+        .hasMessageContaining("backticks");
     assertNothingChanged();
   }
 
@@ -141,6 +160,50 @@ class DanglingClauseKeywordAliasIssue13439Test extends TestHelper {
         .hasMessageContaining("'" + keyword + "'");
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = { "WHERE", "where", "LIMIT", "SKIP", "OFFSET", "FETCH", "WHILE", "RETURNING", "AS", "ORDER", "GROUP" })
+  void danglingKeywordAsTheWholeReturningProjectionIsRefused(final String keyword) {
+    // PostgreSQL's trailing RETURNING takes a projection too, and nothing can follow it: the dangling keyword was read as the
+    // property to return, and the DELETE removed every record (the UPDATE changed them all)
+    assertRefusedAsReturnItem("DELETE FROM " + DOC + " RETURNING " + keyword, keyword);
+    assertRefusedAsReturnItem("DELETE FROM " + DOC + " RETURNING age, " + keyword, keyword);
+    assertRefusedAsReturnItem("DELETE FROM " + DOC + " UNSAFE RETURNING " + keyword, keyword);
+    assertRefusedAsReturnItem("DELETE VERTEX FROM " + VERTEX + " RETURNING " + keyword, keyword);
+    assertRefusedAsReturnItem("UPDATE " + DOC + " SET age = 1 RETURNING " + keyword, keyword);
+    assertRefusedAsReturnItem("UPDATE " + DOC + " SET age = 1 WHERE age > 0 RETURNING " + keyword, keyword);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "AFTER", "BEFORE", "COUNT" })
+  void whereWhoseConditionIsABarePropertyAfterAnUpdateReturnIsRefused(final String mode) {
+    // "RETURN AFTER WHERE active" offers two parses: the WHERE clause, or the optional projection "WHERE" aliased "active". The
+    // second one won, so the clause was dropped and the UPDATE ran on every record
+    assertRefusedAsAliasedReturnItem("UPDATE " + DOC + " SET age = 1 RETURN " + mode + " WHERE active", "WHERE", "active");
+    assertRefusedAsAliasedReturnItem("UPDATE " + DOC + " SET age = 1 RETURN " + mode + " WHERE active LIMIT 1", "WHERE", "active");
+    assertRefusedAsAliasedReturnItem("UPDATE " + DOC + " SET age = 1 RETURN " + mode + " age, WHERE active", "WHERE", "active");
+    assertRefusedAsAliasedReturnItem("UPDATE " + DOC + " SET age = 1 RETURN " + mode + " where active", "where", "active");
+    assertRefusedAsAliasedReturnItem("UPDATE " + DOC + " SET age = 1 RETURNING WHERE active", "WHERE", "active");
+    assertRefusedAsAliasedReturnItem("DELETE FROM " + DOC + " RETURNING WHERE active", "WHERE", "active");
+  }
+
+  @Test
+  void comparisonAfterAnUpdateReturnIsStillTheWhereClause() {
+    // a condition that is more than a bare property leaves tokens over for the alias reading, so it was always the clause
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("sql", "UPDATE " + DOC + " SET age = age RETURN AFTER WHERE active = true")) {
+        assertThat(rs.stream().count()).isEqualTo(1);
+      }
+      try (final ResultSet rs = database.command("sql", "UPDATE " + DOC + " SET age = age RETURN AFTER WHERE age > 15 LIMIT 1")) {
+        assertThat(rs.stream().count()).isEqualTo(1);
+      }
+      try (final ResultSet rs = database.command("sql", "UPDATE " + DOC + " SET age = age RETURN AFTER age WHERE age = 20")) {
+        assertThat(rs.next().<Integer>getProperty("age")).isEqualTo(20);
+        assertThat(rs.hasNext()).isFalse();
+      }
+    });
+    assertNothingChanged();
+  }
+
   @Test
   void keywordNamedPropertyIsStillReturnedByAnUpdateWhenQuotedOrPartOfAnExpression() {
     database.transaction(() -> database.command("sql", "UPDATE " + DOC + " SET `where` = age"));
@@ -151,6 +214,15 @@ class DanglingClauseKeywordAliasIssue13439Test extends TestHelper {
       }
       try (final ResultSet rs = database.command("sql", "UPDATE " + DOC + " SET age = age RETURN AFTER where + 1 AS w WHERE age = 20")) {
         assertThat(rs.next().<Integer>getProperty("w")).isEqualTo(21);
+        assertThat(rs.hasNext()).isFalse();
+      }
+      // with AS the property is unambiguous, whether the alias is a plain name or a keyword
+      try (final ResultSet rs = database.command("sql", "UPDATE " + DOC + " SET age = age RETURN AFTER where AS w WHERE age = 20")) {
+        assertThat(rs.next().<Integer>getProperty("w")).isEqualTo(20);
+        assertThat(rs.hasNext()).isFalse();
+      }
+      try (final ResultSet rs = database.command("sql", "UPDATE " + DOC + " SET age = age WHERE age = 20 RETURNING `where` AS `limit`")) {
+        assertThat(rs.next().<Integer>getProperty("limit")).isEqualTo(20);
         assertThat(rs.hasNext()).isFalse();
       }
     });
