@@ -20,8 +20,16 @@ package com.arcadedb.server.grpc;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Document;
+import com.arcadedb.query.sql.executor.Result;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+
+import java.util.Iterator;
+import java.util.Map;
 
 /**
  * The size one outgoing message may reach while its values are being encoded, counted in approximate wire bytes. The value
@@ -41,10 +49,25 @@ final class GrpcEncodingBudget {
   /** Approximate wire bytes of one value: its tag, its length prefix and a small payload. */
   static final int VALUE_COST = 8;
 
+  /**
+   * How many messages a protobuf decoder lets one open inside another: {@code CodedInputStream} refuses a message nested deeper with
+   * "Protocol message had too many levels of nesting", and the gRPC marshaller of every client (Java, Go, Python) reads with that
+   * limit. A value encoded deeper is a response nobody can read, which the client reports as a failure to read the message
+   * ({@code CANCELLED: Failed to read message}) with nothing about the value that caused it.
+   */
+  static final int MAX_MESSAGE_DEPTH = 100;
+  /** The levels of messages a property value sits inside: ExecuteQueryResponse, QueryResult, GrpcRecord and the entry of the property. */
+  private static final int ROOT_DEPTH = 4;
+  /** A list adds a GrpcList and the GrpcValue of its element to the depth of what it holds. */
+  private static final int LIST_DEPTH = 2;
+  /** A map, an embedded document or a row adds a GrpcMap (or GrpcEmbedded), its entry and the GrpcValue of its value. */
+  private static final int MAP_DEPTH  = 3;
+
   private static final long MEGABYTE = 1024L * 1024L;
 
   private final long limitBytes;
   private       long remaining;
+  private       int  depth;
 
   GrpcEncodingBudget(final long limitBytes) {
     this.limitBytes = limitBytes;
@@ -87,6 +110,63 @@ final class GrpcEncodingBudget {
     }
     }
     return encoded;
+  }
+
+  /**
+   * Opens {@code value} for encoding: refuses it when the message it becomes would sit deeper than {@link #MAX_MESSAGE_DEPTH}, and counts
+   * the levels that what it holds will sit deeper. Called before the encoding of every value, and paired with {@link #ascend} in a
+   * {@code finally} once the value is encoded.
+   */
+  void descend(final Object value) {
+    enter(levelsOf(value), carriesMessage(value));
+  }
+
+  void ascend(final Object value) {
+    depth -= levelsOf(value);
+  }
+
+  /** As {@link #descend(Object)} for a Gson element, which the JSON encoder walks itself. */
+  void descendJson(final JsonElement json) {
+    enter(levelsOfJson(json), json != null && !json.isJsonPrimitive() && !json.isJsonNull());
+  }
+
+  void ascendJson(final JsonElement json) {
+    depth -= levelsOfJson(json);
+  }
+
+  private void enter(final int levels, final boolean carriesMessage) {
+    // the GrpcValue of this value sits at ROOT_DEPTH + depth, and the message it carries (a map, a timestamp, a decimal) one deeper
+    if (ROOT_DEPTH + depth + (carriesMessage ? 1 : 0) > MAX_MESSAGE_DEPTH)
+      throw tooDeep();
+    depth += levels;
+  }
+
+  /** The levels of messages what a value holds sits deeper than the value: 0 for a scalar. */
+  private static int levelsOf(final Object value) {
+    // a Gson element is counted by descendJson, as the JSON encoder reaches each of its members
+    if (value instanceof JsonElement)
+      return 0;
+    if (value instanceof Map || value instanceof Document || value instanceof Result)
+      return MAP_DEPTH;
+    if (value instanceof Iterable || value instanceof Iterator || (value != null && value.getClass().isArray() && !(value instanceof byte[])))
+      return LIST_DEPTH;
+    return 0;
+  }
+
+  private static int levelsOfJson(final JsonElement json) {
+    return json instanceof JsonObject ? MAP_DEPTH : json instanceof JsonArray ? LIST_DEPTH : 0;
+  }
+
+  /** Whether the GrpcValue of {@code value} holds a message of its own, which sits one level deeper: false for a text, a number, a boolean, bytes. */
+  private static boolean carriesMessage(final Object value) {
+    return !(value == null || value instanceof Boolean || value instanceof CharSequence || value instanceof Character || value instanceof Enum
+        || value instanceof java.util.UUID || value instanceof byte[] || value instanceof Number && !(value instanceof java.math.BigDecimal));
+  }
+
+  private static StatusRuntimeException tooDeep() {
+    return Status.RESOURCE_EXHAUSTED.withDescription("A value is nested too deeply to encode: a gRPC message carries at most " + MAX_MESSAGE_DEPTH
+        + " levels of nested messages (about " + (MAX_MESSAGE_DEPTH - ROOT_DEPTH) / MAP_DEPTH
+        + " levels of maps, embedded documents or rows) and no client could read it; select a part of the value, or read it over HTTP").asRuntimeException();
   }
 
   private StatusRuntimeException exceeded() {

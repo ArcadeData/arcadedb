@@ -160,6 +160,15 @@ class GrpcTypeConverter {
    * values of one outgoing message.
    */
   static GrpcValue toGrpcValue(final Object o, final GrpcEncodingBudget budget) {
+    budget.descend(o);
+    try {
+      return encodeValue(o, budget);
+    } finally {
+      budget.ascend(o);
+    }
+  }
+
+  private static GrpcValue encodeValue(final Object o, final GrpcEncodingBudget budget) {
     budget.chargeValue();
 
     final GrpcValue scalar = toGrpcScalar(o);

@@ -5621,9 +5621,19 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   /**
    * Encodes {@code o} for the client, charging every value to {@code budget}, the one of the outgoing message the value goes
-   * out in. The encoding stops with {@code RESOURCE_EXHAUSTED} once the message would be larger than the server accepts.
+   * out in. The encoding stops with {@code RESOURCE_EXHAUSTED} once the message would be larger than the server accepts, or would nest
+   * deeper than a protobuf decoder reads (see {@link GrpcEncodingBudget#MAX_MESSAGE_DEPTH}).
    */
   private GrpcValue toGrpcValue(final Object o, final ProjectionConfig pc, final GrpcEncodingBudget budget) {
+    budget.descend(o);
+    try {
+      return encodeValue(o, pc, budget);
+    } finally {
+      budget.ascend(o);
+    }
+  }
+
+  private GrpcValue encodeValue(final Object o, final ProjectionConfig pc, final GrpcEncodingBudget budget) {
 
     // This method runs per value on the read hot path (recursively for collections/maps), so all
     // FINE logging is guarded to avoid building the delegated varargs array at the default log level.
@@ -7303,6 +7313,15 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   // --- Gson structural encoder: JsonElement -> GrpcValue ---
   private GrpcValue gsonToGrpc(final JsonElement n, final GrpcEncodingBudget budget) {
+    budget.descendJson(n);
+    try {
+      return encodeJson(n, budget);
+    } finally {
+      budget.ascendJson(n);
+    }
+  }
+
+  private GrpcValue encodeJson(final JsonElement n, final GrpcEncodingBudget budget) {
 
     budget.chargeValue();
 
