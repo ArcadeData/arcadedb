@@ -373,9 +373,13 @@ final class VariableScopeValidator {
       return;
     for (final PathPattern path : createClause.getPathPatterns()) {
       // Check property value expressions for undefined variables
-      for (final NodePattern node : path.getNodes())
+      for (final NodePattern node : path.getNodes()) {
         if (node.hasProperties())
           checkPropertyValuesScope(node.getProperties(), scope);
+        // the $(expr) labels read the scope as well (issue #13996)
+        for (final Expression dynamicLabel : node.getDynamicLabels())
+          checkExpressionScope(dynamicLabel, scope);
+      }
       for (final RelationshipPattern rel : path.getRelationships())
         if (rel.hasProperties())
           checkPropertyValuesScope(rel.getProperties(), scope);
@@ -1081,9 +1085,13 @@ final class VariableScopeValidator {
    * so a typo answered an empty result (or, under UNWIND/CREATE, a write with a null) instead of an error (issue #13848).
    */
   private static void checkPatternPropertyScope(final PathPattern path, final Set<String> scope) {
-    for (final NodePattern node : path.getNodes())
+    for (final NodePattern node : path.getNodes()) {
       if (node.hasProperties())
         checkPropertyValuesScope(node.getProperties(), scope);
+      // a MERGE node with $(expr) labels reads the scope as well (issue #13996)
+      for (final Expression dynamicLabel : node.getDynamicLabels())
+        checkExpressionScope(dynamicLabel, scope);
+    }
     for (final RelationshipPattern rel : path.getRelationships()) {
       if (rel.hasProperties())
         checkPropertyValuesScope(rel.getProperties(), scope);
@@ -1121,6 +1129,10 @@ final class VariableScopeValidator {
       }
       if (item.getValueExpression() != null)
         checkExpressionScope(item.getValueExpression(), scope);
+      // SET n:$(expr) (issue #13996)
+      if (item.hasLabelExpressions())
+        for (final Expression labelExpression : item.getLabelExpressions())
+          checkExpressionScope(labelExpression, scope);
     }
   }
 
