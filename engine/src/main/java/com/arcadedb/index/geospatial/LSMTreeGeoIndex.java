@@ -105,6 +105,14 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
   private final GeoIndexMetadata.TOKENIZATION    tokenization;
   /** See {@link GeoIndexMetadata#isPlanar()}: false for an index written before 26.11.1, which no query uses (issue #10210). */
   private final boolean                          planar;
+  /**
+   * Whether the cells of a shape are cut at the level {@link #detailLevel} gives, which is never finer than half the diagonal of the
+   * shape's box in degrees. An index written before that bound (a persisted definition without {@code boundedDetail}) holds the cells
+   * of the level Lucene sizes from the great-circle diagonal, which a shape along a pole makes far finer: removing the record has to
+   * derive the same cells, or the postings the old level wrote stay behind for its RID. Such an index keeps its level until it is
+   * rebuilt ({@link #isUpgradedByRebuild}). A new index is bounded.
+   */
+  private volatile boolean                       boundedDetail = true;
   /** Built once at construction, see {@link #getUpgradeWarning()}. Null on an index already in the current layout. */
   private final String                           upgradeWarning;
   private final GeohashPrefixTree                grid;
@@ -138,9 +146,12 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
         planar = geoMeta.isPlanar();
       }
 
-      return new LSMTreeGeoIndex(builder.getDatabase(), builder.getIndexName(),
+      final LSMTreeGeoIndex index = new LSMTreeGeoIndex(builder.getDatabase(), builder.getIndexName(),
           builder.getFilePath(), ComponentFile.MODE.READ_WRITE,
           builder.getPageSize(), builder.getNullStrategy(), precision, tokenization, planar);
+      if (builder.getMetadata() instanceof GeoIndexMetadata geoMeta)
+        index.boundedDetail = geoMeta.isBoundedDetail();
+      return index;
     }
   }
 
@@ -168,6 +179,8 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     this.precision = precision;
     this.tokenization = tokenization;
     this.planar = planar;
+    // read back from a definition: bounded only when it says so (LocalSchema), an index written before the bound is not
+    this.boundedDetail = false;
     this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar);
     this.grid = new GeohashPrefixTree(GeoUtils.getSpatialContext(), precision);
     this.strategy = new RecursivePrefixTreeStrategy(grid, "geo");
@@ -214,6 +227,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     this.precision = GeoIndexMetadata.DEFAULT_PRECISION;
     this.tokenization = GeoIndexMetadata.LEGACY_TOKENIZATION;
     this.planar = false;
+    this.boundedDetail = false;
     this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar);
     this.grid = new GeohashPrefixTree(GeoUtils.getSpatialContext(), precision);
     this.strategy = new RecursivePrefixTreeStrategy(grid, "geo");
@@ -296,7 +310,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
    * place, keeping this index and its settings, cannot do.
    */
   public boolean isUpgradedByRebuild() {
-    return tokenization == GeoIndexMetadata.TOKENIZATION.FULL || !planar;
+    return tokenization == GeoIndexMetadata.TOKENIZATION.FULL || !planar || !boundedDetail;
   }
 
   @Override
@@ -423,7 +437,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     // Unlike the full-text and sparse-vector wrappers, there is no stored GeoIndexMetadata to hand back: this class
     // holds the two settings as plain fields. GeoIndexMetadata.from() reassembles the definition, keeping the
     // base-field copy inside the metadata hierarchy where copyCommonTo() lives.
-    return GeoIndexMetadata.from(underlyingIndex.getMetadata(), precision, tokenization, planar);
+    return GeoIndexMetadata.from(underlyingIndex.getMetadata(), precision, tokenization, planar, boundedDetail);
   }
 
   @Override
@@ -633,6 +647,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     json.put("precision", precision);
     json.put("tokenization", tokenization.name());
     json.put("planar", planar);
+    json.put("boundedDetail", boundedDetail);
     json.put("nullStrategy", getNullStrategy());
     json.put("unique", isUnique());
     return json;
@@ -658,6 +673,16 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
    */
   public boolean isPlanar() {
     return planar;
+  }
+
+  /** Whether the index cuts shapes at the bounded level, see {@link #boundedDetail}. */
+  public boolean isBoundedDetail() {
+    return boundedDetail;
+  }
+
+  /** Called by the schema load with what the persisted definition says, before the index serves anything. */
+  public void setBoundedDetail(final boolean boundedDetail) {
+    this.boundedDetail = boundedDetail;
   }
 
   @Override
@@ -736,6 +761,8 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
   private int detailLevel(final Shape shape) {
     final double distErrPct = strategy.getDistErrPct();
     double distErr = SpatialArgs.calcDistanceFromErrPct(shape, distErrPct, GeoUtils.getSpatialContext());
+    if (!boundedDetail)
+      return grid.getLevelForDistance(distErr);
     final Rectangle box = shape.getBoundingBox();
     final double floor = Math.hypot(box.getWidth(), box.getHeight()) * 0.5 * distErrPct * 0.5;
     if (floor > distErr)
