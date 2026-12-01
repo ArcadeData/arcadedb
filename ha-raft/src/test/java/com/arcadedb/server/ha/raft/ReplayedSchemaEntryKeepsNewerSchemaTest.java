@@ -48,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -167,6 +168,30 @@ class ReplayedSchemaEntryKeepsNewerSchemaTest {
     stateMachine.applySchemaEntry(schemaEntry(newer.toString(), Collections.emptyMap()), 1_500L, false);
 
     assertThat(db.getSchema().getDateFormat()).isEqualTo("yyyy/MM/dd");
+  }
+
+  /**
+   * The copy renamed a type after the entry that created it, and the replay of the stretch brings the create back first: its file id
+   * is held under the new name, which is this incarnation's file renamed, not a reused id. Quarantining the copy for it sent every
+   * restart that followed a type rename to a resync.
+   */
+  // Regression for #11946: a node that restarts replays the Raft log from its snapshot marker, and the schema entries in that stretch carry the schema documents the leader pu...
+  @Test
+  void aReplayedCreateOfATypeRenamedSinceIsAlreadyApplied() {
+    db.getSchema().createDocumentType("Renamed", 1);
+    final int bucketFileId = db.getSchema().getType("Renamed").getBuckets(false).get(0).getFileId();
+    final String bucketFileName = db.getFileManager().getFile(bucketFileId).getFileName();
+    final String documentWhenCreated = db.getSchema().getEmbedded().toJSON().toString();
+    db.command("sql", "ALTER TYPE Renamed NAME RenamedAgain");
+    final ArcadeStateMachine stateMachine = stateMachine();
+    stateMachine.writePersistedAppliedIndex(2_000L, DB);
+    stateMachine.appliedIndexes.recordDatabaseCreated(1L, DB);
+
+    assertThatCode(() -> stateMachine.applySchemaEntry(schemaEntry(documentWhenCreated, Map.of(bucketFileId, bucketFileName)), 1_000L, false))
+        .doesNotThrowAnyException();
+
+    assertThat(db.getSchema().existsType("RenamedAgain")).as("the type as it is now").isTrue();
+    assertThat(db.getSchema().existsType("Renamed")).as("the name the replayed document carries").isFalse();
   }
 
   private RaftLogEntryCodec.DecodedEntry schemaEntry(final String document, final Map<Integer, String> filesToAdd) {

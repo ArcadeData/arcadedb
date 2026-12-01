@@ -126,8 +126,15 @@ final class SchemaEntryApplier {
     // entries added - an index, which a transaction committed through this node meanwhile then left out of its pages, on every
     // node - until the replay reached them again. Its files, its renames and its document are already there, or superseded:
     // only its pages are applied, which their versions keep idempotent.
+    //
+    // The file-name check is the safeguard for a copy with no creation boundary on record. With one, an entry of an earlier
+    // incarnation never gets here (issue #11919: the state machine skips it), so a file id the copy holds under another name
+    // is the file of THIS incarnation, renamed by a later entry of the stretch being replayed (issue #9762): refusing the id
+    // sent the database to the quarantine at every restart that came after a type rename, on every node of a cluster restarted
+    // together, and with no healthy copy left to resync from.
     final boolean appliedBefore = sm.appliedIndexes.appliedByPreviousSession(decoded.databaseName(), entryIndex)
-        && !createsAFileTheCopyHoldsUnderAnotherName(db, decoded.filesToAdd());
+        && (sm.appliedIndexes.createdIndex(decoded.databaseName()) != null
+        || !createsAFileTheCopyHoldsUnderAnotherName(db, decoded.filesToAdd()));
     if (appliedBefore)
       HALog.log(sm, HALog.DETAILED,
           "Schema entry %d of database '%s' was applied by the previous session: keeping the schema and the files of the copy",
