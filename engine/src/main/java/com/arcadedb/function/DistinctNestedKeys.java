@@ -20,6 +20,7 @@ package com.arcadedb.function;
 
 import java.util.AbstractList;
 import java.util.AbstractMap;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -39,9 +40,9 @@ import java.util.Set;
  * <ul>
  *   <li>{@link Walker} builds the key of each distinct container once: a container reached again answers the key it got the
  *   first time, so the key keeps the sharing of the value;</li>
- *   <li>the hash of a key is computed when it is built, from the hashes its elements already carry, and read as it is after;</li>
+ *   <li>the hash of a key is computed when it is first asked, from the hashes its elements carry, and read as it is after;</li>
  *   <li>{@link Comparison} compares two keys container by container, answers at once for the very same container and for
- *   two with another hash or size, and remembers the pairs it found equal, so a pair reached again from another container
+ *   two with another size or, once both are hashed, another hash, and remembers the pairs it found equal, so a pair reached again from another container
  *   is not compared again.</li>
  * </ul>
  * A key is a {@link java.util.List} or a {@link Map} that keeps their contracts, so it equals the plain list or map holding the
@@ -81,7 +82,7 @@ final class DistinctNestedKeys {
           entries.put(entry.getKey(), element(entry.getValue()));
         key = new MapKey(entries);
       } else {
-        final Object[] items = container instanceof Object[] array ? array.clone() : ((Collection<?>) container).toArray();
+        final Object[] items = container instanceof Object[] array ? Arrays.copyOf(array, array.length, Object[].class) : ((Collection<?>) container).toArray();
         for (int i = 0; i < items.length; i++)
           items[i] = element(items[i]);
         key = new ListKey(items);
@@ -101,6 +102,7 @@ final class DistinctNestedKeys {
     private int               compared;
     private Set<IdentityPair> equalPairs;
 
+    @SuppressWarnings("PMD.CompareObjectsWithEquals") // the same container is equal to itself, which no walk is needed to say
     private boolean equal(final Object first, final Object second) {
       if (first == second)
         return true;
@@ -112,7 +114,7 @@ final class DistinctNestedKeys {
     }
 
     private boolean equalLists(final ListKey first, final ListKey second) {
-      if (first.hash != second.hash || first.items.length != second.items.length)
+      if (first.items.length != second.items.length || first.hashed && second.hashed && first.hash != second.hash)
         return false;
       if (isKnownEqual(first, second))
         return true;
@@ -124,7 +126,7 @@ final class DistinctNestedKeys {
     }
 
     private boolean equalMaps(final MapKey first, final MapKey second) {
-      if (first.hash != second.hash || first.entries.size() != second.entries.size())
+      if (first.entries.size() != second.entries.size() || first.hashed && second.hashed && first.hash != second.hash)
         return false;
       if (isKnownEqual(first, second))
         return true;
@@ -155,6 +157,7 @@ final class DistinctNestedKeys {
   /** Two containers, equal to another pair when both are the same objects. */
   private record IdentityPair(Object first, Object second) {
     @Override
+    @SuppressWarnings("PMD.CompareObjectsWithEquals") // a pair is told by the identity of its two containers
     public boolean equals(final Object obj) {
       return obj instanceof IdentityPair other && first == other.first && second == other.second;
     }
@@ -171,14 +174,11 @@ final class DistinctNestedKeys {
    */
   static final class ListKey extends AbstractList<Object> implements RandomAccess {
     private final Object[] items;
-    private final int      hash;
+    private       int      hash;
+    private       boolean  hashed;
 
     private ListKey(final Object[] items) {
       this.items = items;
-      int h = 1;
-      for (final Object item : items)
-        h = 31 * h + (item == null ? 0 : item.hashCode());
-      this.hash = h;
     }
 
     @Override
@@ -191,8 +191,16 @@ final class DistinctNestedKeys {
       return items.length;
     }
 
+    /** Computed on the first call, from the hashes the items carry, and kept: a key that is only compared never pays for it. */
     @Override
     public int hashCode() {
+      if (!hashed) {
+        int h = 1;
+        for (final Object item : items)
+          h = 31 * h + (item == null ? 0 : item.hashCode());
+        hash = h;
+        hashed = true;
+      }
       return hash;
     }
 
@@ -209,14 +217,11 @@ final class DistinctNestedKeys {
   /** The key of a map: the canonical values under their keys, with the hash of {@link Map} read from the values' own, once. */
   static final class MapKey extends AbstractMap<Object, Object> {
     private final LinkedHashMap<Object, Object> entries;
-    private final int                           hash;
+    private       int                           hash;
+    private       boolean                       hashed;
 
     private MapKey(final LinkedHashMap<Object, Object> entries) {
       this.entries = entries;
-      int h = 0;
-      for (final Map.Entry<Object, Object> entry : entries.entrySet())
-        h += (entry.getKey() == null ? 0 : entry.getKey().hashCode()) ^ (entry.getValue() == null ? 0 : entry.getValue().hashCode());
-      this.hash = h;
     }
 
     @Override
@@ -239,8 +244,16 @@ final class DistinctNestedKeys {
       return entries.size();
     }
 
+    /** Computed on the first call, from the hashes the values carry, and kept: a key that is only compared never pays for it. */
     @Override
     public int hashCode() {
+      if (!hashed) {
+        int h = 0;
+        for (final Map.Entry<Object, Object> entry : entries.entrySet())
+          h += (entry.getKey() == null ? 0 : entry.getKey().hashCode()) ^ (entry.getValue() == null ? 0 : entry.getValue().hashCode());
+        hash = h;
+        hashed = true;
+      }
       return hash;
     }
 

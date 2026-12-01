@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function;
 
+import com.arcadedb.utility.LongRangeList;
 import com.arcadedb.utility.StallAwareStopwatch;
 import org.junit.jupiter.api.Test;
 
@@ -229,6 +230,26 @@ class DistinctNumericKeySharedNestedValueTest {
     assertThat(DistinctNumericKey.canonicalize(Collections.singletonList(new int[] { 1, 2 }))).isEqualTo(DistinctNumericKey.canonicalize(List.of(List.of(1L, 2L))));
     assertThat(DistinctNumericKey.canonicalize(List.of(new byte[] { 1 }, List.of(1))))
         .isEqualTo(DistinctNumericKey.canonicalize(List.of(new byte[] { 1 }, List.of(1L))));
+  }
+
+  @Test
+  void typedArraysOfObjectsNestedInAValueAreKeyed() {
+    assertThat(DistinctNumericKey.canonicalize(new String[][] { { "x" } })).isEqualTo(List.of(List.of("x")));
+    assertThat(DistinctNumericKey.canonicalize(new Integer[][] { { 1, 2 }, { 3 } })).isEqualTo(List.of(List.of(1L, 2L), List.of(3L)));
+    assertThat(DistinctNumericKey.canonicalize(Collections.singletonList(new Integer[] { 1, 2 }))).isEqualTo(List.of(List.of(1L, 2L)));
+    assertThat(DistinctNumericKey.canonicalize(Collections.singletonList(new Object[] { 1, List.of(2) })))
+        .isEqualTo(List.of(List.of(1L, List.of(2L))));
+  }
+
+  @Test
+  void aLazyRangeNestedInAValueIsComparedWithoutBeingRead() {
+    // Two billion elements: reading them costs seconds, comparing the one range the two keys hold costs nothing
+    final LongRangeList range = new LongRangeList(0L, 1L, Integer.MAX_VALUE);
+    final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
+    final boolean equal = DistinctNumericKey.canonicalize(List.of(List.of(range)))
+        .equals(DistinctNumericKey.canonicalize(List.of(List.of(range))));
+    stopwatch.assertStayedUnder(2_000, "keys that hold one lazy range are compared without reading its elements");
+    assertThat(equal).isTrue();
   }
 
   @Test
