@@ -5526,15 +5526,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     });
   }
 
-  /** The properties of an edge row, as the name/value pairs {@code newEdge()} takes, system fields left out. */
+  /**
+   * The properties of an edge row, as the name/value pairs {@code newEdge()} takes: the system fields and the {@code out} / {@code in}
+   * columns that name the endpoints left out. The endpoints are the edge's own, and stored as properties they would be two more
+   * columns (a copy of {@code @out} and {@code @in}) on every edge the load writes; {@link #createRecordInternal} and
+   * {@link #applyConflictUpdates} leave them out as well.
+   */
   private Object[] edgeProperties(final GrpcRecord r) {
     final Map<String, GrpcValue> properties = r.getPropertiesMap();
     // Filled by index, once per edge row of a bulk insert: trimmed only when a system field was skipped
     final Object[] pairs = new Object[properties.size() * 2];
     int used = 0;
     for (final Map.Entry<String, GrpcValue> entry : properties.entrySet()) {
-      // Skip system fields
-      if (entry.getKey().startsWith("@"))
+      // Skip system fields and the endpoints
+      if (entry.getKey().startsWith("@") || "out".equals(entry.getKey()) || "in".equals(entry.getKey()))
         continue;
       final Object javaVal = fromGrpcValue(entry.getValue());
       if (LogManager.instance().isLoggable(this, Level.FINE))
