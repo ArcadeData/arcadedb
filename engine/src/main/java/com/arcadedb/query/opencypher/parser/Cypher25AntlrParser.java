@@ -174,6 +174,10 @@ public class Cypher25AntlrParser {
       // token stream, so no second lex. The catch below re-throws CommandParsingException as-is.
       checkDeprecatedSyntax(query, tokens);
 
+      // linear, before either parse stage: a statement that fails to parse is parsed again in full LL, whose cost on a nested searched CASE
+      // grows with the square of the depth, so a deep one is refused here instead (issue #14148)
+      checkNestingBeforeParsing(tokens, maxExpressionDepth);
+
       final Cypher25Parser parser = new Cypher25Parser(tokens);
 
       // Parse the statement
@@ -309,6 +313,26 @@ public class Cypher25AntlrParser {
       parser.getInterpreter().setPredictionMode(PredictionMode.LL);
       return rule.apply(parser);
     }
+  }
+
+  /** Slack over the guard's limit: this count also sees brackets the guard does not count, and the guard stays the one that words the limit. */
+  private static final int PRE_CHECK_SLACK = 20;
+
+  private static void checkNestingBeforeParsing(final CommonTokenStream tokens, final int maxExpressionDepth) {
+    final int limit = maxExpressionDepth + PRE_CHECK_SLACK;
+    int depth = 0;
+    for (final Token token : tokens.getTokens())
+      switch (token.getType()) {
+      case Cypher25Lexer.LPAREN, Cypher25Lexer.LBRACKET, Cypher25Lexer.LCURLY, Cypher25Lexer.CASE -> {
+        if (++depth > limit)
+          throw new CommandParsingException("Expression is too deeply nested (parentheses, list/map literals, function arguments, pattern "
+              + "parentheses, subqueries and CASE expressions nested inside one another) - exceeds the maximum allowed depth of "
+              + maxExpressionDepth);
+      }
+      case Cypher25Lexer.RPAREN, Cypher25Lexer.RBRACKET, Cypher25Lexer.RCURLY, Cypher25Lexer.END -> depth = Math.max(0, depth - 1);
+      default -> {
+      }
+      }
   }
 
   private static boolean containsToken(final CommonTokenStream tokens, final int type) {

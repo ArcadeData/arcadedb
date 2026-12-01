@@ -84,4 +84,14 @@ class CypherNestedCaseParseTimeIssue14148Test extends TestHelper {
     assertThatThrownBy(() -> database.command("opencypher", "RETURN CASE WHEN true THEN 1 ELSE END AS v").close())
         .isInstanceOf(CommandParsingException.class).hasMessageContaining("Unexpected input 'WHEN' at line 1, column 12");
   }
+
+  @Test
+  void aDeepNestedCaseThatIsInvalidIsRefusedWithoutTheFullLlParse() {
+    // invalid inside, so SLL fails and the LL stage would run: quadratic in the depth (30 s at 400 levels)
+    final String query = "RETURN " + "CASE WHEN true THEN ".repeat(400) + "1 +" + " END".repeat(400) + " AS v";
+
+    assertTimeoutPreemptively(Duration.ofSeconds(5),
+        () -> assertThatThrownBy(() -> database.command("opencypher", query).close()).isInstanceOf(CommandParsingException.class)
+            .hasMessageContaining("too deeply nested"));
+  }
 }
