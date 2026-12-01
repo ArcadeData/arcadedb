@@ -2892,7 +2892,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         return;
       }
 
-      final InsertOptions opts = defaults(req.getOptions());
+      final InsertOptions opts = defaults(withDatabase(req.getOptions(), req.getDatabase()));
 
       if (txCtx != null) {
         // External transaction — run on the transaction's dedicated thread
@@ -4927,7 +4927,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 }
 
                 final Start startMsg = reqMsg.getStart();
-                final InsertOptions opts = defaults(startMsg.getOptions());
+                final InsertOptions opts = defaults(withDatabase(startMsg.getOptions(), startMsg.getDatabase()));
 
                 // Issue #6795: honour Start.transaction, mirroring insertStream/bulkInsert. Before this,
                 // insertBidirectional always began its OWN transaction (getStart().getTransaction() was never
@@ -5903,6 +5903,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               summarizeJava(o));
 
     return dbgEnc(debug, o, budget.chargeScalar(GrpcTypeConverter.toGrpcString(o)));
+  }
+
+  /**
+   * The options with the database of the message that carries them: {@code BulkInsertRequest.database} and {@code Start.database}
+   * are documented as the database of the call, as {@code InsertChunk.database} is for InsertStream (issue #6597), which wins over
+   * the one in the options. Both were ignored, so a call that named its database there and not in the options was refused with
+   * "Invalid database name: name is required".
+   */
+  private static InsertOptions withDatabase(final InsertOptions options, final String database) {
+    return database.isEmpty() ? options : options.toBuilder().setDatabase(database).build();
   }
 
   private InsertOptions defaults(InsertOptions in) {
