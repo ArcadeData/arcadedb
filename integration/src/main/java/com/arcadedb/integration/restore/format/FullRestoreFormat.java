@@ -142,6 +142,17 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new RestoreException(
           "The database directory '%s' already exist and '-o' setting is false".formatted(settings.databaseDirectory));
 
+    // -o REPLACES THE DIRECTORY, AND moveIntoPlace() DELETES WHAT IT REPLACED. A DIRECTORY THAT HOLDS FILES BUT NO DATABASE IS NOT
+    // WHAT -o MEANT TO REPLACE (A WRONG -d): IT WAS RENAMED ASIDE AND DELETED WITH EVERYTHING IN IT, AFTER A SUCCESSFUL RESTORE
+    if (settings.overwriteDestination && databaseDirectory.isDirectory()) {
+      final String[] entries = databaseDirectory.list();
+      if (entries != null && entries.length > 0 && !new File(databaseDirectory, "configuration.json").exists()
+          && !new File(databaseDirectory, "schema.json").exists())
+        throw new RestoreException(
+            "The directory '%s' is not empty and does not hold a database: it will not be replaced by the restore, even with '-o'".formatted(
+                settings.databaseDirectory));
+    }
+
     final File parentDirectory = databaseDirectory.getParentFile();
     if (parentDirectory == null)
       // A FILESYSTEM ROOT HAS NO SIBLING TO STAGE IN, AND IS NOT A DATABASE DIRECTORY ANYWAY
