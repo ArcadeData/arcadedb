@@ -71,6 +71,7 @@ import com.arcadedb.schema.TypeColumnarIndexBuilder;
 import com.arcadedb.schema.TypeFullTextIndexBuilder;
 import com.arcadedb.schema.TypeLSMSparseVectorIndexBuilder;
 import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
+import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
@@ -1211,15 +1212,8 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     final Map<String, Object> json2map = json2map(database, properties, hints);
     restoreNumberFidelity(imported.getType(), properties, json2map);
     final List<PendingLink> unresolved = remapLinkProperties(imported.getType(), json2map, hints);
-    imported.fromMap(json2map);
-    // fromMap() skips EVERY '@'-prefixed key as metadata, but the exporter writes the record's own properties under "p", where only a
-    // name that is not one of the reserved metadata names can occur: such a property (`@special`, legal in Cypher and SQL SET) is an
-    // ordinary one and must come back with the record
-    for (final Map.Entry<String, Object> entry : json2map.entrySet()) {
-      final String name = entry.getKey();
-      if (!name.isEmpty() && name.charAt(0) == '@' && !MutableDocument.isReservedName(name))
-        imported.set(name, entry.getValue());
-    }
+    // AN '@'-PREFIXED NAME THAT IS NOT RESERVED (`@special`) IS AN ORDINARY PROPERTY, WHICH fromMap() ALONE WOULD DROP (issue #14170)
+    ValueTypeHints.loadExportedProperties(imported, json2map);
     return unresolved;
   }
 
@@ -1745,7 +1739,9 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
         } else if (type != null) {
           final MutableEmbeddedDocument embeddedDocument = ((DatabaseInternal) database).newEmbeddedDocument(null,
               embeddedTypeName);
-          embeddedDocument.fromJSON(((JSONObject) value).getJSONObject("p"));
+          // A FILE WITHOUT A TYPE TREE: THE EMBEDDED PROPERTIES KEEP AN '@'-PREFIXED NAME THAT IS NOT RESERVED (issue #14170)
+          ValueTypeHints.loadExportedProperties(embeddedDocument,
+              new JsonSerializer(database).json2map(((JSONObject) value).getJSONObject("p")));
           value = embeddedDocument;
         }
       } else {
