@@ -10611,60 +10611,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
         mergeWithDeltaScan(scorer, k, allowedRIDs, results, deltaView, guard);
 
         // Issue #3722: if graph search + delta merge could not fill the request, fall back to a brute-force scan.
-        // This handles degraded graph quality after rebuilds with corrupted pages.
-        // The budget is the LIVE vector count, not the ordinal map length: a tombstone-heavy graph carries ordinals
-        // no query can ever return, and sizing the expectation on them asked for results that do not exist. It also
-        // closes the case of a single surviving vector, where the old "less than 80% of what is available" guard
-        // evaluated to `0 < 0` and suppressed the fallback that was the only thing left to answer the query.
-        // VectorLocationIndex.size() is the live count only while the map does not evict, which since #5568 it never
-        // does. On a bounded backend it is a lower bound, so this would under-estimate the budget and could leave the
-        // fallback unfired when it should run - acceptable, since an evicting location map already makes the whole
-        // index approximate, and the same assumption is what the auto-compaction ratio rests on.
-        //
-        // Issue #8057: the rows the calling transaction removed or rewrote are still in vectorIndex().size() - the
-        // tombstones are written only when commit() replays the queued REMOVEs - but the walk, the loop above and the
-        // scan below all exclude them, so counting them expected rows no search can return, and every search of the
-        // transaction paid a full scan that found nothing and logged a WARNING about a healthy graph. They are netted
-        // out only once a shortfall is seen, so a search that is not short never pays for resolving them. The rows the
-        // transaction wrote are added to the budget in the same step: the merge above returns them, so leaving them out
-        // lets each one hide a row of the graph the walk did not reach.
-        //
-        // Issue #13128: the live count also holds the vectors still in the delta buffer that no graph build has absorbed
-        // (no ordinal), which the scan below cannot reach - it walks graph ordinals, and the merge above has already
-        // covered the buffer. The budget used to be capped by the number of ordinals to keep a search left short only by
-        // delta vectors from paying for a scan that finds nothing new, but the cap also let each delta-only row, which the
-        // answer does count, hide a node of the graph the walk had not reached: an exhaustive search answered one record
-        // short after one insert. The cap is now the ordinals plus the delta-only rows the search can return, which is
-        // what the answer can hold when the graph is complete, and it is worked out only once the answer is short of
-        // the live count, so a search that is not short pays nothing for it.
-        final int live = vectorIndex().size();
-        final int pending = pendingCount(overlay);
-        int availableVectors = live + pending;
-        int requested = Math.min(k, availableVectors);
-        int expectedResults = capByAllowList(requested, allowedRIDs);
-        if (results.size() < expectedResults && overlay != null) {
-          // Counting stops at the rows the answer is short of: past that the netted budget can no longer exceed it
-          availableVectors = live + pending - countSupersededLive(overlay, live + pending - results.size());
-          requested = Math.min(k, availableVectors);
-          expectedResults = capByAllowList(requested, allowedRIDs);
-        }
-        if (results.size() < expectedResults) {
-          // Still short of the rows the index holds: the scan can complete only the nodes of the graph, so the budget
-          // is what the graph and the buffer can hold between them
-          availableVectors = Math.min(availableVectors, ordinalMap.length + countDeltaOnlyRows(deltaView, ordinalMap, guard));
-          requested = Math.min(k, availableVectors);
-          expectedResults = capByAllowList(requested, allowedRIDs);
-        }
-        // Issue #13149: a member of a plain allow-list that has no vector here (a sparse property, which only some records carry)
-        // can never be answered, so the list's size is a budget no complete answer meets. Still short, the budget is capped by the
-        // members the index can answer, counted only up to the budget itself
-        int answerableMembers = -1;
-        if (results.size() < expectedResults && isPlainAllowList(allowedRIDs)) {
-          answerableMembers = countAnswerableMembers(allowedRIDs, overlay, expectedResults, guard);
-          expectedResults = Math.min(expectedResults, answerableMembers);
-        }
-        if (results.size() < expectedResults) {
-          logShortfallCompletion(results.size(), expectedResults, availableVectors, allowedRIDs, requested, answerableMembers);
+        // This handles degraded graph quality after rebuilds with corrupted pages. What the answer is short of is worked out by
+        // answerBudget, which the PQ search shares
+        final AnswerBudget budget = answerBudget(results.size(), k, allowedRIDs, overlay, ordinalMap, () -> deltaView, guard);
+        if (results.size() < budget.expectedResults()) {
+          logShortfallCompletion(results.size(), budget.expectedResults(), budget.availableVectors(), allowedRIDs, budget.requested(),
+              budget.answerableMembers());
           metrics.incrementBruteForceScans();
           bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
         }
@@ -10680,6 +10632,80 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final long elapsed = System.currentTimeMillis() - startTime;
       metrics.addSearchLatency(elapsed);
     }
+  }
+
+  /**
+   * What a complete answer of one search holds, and the figures the log line of a shortfall quotes: {@code expectedResults} is
+   * the rows the answer must have for the search not to be short, {@code availableVectors} the live rows the budget was
+   * counted on, {@code requested} the rows asked of this index before the allow-list capped them, {@code answerableMembers}
+   * the members of a plain allow-list this index can answer, or -1 when they were not counted.
+   */
+  private record AnswerBudget(int expectedResults, int availableVectors, int requested, int answerableMembers) {
+  }
+
+  /**
+   * The rows a search of {@code k} neighbours has to return for its answer to be complete, given the {@code found} rows its graph
+   * walk and delta merge produced; a search that found fewer is short, and the caller completes it (the exact search with a
+   * brute-force scan of the graph, the PQ search by handing the query to the exact search).
+   * <p>
+   * The budget is the LIVE vector count, not the ordinal map length: a tombstone-heavy graph carries ordinals
+   * no query can ever return, and sizing the expectation on them asked for results that do not exist. It also
+   * closes the case of a single surviving vector, where the old "less than 80% of what is available" guard
+   * evaluated to `0 < 0` and suppressed the fallback that was the only thing left to answer the query.
+   * VectorLocationIndex.size() is the live count only while the map does not evict, which since #5568 it never
+   * does. On a bounded backend it is a lower bound, so this would under-estimate the budget and could leave the
+   * fallback unfired when it should run - acceptable, since an evicting location map already makes the whole
+   * index approximate, and the same assumption is what the auto-compaction ratio rests on.
+   * <p>
+   * Issue #8057: the rows the calling transaction removed or rewrote are still in vectorIndex().size() - the
+   * tombstones are written only when commit() replays the queued REMOVEs - but the walk, the merge and the
+   * scan all exclude them, so counting them expected rows no search can return, and every search of the
+   * transaction paid a full scan that found nothing and logged a WARNING about a healthy graph. They are netted
+   * out only once a shortfall is seen, so a search that is not short never pays for resolving them. The rows the
+   * transaction wrote are added to the budget in the same step: the merge returns them, so leaving them out
+   * lets each one hide a row of the graph the walk did not reach.
+   * <p>
+   * Issue #13128: the live count also holds the vectors still in the delta buffer that no graph build has absorbed
+   * (no ordinal), which the scan cannot reach - it walks graph ordinals, and the merge has already
+   * covered the buffer. The budget used to be capped by the number of ordinals to keep a search left short only by
+   * delta vectors from paying for a scan that finds nothing new, but the cap also let each delta-only row, which the
+   * answer does count, hide a node of the graph the walk had not reached: an exhaustive search answered one record
+   * short after one insert. The cap is now the ordinals plus the delta-only rows the search can return, which is
+   * what the answer can hold when the graph is complete, and it is worked out only once the answer is short of
+   * the live count, so a search that is not short pays nothing for it.
+   *
+   * @param found      the rows the answer holds
+   * @param deltaView  the delta buffer the merge saw, asked for only once the answer is short
+   */
+  private AnswerBudget answerBudget(final int found, final int k, final Set<RID> allowedRIDs, final TransactionVectorOverlay overlay,
+      final int[] ordinalMap, final Supplier<List<DeltaVectorEntry>> deltaView, final WorkGuard guard) {
+    final int live = vectorIndex().size();
+    final int pending = pendingCount(overlay);
+    int availableVectors = live + pending;
+    int requested = Math.min(k, availableVectors);
+    int expectedResults = capByAllowList(requested, allowedRIDs);
+    if (found < expectedResults && overlay != null) {
+      // Counting stops at the rows the answer is short of: past that the netted budget can no longer exceed it
+      availableVectors = live + pending - countSupersededLive(overlay, live + pending - found);
+      requested = Math.min(k, availableVectors);
+      expectedResults = capByAllowList(requested, allowedRIDs);
+    }
+    if (found < expectedResults) {
+      // Still short of the rows the index holds: the scan can complete only the nodes of the graph, so the budget
+      // is what the graph and the buffer can hold between them
+      availableVectors = Math.min(availableVectors, ordinalMap.length + countDeltaOnlyRows(deltaView.get(), ordinalMap, guard));
+      requested = Math.min(k, availableVectors);
+      expectedResults = capByAllowList(requested, allowedRIDs);
+    }
+    // Issue #13149: a member of a plain allow-list that has no vector here (a sparse property, which only some records carry)
+    // can never be answered, so the list's size is a budget no complete answer meets. Still short, the budget is capped by the
+    // members the index can answer, counted only up to the budget itself
+    int answerableMembers = -1;
+    if (found < expectedResults && isPlainAllowList(allowedRIDs)) {
+      answerableMembers = countAnswerableMembers(allowedRIDs, overlay, expectedResults, guard);
+      expectedResults = Math.min(expectedResults, answerableMembers);
+    }
+    return new AnswerBudget(expectedResults, availableVectors, requested, answerableMembers);
   }
 
   /**
@@ -12004,6 +12030,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
             mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, overlay, guard);
           else
             mergeWithDeltaScanApproximate(queryVectorFloat, k, allowedRIDs, results, overlay, pinnedCodes.quantization(), guard);
+
+          // A walk that does not reach every node leaves the answer short of the rows the index holds (a graph over many identical
+          // vectors has nodes a beam as wide as the graph still does not return). The exact search completes such an answer with
+          // a brute-force scan of the graph (issue #3722) and this walk has no scan of its own, so a request for more rows than
+          // the walk found, which the index holds, was answered short and silently. Hand the query over as when the guard above
+          // refuses the graph/PQ pair: the answer is then exact, also for a search without a re-rank
+          final AnswerBudget budget = answerBudget(results.size(), k, allowedRIDs, overlay, pinnedOrdinalMap, () -> mergedDelta(overlay), guard);
+          if (results.size() < budget.expectedResults()) {
+            LogManager.instance().log(this, Level.FINE,
+                "PQ search of index %s returned only %d results (expected %d, available %d): completing the answer with the exact search",
+                indexName, results.size(), budget.expectedResults(), budget.availableVectors());
+            return null;
+          }
 
           // Log performance metrics. FINE, not INFO (issue #6559 item 3): this path's entire reason to exist is
           // microsecond latency, so an unconditional per-query INFO line - on the query rate this path is built for -
