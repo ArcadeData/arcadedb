@@ -176,6 +176,26 @@ public class ImporterSettings {
             + "default atomic/autoCommit behavior - retry with autoCommit=false or from a session)");
   }
 
+  /**
+   * The entries of {@code properties} a {@code *PropertiesInclude} setting keeps: all of them for {@code *} (the default), else only
+   * the names in the comma-separated list. The delimited-text importers apply the list to their columns; the JSON and XML importers
+   * apply it here, to the properties of a record, so the same setting means the same on every format.
+   */
+  public static Map<String, Object> includeOnly(final Map<String, Object> properties, final String include) {
+    if (include == null || include.isBlank() || "*".equals(include.trim()))
+      return properties;
+
+    final Set<String> names = new java.util.HashSet<>();
+    for (final String name : include.split(","))
+      names.add(name.trim());
+
+    final Map<String, Object> kept = new java.util.LinkedHashMap<>();
+    for (final Map.Entry<String, Object> entry : properties.entrySet())
+      if (names.contains(entry.getKey()))
+        kept.put(entry.getKey(), entry.getValue());
+    return kept;
+  }
+
   public <T> T getValue(final String name, final T defaultValue) {
     final Object v = options.get(name);
     return v != null ? (T) v : defaultValue;

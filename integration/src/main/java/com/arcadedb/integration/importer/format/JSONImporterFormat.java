@@ -305,8 +305,13 @@ public class JSONImporterFormat implements FormatImporter {
           // MEANS createRecord() REFUSED THE RECORD (MISSING @cat/@type, UNRESOLVABLE @type, OR AN EDGE DEFERRED TO
           // THE MAPPING PHASE) - MATERIALIZING IT INTO settings.documentTypeName SAVED EXACTLY WHAT THE IMPORTER HAD
           // JUST LOGGED AS SKIPPED (ISSUE #6812)
-          if (record instanceof Map && mappingObject == null)
-            saveAnonymousRecord(database, settings, context, (Map<String, Object>) record);
+          if (record instanceof Map && mappingObject == null) {
+            // -documentsSkipEntries DROPS THE FIRST N RECORDS, COUNTED IN skippedRecords AS THE DELIMITED-TEXT IMPORTERS COUNT THEIRS
+            if (settings.documentsSkipEntries != null && recordIndex <= settings.documentsSkipEntries)
+              context.skippedRecords.incrementAndGet();
+            else
+              saveAnonymousRecord(database, settings, context, (Map<String, Object>) record);
+          }
 
           // The flag is cleared BEFORE the call (a commit that pops our nested level leaves somebody else's transaction
           // on top, issue #7860) and restored when the commit is refused without popping it, so the catch below still
@@ -461,7 +466,7 @@ public class JSONImporterFormat implements FormatImporter {
     // NO MAPPING, SAVE THE RECORD AS A DOCUMENT. COUNTED LIKE EVERY MAPPED ONE, OR THE IMPORT REPORTS 0 DOCUMENTS FOR A
     // SOURCE IT IMPORTED (ISSUE #10754)
     database.getSchema().getOrCreateDocumentType(settings.documentTypeName);
-    final MutableDocument document = database.newDocument(settings.documentTypeName).set(map).save();
+    final MutableDocument document = database.newDocument(settings.documentTypeName).set(ImporterSettings.includeOnly(map, settings.documentPropertiesInclude)).save();
     context.createdDocuments.incrementAndGet();
     return document;
   }

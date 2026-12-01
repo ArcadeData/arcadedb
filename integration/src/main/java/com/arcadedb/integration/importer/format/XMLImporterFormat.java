@@ -120,6 +120,16 @@ public class XMLImporterFormat implements FormatImporter {
           if (nestLevel == objectNestLevel) {
             context.parsed.incrementAndGet();
 
+            // -documentsSkipEntries / -verticesSkipEntries DROP THE FIRST N OBJECTS (THE URL ROUTE IS THE DOCUMENTS ROUTE), COUNTED IN
+            // skippedRecords
+            final Long skipEntries = entityType == AnalyzedEntity.EntityType.VERTEX ? settings.verticesSkipEntries : settings.documentsSkipEntries;
+            if (skipEntries != null && context.parsed.get() <= skipEntries) {
+              context.skippedRecords.incrementAndGet();
+              break;
+            }
+            final Map<String, Object> kept = ImporterSettings.includeOnly(object,
+                entityType == AnalyzedEntity.EntityType.VERTEX ? settings.vertexPropertiesInclude : settings.documentPropertiesInclude);
+
             // Create record based on entityType
             final MutableDocument record;
             if (entityType == AnalyzedEntity.EntityType.DOCUMENT) {
@@ -128,7 +138,7 @@ public class XMLImporterFormat implements FormatImporter {
                 database.getSchema().createDocumentType(entityName);
 
               record = database.newDocument(entityName);
-              record.fromMap(object);
+              record.fromMap(kept);
               database.async().createRecord(record, newDocument -> context.createdDocuments.incrementAndGet());
             } else if (entityType == AnalyzedEntity.EntityType.VERTEX || entityType == AnalyzedEntity.EntityType.DATABASE) {
               // DATABASE creates vertices for backward compatibility
@@ -143,7 +153,7 @@ public class XMLImporterFormat implements FormatImporter {
               }
 
               record = database.newVertex(entityName);
-              record.fromMap(object);
+              record.fromMap(kept);
               database.async().createRecord(record, newDocument -> context.createdVertices.incrementAndGet());
             } else {
               throw new IllegalArgumentException("XMLImporterFormat only supports DOCUMENT and VERTEX entity types, got: " + entityType);
