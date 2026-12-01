@@ -1212,6 +1212,14 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     restoreNumberFidelity(imported.getType(), properties, json2map);
     final List<PendingLink> unresolved = remapLinkProperties(imported.getType(), json2map, hints);
     imported.fromMap(json2map);
+    // fromMap() skips EVERY '@'-prefixed key as metadata, but the exporter writes the record's own properties under "p", where only a
+    // name that is not one of the reserved metadata names can occur: such a property (`@special`, legal in Cypher and SQL SET) is an
+    // ordinary one and must come back with the record
+    for (final Map.Entry<String, Object> entry : json2map.entrySet()) {
+      final String name = entry.getKey();
+      if (!name.isEmpty() && name.charAt(0) == '@' && !MutableDocument.isReservedName(name))
+        imported.set(name, entry.getValue());
+    }
     return unresolved;
   }
 
