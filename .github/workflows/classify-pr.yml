@@ -276,6 +276,11 @@ jobs:
           # unless they are allow-listed here. It is honoured only because github_token is set. The
           # containment is the tool list below and the read-only permissions above, not the actor.
           allowed_non_write_users: "*"
+          # Since v1.0.290 the action skips every pull_request_target run from a fork unless this is
+          # set, and the classifier then returns no verdict on every contributor PR. The containment is
+          # the same as above: the base branch is checked out (never the PR head), the PR reaches the
+          # model only as three data files, and the model has Read/Grep/Glob and nothing else.
+          allow_fork_prs: "true"
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ needs.gate.outputs.number }}
