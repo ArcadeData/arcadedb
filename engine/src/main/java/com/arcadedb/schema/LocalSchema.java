@@ -52,6 +52,7 @@ import com.arcadedb.event.*;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -3767,8 +3768,12 @@ public class LocalSchema implements Schema {
 
   public LocalDocumentType getType(final String typeName) {
     final LocalDocumentType t = typeMap().get(typeName);
-    if (t == null)
+    if (t == null) {
+      // A SCHEMA OF A CLOSED DATABASE HOLDS NO TYPE: SAY THE DATABASE IS CLOSED, NOT THAT THE TYPE IS UNKNOWN
+      if (!database.isOpen())
+        throw DatabaseIsClosedException.of(database.getName());
       throw new SchemaException("Type with name '" + typeName + "' was not found");
+    }
     return t;
   }
 

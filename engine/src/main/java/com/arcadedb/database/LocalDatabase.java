@@ -1077,12 +1077,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public long countBucket(final String bucketName) {
+    checkDatabaseIsOpen();
     stats.countBucket.incrementAndGet();
     return (Long) executeInReadLock((Callable<Object>) () -> schema.getBucketByName(bucketName).count());
   }
 
   @Override
   public long countType(final String typeName, final boolean polymorphic) {
+    checkDatabaseIsOpen();
     stats.countType.incrementAndGet();
 
     final Object counted = executeInReadLock((Callable<Object>) () -> {
@@ -3069,6 +3071,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public MutableDocument newDocument(final String typeName) {
+    checkDatabaseIsOpen();
     if (typeName == null)
       throw new IllegalArgumentException("Type is null");
 
@@ -3082,6 +3085,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public MutableEmbeddedDocument newEmbeddedDocument(final EmbeddedModifier modifier, final String typeName) {
+    checkDatabaseIsOpen();
     if (typeName == null)
       throw new IllegalArgumentException("Type is null");
 
@@ -3096,6 +3100,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public MutableVertex newVertex(final String typeName) {
+    checkDatabaseIsOpen();
     if (typeName == null)
       throw new IllegalArgumentException("Type is null");
 
