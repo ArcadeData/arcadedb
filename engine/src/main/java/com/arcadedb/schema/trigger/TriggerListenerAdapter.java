@@ -18,8 +18,10 @@
  */
 package com.arcadedb.schema.trigger;
 
+import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.event.AfterRecordCreateListener;
@@ -105,9 +107,7 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.BEFORE &&
         trigger.getEvent() == Trigger.TriggerEvent.UPDATE &&
         matchesType(record)) {
-      // Note: oldRecord is not available in the current event system
-      // This could be enhanced in the future
-      return executor.execute(database, record, null);
+      return executor.execute(database, record, storedImageOf(record));
     }
     return true;
   }
@@ -146,8 +146,7 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.AFTER &&
         trigger.getEvent() == Trigger.TriggerEvent.UPDATE &&
         matchesType(record)) {
-      // Note: oldRecord is not available in the current event system
-      executor.execute(database, record, null);
+      executor.execute(database, record, storedImageOf(record));
     }
   }
 
@@ -158,6 +157,17 @@ public class TriggerListenerAdapter implements
         matchesType(record)) {
       executor.execute(database, record, null);
     }
+  }
+
+  /**
+   * The record as it is stored, the {@code oldRecord} an UPDATE trigger is given: the document the update replaces. The update of a
+   * transaction is written at its commit, so until then the record keeps the image it was read as, whatever the statement has
+   * assigned to it. Null for a record this transaction created, which has no stored image to replace.
+   */
+  private Record storedImageOf(final Record record) {
+    if (database instanceof LocalDatabase local && record instanceof BaseRecord base && base.getStoredBuffer() != null)
+      return local.getOriginalDocument(record);
+    return null;
   }
 
   /**
