@@ -1,0 +1,169 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.serializer;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
+import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.GraphBatch;
+import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.time.Period;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Issue #13935: a {@link Duration} (and a {@link Period}) held by an undeclared property fell to the unknown-type branch of the
+ * serializer, which only logged a WARNING, so the record was saved without the property, and the same value inside a list or a
+ * map became null. A declared DURATION property already stored it, converted by {@code Type.convert} into a
+ * {@link CypherDuration}: the undeclared property now stores exactly that, as a DURATION. SQL {@code date - date} answers a
+ * {@link Duration}, so {@code INSERT ... SET gap = end - start} lost the column.
+ *
+ * @author lvca (l.garulli@arcadedata.com)
+ */
+class Issue13935DurationPropertyTest extends TestHelper {
+
+  private static final String DATE_FORMAT = "yyyy-MM-dd HH:mm:ss";
+
+  private Document writeAndReload(final String typeName, final String property, final Object value) {
+    if (!database.getSchema().existsType(typeName))
+      database.getSchema().createDocumentType(typeName);
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument(typeName).set(property, value).set("k", 1).save().getIdentity());
+    return database.lookupByRID(rid[0], true).asDocument();
+  }
+
+  @Test
+  void undeclaredDurationPropertyIsStoredAsADuration() {
+    final Document doc = writeAndReload("DurationDoc", "gap", Duration.ofMinutes(90));
+    assertThat(doc.getPropertyNames()).contains("gap", "k");
+    assertThat(doc.get("gap")).isEqualTo(new CypherDuration(0, 0, 5_400, 0));
+    assertThat(Type.getTypeByValue(doc.get("gap"))).isEqualTo(Type.DURATION);
+  }
+
+  @Test
+  void undeclaredPeriodPropertyIsStoredAsADuration() {
+    final Document doc = writeAndReload("PeriodDoc", "p", Period.of(1, 2, 3));
+    assertThat(doc.getPropertyNames()).contains("p", "k");
+    assertThat(doc.get("p")).isEqualTo(new CypherDuration(14, 3, 0, 0));
+  }
+
+  @Test
+  void undeclaredAndDeclaredPropertiesStoreTheSameDuration() {
+    database.getSchema().createDocumentType("DurationDeclared").createProperty("d", Type.DURATION);
+    for (final Object value : List.of(Duration.ofMinutes(90), Duration.ofSeconds(-1, 500), Duration.ofNanos(123_456_789L), Duration.ZERO,
+        Period.of(1, 2, 3), Period.ofDays(-4), Period.ZERO)) {
+      final Object declared = writeAndReload("DurationDeclared", "d", value).get("d");
+      final Object undeclared = writeAndReload("DurationUndeclared", "d", value).get("d");
+      assertThat(declared).as("declared %s", value).isInstanceOf(CypherDuration.class);
+      assertThat(undeclared).as("undeclared %s", value).isEqualTo(declared);
+    }
+  }
+
+  @Test
+  void durationInsideACollectionIsNotStoredAsNull() {
+    final List<Object> list = new ArrayList<>();
+    list.add(Duration.ofSeconds(30));
+    list.add(Period.ofMonths(2));
+    list.add("keep");
+    assertThat(writeAndReload("DurationList", "l", list).get("l")).isEqualTo(
+        List.of(new CypherDuration(0, 0, 30, 0), new CypherDuration(2, 0, 0, 0), "keep"));
+
+    final Map<String, Object> map = new LinkedHashMap<>();
+    map.put("d", Duration.ofHours(2));
+    map.put("p", Period.ofDays(5));
+    assertThat(writeAndReload("DurationMap", "m", map).get("m")).isEqualTo(
+        Map.of("d", new CypherDuration(0, 0, 7_200, 0), "p", new CypherDuration(0, 5, 0, 0)));
+
+    // AN ARRAY OF DURATIONS IS STORED AS A LIST
+    assertThat(writeAndReload("DurationArray", "a", new Duration[] { Duration.ofSeconds(1) }).get("a")).isEqualTo(
+        List.of(new CypherDuration(0, 0, 1, 0)));
+  }
+
+  @Test
+  void sqlInsertOfADateDifferenceKeepsTheColumn() {
+    database.getSchema().createDocumentType("DurationSql");
+    final String difference =
+        "date('2024-03-01 10:00:00', '" + DATE_FORMAT + "') - date('2024-03-01 08:30:00', '" + DATE_FORMAT + "')";
+
+    try (final ResultSet rs = database.query("sql", "SELECT (" + difference + ") AS d")) {
+      assertThat(rs.next().<Object>getProperty("d")).isInstanceOf(Duration.class);
+    }
+
+    database.transaction(() -> database.command("sql", "INSERT INTO DurationSql SET name = 'x', gap = " + difference));
+
+    try (final ResultSet rs = database.query("sql", "SELECT name, gap FROM DurationSql")) {
+      final Result row = rs.next();
+      assertThat(row.<String>getProperty("name")).isEqualTo("x");
+      assertThat(row.hasProperty("gap")).isTrue();
+      assertThat(row.<Object>getProperty("gap")).isEqualTo(new CypherDuration(0, 0, 5_400, 0));
+    }
+  }
+
+  @Test
+  void vertexAndEmbeddedDurationPropertiesSurviveTheCommit() {
+    database.getSchema().createVertexType("DurationV");
+    database.getSchema().createDocumentType("DurationEmbedded");
+    final RID[] rid = new RID[1];
+    database.transaction(() -> {
+      final MutableDocument vertex = database.newVertex("DurationV").set("d", Duration.ofMillis(1_500));
+      vertex.newEmbeddedDocument("DurationEmbedded", "e").set("p", Period.ofYears(1));
+      rid[0] = vertex.save().getIdentity();
+    });
+    final Vertex vertex = database.lookupByRID(rid[0], true).asVertex();
+    assertThat(vertex.get("d")).isEqualTo(new CypherDuration(0, 0, 1, 500_000_000));
+    assertThat(vertex.getEmbedded("e").get("p")).isEqualTo(new CypherDuration(12, 0, 0, 0));
+  }
+
+  @Test
+  void graphBatchEdgeDurationPropertyIsStored() {
+    database.getSchema().createVertexType("DurationBatchV");
+    database.getSchema().createEdgeType("DurationBatchE");
+    final RID[] vertices = new RID[2];
+    database.transaction(() -> {
+      vertices[0] = database.newVertex("DurationBatchV").save().getIdentity();
+      vertices[1] = database.newVertex("DurationBatchV").save().getIdentity();
+    });
+
+    try (final GraphBatch batch = GraphBatch.builder(database).build()) {
+      batch.newEdge(vertices[0], "DurationBatchE", vertices[1], "d", Duration.ofMinutes(1), "k", 1);
+    }
+
+    database.transaction(() -> {
+      final Iterator<Edge> edges = vertices[0].asVertex().getEdges(Vertex.DIRECTION.OUT, "DurationBatchE").iterator();
+      assertThat(edges.hasNext()).isTrue();
+      final Edge edge = edges.next();
+      assertThat(edge.get("d")).isEqualTo(new CypherDuration(0, 0, 60, 0));
+      assertThat(edge.get("k")).isEqualTo(1);
+    });
+  }
+}
