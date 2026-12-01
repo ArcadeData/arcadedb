@@ -215,8 +215,15 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
 
-    Object secondValue = second.execute((Result) null, context);
-    Object thirdValue = third.execute((Result) null, context);
+    final Object[] from = FetchFromIndexStep.indexKeyOf(index, second.execute((Result) null, context));
+    final Object[] to = FetchFromIndexStep.indexKeyOf(index, third.execute((Result) null, context));
+    if (from.length > 1 || to.length > 1) {
+      // a composite key (issue #14522): its bounds are compared item by item by the index
+      cursor = index.range(true, from, true, to, true);
+      return;
+    }
+    Object secondValue = from[0];
+    Object thirdValue = to[0];
 
     // A bound no integral key equals (11.5, 1e19) is moved onto the key that bounds the same keys: the index would otherwise
     // truncate or clamp it and remove keys outside the range (issue #9125)
@@ -250,6 +257,10 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
   }
 
   private IndexCursor createCursor(final BinaryCompareOperator operator, final Object operand) {
+    final Object[] key = FetchFromIndexStep.indexKeyOf(index, operand);
+    if (key.length > 1)
+      // a composite key (issue #14522), bounded on the side each operator needs as below
+      return compositeKeyCursor(operator, key);
     // A bound no integral key equals (12.5, 1e19) is moved onto the key that bounds the same keys, inclusive, or matches none:
     // the index would otherwise truncate or clamp it (issue #9125)
     final byte keyType = integralKeyType();
@@ -283,6 +294,20 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     } else {
       throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
     }
+  }
+
+  private IndexCursor compositeKeyCursor(final BinaryCompareOperator operator, final Object[] key) {
+    if (operator instanceof EqualsCompareOperator)
+      return index.range(true, key, true, key, true);
+    else if (operator instanceof GeOperator)
+      return index.iterator(true, key, true);
+    else if (operator instanceof GtOperator)
+      return index.iterator(true, key, false);
+    else if (operator instanceof LeOperator)
+      return index.iterator(false, key, true);
+    else if (operator instanceof LtOperator)
+      return index.iterator(false, key, false);
+    throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
   }
 
   /** The binary type of the first key of the index, or -1 when the key types are not known. */
