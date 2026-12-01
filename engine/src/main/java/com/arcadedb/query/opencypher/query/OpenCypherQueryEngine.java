@@ -42,6 +42,7 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphTraversalProviderRegistry.ViewsPassedOver;
 import com.arcadedb.log.LogManager;
@@ -1556,9 +1557,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
           continue;
 
         // the refusal is what the caller has to see: an undo step that fails is attached to it, never thrown in its place
-        final ObjectInUseException refusal = new ObjectInUseException(
-            "Cannot require " + typeName + "." + propertyName + " IS :: " + cypherType + ": record " + document.getIdentity()
-                + " holds " + describeStoredValue(value));
+        final String reason = "Cannot require " + typeName + "." + propertyName + " IS :: " + cypherType + ": record " + document.getIdentity()
+            + " holds " + describeStoredValue(value);
+        // a declaration the stored data refuses is a 400 with its kind, as the existence and value constraints are (#12037); the
+        // CommandExecutionException on top keeps the message through command()'s rewrap, as missingUser does
+        final CommandExecutionException refusal = new CommandExecutionException(reason,
+            new ValidationException(ValidationException.Kind.TYPE, reason));
         final DocumentType type = schema.getType(typeName);
         for (final String bounded : ownedBounds)
           try {

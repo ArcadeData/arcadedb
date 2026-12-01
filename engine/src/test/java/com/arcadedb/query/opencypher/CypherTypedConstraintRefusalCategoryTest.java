@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.ObjectInUseException;
+import com.arcadedb.exception.ValidationException;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,7 +39,7 @@ class CypherTypedConstraintRefusalCategoryTest extends TestHelper {
   void aStoredValueOfAnotherTypeRefusesTheConstraintAsAConflictNotAServerFault() {
     database.command("opencypher", "CREATE (:C {a: 1})").close();
 
-    assertRefusedAsConflict("CREATE CONSTRAINT FOR (n:C) REQUIRE n.a IS :: STRING", "holds 1");
+    assertRefused("CREATE CONSTRAINT FOR (n:C) REQUIRE n.a IS :: STRING", "holds 1", ValidationException.class);
     // nothing was left behind: the same constraint over a type the data satisfies is accepted afterwards
     database.command("opencypher", "CREATE CONSTRAINT FOR (n:C) REQUIRE n.a IS :: INTEGER").close();
   }
@@ -48,14 +49,14 @@ class CypherTypedConstraintRefusalCategoryTest extends TestHelper {
     database.command("sql", "CREATE VERTEX TYPE B");
     database.command("sql", "CREATE PROPERTY B.code STRING (regexp '[A-Z]+', max 4)");
 
-    assertRefusedAsConflict("CREATE CONSTRAINT FOR (n:B) REQUIRE n.code IS :: INTEGER", "REGEXP");
+    assertRefused("CREATE CONSTRAINT FOR (n:B) REQUIRE n.code IS :: INTEGER", "REGEXP", ObjectInUseException.class);
   }
 
-  private void assertRefusedAsConflict(final String statement, final String messagePart) {
+  private void assertRefused(final String statement, final String messagePart, final Class<? extends Throwable> type) {
     final Throwable refusal = catchThrowable(() -> database.command("opencypher", statement).close());
 
     assertThat(refusal).as(statement).isNotNull();
-    assertThat(CauseChain.contains(refusal, ObjectInUseException.class)).as(statement).isTrue();
+    assertThat(CauseChain.contains(refusal, type)).as(statement).isTrue();
     assertThat(ErrorCategory.of(refusal)).as(statement).isEqualTo(ErrorCategory.VALIDATION);
     assertThat(refusal).hasMessageContaining(messagePart);
   }
