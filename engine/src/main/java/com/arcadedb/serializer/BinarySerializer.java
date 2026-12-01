@@ -2036,9 +2036,12 @@ public class BinarySerializer {
     if (implementation instanceof Class<?> c)
       return c;
     try {
-      return Class.forName(implementation.toString());
+      // not initialized: naming a class in a setting must not run its static initializer
+      return Class.forName(implementation.toString(), false, BinarySerializer.class.getClassLoader());
     } catch (final ClassNotFoundException e) {
       throw new ConfigurationException("Date implementation '" + implementation + "' not found", e);
+    } catch (final LinkageError e) {
+      throw new ConfigurationException("Date implementation '" + implementation + "' cannot be loaded");
     }
   }
 

@@ -51,8 +51,8 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
     this.className = className;
 
     try {
-      // Load the class
-      final Class<?> clazz = Class.forName(className);
+      // Load the class without initializing it: only a JavaTrigger runs its static initializer
+      final Class<?> clazz = Class.forName(className, false, JavaClassTriggerExecutor.class.getClassLoader());
 
       // Verify it implements JavaTrigger
       if (!JavaTrigger.class.isAssignableFrom(clazz)) {
@@ -71,7 +71,7 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
           "Trigger class '" + className + "' must have a public no-argument constructor", e);
     } catch (final TriggerExecutionException e) {
       throw e;
-    } catch (final Exception e) {
+    } catch (final Exception | LinkageError e) {
       throw new TriggerExecutionException(
           "Failed to instantiate trigger class '" + className + "': " + e.getMessage(), e);
     }

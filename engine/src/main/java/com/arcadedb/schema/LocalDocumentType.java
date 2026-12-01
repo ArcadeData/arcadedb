@@ -2798,11 +2798,18 @@ public class LocalDocumentType implements DocumentType {
 
       selectionStrategy = new PartitionedBucketSelectionStrategy(convertedParams);
     } else {
-      // GET THE VALUE AS FULL-CLASS-NAME
+      // GET THE VALUE AS FULL-CLASS-NAME. Loaded without initializing it: only a strategy is instantiated
       try {
-        selectionStrategy = (BucketSelectionStrategy) Class.forName(selectionStrategyName).getConstructor().newInstance();
-      } catch (Exception e) {
+        final Class<?> strategyClass = Class.forName(selectionStrategyName, false, LocalDocumentType.class.getClassLoader());
+        if (!BucketSelectionStrategy.class.isAssignableFrom(strategyClass))
+          throw new SchemaException("Class '" + selectionStrategyName + "' is not a bucket selection strategy");
+        selectionStrategy = (BucketSelectionStrategy) strategyClass.getConstructor().newInstance();
+      } catch (final SchemaException e) {
+        throw e;
+      } catch (final Exception e) {
         throw new SchemaException("Cannot find bucket selection strategy class '" + selectionStrategyName + "'", e);
+      } catch (final LinkageError e) {
+        throw new SchemaException("Cannot load bucket selection strategy class '" + selectionStrategyName + "'");
       }
     }
 
