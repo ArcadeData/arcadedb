@@ -25,7 +25,7 @@ import com.arcadedb.utility.LongRangeList;
 import java.util.List;
 
 /**
- * coll.sum(list) - Returns the sum of a list of numbers.
+ * coll.sum(list) - Returns the sum of a list of numbers, or null if the list is empty.
  * <p>
  * The sum of an arithmetic progression is {@code n * (first + last) / 2}, so a range is answered without walking it
  * (issue #6403).
@@ -48,7 +48,7 @@ public class CollSum extends AbstractCollFunction {
 
   @Override
   public String getDescription() {
-    return "Returns the sum of a list of numbers";
+    return "Returns the sum of a list of numbers, or null if the list is empty";
   }
 
   @Override
@@ -60,7 +60,11 @@ public class CollSum extends AbstractCollFunction {
 
     final LongRangeList range = asRange(list);
     if (range != null)
-      return rangeSum(range);
+      return range.isEmpty() ? null : rangeSum(range);
+
+    if (list.isEmpty())
+      // The sum of no number is no sum, the way the reference implementation answers it (issue #14088)
+      return null;
 
     double sum = 0.0;
     for (final Object item : list) {
