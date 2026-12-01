@@ -31,6 +31,9 @@ import java.util.Set;
  * This operator can work as aggregate or inline. If only one argument is passed than aggregates, otherwise executes, and returns,
  * the DIFFERENCE between the collections received as parameters: the first one less the items of all the others. Works also with no
  * collection values.
+ * <p>
+ * As an aggregate the result is the first non-null value less the values of the rows after it, so it depends on the order the rows
+ * reach the function: order them in a subquery when a stable answer is needed.
  *
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
@@ -53,8 +56,7 @@ public class SQLFunctionDifference extends SQLAggregatedCollectionFunction<Set<O
       return null;
 
     if (params.length == 1) {
-      // AGGREGATION MODE (STATEFUL): THE ITEMS OF THE FIRST VALUE, LESS THOSE OF EVERY VALUE AFTER IT. THIS MODE WAS NOT THERE,
-      // SO difference(<field>) ANSWERED NULL WHATEVER THE ROWS HELD
+      // AGGREGATION MODE (STATEFUL): THE ITEMS OF THE FIRST VALUE, LESS THOSE OF EVERY VALUE AFTER IT
       final Object items = MultiValue.isSequenceArray(params[0]) ? MultiValue.getMultiValueAsList(params[0]) : params[0];
       // THE PARAMETER NAMED context IS THE COMMAND CONTEXT, NOT THE ACCUMULATED SET: this.context
       if (this.context == null) {
@@ -100,7 +102,7 @@ public class SQLFunctionDifference extends SQLAggregatedCollectionFunction<Set<O
   }
 
   public String getSyntax() {
-    return "difference(<field>, <field> [, <field]*)";
+    return "difference(<field> [, <field>]*)";
   }
 
   /**
