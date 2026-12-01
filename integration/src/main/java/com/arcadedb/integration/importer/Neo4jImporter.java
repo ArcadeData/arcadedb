@@ -921,11 +921,11 @@ public class Neo4jImporter {
               callback.call(json);
             else {
               log("Invalid 'type' content on line %d of the input JSONL file. The line will be ignored. JSON: %s", lineNumber, line);
-              context.errors.incrementAndGet();
             }
           } catch (final JSONException e) {
+            // NOT COUNTED: THE SCHEMA PASS (readFile) READ THE SAME LINE AND COUNTED IT, AND THIS FILE IS READ THREE TIMES, SO COUNTING IT
+            // IN EVERY PASS REPORTED EACH BAD LINE THREE TIMES
             log("Error on parsing json on line %d of the input JSONL file. The line will be ignored.", lineNumber);
-            context.errors.incrementAndGet();
           }
         }
       }

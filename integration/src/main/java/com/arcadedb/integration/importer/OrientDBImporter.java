@@ -225,6 +225,26 @@ public class OrientDBImporter {
   }
 
   public Database run() throws IOException, ClassNotFoundException {
+    try {
+      return runImport();
+    } catch (final Throwable failure) {
+      // THE DATABASE THIS IMPORTER CREATED (databasePath IS SET) IS HANDED TO THE CALLER ONLY BY A RUN THAT RETURNS: AFTER A FAILURE THE
+      // CALLER HAS NO REFERENCE TO IT, SO IT STAYED OPEN AND THE SAME PATH COULD NOT BE OPENED AGAIN IN THIS JVM ("Found active
+      // instance of database ... already in use"). A DATABASE THE CALLER PASSED IN IS THE CALLER'S TO CLOSE
+      if (databasePath != null && database != null && database.isOpen()) {
+        try {
+          if (database.isTransactionActive())
+            database.rollback();
+          database.close();
+        } catch (final Exception closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+      throw failure;
+    }
+  }
+
+  private Database runImport() throws IOException, ClassNotFoundException {
     if (file != null && !file.exists()) {
       error = true;
       throw new IllegalArgumentException("File '" + inputFile + "' not found");
