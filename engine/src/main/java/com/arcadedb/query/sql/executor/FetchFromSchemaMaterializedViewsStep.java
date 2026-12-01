@@ -18,9 +18,11 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.schema.MaterializedView;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -37,24 +39,33 @@ public class FetchFromSchemaMaterializedViewsStep extends AbstractFetchFromSchem
 
   @Override
   protected void fetchListing(final CommandContext context) {
-    final MaterializedView[] views = context.getDatabase().getSchema().getMaterializedViews();
+    final DatabaseInternal database = context.getDatabase();
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    // asked once for the whole listing: a user who reads every type is given every query
+    final boolean readsEveryType = SecurityHelper.canReadEveryType(database, user);
+    final MaterializedView[] views = database.getSchema().getMaterializedViews();
 
     final List<MaterializedView> orderedViews = Arrays.stream(views)
         .sorted(Comparator.comparing(MaterializedView::getName, String::compareToIgnoreCase))
         .collect(Collectors.toList());
 
     for (final MaterializedView view : orderedViews) {
-      final ResultInternal r = new ResultInternal(context.getDatabase());
+      // A view is listed to a user who may read its backing type, as schema:types lists that type
+      if (!SecurityHelper.canAccessType(user, view.getBackingType(), SecurityDatabaseUser.ACCESS.READ_RECORD))
+        continue;
+
+      final ResultInternal r = new ResultInternal(database);
       result.add(r);
 
       r.setProperty("name", view.getName());
-      r.setProperty("query", view.getQuery());
+      if (readsEveryType || SecurityHelper.canReadQuery(database, user, view.getQuery()))
+        r.setProperty("query", view.getQuery());
       r.setProperty("backingType", view.getBackingType().getName());
       r.setProperty("refreshMode", view.getRefreshMode().name());
       r.setProperty("simpleQuery", view.isSimpleQuery());
       r.setProperty("lastRefreshTime", view.getLastRefreshTime());
       r.setProperty("status", view.getStatus());
-      r.setProperty("sourceTypes", new ArrayList<>(view.getSourceTypeNames()));
+      r.setProperty("sourceTypes", SecurityHelper.readableTypeNames(database, user, view.getSourceTypeNames()));
 
       r.setProperty("refreshInterval", view.getRefreshInterval());
 

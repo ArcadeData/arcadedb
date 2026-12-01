@@ -41,6 +41,8 @@ import com.arcadedb.server.grpc.LeaderRedirectProtocol;
 import io.grpc.Metadata;
 import io.grpc.Status;
 
+import javax.net.ssl.SSLHandshakeException;
+
 import java.net.ConnectException;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
@@ -99,6 +101,15 @@ final class GrpcClientErrorMapper {
     final String unavailableReason = trailers != null ? trailers.get(UNAVAILABLE_REASON_KEY) : null;
     if (unavailableReason != null && status.getCode() == Status.Code.UNAVAILABLE)
       return new DatabaseNotAvailableException(msg, DatabaseNotAvailableException.Reason.fromName(unavailableReason));
+
+    // A TLS handshake the client refused (an untrusted certificate, a host the certificate does not name) or the server
+    // refused: no retry changes the outcome, and the reason is the only clue the caller has, so it is not folded into the
+    // generic "io exception" of a retryable UNAVAILABLE (issue #14401)
+    if (status.getCode() == Status.Code.UNAVAILABLE) {
+      final SSLHandshakeException handshake = handshakeFailure(e);
+      if (handshake != null)
+        return new SecurityException("TLS handshake with the gRPC server failed: " + handshake.getMessage(), e);
+    }
 
     // Legacy / trailer-less fallback: map by status code only. A trailer-less UNAVAILABLE is the transport's (no server
     // authors one, see responseMayHaveBeenLost), and a read that met it can be run again.
@@ -292,11 +303,34 @@ final class GrpcClientErrorMapper {
     // The depth cap also ends a self-referencing or cyclic chain, so no identity check is needed
     Throwable t = e;
     for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++) {
-      if (t instanceof ConnectException || t instanceof UnknownHostException)
+      // A failed TLS handshake too: gRPC sends no request on a connection before its handshake completes (issue #14401)
+      if (t instanceof ConnectException || t instanceof UnknownHostException || t instanceof SSLHandshakeException)
         return true;
       t = t.getCause();
     }
     return false;
+  }
+
+  /**
+   * Whether {@code e} is an {@code UNAVAILABLE} raised by a failed TLS handshake, which {@link #toException} reports as a
+   * {@link SecurityException}.
+   */
+  static boolean isTlsHandshakeFailure(final Throwable e) {
+    return Status.fromThrowable(e).getCode() == Status.Code.UNAVAILABLE && handshakeFailure(e) != null;
+  }
+
+  /**
+   * @return the {@link SSLHandshakeException} in the cause chain of {@code e}, or null. Depth-bounded like
+   * {@link #provablyNeverSent}.
+   */
+  private static SSLHandshakeException handshakeFailure(final Throwable e) {
+    Throwable t = e;
+    for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++) {
+      if (t instanceof SSLHandshakeException handshake)
+        return handshake;
+      t = t.getCause();
+    }
+    return null;
   }
 
   private static String describe(final Throwable e) {

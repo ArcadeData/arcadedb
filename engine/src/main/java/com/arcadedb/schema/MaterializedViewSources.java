@@ -26,6 +26,7 @@ import com.arcadedb.query.sql.grammar.SQLParser;
 import com.arcadedb.query.sql.parser.Identifier;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.tree.ParseTree;
+import org.antlr.v4.runtime.tree.TerminalNode;
 
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -44,10 +45,12 @@ import java.util.Set;
  * <p>
  * Values reached by following a link or an edge from a tracked record (a {@code address.city} projection, an {@code out()}
  * call) are not sources either: no static reading of the query can tell a link from an embedded value.
+ * <p>
+ * Internal to the engine, not part of its API: it is public only for {@link com.arcadedb.security.SecurityHelper}.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-final class MaterializedViewSources {
+public final class MaterializedViewSources {
   private final List<String> typeNames;
   private final String       untrackable;
 
@@ -66,6 +69,46 @@ final class MaterializedViewSources {
     final Collector collector = new Collector();
     collector.collect(tree);
     return new MaterializedViewSources(List.copyOf(collector.typeNames), collector.untrackable);
+  }
+
+  /**
+   * The types {@code query} names: the ones it reads ({@link #typeNames()}) and the ones it spells anywhere else, as the label of
+   * a graph function or inside the name of an index. Null when it also reads something no type name announces (see the class
+   * comment), so that the names are not the whole of what it reads.
+   *
+   * @throws CommandSQLParsingException if the query does not parse
+   */
+  public static Set<String> everyTypeNamedBy(final Database database, final String query) {
+    final ParseTree tree = new SQLAntlrParser(database).parseWithTree(query).tree();
+    final Collector collector = new Collector();
+    collector.collect(tree);
+    if (collector.untrackable != null)
+      return null;
+
+    addSpelledTypes(tree, database.getSchema(), collector.typeNames);
+    return collector.typeNames;
+  }
+
+  /** Adds to {@code names} every token under {@code node} that spells a type of the schema, quoted or not. */
+  private static void addSpelledTypes(final ParseTree node, final Schema schema, final Set<String> names) {
+    if (node instanceof TerminalNode) {
+      String name = node.getText();
+      final int length = name.length();
+      if (length > 1) {
+        final char quote = name.charAt(0);
+        if ((quote == '\'' || quote == '"' || quote == '`') && name.charAt(length - 1) == quote)
+          name = name.substring(1, length - 1);
+      }
+      // the name of an index of a type is the type's name followed by the properties in brackets
+      final int bracket = name.indexOf('[');
+      if (bracket > 0)
+        name = name.substring(0, bracket);
+
+      if (schema.existsType(name))
+        names.add(name);
+    } else
+      for (int i = 0; i < node.getChildCount(); i++)
+        addSpelledTypes(node.getChild(i), schema, names);
   }
 
   /** The types the query reads, in the order the query first names them. Their subtypes are read too. */
@@ -126,7 +169,8 @@ final class MaterializedViewSources {
     return null;
   }
 
-  private static String identifierName(final SQLParser.IdentifierContext ctx) {
+  /** The name an identifier spells, unquoted; shared with {@link SQLTriggerBodyTypes}. */
+  static String identifierName(final SQLParser.IdentifierContext ctx) {
     if (ctx == null)
       return null;
     if (ctx.QUOTED_IDENTIFIER() != null)

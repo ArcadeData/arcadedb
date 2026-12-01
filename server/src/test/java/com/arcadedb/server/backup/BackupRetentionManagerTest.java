@@ -170,6 +170,47 @@ class BackupRetentionManagerTest {
     assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).as("nothing left to sweep").isZero();
   }
 
+  /**
+   * Issue #13533: an on-demand backup may be given a name of its own ({@code BACKUP DATABASE 'mybackup.zip'}), and the partial
+   * archive it leaves when it is killed carries that name, not the default {@code <db>-backup-<timestamp>} one. No command can
+   * address it either, so the sweep must take it by what it is, a {@code .zip.partial} in the database's backup directory, and
+   * not by the spelling of the default name.
+   */
+  @Test
+  void stalePartialArchivesOfCustomNamedBackupsAreSwept() throws Exception {
+    final List<File> files = createBackupFiles(2, LocalDateTime.now().minusDays(1));
+    final long staleTime = System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000;
+
+    final List<File> stale = new ArrayList<>();
+    for (final String name : new String[] { "mybackup.zip", "sql-backup.zip", "test-backup.zip" }) {
+      final File partial = writeBackupFile(name + BackupRetentionManager.PARTIAL_SUFFIX);
+      assertThat(partial.setLastModified(staleTime)).isTrue();
+      stale.add(partial);
+    }
+    final File running = writeBackupFile("running.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
+    // A complete archive with a name of its own is not the sweep's to delete, however old (issue #12405 is about those)
+    final File customComplete = writeBackupFile("mybackup.zip");
+    assertThat(customComplete.setLastModified(staleTime)).isTrue();
+    // Not what a backup writes: no archive name in front of the suffix
+    final File foreign = writeBackupFile("notes.partial");
+    assertThat(foreign.setLastModified(staleTime)).isTrue();
+    // A directory is never a partial archive, whatever it is called
+    final File directory = new File(dbBackupDir, "folder.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
+    assertThat(directory.mkdir()).isTrue();
+    assertThat(directory.setLastModified(staleTime)).isTrue();
+
+    assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).isEqualTo(3);
+
+    for (final File partial : stale)
+      assertThat(partial).as("left by a custom-named backup that was cut").doesNotExist();
+    assertThat(running).as("a custom-named backup may still be writing it").exists();
+    assertThat(customComplete).as("a complete archive is never the sweep's business").exists();
+    assertThat(foreign).as("not a backup archive").exists();
+    assertThat(directory).as("not a file").exists();
+    for (final File file : files)
+      assertThat(file).as("a complete archive is never the sweep's business").exists();
+  }
+
   /** Issue #12530: a database nobody ever backed up has no directory yet, which the sweep must take as nothing to do. */
   @Test
   void sweepOfAMissingDirectoryDoesNothing() {

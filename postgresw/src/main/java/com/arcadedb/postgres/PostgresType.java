@@ -1525,6 +1525,10 @@ public enum PostgresType {
       } else if (element instanceof BigDecimal bd) {
         // as the scalar is written: toString() switches to scientific notation, which a numeric[] element is never written in
         sb.append(bd.toPlainString());
+      } else if (element instanceof Boolean b && pgType == ARRAY_BOOLEAN) {
+        // PostgreSQL writes a bool[] as {t,f}, as the scalar is written: a client that reads the element by its first character
+        // (lib/pq's BoolArray wants exactly one) refuses "true" (issue #12994)
+        sb.append(b ? 't' : 'f');
       } else if (element instanceof Number || element instanceof Boolean) {
         sb.append(element);
       } else if (pgType == ARRAY_BYTEA && byteaValueOf(element) != null) {
@@ -1852,6 +1856,22 @@ public enum PostgresType {
   }
 
   /**
+   * A parameter bound under a type OID this protocol does not decode (issue #12312): a type the server does not implement, which
+   * PostgreSQL answers {@code 0A000} feature_not_supported, not a server fault ({@code XX000} internal_error, what it was answered
+   * with before). The message names only the OID the client sent: every built-in type pg_type lists here is one of this enum's
+   * constants, which this method decodes, so a built-in type refused here has no pg_type row to take a name from. The row type of a
+   * relation (issue #10873) is the exception: pg_type names it, but this method has no database to resolve it from, so its name is
+   * left out (issue #13978). Text the protocol layer wrote, with no stored value in it, so production mode does not conceal it.
+   */
+  public static final class UnsupportedTypeException extends PostgresProtocolException {
+    public static final String SQLSTATE = "0A000";
+
+    UnsupportedTypeException(final long code) {
+      super("Parameter type with OID " + code + " is not supported");
+    }
+  }
+
+  /**
    * Deserializes a value based on the PostgreSQL type code and format code.
    *
    * @param code         The PostgreSQL type code
@@ -1887,10 +1907,9 @@ public enum PostgresType {
     if (code == UUID_CODE)
       return parseUuidText(str);
 
-    PostgresType type = CODE_MAP.get((int) code);
-    if (type == null) {
-      throw new PostgresProtocolException("Type with code " + code + " not supported for deserializing");
-    }
+    final PostgresType type = CODE_MAP.get((int) code);
+    if (type == null)
+      throw new UnsupportedTypeException(code);
 
     return type.textParser.apply(str);
   }
@@ -1954,11 +1973,9 @@ public enum PostgresType {
       return new UUID(buffer.getLong(), buffer.getLong()).toString();
     }
 
-    PostgresType type = CODE_MAP.get((int) code);
-
-    if (type == null) {
-      throw new PostgresProtocolException("Type with code " + code + " not supported for deserializing");
-    }
+    final PostgresType type = CODE_MAP.get((int) code);
+    if (type == null)
+      throw new UnsupportedTypeException(code);
 
     return switch (type) {
       case VARCHAR, TEXT, BPCHAR -> {
@@ -2061,6 +2078,9 @@ public enum PostgresType {
       if (elemLen == -1) {
         result.add(null);
       } else {
+        // The element is read out of the bytes this value holds: a length past them, or below the null marker, is no element
+        if (elemLen < -1 || elemLen > buffer.remaining())
+          throw new PostgresProtocolException("Invalid array element length: " + elemLen);
         final byte[] elemBytes = new byte[elemLen];
         buffer.get(elemBytes);
         result.add(deserializeBinaryElement(elemOid, elemBytes));
