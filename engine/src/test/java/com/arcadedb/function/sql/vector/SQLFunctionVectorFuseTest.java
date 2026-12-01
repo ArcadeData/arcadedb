@@ -28,11 +28,14 @@ import com.arcadedb.schema.Type;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -421,6 +424,77 @@ class SQLFunctionVectorFuseTest extends TestHelper {
 
     assertThat(scores.subList(0, 3)).as("an analytic tie must fuse to the same float").containsOnly(scores.getFirst());
     assertThat(ranked).containsExactly(a, b, c, z);
+  }
+
+  /**
+   * Issue #13453, review of PR #14022: accumulating in double is not enough on its own. A takes 1, 2^-24, 2^-53, 2^-53 from the
+   * four sources and B takes the same values in reverse order, so both total exactly 1 + 2^-24 + 2^-52. Summed left to right in
+   * double, A loses both 2^-53 terms to round-half-even and narrows to 1.0f, while B keeps them and narrows to the next float up,
+   * so B outranked A. The sum must be exact, so that only the multiset of contributions decides the fused score.
+   */
+  @Test
+  void linearAnalyticTieIsRankedByRidWhateverTheSummationOrder() {
+    final List<RID> rids = createTiedDocs(4);
+    final RID a = rids.get(0), b = rids.get(1), c = rids.get(2), z = rids.get(3);
+    final float tiny = Math.scalb(1.0f, -53);
+    final float small = Math.scalb(1.0f, -24);
+
+    // Every source spans [0, 1] (z holds 0, the 1.0 row holds the top), so the normalized value equals the raw score
+    final List<RID> ranked = new ArrayList<>();
+    final List<Float> scores = new ArrayList<>();
+    fuse("{ fusion: 'LINEAR' }", ranked, scores, //
+        scored(a, 1.0f, b, tiny, z, 0f), //
+        scored(c, 1.0f, a, small, b, tiny, z, 0f), //
+        scored(c, 1.0f, b, small, a, tiny, z, 0f), //
+        scored(b, 1.0f, a, tiny, z, 0f));
+
+    assertThat(scores.get(1)).as("an analytic tie must fuse to the same float").isEqualTo(scores.get(2));
+    assertThat(ranked).containsExactly(c, a, b, z);
+  }
+
+  /**
+   * The accumulator behind every strategy: its sum is the exact sum of the terms rounded once to a double (checked against
+   * BigDecimal), so a shuffle of the same terms always gives the same double.
+   */
+  @Test
+  void exactSumIsCorrectlyRoundedAndIndependentOfTheOrder() {
+    final Random random = new Random(13453);
+    for (int round = 0; round < 2_000; round++) {
+      final List<Double> terms = new ArrayList<>();
+      final int count = 1 + random.nextInt(8);
+      for (int i = 0; i < count; i++)
+        terms.add(Math.scalb(random.nextDouble() - 0.25, -random.nextInt(60)));
+
+      BigDecimal exact = BigDecimal.ZERO;
+      for (final double t : terms)
+        exact = exact.add(new BigDecimal(t));
+
+      final double first = exactSum(terms);
+      assertThat(first).isEqualTo(exact.doubleValue());
+      Collections.shuffle(terms, random);
+      assertThat(exactSum(terms)).isEqualTo(first);
+    }
+
+    // The case of the review: summed left to right in double, the two orders give different doubles
+    final double tiny = Math.scalb(1.0, -53);
+    final double small = Math.scalb(1.0, -24);
+    assertThat(exactSum(List.of(1.0, small, tiny, tiny))).isEqualTo(exactSum(List.of(tiny, tiny, small, 1.0)));
+    assertThat(exactSum(List.of(1.0, small, tiny, tiny))).isEqualTo(1.0 + small + 2 * tiny);
+  }
+
+  @Test
+  void exactSumOfNonFiniteTermsIsTheirPlainSum() {
+    assertThat(exactSum(List.of())).isEqualTo(0.0);
+    assertThat(exactSum(List.of(1.0, Double.POSITIVE_INFINITY, 2.0))).isEqualTo(Double.POSITIVE_INFINITY);
+    assertThat(exactSum(List.of(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY))).isNaN();
+    assertThat(exactSum(List.of(1.0, Double.NaN))).isNaN();
+  }
+
+  private static double exactSum(final List<Double> terms) {
+    final SQLFunctionVectorFuse.ExactSum sum = new SQLFunctionVectorFuse.ExactSum();
+    for (final double t : terms)
+      sum.add(t);
+    return sum.sum();
   }
 
   private List<RID> createTiedDocs(final int count) {
