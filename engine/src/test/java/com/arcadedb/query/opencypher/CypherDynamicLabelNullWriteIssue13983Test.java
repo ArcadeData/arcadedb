@@ -51,6 +51,9 @@ class CypherDynamicLabelNullWriteIssue13983Test extends TestHelper {
   void mergeRefusesANullInsteadOfMatchingANodeOfAnyLabel() {
     database.command("opencypher", "CREATE (:DNW0 {id: 5})").close();
     assertThatThrownBy(() -> run("MERGE (n:$($l) {id: 5}) RETURN labels(n) AS v", NULL_LABEL)).hasMessageContaining("null");
+    assertThatThrownBy(() -> run("MERGE (n:$($l) {id: 5}) RETURN labels(n) AS v", Map.of("l", Arrays.asList("DNW0", null))))
+        .hasMessageContaining("null");
+    assertThat(run("MATCH (n) RETURN labels(n) AS v", Map.of())).containsExactly(List.of("DNW0"));
     assertThat(count("MATCH (n) RETURN count(n) AS v")).isEqualTo(1L);
   }
 
