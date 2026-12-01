@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.integration.TestHelper;
 import com.arcadedb.integration.backup.Backup;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -59,6 +60,11 @@ class RestoreOverwriteGuardTest {
     return "file://" + new File(BASE + "/b.zip").getAbsolutePath();
   }
 
+  /** The refusal comes before anything is extracted: no staging directory is left next to the destination. */
+  private static void assertNothingWasStaged() {
+    assertThat(new File(BASE).list((dir, name) -> name.contains(".restore-") || name.contains(".replaced-"))).isEmpty();
+  }
+
   @Test
   void aDirectoryThatIsNotADatabaseIsNotReplacedEvenWithOverwrite() throws Exception {
     final String archive = backup();
@@ -71,6 +77,35 @@ class RestoreOverwriteGuardTest {
         .hasStackTraceContaining("does not hold a database");
 
     assertThat(file).exists();
+    assertNothingWasStaged();
+  }
+
+  @Test
+  void aRegularFileIsNotReplacedEvenWithOverwrite() throws Exception {
+    final String archive = backup();
+    final Path file = new File(BASE + "/thesis.txt").toPath();
+    Files.writeString(file, "years of work");
+
+    assertThatThrownBy(() -> new Restore(new String[] { "-f", archive, "-d", BASE + "/thesis.txt", "-o" }).restoreDatabase())
+        .hasStackTraceContaining("is not a directory");
+
+    assertThat(file).isRegularFile().hasContent("years of work");
+    assertNothingWasStaged();
+  }
+
+  /** {@code DatabaseFactory.exists()} takes a directory with only the fallback schema for a database: so does {@code -o}. */
+  @Test
+  void aDatabaseDirectoryWithOnlyTheFallbackSchemaIsStillReplacedWithOverwrite() throws Exception {
+    final String archive = backup();
+    final Path database = new File(BASE + "/fallback").toPath();
+    Files.createDirectories(database);
+    Files.writeString(database.resolve(LocalSchema.SCHEMA_PREV_FILE_NAME), "{}");
+
+    new Restore(new String[] { "-f", archive, "-d", BASE + "/fallback", "-o" }).restoreDatabase();
+
+    try (final Database restored = new DatabaseFactory(BASE + "/fallback").open()) {
+      assertThat(restored.getSchema().existsType("D")).isTrue();
+    }
   }
 
   @Test
