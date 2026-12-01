@@ -22,6 +22,8 @@ import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VirtualEdge;
+import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -57,6 +59,11 @@ public class LabelExists implements StatelessFunction {
     if (args[1] == null)
       throw new InvalidArgumentException("label.exists() does not take a null label");
     final List<String> label = List.of(args[1].toString());
+    // a virtual node or relationship (create.vNode, create.vRelationship) has no schema type: its labels, or its type name, are its own
+    if (args[0] instanceof VirtualVertex virtual)
+      return virtual.getLabels().contains(label.getFirst());
+    if (args[0] instanceof VirtualEdge virtual)
+      return label.getFirst().equals(virtual.getTypeName());
     if (args[0] instanceof Vertex vertex)
       return Labels.matches(vertex, label, false);
     if (args[0] instanceof Edge edge)

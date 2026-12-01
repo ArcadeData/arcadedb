@@ -51,6 +51,8 @@ public class ScoringExistence implements StatelessFunction {
   public Object execute(final Object[] args, final CommandContext context) {
     if (args[0] == null || args[1] == null)
       throw new InvalidArgumentException("scoring.existence() does not take a null score or flag");
-    return Boolean.TRUE.equals(args[1]) ? (double) CypherFunctionHelper.requireWholeNumberArgument(args[0], "scoring.existence", "score") : 0.0D;
+    // the score is read before the flag decides, so a fraction is refused whichever way the flag goes
+    final double score = (double) CypherFunctionHelper.requireWholeNumberArgument(args[0], "scoring.existence", "score");
+    return Boolean.TRUE.equals(args[1]) ? score : 0.0D;
   }
 }

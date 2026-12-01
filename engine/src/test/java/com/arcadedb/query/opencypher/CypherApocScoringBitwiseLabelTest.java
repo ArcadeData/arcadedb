@@ -158,4 +158,21 @@ class CypherApocScoringBitwiseLabelTest extends TestHelper {
       return rs.next().getProperty("v");
     }
   }
+
+  @Test
+  void aFractionalScoreIsRefusedWhateverTheFlag() {
+    assertThatThrownBy(() -> single("RETURN apoc.scoring.existence(0.5, false) AS v")).isInstanceOf(RuntimeException.class);
+    assertThatThrownBy(() -> single("RETURN apoc.scoring.existence(0.5, true) AS v")).isInstanceOf(RuntimeException.class);
+    assertThat(single("RETURN apoc.scoring.existence(5, false) AS v")).isEqualTo(0.0D);
+  }
+
+  @Test
+  void labelExistsReadsTheTypeOfAVirtualRelationshipAndTheLabelsOfAVirtualNode() {
+    database.command("opencypher", "CREATE (a:LA {id: 1}), (b:LB {id: 2})").close();
+    final String match = "MATCH (a:LA), (b:LB) ";
+    assertThat(single(match + "WITH apoc.create.vRelationship(a, 'LVREL', {}, b) AS r RETURN apoc.label.exists(r, 'LVREL') AS v")).isEqualTo(Boolean.TRUE);
+    assertThat(single(match + "WITH apoc.create.vRelationship(a, 'LVREL', {}, b) AS r RETURN apoc.label.exists(r, 'OTHER') AS v")).isEqualTo(Boolean.FALSE);
+    assertThat(single("WITH apoc.create.vNode(['LVN', 'LVM'], {id: 3}) AS n RETURN apoc.label.exists(n, 'LVM') AS v")).isEqualTo(Boolean.TRUE);
+    assertThat(single("WITH apoc.create.vNode(['LVN'], {id: 3}) AS n RETURN apoc.label.exists(n, 'LVM') AS v")).isEqualTo(Boolean.FALSE);
+  }
 }
