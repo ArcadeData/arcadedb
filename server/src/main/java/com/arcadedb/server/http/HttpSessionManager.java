@@ -140,6 +140,14 @@ public class HttpSessionManager {
     // users map without routing through those hooks must also invalidate the affected sessions here.
     if (user != null && (session.user == null || !session.user.equals(user)))
       return null;
+
+    // The sweep runs once per timeout, so a session idle for more than the timeout lives on until its next tick, up to twice the
+    // timeout, and the request that finds it there refreshes the clock (HttpSession.execute) and keeps it for good: the timeout
+    // 'computed from the latest command' was not honoured. The session is ended here the way the sweep ends it - rolled back and
+    // unregistered under its own lock, left alone while a command runs on it - and the request is answered as one naming a session
+    // that no longer resolves. After the ownership check, so a request of another principal cannot end the session.
+    if (session.elapsedFromLastUpdate() > transactionTimeoutInMs && session.cancelIfIdle() != HttpSession.IdleCancelOutcome.BUSY)
+      return null;
     return session;
   }
 
