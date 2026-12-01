@@ -38,4 +38,19 @@ class PostgresRowLimitPlaceholderTest {
     assertThat(PostgresNetworkExecutor.rowLimitPlaceholders("SELECT a FROM t WHERE nolimit $1")).as("a name ending in limit").isEmpty();
     assertThat(PostgresNetworkExecutor.rowLimitPlaceholders("SELECT a FROM t LIMIT 5")).isEmpty();
   }
+
+  @Test
+  void aCommentBetweenTheKeywordAndTheOperandIsSkipped() {
+    assertThat(PostgresNetworkExecutor.rowLimitPlaceholders("SELECT a FROM t LIMIT /* count */ $1")).containsExactly(1);
+    assertThat(PostgresNetworkExecutor.rowLimitPlaceholders("SELECT a FROM t LIMIT -- count\n$1 OFFSET /* x */ /* y */ $2"))
+        .containsExactlyInAnyOrder(1, 2);
+  }
+
+  @Test
+  void aKeywordInsideACommentIsNoKeyword() {
+    assertThat(PostgresNetworkExecutor.rowLimitPlaceholders("SELECT -- LIMIT\n$1 AS value")).isEmpty();
+    assertThat(PostgresNetworkExecutor.rowLimitPlaceholders("SELECT /* LIMIT */ $1 AS value")).isEmpty();
+    assertThat(PostgresNetworkExecutor.rowLimitPlaceholders("SELECT a FROM t LIMIT 5 -- OFFSET\nWHERE a = $1")).isEmpty();
+    assertThat(PostgresNetworkExecutor.rowLimitPlaceholders("SELECT a FROM t LIMIT (1) + $1")).isEmpty();
+  }
 }

@@ -5474,7 +5474,7 @@ public class PostgresNetworkExecutor extends Thread {
    */
   static int highestParameterPlaceholder(final String query) {
     final int[] highest = { 0 };
-    forEachPlaceholder(query, (position, start) -> highest[0] = Math.max(highest[0], position));
+    forEachPlaceholder(query, (position, start, previousWord) -> highest[0] = Math.max(highest[0], position));
     return highest[0];
   }
 
@@ -5484,29 +5484,27 @@ public class PostgresNetworkExecutor extends Thread {
    */
   static Set<Integer> rowLimitPlaceholders(final String query) {
     final Set<Integer> found = new HashSet<>();
-    forEachPlaceholder(query, (position, start) -> {
-      int end = start;
-      while (end > 0 && Character.isWhitespace(query.charAt(end - 1)))
-        --end;
-      int begin = end;
-      while (begin > 0 && Character.isLetter(query.charAt(begin - 1)))
-        --begin;
-      final boolean wordStart = begin == 0 || !(Character.isLetterOrDigit(query.charAt(begin - 1)) || query.charAt(begin - 1) == '_');
-      final String word = query.substring(begin, end);
-      if (wordStart && (word.equalsIgnoreCase("LIMIT") || word.equalsIgnoreCase("SKIP") || word.equalsIgnoreCase("OFFSET")))
+    forEachPlaceholder(query, (position, start, previousWord) -> {
+      if ("LIMIT".equalsIgnoreCase(previousWord) || "SKIP".equalsIgnoreCase(previousWord) || "OFFSET".equalsIgnoreCase(previousWord))
         found.add(position);
     });
     return found;
   }
 
   private interface PlaceholderVisitor {
-    void visit(int position, int start);
+    /** @param previousWord the word right before the placeholder, comments apart, or null when what precedes it is not a word */
+    void visit(int position, int start, String previousWord);
   }
 
-  /** Calls {@code visitor} with the number and the index of the {@code $} of each placeholder, read as {@link #highestParameterPlaceholder} reads them. */
+  /**
+   * Calls {@code visitor} with the number, the index of the {@code $} and the preceding word of each placeholder, read as {@link
+   * #highestParameterPlaceholder} reads them. The preceding word is the last token before the placeholder that is not whitespace or a
+   * comment, if that token is a word: {@code LIMIT /* count *}{@code / $1} has {@code LIMIT}, and a keyword inside a comment is no word.
+   */
   private static void forEachPlaceholder(final String query, final PlaceholderVisitor visitor) {
     final int length = query.length();
     int i = 0;
+    String previousWord = null;
     while (i < length) {
       final char c = query.charAt(i);
       if (c == '\'' || c == '"' || c == '`') {
@@ -5515,12 +5513,21 @@ public class PostgresNetworkExecutor extends Thread {
         while (i < length && query.charAt(i) != c)
           i += query.charAt(i) == '\\' ? 2 : 1;
         ++i;
+        previousWord = null;
       } else if (c == '-' && i + 2 < length && query.charAt(i + 1) == '-' && query.charAt(i + 2) == ' ') {
         while (i < length && query.charAt(i) != '\n')
           ++i;
       } else if (c == '/' && i + 1 < length && query.charAt(i + 1) == '*') {
         final int end = query.indexOf("*/", i + 2);
         i = end < 0 ? length : end + 2;
+      } else if (Character.isWhitespace(c)) {
+        ++i;
+      } else if (Character.isLetter(c)) {
+        int end = i + 1;
+        while (end < length && (Character.isLetterOrDigit(query.charAt(end)) || query.charAt(end) == '_'))
+          ++end;
+        previousWord = query.substring(i, end);
+        i = end;
       } else if (c == '$' && i + 1 < length && query.charAt(i + 1) >= '0' && query.charAt(i + 1) <= '9') {
         long position = 0;
         int j = i + 1;
@@ -5528,13 +5535,17 @@ public class PostgresNetworkExecutor extends Thread {
           position = Math.min(position * 10 + (query.charAt(j) - '0'), Integer.MAX_VALUE);
         final boolean partOfIdentifier = j < length && (Character.isLetterOrDigit(query.charAt(j)) || query.charAt(j) == '_');
         if (!partOfIdentifier)
-          visitor.visit((int) position, i);
+          visitor.visit((int) position, i, previousWord);
+        previousWord = null;
         i = j;
       } else if (c == '$') {
         final int end = endOfDollarQuotedLiteral(query, i);
         i = end > 0 ? end : i + 1;
-      } else
+        previousWord = null;
+      } else {
+        previousWord = null;
         ++i;
+      }
     }
   }
 
