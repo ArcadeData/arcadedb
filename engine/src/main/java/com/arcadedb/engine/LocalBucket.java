@@ -3060,6 +3060,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     if (fireEvents && !fireBeforeReadEvents(rid))
       return null;
 
+    // A negative position names no record: read as a slot, it lands in the page header
+    if (rid.getPosition() < 0)
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
+
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
 
@@ -5963,6 +5967,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // CHECK DATABASE FIX clears (it passes both flags)
     if (!deletePlaceholderContent && !deleteChunks)
       FailPoints.hit(FailPoints.BUCKET_DELETE_RECORD);
+    // A negative position names no record: its slot index falls in the page header, and zeroing it wiped the record count of
+    // the page, so every record of the page was gone while the delete reported success
+    if (rid.getPosition() < 0)
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
 
