@@ -37,6 +37,7 @@ import io.undertow.websockets.core.WebSocketChannel;
 import io.undertow.websockets.core.WebSockets;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
@@ -214,7 +215,7 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
         final var jsonChangeTypes = !message.isNull("changeTypes") ? message.getJSONArray("changeTypes") : null;
         final var changeTypes = jsonChangeTypes == null ?
             null :
-            jsonChangeTypes.toList().stream().map(t -> ChangeEvent.TYPE.valueOf(t.toString().toUpperCase(Locale.ENGLISH))).collect(Collectors.toSet());
+            jsonChangeTypes.toList().stream().map(WebSocketReceiveListener::changeTypeOf).collect(Collectors.toSet());
         this.webSocketEventBus.subscribe(database, message.getString("type", null), changeTypes, channel);
         this.sendAck(channel, action);
         break;
@@ -232,6 +233,12 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
       }
     } catch (final JSONException e) {
       sendError(channel, "Unable to parse JSON", e.getMessage(), e);
+    } catch (final IllegalArgumentException e) {
+      // The mistake is the caller's: a database name that is not one, a change type that is not one. The HTTP surface
+      // answers the same mistake with a 400, and the insert half of this protocol answers a wrongly typed field as an
+      // "Insert session error" exactly so a client is not told the server broke (issue #14118). The exception is not
+      // carried: the message IS the diagnosis, and the frame renders the whole cause chain, which would repeat it.
+      sendError(channel, "Message error", e.getMessage(), null);
     } catch (final DatabaseOperationException e) {
       // Engine text, which production mode conceals like every other surface does (issue #8749)
       sendError(channel, "Database error",
@@ -257,6 +264,26 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
     // 30 seconds for it before giving up (issue #7403). The Undertow-based test client never noticed, because
     // its close() follows sendCloseBlocking with a forced channel close.
     super.onClose(channel, frameChannel);
+  }
+
+  /**
+   * The change type a {@code changeTypes} element names, or the refusal of a value that names none.
+   * <p>
+   * The refusal is the caller's mistake and it is refused as one: a null element and a name that is not a change
+   * type are both an {@link IllegalArgumentException}, which the frame answers as a "Message error" and not as an
+   * internal error (issue #14118). The message names the valid values instead of the Java enum, so the client is
+   * not given the class of an internal type.
+   */
+  private static ChangeEvent.TYPE changeTypeOf(final Object value) {
+    if (value == null)
+      throw new IllegalArgumentException("Property 'changeTypes' must not contain a null value");
+    final String name = value.toString().toUpperCase(Locale.ENGLISH);
+    try {
+      return ChangeEvent.TYPE.valueOf(name);
+    } catch (final IllegalArgumentException e) {
+      throw new IllegalArgumentException("'%s' is not a valid change type. The valid ones are: %s"
+          .formatted(value, Arrays.toString(ChangeEvent.TYPE.values())));
+    }
   }
 
   private void sendAck(final WebSocketChannel channel, final ACTION action) {
