@@ -456,6 +456,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * @param fromTheSetting true when the names came from that setting, false when they are the first line of the file
    */
   private static void checkHeaderNames(final List<String> names, final String headerSetting, final boolean fromTheSetting) {
+    final Set<String> seen = new HashSet<>();
     for (int i = 0; i < names.size(); i++) {
       final String name = names.get(i);
       if (name == null || name.isBlank()) {
@@ -468,6 +469,15 @@ public class CSVImporterFormat extends AbstractImporterFormat {
                 // LINE WOULD BE IMPORTED AS THE FIRST RECORD
                 + headerSetting.replace("Header", "SkipEntries") + " 1, so that the header line of the file is not read as data");
       }
+
+      // A NAME TWICE IS ONE PROPERTY, SO THE SECOND COLUMN HAS NO PROPERTY OF ITS OWN AND EVERY COLUMN AFTER IT IS READ FROM THE
+      // COLUMN BEFORE IT (THE ANALYSIS INDEXES A NEW PROPERTY BY HOW MANY EXIST, NOT BY ITS COLUMN): THE VALUES OF THE COLUMNS
+      // AFTER THE REPEATED NAME WERE STORED UNDER THE NEXT NAME. WHICH OF THE TWO COLUMNS KEEPS THE NAME IS THE USER'S CALL
+      if (!seen.add(name))
+        throw new ImportException((fromTheSetting ?
+            "The header supplied with the -" + headerSetting + " setting" :
+            "The header on the first line of the file") + " names '" + name + "' more than once (column " + (i + 1) + " of "
+            + names.size() + " repeats an earlier column): give every column a distinct name");
     }
   }
 
