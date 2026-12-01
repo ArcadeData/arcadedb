@@ -98,19 +98,25 @@ final class FunctionArgumentValidator {
     private final Set<PathPattern> declaringPatterns;
     // The names the body of an EXISTS/COUNT/COLLECT sees from the clause it is written in, for as long as the body's own
     // MATCH clauses are being walked: a pattern there that uses one is a reference to it, so it must agree with the kind
-    // the name has outside (issue #14179), and a path variable may not reuse one at all. Empty everywhere else, and in a
-    // CALL body: that imports only what it names, so the scope it is handed is wider than what it can see.
+    // the name has outside (issue #14179), and a path variable may not reuse one at all. Empty everywhere else, and for a CALL body:
+    // a name of the outer statement it does not import is a name of its own there.
     private final Set<String> inherited;
+    // The names whose kind in `scope` may belong to a statement around the one being walked, which it cannot see: a CALL body is
+    // handed the whole outer scope, but imports only the names it writes, so a pattern there that uses another name of the outer
+    // statement uses a name of its own and is not checked against the kind the outer one has. A name leaves the set once a clause
+    // of the body declares it itself.
+    private final Set<String> unreliable;
 
     private FunctionArgumentChecks(final Map<String, VarType> scope) {
-      this(scope, Set.of(), Set.of());
+      this(scope, Set.of(), Set.of(), Set.of());
     }
 
     private FunctionArgumentChecks(final Map<String, VarType> scope, final Set<PathPattern> declaringPatterns,
-        final Set<String> inherited) {
+        final Set<String> inherited, final Set<String> unreliable) {
       this.scope = scope;
       this.declaringPatterns = declaringPatterns;
       this.inherited = inherited;
+      this.unreliable = unreliable;
     }
 
     @Override
@@ -125,7 +131,7 @@ final class FunctionArgumentValidator {
       for (final String variable : variables)
         if (variable != null)
           shadowed.remove(variable);
-      return new FunctionArgumentChecks(shadowed, declaringPatterns, inherited);
+      return new FunctionArgumentChecks(shadowed, declaringPatterns, inherited, unreliable);
     }
 
     /**
@@ -139,7 +145,7 @@ final class FunctionArgumentValidator {
         return this;
       final Map<String, VarType> single = new HashMap<>(scope);
       single.put(variable, VarType.RELATIONSHIP);
-      return new FunctionArgumentChecks(single, declaringPatterns, inherited);
+      return new FunctionArgumentChecks(single, declaringPatterns, inherited, unreliable);
     }
 
     @Override
@@ -183,7 +189,7 @@ final class FunctionArgumentValidator {
      * are approximations, and guessing there is how a check starts rejecting valid queries.
      */
     private void checkUsedAs(final String name, final VarType used) {
-      if (name == null)
+      if (name == null || unreliable.contains(name))
         return;
       final VarType declared = scope.get(name);
       if (isGraphKind(declared) && declared != used)
@@ -239,7 +245,10 @@ final class FunctionArgumentValidator {
      */
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
-      return new FunctionArgumentChecks(new HashMap<>(scope));
+      // A CALL body or a UNION branch is handed the whole scope as it stands, and sees only part of it
+      final Set<String> outside = new HashSet<>(unreliable);
+      outside.addAll(scope.keySet());
+      return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), Set.of(), outside);
     }
 
     /**
@@ -248,7 +257,9 @@ final class FunctionArgumentValidator {
      */
     @Override
     public CypherExpressionWalker.Visitor forSubqueryExpression(final CypherStatement nested) {
-      return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), new HashSet<>(scope.keySet()));
+      final Set<String> visible = new HashSet<>(scope.keySet());
+      visible.removeAll(unreliable);
+      return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), visible, unreliable);
     }
 
     @Override
@@ -265,7 +276,14 @@ final class FunctionArgumentValidator {
       // This walk only needs the resulting kinds, not to re-decide a question those phases already settle.
       final Map<String, VarType> advanced = new HashMap<>(scope);
       CypherSemanticValidator.applyClauseToVarTypes(entry, advanced, new HashSet<>());
-      return new FunctionArgumentChecks(advanced, declaredPatterns(entry), match ? inherited : Set.of());
+      // A name this clause declares (or declares again as another kind) is the body's own from here on
+      Set<String> stillOutside = unreliable;
+      if (!unreliable.isEmpty()) {
+        stillOutside = new HashSet<>(unreliable);
+        stillOutside.retainAll(advanced.keySet());
+        stillOutside.removeIf(name -> advanced.get(name) != scope.get(name));
+      }
+      return new FunctionArgumentChecks(advanced, declaredPatterns(entry), match ? inherited : Set.of(), stillOutside);
     }
   }
 

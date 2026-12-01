@@ -120,6 +120,16 @@ class CypherSubqueryVariableKindIssue14179Test extends TestHelper {
     assertValid("MATCH (a:P) WHERE EXISTS { MATCH (x)-[:R]->() } MATCH ()-[x]->() RETURN count(*) AS c");
     // a CALL imports only what it names: x is not imported, so the body binds its own
     assertValid(NODE + "CALL { MATCH ()-[x]->() RETURN count(*) AS m } RETURN count(*) AS c");
+    // the same, with the name used by a subquery expression inside the CALL body: x is not imported, so it is the body's own
+    assertValid(NODE + "CALL { MATCH (a:P) WHERE EXISTS { MATCH ()-[x]->() } RETURN count(*) AS m } RETURN count(*) AS c");
+    assertValid(NODE + "CALL { MATCH (a:P) WHERE COUNT { MATCH ()-[x]->() } > 0 RETURN count(*) AS m } RETURN count(*) AS c");
+    // a pattern comprehension or predicate of the body too, over an outer node, relationship or path of that name (Neo4j answers them)
+    assertValid(NODE + "CALL { MATCH (a:P) RETURN [()-[x:R]->() | 1] AS m } RETURN count(*) AS c");
+    assertValid(NODE + "CALL () { MATCH (a:P) WHERE size([()-[x:R]->() | 1]) > 0 RETURN count(*) AS m } RETURN count(*) AS c");
+    assertValid(REL + "CALL { MATCH (c:P) RETURN [(x)-[:R]->() | 1] AS m } RETURN count(*) AS c");
+    assertValid(PATH + "CALL { MATCH (c:P) RETURN [(x)-[:R]->() | 1] AS m } RETURN count(*) AS c");
+    // a name the body declares itself is checked again
+    assertConflict(NODE + "CALL { MATCH (c:P)-[x:R]->() RETURN [(x)-[:R]->() | 1] AS m } RETURN count(*) AS c");
   }
 
   private void assertConflict(final String query) {
