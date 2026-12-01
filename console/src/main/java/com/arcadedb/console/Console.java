@@ -565,11 +565,12 @@ public class Console {
 
     /**
      * Whether the statement is an openCypher {@code LOAD CSV} clause, which the query engine runs: the console's own {@code load
-     * <file>} command must not take it, or it looks for a file named "csv from ...". Only for the languages other than SQL, as the
+     * <file>} command must not take it, or it looks for a file named "csv from ...". The clause is told from a script named
+     * {@code csv.cypher} by the {@code FROM} or {@code WITH HEADERS FROM} that must follow {@code CSV}. Only for the languages other than SQL, as the
      * SQL grammar has no such statement.
      */
     private boolean isCypherLoadCsv(final String lineLowerCase) {
-        return !language.toLowerCase(Locale.ENGLISH).startsWith("sql") && lineLowerCase.matches("(?s)load\\s+csv\\b.*");
+        return !language.toLowerCase(Locale.ENGLISH).startsWith("sql") && lineLowerCase.matches("(?s)load\\s+csv\\s+(from|with)(?![\\w.]).*");
     }
 
     /**

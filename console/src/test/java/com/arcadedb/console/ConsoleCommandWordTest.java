@@ -106,6 +106,34 @@ class ConsoleCommandWordTest {
     }
   }
 
+  /** A script file whose name starts with csv is still a file to load, and the clause is found whatever its spacing and case. */
+  @Test
+  void loadOfAFileNamedLikeCsvRunsTheScriptAndTheClauseToleratesSpacing() throws Exception {
+    final File csv = new File("./target/console-command-word2.csv");
+    Files.writeString(csv.toPath(), "a,b\n1,2\n");
+    final File[] scripts = { new File("csv.cypher"), new File("csv-data.cypher"), new File("csvfrom.cypher") };
+    try {
+      assertThat(console.parse("set language = cypher")).isTrue();
+
+      for (final File script : scripts) {
+        Files.writeString(script.toPath(), "RETURN 'ran " + script.getName() + "' AS v;\n");
+        final StringBuilder buffer = new StringBuilder();
+        console.setOutput(buffer::append);
+        assertThat(console.parse("load " + script.getName())).isTrue();
+        assertThat(buffer.toString()).contains("ran " + script.getName());
+      }
+
+      final StringBuilder buffer = new StringBuilder();
+      console.setOutput(buffer::append);
+      assertThat(console.parse("  lOaD   \t CsV   from 'file://" + csv.getAbsolutePath() + "' AS row RETURN row[0] AS a")).isTrue();
+      assertThat(buffer.toString()).doesNotContain("not found").contains("Command executed");
+    } finally {
+      Files.deleteIfExists(csv.toPath());
+      for (final File script : scripts)
+        Files.deleteIfExists(script.toPath());
+    }
+  }
+
   /** The console command is still there: {@code load <file>} runs the statements of the file. */
   @Test
   void loadStillRunsAScript() throws Exception {
