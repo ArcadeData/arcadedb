@@ -24,6 +24,8 @@ import com.arcadedb.database.RID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -152,6 +154,81 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
         assertThat(cached.getVersion()).as("the read cache must not hold the older file image").isGreaterThan(versionBefore);
       assertThat(pageManager.getMostRecentVersionOfPage(pageId, pageSize)).as("the version probe must see the committed version")
           .isGreaterThan(versionBefore);
+      assertThat(database.lookupByRID(rid, true).asDocument().getInteger("v")).isEqualTo(2);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  /**
+   * The replay's materialize of a pending copy: from the detach until the copy reaches the file the newest version is neither in the flush
+   * queue nor in the file. A reader that loads the page in that gap reads the file's older image, and must neither cache it nor answer the
+   * version probe with it.
+   */
+  @Test
+  void anImageReadWhileTheReplayMaterializesAPendingCopyIsNotServedAsCurrent() throws Exception {
+    final RID rid = createRecord();
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final PageManagerFlushThread flushThread = pageManager.getFlushThread();
+    final PageId pageId = pageIdOf(rid);
+    final int pageSize = pageSizeOf(rid);
+
+    pageManager.waitAllPagesOfDatabaseAreFlushed(database);
+    final int versionBefore = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+
+    final ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      pageManager.suspendFlushAndExecute(database, () -> {
+        // the newer version stays pending in the flush pipeline: the file keeps the older one
+        database.transaction(() -> database.lookupByRID(rid, true).asDocument().modify().set("v", 2).save());
+        assertThat(pageManager.getPendingVersionOfPage(pageId)).as("the commit is pending").isGreaterThan(versionBefore);
+        for (int i = 0; i < 3_000 && flushThread.nextPagesToFlush.get() != null; i++)
+          Thread.sleep(1);
+        assertThat(flushThread.nextPagesToFlush.get()).as("the flush thread is idle").isNull();
+        pageManager.removePageFromCache(pageId);
+
+        // holds the materialize between its detach and its file write: it waits for a batch of this database "being written"
+        final PageId otherPage = new PageId(database, pageId.getFileId(), Integer.MAX_VALUE);
+        final PageManagerFlushThread.PagesToFlush inFlight = new PageManagerFlushThread.PagesToFlush(
+            new ArrayList<>(List.of(new MutablePage(otherPage, pageSize))));
+        flushThread.nextPagesToFlush.set(inFlight);
+        try {
+          final Future<?> materialize = executor.submit(() -> {
+            pageManager.materializePendingFlushOfPage(database, pageId);
+            return null;
+          });
+          for (int i = 0; i < 3_000 && pageManager.getPendingVersionOfPage(pageId) != -1L; i++)
+            Thread.sleep(1);
+          assertThat(pageManager.getPendingVersionOfPage(pageId)).as("the pending copy was detached").isEqualTo(-1L);
+          assertThat(materialize.isDone()).as("the materialize waits before its file write").isFalse();
+
+          final CountDownLatch readerLoaded = new CountDownLatch(1);
+          final Thread[] readerThread = new Thread[1];
+          PageManager.TEST_LOADED_IMAGE_HOOK = id -> {
+            if (Thread.currentThread() == readerThread[0] && id.equals(pageId))
+              readerLoaded.countDown();
+          };
+          final Future<Integer> reader = executor.submit(() -> {
+            readerThread[0] = Thread.currentThread();
+            return pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+          });
+          assertThat(readerLoaded.await(WAIT_S, TimeUnit.SECONDS)).as("the reader read the file's image").isTrue();
+          Thread.sleep(50);
+          final CachedPage cached = pageManager.readCache.get(pageId);
+          if (cached != null)
+            assertThat(cached.getVersion()).as("the read cache must not hold the older file image").isGreaterThan(versionBefore);
+
+          flushThread.nextPagesToFlush.compareAndSet(inFlight, null);
+          materialize.get(WAIT_S, TimeUnit.SECONDS);
+          assertThat(reader.get(WAIT_S, TimeUnit.SECONDS)).as("the reader must not answer with the older file image")
+              .isGreaterThan(versionBefore);
+        } finally {
+          flushThread.nextPagesToFlush.compareAndSet(inFlight, null);
+          PageManager.TEST_LOADED_IMAGE_HOOK = null;
+        }
+      });
+
+      assertThat(pageManager.getMostRecentVersionOfPage(pageId, pageSize)).isGreaterThan(versionBefore);
       assertThat(database.lookupByRID(rid, true).asDocument().getInteger("v")).isEqualTo(2);
     } finally {
       executor.shutdownNow();

@@ -185,6 +185,51 @@ public class PageManager extends LockContext {
   private          int                                publicationsOverdue;
   // How long a publication that would start a new one defers to a caller waiting for a hold before it refuses new holds
   private static final long                           PUBLICATION_DEFER_NANOS     = 2_000_000L;
+
+  // Publication stripes (seqlock per group of pages). Every path that makes a NEW version of a page visible - the commit's cache put
+  // followed by the flush enqueue, the synchronous write, the replay's file write followed by its cache put - counts itself in
+  // publicationsStarted BEFORE the first step and in publicationsFinished AFTER the last. A reader that loaded an image from the
+  // file (or the flush queue) may cache it only if no publication of its stripe started since it looked, see loadPage. Without it a
+  // committed version that was evicted from the cache before it reached the flush queue (or that was flushed and evicted while
+  // the reader was between its file read and its cache put) could be replaced in the cache by the older image the reader holds, and
+  // that image then answered getMostRecentVersionOfPage, so a transaction built on it passed the version check and overwrote the
+  // committed version.
+  private static final int PUBLICATION_STRIPES = 4096;
+  private static final int LOAD_ATTEMPTS       = 4;
+  // loadAfterQuietLook: how long a reader waits for a quiet look at its stripe, the yields before it parks, and each park
+  private static final long QUIET_STRIPE_WAIT_NANOS = 1_000_000_000L;
+  private static final int  QUIET_STRIPE_SPINS      = 16;
+  private static final long QUIET_STRIPE_PARK_NANOS = 50_000L;
+
+  private final AtomicIntegerArray publicationsStarted  = new AtomicIntegerArray(PUBLICATION_STRIPES);
+  private final AtomicIntegerArray publicationsFinished = new AtomicIntegerArray(PUBLICATION_STRIPES);
+
+  /** The image a loading thread offers to the read cache, see {@link #putLoadedPageInReadCache}. One per thread, reused. */
+  private static final class LoadedImageOffer {
+    CachedPage page;
+    int        stripe;
+    int        finishedBefore;
+    boolean    accepted;
+  }
+
+  private static final ThreadLocal<LoadedImageOffer> LOADED_IMAGE_OFFER = ThreadLocal.withInitial(LoadedImageOffer::new);
+
+  // Runs inside readCache.compute, bin-locked on the key: refuses the offer when a publication of its stripe started since the look
+  private final BiFunction<PageId, CachedPage, CachedPage> offerLoadedImage = (id, prev) -> {
+    final LoadedImageOffer offer = LOADED_IMAGE_OFFER.get();
+    if (publicationsStarted.get(offer.stripe) != offer.finishedBefore)
+      return prev;
+    offer.accepted = true;
+    if (prev == null) {
+      PUT_RAM_DELTA.get()[0] = offer.page.getPhysicalSize();
+      return offer.page;
+    }
+    return VERSION_MONOTONIC_MERGE.apply(prev, offer.page);
+  };
+
+  /** Test-only, null in production: called once per loadPage attempt, after the image was read and before it is offered to the read cache. */
+  static volatile Consumer<PageId> TEST_LOADED_IMAGE_HOOK = null;
+
   private volatile int                                freePageRAM;
 
   /**
@@ -3064,10 +3109,10 @@ public class PageManager extends LockContext {
         // check of a commit with it: an image read while a commit of this page was between its cache put and its flush enqueue
         // (and evicted in between) is the older file copy. So the last read is made after a quiet look, which waits for the
         // publications in flight on the stripe to end. They are short (a cache put and an enqueue, or a page write) and always
-        // closed in a finally, the deadline is only a guard against a leaked one
+        // closed in a finally
         if (quiet)
           return page;
-        return loadAfterQuietLook(pageId, size, createIfNotExists, stripe, page);
+        return loadAfterQuietLook(pageId, size, createIfNotExists, stripe);
       }
       Thread.yield();
     }
@@ -3075,11 +3120,11 @@ public class PageManager extends LockContext {
 
   /**
    * The last resort of {@link #loadPage}: waits for a look at the stripe with no publication in flight, then reads the image. That image
-   * is the newest committed one at the moment of the look; it is cached if the stripe stays quiet until the put. {@code fallback} is
-   * answered only if the stripe was still busy at the deadline.
+   * is the newest committed one at the moment of the look; it is cached if the stripe stays quiet until the put. A stripe still busy at
+   * the deadline raises a retryable {@link ConcurrentModificationException} rather than answer an image that may be superseded.
    */
-  private CachedPage loadAfterQuietLook(final PageId pageId, final int size, final boolean createIfNotExists, final int stripe,
-      final CachedPage fallback) throws IOException {
+  private CachedPage loadAfterQuietLook(final PageId pageId, final int size, final boolean createIfNotExists, final int stripe)
+      throws IOException {
     final long deadline = System.nanoTime() + QUIET_STRIPE_WAIT_NANOS;
     for (int spins = 0; ; spins++) {
       final int finishedBefore = publicationsFinished.get(stripe);
@@ -3090,7 +3135,11 @@ public class PageManager extends LockContext {
         return page;
       }
       if (System.nanoTime() - deadline > 0)
-        return fallback;
+        // Never served as current: it may be the superseded image, and the version check of a commit would pass on it. Publications
+        // are short and always closed in a finally, so this is a stripe kept busy for a whole second: the caller retries
+        throw new ConcurrentModificationException(
+            "Page " + pageId + " could not be read at a moment with no commit in flight on it within " + QUIET_STRIPE_WAIT_NANOS / 1_000_000
+                + "ms, retry");
       // a few yields cover the common publication (a cache put and an enqueue), then back off so a stripe kept busy by a hot writer
       // does not burn a core per waiting reader
       if (spins < QUIET_STRIPE_SPINS)
@@ -3290,49 +3339,6 @@ public class PageManager extends LockContext {
 
     lastCheckForRAM = CoarseClock.currentTimeMillis();
   }
-
-  // Publication stripes (seqlock per group of pages). Every path that makes a NEW version of a page visible - the commit's cache put
-  // followed by the flush enqueue, the synchronous write, the replay's file write followed by its cache put - counts itself in
-  // publicationsStarted BEFORE the first step and in publicationsFinished AFTER the last. A reader that loaded an image from the
-  // file (or the flush queue) may cache it only if no publication of its stripe started since it looked, see loadPage. Without it a
-  // committed version that was evicted from the cache before it reached the flush queue (or that was flushed and evicted while
-  // the reader was between its file read and its cache put) could be replaced in the cache by the older image the reader holds, and
-  // that image then answered getMostRecentVersionOfPage, so a transaction built on it passed the version check and overwrote the
-  // committed version.
-  private static final int PUBLICATION_STRIPES = 4096;
-  private static final int LOAD_ATTEMPTS       = 4;
-  private static final long QUIET_STRIPE_WAIT_NANOS = 1_000_000_000L;
-  private static final int  QUIET_STRIPE_SPINS      = 16;
-  private static final long QUIET_STRIPE_PARK_NANOS = 50_000L;
-
-  private final AtomicIntegerArray publicationsStarted  = new AtomicIntegerArray(PUBLICATION_STRIPES);
-  private final AtomicIntegerArray publicationsFinished = new AtomicIntegerArray(PUBLICATION_STRIPES);
-
-  /** The image a loading thread offers to the read cache, see {@link #putLoadedPageInReadCache}. One per thread, reused. */
-  private static final class LoadedImageOffer {
-    CachedPage page;
-    int        stripe;
-    int        finishedBefore;
-    boolean    accepted;
-  }
-
-  private static final ThreadLocal<LoadedImageOffer> LOADED_IMAGE_OFFER = ThreadLocal.withInitial(LoadedImageOffer::new);
-
-  // Runs inside readCache.compute, bin-locked on the key: refuses the offer when a publication of its stripe started since the look
-  private final BiFunction<PageId, CachedPage, CachedPage> offerLoadedImage = (id, prev) -> {
-    final LoadedImageOffer offer = LOADED_IMAGE_OFFER.get();
-    if (publicationsStarted.get(offer.stripe) != offer.finishedBefore)
-      return prev;
-    offer.accepted = true;
-    if (prev == null) {
-      PUT_RAM_DELTA.get()[0] = offer.page.getPhysicalSize();
-      return offer.page;
-    }
-    return VERSION_MONOTONIC_MERGE.apply(prev, offer.page);
-  };
-
-  /** Test-only: called once per loadPage attempt, after the image was read and before it is offered to the read cache. */
-  static volatile Consumer<PageId> TEST_LOADED_IMAGE_HOOK = null;
 
   private static int publicationStripe(final PageId pageId) {
     final int h = pageId.getFileId() * 0x9E3779B1 + pageId.getPageNumber();
