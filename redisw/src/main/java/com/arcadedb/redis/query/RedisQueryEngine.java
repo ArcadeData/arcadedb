@@ -30,6 +30,7 @@ import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.SchemaException;
@@ -243,7 +244,15 @@ public class RedisQueryEngine implements QueryEngine {
         resultSet = executeSingleCommand(query, heap);
       answered = true;
       return resultSet;
-    } catch (final RedisException | CommandParsingException | SchemaException e) {
+    } catch (final RedisException e) {
+      // The refusals this module raises are the CALLER's mistakes: "value is not an integer or out of range", "value is not a valid
+      // float", "increment or decrement would overflow", a composite index key that is not a JSON array. The RESP wire of the same
+      // server answers them with the Redis error reply, so the HTTP surface must answer them as the client errors they are instead of
+      // a 500 "Internal error" that every monitoring counts as an availability problem (issue #14112). The engine's own client-error
+      // exception is the one the HTTP ladder classifies as such, so the answer is a 400 with the same text the wire sends.
+      // The cause is not carried: the message IS the diagnosis, and the HTTP body renders the whole cause chain, which would repeat it.
+      throw new InvalidArgumentException(e.getMessage());
+    } catch (final CommandParsingException | SchemaException e) {
       // a missing index is the caller's mistake (issue #11384): neither a server error logged SEVERE nor a command that cannot be read
       throw e;
     } catch (final QueryHeapBudgetExceededException | HeapLimitExceededException e) {
