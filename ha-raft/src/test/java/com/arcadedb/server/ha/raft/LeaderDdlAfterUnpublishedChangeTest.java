@@ -159,11 +159,15 @@ class LeaderDdlAfterUnpublishedChangeTest {
 
   @Test
   void aRecordWriteIsStillServedWhileTheSchemaChangeIsUnpublished() {
-    final RaftReplicatedDatabase replicated = replicated(leader(refusingBroker()));
+    final FakeRaftTransactionBroker broker = refusingBroker();
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
     assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
 
-    replicated.command("sql", "SELECT FROM Doc").close();
+    // The way a request reaches the database: the statement runs inside the transaction the handler opens around it
+    replicated.transaction(() -> replicated.command("sql", "INSERT INTO Doc SET f = 'written'").close());
+
     assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+    assertThat(broker.calls("replicateTransaction")).as("the write was not refused as a schema statement: it went to the log").hasSize(1);
   }
 
   @Test

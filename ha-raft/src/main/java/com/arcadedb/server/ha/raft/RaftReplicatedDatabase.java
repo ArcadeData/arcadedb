@@ -3037,6 +3037,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * what became of its entry). Giving up answers the statement, as the waits for the recording session do: a session that long
    * (an index build) says nothing about the object this statement found, and refusing every DDL until it ends would hold the whole
    * schema hostage to it.
+   * <p>
+   * The price is latency, and it is paid only by a DDL statement that returns while a session of the same database is running: it
+   * waits for that session as a statement that opens a session of its own already does, up to the quorum timeout when the session
+   * is a long one. The wait polls, like the other waits of the recording session, rather than being signalled from the session's
+   * cleanup, which is the most delicate place of this class.
    */
   private void awaitSchemaSessionsToSettle() {
     final RaftHAServer raft = raftHAServer;
@@ -3067,7 +3072,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     return stateMachine != null && stateMachine.quarantineCause(getName()) == DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE;
   }
 
-  /** Whether {@code query} is a client's DDL: not the node's own call, and a statement (or a script) that changes the schema. */
+  /**
+   * Whether {@code query} is a client's DDL: not the node's own call, and a statement (or a script) that changes the schema. Asked only
+   * while a quarantine stands or a session is in flight. A statement that does not parse fails here with its parse error, which is
+   * the answer it gets when it runs.
+   */
   private boolean isDdlOfAClient(final String language, final String query) {
     return !ProtocolContext.INTERNAL.equals(ProtocolContext.get())
         && proxied.getQueryEngineManager().getEngine(language, this).analyze(query).isDDL();
