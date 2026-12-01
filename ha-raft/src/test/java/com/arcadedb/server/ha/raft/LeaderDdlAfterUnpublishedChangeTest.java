@@ -18,20 +18,32 @@
  */
 package com.arcadedb.server.ha.raft;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.TransactionException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.TestServerHelper;
 import org.apache.ratis.protocol.ClientId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -40,8 +52,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * A leader whose schema change could not be published keeps the change in its own schema until its resync discards it. A retry of
  * the same DDL with {@code IF NOT EXISTS} (or {@code IF EXISTS}) finds the unpublished change already there, runs no schema
  * session, and answers success: an acknowledged DDL that the resync then removes from the whole cluster.
+ * <p>
+ * The same holds for a statement that meets the change while its session is still publishing: the answer is given before the
+ * session has failed, so only the end of that session can tell it from one the cluster will hold.
  */
 class LeaderDdlAfterUnpublishedChangeTest {
+  private static final String REFUSAL = "the cluster refused to publish";
+  private static final String DDL      = "CREATE PROPERTY Doc.f IF NOT EXISTS STRING";
+
   @TempDir
   Path tempDir;
 
@@ -80,28 +98,100 @@ class LeaderDdlAfterUnpublishedChangeTest {
 
   @Test
   void aRetryOfTheRefusedDdlIsRefusedNotAnsweredFromTheUnpublishedSchema() {
-    final String ddl = "CREATE PROPERTY Doc.f IF NOT EXISTS STRING";
-    final RaftReplicatedDatabase replicated = replicated(leader(new FakeRaftTransactionBroker().fails("replicateSchema",
-        new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down"))));
+    final FakeRaftTransactionBroker broker = refusingBroker();
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
 
-    assertThatThrownBy(() -> replicated.command("sql", ddl)).hasStackTraceContaining("stepping down");
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class)
+        .hasStackTraceContaining("stepping down");
     assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
     assertThat(db.getSchema().getType("Doc").existsProperty("f")).as("the change is in this node's schema only").isTrue();
+    final int attempts = broker.calls("replicateSchema").size();
 
-    assertThatThrownBy(() -> replicated.command("sql", ddl)).as("the retry must not be acknowledged").isInstanceOf(NeedRetryException.class);
-    assertThatThrownBy(() -> replicated.command("sql", "CREATE PROPERTY Doc.f STRING")).isInstanceOf(NeedRetryException.class);
-    assertThatThrownBy(() -> replicated.command("sql", "DROP PROPERTY Doc.nothing IF EXISTS")).isInstanceOf(NeedRetryException.class);
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).as("the retry must not be acknowledged")
+        .isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
+    assertThatThrownBy(() -> replicated.command("sql", "CREATE PROPERTY Doc.f STRING")).isInstanceOf(NeedRetryException.class)
+        .hasMessageContaining(REFUSAL);
+    assertThatThrownBy(() -> replicated.command("sql", "DROP PROPERTY Doc.nothing IF EXISTS")).isInstanceOf(NeedRetryException.class)
+        .hasMessageContaining(REFUSAL);
+    assertThatThrownBy(() -> replicated.command("sqlscript", "CREATE PROPERTY Doc.g IF NOT EXISTS STRING;"))
+        .as("a script carrying a DDL statement is a DDL").isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
+
+    assertThat(db.getSchema().getType("Doc").existsProperty("g")).as("a refused statement is not run").isFalse();
+    assertThat(broker.calls("replicateSchema")).as("nothing was published by the refused ones").hasSize(attempts);
+  }
+
+  @Test
+  void theCommandWithNamedParametersIsRefusedToo() {
+    final RaftReplicatedDatabase replicated = replicated(leader(refusingBroker()));
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
+
+    assertThatThrownBy(() -> replicated.command("sql", DDL, Map.<String, Object>of())).isInstanceOf(NeedRetryException.class)
+        .hasMessageContaining(REFUSAL);
+    assertThatThrownBy(() -> replicated.command("sql", "CREATE PROPERTY Doc.g IF NOT EXISTS STRING", "ignored"))
+        .isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  void theScriptEntryPointsAreRefusedToo() {
+    final RaftReplicatedDatabase replicated = replicated(leader(refusingBroker()));
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
+
+    assertThatThrownBy(() -> replicated.execute("sql", "CREATE PROPERTY Doc.g IF NOT EXISTS STRING;")).isInstanceOf(NeedRetryException.class)
+        .hasMessageContaining(REFUSAL);
+    assertThatThrownBy(() -> replicated.execute("sqlscript", "CREATE PROPERTY Doc.g IF NOT EXISTS STRING;", Map.<String, Object>of()))
+        .isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
+    assertThat(db.getSchema().getType("Doc").existsProperty("g")).isFalse();
   }
 
   @Test
   void aReadIsStillServedWhileTheSchemaChangeIsUnpublished() {
-    final RaftReplicatedDatabase replicated = replicated(leader(new FakeRaftTransactionBroker().fails("replicateSchema",
-        new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down"))));
-    assertThatThrownBy(() -> replicated.command("sql", "CREATE PROPERTY Doc.f IF NOT EXISTS STRING"));
+    final RaftReplicatedDatabase replicated = replicated(leader(refusingBroker()));
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
 
     try (final ResultSet rs = replicated.query("sql", "SELECT FROM schema:types")) {
       assertThat(rs.hasNext()).isTrue();
     }
+    try (final ResultSet rs = replicated.command("sql", "SELECT FROM schema:types")) {
+      assertThat(rs.hasNext()).as("a read sent as a command is not a DDL").isTrue();
+    }
+  }
+
+  @Test
+  void aRecordWriteIsStillServedWhileTheSchemaChangeIsUnpublished() {
+    final RaftReplicatedDatabase replicated = replicated(leader(refusingBroker()));
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
+
+    replicated.command("sql", "SELECT FROM Doc").close();
+    assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+  }
+
+  @Test
+  void theNodesOwnCallIsNotRefused() {
+    final RaftReplicatedDatabase replicated = replicated(leader(refusingBroker()));
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
+
+    ProtocolContext.set(ProtocolContext.INTERNAL);
+    try (final ResultSet rs = replicated.command("sql", DDL)) {
+      assertThat(rs.hasNext()).as("the engine's own call is judged as before").isTrue();
+    }
+  }
+
+  @Test
+  void aReplicaStillForwardsTheDdlInsteadOfJudgingIt() {
+    final ContextConfiguration configuration = new ContextConfiguration();
+    // No leader address is known to the fake: the forward gives up at once instead of waiting for one
+    configuration.setValue(GlobalConfiguration.HA_FORWARD_LEADER_WAIT_TIMEOUT_MS, 50);
+    final ArcadeDBServer server = TestServerHelper.unstartedServer("replica", configuration);
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached().stateMachine(stateMachine).leader(false).currentTerm(7L)
+        .transactionBroker(new FakeRaftTransactionBroker());
+    stateMachine.setRaftHAServer(raft);
+    assertThat(stateMachine.quarantineUnpublishedSchemaChange(db.getName(), "schema change",
+        new NeedRetryException("Refused a schema change on database 'Doc' proposed by another node"))).isTrue();
+    final RaftReplicatedDatabase replicated = new RaftReplicatedDatabase(server, db, raft);
+
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).as("it went down the forward path, which had no leader to reach")
+        .isInstanceOf(TransactionException.class).hasMessageContaining("Cannot forward command to leader");
   }
 
   @Test
@@ -109,14 +199,120 @@ class LeaderDdlAfterUnpublishedChangeTest {
     final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
     final RaftReplicatedDatabase replicated = replicated(leader(broker));
 
-    replicated.command("sql", "CREATE PROPERTY Doc.f IF NOT EXISTS STRING").close();
+    replicated.command("sql", DDL).close();
     final int published = broker.calls("replicateSchema").size();
-    replicated.command("sql", "CREATE PROPERTY Doc.f IF NOT EXISTS STRING").close();
+    replicated.command("sql", DDL).close();
 
     assertThat(db.getSchema().getType("Doc").existsProperty("f")).isTrue();
     assertThat(published).as("the first one published").isEqualTo(1);
     assertThat(broker.calls("replicateSchema")).as("the second one is a no-op").hasSize(published);
     assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+    assertThat(replicated.schemaSessionsInFlight()).as("a session that published is over").isZero();
+  }
+
+  @Test
+  void aSessionThatFailedIsOverAsFarAsTheDdlThatFollowsIsConcerned() {
+    final RaftReplicatedDatabase replicated = replicated(leader(refusingBroker()));
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class);
+
+    assertThat(replicated.schemaSessionsInFlight()).as("a count left behind would delay every later DDL").isZero();
+  }
+
+  /**
+   * The answer of a statement that meets the change of a session still publishing is given before that session has failed, so the
+   * quarantine is not there to be found when the statement returns: it must wait for the session, and then see it.
+   */
+  @Test
+  @Timeout(120)
+  void aDdlThatMeetsTheChangeOfASessionStillPublishingIsRefusedWhenThatSessionFails() throws Exception {
+    final CountDownLatch publishing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      publishing.countDown();
+      awaitUninterruptibly(release);
+      throw new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down");
+    });
+    // Above anything the test waits, so a wait that ends by timing out cannot pass for one that ended with the session
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(60_000L));
+
+    final ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThat(publishing.await(60, TimeUnit.SECONDS)).as("the first session reached the log").isTrue();
+      assertThat(replicated.schemaSessionsInFlight()).isEqualTo(1);
+      assertThat(stateMachine.quarantineCause(db.getName())).as("it has not failed yet").isNull();
+
+      final Future<?> second = pool.submit(() -> runAsAClient(replicated, DDL));
+      // Not a latency bound: a stall can only make this more true
+      assertThatThrownBy(() -> second.get(500, TimeUnit.MILLISECONDS)).as("it must not be answered from the change in flight")
+          .isInstanceOf(TimeoutException.class);
+
+      release.countDown();
+      assertThatThrownBy(() -> first.get(60, TimeUnit.SECONDS)).hasStackTraceContaining("stepping down");
+      assertThatThrownBy(() -> second.get(60, TimeUnit.SECONDS)).as("the session it waited for failed").hasStackTraceContaining(REFUSAL);
+    } finally {
+      release.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+    assertThat(replicated.schemaSessionsInFlight()).isZero();
+  }
+
+  /** The same statement, when the session it waited for publishes: it is answered, and nothing is refused that the cluster holds. */
+  @Test
+  @Timeout(120)
+  void aDdlThatMeetsTheChangeOfASessionStillPublishingIsAnsweredWhenThatSessionPublishes() throws Exception {
+    final CountDownLatch publishing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      publishing.countDown();
+      awaitUninterruptibly(release);
+      return null;
+    });
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(60_000L));
+
+    final ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThat(publishing.await(60, TimeUnit.SECONDS)).isTrue();
+
+      final Future<?> second = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThatThrownBy(() -> second.get(500, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+
+      release.countDown();
+      first.get(60, TimeUnit.SECONDS);
+      second.get(60, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+    assertThat(replicated.schemaSessionsInFlight()).isZero();
+  }
+
+  private Object runAsAClient(final RaftReplicatedDatabase replicated, final String statement) {
+    // A new thread is the node's own until a listener says otherwise
+    ProtocolContext.set("http");
+    try {
+      replicated.command("sql", statement).close();
+      return null;
+    } finally {
+      ProtocolContext.clear();
+    }
+  }
+
+  private static void awaitUninterruptibly(final CountDownLatch latch) {
+    try {
+      latch.await(120, TimeUnit.SECONDS);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  /** The leader refuses every schema entry: it is stepping down. */
+  private static FakeRaftTransactionBroker refusingBroker() {
+    return new FakeRaftTransactionBroker().fails("replicateSchema",
+        new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down"));
   }
 
   private FakeRaftHAServer leader(final FakeRaftTransactionBroker broker) {
