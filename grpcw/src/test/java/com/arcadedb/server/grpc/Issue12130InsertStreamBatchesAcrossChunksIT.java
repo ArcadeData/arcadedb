@@ -117,9 +117,10 @@ public class Issue12130InsertStreamBatchesAcrossChunksIT extends BaseGrpcServerT
     final InsertSummary summary = insertStream(InsertOptions.TransactionMode.PER_BATCH, 5, 5, 10);
 
     assertThat(storedRows()).isEqualTo(25);
-    assertThat(summary.getReceived()).isEqualTo(30);
+    // 5 chunks of 10 rows were sent: the 2 after the failing chunk are drained, received and not applied
+    assertThat(summary.getReceived()).isEqualTo(50);
     assertThat(summary.getInserted()).as("inserted must match the rows stored").isEqualTo(25);
-    assertThat(summary.getFailed()).as("the rolled-back batch 25..29").isEqualTo(5);
+    assertThat(summary.getFailed()).as("the rolled-back batch 25..29 and the 20 rows of the drained chunks").isEqualTo(25);
   }
 
   /**
@@ -134,9 +135,11 @@ public class Issue12130InsertStreamBatchesAcrossChunksIT extends BaseGrpcServerT
     final InsertSummary summary = insertStream(InsertOptions.TransactionMode.PER_ROW, 0, 5, 10);
 
     assertThat(storedRows()).isEqualTo(25);
-    assertThat(summary.getReceived()).isEqualTo(30);
+    // 5 chunks of 10 rows were sent: the 2 after the failing chunk are drained, received and not applied
+    assertThat(summary.getReceived()).isEqualTo(50);
     assertThat(summary.getInserted()).as("inserted must match the rows stored").isEqualTo(25);
-    assertThat(summary.getFailed()).as("the colliding row and the four rows of its chunk never applied").isEqualTo(5);
+    assertThat(summary.getFailed()).as("the colliding row, the four rows of its chunk and the 20 rows of the drained chunks")
+        .isEqualTo(25);
     assertThat(summary.getErrorsList()).hasSize(1);
     assertThat(summary.getErrors(0).getCode()).isEqualTo("CONFLICT");
   }
