@@ -23,11 +23,14 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 
 import java.util.List;
 import java.util.function.Predicate;
@@ -60,6 +63,7 @@ public class VectorSearchClauseProcedure implements CypherProcedure {
   private final String            variable;
   private final BooleanExpression filter;
   private final String            scoreVariable;
+  private final boolean           relationship;
 
   /**
    * @param variable      the binding variable of the clause, which its {@code WHERE} reads the candidate record as
@@ -67,9 +71,19 @@ public class VectorSearchClauseProcedure implements CypherProcedure {
    * @param scoreVariable the {@code SCORE AS} variable, or null when the clause has none
    */
   public VectorSearchClauseProcedure(final String variable, final BooleanExpression filter, final String scoreVariable) {
+    this(variable, filter, scoreVariable, false);
+  }
+
+  /**
+   * @param relationship whether the binding variable is a relationship of the {@code MATCH}, in which case an index over a
+   *                     vertex type is refused
+   */
+  public VectorSearchClauseProcedure(final String variable, final BooleanExpression filter, final String scoreVariable,
+      final boolean relationship) {
     this.variable = variable;
     this.filter = filter;
     this.scoreVariable = scoreVariable;
+    this.relationship = relationship;
   }
 
   @Override
@@ -110,6 +124,14 @@ public class VectorSearchClauseProcedure implements CypherProcedure {
     if (scoreVariable != null && inputRow != null && inputRow.hasProperty(scoreVariable))
       throw new CommandSemanticException(
           "SEARCH: the score variable '" + scoreVariable + "' is already defined by an earlier clause");
+    // An index over a vertex type cannot bind a relationship variable: the MATCH would rebind it to every edge
+    if (relationship)
+      for (final LSMVectorIndex index : DbIndexVectorQueryNodes.resolveVectorIndexes(args[0].toString(), context)) {
+        final DocumentType type = context.getDatabase().getSchema().getType(index.getTypeName());
+        if (!(type instanceof EdgeType))
+          throw new CommandSemanticException("SEARCH: the binding variable '" + variable + "' is a relationship, but index '"
+              + args[0] + "' is a vector index on node type '" + type.getName() + "'");
+      }
     final Stream<Result> rows = DbIndexVectorQueryNodes.search(args[0].toString(), args[2], args[1],
         buildFilter(inputRow, context), context, NAME).stream();
 
