@@ -34,6 +34,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -202,9 +203,15 @@ public class UpsertStep extends AbstractExecutionStep {
     if (flattened.size() > 1)
       throw new CommandExecutionException("Cannot UPSERT on OR conditions");
 
-    final AndBlock andCond = flattened.getFirst();
+    for (final UpdateItem item : whereEqualities(flattened.getFirst()))
+      item.applyUpdate(doc, context);
+  }
+
+  private static List<UpdateItem> whereEqualities(final AndBlock andCond) {
+    final List<UpdateItem> items = new ArrayList<>();
     for (final BooleanExpression condition : andCond.getSubBlocks())
-      condition.transformToUpdateItem().ifPresent(x -> x.applyUpdate(doc, context));
+      condition.transformToUpdateItem().ifPresent(items::add);
+    return items;
   }
 
   @Override
@@ -212,5 +219,53 @@ public class UpsertStep extends AbstractExecutionStep {
     final String spaces = ExecutionStepInternal.getIndent(depth, indent);
     return spaces + "+ UPSERT (if needed)\n" + spaces + "  target: " + commandTarget + "\n" + spaces + "  content: "
         + initialFilter;
+  }
+
+  /**
+   * Chained after the SET / REMOVE / MERGE / CONTENT operations of an UPSERT: every {@code property = value} of the WHERE that an
+   * operation dropped (CONTENT replaces all properties, REMOVE drops one) is written again, on the record the UPSERT inserted and on
+   * the record it found. The next run of the same statement then finds the record instead of inserting another one (issue
+   * #14544). A property an operation gave a value keeps that value.
+   */
+  public static class KeepWhereKeys extends AbstractExecutionStep {
+    private final List<UpdateItem> keys;
+
+    public KeepWhereKeys(final WhereClause where, final CommandContext context) {
+      super(context);
+      final List<AndBlock> flattened = where == null ? List.of() : where.flatten();
+      this.keys = flattened.size() == 1 ? whereEqualities(flattened.getFirst()) : List.of();
+    }
+
+    @Override
+    public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
+      final ResultSet upstream = getPrev().syncPull(context, nRecords);
+      return new ResultSet() {
+        @Override
+        public boolean hasNext() {
+          return upstream.hasNext();
+        }
+
+        @Override
+        public Result next() {
+          final Result result = upstream.next();
+          if (result instanceof UpdatableResult updatable && updatable.getElement().isPresent()
+              && updatable.getElement().get() instanceof MutableDocument doc)
+            for (final UpdateItem key : keys)
+              if (key.getLeftModifier() == null && doc.get(key.getLeft().getStringValue()) == null)
+                key.applyUpdate(updatable, context);
+          return result;
+        }
+
+        @Override
+        public void close() {
+          upstream.close();
+        }
+      };
+    }
+
+    @Override
+    public String prettyPrint(final int depth, final int indent) {
+      return ExecutionStepInternal.getIndent(depth, indent) + "+ UPSERT KEEP WHERE KEYS";
+    }
   }
 }
