@@ -221,6 +221,82 @@ class CypherShowRoutinesIssue13541Test {
     }
   }
 
+  /**
+   * Every plain name the parser accepts is listed, the aliases the SQL bridge maps included: {@code stdev_samp} and {@code stdev_pop}
+   * run as {@code stDev} and {@code stDevP} do, and aggregate as they do.
+   */
+  @Test
+  void theAggregatesOfTheSqlBridgeAreListedWithTheirAliases() {
+    try (final ResultSet rows = database.query("opencypher",
+        "SHOW FUNCTIONS YIELD name, aggregating, isBuiltIn WHERE name IN ['stdev_samp', 'stdev_pop', 'stDev', 'stDevP', 'count', 'sum'] "
+            + "RETURN name, aggregating, isBuiltIn ORDER BY name")) {
+      final List<String> listed = new ArrayList<>();
+      while (rows.hasNext()) {
+        final Result row = rows.next();
+        final String name = row.getProperty("name");
+        assertThat(row.<Boolean>getProperty("aggregating")).as(name).isTrue();
+        assertThat(row.<Boolean>getProperty("isBuiltIn")).as(name).isTrue();
+        listed.add(name);
+      }
+      assertThat(listed).containsExactlyInAnyOrder("count", "stDev", "stDevP", "stdev_pop", "stdev_samp", "sum");
+    }
+    // both names run, so both are the client's to find
+    try (final ResultSet rows = database.query("opencypher",
+        "UNWIND [1.0, 2.0, 3.0] AS x RETURN stdev_samp(x) AS samp, stdev_pop(x) AS pop")) {
+      final Result row = rows.next();
+      assertThat(row.<Number>getProperty("samp").doubleValue()).isEqualTo(1.0);
+      assertThat(row.<Number>getProperty("pop").doubleValue()).isGreaterThan(0.8).isLessThan(0.82);
+    }
+  }
+
+  /**
+   * {@code apoc.agg.median} runs as APOC's aggregate, while {@code agg.median} is the scalar function over a list: each row describes
+   * the function its name executes.
+   */
+  @Test
+  void anApocAggregateIsListedAsTheAggregateItRunsAs() {
+    try (final ResultSet rows = database.query("opencypher",
+        "SHOW FUNCTIONS YIELD name, aggregating WHERE name IN ['agg.median', 'apoc.agg.median', 'agg.maxItems', 'apoc.agg.maxItems'] "
+            + "RETURN name, aggregating ORDER BY name")) {
+      final Result scalarMaxItems = rows.next();
+      assertThat(scalarMaxItems.<String>getProperty("name")).isEqualTo("agg.maxItems");
+      assertThat(scalarMaxItems.<Boolean>getProperty("aggregating")).isFalse();
+      final Result scalarMedian = rows.next();
+      assertThat(scalarMedian.<String>getProperty("name")).isEqualTo("agg.median");
+      assertThat(scalarMedian.<Boolean>getProperty("aggregating")).isFalse();
+      final Result apocMaxItems = rows.next();
+      assertThat(apocMaxItems.<String>getProperty("name")).isEqualTo("apoc.agg.maxItems");
+      assertThat(apocMaxItems.<Boolean>getProperty("aggregating")).isTrue();
+      final Result apocMedian = rows.next();
+      assertThat(apocMedian.<String>getProperty("name")).isEqualTo("apoc.agg.median");
+      assertThat(apocMedian.<Boolean>getProperty("aggregating")).isTrue();
+      assertThat(rows.hasNext()).isFalse();
+    }
+    // the planner agrees: the APOC name aggregates the rows
+    try (final ResultSet rows = database.query("opencypher", "UNWIND [1, 2, 3] AS x RETURN apoc.agg.median(x) AS median")) {
+      assertThat(rows.next().<Number>getProperty("median").doubleValue()).isEqualTo(2.0);
+    }
+  }
+
+  /** A function a database defines is a user-defined one of that database: listed with the others, never as built in. */
+  @Test
+  void aFunctionTheDatabaseDefinesIsListedAsUserDefined() {
+    database.command("sql", "DEFINE FUNCTION userlib.answer \"SELECT 42\" LANGUAGE sql");
+    try (final ResultSet rows = database.command("opencypher", "RETURN userlib.answer() AS answer")) {
+      assertThat(rows.hasNext()).isTrue();
+    }
+    assertThat(names("SHOW USER DEFINED FUNCTIONS YIELD name WHERE name = 'userlib.answer' RETURN name"))
+        .containsExactly("userlib.answer");
+    assertThat(names("SHOW FUNCTIONS YIELD name WHERE name = 'userlib.answer' RETURN name")).containsExactly("userlib.answer");
+    assertThat(names("SHOW BUILT IN FUNCTIONS YIELD name WHERE name = 'userlib.answer' RETURN name")).isEmpty();
+    try (final ResultSet rows = database.query("opencypher",
+        "SHOW FUNCTIONS YIELD name, isBuiltIn, aggregating WHERE name = 'userlib.answer' RETURN isBuiltIn, aggregating")) {
+      final Result row = rows.next();
+      assertThat(row.<Boolean>getProperty("isBuiltIn")).isFalse();
+      assertThat(row.<Boolean>getProperty("aggregating")).isFalse();
+    }
+  }
+
   @Test
   void theCommandsAreReadOnlyAndRunThroughCommandToo() {
     try (final ResultSet rows = database.command("opencypher", "SHOW PROCEDURES YIELD name WHERE name = 'db.labels' RETURN name")) {

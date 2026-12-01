@@ -22,9 +22,15 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.function.FunctionDefinition;
+import com.arcadedb.function.FunctionLibraryDefinition;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.function.agg.ApocAggregates;
+import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.query.opencypher.ast.CypherShowRoutinesStatement;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
+import com.arcadedb.query.opencypher.parser.FunctionValidator;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 import com.arcadedb.query.sql.executor.InternalResultSet;
@@ -46,8 +52,9 @@ import java.util.TreeSet;
 
 /**
  * {@code SHOW PROCEDURES} and {@code SHOW FUNCTIONS} answered from what is registered (issue #13541): {@link CypherProcedureRegistry}
- * for the procedures, and for the functions the hard-coded Cypher ones ({@link CypherBuiltinFunctions}) and
- * {@link CypherFunctionRegistry}. Every transport answers the same, and a client that asks the server whether a procedure exists
+ * for the procedures, and for the functions the hard-coded Cypher ones ({@link CypherBuiltinFunctions} and the plain names
+ * {@link FunctionValidator} accepts), {@link CypherFunctionRegistry} and the function libraries of the database. Every transport
+ * answers the same, and a client that asks the server whether a procedure exists
  * ({@code SHOW PROCEDURES YIELD name WHERE name = 'db.labels'}) is told what is there.
  * <p>
  * The columns are Neo4j's, in its order: a bare {@code SHOW} answers the default ones and a {@code YIELD} reaches all of them. What
@@ -66,23 +73,19 @@ public final class CypherRoutineCommands {
       "deprecatedBy");
 
   private static final String APOC_PREFIX = "apoc.";
-  // The functions of the Cypher language that the engine runs through the SQL bridge, so CypherBuiltinFunctions does not list them
-  private static final List<String> BRIDGED_AGGREGATES = List.of("count", "sum", "stDev", "stDevP");
   // Neo4j's spelling of the functions it spells in camel case. The engine matches names lower-cased, so only these need a table
   private static final Map<String, String> CANONICAL_NAMES = canonicalNames("duration.inDays", "duration.inMonths",
       "duration.inSeconds", "elementId", "endNode", "isEmpty", "isNaN", "nullIf", "percentileCont", "percentileDisc",
       "point.withinBBox", "randomUUID", "startNode", "toBoolean", "toBooleanList", "toBooleanOrNull", "toFloat", "toFloatList",
       "toFloatOrNull", "toInteger", "toIntegerList", "toIntegerOrNull", "toLower", "toString", "toStringList", "toStringOrNull",
       "toUpper", "valueType", "stDev", "stDevP");
-  private static final Set<String> AGGREGATING_BUILT_INS = Set.of("avg", "collect", "collect_list", "count", "max", "min",
-      "percentilecont", "percentile_cont", "percentiledisc", "percentile_disc", "stdev", "stdevp", "sum");
 
   private CypherRoutineCommands() {
   }
 
   static ResultSet execute(final DatabaseInternal database, final CypherShowRoutinesStatement statement, final String query,
       final Map<String, Object> parameters) {
-    final ShowCommandTail.Table untailed = table(statement, ShowCommandTail.hasTail(query));
+    final ShowCommandTail.Table untailed = table(database, statement, ShowCommandTail.hasTail(query));
     final ShowCommandTail.Table table = ShowCommandTail.apply(database, query, untailed.fields(), untailed.rows(), parameters);
     final InternalResultSet resultSet = new InternalResultSet();
     for (final List<Object> row : table.rows()) {
@@ -113,14 +116,15 @@ public final class CypherRoutineCommands {
     }
     if (!(parsed instanceof CypherShowRoutinesStatement show))
       return null;
-    return table(show, ShowCommandTail.hasTail(stripped));
+    return table(database, show, ShowCommandTail.hasTail(stripped));
   }
 
-  private static ShowCommandTail.Table table(final CypherShowRoutinesStatement statement, final boolean allColumns) {
+  private static ShowCommandTail.Table table(final DatabaseInternal database, final CypherShowRoutinesStatement statement,
+      final boolean allColumns) {
     if (statement.getKind() == CypherShowRoutinesStatement.Kind.PROCEDURES)
       return new ShowCommandTail.Table(allColumns ? PROCEDURE_ALL_COLUMNS : PROCEDURE_DEFAULT_COLUMNS, procedureRows(allColumns));
     return new ShowCommandTail.Table(allColumns ? FUNCTION_ALL_COLUMNS : FUNCTION_DEFAULT_COLUMNS,
-        functionRows(statement.getFunctionFilter(), allColumns));
+        functionRows(database, statement.getFunctionFilter(), allColumns));
   }
 
   // ----------------------------------------------------------------------------------------------------------------- PROCEDURES
@@ -166,17 +170,20 @@ public final class CypherRoutineCommands {
 
   // ------------------------------------------------------------------------------------------------------------------ FUNCTIONS
 
-  private static List<List<Object>> functionRows(final CypherShowRoutinesStatement.FunctionFilter filter, final boolean allColumns) {
+  private static List<List<Object>> functionRows(final DatabaseInternal database, final CypherShowRoutinesStatement.FunctionFilter filter,
+      final boolean allColumns) {
     final Map<String, List<Object>> byName = new TreeMap<>(Comparator.comparing((String n) -> n.toLowerCase(Locale.ROOT))
         .thenComparing(Comparator.naturalOrder()));
 
     if (filter != CypherShowRoutinesStatement.FunctionFilter.USER_DEFINED) {
+      // The hard-coded Cypher functions, and every plain name the parser accepts (FunctionValidator refuses any other): that adds the
+      // ones the engine runs through the SQL bridge (count, sum, stDev, stDevP and the stdev_samp / stdev_pop aliases)
       final Set<String> builtIns = new TreeSet<>(CypherBuiltinFunctions.getNames());
-      for (final String bridged : BRIDGED_AGGREGATES)
-        builtIns.add(bridged.toLowerCase(Locale.ROOT));
+      builtIns.addAll(FunctionValidator.getKnownFunctionNames());
       for (final String lowerName : builtIns) {
         final String name = CANONICAL_NAMES.getOrDefault(lowerName, lowerName);
-        byName.putIfAbsent(name, functionRow(name, null, name + "(...)", true, AGGREGATING_BUILT_INS.contains(lowerName), allColumns));
+        byName.putIfAbsent(name,
+            functionRow(name, null, name + "(...)", true, FunctionValidator.isAggregationFunction(lowerName), allColumns));
       }
     }
 
@@ -191,9 +198,27 @@ public final class CypherRoutineCommands {
       final Set<String> registered = CypherFunctionRegistry.getFunctionNames();
       for (final StatelessFunction function : functions) {
         final String alias = apocAliasOf(function.getName());
-        if (alias != null && !registered.contains(alias.toLowerCase(Locale.ROOT)))
-          byName.putIfAbsent(alias, registeredFunctionRow(alias, function, allColumns));
+        if (alias == null || registered.contains(alias.toLowerCase(Locale.ROOT)))
+          continue;
+        // described by what the name runs as: apoc.agg.median is APOC's aggregate, agg.median the scalar function over a list
+        final StatelessFunction runs = CypherFunctionFactory.isApocAggregate(alias.toLowerCase(Locale.ROOT)) ?
+            ApocAggregates.create(alias) :
+            function;
+        byName.putIfAbsent(alias, registeredFunctionRow(alias, runs, allColumns));
       }
+
+      // The functions the database defines (DEFINE FUNCTION), resolved last as a call resolves them: a name a function above or a SQL
+      // function answers first is that one's
+      final DefaultSQLFunctionFactory sqlFunctions = DefaultSQLFunctionFactory.getInstance();
+      for (final FunctionLibraryDefinition<?> library : database.getSchema().getFunctionLibraries())
+        for (final FunctionDefinition function : library.getFunctions()) {
+          final String name = library.getName() + "." + function.getName();
+          final String lowerName = name.toLowerCase(Locale.ROOT);
+          if (CypherFunctionRegistry.hasFunction(lowerName) || CypherFunctionFactory.isApocAggregate(lowerName)
+              || sqlFunctions.hasFunction(lowerName))
+            continue;
+          byName.putIfAbsent(name, functionRow(name, null, name + "(...)", false, false, allColumns));
+        }
     }
     return new ArrayList<>(byName.values());
   }

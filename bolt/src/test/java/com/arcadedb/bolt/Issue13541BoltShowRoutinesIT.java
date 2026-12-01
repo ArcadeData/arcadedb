@@ -105,6 +105,13 @@ public class Issue13541BoltShowRoutinesIT extends BaseBoltServerTest {
         .containsExactly("dbms.components");
   }
 
+  /** Neo4j's {@code CYPHER 5} preparser prefix is dropped before the interception: the Bolt layer's own calls are still listed. */
+  @Test
+  void aCypherVersionPrefixDoesNotHideTheCallsOfTheBoltLayer() {
+    assertThat(names("CYPHER 5 SHOW PROCEDURES YIELD name WHERE name = 'db.ping' RETURN name")).containsExactly("db.ping");
+    assertThat(names("/* tool */ CYPHER 5 SHOW PROCEDURES YIELD name WHERE name = 'db.ping' RETURN name")).containsExactly("db.ping");
+  }
+
   private List<String> names(final String statement) {
     try (final Driver driver = driver(); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
       return session.run(statement).list(record -> record.get("name").asString());
