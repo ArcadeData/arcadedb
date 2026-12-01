@@ -756,8 +756,17 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return true;
   }
 
+  /**
+   * False for an index with a DURATION key: the order of its keys is the order of their components (months, days, seconds, nanoseconds),
+   * where the order of durations is by average length ({@code PT24H} before {@code P1D}, {@code P31D} before {@code P1M}, issue
+   * #10200). A range read or an ordered walk of such an index answers a different set or order than the scan of the same records, so
+   * only the lookups of a whole key (equality, IN) may use it, as with a HASH index.
+   */
   @Override
   public boolean supportsOrderedIterations() {
+    for (final byte keyType : mutable.binaryKeyTypes)
+      if (keyType == BinaryTypes.TYPE_DURATION)
+        return false;
     return true;
   }
 
