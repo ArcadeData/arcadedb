@@ -361,6 +361,12 @@ public final class CypherFunctionRegistry {
 
   private static void registerNumberFunctions() {
     register(new NumberFormat());
+    register(new NumberExactAdd());
+    register(new NumberExactSub());
+    register(new NumberExactMul());
+    register(new NumberExactDiv());
+    register(new NumberExactToFloat());
+    register(new NumberExactToExact());
   }
 
   private static void registerDateFunctions() {
