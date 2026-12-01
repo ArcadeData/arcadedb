@@ -4034,22 +4034,28 @@ public class PostgresNetworkExecutor extends Thread {
       final String engineText = toEngineText(query.language, query.query);
       final int highestPlaceholder = highestParameterPlaceholder(engineText);
 
+      // The type PostgreSQL infers for a placeholder the client left untyped: the count of a LIMIT, SKIP or OFFSET is a bigint,
+      // so a driver that sends it as text (node-postgres, libpq, pgjdbc with stringtype=unspecified) or reads the type out of
+      // ParameterDescription (asyncpg, pgx, tokio-postgres) is understood, where a text value was refused by the engine as not a number
+      final Set<Integer> rowLimitPlaceholders = highestPlaceholder > 0 ? rowLimitPlaceholders(engineText) : Set.of();
+      final long rowLimitType = PostgresType.LONG.code;
+
       if (paramCount > 0) {
         portal.parameterTypes = new ArrayList<>(Math.max(paramCount, Math.min(highestPlaceholder, MAX_STATEMENT_PARAMETERS)));
-        for (final long declaredType : declaredTypes)
-          portal.parameterTypes.add(declaredType);
+        for (int i = 0; i < paramCount; i++)
+          portal.parameterTypes.add(declaredTypes[i] == 0L && rowLimitPlaceholders.contains(i + 1) ? rowLimitType : declaredTypes[i]);
         // The statement requires a value for every $N up to the highest its text references, declared or not (issue #11018):
         // PostgreSQL infers the type of the ones the client left out, and bindCommand() checks the count against this list.
         // UNSPECIFIED is what bindCommand() already deserialized those values as.
         if (highestPlaceholder <= MAX_STATEMENT_PARAMETERS)
           for (int i = paramCount; i < highestPlaceholder; i++)
-            portal.parameterTypes.add(0L);
+            portal.parameterTypes.add(rowLimitPlaceholders.contains(i + 1) ? rowLimitType : 0L);
       } else if (highestPlaceholder > 0 && highestPlaceholder <= MAX_STATEMENT_PARAMETERS) {
         // Client sent paramCount=0 (e.g., asyncpg, node-postgres): the $N placeholders in the query are the parameter count.
         // VARCHAR (OID 1043) rather than 0 (unspecified) keeps asyncpg from introspecting unknown types via pg_type.
         portal.parameterTypes = new ArrayList<>(highestPlaceholder);
         for (int i = 0; i < highestPlaceholder; i++)
-          portal.parameterTypes.add((long) PostgresType.VARCHAR.code);
+          portal.parameterTypes.add(rowLimitPlaceholders.contains(i + 1) ? rowLimitType : (long) PostgresType.VARCHAR.code);
       }
 
       final int actualParamCount = portal.parameterTypes != null ? portal.parameterTypes.size() : 0;
@@ -5467,7 +5473,38 @@ public class PostgresNetworkExecutor extends Thread {
    * the raw text, which counted {@code '$5'} as a fifth parameter.
    */
   static int highestParameterPlaceholder(final String query) {
-    int highest = 0;
+    final int[] highest = { 0 };
+    forEachPlaceholder(query, (position, start) -> highest[0] = Math.max(highest[0], position));
+    return highest[0];
+  }
+
+  /**
+   * The numbers of the placeholders {@code $N} of {@code query} that are the operand of a {@code LIMIT}, {@code SKIP} or
+   * {@code OFFSET}: the count of rows is a bigint whatever the client sent it as, which is what PostgreSQL infers for them.
+   */
+  static Set<Integer> rowLimitPlaceholders(final String query) {
+    final Set<Integer> found = new HashSet<>();
+    forEachPlaceholder(query, (position, start) -> {
+      int end = start;
+      while (end > 0 && Character.isWhitespace(query.charAt(end - 1)))
+        --end;
+      int begin = end;
+      while (begin > 0 && Character.isLetter(query.charAt(begin - 1)))
+        --begin;
+      final boolean wordStart = begin == 0 || !(Character.isLetterOrDigit(query.charAt(begin - 1)) || query.charAt(begin - 1) == '_');
+      final String word = query.substring(begin, end);
+      if (wordStart && (word.equalsIgnoreCase("LIMIT") || word.equalsIgnoreCase("SKIP") || word.equalsIgnoreCase("OFFSET")))
+        found.add(position);
+    });
+    return found;
+  }
+
+  private interface PlaceholderVisitor {
+    void visit(int position, int start);
+  }
+
+  /** Calls {@code visitor} with the number and the index of the {@code $} of each placeholder, read as {@link #highestParameterPlaceholder} reads them. */
+  private static void forEachPlaceholder(final String query, final PlaceholderVisitor visitor) {
     final int length = query.length();
     int i = 0;
     while (i < length) {
@@ -5490,8 +5527,8 @@ public class PostgresNetworkExecutor extends Thread {
         for (; j < length && query.charAt(j) >= '0' && query.charAt(j) <= '9'; ++j)
           position = Math.min(position * 10 + (query.charAt(j) - '0'), Integer.MAX_VALUE);
         final boolean partOfIdentifier = j < length && (Character.isLetterOrDigit(query.charAt(j)) || query.charAt(j) == '_');
-        if (!partOfIdentifier && position > highest)
-          highest = (int) position;
+        if (!partOfIdentifier)
+          visitor.visit((int) position, i);
         i = j;
       } else if (c == '$') {
         final int end = endOfDollarQuotedLiteral(query, i);
@@ -5499,7 +5536,6 @@ public class PostgresNetworkExecutor extends Thread {
       } else
         ++i;
     }
-    return highest;
   }
 
   /**
