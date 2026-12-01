@@ -108,6 +108,42 @@ public class Issue13573BoltUniqueKeyAtStatementIT extends BaseBoltServerTest {
     }
   }
 
+  /** Verified against Neo4j 5.26.33 with the same statements: both succeed there, and commit. */
+  @Test
+  void aKeyFreedByTheSameStatementIsAccepted() {
+    try (final Driver driver = driver(); final Session session = session(driver)) {
+      session.run("CREATE CONSTRAINT uq6 FOR (n:UQSix) REQUIRE n.name IS UNIQUE").consume();
+      session.run("CREATE (:UQSix {name: 'Tim'}), (:UQSix {name: 'Bob'})").consume();
+
+      try (final Transaction tx = session.beginTransaction()) {
+        tx.run("MATCH (a:UQSix {name: 'Tim'}) DELETE a WITH 1 AS x CREATE (:UQSix {name: 'Tim'})").consume();
+        tx.commit();
+      }
+      try (final Transaction tx = session.beginTransaction()) {
+        tx.run("MATCH (a:UQSix {name: 'Tim'}), (b:UQSix {name: 'Bob'}) SET a.name = 'Zed' SET b.name = 'Tim'").consume();
+        tx.commit();
+      }
+      assertThat(session.run("MATCH (n:UQSix) RETURN n.name AS name ORDER BY name").list(r -> r.get("name").asString()))
+          .containsExactly("Tim", "Zed");
+    }
+  }
+
+  /** Neo4j refuses it too (verified on 5.26.33): the key is taken when the first SET writes it, whatever the next one does. */
+  @Test
+  void aKeyWrittenAndMovedAwayWithinTheStatementIsRefusedAsNeo4jRefusesIt() {
+    try (final Driver driver = driver(); final Session session = session(driver)) {
+      session.run("CREATE CONSTRAINT uq7 FOR (n:UQSeven) REQUIRE n.name IS UNIQUE").consume();
+      session.run("CREATE (:UQSeven {name: 'Tim'}), (:UQSeven {name: 'Bob'})").consume();
+
+      try (final Transaction tx = session.beginTransaction()) {
+        final Neo4jException refused = catchThrowableOfType(Neo4jException.class,
+            () -> tx.run("MATCH (a:UQSeven {name: 'Bob'}) SET a.name = 'Tim' SET a.name = 'Tom'").consume());
+        assertThat(refused).isNotNull();
+        assertThat(refused.code()).isEqualTo(CONSTRAINT_FAILED);
+      }
+    }
+  }
+
   @Test
   void aNewKeyAndANullKeyAreAcceptedAndCommit() {
     try (final Driver driver = driver(); final Session session = session(driver)) {
