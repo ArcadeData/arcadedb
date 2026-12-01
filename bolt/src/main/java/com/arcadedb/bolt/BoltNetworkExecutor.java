@@ -1089,6 +1089,13 @@ public class BoltNetworkExecutor extends Thread {
       // and refuses it if it does write (QueryNotIdempotentException, answered as the access-mode refusal below)
       if (runAsWrite && !(readAccessMode && writeQuery == null)) {
         stream.resultSet = runWrite(query, params);
+        // Neo4j refuses a write of a key a UNIQUE constraint holds when the statement writes it, not at COMMIT: a driver turns the
+        // failure of a statement into the client's unique-constraint error and cannot tell the failure of a COMMIT from any other, and
+        // later statements of the transaction would answer rows that are about to be rolled back (issue #13573). The engine checks a
+        // key against its own transaction at the write and against the committed index only at commit, so it is asked here, once the
+        // statement has run to its end
+        if (explicitTransaction)
+          checkUniqueKeysOfStatement();
       } else {
         stream.resultSet = database.query("opencypher", query, params);
       }
@@ -1290,6 +1297,7 @@ public class BoltNetworkExecutor extends Thread {
         database.begin();
         // As BEGIN opened it (issue #10040)
         ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+        ((DatabaseInternal) database).getTransaction().armEarlyUniqueCheck();
         // The deadline BEGIN's tx_timeout set is the transaction's, not the attempt's: no attempt starts past it, and one that starts
         // before it has what is left, not the budget the RUN began with. The transaction has run out, so the client is told so
         // (TransactionTimedOut, as for a RUN that finds the deadline past), not that the statement lost a conflict it should run again:
@@ -1305,6 +1313,13 @@ public class BoltNetworkExecutor extends Thread {
         }
       }
     }
+  }
+
+  /** Asks the committed UNIQUE indexes for the keys the statement that has just run wrote into the explicit transaction. */
+  private void checkUniqueKeysOfStatement() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx != null)
+      tx.checkClaimedUniqueKeys();
   }
 
   /** Whether the Bolt {@code mode} of a BEGIN or an auto-commit RUN asks for READ access ({@code "r"}; the default is write). */
@@ -1557,6 +1572,8 @@ public class BoltNetworkExecutor extends Thread {
       database.begin();
       // The client ends this transaction with its own COMMIT/ROLLBACK: an HA replica runs its writes in it (issue #10040)
       ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+      // A key a statement writes to a UNIQUE index is asked of the committed index when the statement ends (issue #13573)
+      ((DatabaseInternal) database).getTransaction().armEarlyUniqueCheck();
       explicitTransaction = true;
       nextQid = 0; // qids are numbered per explicit transaction
       // What session.executeRead and TransactionConfig.withTimeout send (issue #11392): enforced by RUN and COMMIT

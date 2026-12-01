@@ -383,6 +383,50 @@ public class TransactionIndexContext {
     this.database = database;
   }
 
+  /** A key a statement wrote to a UNIQUE index, kept until the statement's end to be asked of the committed index (see {@link #armEarlyUniqueCheck}). */
+  private record UniqueKeyClaim(IndexInternal index, IndexKey key) {
+  }
+
+  /** The unique keys written since the last {@link #checkClaimedUniqueKeys()}, or null while the transaction does not check early. */
+  private List<UniqueKeyClaim> uniqueKeyClaims;
+
+  /**
+   * Makes the transaction remember the UNIQUE keys it writes, so that {@link #checkClaimedUniqueKeys()} can ask the committed index
+   * for them at the end of a statement instead of at commit. A key held by another record of this transaction is refused at the
+   * write already; one held by a committed record was refused only at commit, which a client that answers each statement of an explicit
+   * transaction (a Bolt client, whose driver turns the failure of a statement into a unique-constraint error, and whose COMMIT failure it
+   * cannot tell from any other) sees one step too late (issue #13573). Off by default: an embedded transaction pays nothing. Cleared by
+   * {@link #reset()}, so a transaction that begins again asks again.
+   */
+  public void armEarlyUniqueCheck() {
+    if (uniqueKeyClaims == null)
+      uniqueKeyClaims = new ArrayList<>();
+  }
+
+  /**
+   * Asks the committed index for each UNIQUE key written since the last call, as commit does, and forgets them. Reads only: a dangling
+   * index entry is left for the commit to repair, which holds the locks that repair needs.
+   *
+   * @throws DuplicatedKeyException when a committed record, none this transaction deletes, holds a key
+   */
+  public void checkClaimedUniqueKeys() {
+    if (uniqueKeyClaims == null || uniqueKeyClaims.isEmpty())
+      return;
+    final List<UniqueKeyClaim> claims = uniqueKeyClaims;
+    uniqueKeyClaims = new ArrayList<>();
+    final TxDeletedKeys deletedKeys = new TxDeletedKeys();
+    for (final UniqueKeyClaim claim : claims) {
+      final IndexInternal index = claim.index();
+      if (isUniqueCheckDeferred(index))
+        continue;
+      final TypeIndex typeIndex = index.getTypeIndex();
+      checkUniqueIndexKeys(uniqueCheckIndexOf(index, typeIndex), null, claim.key(), typeIndex, deletedKeys, false);
+      final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
+      if (withLegacyKeys != null)
+        checkUniqueLegacyKeys((LSMTreeIndex) index, claim.key(), withLegacyKeys);
+    }
+  }
+
   public void removeIndex(final String indexName) {
     // The lane goes with the entries a statement journal may point at (issue #10346)
     statementJournalBroken = statementJournal;
@@ -934,6 +978,10 @@ public class TransactionIndexContext {
       }
     }
 
+    if (uniqueKeyClaims != null && index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)
+        && (v.operation == IndexKey.IndexKeyOperation.ADD || v.operation == IndexKey.IndexKeyOperation.REPLACE))
+      uniqueKeyClaims.add(new UniqueKeyClaim(index, v));
+
     final IndexKey displaced = values.put(v, v);
     ++laneVersion;
     journalPut(indexName, keys, k, values, v, displaced);
@@ -1122,6 +1170,7 @@ public class TransactionIndexContext {
   }
 
   public void reset() {
+    uniqueKeyClaims = null;
     indexEntries.clear();
     unorderedEntries.clear();
     indexPerLane.clear();
@@ -1264,7 +1313,7 @@ public class TransactionIndexContext {
    * the commit runs: a {@link TypeIndex.KeyProbe} snapshot of them taken before or after that write no longer describes them
    */
   private boolean checkUniqueIndexKeys(final Index idx, final TypeIndex.KeyProbe probe, final IndexKey key, final TypeIndex typeIndex,
-      final TxDeletedKeys deletedKeys) {
+      final TxDeletedKeys deletedKeys, final boolean repair) {
     if (idx != null) {
       // NEARLY EVERY KEY IS NEW: ASK THE PAGES WHETHER ANY BUCKET INDEX HOLDS IT BEFORE BUILDING AN ANSWER FOR IT
       if (probe != null && probe.holdsNoEntryFor(key.keyValues))
@@ -1302,6 +1351,10 @@ public class TransactionIndexContext {
             // duplicate key through: the key is really taken, so fail like any other duplicate.
             if (existsInCommittedState(firstEntry.getIdentity()))
               throw new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
+
+            // A check made before the commit holds none of the locks the repair needs: the commit finds the entry again and repairs it
+            if (!repair)
+              return false;
 
             // INDEX DIRTY: THE RECORD WAS DELETED OR ITS BUCKET IS GONE, REMOVE THE DANGLING ENTRY TO FIX THE INDEX
             LogManager.instance()
@@ -1438,7 +1491,7 @@ public class TransactionIndexContext {
               // Skip uniqueness check for NULL keys - SQL standard: NULL != NULL (multiple NULLs allowed in unique index)
               if (LSMTreeIndexAbstract.isKeyNull(entry.keyValues))
                 continue;
-              if (checkUniqueIndexKeys(uniqueCheckIndex, probe, entry, typeIndex, deletedKeys) && probing) {
+              if (checkUniqueIndexKeys(uniqueCheckIndex, probe, entry, typeIndex, deletedKeys, true) && probing) {
                 probing = false;
                 probe = null;
                 probes.clear();
