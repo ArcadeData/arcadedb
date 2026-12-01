@@ -114,6 +114,25 @@ class GremlinSourceStatementAnalysisTest {
   }
 
   @Test
+  void anEmptyStatementIsARead() {
+    for (final String statement : new String[] { "''", "\"\"", "g.V().hasLabel('Probe').count(); ''", "''; g.withSideEffect('k', 1)" }) {
+      final QueryEngine.AnalyzedQuery analyzed = analyzeInATransaction(statement);
+
+      assertThat(analyzed.isIdempotent()).as("'%s' only reads", statement).isTrue();
+      assertThat(analyzed.getOperationTypes()).containsExactly(OperationType.READ);
+    }
+  }
+
+  @Test
+  void aWriteInASourceIsFoundNextToAnEmptyStatement() {
+    final QueryEngine.AnalyzedQuery analyzed = analyzeInATransaction("''; g.withSideEffect('k', " + WRITING_ARGUMENT + ")");
+
+    assertThat(analyzed.isIdempotent()).isFalse();
+    assertThat(analyzed.getOperationTypes()).contains(OperationType.CREATE);
+    assertThat(database.countType("Probe", true)).isZero();
+  }
+
+  @Test
   void theReadOnlyQueryPathRefusesASourceWithAWritingArgument() {
     assertThatThrownBy(() -> database.query("gremlin", "g.withSideEffect('k', " + WRITING_ARGUMENT + ")").close())
         .isInstanceOf(QueryNotIdempotentException.class);
