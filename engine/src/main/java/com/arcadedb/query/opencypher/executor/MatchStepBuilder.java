@@ -166,7 +166,7 @@ final class MatchStepBuilder {
 
     for (int patternIndex = 0; patternIndex < pathPatterns.size(); patternIndex++) {
       // Issue #13621: a chain of fixed-length hops from an unbound node to one the row already holds is walked from the bound end
-      if (startsFromBoundLastNode(pathPatterns.get(patternIndex), stepBeforeMatch, whereClause, boundVariables, matchVariables)) {
+      if (startsFromBoundLastNode(pathPatterns, patternIndex, stepBeforeMatch, whereClause, boundVariables, matchVariables)) {
         if (!pathPatternsCopied) {
           pathPatterns = new ArrayList<>(pathPatterns);
           pathPatternsCopied = true;
@@ -360,12 +360,20 @@ final class MatchStepBuilder {
         // Example: OPTIONAL MATCH (c:Comment)-[:COMMENTED_ON]->(q) where q is bound
         // Without reversal: scan all Comments → check if each connects to q (slow!)
         // With reversal: start from q → follow INCOMING COMMENTED_ON edges (fast!)
+        // The target is bound by a clause before this MATCH or by an earlier pattern of it, MATCH (q), (c:Comment)-[:COMMENTED_ON]->(q)
+        // being no different from MATCH (q) MATCH (c:Comment)-[:COMMENTED_ON]->(q) (issue #14403); a source an earlier pattern
+        // bound too is a check between two bound nodes, which stays a walk from the source. A target only a bare (q) names
+        // keeps the written walk: it is how a correlated subquery pins the variable it takes from the outer row, and the answers
+        // of the pattern predicates and subqueries it runs for a user denied a type are pinned to that walk (issue #11891).
         if (!reversed && !sourceAlreadyBound && pathPattern.getRelationshipCount() == 1
             && !pathPattern.getRelationship(0).isVariableLength()) {
           final NodePattern targetNode = pathPattern.getLastNode();
           final String targetVar = targetNode.getVariable();
-          if (targetVar != null && stepBeforeMatch != null
-              && (boundVariables.contains(targetVar) || matchVariables.contains(targetVar))) {
+          if (targetVar != null
+              && (stepBeforeMatch != null
+              ? boundVariables.contains(targetVar) || matchVariables.contains(targetVar)
+              : matchVariables.contains(targetVar) && !matchVariables.contains(sourceVar)
+              && !namedOnlyByBareNodes(pathPatterns, patternIndex, targetVar))) {
             // Target IS bound - reverse the traversal. Over an edge type declared unidirectional the reversed hop
             // reads the incoming side no vertex stores, which the step answers through the query's lookup
             // (issue #8625): one scan of the type instead of a scan of the source side for every bound target.
@@ -1000,20 +1008,41 @@ final class MatchStepBuilder {
   }
 
   /**
+   * Whether every pattern before {@code patternIndex} that names the variable names it as a bare node, {@code (q)}: no label,
+   * no property, no predicate. That is how a correlated subquery pins a variable it takes from the outer row, in front of the
+   * patterns of its body (issue #11891).
+   */
+  private static boolean namedOnlyByBareNodes(final List<PathPattern> pathPatterns, final int patternIndex, final String variable) {
+    for (int i = 0; i < patternIndex; i++) {
+      final PathPattern earlier = pathPatterns.get(i);
+      for (final NodePattern node : earlier.getNodes())
+        if (variable.equals(node.getVariable())
+            && (!earlier.isSingleNode() || node.hasLabels() || node.hasProperties() || node.hasWhereExpression()
+            || node.hasDynamicLabels() || node.getPropertiesParameterName() != null))
+          return false;
+    }
+    return true;
+  }
+
+  /**
    * Whether a chain of two or more fixed-length hops is planned back to front (issue #13621): its first node is new to the row
    * and its last node is one the row already holds, so the written order starts from a scan of every vertex the first node
    * allows, repeated for every input row, and expands all of them to find the few that reach the bound node. Read from the
-   * bound node the same chain is a walk of its relationships. A single hop has its own rules (the bound-target reversal below
-   * and issue #12149). A chain with a path variable or a path mode keeps the written order, which is the order of the path it
+   * bound node the same chain is a walk of its relationships. The row holds a node when a clause before the MATCH bound it or,
+   * in a MATCH of several patterns, an earlier pattern of it did (issue #14403). A single hop has its own rules (the bound-target
+   * reversal below and issue #12149). A chain with a path variable or a path mode keeps the written order, which is the order of the path it
    * binds, and so does one with a variable-length or quantified hop, whose relationship lists follow the written direction.
    * A first node an index seek or an id answers stays where it is: one lookup per row is no worse than the walk. So does one
    * that carries what only a node step checks (an inline WHERE, dynamic labels, a parameter map of properties), as the
    * reversed chain reaches it through a hop, and so does a chain whose other nodes or relationships read a variable of the chain
    * in a property map or an inline WHERE, which the reversed chain would check before it binds that variable.
    */
-  private boolean startsFromBoundLastNode(final PathPattern pathPattern, final AbstractExecutionStep stepBeforeMatch,
-      final WhereClause whereClause, final Set<String> boundVariables, final Set<String> matchVariables) {
-    if (stepBeforeMatch == null || pathPattern instanceof ShortestPathPattern || pathPattern.hasPathVariable()
+  private boolean startsFromBoundLastNode(final List<PathPattern> pathPatterns, final int patternIndex,
+      final AbstractExecutionStep stepBeforeMatch, final WhereClause whereClause, final Set<String> boundVariables,
+      final Set<String> matchVariables) {
+    final PathPattern pathPattern = pathPatterns.get(patternIndex);
+    if ((stepBeforeMatch == null && matchVariables.isEmpty()) || pathPattern instanceof ShortestPathPattern
+        || pathPattern.hasPathVariable()
         || pathPattern.getPathMode() != null || pathPattern.getRelationshipCount() < 2)
       return false;
     for (final RelationshipPattern relationship : pathPattern.getRelationships())
@@ -1021,7 +1050,9 @@ final class MatchStepBuilder {
         return false;
 
     final String lastVar = pathPattern.getLastNode().getVariable();
-    if (lastVar == null || !(boundVariables.contains(lastVar) || matchVariables.contains(lastVar)))
+    if (lastVar == null || !(stepBeforeMatch != null
+        ? boundVariables.contains(lastVar) || matchVariables.contains(lastVar)
+        : matchVariables.contains(lastVar) && !namedOnlyByBareNodes(pathPatterns, patternIndex, lastVar)))
       return false;
 
     final NodePattern first = pathPattern.getFirstNode();
