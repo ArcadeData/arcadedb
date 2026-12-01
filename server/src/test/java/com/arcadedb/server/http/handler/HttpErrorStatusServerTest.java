@@ -38,6 +38,7 @@ import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
@@ -491,6 +492,38 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
 
       // nothing of the refused index is left
       assertThat(database.getSchema().getType(G).getAllIndexes(false)).isEmpty();
+    }
+
+    /**
+     * Issues #14102 and #14115: an index build refused for the definition the caller wrote (FULL_TEXT or GEOSPATIAL over a property that
+     * is not a STRING, an analyzer class that does not exist) or for a key a NULL_STRATEGY ERROR index refuses answered 500, the status
+     * of a build that failed, while INSERT answers the same null key 400.
+     */
+    @Test
+    void anIndexBuildRefusedForItsDefinitionOrItsKeysIs400() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE Issue14115D");
+      database.command("sql", "CREATE PROPERTY Issue14115D.n INTEGER");
+      database.command("sql", "CREATE PROPERTY Issue14115D.s STRING");
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO Issue14115D SET n = 1, s = 'a'");
+        database.command("sql", "INSERT INTO Issue14115D SET s = 'b'");
+      });
+
+      for (final String[] refusal : new String[][] {
+          { "CREATE INDEX ON Issue14115D (n) FULL_TEXT", "can only be defined on STRING" },
+          { "CREATE INDEX ON Issue14115D (n) GEOSPATIAL", "can only be defined on STRING" },
+          { "CREATE INDEX ON Issue14115D (s) FULL_TEXT METADATA {\"analyzer\": \"Nope\"}", "Cannot instantiate analyzer: Nope" },
+          { "CREATE INDEX ON Issue14115D (n) NOTUNIQUE NULL_STRATEGY ERROR", "cannot be NULL" } }) {
+        final JSONObject answer = post("sql", refusal[0], 400);
+        assertThat(answer.getString("exception", "")).as(refusal[0]).isEqualTo(IndexBuildRefusedException.class.getName());
+        assertThat(answer.getString("detail", "")).as(refusal[0]).contains(refusal[1]);
+      }
+
+      // nothing of the refused indexes is left, and a definition the type accepts still builds
+      assertThat(database.getSchema().getType("Issue14115D").getAllIndexes(false)).isEmpty();
+      database.command("sql", "CREATE INDEX ON Issue14115D (s) FULL_TEXT").close();
+      assertThat(database.getSchema().getType("Issue14115D").getAllIndexes(false)).hasSize(1);
     }
 
     @Test

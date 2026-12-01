@@ -158,8 +158,21 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
             base.associatedBucketId);
       }
 
-      return new LSMTreeFullTextIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
-          ComponentFile.MODE.READ_WRITE, builder.getPageSize(), builder.getNullStrategy(), ftMetadata);
+      try {
+        return new LSMTreeFullTextIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
+            ComponentFile.MODE.READ_WRITE, builder.getPageSize(), builder.getNullStrategy(), ftMetadata);
+      } catch (final AnalyzerNotInstantiableException e) {
+        // the definition names a class that is no analyzer: the caller's to correct. Opening an index whose metadata names one is a
+        // failure of the database instead, and keeps the IndexException
+        throw new IllegalArgumentException(e.getMessage(), e);
+      }
+    }
+  }
+
+  /** The analyzer class a definition or a stored metadata names cannot be instantiated: absent, not a Lucene analyzer, or failing. */
+  private static final class AnalyzerNotInstantiableException extends IndexException {
+    AnalyzerNotInstantiableException(final String message, final Throwable cause) {
+      super(message, cause);
     }
   }
 
@@ -2067,7 +2080,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
         throw new ClassCastException("The class is not a Lucene Analyzer");
       return (Analyzer) clazz.getDeclaredConstructor().newInstance();
     } catch (final Exception e) {
-      throw new IndexException("Cannot instantiate analyzer: " + analyzerClass, e);
+      throw new AnalyzerNotInstantiableException("Cannot instantiate analyzer: " + analyzerClass, e);
     }
   }
 
