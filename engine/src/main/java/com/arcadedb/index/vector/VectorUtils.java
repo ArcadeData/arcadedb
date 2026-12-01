@@ -779,9 +779,11 @@ public final class VectorUtils {
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
       final float squaredDistance = squareL2Distance(jv1, jv2);
       // JVector squares and sums in float, so a difference beyond ~1.8e19 overflows the SQUARE although the distance
-      // itself is an ordinary float: only a non-finite answer can be that, and only it pays for the scalar pass (#12023)
-      if (Float.isFinite(squaredDistance))
-        return (float) Math.sqrt(Math.max(0.0f, squaredDistance));
+      // itself is an ordinary float, and one below ~1e-19 underflows it into the subnormal range (below ~4e-23 to zero) although
+      // the distance is an ordinary float too: only an answer outside the normal range can be that, and only it pays for the
+      // scalar pass (#12023). Two identical vectors, whose true distance is 0, pay for it as well
+      if (squaredDistance >= Float.MIN_NORMAL && squaredDistance <= Float.MAX_VALUE)
+        return (float) Math.sqrt(squaredDistance);
     } catch (final Exception | AssertionError e) {
       // Fallback to scalar implementation. JVector asserts its answer is finite, so under -ea an overflow is an AssertionError
     }
