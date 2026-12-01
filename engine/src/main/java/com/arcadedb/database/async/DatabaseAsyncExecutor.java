@@ -51,6 +51,10 @@ public interface DatabaseAsyncExecutor {
    * <p>
    * When no other thread and no executor-wide callback submits work, the executor is idle by the time this returns:
    * {@link #isProcessing()} asked right after it answers {@code false}.
+   * <p>
+   * It cannot be called from one of the executor's own worker threads (a task, a record callback, the callbacks of
+   * {@link #onOk(OkCallback)} and {@link #onError(ErrorCallback)}): the wait would be for a queue that only the calling
+   * thread drains, so it is refused with a {@link com.arcadedb.exception.NeedRetryException}.
    */
   void waitCompletion();
 
