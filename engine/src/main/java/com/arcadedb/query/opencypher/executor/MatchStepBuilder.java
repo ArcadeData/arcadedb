@@ -1312,13 +1312,14 @@ final class MatchStepBuilder {
 
   /**
    * Orders the parts of one connected component so that a chain (a part with a relationship) never waits for a
-   * part that connects it: a chain that shares no node variable with the parts placed before it is held back until
-   * a part that does has been placed (issue #14373). Left where it is, it would run once per row the earlier parts
-   * produced - the Cartesian product of two chains, filtered afterwards by the part that joins them. A single node
-   * costs one scan or seek wherever it stands, so it keeps its written place; so does every part that already shares a
-   * variable with its predecessors: a component that is connected in the order it is written is returned as is. A
-   * component with a shortestPath() or a variable-length hop is returned as is too: a shortestPath() needs both of its
-   * ends bound, and a variable-length hop walked from one end only would enumerate every path before the other end checks it.
+   * part that connects it (issue #14373): the chains take the chain positions of the component in the order in which each
+   * one shares a node variable with the parts placed before it. Left where it is, a chain that shares none would run once per
+   * row the earlier parts produced - the Cartesian product of two chains, filtered afterwards by the part that joins them.
+   * A single node costs one scan or seek wherever it stands, so every single node keeps its written position; a component
+   * that is connected in the order it is written is returned as is. A component with a shortestPath() or a variable-length
+   * hop is returned as is too: a shortestPath() needs both of its ends bound, and a variable-length hop walked from one end
+   * only would enumerate every path before the other end checks it. After another clause, {@code outerBound} holds the
+   * variables the row already has, and counts as placed.
    */
   private static List<Integer> connectedOrder(final List<PathPattern> pathPatterns, final List<Integer> component,
       final List<Set<String>> partVars, final Set<String> outerBound) {
@@ -1326,33 +1327,31 @@ final class MatchStepBuilder {
     // a variable the row holds, and then it goes first
     if (component.size() < (outerBound.isEmpty() ? 3 : 2))
       return component;
+    final List<Integer> chains = new ArrayList<>(component.size());
     for (final int index : component) {
       final PathPattern part = pathPatterns.get(index);
       if (part instanceof ShortestPathPattern || part.hasVariableLengthRelationships())
         return component;
+      if (part.getRelationshipCount() > 0)
+        chains.add(index);
     }
+    if (chains.size() < 2)
+      return component;
 
-    final List<Integer> remaining = new ArrayList<>(component);
     final List<Integer> ordered = new ArrayList<>(component.size());
     final Set<String> bound = new HashSet<>(outerBound);
-    while (!remaining.isEmpty()) {
-      int pick = 0;
-      if (ordered.isEmpty()) {
-        if (!outerBound.isEmpty())
-          for (int k = 0; k < remaining.size(); k++)
-            if (!Collections.disjoint(partVars.get(remaining.get(k)), outerBound)) {
-              pick = k;
-              break;
-            }
-      } else
-        for (int k = 0; k < remaining.size(); k++) {
-          final int part = remaining.get(k);
-          if (pathPatterns.get(part).getRelationshipCount() == 0 || !Collections.disjoint(partVars.get(part), bound)) {
+    for (final int fixed : component) {
+      int part = fixed;
+      if (pathPatterns.get(fixed).getRelationshipCount() > 0) {
+        // the first chain that shares a variable with what is placed, else the first one written
+        int pick = 0;
+        for (int k = 0; k < chains.size(); k++)
+          if (!Collections.disjoint(partVars.get(chains.get(k)), bound)) {
             pick = k;
             break;
           }
-        }
-      final int part = remaining.remove(pick);
+        part = chains.remove(pick);
+      }
       ordered.add(part);
       bound.addAll(partVars.get(part));
     }

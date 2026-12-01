@@ -58,7 +58,7 @@ class CypherConnectedPatternOrderIssue14373Test extends TestHelper {
       database.command("opencypher",
           "UNWIND range(1, " + PAIRS + ") AS i MATCH (g:G {name: 'g2'}) CREATE (:L {id: i + " + PAIRS + "})-[:IN]->(g)");
       database.command("opencypher",
-          "UNWIND range(1, " + PAIRS + ") AS i MATCH (a:L {id: i}), (b:L {id: i + " + PAIRS + "}) CREATE (a)-[:KNOWS]->(b)");
+          "UNWIND range(1, " + PAIRS + ") AS i MATCH (a:L {id: i}), (b:L {id: i + " + PAIRS + "}) CREATE (a)-[:KNOWS]->(b), (a)-[:FOLLOWS]->(b)");
     });
   }
 
@@ -99,10 +99,20 @@ class CypherConnectedPatternOrderIssue14373Test extends TestHelper {
   }
 
   @Test
-  void aPartThatReadsAnotherPartsVariableStaysAfterIt() {
-    // y is found by the id x holds, so the second part cannot run before the first
-    final List<String> rows = pairs(FIRST_CHAIN + ", (y:L {id: x.id + " + PAIRS + "}), (y)-[:IN]->(gy:G {name: 'g2'})");
+  void aConnectorThatReadsAnotherPartsVariableStaysAfterIt() {
+    // The connector (a)-[:KNOWS]->(y {id: x.id + 30}) joins the first and the second part and reads the x the second one binds:
+    // connectivity alone would put it second, where x is not bound yet and no row matches
+    final List<String> rows = pairs("(a:L)-[:IN]->(ga:G {name: 'g1'}), (x:L)-[:FOLLOWS]->(y), (a)-[:KNOWS]->(y {id: x.id + " + PAIRS + "})");
     assertThat(rows).hasSize(PAIRS).first().isEqualTo("1>" + (PAIRS + 1));
+  }
+
+  @Test
+  void aSingleNodeKeepsItsWrittenPositionBetweenTheChains() {
+    // (y:L) written third: it must not be taken before the connector, where it would bind every L for each row of the first chain
+    final String written = FIRST_CHAIN + ", " + SECOND_CHAIN + ", (y:L), " + CONNECTING;
+    final String connectorFirst = FIRST_CHAIN + ", " + CONNECTING + ", (y:L), " + SECOND_CHAIN;
+    assertThat(pairs(written)).hasSize(PAIRS).isEqualTo(pairs(connectorFirst));
+    assertThat(profileTotalRows(written)).isEqualTo(profileTotalRows(connectorFirst)).isLessThan((long) PAIRS * PAIRS);
   }
 
   @Test
