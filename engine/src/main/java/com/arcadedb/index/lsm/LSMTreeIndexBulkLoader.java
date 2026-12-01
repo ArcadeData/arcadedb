@@ -925,6 +925,9 @@ public final class LSMTreeIndexBulkLoader implements AutoCloseable {
     private void finishAndAttach() throws IOException, InterruptedException {
       streamWriter.finishIfActive();
       database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database);
+      // Issue #14462: written without the WAL, and the swap below (and on a live index the drop of the files it replaces)
+      // makes this file the only copy of the entries: it is forced first, and a page not on the disk fails the load before it
+      mainIndex.makeCompactedFileDurable(compactedIndex);
       if (!replacingLiveIndexes) {
         mainIndex.splitIndex(mainIndex.getMutableIndex().getTotalPages(), compactedIndex, false);
         compactedIndex.setEntryCount(streamWriter.getWrittenEntries());

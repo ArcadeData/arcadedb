@@ -290,6 +290,38 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
     return swapNotPersisted;
   }
 
+  /**
+   * Makes the pages a compaction wrote to a compacted file, and to its bloom filters, durable before a swap publishes it
+   * (issue #14462). They are written WITHOUT the WAL and were never forced, and the swap saves the schema that names the file
+   * and then drops the files it replaces: a power loss or an OS crash after that lost those index entries for good, with
+   * nothing left to replay and the source pages gone. Waits for any page of the two files still queued for the flush (up to
+   * {@link GlobalConfiguration#FLUSH_ALL_PAGES_TIMEOUT}; a finished series is rewritten synchronously, so normally there is
+   * none) and forces both files, outside the index lock, so the swap only has the few pages it writes itself left to force.
+   *
+   * @throws TimeoutException when a page is not on the disk at the deadline (a flush suspended by a backup, or lagging
+   *                          behind) or a file could not be forced: the compaction must not be published, and is retried later
+   */
+  void makeCompactedFileDurable(final LSMTreeIndexCompacted compactedIndex) {
+    final DatabaseInternal database = getDatabase();
+    final long timeout = database.getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT);
+    // 0 is "wait forever" for this setting
+    final long maxWaitMillis = timeout > 0 ? timeout : Long.MAX_VALUE / 2;
+    requireOnDisk(database, compactedIndex, maxWaitMillis);
+    final LSMTreeIndexBloomFilter bloomFilter = compactedIndex.getBloomFilter();
+    if (bloomFilter != null)
+      // a filter page lost under a directory page that survived answers "absent" for a key the series holds
+      requireOnDisk(database, bloomFilter, maxWaitMillis);
+  }
+
+  private void requireOnDisk(final DatabaseInternal database, final PaginatedComponent component, final long maxWaitMillis) {
+    final int[] notOnDisk = database.getPageManager()
+        .flushAndSyncWithoutWAL(database, component.getFileId(), component.getTotalPages(), maxWaitMillis);
+    if (notOnDisk.length > 0)
+      throw new TimeoutException(
+          "Cannot publish the compaction of index '" + name + "': " + notOnDisk.length + " pages of file '" + component.getName()
+              + "' are not on the disk yet");
+  }
+
   synchronized void dropRetiredCompactedIndexes() {
     for (final LSMTreeIndexCompacted retired : retiredCompactedIndexes) {
       if (retired.countActiveCursors() != 0)
@@ -1325,11 +1357,25 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
         // SWAP OLD WITH NEW INDEX IN EXCLUSIVE LOCK (NO READ/WRITE ARE POSSIBLE IN THE MEANTIME)
         newMutableIndex.removeTempSuffix();
 
+        // Issue #14462: the header page of the compacted file and the pages of the new mutable file were just written without the
+        // WAL and without an fsync, and both files may have just been renamed. The schema saved below names them and the files
+        // they replace are dropped next, so they are forced first (with their directory entry). The pages of the compacted
+        // series were forced before the swap (makeCompactedFileDurable), so this forces only what the swap wrote. A file that
+        // cannot be forced is handled as a schema that could not be saved: the schema on disk keeps naming the replaced files,
+        // and they are kept
+        final boolean durable = database.getFileManager().syncFile(compactedIndex.getFileId()) && database.getFileManager()
+            .syncFile(newMutableIndex.getFileId());
+
         mutable = newMutableIndex;
         updateCaseInsensitiveKeys();
 
         ((LocalSchema) database.getSchema()).setMigratedFileId(fileId, newMutableIndex.getFileId(), false);
-        if (saveSchema)
+        if (!durable) {
+          swapNotPersisted = true;
+          LogManager.instance().log(this, Level.SEVERE,
+              "The files of the compaction of index '%s' could not be forced to the disk: the schema keeps naming the files it replaces, which are kept",
+              null, getName());
+        } else if (saveSchema)
           // Persisted only once an HA compaction is published (issue #11240), at once otherwise. A failure is reported, not
           // logged and passed over: the old file is dropped only once the schema on disk no longer names it
           database.getWrappedDatabaseInstance().runOnceCompactionIsPublished(-1, () -> {
