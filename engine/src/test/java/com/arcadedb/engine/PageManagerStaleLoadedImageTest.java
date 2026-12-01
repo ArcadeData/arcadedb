@@ -61,7 +61,8 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
     final PageId pageId = pageIdOf(rid);
     final int pageSize = pageSizeOf(rid);
 
-    pageManager.waitAllPagesOfDatabaseAreFlushed(database);
+    assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(database)).as("the record reached the file").isTrue();
+    assertThat(pageManager.getPendingVersionOfPage(pageId)).as("no copy of the page is pending").isEqualTo(-1L);
     final int versionBefore = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
     pageManager.removePageFromCache(pageId);
 
@@ -81,7 +82,8 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
         throw new IllegalStateException(e);
       }
       assertThat(writer.isAlive()).as("the writer committed").isFalse();
-      pageManager.waitAllPagesOfDatabaseAreFlushed(database);
+      assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(database)).as("the commit reached the file").isTrue();
+      assertThat(pageManager.getPendingVersionOfPage(pageId)).as("no copy of the page is pending").isEqualTo(-1L);
       pageManager.removePageFromCache(pageId);
     };
 
@@ -108,7 +110,7 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
     final PageId pageId = pageIdOf(rid);
     final int pageSize = pageSizeOf(rid);
 
-    pageManager.waitAllPagesOfDatabaseAreFlushed(database);
+    assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(database)).isTrue();
     final int versionBefore = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
 
     final ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -149,7 +151,8 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
       PageManager.publishPagesHookForTesting = null;
 
       assertThat(readerResult.get()).as("the commit ran the hook").isNotNull();
-      readerResult.get().get(WAIT_S, TimeUnit.SECONDS);
+      assertThat(readerResult.get().get(WAIT_S, TimeUnit.SECONDS)).as("the reader must not answer with the older file image")
+          .isGreaterThan(versionBefore);
       PageManager.TEST_LOADED_IMAGE_HOOK = null;
 
       final CachedPage cached = pageManager.readCache.get(pageId);
@@ -176,7 +179,7 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
     final PageId pageId = pageIdOf(rid);
     final int pageSize = pageSizeOf(rid);
 
-    pageManager.waitAllPagesOfDatabaseAreFlushed(database);
+    assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(database)).isTrue();
     final int versionBefore = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
 
     final ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -249,7 +252,7 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
     final PageId pageId = pageIdOf(rid);
     final int pageSize = pageSizeOf(rid);
 
-    pageManager.waitAllPagesOfDatabaseAreFlushed(database);
+    assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(database)).isTrue();
     final ImmutablePage current = pageManager.getImmutablePage(pageId, pageSize, false, false);
     final int versionBefore = (int) current.getVersion();
     final byte[] content = Arrays.copyOf(current.getContent().array(), pageSize);
@@ -296,6 +299,62 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
       if (cached != null)
         assertThat(cached.getVersion()).as("the read cache must not hold the older file image").isGreaterThan(versionBefore);
       assertThat(pageManager.getMostRecentVersionOfPage(pageId, pageSize)).isEqualTo(versionBefore + 1);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  /**
+   * "No such page" is an answer like an image: the first version of a NEW page, put in the read cache by an asynchronous commit and evicted
+   * before its flush enqueue, is in none of the cache, the queue and the file, and the version probe must not report the page missing.
+   */
+  @Test
+  void aNewPageMissedWhileItsFirstCommitIsBetweenItsCachePutAndItsEnqueueIsNotReportedMissing() throws Exception {
+    database.transaction(() -> database.getSchema().createDocumentType("StaleImageNewPage"));
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getType("StaleImageNewPage").getBuckets(false).getFirst();
+    final PageId pageId = new PageId(database, bucket.getFileId(), 0);
+    final int pageSize = bucket.getPageSize();
+    assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(database)).isTrue();
+    assertThat(pageManager.getMostRecentVersionOfPage(pageId, pageSize)).as("the page does not exist yet").isZero();
+
+    final ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      final AtomicReference<Thread> writer = new AtomicReference<>();
+      final AtomicReference<Future<Integer>> readerResult = new AtomicReference<>();
+      final CountDownLatch readerLooked = new CountDownLatch(1);
+      final Thread[] readerThread = new Thread[1];
+      PageManager.TEST_LOADED_IMAGE_HOOK = id -> {
+        if (Thread.currentThread() == readerThread[0] && id.equals(pageId))
+          readerLooked.countDown();
+      };
+      PageManager.publishPagesHookForTesting = () -> {
+        if (Thread.currentThread() != writer.get() || readerResult.get() != null || pageManager.readCache.get(pageId) == null)
+          return;
+        // the new page is in the read cache, not yet in the flush queue nor in the file: the cache evicts it, and a reader probes it
+        pageManager.removePageFromCache(pageId);
+        readerResult.set(executor.submit(() -> {
+          readerThread[0] = Thread.currentThread();
+          return pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+        }));
+        try {
+          assertThat(readerLooked.await(WAIT_S, TimeUnit.SECONDS)).as("the reader looked for the page").isTrue();
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(e);
+        }
+      };
+
+      executor.submit(() -> {
+        writer.set(Thread.currentThread());
+        database.transaction(() -> database.newDocument("StaleImageNewPage").set("v", 1).save());
+      }).get(WAIT_S, TimeUnit.SECONDS);
+      PageManager.publishPagesHookForTesting = null;
+
+      assertThat(readerResult.get()).as("the commit ran the hook with the new page in the cache").isNotNull();
+      assertThat(readerResult.get().get(WAIT_S, TimeUnit.SECONDS)).as("the reader must not report the committed page missing")
+          .isGreaterThan(0);
+      PageManager.TEST_LOADED_IMAGE_HOOK = null;
     } finally {
       executor.shutdownNow();
     }

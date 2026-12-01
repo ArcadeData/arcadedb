@@ -227,7 +227,10 @@ public class PageManager extends LockContext {
     return VERSION_MONOTONIC_MERGE.apply(prev, offer.page);
   };
 
-  /** Test-only, null in production: called once per loadPage attempt, after the image was read and before it is offered to the read cache. */
+  /**
+   * Test-only, null in production: called once per loadPage attempt, after the image was read (or found missing) and before it is offered
+   * to the read cache.
+   */
   static volatile Consumer<PageId> TEST_LOADED_IMAGE_HOOK = null;
 
   private volatile int                                freePageRAM;
@@ -2319,7 +2322,15 @@ public class PageManager extends LockContext {
       if (pending.get(i).getVersion() > mostRecent.getVersion())
         mostRecent = pending.get(i);
 
-    flushPage(mostRecent);
+    try {
+      flushPage(mostRecent);
+    } catch (final IOException | RuntimeException e) {
+      // Detached, the copy is in neither the queue nor the file: kept readable as a failed flush (and retried from there), or once the
+      // read cache evicts it a reader and the next version probe get the older file image. Its WAL ack, and those of the older
+      // copies, stay withheld, so the WAL still replays them
+      thread.registerFailedFlush(mostRecent);
+      throw e;
+    }
 
     // The superseded copies will never be written. Release their WAL acks - as the dropped-file purge does - or the
     // stale pending count would keep their WAL files alive forever (the close-time ack gate, #4928). takeWALFile
@@ -3104,14 +3115,17 @@ public class PageManager extends LockContext {
       final boolean quiet = publicationsStarted.get(stripe) == finishedBefore;
 
       final CachedPage page = readPageImage(pageId, size, createIfNotExists, true);
-      if (page == null)
-        return null;
 
       final Consumer<PageId> hook = TEST_LOADED_IMAGE_HOOK;
       if (hook != null)
         hook.accept(pageId);
 
-      if (quiet && putLoadedPageInReadCache(page, stripe, finishedBefore))
+      if (page == null) {
+        // "no such page" is validated like an image: the first committed version of a new page can be in none of the cache, the
+        // queue and the file while it is published (evicted before its enqueue, or detached by a replay before its write)
+        if (quiet && publicationsStarted.get(stripe) == finishedBefore)
+          return null;
+      } else if (quiet && putLoadedPageInReadCache(page, stripe, finishedBefore))
         return page;
 
       if (attempt >= LOAD_ATTEMPTS)
@@ -3124,8 +3138,8 @@ public class PageManager extends LockContext {
   }
 
   /**
-   * The last resort of {@link #loadPage}: waits for a look at the stripe with no publication in flight, then reads the image. That image
-   * is the newest committed one at the moment of the look; it is cached if the stripe stays quiet until the put.
+   * The last resort of {@link #loadPage}: waits for a look at the stripe with no publication in flight, then reads the image, and serves it
+   * (cached) only if the stripe stayed quiet until the put; otherwise it looks again. The image is then the newest committed one.
    * <p>
    * The wait cannot fail the read and cannot deadlock: every publication is closed in a finally, and none loads a page or takes, inside
    * its bracket, a lock a loading thread may hold. A commit publishes under the page-manager lock, which a commit's own version probe
@@ -3141,9 +3155,13 @@ public class PageManager extends LockContext {
       final int finishedBefore = publicationsFinished.get(stripe);
       if (publicationsStarted.get(stripe) == finishedBefore) {
         final CachedPage page = readPageImage(pageId, size, createIfNotExists, true);
-        if (page != null)
-          putLoadedPageInReadCache(page, stripe, finishedBefore);
-        return page;
+        // served only if no publication started during the read either: one that did (a replay detaching the newer queued copy
+        // before the read looked at the queue) can have left the read nothing but the superseded file image, so look again
+        if (page == null) {
+          if (publicationsStarted.get(stripe) == finishedBefore)
+            return null;
+        } else if (putLoadedPageInReadCache(page, stripe, finishedBefore))
+          return page;
       }
       if (!warned && System.nanoTime() - warnAt > 0) {
         warned = true;
@@ -3352,7 +3370,9 @@ public class PageManager extends LockContext {
   }
 
   private static int publicationStripe(final PageId pageId) {
-    final int h = pageId.getFileId() * 0x9E3779B1 + pageId.getPageNumber();
+    // the PageId's own hash, cached and consistent with its equality: the database takes part, so the same page address in two
+    // databases does not always share a stripe, and two equal PageIds (the publisher's and the reader's) always do
+    final int h = pageId.hashCode();
     return (h ^ (h >>> 16)) & (PUBLICATION_STRIPES - 1);
   }
 
