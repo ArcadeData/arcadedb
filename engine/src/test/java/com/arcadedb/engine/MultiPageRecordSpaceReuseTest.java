@@ -80,7 +80,8 @@ class MultiPageRecordSpaceReuseTest extends TestHelper {
             + "(it had %d pages once loaded)", LIVE, RECORD_LEN, rounds, loadedPages)
         .isLessThanOrEqualTo(loadedPages + allowedGrowthInPages);
 
-    assertThat(database.countType(TYPE, true)).isEqualTo(LIVE);
+    // count(@rid) scans the records: countType() would answer from the bucket counter without looking at them
+    assertThat(database.query("sql", "select count(@rid) as c from " + TYPE).next().<Long>getProperty("c")).isEqualTo((long) LIVE);
     for (int i = 0; i < LIVE; i++) {
       final byte[] stored = rids[i].asDocument().getBinary("b");
       assertThat(Arrays.equals(stored, content(seeds[i]))).as("record %s keeps its content", rids[i]).isTrue();
