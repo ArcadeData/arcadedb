@@ -54,6 +54,7 @@ class GeoIndexPolarUpgradeTest {
     try (final DatabaseFactory factory = new DatabaseFactory(path); final Database database = factory.open()) {
       assertThat(bucketIndex(database).isBoundedDetail()).isFalse();
       assertThat(entries(database)).isGreaterThan(10_000L);
+      assertThat(bucketIndex(database).getUpgradeWarning()).as("an index written before the bound asks for a rebuild").contains("#14329");
 
       database.transaction(() -> database.command("sql", "DELETE FROM Line WHERE g IS NOT NULL").close());
 
@@ -82,6 +83,7 @@ class GeoIndexPolarUpgradeTest {
       database.command("sql", "REBUILD INDEX `Line[g]`").close();
       assertThat(bucketIndex(database).isBoundedDetail()).isTrue();
       assertThat(entries(database)).isLessThan(2_000L);
+      assertThat(bucketIndex(database).getUpgradeWarning()).isNull();
       database.transaction(() -> database.command("sql", "DELETE FROM Line WHERE g IS NOT NULL").close());
       assertThat(entries(database)).isZero();
     }
@@ -93,6 +95,7 @@ class GeoIndexPolarUpgradeTest {
     }
     try (final DatabaseFactory factory = new DatabaseFactory(freshPath); final Database database = factory.open()) {
       assertThat(bucketIndex(database).isBoundedDetail()).as("persisted").isTrue();
+      assertThat(bucketIndex(database).getUpgradeWarning()).isNull();
     }
   }
 

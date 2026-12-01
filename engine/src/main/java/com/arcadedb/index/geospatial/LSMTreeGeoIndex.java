@@ -113,8 +113,11 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
    * rebuilt ({@link #isUpgradedByRebuild}). A new index is bounded.
    */
   private volatile boolean                       boundedDetail = true;
-  /** Built once at construction, see {@link #getUpgradeWarning()}. Null on an index already in the current layout. */
-  private final String                           upgradeWarning;
+  /**
+   * Built at construction and again when the schema load sets {@link #boundedDetail}, see {@link #getUpgradeWarning()}. Null on an
+   * index already in the current layout.
+   */
+  private volatile String                        upgradeWarning;
   private final GeohashPrefixTree                grid;
   private final RecursivePrefixTreeStrategy      strategy;
   private       TypeIndex                        typeIndex;
@@ -150,7 +153,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
           builder.getFilePath(), ComponentFile.MODE.READ_WRITE,
           builder.getPageSize(), builder.getNullStrategy(), precision, tokenization, planar);
       if (builder.getMetadata() instanceof GeoIndexMetadata geoMeta)
-        index.boundedDetail = geoMeta.isBoundedDetail();
+        index.setBoundedDetail(geoMeta.isBoundedDetail());
       return index;
     }
   }
@@ -181,7 +184,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     this.planar = planar;
     // read back from a definition: bounded only when it says so (LocalSchema), an index written before the bound is not
     this.boundedDetail = false;
-    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar);
+    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar, boundedDetail);
     this.grid = new GeohashPrefixTree(GeoUtils.getSpatialContext(), precision);
     this.strategy = new RecursivePrefixTreeStrategy(grid, "geo");
   }
@@ -213,7 +216,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     this.precision = precision;
     this.tokenization = tokenization;
     this.planar = planar;
-    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar);
+    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar, boundedDetail);
     this.grid = new GeohashPrefixTree(GeoUtils.getSpatialContext(), precision);
     this.strategy = new RecursivePrefixTreeStrategy(grid, "geo");
     this.underlyingIndex = new LSMTreeIndex(database, name, false, filePath, mode, new Type[]{Type.STRING}, pageSize, nullStrategy);
@@ -228,7 +231,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     this.tokenization = GeoIndexMetadata.LEGACY_TOKENIZATION;
     this.planar = false;
     this.boundedDetail = false;
-    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar);
+    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar, boundedDetail);
     this.grid = new GeohashPrefixTree(GeoUtils.getSpatialContext(), precision);
     this.strategy = new RecursivePrefixTreeStrategy(grid, "geo");
     try {
@@ -683,6 +686,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
   /** Called by the schema load with what the persisted definition says, before the index serves anything. */
   public void setBoundedDetail(final boolean boundedDetail) {
     this.boundedDetail = boundedDetail;
+    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar, boundedDetail);
   }
 
   @Override
@@ -704,20 +708,28 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
   // ---- Private helpers ----
 
   private static String buildUpgradeWarning(final GeoIndexMetadata.TOKENIZATION tokenization, final int precision,
-      final boolean planar) {
+      final boolean planar, final boolean boundedDetail) {
+    final String bounded = boundedDetail ? null :
+        "This geospatial index was built before the cells of a shape were sized from its box in degrees: a thin shape near a "
+            + "pole is cut into cells thousands of times narrower than it is long, so writing or querying one can take millions of "
+            + "entries. It keeps working as it did, and rebuilding it bounds the cells (issue #14329)";
     final String layout = tokenization != GeoIndexMetadata.TOKENIZATION.FULL ? null :
         ("This geospatial index uses the legacy %s cell layout: it stores one entry per GeoHash level, so every "
             + "indexed point costs %d entries instead of 1, and a query has to read the coarse cells shared by the whole "
             + "dataset. It keeps working as it always did, and rebuilding it switches it to the compact %s layout "
             + "(issue #5478)").formatted(GeoIndexMetadata.TOKENIZATION.FULL, precision,
             GeoIndexMetadata.TOKENIZATION.FRONTIER);
-    if (planar)
-      return layout;
+    final String geometry = planar ? null :
+        "This geospatial index was built before shapes were read as written on the longitude/latitude "
+            + "plane: a polygon wider than 180 degrees was tokenized as its complement, so it can miss such a record. Queries "
+            + "do not use it, they scan the type instead, until it is rebuilt (issue #10210)";
+    return join(join(geometry, layout), bounded);
+  }
 
-    final String geometry = "This geospatial index was built before shapes were read as written on the longitude/latitude "
-        + "plane: a polygon wider than 180 degrees was tokenized as its complement, so it can miss such a record. Queries "
-        + "do not use it, they scan the type instead, until it is rebuilt (issue #10210)";
-    return layout == null ? geometry : geometry + ". " + layout;
+  private static String join(final String first, final String second) {
+    if (first == null)
+      return second;
+    return second == null ? first : first + ". " + second;
   }
 
   /**
