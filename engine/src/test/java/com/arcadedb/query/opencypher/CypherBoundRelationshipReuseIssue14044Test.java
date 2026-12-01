@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #14044: a relationship variable a MATCH binds and a later MATCH names again denotes the same relationship, so the second
@@ -34,6 +36,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * again: rows came out twice and an edge in the wrong direction replaced the bound one. Every expectation is what Neo4j 5.26 answers.
  */
 class CypherBoundRelationshipReuseIssue14044Test extends TestHelper {
+  private static final String COST_BASED = "Using Cost-Based Query Optimizer";
+
   @Override
   protected void beginTest() {
     // two relationships between the same two nodes, one each way
@@ -88,6 +92,40 @@ class CypherBoundRelationshipReuseIssue14044Test extends TestHelper {
     assertThat(weights("MATCH (x:B)-[r:S]-(y) MATCH (x)-[q:S]->(y:A) RETURN r.w AS w ORDER BY w")).containsExactly(1L, 2L);
     assertThat(weights("MATCH (x:B)-[r:S]->(y:A) MATCH (y)-[q:S]->(x) RETURN q.w AS w")).containsExactly(2L);
     assertThat(weights("MATCH (x:B)-[r:S]->(y:A) MATCH (z:B)-[r2:S]->(w:A) RETURN count(*) AS w")).containsExactly(1L);
+  }
+
+  /**
+   * The gate is as narrow as the defect: only a fixed-length relationship variable named by two hops leaves the cost-based plan, the
+   * same statement with two different variables keeps it.
+   */
+  @Test
+  void onlyTheReusedRelationshipVariableLeavesTheCostBasedPlan() {
+    assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) RETURN r.w AS w")).doesNotContain(COST_BASED);
+    assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y) MATCH (x)-[q:S]->(y:A) RETURN r.w AS w")).contains(COST_BASED);
+    assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]->(y:A) MATCH (y)-[q:S]->(x) RETURN q.w AS w")).contains(COST_BASED);
+  }
+
+  /**
+   * The planner gate counts only fixed-length hops. The shapes it does not count never reach a plan: like Neo4j, the semantic
+   * validation refuses a variable that is a single relationship in one hop and a list in another, and a variable repeated inside one
+   * pattern.
+   */
+  @Test
+  void theShapesTheGateDoesNotCountAreRefusedBeforePlanning() {
+    assertThatThrownBy(() -> weights("MATCH (x:B)-[r:S*1..1]->(y) MATCH (x)-[r:S]->(y:A) RETURN r AS w"))
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("VariableTypeConflict");
+    assertThatThrownBy(() -> weights("MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S*1..1]->(y:A) RETURN r AS w"))
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("VariableTypeConflict");
+    assertThatThrownBy(() -> weights("MATCH (x:B)-[r:S]->(y)-[r:S]->(z) RETURN r AS w"))
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("RelationshipUniquenessViolation");
+  }
+
+  private String planOf(final String query) {
+    try (final ResultSet rs = database.command("opencypher", query)) {
+      while (rs.hasNext())
+        rs.next();
+      return rs.getExecutionPlan().get().prettyPrint(0, 2);
+    }
   }
 
   private List<Object> weights(final String query) {
