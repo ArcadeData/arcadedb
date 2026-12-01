@@ -30,6 +30,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.IntHashSet;
@@ -156,11 +157,14 @@ public final class CSRCountUtils {
     if (label == null)
       return null;
     final IntHashSet buckets = new IntHashSet();
+    if (!db.getSchema().existsType(label))
+      return buckets;
+    final DocumentType type = db.getSchema().getType(label);
     // A label naming a type that is not a vertex type (an edge type shares the namespace of the node labels) is carried by no node
     // (issue #14076)
-    if (!(db.getSchema().getTypeOrNull(label) instanceof VertexType))
+    if (!(type instanceof VertexType))
       return buckets;
-    for (final var b : db.getSchema().getType(label).getBuckets(true))
+    for (final var b : type.getBuckets(true))
       buckets.add(b.getFileId());
     return buckets;
   }
