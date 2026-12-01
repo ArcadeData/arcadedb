@@ -35,6 +35,8 @@ public class InstanceofCondition extends BooleanExpression {
   public Expression left;
   public Identifier right;
   public String     rightString;
+  /** Whether {@link #left} is {@code $this}: 0 not known yet, 1 yes, 2 no. Worked out once, so a row does not print the operand. */
+  private byte       thisOperand;
 
   public InstanceofCondition() {
   }
@@ -43,16 +45,23 @@ public class InstanceofCondition extends BooleanExpression {
    * Whether the LEFT operand is an instance of the type: a record, or a row holding one, whose type is the type or one of its
    * sub-types (an alias included), on every path. A string is read as a type name, so {@code @type INSTANCEOF 'E'} keeps its
    * meaning. Any other value is not an instance of a type. Both overloads used to test the current record, whatever the left
-   * operand was, and the record path compared the type name exactly (issue #14532).
+   * operand was, and the record path compared the type name exactly (issue #14532). {@code $this} is not a bound variable (it
+   * evaluates to null) but has always meant the current record here, as {@code @this} does, so it keeps that meaning.
    */
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    return isInstance(left != null ? left.execute(currentRecord, context) : currentRecord, context);
+    return isInstance(left == null || isThisOperand() ? currentRecord : left.execute(currentRecord, context), context);
   }
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
-    return isInstance(left != null ? left.execute(currentRecord, context) : currentRecord, context);
+    return isInstance(left == null || isThisOperand() ? currentRecord : left.execute(currentRecord, context), context);
+  }
+
+  private boolean isThisOperand() {
+    if (thisOperand == 0)
+      thisOperand = (byte) ("$this".equalsIgnoreCase(left.toString().trim()) ? 1 : 2);
+    return thisOperand == 1;
   }
 
   private boolean isInstance(final Object value, final CommandContext context) {

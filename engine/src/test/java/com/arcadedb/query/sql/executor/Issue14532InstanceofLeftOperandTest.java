@@ -53,6 +53,9 @@ class Issue14532InstanceofLeftOperandTest extends TestHelper {
     assertThat(ids("SELECT id FROM V WHERE @this INSTANCEOF 'V' ORDER BY id")).containsExactly(1, 2);
     assertThat(ids("SELECT id FROM V WHERE @this INSTANCEOF 'W'")).containsExactly(2);
     assertThat(ids("SELECT id FROM V WHERE @type INSTANCEOF 'V' ORDER BY id")).containsExactly(1, 2);
+    // $this is not a bound variable, but it has always meant the current record here (PolymorphicTest)
+    assertThat(ids("SELECT id FROM V WHERE $this INSTANCEOF 'V' ORDER BY id")).containsExactly(1, 2);
+    assertThat(ids("SELECT id FROM V WHERE $this INSTANCEOF W")).containsExactly(2);
   }
 
   @Test
