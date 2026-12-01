@@ -56,6 +56,7 @@ import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.MutableEdge;
@@ -1369,9 +1370,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (outStr == null || inStr == null)
           throw new IllegalArgumentException("Edge requires 'out' and 'in' RIDs");
 
-        final var outEl = db.lookupByRID(new RID(outStr), false);
-        final var inEl = db.lookupByRID(new RID(inStr), false);
-        final Vertex outV = outEl.asVertex(false);
+        // Both endpoints are read before the edge is created: the engine saves the edge record first and wires it after, so
+        // an endpoint that is no vertex raised a ClassCastException (INTERNAL) from inside the wiring
+        final Vertex outV = requireEndpointVertex(db, outStr);
+        final Vertex inV = requireEndpointVertex(db, inStr);
 
         // The properties are set on the edge BEFORE it is saved, so they are part of the create: a listener's veto and a unique index
         // that refuses one of them refuse the whole edge, and nothing is left wired in an externally managed transaction (issue #10085)
@@ -1380,7 +1382,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (!"out".equals(k) && !"in".equals(k))
             edge.set(k, toJavaForProperty(db, edge, dt, k, val));
         });
-        final MutableEdge e = ((DatabaseInternal) db).getGraphEngine().newEdgeInitializedReportingVeto(outV, cls, inEl, setProperties);
+        final MutableEdge e = ((DatabaseInternal) db).getGraphEngine().newEdgeInitializedReportingVeto(outV, cls, inV, setProperties);
         if (e == null)
           throw vetoed(cls, outStr, inStr);
 
@@ -1406,6 +1408,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       }
       throw e;
     }
+  }
+
+  /**
+   * The vertex an edge is created from or to, read before anything of the edge is stored. A record that does not exist is refused as
+   * SQL {@code CREATE EDGE} refuses it (NOT_FOUND), and one that is no vertex as a {@link TypeMismatchException} (INVALID_ARGUMENT).
+   * Left to the engine, an endpoint was refused only after the edge record was saved: a ClassCastException (INTERNAL) for a document,
+   * and, for a row of a load that goes on after a failed row, an edge stored and half wired under a row reported as failed.
+   */
+  private static Vertex requireEndpointVertex(final Database db, final String rid) {
+    final Record record = db.lookupByRID(new RID(rid), true);
+    if (record instanceof Vertex vertex)
+      return vertex;
+    throw new TypeMismatchException(
+        "Invalid vertex for edge creation: the " + (record instanceof Edge ? "edge " : "document ") + rid + " is not a vertex");
   }
 
   /** The refusal of a write that has to answer a record, which a listener's veto leaves without one (issue #10085). */
@@ -5424,13 +5440,32 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               c.errors.add(InsertError.newBuilder().setRowIndex(c.received - 1).setCode("MISSING_ENDPOINTS")
                   .setMessage("Edge requires 'out' and 'in'").build());
             } else {
-              final var outV = ctx.db.lookupByRID(new RID(outRid), false).asVertex(false);
+              // Both endpoints are read before the edge is created, as SQL CREATE EDGE does: the engine saves the edge record first
+              // and wires it after, so an endpoint refused only then left a stored edge behind a row reported as failed
+              final Vertex outV = requireEndpointVertex(ctx.db, outRid);
+              requireEndpointVertex(ctx.db, inRid);
 
-              // Create edge from the OUT vertex. The `in` RID is stored in the edge record; use DatabaseRID so edge.getIn() resolves across threads.
-              // The properties go INTO the creation, so one a unique index refuses refuses the create and a listener's veto is the answer
-              // to the whole edge: created and then updated, a refusal arrived at the update with the edge already wired (issue #10085)
-              c.inserted(((DatabaseInternal) ctx.db).getGraphEngine()
-                  .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null);
+              // Under NONE nothing begins a transaction for the row: the edge is saved and then wired, which needs one, so the
+              // record stayed stored, wired to neither vertex, under a row reported as failed. A row with no transaction around it is
+              // its own
+              final boolean ownTransaction = !ctx.db.isTransactionActive();
+              if (ownTransaction)
+                ctx.db.begin();
+              try {
+                // Create edge from the OUT vertex. The `in` RID is stored in the edge record; use DatabaseRID so edge.getIn() resolves across threads.
+                // The properties go INTO the creation, so one a unique index refuses refuses the create and a listener's veto is the answer
+                // to the whole edge: created and then updated, a refusal arrived at the update with the edge already wired (issue #10085)
+                final boolean created = ((DatabaseInternal) ctx.db).getGraphEngine()
+                    .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null;
+                if (ownTransaction)
+                  ctx.db.commit();
+                // Counted after the row's own commit: a unique index refuses a duplicate there, and a row counted before it was
+                // reported as inserted and as failed (or ignored) at once
+                c.inserted(created);
+              } finally {
+                if (ownTransaction && ctx.db.isTransactionActive())
+                  ctx.db.rollback();
+              }
             }
           }
         } else {
