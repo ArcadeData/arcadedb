@@ -32,10 +32,21 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class RoundBeyondLongRangeIssue11627Test extends TestHelper {
 
+  /**
+   * The rounding saturates at the long range, the way the reference implementation saturates (issue #14085): a double
+   * beyond the long range rounds to {@link Long#MAX_VALUE}, read as a double.
+   */
   @Test
-  void aDoubleBeyondTheLongRangeRoundsToItself() {
-    for (final double value : new double[] { 1.0e19, -1.0e19, 9.3e18, Double.MAX_VALUE, -Double.MAX_VALUE, 0x1p63, 0x1p52 + 1 })
-      assertThat(round(value)).as("round(%s)", value).isEqualTo(value);
+  void aDoubleBeyondTheLongRangeSaturatesAtIt() {
+    final double saturated = (double) Math.round((double) Long.MAX_VALUE);
+    assertThat(round(1.0e19)).isEqualTo(saturated);
+    assertThat(round(-1.0e19)).isEqualTo(-saturated);
+    assertThat(round(9.3e18)).isEqualTo(saturated);
+    assertThat(round(Double.MAX_VALUE)).isEqualTo(saturated);
+    assertThat(round(-Double.MAX_VALUE)).isEqualTo(-saturated);
+    assertThat(round(0x1p63)).isEqualTo(saturated);
+    // a double that is a whole number but still fits a long is answered as it is
+    assertThat(round(0x1p52 + 1)).isEqualTo(0x1p52 + 1);
     // below 2^52 a double may have a fraction, which rounds half up as before
     assertThat(round(0x1p51 + 0.5)).isEqualTo(0x1p51 + 1);
     assertThat(round(2.5)).isEqualTo(3.0);
