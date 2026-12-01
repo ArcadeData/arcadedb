@@ -19,12 +19,14 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Record;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,6 +59,17 @@ class SchemaStatementRefusedByCompactionTest extends TestHelper {
     });
   }
 
+  /** The records of the type itself, counted by reading them: countType() answers from the bucket counters when they are known. */
+  private long scanCount(final String typeName) {
+    long count = 0;
+    final Iterator<Record> records = database.iterateType(typeName, false);
+    while (records.hasNext()) {
+      records.next();
+      ++count;
+    }
+    return count;
+  }
+
   /** The hierarchy, the indexes with the buckets they cover and the record count of every type, as a list of lines. */
   private List<String> shape() {
     final List<String> lines = new ArrayList<>();
@@ -70,7 +83,7 @@ class SchemaStatementRefusedByCompactionTest extends TestHelper {
         buckets.add(bucket.getName());
       buckets.sort(null);
       lines.add("type " + type.getName() + " supers=" + superTypes + " buckets=" + buckets + " records="
-          + database.countType(type.getName(), false));
+          + scanCount(type.getName()));
       for (final TypeIndex index : type.getAllIndexes(false))
         lines.add("  index " + index.getName() + " subIndexes=" + index.getIndexesOnBuckets().length);
     }
@@ -166,7 +179,7 @@ class SchemaStatementRefusedByCompactionTest extends TestHelper {
     database.command("sql", "TRUNCATE TYPE Mid UNSAFE");
     final List<String> after = shape();
     assertThat(after).contains("  index Mid[c] subIndexes=" + subIndexCount("Mid[c]"), "  index Mid[d] subIndexes=" + subIndexCount("Mid[d]"));
-    assertThat(database.countType("Mid", false)).isZero();
+    assertThat(scanCount("Mid")).isZero();
   }
 
   @Test
