@@ -24,40 +24,40 @@ import com.arcadedb.database.RID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * A reader that read an image of a page from the file, and is overtaken by a commit of a newer version that is flushed and evicted from the
  * read cache before the reader offers its image, must not put the older image in the cache: the cache answers the version probe of the next
- * commit, and a transaction built on the older image would pass the check and overwrite the committed version.
+ * commit, and a transaction built on the older image would pass the check and overwrite the committed version (#14184).
  */
 class PageManagerStaleLoadedImageTest extends TestHelper {
+  private static final long WAIT_S = 30;
 
   @AfterEach
-  void clearHook() {
+  void clearHooks() {
     PageManager.TEST_LOADED_IMAGE_HOOK = null;
+    PageManager.publishPagesHookForTesting = null;
   }
 
+  /** Window 2: the newer version is committed, flushed and evicted while the reader sits between its file read and its cache put. */
   @Test
-  void anImageReadBeforeACommitIsNotCachedOverTheCommittedVersion() {
-    database.transaction(() -> database.getSchema().createDocumentType("StaleImage"));
-    final RID[] rid = new RID[1];
-    database.transaction(() -> rid[0] = database.newDocument("StaleImage").set("v", 1).save().getIdentity());
-
-    final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(rid[0].getBucketId());
+  void anImageReadBeforeACommitIsNotCachedOverTheCommittedVersion() throws Exception {
+    final RID rid = createRecord();
     final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
-    final PageId pageId = new PageId(database, bucket.getFileId(), 0);
-    final int pageSize = bucket.getPageSize();
+    final PageId pageId = pageIdOf(rid);
+    final int pageSize = pageSizeOf(rid);
 
     pageManager.waitAllPagesOfDatabaseAreFlushed(database);
-    final int versionBefore;
-    try {
-      versionBefore = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
-    } catch (final java.io.IOException e) {
-      throw new IllegalStateException(e);
-    }
+    final int versionBefore = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
     pageManager.removePageFromCache(pageId);
 
     final Thread reader = Thread.currentThread();
@@ -67,29 +67,110 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
         return;
       // The reader holds the image of the file. Another transaction commits a newer version, which is flushed and evicted from the cache
       // before the reader offers its image
-      final Thread writer = new Thread(() -> database.transaction(() -> database.lookupByRID(rid[0], true).asDocument().modify().set("v", 2).save()));
+      final Thread writer = new Thread(() -> database.transaction(() -> database.lookupByRID(rid, true).asDocument().modify().set("v", 2).save()));
       writer.start();
       try {
-        writer.join();
+        writer.join(TimeUnit.SECONDS.toMillis(WAIT_S));
       } catch (final InterruptedException e) {
         Thread.currentThread().interrupt();
         throw new IllegalStateException(e);
       }
+      assertThat(writer.isAlive()).as("the writer committed").isFalse();
       pageManager.waitAllPagesOfDatabaseAreFlushed(database);
       pageManager.removePageFromCache(pageId);
     };
 
+    final int firstVersion = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+    assertThat(fired.get()).isTrue();
+    PageManager.TEST_LOADED_IMAGE_HOOK = null;
+
+    final int committedVersion = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+    assertThat(firstVersion).as("the reader must not answer with the older image it held").isGreaterThan(versionBefore);
+    assertThat(committedVersion).as("the version probe must see the committed version, not the older image the reader held")
+        .isGreaterThan(versionBefore);
+    assertThat(database.lookupByRID(rid, true).asDocument().getInteger("v")).isEqualTo(2);
+  }
+
+  /**
+   * Window 1: an asynchronous commit has put its new version in the read cache and not yet handed it to the flush queue when the cache
+   * evicts it. A reader loading the page then reads the file's older image, and must not cache it, nor answer the version probe with it
+   * once the commit ended.
+   */
+  @Test
+  void anImageReadWhileACommitIsBetweenItsCachePutAndItsEnqueueIsNotCached() throws Exception {
+    final RID rid = createRecord();
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final PageId pageId = pageIdOf(rid);
+    final int pageSize = pageSizeOf(rid);
+
+    pageManager.waitAllPagesOfDatabaseAreFlushed(database);
+    final int versionBefore = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+
+    final ExecutorService executor = Executors.newFixedThreadPool(2);
     try {
-      final int firstVersion = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
-      assertThat(fired.get()).isTrue();
+      final AtomicReference<Thread> writer = new AtomicReference<>();
+      final AtomicReference<Future<Integer>> readerResult = new AtomicReference<>();
+      final CountDownLatch readerLoaded = new CountDownLatch(1);
+      final Thread[] readerThread = new Thread[1];
+      PageManager.TEST_LOADED_IMAGE_HOOK = id -> {
+        if (Thread.currentThread() == readerThread[0] && id.equals(pageId))
+          readerLoaded.countDown();
+      };
+      PageManager.publishPagesHookForTesting = () -> {
+        if (Thread.currentThread() != writer.get() || readerResult.get() != null)
+          return;
+        // the commit's version is in the read cache, not yet in the flush queue: the cache evicts it, and a reader loads the page
+        final CachedPage published = pageManager.readCache.get(pageId);
+        assertThat(published).as("the commit's version is in the read cache").isNotNull();
+        assertThat(published.getVersion()).isGreaterThan(versionBefore);
+        assertThat(pageManager.getPendingVersionOfPage(pageId)).as("and not yet in the flush queue").isEqualTo(-1L);
+        pageManager.removePageFromCache(pageId);
+        readerResult.set(executor.submit(() -> {
+          readerThread[0] = Thread.currentThread();
+          return pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+        }));
+        try {
+          assertThat(readerLoaded.await(WAIT_S, TimeUnit.SECONDS)).as("the reader read the file's image").isTrue();
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(e);
+        }
+      };
+
+      executor.submit(() -> {
+        writer.set(Thread.currentThread());
+        database.transaction(() -> database.lookupByRID(rid, true).asDocument().modify().set("v", 2).save());
+      }).get(WAIT_S, TimeUnit.SECONDS);
+      PageManager.publishPagesHookForTesting = null;
+
+      assertThat(readerResult.get()).as("the commit ran the hook").isNotNull();
+      readerResult.get().get(WAIT_S, TimeUnit.SECONDS);
       PageManager.TEST_LOADED_IMAGE_HOOK = null;
 
-      final int committedVersion = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
-      assertThat(firstVersion).as("the reader must not answer with the older image it held").isGreaterThan(versionBefore);
-      assertThat(committedVersion).as("the version probe must see the committed version, not the older image the reader held").isGreaterThan(versionBefore);
-      assertThat(database.lookupByRID(rid[0], true).asDocument().getInteger("v")).isEqualTo(2);
-    } catch (final java.io.IOException e) {
-      throw new IllegalStateException(e);
+      final CachedPage cached = pageManager.readCache.get(pageId);
+      if (cached != null)
+        assertThat(cached.getVersion()).as("the read cache must not hold the older file image").isGreaterThan(versionBefore);
+      assertThat(pageManager.getMostRecentVersionOfPage(pageId, pageSize)).as("the version probe must see the committed version")
+          .isGreaterThan(versionBefore);
+      assertThat(database.lookupByRID(rid, true).asDocument().getInteger("v")).isEqualTo(2);
+    } finally {
+      executor.shutdownNow();
     }
+  }
+
+  private RID createRecord() {
+    database.transaction(() -> database.getSchema().createDocumentType("StaleImage"));
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("StaleImage").set("v", 1).save().getIdentity());
+    return rid[0];
+  }
+
+  private PageId pageIdOf(final RID rid) {
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(rid.getBucketId());
+    return new PageId(database, bucket.getFileId(), 0);
+  }
+
+  private int pageSizeOf(final RID rid) {
+    return ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getPageSize();
   }
 }

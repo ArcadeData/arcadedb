@@ -2244,6 +2244,18 @@ public class PageManager extends LockContext {
     if (thread == null)
       return;
 
+    // A publication too (#14184): from the detach until flushPage reaches the file the newest copy is neither in the flush queue nor
+    // in the file, and once the read cache dropped it a reader would load the file's older image and cache it
+    final int stripe = beginVersionPublication(pageId);
+    try {
+      materializeDetachedPendingCopies(database, pageId, thread);
+    } finally {
+      endVersionPublication(stripe);
+    }
+  }
+
+  private void materializeDetachedPendingCopies(final Database database, final PageId pageId, final PageManagerFlushThread thread)
+      throws IOException, InterruptedException {
     final List<MutablePage> pending = thread.detachPendingPages(database, pageId);
     if (pending.isEmpty())
       return;
@@ -3046,9 +3058,39 @@ public class PageManager extends LockContext {
       if (quiet && putLoadedPageInReadCache(page, stripe, finishedBefore))
         return page;
 
-      // Served to this caller, not cached: caching it could poison the cache with a superseded version
-      if (attempt >= LOAD_ATTEMPTS)
+      if (attempt >= LOAD_ATTEMPTS) {
+        // Served to this caller, not cached: caching it could poison the cache with a superseded version. The image must still be
+        // one no publication in flight had superseded when it was read, because getMostRecentVersionOfPage answers the version
+        // check of a commit with it: an image read while a commit of this page was between its cache put and its flush enqueue
+        // (and evicted in between) is the older file copy. So the last read is made after a quiet look, which waits for the
+        // publications in flight on the stripe to end. They are short (a cache put and an enqueue, or a page write) and always
+        // closed in a finally, the deadline is only a guard against a leaked one
+        if (quiet)
+          return page;
+        return loadAfterQuietLook(pageId, size, createIfNotExists, stripe, page);
+      }
+      Thread.yield();
+    }
+  }
+
+  /**
+   * The last resort of {@link #loadPage}: waits for a look at the stripe with no publication in flight, then reads the image. That image
+   * is the newest committed one at the moment of the look; it is cached if the stripe stays quiet until the put. {@code fallback} is
+   * answered only if the stripe was still busy at the deadline.
+   */
+  private CachedPage loadAfterQuietLook(final PageId pageId, final int size, final boolean createIfNotExists, final int stripe,
+      final CachedPage fallback) throws IOException {
+    final long deadline = System.nanoTime() + QUIET_STRIPE_WAIT_NANOS;
+    while (true) {
+      final int finishedBefore = publicationsFinished.get(stripe);
+      if (publicationsStarted.get(stripe) == finishedBefore) {
+        final CachedPage page = readPageImage(pageId, size, createIfNotExists, true);
+        if (page != null)
+          putLoadedPageInReadCache(page, stripe, finishedBefore);
         return page;
+      }
+      if (System.nanoTime() - deadline > 0)
+        return fallback;
       Thread.yield();
     }
   }
@@ -3254,9 +3296,33 @@ public class PageManager extends LockContext {
   // committed version.
   private static final int PUBLICATION_STRIPES = 4096;
   private static final int LOAD_ATTEMPTS       = 4;
+  private static final long QUIET_STRIPE_WAIT_NANOS = 1_000_000_000L;
 
   private final AtomicIntegerArray publicationsStarted  = new AtomicIntegerArray(PUBLICATION_STRIPES);
   private final AtomicIntegerArray publicationsFinished = new AtomicIntegerArray(PUBLICATION_STRIPES);
+
+  /** The image a loading thread offers to the read cache, see {@link #putLoadedPageInReadCache}. One per thread, reused. */
+  private static final class LoadedImageOffer {
+    CachedPage page;
+    int        stripe;
+    int        finishedBefore;
+    boolean    accepted;
+  }
+
+  private static final ThreadLocal<LoadedImageOffer> LOADED_IMAGE_OFFER = ThreadLocal.withInitial(LoadedImageOffer::new);
+
+  // Runs inside readCache.compute, bin-locked on the key: refuses the offer when a publication of its stripe started since the look
+  private final BiFunction<PageId, CachedPage, CachedPage> offerLoadedImage = (id, prev) -> {
+    final LoadedImageOffer offer = LOADED_IMAGE_OFFER.get();
+    if (publicationsStarted.get(offer.stripe) != offer.finishedBefore)
+      return prev;
+    offer.accepted = true;
+    if (prev == null) {
+      PUT_RAM_DELTA.get()[0] = offer.page.getPhysicalSize();
+      return offer.page;
+    }
+    return VERSION_MONOTONIC_MERGE.apply(prev, offer.page);
+  };
 
   /** Test-only: called once per loadPage attempt, after the image was read and before it is offered to the read cache. */
   static volatile Consumer<PageId> TEST_LOADED_IMAGE_HOOK = null;
@@ -3337,18 +3403,21 @@ public class PageManager extends LockContext {
 
     final long[] ramDelta = PUT_RAM_DELTA.get();
     ramDelta[0] = 0;
-    final boolean[] accepted = new boolean[1];
-    readCache.compute(page.getPageId(), (id, prev) -> {
-      if (publicationsStarted.get(stripe) != finishedBefore)
-        return prev;
-      accepted[0] = true;
-      if (prev == null) {
-        ramDelta[0] = page.getPhysicalSize();
-        return page;
-      }
-      return VERSION_MONOTONIC_MERGE.apply(prev, page);
-    });
-    if (!accepted[0])
+    // The offer travels in a per-thread slot read by a function built once per page manager, so a cache-miss load (every page of
+    // a bulk scan) allocates neither a capturing lambda nor a holder per call, as putPageInReadCache does not
+    final LoadedImageOffer offer = LOADED_IMAGE_OFFER.get();
+    offer.page = page;
+    offer.stripe = stripe;
+    offer.finishedBefore = finishedBefore;
+    offer.accepted = false;
+    final boolean accepted;
+    try {
+      readCache.compute(page.getPageId(), offerLoadedImage);
+    } finally {
+      accepted = offer.accepted;
+      offer.page = null;
+    }
+    if (!accepted)
       return false;
     if (ramDelta[0] != 0)
       totalReadCacheRAM.addAndGet(ramDelta[0]);
