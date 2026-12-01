@@ -214,6 +214,13 @@ public class CypherExecutionPlanner {
         return false;
     }
 
+    // A predicate that names a variable only a LATER MATCH clause binds reads, there, a name of its own: a subquery body or a pattern
+    // comprehension declares its variables for itself. The optimizer joins the patterns of the MATCH clauses and pushes each conjunct
+    // to the scan of the variables it names, so it would read that name as the later clause's variable and decide the predicate on
+    // the wrong rows; the ordered evaluator decides it on the row as it is at its own clause (issue #14180)
+    if (readsNameBoundByLaterMatch(statement.getMatchClauses()))
+      return false;
+
     // For Phase 4: Start with simple queries only
     // Disable optimizer for queries with features not yet fully integrated:
     // - OPTIONAL MATCH (needs special handling)
@@ -230,13 +237,6 @@ public class CypherExecutionPlanner {
           for (final NodePattern node : path.getNodes())
             if (node.getVariable() != null && node.hasLabels())
               labeledVariables.add(node.getVariable());
-
-    // A predicate that names a variable only a LATER MATCH clause binds reads, there, a name of its own: a subquery body or a pattern
-    // comprehension declares its variables for itself. The optimizer joins the patterns of the MATCH clauses and pushes each conjunct
-    // to the scan of the variables it names, so it would read that name as the later clause's variable and decide the predicate on
-    // the wrong rows; the ordered evaluator decides it on the row as it is at its own clause (issue #14180)
-    if (readsNameBoundByLaterMatch(statement.getMatchClauses()))
-      return false;
 
     // Check for OPTIONAL MATCH, unlabeled nodes, and disconnected patterns
     for (final MatchClause match : statement.getMatchClauses()) {
