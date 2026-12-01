@@ -42,7 +42,8 @@ class CypherJuxtaposedNodePatternsIssue14037Test extends TestHelper {
     for (final String statement : new String[] { "MATCH (a:JXA) (b:JXB) RETURN count(*) AS c", "MATCH (a:JXA)(b:JXB) RETURN a.a AS x, b.b AS y",
         "MATCH p = (a:JXA) (b:JXB) RETURN count(p) AS c", "OPTIONAL MATCH (a:JXA) (b:JXB) RETURN count(*) AS c", "CREATE (a:JXE {a: 5}) (b:JXF {a: 6})",
         "MERGE (a:JXG {a: 1}) (b:JXH {a: 2}) RETURN count(*) AS c", "MATCH (a:JXA)-[:JXR]->(b:JXB) (c:JXC) RETURN count(*) AS c",
-        "MATCH (a:JXA) (b:JXB)-[:JXR]->(c) RETURN count(*) AS c", "MATCH (a:JXA) (b:JXB) (c:JXC) RETURN count(*) AS c" })
+        "MATCH (a:JXA) (b:JXB)-[:JXR]->(c) RETURN count(*) AS c", "MATCH (a:JXA) (b:JXB) (c:JXC) RETURN count(*) AS c",
+        "MATCH p = shortestPath((a:JXA)-[:JXR]->(b:JXB) (c)) RETURN count(p) AS c", "MATCH p = allShortestPaths((a:JXA)-[:JXR]->(b:JXB) (c)) RETURN count(p) AS c" })
       assertThatThrownBy(() -> run(statement)).as(statement).hasMessageContaining("Juxtaposition");
     assertThat(run("MATCH (n) WHERE n:JXE OR n:JXF OR n:JXG OR n:JXH RETURN count(n) AS c")).isEqualTo(0L);
   }
