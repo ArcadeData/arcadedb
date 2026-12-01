@@ -86,7 +86,7 @@ class DanglingClauseKeywordAliasIssue13439Test extends TestHelper {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "WHERE", "where", "Where", "LIMIT", "SKIP", "OFFSET", "WHILE", "RETURNING", "AS", "ORDER", "order", "GROUP" })
+  @ValueSource(strings = { "WHERE", "where", "Where", "LIMIT", "SKIP", "OFFSET", "FETCH", "fetch", "WHILE", "RETURNING", "AS", "ORDER", "order", "GROUP" })
   void danglingKeywordAfterTheTargetOfADeleteIsRefused(final String keyword) {
     assertRefused("DELETE FROM " + DOC + " " + keyword, keyword);
     assertRefused("DELETE FROM " + DOC + " " + keyword + ";", keyword);
@@ -105,7 +105,7 @@ class DanglingClauseKeywordAliasIssue13439Test extends TestHelper {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "WHERE", "LIMIT", "SKIP", "OFFSET", "WHILE", "RETURNING", "AS", "ORDER", "GROUP" })
+  @ValueSource(strings = { "WHERE", "LIMIT", "SKIP", "OFFSET", "FETCH", "WHILE", "RETURNING", "AS", "ORDER", "GROUP" })
   void danglingKeywordAfterTheTargetOfAReadIsRefused(final String keyword) {
     assertRefused("SELECT FROM " + DOC + " " + keyword, keyword);
     assertRefused("SELECT FROM (SELECT FROM " + DOC + ") " + keyword, keyword);
@@ -116,10 +116,58 @@ class DanglingClauseKeywordAliasIssue13439Test extends TestHelper {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "WHERE", "LIMIT", "SKIP", "OFFSET", "WHILE", "RETURNING", "AS", "ORDER", "GROUP" })
+  @ValueSource(strings = { "WHERE", "LIMIT", "SKIP", "OFFSET", "FETCH", "WHILE", "RETURNING", "AS", "ORDER", "GROUP" })
   void danglingKeywordAfterAReturnProjectionOfAnUpdateIsRefused(final String keyword) {
     // UPDATE ... RETURN AFTER age WHERE read WHERE as the alias of the projection and updated every record
     assertRefused("UPDATE " + DOC + " SET age = 1 RETURN AFTER age " + keyword, keyword);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "WHERE", "where", "LIMIT", "SKIP", "OFFSET", "FETCH", "WHILE", "RETURNING", "AS", "ORDER", "GROUP" })
+  void danglingKeywordAsTheWholeReturnProjectionOfAnUpdateIsRefused(final String keyword) {
+    // RETURN AFTER takes an optional projection, so with nothing in between the dangling keyword was not even an alias: it was
+    // read as the property to return, and the UPDATE ran on every record
+    for (final String mode : new String[] { "AFTER", "BEFORE", "COUNT" }) {
+      final String sql = "UPDATE " + DOC + " SET age = 1 RETURN " + mode + " " + keyword;
+      assertThatThrownBy(() -> database.transaction(() -> database.command("sql", sql).close()))
+          .as(sql)
+          .isInstanceOf(CommandSQLParsingException.class)
+          .hasMessageContaining("'" + keyword + "'")
+          .hasMessageContaining("backticks");
+      assertNothingChanged();
+    }
+    assertThatThrownBy(() -> parse("UPDATE " + DOC + " SET age = 1 RETURN AFTER age, " + keyword))
+        .isInstanceOf(CommandSQLParsingException.class)
+        .hasMessageContaining("'" + keyword + "'");
+  }
+
+  @Test
+  void keywordNamedPropertyIsStillReturnedByAnUpdateWhenQuotedOrPartOfAnExpression() {
+    database.transaction(() -> database.command("sql", "UPDATE " + DOC + " SET `where` = age"));
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("sql", "UPDATE " + DOC + " SET age = age RETURN AFTER `where` WHERE age = 20")) {
+        assertThat(rs.next().<Integer>getProperty("where")).isEqualTo(20);
+        assertThat(rs.hasNext()).isFalse();
+      }
+      try (final ResultSet rs = database.command("sql", "UPDATE " + DOC + " SET age = age RETURN AFTER where + 1 AS w WHERE age = 20")) {
+        assertThat(rs.next().<Integer>getProperty("w")).isEqualTo(21);
+        assertThat(rs.hasNext()).isFalse();
+      }
+    });
+    assertNothingChanged();
+  }
+
+  @Test
+  void fetchFirstIsStillTheLimitClause() {
+    // FETCH FIRST n ROWS ONLY is a spelling of LIMIT (issue #13772): only a FETCH with nothing valid after it is refused
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + DOC + " FETCH FIRST 2 ROWS ONLY")) {
+      assertThat(rs.stream().count()).isEqualTo(2);
+    }
+    try (final ResultSet rs = database.query("sql", "SELECT FROM " + DOC + " d WHERE d.age > 10 FETCH FIRST ROW ONLY")) {
+      assertThat(rs.stream().count()).isEqualTo(1);
+    }
+    database.transaction(() -> database.command("sql", "DELETE FROM " + DOC + " FETCH FIRST 1 ROW ONLY"));
+    assertThat(count(DOC)).isEqualTo(2);
   }
 
   @Test
@@ -130,7 +178,7 @@ class DanglingClauseKeywordAliasIssue13439Test extends TestHelper {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "where", "limit", "skip", "offset", "while", "returning", "as", "order", "group" })
+  @ValueSource(strings = { "where", "limit", "skip", "offset", "fetch", "while", "returning", "as", "order", "group" })
   void keywordIsStillAnAliasWithAsOrBackticks(final String keyword) {
     for (final String alias : new String[] { "AS " + keyword, "`" + keyword + "`", "AS `" + keyword + "`" }) {
       final SelectStatement select = (SelectStatement) parse("SELECT FROM " + DOC + " " + alias + " WHERE age = 20");
@@ -150,7 +198,7 @@ class DanglingClauseKeywordAliasIssue13439Test extends TestHelper {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = { "where", "limit", "skip", "offset", "while", "returning", "as" })
+  @ValueSource(strings = { "where", "limit", "skip", "offset", "fetch", "while", "returning", "as" })
   void keywordIsStillAPropertyName(final String keyword) {
     database.transaction(() -> database.command("sql", "UPDATE " + DOC + " SET " + keyword + " = age"));
     try (final ResultSet rs = database.query("sql",

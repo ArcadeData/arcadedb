@@ -2198,7 +2198,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
    * Builds the alias of an {@code AS? identifier} position (a FROM target, a projection item, an UNWIND item), refusing a
    * clause keyword written without {@code AS} (issue #13439).
    * <p>
-   * The {@code identifier} rule accepts WHERE, LIMIT, SKIP, OFFSET, WHILE, RETURNING and AS as names, and a lone ORDER or GROUP
+   * The {@code identifier} rule accepts WHERE, LIMIT, SKIP, OFFSET, FETCH, WHILE, RETURNING and AS as names, and a lone ORDER or GROUP
    * is a plain identifier because only "ORDER BY" and "GROUP BY" are tokens. So a clause that lost its body was read as the
    * alias of what precedes it and the statement ran without the clause: {@code DELETE FROM person WHERE} deleted every record,
    * {@code DELETE FROM person WHERE LIMIT 1} an arbitrary one, {@code UPDATE person SET a = 1 RETURN AFTER a WHERE} updated
@@ -2214,9 +2214,28 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     return (Identifier) visit(alias);
   }
 
+  /**
+   * Refuses a RETURN BEFORE|AFTER|COUNT projection item that is nothing but a clause keyword (issue #13439). That projection is
+   * optional and the clauses come right after it, so in {@code UPDATE person SET a = 1 RETURN AFTER WHERE} the dangling WHERE is
+   * not an alias: it is read as the property to return, and the UPDATE runs on every record. Quoted with backticks, or as part
+   * of a longer expression, the word is a property as before.
+   */
+  private static void refuseBareClauseKeywordAsReturnItem(final SQLParser.ProjectionContext projection) {
+    for (final SQLParser.ProjectionItemContext item : projection.projectionItem())
+      if (item.getStart() == item.getStop() && isBareClauseKeyword(item.getStart()))
+        throw new CommandSQLParsingException(
+            "Syntax error: '" + item.getText() + "' is a clause keyword and nothing valid follows it, so it would be read as the property to return and the clause ignored. "
+                + "Complete the clause, or to return a property with that name quote it with backticks");
+  }
+
+  /**
+   * The words that start a clause after a FROM target or a projection and that the {@code identifier} rule accepts as a name too.
+   * Every such clause start of the grammar belongs here: FETCH is the LIMIT spelling of issue #13772.
+   */
   private static boolean isBareClauseKeyword(final Token token) {
     return switch (token.getType()) {
-      case SQLParser.WHERE, SQLParser.LIMIT, SQLParser.SKIP_KW, SQLParser.OFFSET, SQLParser.WHILE, SQLParser.RETURNING, SQLParser.AS -> true;
+      case SQLParser.WHERE, SQLParser.LIMIT, SQLParser.SKIP_KW, SQLParser.OFFSET, SQLParser.FETCH, SQLParser.WHILE, SQLParser.RETURNING,
+           SQLParser.AS -> true;
       // ORDER and GROUP are keywords only together with BY (ORDER_BY, GROUP_BY): alone they are plain identifiers. A quoted
       // one is a QUOTED_IDENTIFIER and never gets here
       case SQLParser.IDENTIFIER -> "ORDER".equalsIgnoreCase(token.getText()) || "GROUP".equalsIgnoreCase(token.getText());
@@ -5495,6 +5514,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       stmt.returnAfter = updateCtx.AFTER() != null;
       stmt.returnCount = updateCtx.COUNT() != null;
       if (updateCtx.projection() != null) {
+        refuseBareClauseKeywordAsReturnItem(updateCtx.projection());
         stmt.returnProjection = (Projection) visit(updateCtx.projection());
       }
     }
