@@ -7771,7 +7771,7 @@ public class SelectExecutionPlanner {
   }
 
   /** Whether the keys of the index iterate in an order other than that of the values: case-folded, or the text of undeclared values. */
-  public static boolean keysOrderOtherThanValues(final Index index) {
+  static boolean keysOrderOtherThanValues(final Index index) {
     return holdsFoldedKeys(index) || holdsTextOfNonTextProperty(index);
   }
 
@@ -7781,7 +7781,7 @@ public class SelectExecutionPlanner {
    * neither a range of its keys nor its iteration order is that of the values, so only the scan answers a range or a sort on
    * it. An equality still seeks it.
    */
-  public static boolean holdsTextOfNonTextProperty(final Index index) {
+  static boolean holdsTextOfNonTextProperty(final Index index) {
     final TypeIndex typeIndex = index instanceof TypeIndex t ? t : index instanceof IndexInternal i ? i.getTypeIndex() : null;
     if (typeIndex == null)
       return false;
@@ -7792,7 +7792,12 @@ public class SelectExecutionPlanner {
       return false;
     for (int i = 0; i < keyTypes.length && i < properties.size(); i++)
       if (keyTypes[i] == Type.STRING) {
-        final Property property = type.getPolymorphicPropertyIfExists(Index.basePropertyName(properties.get(i)));
+        final String column = properties.get(i);
+        final String name = Index.basePropertyName(column);
+        // A BY ITEM / BY KEY / BY VALUE column keys the real strings held inside a LIST or MAP, in their own order
+        if (!column.equals(name))
+          continue;
+        final Property property = type.getPolymorphicPropertyIfExists(name);
         if (property == null || property.getType() != Type.STRING)
           return true;
       }
