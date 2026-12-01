@@ -314,6 +314,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   // (no authenticated identity to bind to).
   private static final String ANONYMOUS_PRINCIPAL = "";
 
+  /** The three values of {@code @cat}, immutable and shared by every record that carries one. */
+  private static final GrpcValue CATEGORY_VERTEX   = GrpcValue.newBuilder().setStringValue("v").build();
+  private static final GrpcValue CATEGORY_EDGE     = GrpcValue.newBuilder().setStringValue("e").build();
+  private static final GrpcValue CATEGORY_DOCUMENT = GrpcValue.newBuilder().setStringValue("d").build();
+
   private final long                     txMaxIdleMs;
   private final long                     txMaxAgeMs;
   private final ScheduledExecutorService txReaper;
@@ -5707,25 +5712,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   "null");
         GrpcMap.Builder mb = GrpcMap.newBuilder();
 
-        // meta
-        if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
-          GrpcValue ridVal =
-              GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-                  .setLogicalType("rid").build();
-          // soft limit accounting (precise, using serialized sizes)
-          if (!pc.wouldExceed(GrpcTypeConverter.bytesOf("@rid") + ridVal.getSerializedSize())) {
-            mb.putEntries("@rid", ridVal);
-          } else {
-            pc.truncated = true;
-          }
-        }
-        if (doc.getType() != null) {
-          GrpcValue typeVal = GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build();
-          if (!pc.wouldExceed(GrpcTypeConverter.bytesOf("@type") + typeVal.getSerializedSize())) {
-            mb.putEntries("@type", typeVal);
-          } else {
-            pc.truncated = true;
-          }
+        // meta: the keys the top-level record carries (issue #13545), each one counted by the soft limit and by the budget of
+        // the message
+        if (doc.getIdentity() != null && doc.getIdentity().isValid())
+          putProjectedMeta(mb, pc, budget, Property.RID_PROPERTY, ridValue(doc.getIdentity()));
+        if (doc.getType() != null)
+          putProjectedMeta(mb, pc, budget, Property.TYPE_PROPERTY, GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
+
+        putProjectedMeta(mb, pc, budget, Property.CAT_PROPERTY, categoryOf(doc));
+
+        if (doc instanceof Edge edge) {
+          if (edge.getOut() != null)
+            putProjectedMeta(mb, pc, budget, Property.OUT_PROPERTY, ridValue(edge.getOut()));
+          if (edge.getIn() != null)
+            putProjectedMeta(mb, pc, budget, Property.IN_PROPERTY, ridValue(edge.getIn()));
         }
 
         for (String k : doc.getPropertyNames()) {
@@ -5742,6 +5742,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             pc.truncated = true;
             break;
           }
+          budget.charge(k.length());
           mb.putEntries(k, child);
         }
 
@@ -5875,7 +5876,15 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (excluded == null && res.getPropertyNames().equals(element.getPropertyNames()))
           return toGrpcValue(element, pc, budget);
         // A row with columns of its own besides the record (SELECT *, name AS alias; a Cypher RETURN n row): its columns, with the
-        // record's @rid and @type, as the HTTP serializer sends it
+        // record's @rid, @type, @cat and, for an edge, @out and @in, as the HTTP serializer sends it (issue #13545)
+        if (!isExcluded(excluded, Property.CAT_PROPERTY))
+          mb.putEntries(Property.CAT_PROPERTY, chargedCategoryOf(element, budget));
+        if (element instanceof Edge edge) {
+          if (edge.getOut() != null && !isExcluded(excluded, Property.OUT_PROPERTY))
+            mb.putEntries(Property.OUT_PROPERTY, chargedRidValue(edge.getOut(), budget));
+          if (edge.getIn() != null && !isExcluded(excluded, Property.IN_PROPERTY))
+            mb.putEntries(Property.IN_PROPERTY, chargedRidValue(edge.getIn(), budget));
+        }
         if (element.getIdentity() != null && element.getIdentity().isValid() && !isExcluded(excluded, Property.RID_PROPERTY))
           mb.putEntries(Property.RID_PROPERTY, GrpcValue.newBuilder()
               .setLinkValue(GrpcLink.newBuilder().setRid(element.getIdentity().toString()).build()).setLogicalType("rid").build());
@@ -6773,8 +6782,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // HTTP (issue #6404). Sending it removes the client's need to resolve the type through the remote schema -
       // RemoteGrpcDatabase.lookupByRID() has no result to fall back to when that resolution fails or lags.
       if (!builder.getPropertiesMap().containsKey(Property.CAT_PROPERTY) && !isExcluded(excluded, Property.CAT_PROPERTY))
-        builder.putProperties(Property.CAT_PROPERTY,
-            toGrpcValue(document instanceof Vertex ? "v" : document instanceof Edge ? "e" : "d", null, budget));
+        builder.putProperties(Property.CAT_PROPERTY, chargedCategoryOf(document, budget));
     }
 
     // If this is an Edge and @out/@in are not already in properties, add them
@@ -6875,8 +6883,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // HTTP (issue #6404). Sending it removes the client's need to resolve the type through the remote schema -
       // RemoteGrpcDatabase.lookupByRID() has no result to fall back to when that resolution fails or lags.
       if (!builder.getPropertiesMap().containsKey(Property.CAT_PROPERTY))
-        builder.putProperties(Property.CAT_PROPERTY,
-            toGrpcValue(dbRecord instanceof Vertex ? "v" : dbRecord instanceof Edge ? "e" : "d", null, budget));
+        builder.putProperties(Property.CAT_PROPERTY, chargedCategoryOf(doc, budget));
     }
 
     LogManager.instance().log(this, Level.FINE, "ENC-REC DONE rid=%s type=%s props=%s", builder.getRid(),
@@ -7279,6 +7286,52 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       default:
         return "GrpcValue(KIND_NOT_SET)";
     }
+  }
+
+  private static GrpcValue ridValue(final RID rid) {
+    return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(rid.toString()).build()).setLogicalType("rid")
+        .build();
+  }
+
+  /** A link charged to {@code budget} as a value of the message. */
+  private static GrpcValue chargedRidValue(final RID rid, final GrpcEncodingBudget budget) {
+    budget.chargeValue();
+    return ridValue(rid);
+  }
+
+  /**
+   * The {@code @cat} of a record: its Java shape and, for a record that has none of its own (a detached document), its schema
+   * type. The rule of {@code JsonSerializer}, so the three encodings of a record agree on it. The values are shared: there are
+   * only three, and the MAP encoding asks for one per nested record.
+   */
+  private static GrpcValue categoryOf(final Document document) {
+    if (document instanceof Vertex)
+      return CATEGORY_VERTEX;
+    if (document instanceof Edge)
+      return CATEGORY_EDGE;
+    final DocumentType type = document.getType();
+    return type instanceof VertexType ? CATEGORY_VERTEX : type instanceof EdgeType ? CATEGORY_EDGE : CATEGORY_DOCUMENT;
+  }
+
+  /** Charges {@code budget} what {@link #toGrpcValue(Object, ProjectionConfig, GrpcEncodingBudget)} charges for a text. */
+  private static GrpcValue chargedCategoryOf(final Document document, final GrpcEncodingBudget budget) {
+    budget.chargeValue();
+    return budget.chargeScalar(categoryOf(document));
+  }
+
+  /**
+   * Puts one metadata entry of a record nested in a MAP projection, unless the soft limit of the projection has no room for it.
+   * An entry that goes out is charged to the budget of the message as a property is: its key, and its value.
+   */
+  private static void putProjectedMeta(final GrpcMap.Builder mb, final ProjectionConfig pc, final GrpcEncodingBudget budget,
+      final String key, final GrpcValue value) {
+    if (pc.wouldExceed(GrpcTypeConverter.bytesOf(key) + value.getSerializedSize())) {
+      pc.truncated = true;
+      return;
+    }
+    budget.charge(key.length() + GrpcEncodingBudget.VALUE_COST);
+    budget.chargeScalar(value);
+    mb.putEntries(key, value);
   }
 
   /**
