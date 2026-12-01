@@ -103,6 +103,8 @@ public class OrientDBImporter {
   private              List<Map<String, Object>>  parsedIndexes;
   private final        ConsoleLogger              logger;
   private              String                     databasePath;
+  // WHETHER createDatabase() CREATED THE DATABASE, AS OPPOSED TO THE CALLER HAVING PASSED ONE IN
+  private              boolean                    ownsDatabase = false;
   private              String                     inputFile;
   private              String                     databaseName;
   private              boolean                    createSecurityFiles             = false;
@@ -228,13 +230,18 @@ public class OrientDBImporter {
     try {
       return runImport();
     } catch (final Throwable failure) {
-      // THE DATABASE THIS IMPORTER CREATED (databasePath IS SET) IS HANDED TO THE CALLER ONLY BY A RUN THAT RETURNS: AFTER A FAILURE THE
+      // THE DATABASE THIS IMPORTER CREATED (createDatabase()) IS HANDED TO THE CALLER ONLY BY A RUN THAT RETURNS: AFTER A FAILURE THE
       // CALLER HAS NO REFERENCE TO IT, SO IT STAYED OPEN AND THE SAME PATH COULD NOT BE OPENED AGAIN IN THIS JVM ("Found active
       // instance of database ... already in use"). A DATABASE THE CALLER PASSED IN IS THE CALLER'S TO CLOSE
-      if (databasePath != null && database != null && database.isOpen()) {
+      if (ownsDatabase && database != null && database.isOpen()) {
+        // EACH STEP ON ITS OWN, SO A ROLLBACK THAT FAILS (IT RELOADS THE SCHEMA) STILL LEAVES THE DATABASE CLOSED
         try {
           if (database.isTransactionActive())
             database.rollback();
+        } catch (final Exception rollbackFailure) {
+          failure.addSuppressed(rollbackFailure);
+        }
+        try {
           database.close();
         } catch (final Exception closeFailure) {
           failure.addSuppressed(closeFailure);
@@ -377,6 +384,7 @@ public class OrientDBImporter {
 
       // CREATE THE DATABASE
       database = factory.create();
+      ownsDatabase = true;
     }
     return true;
   }

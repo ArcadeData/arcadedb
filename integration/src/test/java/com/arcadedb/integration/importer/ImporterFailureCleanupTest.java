@@ -73,7 +73,49 @@ class ImporterFailureCleanupTest {
   }
 
   @Test
+  void aNodeOnlyTheVertexPassFailsOnIsCounted() throws Exception {
+    final File file = tempDir.resolve("neo4j-no-id.json").toFile();
+    // no "id": the schema pass does not read it, the vertex pass does and refuses the line
+    Files.writeString(file.toPath(), """
+        {"type":"node","id":"1","labels":["A"],"properties":{}}
+        {"type":"node","labels":["A"],"properties":{}}
+        """, StandardCharsets.UTF_8);
+
+    try (final Database database = new DatabaseFactory(DATABASE).create()) {
+      final Map<String, Object> report = database.command("sql", "IMPORT DATABASE file://" + file.getAbsolutePath()).next().toMap();
+
+      assertThat(report).containsEntry("createdVertices", 1L).containsEntry("errors", 1L);
+    }
+  }
+
+  @Test
+  void aFailedOrientDbImportLeavesTheDatabaseOfTheCallerOpen() throws Exception {
+    final File export = duplicatedKeyExport();
+
+    try (final Database database = new DatabaseFactory(DATABASE).create()) {
+      assertThatThrownBy(() -> database.command("sql", "IMPORT DATABASE file://" + export.getAbsolutePath())).hasStackTraceContaining(
+          "Duplicated key");
+
+      assertThat(database.isOpen()).as("the importer did not create this database, so it is not its to close").isTrue();
+    }
+  }
+
+  @Test
   void aFailedOrientDbImportClosesTheDatabaseItCreated() throws Exception {
+    final File export = duplicatedKeyExport();
+
+    final OrientDBImporter importer = new OrientDBImporter(("-i " + export.getAbsolutePath() + " -d " + ORIENT + " -o").split(" "));
+    assertThatThrownBy(importer::run).hasStackTraceContaining("Duplicated key");
+
+    // before the fix the importer's database was still open here: "Found active instance of database ... already in use"
+    try (final DatabaseFactory factory = new DatabaseFactory(ORIENT)) {
+      final Database database = factory.open();
+      assertThat(database.isOpen()).isTrue();
+      database.close();
+    }
+  }
+
+  private File duplicatedKeyExport() throws Exception {
     final File export = tempDir.resolve("orient.gz").toFile();
     OrientDBExportFixture.write(export, "dupes", """
         {"name":"V","default-cluster-id":5,"cluster-ids":[5],"properties":[]},\
@@ -86,14 +128,6 @@ class ImporterFailureCleanupTest {
         {"@type":"d","@rid":"#10:0","@class":"Person","@version":1,"name":"A"},\
         {"@type":"d","@rid":"#10:1","@class":"Person","@version":1,"name":"A"}""");
 
-    final OrientDBImporter importer = new OrientDBImporter(("-i " + export.getAbsolutePath() + " -d " + ORIENT + " -o").split(" "));
-    assertThatThrownBy(importer::run).hasStackTraceContaining("Duplicated key");
-
-    // before the fix the importer's database was still open here: "Found active instance of database ... already in use"
-    try (final DatabaseFactory factory = new DatabaseFactory(ORIENT)) {
-      final Database database = factory.open();
-      assertThat(database.isOpen()).isTrue();
-      database.close();
-    }
+    return export;
   }
 }
