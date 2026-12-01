@@ -2381,7 +2381,7 @@ public class SelectExecutionPlanner {
         } else
           throw new CommandSemanticException(unsupportedCondition);
       }
-      result.chain(new FetchFromIndexStep(index, keyCondition, null, context));
+      result.chain(FetchFromIndexStep.ofEntries(index, keyCondition, context));
       if (ridCondition != null) {
         final WhereClause where = new WhereClause();
         where.setBaseExpression(ridCondition);

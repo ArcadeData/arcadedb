@@ -25,6 +25,8 @@ import com.arcadedb.postgres.PostgresCatalogSyntax.FromEntry;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Join;
 import com.arcadedb.postgres.PostgresCatalogSyntax.SetOperation;
 import com.arcadedb.postgres.PostgresCatalogSyntax.Statement;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.query.sql.parser.FromItem;
 import com.arcadedb.query.sql.parser.SelectStatement;
 import com.arcadedb.schema.ContinuousAggregate;
@@ -674,6 +676,15 @@ public class PostgresCatalog {
    */
   public static boolean mightBeAnswered(final String query) {
     return mightBeCatalogQuery(query) || mightBeSetOperation(query);
+  }
+
+  /**
+   * Whether answering the query takes any work here: {@link #mightBeAnswered}, less a statement that is no SELECT and merely
+   * holds a set-operation word ({@code INSERT ... 'every row except one'}), which nothing in this catalog reads.
+   */
+  static boolean mightBeEvaluated(final String query) {
+    // startsAsQuery first: it reads a few characters, where the search for the words reads the whole statement
+    return mightBeCatalogQuery(query) || startsAsQuery(query) && mightBeSetOperation(query);
   }
 
   /**
@@ -1957,6 +1968,8 @@ public class PostgresCatalog {
     private Map<String, DocumentType> typesByFoldedName;
     /** The types that hold the rows of a materialized view or a continuous aggregate, by name (issue #10691). */
     private Map<String, MaterializedRelation> materializedRelations;
+    /** Whether the principal may be given the defining query of each materialized view asked for, see {@link #definitionOf}. */
+    private final Map<String, Boolean>        readableDefinitions = new HashMap<>();
     /** The columns of each relation, by type name: built at most once per statement, see {@link #columnsOf}. */
     private final Map<String, List<Column>>   columnsByType = new HashMap<>();
     /**
@@ -1974,6 +1987,13 @@ public class PostgresCatalog {
      * sub-select parsed again for a row of the query around it (see {@link PostgresCatalogExpression.StatementPatterns}).
      */
     private final PostgresCatalogExpression.StatementPatterns patterns = new PostgresCatalogExpression.StatementPatterns();
+    /**
+     * What stops the statement besides its {@link #WORK_BUDGET}, which bounds how much it does and not how long it takes: the
+     * command timeout it runs under - the {@code statement_timeout} of the session or {@code arcadedb.command.timeout} - and a
+     * cancel or a termination of its running-statement entry, as for a statement of the query engine. Both are read off the
+     * thread that resolves the statement.
+     */
+    private final WorkGuard                                   guard;
 
     private List<PostgresCatalogIndexes.Info>         indexes;
     private Set<String>                               indexedTypes;
@@ -1986,6 +2006,7 @@ public class PostgresCatalog {
       this.database = database;
       this.userName = userName;
       this.settings = settings;
+      this.guard = WorkGuard.forCommandDeadline(new BasicCommandContext().setDatabase(database));
     }
 
     /** The run-time parameters of the connection that asked, which {@code pg_settings} lists (issue #10591). */
@@ -2052,6 +2073,20 @@ public class PostgresCatalog {
     }
 
     /**
+     * The defining query of the materialized view {@code typeName} holds the rows of, as the principal may be given it: null for a
+     * name that is no materialized view, for a view the principal may not read and for a query that reads what the principal may
+     * not, the rule {@code SELECT FROM schema:materializedViews} applies. Every relation that gives the query reads it from here.
+     */
+    String definitionOf(final String typeName) {
+      final MaterializedRelation view = materializedRelation(typeName);
+      if (view == null)
+        return null;
+      final boolean readable = readableDefinitions.computeIfAbsent(typeName, name -> typeNamed(name) != null
+          && SecurityHelper.canReadQuery(database, SecurityHelper.currentUser(database), view.definition()));
+      return readable ? view.definition() : null;
+    }
+
+    /**
      * The columns of a relation, the one list every surface numbering or counting them reads - {@code pg_attribute},
      * {@code relnatts}, {@code information_schema.columns} and the {@code indkey} of an index - so no two of them can disagree:
      * the declared properties of a table, and the columns the query of a materialized view projects (issue #10799).
@@ -2115,8 +2150,14 @@ public class PostgresCatalog {
       --nesting;
     }
 
-    /** @throws PostgresCatalogExpression.BudgetExceeded once this statement has spent its {@link #WORK_BUDGET} */
+    /**
+     * Charges the work budget. First fails a statement that was cancelled or has run longer than it may (see {@link #guard}):
+     * a charge of nothing is how a loop that spends no budget asks only that.
+     *
+     * @throws PostgresCatalogExpression.BudgetExceeded once this statement has spent its {@link #WORK_BUDGET}
+     */
     void charge(final int units) {
+      guard.check();
       work += units;
       if (work > WORK_BUDGET)
         throw new PostgresCatalogExpression.BudgetExceeded();
@@ -2522,7 +2563,7 @@ public class PostgresCatalog {
 
     if (view != null)
       return row.with("pg_matviews", "schemaname", schema, "matviewname", name, "matviewowner", context.userName(),//
-          "hasindexes", hasIndexes, "ispopulated", view.populated(), "definition", view.definition());
+          "hasindexes", hasIndexes, "ispopulated", view.populated(), "definition", context.definitionOf(name));
 
     return row//
         .with("pg_tables", "schemaname", schema, "tablename", name, "tableowner", context.userName(),//
@@ -3286,9 +3327,12 @@ public class PostgresCatalog {
       context.charge(unitsOf((long) result.size() * projection.items.size()));
       final List<Map<String, Object>> distinct = new ArrayList<>(result.size());
       final Set<PostgresCatalogRowKey> seen = new HashSet<>();
-      for (final Map<String, Object> row : result)
+      for (final Map<String, Object> row : result) {
+        // keying a row reads every value of it, however large
+        context.charge(0);
         if (seen.add(PostgresCatalogRowKey.of(row.values())))
           distinct.add(row);
+      }
       result = distinct;
     }
 
@@ -3488,6 +3532,7 @@ public class PostgresCatalog {
             keys.put(index, key);
           }
           partition.sort((left, right) -> {
+            context.charge(0);
             final List<Object> l = keys.get(left);
             final List<Object> r = keys.get(right);
             for (int i = 0; i < l.size(); i++) {
@@ -3687,6 +3732,8 @@ public class PostgresCatalog {
 
     final List<Map<String, Object>> sorted = new ArrayList<>(projected);
     sorted.sort((left, right) -> {
+      // a comparison reads the values of both rows, however large
+      context.charge(0);
       for (int i = 0; i < columns.length; i++) {
         final int comparison = compareValues(left.get(columns[i]), right.get(columns[i]));
         if (comparison != 0)
@@ -3943,6 +3990,11 @@ public class PostgresCatalog {
     }
 
     @Override
+    public void checkStopped(final int iteration) {
+      context.guard.checkPeriodically(iteration);
+    }
+
+    @Override
     public Object window(final PostgresCatalogExpression.WindowCall call) {
       if (windows == null)
         return PostgresCatalogExpression.UNKNOWN;
@@ -4035,7 +4087,7 @@ public class PostgresCatalog {
         }
       }
 
-      return aggregateOf(call.name, values, separators);
+      return aggregateOf(call.name, values, separators, context::charge);
     }
 
     @Override
@@ -4113,7 +4165,8 @@ public class PostgresCatalog {
 
     /**
      * {@code pg_get_viewdef(view [, pretty])}: the query of a materialized view, named by its OID or by its name (issue #10691).
-     * NULL for any other relation, and for an argument this catalog cannot read, which is what it answered before it had views.
+     * NULL for any other relation, for one whose query the principal may not be given ({@link Context#definitionOf}), and for an
+     * argument this catalog cannot read, which is what it answered before it had views.
      */
     private Object viewDefinition(final List<Object> arguments) {
       if (arguments.isEmpty())
@@ -4126,8 +4179,7 @@ public class PostgresCatalog {
         name = text;
       else
         return null;
-      final MaterializedRelation view = name == null ? null : context.materializedRelation(name);
-      return view == null ? null : view.definition();
+      return name == null ? null : context.definitionOf(name);
     }
 
     /**
@@ -4141,11 +4193,11 @@ public class PostgresCatalog {
       if (!(arguments.get(0) instanceof Number oid))
         return null;
       final String name = context.ruleViewNamed(oid.intValue());
-      final MaterializedRelation view = name == null ? null : context.materializedRelation(name);
-      if (view == null)
+      final String definition = name == null ? null : context.definitionOf(name);
+      if (definition == null)
         return null;
       final boolean pretty = arguments.size() > 1 && PostgresCatalogExpression.truth(arguments.get(1));
-      final String query = view.definition().strip();
+      final String query = definition.strip();
       // the view's name quoted as quote_ident does: PostgreSQL would read a bare Owners as owners
       return "CREATE RULE \"" + VIEW_RULE_NAME + "\" AS" + (pretty ? "\n    " : " ") + "ON SELECT TO "
           + PostgresCatalogIndexes.quoteIdentifier(name) + " DO INSTEAD  " + query + (query.endsWith(";") ? "" : ";");

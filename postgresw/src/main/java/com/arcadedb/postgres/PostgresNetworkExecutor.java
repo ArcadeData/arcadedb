@@ -41,6 +41,9 @@ import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.ObjectInUseException;
+import com.arcadedb.exception.QueryAdmissionException;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.exception.ValueOutOfRangeException;
@@ -848,7 +851,14 @@ public class PostgresNetworkExecutor extends Thread {
         else {
           // A catalog query whose filters are bound parameters is answered at Execute, but the columns are those of
           // the emulated catalog relation whatever the filter values are, so they can be named now (issue #8379)
-          portal.columns = describeCatalogColumns(portal.query);
+          try {
+            portal.columns = describeCatalogColumns(portal.query);
+          } catch (final Exception e) {
+            // Evaluating the catalog is a statement: one that is not admitted, or is stopped, is answered with the error
+            setExtendedProtocolError();
+            writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on describing query: " + e.getMessage(), e), sqlStateFor(e));
+            return;
+          }
         }
       }
 
@@ -1633,7 +1643,13 @@ public class PostgresNetworkExecutor extends Thread {
       } else {
         // A query about the emulated system catalog, which every client sends and which ArcadeDB's own SQL
         // engine has no tables for (issue #6412).
-        catalogAnswer = handleCatalogQuery(query.query);
+        // The catalog is evaluated here rather than by the engine, so a statement it may answer takes its admission slot and
+        // is listed before it is looked at, and keeps both when the engine runs it after all
+        if (PostgresCatalog.mightBeEvaluated(query.query)) {
+          admission = QueryAdmissionGate.getInstance().admit();
+          statement = startStatement(query.language, query.query);
+          catalogAnswer = answerCatalogQuery(query.query, NO_PARAMETERS);
+        }
         if (catalogAnswer != null) {
           resultSet = new IteratorResultSet(catalogAnswer.rows().iterator());
         } else {
@@ -1649,8 +1665,10 @@ public class PostgresNetworkExecutor extends Thread {
             resultSet = new IteratorResultSet(Collections.emptyIterator());
           } else {
             beginSimpleQueryBlock();
-            admission = QueryAdmissionGate.getInstance().admit();
-            statement = startStatement(query.language, query.query);
+            if (statement == null) {
+              admission = QueryAdmissionGate.getInstance().admit();
+              statement = startStatement(query.language, query.query);
+            }
             resultSet = database.command(query.language, toEngineText(query.language, query.query), server.getConfiguration());
           }
         }
@@ -1854,9 +1872,28 @@ public class PostgresNetworkExecutor extends Thread {
    * @return the answer, or null when the query is not about the catalog at all and must be executed normally
    */
   private CatalogAnswer handleCatalogQuery(final String query, final Object... parameters) {
-    if (!PostgresCatalog.mightBeAnswered(query))
+    if (!PostgresCatalog.mightBeEvaluated(query))
       return null;
 
+    // The Describe or Execute of a portal that runs as a statement: it already holds a slot, is listed and is timed
+    if (runningStatement != null)
+      return answerCatalogQuery(query, parameters);
+
+    // A Parse, the Describe of a prepared statement or the Execute of an answer given at Parse run no statement of their own,
+    // yet the catalog is evaluated here: it takes an admission slot (issue #9518), is listed and stopped like a statement
+    // (issue #9689) and runs under the statement timeout (issue #9329) for as long as that takes
+    final long callerTimeout = CommandTimeoutOverride.get();
+    publishStatementTimeout();
+    try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit();
+        final RunningStatement ignoredStatement = startStatement(PostgresQueryLanguages.SQL, query)) {
+      return answerCatalogQuery(query, parameters);
+    } finally {
+      CommandTimeoutOverride.set(callerTimeout);
+    }
+  }
+
+  /** {@link #handleCatalogQuery} for a caller that already runs the query as a statement and knows it may be answered. */
+  private CatalogAnswer answerCatalogQuery(final String query, final Object[] parameters) {
     if (DEBUG)
       LogManager.instance().log(this, Level.INFO, "PSQL: handling catalog query: %s (thread=%s)", query,
           Thread.currentThread().threadId());
@@ -2189,7 +2226,8 @@ public class PostgresNetworkExecutor extends Thread {
 
   /**
    * The schema type a SELECT statement's simple FROM target names, or null when the target is not a plain
-   * "FROM &lt;type&gt;" (a subquery, a function call, a RID, a MATCH, ...) or does not resolve to a known type.
+   * "FROM &lt;type&gt;" (a subquery, a function call, a RID, a MATCH, ...), does not resolve to a known type, or names
+   * a type whose declarations are not used for this user ({@link #mayDescribeFrom}).
    * Resolved once per query and passed into {@link #getColumns(List, DocumentType)} as the fallback source for
    * a row that is not itself an element (issue #6447).
    */
@@ -2205,7 +2243,21 @@ public class PostgresNetworkExecutor extends Thread {
     // getTypeOrNull, not getType: the identifier is very often not a registered type name at all (a bucket, a
     // catalog target, a typo, a RID-producing expression, ...), which getType() reports by throwing - control
     // flow this resolution runs on every query and so should not pay exception overhead for.
-    return database.getSchema().getTypeOrNull(item.getIdentifier().getStringValue());
+    final DocumentType type = database.getSchema().getTypeOrNull(item.getIdentifier().getStringValue());
+    return type != null && mayDescribeFrom(type) ? type : null;
+  }
+
+  /**
+   * Whether the columns announced to the session's user may be named and typed from what {@code type} declares: the user may
+   * read the type, or a type below it, whose own declarations include them. Answered from the grants alone, so it holds for
+   * every type, whatever its records and buckets are.
+   * <p>
+   * For a readable type nothing is allocated: the sub types are walked only when the type itself is not readable.
+   */
+  private boolean mayDescribeFrom(final DocumentType type) {
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    return SecurityHelper.canAccessType(user, type, SecurityDatabaseUser.ACCESS.READ_RECORD) || TypeHierarchy.anySubType(type,
+        subType -> SecurityHelper.canAccessType(user, subType, SecurityDatabaseUser.ACCESS.READ_RECORD));
   }
 
   /**
@@ -2445,6 +2497,9 @@ public class PostgresNetworkExecutor extends Thread {
       Arrays.fill(probe, "");
       try {
         answer = handleCatalogQuery(query, probe);
+      } catch (final QueryAdmissionException | TimeoutException | QueryTerminatedException e) {
+        // not a shape whose columns cannot be named: the statement was not admitted or was stopped, which the client is told
+        throw e;
       } catch (final RuntimeException e) {
         if (DEBUG)
           LogManager.instance().log(this, Level.INFO, "PSQL: cannot name the columns of catalog query '%s': %s", query, e.getMessage());
@@ -2564,13 +2619,14 @@ public class PostgresNetworkExecutor extends Thread {
   /**
    * Discovers the columns of a type from a sample row (ArcadeDB is schema-less, so actual data may carry
    * dynamically-added properties) or, when the type is empty, from the declared properties plus the system
-   * columns. Returns null when the name does not identify a type.
+   * columns. Returns null when the name does not identify a type, or one whose declarations are not used for this
+   * user ({@link #mayDescribeFrom}): the two are answered alike.
    */
   private Map<String, PostgresType> getColumnsFromType(final String typeName) {
     try {
       // First verify the type exists
       final DocumentType docType = database.getSchema().getType(typeName);
-      if (docType == null) {
+      if (docType == null || !mayDescribeFrom(docType)) {
         return null;
       }
 
@@ -5017,6 +5073,8 @@ public class PostgresNetworkExecutor extends Thread {
       return refusal.sqlState; // program_limit_exceeded (issue #10228), feature_not_supported (issue #10371)
     if (error instanceof PostgresQueryLanguages.Refusal refusal)
       return refusal.sqlState; // feature_not_supported: a language marker this protocol does not honour
+    if (error instanceof PostgresType.UnsupportedTypeException)
+      return PostgresType.UnsupportedTypeException.SQLSTATE; // feature_not_supported: a parameter type this protocol does not decode
     return switch (ErrorCategory.of(error)) {
       // serialization_failure - the code drivers auto-retry on. Also a follower's refusal naming the leader (issue
       // #9845): the wire has no redirect code, so the leader is named in the message instead (see withLeaderRedirect)
@@ -5148,9 +5206,10 @@ public class PostgresNetworkExecutor extends Thread {
     // A refused SET/DISCARD is text the protocol layer wrote, with no user data in it, and the explanation is what the
     // client is owed; it is also a client mistake, never a server fault (issue #9327). A refused catalog query is the same: text
     // this server wrote, with at most the relation the client named in it (issue #10371). So is a refused language marker,
-    // with at most the language name the client sent
+    // with at most the language name the client sent. So is a refused parameter type, with only the OID the client sent (issue #12312)
     if (!server.isProductionMode() || cause instanceof PostgresSessionSettings.SettingException
-        || cause instanceof PostgresCatalog.Refusal || cause instanceof PostgresQueryLanguages.Refusal)
+        || cause instanceof PostgresCatalog.Refusal || cause instanceof PostgresQueryLanguages.Refusal
+        || cause instanceof PostgresType.UnsupportedTypeException)
       return message;
     // The client no longer sees the text, so the server log is the only copy the operator has. A routine, client-driven
     // failure (syntax error, duplicated key, ...) is not an incident: the message alone, no stack trace. Anything the

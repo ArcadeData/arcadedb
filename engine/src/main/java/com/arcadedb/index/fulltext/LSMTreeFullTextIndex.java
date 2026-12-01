@@ -1995,6 +1995,16 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
   }
 
   /**
+   * The postings of one token, read as it is stored: no analyzer, no query parser, no score. A token of a single-property index
+   * is stored under its own text (issue #12162), so this answers the records whose value the index analyzer turned into
+   * {@code token}. The cursor sees the writes of the running transaction, as every lookup of the index does. Used by the Cypher
+   * TEXT index search (issue #13472), which builds the tokens with the analyzer of the index itself.
+   */
+  public IndexCursor getToken(final String token) {
+    return underlyingIndex.get(new String[] { FullTextKeys.unqualifiedKey(getPropertyNames(), token) });
+  }
+
+  /**
    * Returns the full-text index metadata.
    *
    * @return the metadata, or null if using defaults

@@ -75,6 +75,7 @@ import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.graph.olap.GraphAnalyticalViewAutoCreate;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.index.ConsistentKeyLookup;
@@ -464,6 +465,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error restoring Graph Analytical Views on database open", e);
     }
+
+    // Builds a view for a small graph that has none (arcadedb.gavAutoCreate, off by default, issue #11439)
+    GraphAnalyticalViewAutoCreate.apply(this);
   }
 
   protected void create() {

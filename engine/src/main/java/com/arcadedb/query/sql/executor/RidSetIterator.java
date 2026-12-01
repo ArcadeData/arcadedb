@@ -34,13 +34,13 @@ public class RidSetIterator implements Iterator<RID> {
   final CommandContext context;
   private final RidSet set;
 
-  // -1 when exhausted; otherwise currentBucket is the bucket id and currentWordAbs is the ABSOLUTE word index (block * maxArraySize + wordInBlock) whose
-  // unconsumed bits are tracked in remainingWord.
-  private int  currentBucket  = -1;
-  private int  currentBlock   = 0;
-  private int  currentWordPos = 0;
-  private long remainingWord  = 0L;
-  private int  nextBit        = -1;
+  // The word whose unconsumed bits are in remainingWord: content[currentBucket][currentPage][currentWord]
+  private int  currentBucket = 0;
+  private int  currentPage   = 0;
+  // -1 before the first word of a page is read
+  private int  currentWord   = -1;
+  private long remainingWord = 0L;
+  private int  nextBit       = -1;
 
   RidSetIterator(final CommandContext context, final RidSet set) {
     this.context = context;
@@ -57,8 +57,7 @@ public class RidSetIterator implements Iterator<RID> {
   public RID next() {
     if (nextBit < 0)
       throw new NoSuchElementException();
-    final long absoluteWord = (long) currentBlock * set.maxArraySize + currentWordPos;
-    final long position = (absoluteWord << 6) | nextBit;
+    final long position = ((long) currentPage * RidSet.PAGE_WORDS + currentWord) * Long.SIZE + nextBit;
     final RID result = RID.create(context != null ? context.getDatabase() : null, currentBucket, position);
     // Clear the bit we just returned, then advance to the next set bit.
     remainingWord &= remainingWord - 1;
@@ -73,42 +72,31 @@ public class RidSetIterator implements Iterator<RID> {
       return;
     }
 
-    // Otherwise walk forward through words / blocks / buckets until we find a non-zero word.
-    if (currentBucket < 0) {
-      currentBucket = 0;
-      currentBlock = 0;
-      currentWordPos = 0;
-    } else {
-      // Move past the word we just finished.
-      currentWordPos++;
-    }
-
+    // Otherwise walk forward through words / pages / buckets until we find a non-zero word.
     while (currentBucket < set.content.length) {
-      final long[][] bucketBlocks = set.content[currentBucket];
-      if (bucketBlocks != null) {
-        while (currentBlock < bucketBlocks.length) {
-          final long[] words = bucketBlocks[currentBlock];
+      final long[][] pages = set.content[currentBucket];
+      if (pages != null) {
+        while (currentPage < pages.length) {
+          final long[] words = pages[currentPage];
           if (words != null) {
-            while (currentWordPos < words.length) {
-              final long w = words[currentWordPos];
+            while (++currentWord < words.length) {
+              final long w = words[currentWord];
               if (w != 0L) {
                 remainingWord = w;
                 nextBit = Long.numberOfTrailingZeros(w);
                 return;
               }
-              currentWordPos++;
             }
           }
-          currentBlock++;
-          currentWordPos = 0;
+          currentPage++;
+          currentWord = -1;
         }
       }
       currentBucket++;
-      currentBlock = 0;
-      currentWordPos = 0;
+      currentPage = 0;
+      currentWord = -1;
     }
 
-    currentBucket = -1;
     nextBit = -1;
   }
 }
