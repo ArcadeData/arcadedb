@@ -47,4 +47,23 @@ class CypherLabelPredicateOnLiteralIssue14208Test extends TestHelper {
       assertThat(row.<Object>getProperty("c")).isNull();
     }
   }
+
+  @Test
+  void aRowValueThatIsNotAnEntityIsATypeError() {
+    // the operand's type is known only at run time (an UNWIND row): Neo4j raises a type error; null still answers null
+    assertThatThrownBy(() -> drain("UNWIND [1, 'a'] AS x RETURN x:L AS v")).hasMessageContaining(
+        "expected a Node or Relationship");
+    assertThatThrownBy(() -> drain("UNWIND [[1], {a: 1}] AS x WITH x WHERE x:L RETURN x")).hasMessageContaining(
+        "expected a Node or Relationship");
+    try (final ResultSet rs = database.command("opencypher", "UNWIND [null] AS x RETURN x:L AS v")) {
+      assertThat(rs.next().<Object>getProperty("v")).isNull();
+    }
+  }
+
+  private void drain(final String query) {
+    try (final ResultSet rs = database.command("opencypher", query)) {
+      while (rs.hasNext())
+        rs.next();
+    }
+  }
 }
