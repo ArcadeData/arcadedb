@@ -41,6 +41,8 @@ import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.opencypher.executor.RowAliases;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
+import com.arcadedb.query.opencypher.executor.WrittenCopy;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
@@ -55,6 +57,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 /**
  * The single implementation of the openCypher SET clause: {@code SET n.prop = value}, {@code SET n[key] = value},
@@ -155,6 +158,9 @@ public final class SetClauseApplier {
     // Pre-resolve any vertex aliases that were replaced by a label change on a prior row so that property-SET
     // operations (which go through resolveLatestDoc) observe the live vertex rather than the deleted original.
     labelReplacements.redirect(result);
+    // ...and every node or relationship the row binds at what an earlier row wrote to it, not only the targets: a variable
+    // the clause only reads ("SET b.bal = b.bal + a.bal") held the copy from before that write (issue #14500)
+    alignAliasesWithWrittenDocs(result, writtenDocs);
     // ...and the records the row holds in a list or a map at what this statement wrote so far, so the right-hand sides read
     // it: an UNWIND hands the same list to every row, and the copy an earlier row lined up is not that list (issue #11754)
     heldCollections = HeldCollectionRefresher.of(context);
@@ -589,6 +595,29 @@ public final class SetClauseApplier {
    * record: "ON MATCH SET c.n = d.n + 1" with a stale d and a fresh c computes exactly the value c already holds, and
    * the skipped write would lose the increment.
    */
+  /**
+   * Points each node, relationship and path the row binds at the copy the statement wrote so far, so a right-hand side reads
+   * that write (issue #14500). The step writes one row at a time, so what the transaction wrote is what the rows before this
+   * one wrote: never a later row's write. The caller's map is asked first (a write of this clause not saved yet), then the
+   * transaction, which also covers a MERGE action and a FOREACH body, whose map is new for each row. One hash lookup per
+   * record, nothing while the transaction has written nothing; the records in the row's lists and maps are the
+   * {@link HeldCollectionRefresher}'s.
+   */
+  private static void alignAliasesWithWrittenDocs(final Result result, final Map<RID, MutableDocument> writtenDocs) {
+    final UnaryOperator<Document> latest = doc -> {
+      final MutableDocument written = doc.getIdentity() != null ? writtenDocs.get(doc.getIdentity()) : null;
+      return written != null ? written : WrittenCopy.of(doc);
+    };
+    for (final String name : result.getPropertyNames()) {
+      final Object value = result.getProperty(name);
+      if (value instanceof Document || value instanceof TraversalPath) {
+        final Object live = RowAliases.liveValue(value, latest);
+        if (live != value) // NOPMD: liveValue answers the value itself, by identity, when nothing in it was stale
+          ((ResultInternal) result).setProperty(name, live);
+      }
+    }
+  }
+
   private void alignAliasesOfTargets(final List<SetClause.SetItem> items, final Result result,
       final Map<RID, MutableDocument> writtenDocs) {
     for (final SetClause.SetItem item : items) {
