@@ -35,6 +35,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
@@ -43,8 +44,9 @@ import java.util.stream.Stream;
  * Procedure: merge.relationship(startNode, relType, matchProps, createProps, endNode, onMatchProps = {})
  * <p>
  * Merges a relationship between two nodes. If a relationship with the specified type
- * and matching properties exists, it returns the existing relationship. Otherwise,
- * it creates a new relationship with both matchProps and createProps.
+ * and matching properties exists, it returns the existing relationship (every one of them, one row each, when parallel
+ * relationships match, as {@code MERGE} and APOC do). Otherwise, it creates a new relationship with both matchProps and
+ * createProps.
  * </p>
  * <p>
  * The trailing {@code onMatchProps} is applied to the relationship on the match branch only, mirroring how
@@ -137,13 +139,19 @@ public class MergeRelationship implements CypherProcedure {
     final Vertex latestStartNode = CypherVertexReload.latest(database, startNode);
     final Vertex latestEndNode = CypherVertexReload.latest(database, endNode);
 
-    // Try to find existing relationship matching the criteria
-    final Edge existingEdge = findMatchingEdge(latestStartNode, latestEndNode, relType, matchProps);
+    // Every existing relationship matching the criteria, as MERGE (a)-[r:TYPE {matchProps}]->(b) matches them: with parallel
+    // relationships a call answers each of them, one row apiece, and applies onMatchProps to each (issue #14168). All of them are
+    // collected before the first one is written, so the edge list is not modified while it is walked.
+    final List<Edge> existingEdges = findMatchingEdges(latestStartNode, latestEndNode, relType, matchProps);
 
-    if (existingEdge != null)
-      // Return the existing relationship, after applying onMatchProps to it - the match branch's counterpart of the
+    if (!existingEdges.isEmpty()) {
+      // Return the existing relationships, after applying onMatchProps to them - the match branch's counterpart of the
       // createProps applied below.
-      return createResultStream(applyOnMatchProps(existingEdge, onMatchProps));
+      final List<Result> matched = new ArrayList<>(existingEdges.size());
+      for (final Edge existingEdge : existingEdges)
+        matched.add(createResult(applyOnMatchProps(existingEdge, onMatchProps)));
+      return matched.stream();
+    }
 
     // Create new relationship with both matchProps and createProps
     // Note: using bidirectional=true so the edge can be traversed from both ends
@@ -205,11 +213,11 @@ public class MergeRelationship implements CypherProcedure {
   }
 
   /**
-   * Finds an existing edge between startNode and endNode with the given type
-   * that matches all the specified properties.
+   * Finds every existing edge between startNode and endNode with the given type that matches all the specified properties.
    */
-  private Edge findMatchingEdge(final Vertex startNode, final Vertex endNode,
-                                final String relType, final Map<String, Object> matchProps) {
+  private List<Edge> findMatchingEdges(final Vertex startNode, final Vertex endNode, final String relType,
+      final Map<String, Object> matchProps) {
+    final List<Edge> matches = new ArrayList<>();
     // startNode must be the re-read instance, not the one the row carries - see execute() (issue #7174).
     for (final Edge edge : startNode.getEdges(Vertex.DIRECTION.OUT, relType)) {
       try {
@@ -218,8 +226,10 @@ public class MergeRelationship implements CypherProcedure {
           continue;
 
         // Check if all matchProps match
-        if (matchProps == null || matchProps.isEmpty())
-          return edge; // No props to match, found a match
+        if (matchProps == null || matchProps.isEmpty()) {
+          matches.add(edge); // No props to match, found a match
+          continue;
+        }
 
         boolean allMatch = true;
         for (final Map.Entry<String, Object> entry : matchProps.entrySet()) {
@@ -240,21 +250,24 @@ public class MergeRelationship implements CypherProcedure {
           }
         }
 
-        if (allMatch) {
-          return edge;
-        }
+        if (allMatch)
+          matches.add(edge);
       } catch (final RecordNotFoundException e) {
         GhostEdgeReporter.reportSkipped(e);
       }
     }
 
-    return null;
+    return matches;
   }
 
   private Stream<Result> createResultStream(final Edge edge) {
+    return Stream.of(createResult(edge));
+  }
+
+  private Result createResult(final Edge edge) {
     final ResultInternal result = new ResultInternal();
     result.setProperty("rel", edge);
-    return Stream.of(result);
+    return result;
   }
 
   private Vertex extractVertex(final Object arg, final String paramName) {
