@@ -74,7 +74,7 @@ public class TimeConstructorFunction implements StatelessFunction {
     // No argument means "now". checkArity() lets a null array through for a zero-minimum function, so treat it as empty
     // rather than dereferencing it (issue #5602).
     if (args == null || args.length == 0)
-      return realtime ? new CypherTime(OffsetTime.now(ZoneOffset.UTC)) : CypherFunctionHelper.getStatementTime(context).get("time");
+      return realtime ? CypherFunctionHelper.getRealtimeValue("time") : CypherFunctionHelper.getStatementTime(context).get("time");
     if (args[0] == null)
       return null;
     if (args[0] instanceof String) {

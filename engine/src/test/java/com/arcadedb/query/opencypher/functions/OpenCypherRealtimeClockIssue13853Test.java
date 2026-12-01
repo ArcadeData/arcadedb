@@ -23,6 +23,8 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.TimeZone;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -63,7 +65,33 @@ class OpenCypherRealtimeClockIssue13853Test extends TestHelper {
       assertThat(distinctValues(type + "()")).as(type + "()").isEqualTo(1L);
       assertThat(distinctValues(type + ".statement('Europe/Berlin')")).as(type + ".statement(zone name)").isEqualTo(1L);
     }
-    assertThat(distinctValues("date.realtime()")).as("date.realtime()").isEqualTo(1L);
+    // A day lasts longer than any scan, so date.realtime() reads as one value: two only if the scan straddles midnight
+    assertThat(distinctValues("date.realtime()")).as("date.realtime()").isBetween(1L, 2L);
+  }
+
+  /**
+   * The realtime clock reads the same zone as the statement clock. It used to read UTC while {@code X()} reads the JVM's
+   * default zone, so on a host away from UTC {@code localdatetime.realtime()} was off from {@code localdatetime()} by the
+   * zone offset and {@code datetime.realtime()} carried another zone than {@code datetime()}. The bound below separates
+   * "the same clock read twice" from a zone offset of 10 hours or more, it is no latency bound.
+   */
+  @Test
+  void theRealtimeClockReadsTheZoneOfTheStatementClock() {
+    final TimeZone defaultZone = TimeZone.getDefault();
+    try {
+      for (final String zone : new String[] { "Pacific/Kiritimati", "Pacific/Pago_Pago" }) {
+        TimeZone.setDefault(TimeZone.getTimeZone(zone));
+        final ResultSet result = database.command("opencypher", """
+            RETURN datetime.realtime().timezone AS realtimeZone, datetime().timezone AS statementZone,
+                   abs(duration.inSeconds(localdatetime(), localdatetime.realtime()).seconds) AS localGap""");
+        assertThat(result.hasNext()).isTrue();
+        final Result row = result.next();
+        assertThat(row.<String>getProperty("realtimeZone")).as(zone).isEqualTo(row.<String>getProperty("statementZone"));
+        assertThat(row.<Number>getProperty("localGap").longValue()).as(zone).isLessThan(3600L);
+      }
+    } finally {
+      TimeZone.setDefault(defaultZone);
+    }
   }
 
   /** The realtime value has the type, zone and shape of the constructor it belongs to. */

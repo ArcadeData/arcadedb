@@ -32,7 +32,6 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import java.time.DateTimeException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.Map;
 
@@ -74,7 +73,7 @@ public class LocalDateTimeConstructorFunction implements StatelessFunction {
     // No argument means "now". checkArity() lets a null array through for a zero-minimum function, so treat it as empty
     // rather than dereferencing it (issue #5602).
     if (args == null || args.length == 0)
-      return realtime ? new CypherLocalDateTime(LocalDateTime.now(ZoneOffset.UTC)) : CypherFunctionHelper.getStatementTime(context).get("localdatetime");
+      return realtime ? CypherFunctionHelper.getRealtimeValue("localdatetime") : CypherFunctionHelper.getStatementTime(context).get("localdatetime");
     if (args[0] == null)
       return null;
     if (args[0] instanceof String) {
