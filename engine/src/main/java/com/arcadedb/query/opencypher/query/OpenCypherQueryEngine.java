@@ -202,6 +202,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
         @Override
         public Set<OperationType> getOperationTypes() {
+          // SHOW SETTINGS reads the server's configuration and writes no data, so it is a READ and not an ADMIN
+          // operation: a client that only reads the server's settings must not need the administrative permission
+          if (statement instanceof CypherAdminStatement admin && admin.isSettingsCommand())
+            return CollectionUtils.singletonSet(OperationType.READ);
           if (statement instanceof CypherAdminStatement)
             return CollectionUtils.singletonSet(OperationType.ADMIN);
           // Server-control statements (transaction control and session management) read/write no data
@@ -314,6 +318,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
       // SHOW/TERMINATE TRANSACTIONS read no data and are answered by the server's registry, not by a plan (issue #9689)
       if (!explain && statement instanceof CypherAdminStatement admin && admin.isTransactionsCommand())
+        return executeAdmin(admin, actualQuery, effectiveParameters);
+
+      // SHOW SETTINGS reads no data either, and is answered from the server's configuration, not by a plan
+      if (!explain && statement instanceof CypherAdminStatement admin && admin.isSettingsCommand())
         return executeAdmin(admin, actualQuery, effectiveParameters);
 
       // SHOW CONSTRAINTS / SHOW INDEXES are answered from the schema (issue #9706)
@@ -1710,6 +1718,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // them, and sees and stops only their own statements unless they administer the server (issue #9689)
     if (admin.isTransactionsCommand())
       return new CypherTransactionsCommand(database, EXPRESSION_EVALUATOR, query, parameters).execute(admin);
+
+    // SHOW SETTINGS reads the server's configuration, not the security manager: every user may run it, the way every
+    // user may run SHOW TRANSACTIONS
+    if (admin.isSettingsCommand())
+      return new CypherSettingsCommand(database, query, parameters).execute(admin);
 
     final SecurityManager security = database.getSecurity();
     if (security == null)
