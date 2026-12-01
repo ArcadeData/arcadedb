@@ -89,6 +89,18 @@ class CypherLeadingMatchBoundEndIssue14403Test extends TestHelper {
   }
 
   @Test
+  void anInlineWhereOfTheWalkedBackNodeIsStillChecked() {
+    assertThat(rows("MATCH (p:P), (m:M WHERE m.len = 5)-[:BY]->(p)" + OPTIONAL + " RETURN p.id AS p, m.len AS m ORDER BY p"))
+        .containsExactly("6>5");
+    assertThat(rows("MATCH (p:P), (m:M WHERE m.len > " + (MESSAGES - 3) + ")-[:BY]->(p)" + OPTIONAL + " RETURN p.id AS p, m.len AS m ORDER BY m"))
+        .hasSize(3);
+    assertThat(rows("MATCH (p:P), (c:C WHERE c.len = 5)-[:ON]->(m:M)-[:BY]->(p)" + OPTIONAL + " RETURN p.id AS p, c.len AS m ORDER BY p"))
+        .containsExactly("6>5");
+    assertThat(rows("MATCH (p:P), (c:C)-[:ON]->(m:M WHERE m.len = 5)-[:BY]->(p)" + OPTIONAL + " RETURN p.id AS p, c.len AS m ORDER BY p"))
+        .containsExactly("6>5");
+  }
+
+  @Test
   void relationshipUniquenessHoldsBetweenTheWalkedBackPatterns() {
     // r1 and r2 are two different relationships: the PER_PERSON messages of a person pair up with each other but not with themselves
     final String sameMatch = "MATCH (p:P), (m1:M)-[r1:BY]->(p), (m2:M)-[r2:BY]->(p)" + OPTIONAL + " RETURN count(*) AS n";
