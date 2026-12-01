@@ -1021,6 +1021,22 @@ public class RemoteHttpComponent extends RWLockContext {
       }
       return rewritten != null ? rewritten : value;
     }
+    if (value instanceof Double[] || value instanceof Float[]) {
+      // The elements of a boxed array are scalars to encode like any other: a NaN or an infinity in it is a marker, as it is alone
+      final Object[] array = (Object[]) value;
+      List<Object> rewritten = null;
+      for (int i = 0; i < array.length; i++) {
+        final Object encoded = encodeParameter(array[i]);
+        if (encoded != array[i] && rewritten == null) {
+          rewritten = new ArrayList<>(array.length);
+          for (int j = 0; j < i; j++)
+            rewritten.add(array[j]);
+        }
+        if (rewritten != null)
+          rewritten.add(encoded);
+      }
+      return rewritten != null ? rewritten : value;
+    }
     return value;
   }
 

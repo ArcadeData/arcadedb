@@ -63,4 +63,20 @@ class NonFiniteParameterEncodingTest {
     // the caller's map is not touched
     assertThat(in.get("score")).isEqualTo(Double.POSITIVE_INFINITY);
   }
+
+  @Test
+  void aNonFiniteElementOfABoxedArrayIsEncodedAndTheOthersAreNot() {
+    assertThat(RemoteHttpComponent.encodeParameter(new Double[] { 1.0d, Double.NaN, null, Double.NEGATIVE_INFINITY })).isEqualTo(
+        java.util.Arrays.asList(1.0d, Map.of("$double", "NaN"), null, Map.of("$double", "NegInfinity")));
+    assertThat(RemoteHttpComponent.encodeParameter(new Float[] { Float.POSITIVE_INFINITY, 2.5f })).isEqualTo(
+        List.of(Map.of("$float", "PosInfinity"), 2.5f));
+
+    // an array with nothing to encode, and the arrays of other element types, are the value itself
+    final Double[] finite = { 1.0d, 2.0d };
+    assertThat(RemoteHttpComponent.encodeParameter(finite)).isSameAs(finite);
+    final String[] strings = { "a", "b" };
+    assertThat(RemoteHttpComponent.encodeParameter(strings)).isSameAs(strings);
+    final double[] primitive = { Double.NaN };
+    assertThat(RemoteHttpComponent.encodeParameter(primitive)).isSameAs(primitive);
+  }
 }
