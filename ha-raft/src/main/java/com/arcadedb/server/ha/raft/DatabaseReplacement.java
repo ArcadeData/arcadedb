@@ -123,7 +123,14 @@ final class DatabaseReplacement {
    * skip into a silent loss of the entries in between.
    */
   boolean isCarriedByInstalledCopy(final RaftLogEntryType type, final boolean originatedLocally) {
-    if (originatedLocally || sm.pendingLocalCommits() > 0)
+    if (originatedLocally)
+      return false;
+    // A pending local commit only matters to a transaction entry, whose apply is what claims it and releases its page-version
+    // reservations. A schema document or a configuration is written whole, so applying one the installed copy already carries
+    // does not "only redo what the copy carries": it rolls the copy back to the schema of the entry until the replay catches up,
+    // and a type created in between disappears from the schema while its files are there (a node holding a pending commit of
+    // another database was observed doing it, right after a targeted resync)
+    if (type == RaftLogEntryType.TX_ENTRY && sm.pendingLocalCommits() > 0)
       return false;
     // A database's configuration.json is a file of the database's own too, archived with the copy and read back when
     // the installed copy is opened (issue #9763)
