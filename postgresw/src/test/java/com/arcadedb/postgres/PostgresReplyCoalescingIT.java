@@ -26,6 +26,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -92,7 +93,7 @@ class PostgresReplyCoalescingIT extends PostgresWireProtocolTestBase {
     getServerDatabase(0, getDatabaseName()).command("sql", "INSERT INTO CoalesceT SET id = 1");
 
     final CountingSocket[] served = new CountingSocket[1];
-    try (final ServerSocket listener = new ServerSocket(0) {
+    try (final ServerSocket listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress()) {
       @Override
       public Socket accept() throws IOException {
         final CountingSocket socket = new CountingSocket();
@@ -112,7 +113,7 @@ class PostgresReplyCoalescingIT extends PostgresWireProtocolTestBase {
       accepting.start();
 
       try (final Socket client = new Socket()) {
-        client.connect(new InetSocketAddress("localhost", listener.getLocalPort()), 2000);
+        client.connect(new InetSocketAddress(listener.getInetAddress(), listener.getLocalPort()), 2000);
         client.setSoTimeout(20_000);
         final DataOutputStream out = new DataOutputStream(client.getOutputStream());
         final DataInputStream in = new DataInputStream(client.getInputStream());
