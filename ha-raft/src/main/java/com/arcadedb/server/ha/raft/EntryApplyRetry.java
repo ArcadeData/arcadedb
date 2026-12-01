@@ -402,8 +402,11 @@ final class EntryApplyRetry {
       // leader known (a restart replays its retained log before the leader's first heartbeat) the resync is refused and
       // notifyLeaderChanged re-drives it; while a resync is downloading, the errors are the wait for it. Charging either
       // spent the budget on the length of the replay or of the download, and the quarantine persisted by the halt made
-      // the node halt again on every restart.
-      final boolean resyncCouldHaveRun = raftHA == null || raftHA.getLeaderId() != null && !sm.snapshotDownloadInProgress.get();
+      // the node halt again on every restart. A download cannot hold the exemption forever: a stalled one fails at the
+      // read timeout (HA_SNAPSHOT_DOWNLOAD_TIMEOUT) and clears the flag, and a resync that keeps failing is retried at most
+      // once per watchdog interval, so the errors between its attempts still spend the budget. No HA server wired (raftHA
+      // null) keeps the old behaviour: every error is charged.
+      final boolean resyncCouldHaveRun = raftHA == null || (raftHA.getLeaderId() != null && !sm.snapshotDownloadInProgress.get());
       if (resyncCouldHaveRun
           && sm.quarantine.divergedSwallowedErrors.incrementAndGet() > ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS) {
         LogManager.instance().log(sm, Level.SEVERE,
