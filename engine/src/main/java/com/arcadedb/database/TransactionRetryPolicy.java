@@ -21,6 +21,9 @@ package com.arcadedb.database;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 
+import java.util.HashSet;
+import java.util.Set;
+
 /**
  * The one decision every transaction retry loop takes after a failed attempt: is the failure worth another attempt? The
  * loops are {@code LocalDatabase.transaction}, {@code RemoteDatabase.transaction}, {@code db.async().transaction()}, the
@@ -34,7 +37,11 @@ import com.arcadedb.exception.NeedRetryException;
  * The family is {@link NeedRetryException} and its subclasses, plus {@link DuplicatedKeyException}. The rules on top:
  * <ul>
  *   <li>a duplicated key is retried ONCE (#4959): a genuine duplicate fails identically on every attempt, and only a commit
- *   racing in between attempts can turn it into a success, which one retry is enough to tell;</li>
+ *   racing in between attempts can turn it into a success, which one retry is enough to tell. The once is per KEY: a
+ *   retry that fails on a different key (index or value) than the one retried before is a commit that raced it and
+ *   took that key, not a duplicate that repeats, so every key earns a retry of its own. A block that writes several keys
+ *   (an upsert of a batch: {@code UNWIND ... MERGE}, several {@code UPDATE ... UPSERT}) meets one raced key per
+ *   attempt, and gave up after the second although every attempt made progress;</li>
  *   <li>on the node that refused it, a {@link NeedRetryException} that holds there until something outside the node
  *   changes ({@link NeedRetryException#isRetryableOnThisNode()} false, a follower naming the leader) is not retried
  *   (#9995). A client that can go elsewhere still retries it there.</li>
@@ -45,7 +52,8 @@ import com.arcadedb.exception.NeedRetryException;
  */
 public final class TransactionRetryPolicy {
   private final boolean onThisNode;
-  private       boolean duplicatedKeyRetried;
+  /** The index and key of every duplicated key the loop has retried, null before the first one. */
+  private       Set<String> retriedDuplicates;
 
   private TransactionRetryPolicy(final boolean onThisNode) {
     this.onThisNode = onThisNode;
@@ -67,17 +75,17 @@ public final class TransactionRetryPolicy {
   }
 
   /**
-   * Whether another attempt may follow the one that failed with {@code e}, attempts left permitting. Records the one retry a
-   * duplicated key is given, so call it once per failed attempt, and only when the loop is about to retry otherwise.
+   * Whether another attempt may follow the one that failed with {@code e}, attempts left permitting. Records the duplicated
+   * key it retried, so call it once per failed attempt, and only when the loop is about to retry otherwise. A duplicated key
+   * is retried unless an earlier failure of the loop was already a retry on the very same index and key.
    */
   public boolean mayRetry(final Throwable e) {
     if (e instanceof NeedRetryException retryable)
       return !onThisNode || retryable.isRetryableOnThisNode();
-    if (e instanceof DuplicatedKeyException) {
-      if (duplicatedKeyRetried)
-        return false;
-      duplicatedKeyRetried = true;
-      return true;
+    if (e instanceof final DuplicatedKeyException duplicate) {
+      if (retriedDuplicates == null)
+        retriedDuplicates = new HashSet<>();
+      return retriedDuplicates.add(duplicate.getIndexName() + '|' + duplicate.getKeys());
     }
     return false;
   }
