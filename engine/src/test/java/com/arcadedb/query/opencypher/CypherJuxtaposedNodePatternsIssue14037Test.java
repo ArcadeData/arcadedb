@@ -49,6 +49,12 @@ class CypherJuxtaposedNodePatternsIssue14037Test extends TestHelper {
   }
 
   @Test
+  void aParenthesizedPathInsideShortestPathIsRefusedNotDiscarded() {
+    for (final String statement : new String[] { "RETURN shortestPath((a:JXA)-[:JXR]->(b:JXB) ((c) (d))) AS c", "RETURN shortestPath((a:JXA)-[:JXR]->(b:JXB) ((c)-[:JXR]->(d))) AS c" })
+      assertThatThrownBy(() -> run(statement)).as(statement).hasMessageContaining("single relationship");
+  }
+
+  @Test
   void commasAndQuantifiedPathPatternsStayValid() {
     assertThat(run("MATCH (a:JXA), (b:JXB) RETURN count(*) AS c")).isEqualTo(1L);
     assertThat(run("MATCH (a:JXA) ((x)-[:JXR]->(y)){0,2} (b:JXB) RETURN count(*) AS c")).isNotNull();
