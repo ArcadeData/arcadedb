@@ -154,10 +154,13 @@ public class RetryStep extends AbstractExecutionStep {
         // that clears on its own: every remaining attempt would fail the same way, and an ELSE body would run on a block
         // that never had a chance (issue #9995). A duplicated key gets one retry, for a commit that raced the attempt (an
         // UPSERT that lost to a concurrent insert becomes an update), as in every other retry loop (#4959, #10759)
-        if (!retryPolicy.mayRetry(ex))
+        final boolean mayRetry = retryPolicy.mayRetry(ex);
+        if (!mayRetry && !(ex instanceof DuplicatedKeyException))
           throw ex;
 
-        final ResultSet finished = giveUpOrBackOff(ctx, nRecords, attempt, ex);
+        // A duplicated key the policy does not retry again leaves the block out of attempts, whatever n says: the ELSE body
+        // runs as it does with RETRY 1 (#14549)
+        final ResultSet finished = giveUpOrBackOff(ctx, nRecords, mayRetry ? attempt : retries - 1, ex);
         if (finished != null)
           return finished;
       }
