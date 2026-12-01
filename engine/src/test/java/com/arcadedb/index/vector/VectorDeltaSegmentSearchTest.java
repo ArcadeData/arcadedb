@@ -568,6 +568,9 @@ class VectorDeltaSegmentSearchTest {
       thrown = catchThrowable(() -> index.findNeighborsFromVectorGrouped(vector(18_000_000), 6, 2, 50, allowed, groupOf::get, guard));
       if (asked.get())
         break;
+      // Retried only for the case above, a deadline timeout raised before the scan was reached: any other outcome (no failure, or
+      // another exception) fails at once instead of being overwritten by a later attempt
+      assertThat(rootTimeout(thrown)).as("the outcome of an attempt that never reached the scan: " + thrown).isNotNull();
     }
     assertThat(slept.get()).as("a segment row was asked about by the scan, in one of the attempts").isTrue();
     assertThat(thrown).as("the query").isNotNull();
@@ -576,6 +579,14 @@ class VectorDeltaSegmentSearchTest {
       cause = cause.getCause();
     assertThat(cause).as("the root of " + thrown).isInstanceOf(TimeoutException.class);
     assertThat(cause.getStackTrace()).as("frames of the timeout").anyMatch(frame -> frame.getMethodName().equals("drainRest"));
+  }
+
+  /** The {@link TimeoutException} at the root of {@code thrown}'s cause chain, or {@code null}. */
+  private static TimeoutException rootTimeout(final Throwable thrown) {
+    Throwable cause = thrown;
+    while (cause != null && !(cause instanceof TimeoutException))
+      cause = cause.getCause();
+    return (TimeoutException) cause;
   }
 
   private static boolean inTheScan() {
@@ -961,10 +972,13 @@ class VectorDeltaSegmentSearchTest {
     inGroup.sort(Comparator.comparing(Pair::getSecond));
     assertThat(segmentRids(index)).as("the nearest row of the group lies in a segment").contains(inGroup.getFirst().getFirst());
 
+    final int hitsBefore = index.forcedUnreadableHitsForTest();
     index.setForcedUnreadableVectorIdsForTest(new int[] { unreadableId });
     try {
       final List<RID> found = ridsOf(index.findNeighborsFromVectorForGroups(query, Set.of(2), 1, 50, null, groupOf::get,
           Float.POSITIVE_INFINITY));
+      // The walk reached the forced node and took it for unreadable: the fallback this test is about ran
+      assertThat(index.forcedUnreadableHitsForTest() - hitsBefore).as("candidates taken for unreadable").isPositive();
       assertThat(found).as("the answer").containsExactly(inGroup.getFirst().getFirst());
     } finally {
       index.setForcedUnreadableVectorIdsForTest(null);

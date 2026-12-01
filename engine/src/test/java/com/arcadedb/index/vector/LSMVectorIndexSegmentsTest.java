@@ -580,6 +580,29 @@ class LSMVectorIndexSegmentsTest {
   }
 
   /**
+   * The verified bodies of a base follow its segments: a re-key carries them to the new base, a deleted segment's is forgotten, and
+   * forgetting the base's numbers (a drop, the end of a re-key) leaves nothing of it.
+   */
+  @Test
+  void verifiedBodiesMoveWithARekeyAndGoWithTheirSegments() {
+    final String from = "target/verified-bodies-test/from";
+    final String to = "target/verified-bodies-test/to";
+    LSMVectorIndexSegments.bodyVerified(from, 3, 0xCAFEL);
+    LSMVectorIndexSegments.bodyVerified(from, 4, 0xBEEFL);
+    assertThat(LSMVectorIndexSegments.isBodyVerified(from, 3, 0xCAFEL)).isTrue();
+    assertThat(LSMVectorIndexSegments.isBodyVerified(from, 3, 0xBEEFL)).as("same number, other bytes").isFalse();
+
+    LSMVectorIndexSegments.moveVerifiedBodies(from, to);
+    assertThat(LSMVectorIndexSegments.verifiedBodiesForTest(from)).as("left at the old base").isZero();
+    assertThat(LSMVectorIndexSegments.isBodyVerified(to, 4, 0xBEEFL)).as("carried to the new base").isTrue();
+
+    LSMVectorIndexSegments.forgetVerifiedBody(to, 3);
+    assertThat(LSMVectorIndexSegments.verifiedBodiesForTest(to)).as("after one segment is deleted").isEqualTo(1);
+    LSMVectorIndexSegments.forgetNumbers(to);
+    assertThat(LSMVectorIndexSegments.verifiedBodiesForTest(to)).as("after the base is forgotten").isZero();
+  }
+
+  /**
    * A submitter retired (closed, dropped, superseded) while its refusal is being remembered: its forget() must not slip between the two
    * halves of the registration and leave the pool holding it in the refusal order, which the JVM-wide pool would keep until some
    * later task's end polled it.
@@ -603,16 +626,17 @@ class LSMVectorIndexSegmentsTest {
 
     final Object owner = new Object();
     final AtomicReference<Thread> forgetter = new AtomicReference<>();
+    final AtomicReference<Thread.State> reached = new AtomicReference<>();
     pool.setWhileRememberingForTest(() -> {
       final Thread t = new Thread(() -> pool.forget(owner));
       forgetter.set(t);
       t.start();
-      try {
-        // Expected to time out once the registration is atomic: the forget waits for it
-        t.join(200);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
+      // Observed, not slept on: the registration stays paused until the forget is blocked on the lock the registration holds (the
+      // atomic registration) or has finished inside the pause (a registration split in two halves). Either way the forget ran in the
+      // window this test is about
+      Awaitility.await().atMost(Duration.ofMinutes(1)).pollInterval(Duration.ofMillis(5))
+          .until(() -> t.getState() == Thread.State.BLOCKED || t.getState() == Thread.State.TERMINATED);
+      reached.set(t.getState());
     });
     try {
       pool.rememberRefusal(owner, () -> {
@@ -620,6 +644,7 @@ class LSMVectorIndexSegmentsTest {
     } finally {
       pool.setWhileRememberingForTest(null);
     }
+    assertThat(reached.get()).as("state of the forget while the registration was paused").isIn(Thread.State.BLOCKED, Thread.State.TERMINATED);
     forgetter.get().join(TimeUnit.MINUTES.toMillis(1));
     assertThat(forgetter.get().isAlive()).as("the forget ended").isFalse();
     assertThat(pool.remembers(owner)).as("the pool still references the forgotten submitter").isFalse();

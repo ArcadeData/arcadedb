@@ -75,6 +75,10 @@ class VectorDeltaSegmentCompactionTest {
   private static final VectorTypeSupport VTS          = VectorizationProvider.getInstance().getVectorTypeSupport();
 
   private final Map<RID, float[]> vectors = new LinkedHashMap<>();
+  // Set when a writer a hook started outlived its join: insert() stops between batches
+  private final AtomicBoolean     cancelWriters = new AtomicBoolean();
+  // A writer still running after its cancellation: the teardown leaves the database to it rather than drop it from under it
+  private volatile Thread         strandedWriter;
   private       DatabaseFactory   factory;
   private       Database          database;
   private       int               seed;
@@ -89,6 +93,15 @@ class VectorDeltaSegmentCompactionTest {
 
   @AfterEach
   void tearDown() {
+    final Thread stranded = strandedWriter;
+    if (stranded != null && stranded.isAlive()) {
+      // Not dropped under a live transaction. Failed loudly, with where the writer is stuck, rather than skipped: the next test of the
+      // class would start on the same path next to it, and a quiet skip turns one red test into several confusing ones
+      final AssertionError error = new AssertionError("writer " + stranded.getName()
+          + " still running after its cancellation: database left in place at " + DB_PATH);
+      error.setStackTrace(stranded.getStackTrace());
+      throw error;
+    }
     if (database != null && database.isOpen())
       database.drop();
     FileUtils.deleteRecursively(new File(DB_PATH));
@@ -316,6 +329,49 @@ class VectorDeltaSegmentCompactionTest {
   }
 
   /**
+   * The bodies the open after a crash verified are remembered per segment base, so a schema-reload successor does not read them again.
+   * A drop of the index forgets them, so the JVM-wide map holds no base whose segments are gone.
+   */
+  @Test
+  void aDropForgetsTheVerifiedBodiesOfItsSegments() {
+    final String base = verifiedAfterACrash();
+    database.command("sql", "DROP INDEX `Doc[embedding]`");
+    assertThat(LSMVectorIndexSegments.verifiedBodiesForTest(base)).as("verified bodies after the drop").isZero();
+  }
+
+  /**
+   * A compaction whose rebuild covers the segments deletes them, and forgets their verified bodies with them; any segment it keeps
+   * moves to the new base with its verified body (the move itself is pinned by LSMVectorIndexSegmentsTest).
+   */
+  @Test
+  void aCompactionLeavesNoVerifiedBodyAtTheOldBase() {
+    final String baseBefore = verifiedAfterACrash();
+    compact();
+    final LSMVectorIndex compacted = index();
+    final String baseAfter = compacted.segmentBasePathForTest();
+    assertThat(baseAfter).as("segment base after the compaction").isNotEqualTo(baseBefore);
+    assertThat(LSMVectorIndexSegments.verifiedBodiesForTest(baseBefore)).as("verified bodies left at the old base").isZero();
+    assertThat(LSMVectorIndexSegments.verifiedBodiesForTest(baseAfter)).as("verified bodies at the new base: one per segment kept")
+        .isEqualTo(compacted.getSegmentCountForTest());
+  }
+
+  /** Two segments, a crash, and the open after it, which verifies both bodies: returns their base. */
+  private String verifiedAfterACrash() {
+    final LSMVectorIndex before = loadIntoSegments(400);
+    assertThat(before.getSegmentCountForTest()).isEqualTo(2);
+    final String base = before.segmentBasePathForTest();
+    ((DatabaseInternal) database).kill();
+    // kill() left the files as a crash leaves them; close() only unregisters the instance
+    database.close();
+
+    database = factory.open();
+    configure(database);
+    assertThat(index().getSegmentCountForTest()).as("segments loaded after the crash").isEqualTo(2);
+    assertThat(LSMVectorIndexSegments.verifiedBodiesForTest(base)).as("bodies verified by the open after the crash").isEqualTo(2);
+    return base;
+  }
+
+  /**
    * Segments cut while the compaction builds its graph hold ids it does not cover, so they outlive it. The compaction renamed the index
    * and its graph is persisted under the new name: the segment files and their list move to that graph file's base, and the reopened
    * index finds them there.
@@ -503,9 +559,11 @@ class VectorDeltaSegmentCompactionTest {
 
   /**
    * Joins, bounded, a writer a hook started, once the operation that held it back released its locks: a hook whose own wait timed out
-   * returned with the writer still running, and the teardown must not drop the database under it.
+   * returned with the writer still running, and the teardown must not drop the database under it. A writer still running after the
+   * join is cancelled (it stops between batches) and given the cleanup limit to finish its batch; one still running after that is left
+   * the database, which the teardown then does not drop.
    */
-  private static void joinWriter(final AtomicReference<Thread> writerRef) {
+  private void joinWriter(final AtomicReference<Thread> writerRef) {
     final Thread writer = writerRef.get();
     if (writer == null)
       return;
@@ -514,7 +572,18 @@ class VectorDeltaSegmentCompactionTest {
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
     }
+    if (writer.isAlive()) {
+      cancelWriters.set(true);
+      try {
+        writer.join(TimeUnit.MINUTES.toMillis(1));
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      if (writer.isAlive())
+        strandedWriter = writer;
+    }
     assertThat(writer.isAlive()).as("the writer the hook started ended").isFalse();
+    assertThat(cancelWriters.get()).as("the writer the hook started was cancelled").isFalse();
   }
 
   private static long stat(final LSMVectorIndex index, final String name) {
@@ -522,7 +591,7 @@ class VectorDeltaSegmentCompactionTest {
   }
 
   private void insert(final int count) {
-    for (int done = 0; done < count; done += BATCH) {
+    for (int done = 0; done < count && !cancelWriters.get(); done += BATCH) {
       final int n = Math.min(BATCH, count - done);
       final float[][] batch = new float[n][];
       synchronized (this) {

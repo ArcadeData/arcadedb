@@ -116,18 +116,30 @@ class VectorDeltaSegmentCutTest {
   /**
    * The publish of a cut opens the segment it just wrote under the index write lock: it must not read the graph file through for its
    * checksum again there (every writer and searcher of the index would wait on a read of the whole file). The write computed the
-   * checksum from the forced file already: one read per cut, none under the lock.
+   * checksum from the forced file already: one read per cut, and that one on a thread holding no lock of the index.
    */
   @Test
   void aCutReadsItsGraphFileForTheChecksumOnceOutsideThePublish() {
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 500);
     final LSMVectorIndex index = index();
-    final long readsBefore = LSMVectorIndexSegmentFile.graphChecksumReadsForTest();
-    insert(500);
-    awaitCutsSettled(index, 500);
-    assertThat(index.getSegmentCountForTest()).as("segments cut").isEqualTo(1);
-    assertThat(LSMVectorIndexSegmentFile.graphChecksumReadsForTest() - readsBefore).as("graph files read for their checksum")
-        .isEqualTo(1L);
+    final String directory = new File(DB_PATH).getAbsolutePath();
+    final List<Boolean> lockHeldAtRead = new CopyOnWriteArrayList<>();
+    LSMVectorIndexSegmentFile.setOnGraphChecksumReadForTest(path -> {
+      if (path.toAbsolutePath().startsWith(directory))
+        lockHeldAtRead.add(index.holdsIndexLockForTest());
+    });
+    try {
+      final long readsBefore = LSMVectorIndexSegmentFile.graphChecksumReadsForTest();
+      insert(500);
+      awaitCutsSettled(index, 500);
+      assertThat(index.getSegmentCountForTest()).as("segments cut").isEqualTo(1);
+      assertThat(lockHeldAtRead).as("index lock held by the thread reading this fixture's graph file, per read").doesNotContain(true);
+      assertThat(LSMVectorIndexSegmentFile.graphChecksumReadsForTest() - readsBefore).as("graph files read for their checksum")
+          .isEqualTo(1L);
+      assertThat(lockHeldAtRead).as("reads of this fixture's graph file").hasSize(1);
+    } finally {
+      LSMVectorIndexSegmentFile.setOnGraphChecksumReadForTest(null);
+    }
   }
 
   @Test
@@ -429,7 +441,72 @@ class VectorDeltaSegmentCutTest {
   }
 
   /**
-   * The build pool cannot start a worker (no native thread left): the cut's submission fails to the writer, and the "cut in flight"
+   * The cut is optional work: a pool that cannot start a worker for it (no native thread left) does not fail the commit whose write
+   * asked for it. The records are committed and searchable from the buffer, and the pool remembers the index for a later turn.
+   */
+  @Test
+  void aCommitIsNotFailedByACutWhoseWorkerCannotStart() {
+    final LSMVectorIndex index = index();
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 500);
+    final AtomicInteger threadsAsked = new AtomicInteger();
+    final LSMVectorIndexSegments.BuildPool broken = new LSMVectorIndexSegments.BuildPool(1, r -> {
+      threadsAsked.incrementAndGet();
+      throw new OutOfMemoryError("unable to create native thread");
+    });
+    index.setBuildPoolForTest(broken);
+    try {
+      final AtomicReference<Set<RID>> written = new AtomicReference<>();
+      assertThat(catchThrowable(() -> written.set(insert(500)))).as("the commits that asked for the cut").isNull();
+      assertThat(written.get()).as("records committed").hasSize(500);
+      assertThat(threadsAsked.get()).as("worker starts tried").isGreaterThanOrEqualTo(1);
+      assertThat(index.isSegmentCutInFlightForTest()).as("cut in flight after the failed submission").isFalse();
+      assertThat(broken.remembers(index)).as("the pool remembers the index for a later turn").isTrue();
+      assertThat(index.getDeltaSizeForTest()).as("buffer, nothing cut").isEqualTo(500);
+      assertThat(index.countEntries()).as("live vectors").isEqualTo(500L);
+    } finally {
+      index.setBuildPoolForTest(LSMVectorIndexSegments.BUILD_POOL);
+      broken.shutdown();
+    }
+  }
+
+  /**
+   * While no worker thread can be started, every write past the segment size asks for a cut that fails to start: the WARNING is
+   * logged once per index, not once per write, until a cut of the index starts again.
+   */
+  @Test
+  void aWorkerStartFailureIsWarnedOnceUntilACutStartsAgain() {
+    final LSMVectorIndex index = index();
+    insert(500);
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 500);
+    final LSMVectorIndexSegments.BuildPool broken = new LSMVectorIndexSegments.BuildPool(1, r -> {
+      throw new OutOfMemoryError("unable to create native thread");
+    });
+    final List<String> logged = new CopyOnWriteArrayList<>();
+    final Logger original = LogManager.instance().getLogger();
+    LogManager.instance().setLogger(new SevereCapture(logged, original, Level.WARNING));
+    try {
+      for (int i = 0; i < 3; i++)
+        index.maybeCutSegment(broken);
+      assertThat(logged.stream().filter(m -> m.contains("not started")).count()).as("warnings for three failed starts").isEqualTo(1L);
+
+      // A cut that starts re-arms the warning
+      index.maybeCutSegment();
+      awaitCutsSettled(index, 500);
+      assertThat(index.getSegmentCountForTest()).as("segments cut once a thread was there").isEqualTo(1);
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 0);
+      insert(500);
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 500);
+      index.maybeCutSegment(broken);
+      assertThat(logged.stream().filter(m -> m.contains("not started")).count()).as("warnings after a cut started in between")
+          .isEqualTo(2L);
+    } finally {
+      LogManager.instance().setLogger(original);
+      broken.shutdown();
+    }
+  }
+
+  /**
+   * The build pool cannot start a worker (no native thread left): the cut is not started, the writer is not failed, and the "cut in flight"
    * flag is cleared, so the next write cuts as usual instead of never cutting this index again.
    */
   @Test
@@ -441,8 +518,8 @@ class VectorDeltaSegmentCutTest {
       throw new OutOfMemoryError("unable to create native thread");
     });
     try {
-      assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the submission's failure")
-          .isInstanceOf(OutOfMemoryError.class);
+      assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the failed submission, not thrown to the writer")
+          .isNull();
       assertThat(index.isSegmentCutInFlightForTest()).as("cut in flight after the failed submission").isFalse();
     } finally {
       broken.shutdown();
@@ -470,7 +547,7 @@ class VectorDeltaSegmentCutTest {
       throw new OutOfMemoryError("unable to create native thread");
     });
     try {
-      assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the first submission").isInstanceOf(OutOfMemoryError.class);
+      assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the first submission, not thrown").isNull();
       assertThat(broken.remembers(index)).as("the index remembered after its failed submission").isTrue();
       final int askedBefore = threadsAsked.get();
 
@@ -527,8 +604,8 @@ class VectorDeltaSegmentCutTest {
     });
     try {
       for (final LSMVectorIndex index : indexes) {
-        assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the submission of %s", index.getName())
-            .isInstanceOf(OutOfMemoryError.class);
+        assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the submission of %s, not thrown", index.getName())
+            .isNull();
         assertThat(broken.remembers(index)).as("%s remembered after its failed submission", index.getName()).isTrue();
       }
       final int askedBefore = threadsAsked.get();
@@ -570,7 +647,7 @@ class VectorDeltaSegmentCutTest {
       throw new OutOfMemoryError("unable to create native thread");
     });
     try {
-      assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the submission's failure").isInstanceOf(OutOfMemoryError.class);
+      assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the failed submission, not thrown").isNull();
       assertThat(index.isSegmentCutInFlightForTest()).as("cut in flight after the failed submission").isFalse();
       assertThat(broken.remembers(index)).as("the pool remembers the index whose submission failed").isTrue();
       assertThat(threadsAsked.get()).as("worker starts tried").isEqualTo(1);
@@ -678,8 +755,12 @@ class VectorDeltaSegmentCutTest {
       assertThat(busy.getSegmentCountForTest()).as("segments of the busy index").isEqualTo(1);
       assertThat(refused.getDeltaSizeForTest()).as("buffer of the refused index").isZero();
     } finally {
-      awaitNoCutInFlight(busy, refused);
-      pool.shutdown();
+      // The pool is shut even when the bounded wait fails: no test leaves a thread of its own behind
+      try {
+        awaitNoCutInFlight(busy, refused);
+      } finally {
+        pool.shutdown();
+      }
     }
   }
 
@@ -749,8 +830,11 @@ class VectorDeltaSegmentCutTest {
       release.countDown();
       busy.setBeforeSegmentPublishForTest(null);
       pool.setOnRefusalForTest(null);
-      awaitNoCutInFlight(busy, refused);
-      pool.shutdown();
+      try {
+        awaitNoCutInFlight(busy, refused);
+      } finally {
+        pool.shutdown();
+      }
     }
   }
 
@@ -782,41 +866,45 @@ class VectorDeltaSegmentCutTest {
     // refusals on it
     final LSMVectorIndexSegments.BuildPool pool = new LSMVectorIndexSegments.BuildPool(1);
     busy.setBuildPoolForTest(pool);
-    for (final LSMVectorIndex index : refused)
-      index.setBuildPoolForTest(pool);
+    // The pool is shut in the outermost finally, whatever fails before: an assertion, the settle wait or the bounded in-flight wait
+    try {
+      for (final LSMVectorIndex index : refused)
+        index.setBuildPoolForTest(pool);
 
-    final CountDownLatch parked = new CountDownLatch(1);
-    final CountDownLatch release = new CountDownLatch(1);
-    busy.setBeforeSegmentPublishForTest(() -> {
-      parked.countDown();
+      final CountDownLatch parked = new CountDownLatch(1);
+      final CountDownLatch release = new CountDownLatch(1);
+      busy.setBeforeSegmentPublishForTest(() -> {
+        parked.countDown();
+        try {
+          release.await(1, TimeUnit.MINUTES);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      });
       try {
-        release.await(1, TimeUnit.MINUTES);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-    });
-    try {
-      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 100);
-      busy.maybeCutSegment();
-      assertThat(parked.await(1, TimeUnit.MINUTES)).as("the busy index's cut holds the thread").isTrue();
-      for (final LSMVectorIndex index : refused)
-        index.maybeCutSegment();
-      assertThat(pool.pendingCount()).as("refused indexes the pool remembers").isEqualTo(2);
+        database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 100);
+        busy.maybeCutSegment();
+        assertThat(parked.await(1, TimeUnit.MINUTES)).as("the busy index's cut holds the thread").isTrue();
+        for (final LSMVectorIndex index : refused)
+          index.maybeCutSegment();
+        assertThat(pool.pendingCount()).as("refused indexes the pool remembers").isEqualTo(2);
 
-      refused.get(0).onSuperseded();
-      assertThat(pool.pendingCount()).as("after the retirement").isEqualTo(1);
-      database.command("sql", "DROP INDEX `Dropped[embedding]`");
-      assertThat(pool.pendingCount()).as("after the drop, which closes it").isZero();
-      for (final LSMVectorIndex index : refused)
-        assertThat(pool.remembers(index)).as("the pool still references %s", index.getName()).isFalse();
+        refused.get(0).onSuperseded();
+        assertThat(pool.pendingCount()).as("after the retirement").isEqualTo(1);
+        database.command("sql", "DROP INDEX `Dropped[embedding]`");
+        assertThat(pool.pendingCount()).as("after the drop, which closes it").isZero();
+        for (final LSMVectorIndex index : refused)
+          assertThat(pool.remembers(index)).as("the pool still references %s", index.getName()).isFalse();
+      } finally {
+        release.countDown();
+        busy.setBeforeSegmentPublishForTest(null);
+      }
+      try {
+        awaitCutsSettled(busy, 100);
+      } finally {
+        awaitNoCutInFlight(busy);
+      }
     } finally {
-      release.countDown();
-      busy.setBeforeSegmentPublishForTest(null);
-    }
-    try {
-      awaitCutsSettled(busy, 100);
-    } finally {
-      awaitNoCutInFlight(busy);
       pool.shutdown();
     }
   }
@@ -1055,10 +1143,17 @@ class VectorDeltaSegmentCutTest {
   private static final class SevereCapture implements Logger {
     private final List<String> captured;
     private final Logger       delegate;
+    private final Level        lowest;
 
     SevereCapture(final List<String> captured, final Logger delegate) {
+      this(captured, delegate, Level.SEVERE);
+    }
+
+    /** Captures the messages at {@code lowest} and above. */
+    SevereCapture(final List<String> captured, final Logger delegate, final Level lowest) {
       this.captured = captured;
       this.delegate = delegate;
+      this.lowest = lowest;
     }
 
     @Override
@@ -1066,7 +1161,7 @@ class VectorDeltaSegmentCutTest {
         final Object arg1, final Object arg2, final Object arg3, final Object arg4, final Object arg5, final Object arg6, final Object arg7,
         final Object arg8, final Object arg9, final Object arg10, final Object arg11, final Object arg12, final Object arg13,
         final Object arg14, final Object arg15, final Object arg16, final Object arg17) {
-      if (level == Level.SEVERE)
+      if (level.intValue() >= lowest.intValue())
         captured.add(message);
       delegate.log(requester, level, message, exception, context, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11,
           arg12, arg13, arg14, arg15, arg16, arg17);
@@ -1075,7 +1170,7 @@ class VectorDeltaSegmentCutTest {
     @Override
     public void log(final Object requester, final Level level, final String message, final Throwable exception, final String context,
         final Object... args) {
-      if (level == Level.SEVERE)
+      if (level.intValue() >= lowest.intValue())
         captured.add(message);
       delegate.log(requester, level, message, exception, context, args);
     }

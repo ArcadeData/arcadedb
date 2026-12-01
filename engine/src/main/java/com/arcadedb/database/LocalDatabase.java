@@ -364,6 +364,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   private final      Map<String, Object>                       wrappers                  = new ConcurrentHashMap<>();
   private            File                                      lockFile;
+  // Whether this open found database.lck (the database was not closed cleanly) and so replayed the WAL, for the whole session
+  private volatile   boolean                                   openedAfterUncleanShutdown;
   private            RandomAccessFile                          lockFileIO;
   private            FileChannel                               lockFileIOChannel;
   private            FileLock                                  lockFileLock;
@@ -5052,6 +5054,15 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
+   * Whether this open of the database found it not closed cleanly ({@code database.lck} present, so the WAL was replayed). Kept for
+   * the whole session: a component that trusts what a clean close forced to the disk, and verifies it only after a crash, asks this
+   * also when it loads lazily, after the open.
+   */
+  public boolean isOpenedAfterUncleanShutdown() {
+    return openedAfterUncleanShutdown;
+  }
+
+  /**
    * Takes ownership of the database before any of its content is touched: acquires the exclusive lock on
    * {@code database.lck} and settles the read-only rejection. Runs BEFORE the schema is loaded, because loading a
    * database that needs recovery writes to it - the sorted-index-build marker cleanup drops component files, and a
@@ -5219,6 +5230,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
         // OWN THE DATABASE BEFORE READING IT: LOADING THE SCHEMA OF A CRASHED DATABASE WRITES TO IT.
         final boolean recoveryPending = prepareRecovery();
+        openedAfterUncleanShutdown = recoveryPending;
 
         // #6075 (challenge C8): the copy-on-write shadow of a snapshot window is pure scratch - recovery never reads
         // it - so a crash mid-window leaves nothing but an orphan file to delete. Only an owner of the database can say

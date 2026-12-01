@@ -43,6 +43,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import java.util.logging.Level;
 import java.util.zip.CRC32C;
@@ -61,9 +62,10 @@ import java.util.zip.CRC32C;
  * ascending: a negative id marks an ordinal that compaction found dead.
  * <p>
  * The graph file's body is pinned by a CRC32C of its bytes ({@link #graphChecksumOf}), taken once it is forced to the disk and
- * recorded with the segment in the {@code .vecsegs} list: {@link #load} reads the file through once and drops a segment whose bytes
- * changed at the same length (a flipped bit, a torn write inside the body), which the length check cannot see and a search would
- * otherwise serve as wrong distances or wrong neighbours.
+ * recorded with the segment in the {@code .vecsegs} list. The open after an unclean shutdown reads the file through once and drops a
+ * segment whose bytes changed at the same length (a torn write inside the body), which the length check cannot see and a search would
+ * otherwise serve as wrong distances or wrong neighbours. A clean open does not read the body: the close forced every file, and a
+ * segment file is never written again after its own fsync, so the open's cost stays the small ids files, whatever the segments' size.
  */
 public class LSMVectorIndexSegmentFile {
   public static final String GRAPH_EXT = "vecseg";
@@ -77,6 +79,8 @@ public class LSMVectorIndexSegmentFile {
 
   /** Graph files read through for their checksum, by the whole JVM: one per write and one per open, for tests. */
   private static final AtomicLong GRAPH_CHECKSUM_READS = new AtomicLong();
+  /** Called with the graph file on the reading thread before each read for the checksum, for tests. */
+  private static volatile Consumer<Path> onGraphChecksumReadForTest;
 
   /** Makes the staging names of every writer of the JVM unique, see {@link #writeStaged}. */
   private static final AtomicLong STAGING_SEQUENCE = new AtomicLong();
@@ -254,7 +258,11 @@ public class LSMVectorIndexSegmentFile {
     return load(expectedDimensions, expectedSimilarity, expectedChecksum, 0L, false);
   }
 
-  private Loaded load(final int expectedDimensions, final VectorSimilarityFunction expectedSimilarity, final long expectedChecksum,
+  /**
+   * @param verifyGraph whether to read the graph file through and compare its CRC32C with {@code expectedGraphChecksum}: the open
+   *                    after an unclean shutdown does, a clean open does not (the length, ids and stamp are checked either way)
+   */
+  Loaded load(final int expectedDimensions, final VectorSimilarityFunction expectedSimilarity, final long expectedChecksum,
       final long expectedGraphChecksum, final boolean verifyGraph) {
     if (!Files.exists(graphPath) || !Files.exists(idsPath))
       return null;
@@ -323,6 +331,10 @@ public class LSMVectorIndexSegmentFile {
     return GRAPH_CHECKSUM_READS.get();
   }
 
+  static void setOnGraphChecksumReadForTest(final Consumer<Path> hook) {
+    onGraphChecksumReadForTest = hook;
+  }
+
   /** Removes both final files and this writer's staged ones, quietly. */
   public void delete() {
     deleteQuietly(graphPath);
@@ -372,6 +384,9 @@ public class LSMVectorIndexSegmentFile {
   /** The CRC32C of the whole file at {@code path}, read in blocks through one reused buffer. */
   static long graphChecksumOf(final Path path) throws IOException {
     GRAPH_CHECKSUM_READS.incrementAndGet();
+    final Consumer<Path> hook = onGraphChecksumReadForTest;
+    if (hook != null)
+      hook.accept(path);
     final CRC32C crc = new CRC32C();
     final ByteBuffer buffer = ByteBuffer.allocate(CHECKSUM_BLOCK);
     try (final FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {

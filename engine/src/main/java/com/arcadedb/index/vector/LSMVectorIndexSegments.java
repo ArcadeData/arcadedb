@@ -90,6 +90,41 @@ public final class LSMVectorIndexSegments {
   public static final BuildPool BUILD_POOL = new BuildPool(GlobalConfiguration.VECTOR_INDEX_SEGMENT_BUILD_THREADS.getValueAsInteger());
 
   /**
+   * The next segment number of each index base, for the whole JVM (issue #13954). Two instances of one index can be alive on the
+   * same base at once (a schema-reload successor and the instance it replaces, a closed instance whose cut outlived the close and
+   * the reopened one), each with the {@code .vecsegs} it read. A segment's files are renamed into place with REPLACE_EXISTING, so
+   * two of them handing out the same number could overwrite each other's published files; reserving every number here means no
+   * two writers of the JVM ever share one, and a segment's final names belong to it alone (which is also what lets a merge or a
+   * rebuild delete them by number). Seeded from the list each reserver read, the larger of the two winning, so a number persisted
+   * by an earlier run is never handed out again. One small entry per base the JVM ever cut a segment of.
+   */
+  private static final ConcurrentHashMap<String, AtomicInteger> NEXT_NUMBER = new ConcurrentHashMap<>();
+
+  /**
+   * The numbers of each base reserved by a writer that has not ended yet (issue #13954): its files may be on disk under staged or
+   * final names without being listed. Added by {@link #reserveNumber}, removed by {@link #releaseNumber} once the writer listed its
+   * segment or removed its files.
+   */
+  private static final ConcurrentHashMap<String, Set<Integer>> IN_FLIGHT = new ConcurrentHashMap<>();
+
+  /**
+   * The segment graph bodies this JVM read through and found matching their CRC32C, per index base, each as its segment number and
+   * that checksum (issue #13954). Only the open after an unclean shutdown verifies bodies; a schema-reload successor of that session
+   * loads the same segments again and skips the ones listed here. A number is never handed out twice per base in this JVM, and the
+   * checksum is part of the key, so an entry cannot vouch for other bytes. Filled only by such opens, one small entry per segment.
+   */
+  private static final ConcurrentHashMap<String, Set<Long>> VERIFIED_BODIES = new ConcurrentHashMap<>();
+
+  /** Searchers kept idle per segment. */
+  private static final int POOL_SIZE = 4;
+
+  /** A segment is immutable, so the searcher pool epoch never moves. */
+  private static final long EPOCH = 0L;
+
+  /** The segments published for search, replaced as a whole (copy on write). */
+  private volatile Segment[] published = NONE;
+
+  /**
    * The dedicated pool that builds delta segments (issue #13954), shared by all the vector indexes of the JVM and sized by
    * {@code arcadedb.vectorIndex.segmentBuildThreads}. Daemon threads named {@code ArcadeDB-VectorSegmentBuild-N}.
    * <p>
@@ -437,17 +472,6 @@ public final class LSMVectorIndexSegments {
   }
 
   /**
-   * The next segment number of each index base, for the whole JVM (issue #13954). Two instances of one index can be alive on the
-   * same base at once (a schema-reload successor and the instance it replaces, a closed instance whose cut outlived the close and
-   * the reopened one), each with the {@code .vecsegs} it read. A segment's files are renamed into place with REPLACE_EXISTING, so
-   * two of them handing out the same number could overwrite each other's published files; reserving every number here means no
-   * two writers of the JVM ever share one, and a segment's final names belong to it alone (which is also what lets a merge or a
-   * rebuild delete them by number). Seeded from the list each reserver read, the larger of the two winning, so a number persisted
-   * by an earlier run is never handed out again. One small entry per base the JVM ever cut a segment of.
-   */
-  private static final ConcurrentHashMap<String, AtomicInteger> NEXT_NUMBER = new ConcurrentHashMap<>();
-
-  /**
    * Reserves a segment number of {@code base}, never handed out before in this JVM and not below {@code listedNext} (the
    * {@code nextNumber} of the {@code .vecsegs} the caller read).
    */
@@ -465,12 +489,42 @@ public final class LSMVectorIndexSegments {
     }
   }
 
-  /**
-   * The numbers of each base reserved by a writer that has not ended yet (issue #13954): its files may be on disk under staged or
-   * final names without being listed. Added by {@link #reserveNumber}, removed by {@link #releaseNumber} once the writer listed its
-   * segment or removed its files.
-   */
-  private static final ConcurrentHashMap<String, Set<Integer>> IN_FLIGHT = new ConcurrentHashMap<>();
+  /** Records that the graph body of segment {@code number} of {@code base}, with CRC32C {@code graphChecksum}, was verified. */
+  static void bodyVerified(final String base, final int number, final long graphChecksum) {
+    VERIFIED_BODIES.computeIfAbsent(base, k -> ConcurrentHashMap.newKeySet()).add(bodyKey(number, graphChecksum));
+  }
+
+  /** Whether {@link #bodyVerified} recorded segment {@code number} of {@code base} with that checksum. */
+  static boolean isBodyVerified(final String base, final int number, final long graphChecksum) {
+    final Set<Long> verified = VERIFIED_BODIES.get(base);
+    return verified != null && verified.contains(bodyKey(number, graphChecksum));
+  }
+
+  /** Forgets the verified body of segment {@code number} of {@code base}, whose files are deleted; the base too once it holds none. */
+  static void forgetVerifiedBody(final String base, final int number) {
+    VERIFIED_BODIES.computeIfPresent(base, (k, verified) -> {
+      verified.removeIf(key -> (int) (key >>> 32) == number);
+      return verified.isEmpty() ? null : verified;
+    });
+  }
+
+  /** Carries the verified bodies of {@code from} to {@code to}: a re-key moves the files unchanged, under the same numbers. */
+  static void moveVerifiedBodies(final String from, final String to) {
+    final Set<Long> verified = VERIFIED_BODIES.remove(from);
+    if (verified != null && !verified.isEmpty())
+      VERIFIED_BODIES.computeIfAbsent(to, k -> ConcurrentHashMap.newKeySet()).addAll(verified);
+  }
+
+  /** How many verified bodies {@link #VERIFIED_BODIES} holds for {@code base}. For tests. */
+  static int verifiedBodiesForTest(final String base) {
+    final Set<Long> verified = VERIFIED_BODIES.get(base);
+    return verified == null ? 0 : verified.size();
+  }
+
+  private static long bodyKey(final int number, final long graphChecksum) {
+    // The CRC32C is 32 bits wide: the number in the high half, the checksum in the low one
+    return ((long) number << 32) | (graphChecksum & 0xFFFFFFFFL);
+  }
 
   /** The writer of {@code number} ended: its segment is listed, or its files are gone. */
   static void releaseNumber(final String base, final int number) {
@@ -595,8 +649,13 @@ public final class LSMVectorIndexSegments {
     return -1;
   }
 
-  /** Forgets the numbers of {@code base}, whose index was dropped: its segment files and list are gone with it. */
+  /**
+   * Forgets the numbers of {@code base}, whose index was dropped or whose segments moved to another base: its segment files and list
+   * are gone from it. Its verified bodies too, so {@link #VERIFIED_BODIES} holds no base that has no segment any more (a re-key moves
+   * them first, see {@link #moveVerifiedBodies}).
+   */
   static void forgetNumbers(final String base) {
+    VERIFIED_BODIES.remove(base);
     NEXT_NUMBER.remove(base);
     final Set<Integer> inFlight = IN_FLIGHT.get(base);
     if (inFlight != null && inFlight.isEmpty())
@@ -708,12 +767,6 @@ public final class LSMVectorIndexSegments {
     return fill;
   }
 
-  /** Searchers kept idle per segment. */
-  private static final int POOL_SIZE = 4;
-
-  /** A segment is immutable, so the searcher pool epoch never moves. */
-  private static final long EPOCH = 0L;
-
   /**
    * One opened segment: its list entry, the loaded graph with its ids and a searcher pool of its own.
    */
@@ -801,8 +854,6 @@ public final class LSMVectorIndexSegments {
   interface SegmentHitConsumer {
     void accept(int vectorId, RID rid, float score);
   }
-
-  private volatile Segment[] published = NONE;
 
   Segment[] snapshot() {
     return published;

@@ -30,6 +30,7 @@ import com.arcadedb.log.Logger;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.Pair;
+import io.github.jbellis.jvector.graph.disk.OnDiskGraphIndex;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
@@ -83,6 +84,10 @@ class VectorDeltaSegmentRebuildTest {
   private static final VectorTypeSupport VTS        = VectorizationProvider.getInstance().getVectorTypeSupport();
 
   private final Map<RID, float[]> vectors = new LinkedHashMap<>();
+  // Set when a writer a hook started outlived its join: insert() stops between batches
+  private final AtomicBoolean     cancelWriters = new AtomicBoolean();
+  // A writer still running after its cancellation: the teardown leaves the database to it rather than drop it from under it
+  private volatile Thread         strandedWriter;
   private       DatabaseFactory   factory;
   private       Database          database;
   private       int               seed;
@@ -102,6 +107,15 @@ class VectorDeltaSegmentRebuildTest {
 
   @AfterEach
   void tearDown() {
+    final Thread stranded = strandedWriter;
+    if (stranded != null && stranded.isAlive()) {
+      // Not dropped under a live transaction. Failed loudly, with where the writer is stuck, rather than skipped: the next test of the
+      // class would start on the same path next to it, and a quiet skip turns one red test into several confusing ones
+      final AssertionError error = new AssertionError("writer " + stranded.getName()
+          + " still running after its cancellation: database left in place at " + DB_PATH);
+      error.setStackTrace(stranded.getStackTrace());
+      throw error;
+    }
     if (database != null && database.isOpen())
       database.drop();
     FileUtils.deleteRecursively(new File(DB_PATH));
@@ -205,8 +219,12 @@ class VectorDeltaSegmentRebuildTest {
   }
 
   private void rebuildWithItsMissedWritesCut(final String extra) throws Exception {
+    final boolean onDisk = !extra.isEmpty();
     final LSMVectorIndex index = createIndex("COSINE", extra);
     buildMainGraph(index);
+    // The on-disk arm is the swap of the published graph for its on-disk form: recorded, so a skipped or failed swap fails the test
+    final AtomicInteger swaps = new AtomicInteger();
+    index.setBeforeOnDiskGraphSwapForTest(swaps::incrementAndGet);
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 200);
     final AtomicReference<Throwable> failure = new AtomicReference<>();
     final AtomicReference<Thread> writerRef = new AtomicReference<>();
@@ -236,12 +254,20 @@ class VectorDeltaSegmentRebuildTest {
       index.buildVectorGraphNow();
     } finally {
       index.setAfterLiveSetReadForTest(null);
+      index.setBeforeOnDiskGraphSwapForTest(null);
       joinWriter(writerRef);
     }
     assertThat(failure.get()).as("the writes made during the rebuild").isNull();
     assertThat(bufferedAtPublish.get()).as("buffer as the rebuild publishes: every missed write was cut").isZero();
     assertThat(index.getSegmentCountForTest()).as("segments holding the missed writes").isGreaterThanOrEqualTo(5);
     assertThat(stat(index, "graphNodeCount")).as("main graph, the missed writes left out").isEqualTo(BASE);
+    if (onDisk) {
+      assertThat(swaps.get()).as("swaps of the rebuilt graph for its on-disk form").isEqualTo(1);
+      assertThat(index.getGraphIndex()).as("graph form published by the swap").isInstanceOf(OnDiskGraphIndex.class);
+    } else
+      assertThat(swaps.get()).as("swaps of an in-memory index").isZero();
+    // MUTABLE in both arms: the swap promotes to IMMUTABLE only when no segment holds a row the graph lacks, and here the segments
+    // hold every missed write
     assertThat(stat(index, "graphState")).as("graph state after the rebuild (2 = MUTABLE)").isEqualTo(2L);
     assertEveryRecordFoundOnce(index);
   }
@@ -263,6 +289,8 @@ class VectorDeltaSegmentRebuildTest {
     final AtomicReference<RID> missedRid = new AtomicReference<>();
     final CountDownLatch replayed = new CountDownLatch(1);
     final CountDownLatch pagesRead = new CountDownLatch(1);
+    // Set when the test fails before the build reads the pages: the committer rolls back instead of completing
+    final AtomicBoolean abort = new AtomicBoolean();
     final AtomicReference<Throwable> failure = new AtomicReference<>();
     final Thread committer = new Thread(() -> {
       try {
@@ -273,48 +301,61 @@ class VectorDeltaSegmentRebuildTest {
         replayed.countDown();
         if (!pagesRead.await(1, TimeUnit.MINUTES))
           throw new IllegalStateException("the rebuild did not read the pages");
-        transaction.commit2ndPhase(phase1);
+        if (abort.get())
+          database.rollback();
+        else
+          transaction.commit2ndPhase(phase1);
       } catch (final Throwable t) {
         failure.set(t);
         replayed.countDown();
       }
     });
     committer.start();
-    assertThat(replayed.await(1, TimeUnit.MINUTES)).isTrue();
-    assertThat(failure.get()).isNull();
-    assertThat(index.getDeltaSizeForTest()).as("the replayed vector is buffered").isEqualTo(200);
-
-    // A cut while the commit is in flight: the replayed vector stays in the buffer, which leaves the cut a row short. Waited for by its
-    // turn, not by the in-flight flag alone: a submission the pool refused clears the flag too, without the cut ever looking
-    final AtomicInteger turns = new AtomicInteger();
-    index.setAfterSegmentCutTurnForTest(turns::incrementAndGet);
-    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 200);
+    // Everything after the start is in the scope that releases and joins the committer, so no failure sends the test into the teardown
+    // while the committer still owns a phase-one transaction
     try {
-      index.maybeCutSegment();
-      Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50))
-          .until(() -> turns.get() >= 1 && !index.isSegmentCutInFlightForTest());
-    } finally {
-      index.setAfterSegmentCutTurnForTest(null);
-    }
-    assertThat(index.getSegmentCountForTest()).as("segments cut while the commit is in flight").isZero();
-    final int missedId = index.residentLocationsForTest().getVectorIdsForRid(missedRid.get())[0];
-    assertThat(index.deltaVectorIdsForTest()).as("the buffer, while the commit is in flight").contains(missedId).hasSize(200);
+      assertThat(replayed.await(1, TimeUnit.MINUTES)).isTrue();
+      assertThat(failure.get()).isNull();
+      assertThat(index.getDeltaSizeForTest()).as("the replayed vector is buffered").isEqualTo(200);
 
-    // The whole build runs while the commit is between its phases: it cannot read the record, and takes the vector from the buffer.
-    // The commit completes before the publish (the persist of the graph waits for the commit's file lock), and its conclusion asks for
-    // the cut it held back
-    index.setBeforeGraphPublishForTest(() -> {
-      pagesRead.countDown();
+      // A cut while the commit is in flight: the replayed vector stays in the buffer, which leaves the cut a row short. Waited for by
+      // its turn, not by the in-flight flag alone: a submission the pool refused clears the flag too, without the cut ever looking. And
+      // not past the committer's end: a turn admitted after its wait expired would let the build below run with no commit in flight
+      final AtomicInteger turns = new AtomicInteger();
+      index.setAfterSegmentCutTurnForTest(turns::incrementAndGet);
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 200);
       try {
-        committer.join(TimeUnit.MINUTES.toMillis(1));
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
+        index.maybeCutSegment();
+        Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50))
+            .until(() -> failure.get() != null || (turns.get() >= 1 && !index.isSegmentCutInFlightForTest()));
+        assertThat(failure.get()).as("the committer ended before the cut turn").isNull();
+      } finally {
+        index.setAfterSegmentCutTurnForTest(null);
       }
-    });
-    try {
-      index.buildVectorGraphNow();
+      assertThat(index.getSegmentCountForTest()).as("segments cut while the commit is in flight").isZero();
+      final int missedId = index.residentLocationsForTest().getVectorIdsForRid(missedRid.get())[0];
+      assertThat(index.deltaVectorIdsForTest()).as("the buffer, while the commit is in flight").contains(missedId).hasSize(200);
+
+      // The whole build runs while the commit is between its phases: it cannot read the record, and takes the vector from the buffer.
+      // The commit completes before the publish (the persist of the graph waits for the commit's file lock), and its conclusion asks
+      // for the cut it held back
+      index.setBeforeGraphPublishForTest(() -> {
+        pagesRead.countDown();
+        try {
+          committer.join(TimeUnit.MINUTES.toMillis(1));
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      try {
+        index.buildVectorGraphNow();
+      } finally {
+        index.setBeforeGraphPublishForTest(null);
+      }
     } finally {
-      index.setBeforeGraphPublishForTest(null);
+      // Not released by the build: roll the commit back rather than complete it
+      if (pagesRead.getCount() > 0)
+        abort.set(true);
       pagesRead.countDown();
       committer.join(TimeUnit.MINUTES.toMillis(1));
     }
@@ -330,6 +371,194 @@ class VectorDeltaSegmentRebuildTest {
     final List<Pair<RID, Float>> found = index.findNeighborsFromVector(missed, 1, EF_SEARCH);
     assertThat(found).hasSize(1);
     assertThat(found.getFirst().getFirst()).as("the record holding the query vector is the nearest").isEqualTo(missedRid.get());
+    assertEveryRecordFoundOnce(index);
+  }
+
+  /**
+   * A write counted before the rebuild's snapshot (so the publish pays its charge off) that the build could not read, and that a
+   * cut moved into a segment: the publish keeps the graph MUTABLE and gives that write its charge back, so an inactivity rebuild
+   * still folds it into the graph with no later write. Without the charge the counter read zero and nothing ever rebuilt it in. The
+   * cut is let take the commit in flight (it no longer does), which is the shortest way to a segment holding a pre-snapshot id the
+   * build missed.
+   */
+  @Test
+  void aWriteCountedBeforeTheSnapshotThatTheGraphMissedKeepsItsCharge() throws Exception {
+    final LSMVectorIndex index = createIndex("COSINE");
+    buildMainGraph(index);
+    insert(199);
+    index.setSegmentCutTakesReplaysInFlightForTest(true);
+
+    final float[] missed = vector(-43);
+    final AtomicReference<RID> missedRid = new AtomicReference<>();
+    final CountDownLatch replayed = new CountDownLatch(1);
+    final CountDownLatch pagesRead = new CountDownLatch(1);
+    final AtomicBoolean abort = new AtomicBoolean();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread committer = new Thread(() -> {
+      try {
+        database.begin();
+        missedRid.set(database.newDocument("Doc").set("embedding", missed).save().getIdentity());
+        final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+        final TransactionContext.TransactionPhase1 phase1 = transaction.commit1stPhase(true);
+        replayed.countDown();
+        if (!pagesRead.await(1, TimeUnit.MINUTES))
+          throw new IllegalStateException("the rebuild did not read the pages");
+        if (abort.get())
+          database.rollback();
+        else
+          transaction.commit2ndPhase(phase1);
+      } catch (final Throwable t) {
+        failure.set(t);
+        replayed.countDown();
+      }
+    });
+    committer.start();
+    try {
+      assertThat(replayed.await(1, TimeUnit.MINUTES)).isTrue();
+      assertThat(failure.get()).isNull();
+      final int missedId = index.residentLocationsForTest().getVectorIdsForRid(missedRid.get())[0];
+
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 200);
+      index.maybeCutSegment();
+      Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50))
+          .until(() -> !index.isSegmentCutInFlightForTest() && index.getSegmentCountForTest() == 1);
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 0);
+      assertThat(index.segmentVectorIdsForTest()).as("the vector of the commit in flight, cut").contains(missedId);
+      assertThat(index.getDeltaSizeForTest()).as("buffer after the cut").isZero();
+
+      // The build reads the pages while the commit is in flight and finds the vector in neither them nor the buffer; the commit
+      // completes before the publish
+      index.setBeforeGraphPublishForTest(() -> {
+        pagesRead.countDown();
+        try {
+          committer.join(TimeUnit.MINUTES.toMillis(1));
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      try {
+        index.buildVectorGraphNow();
+      } finally {
+        index.setBeforeGraphPublishForTest(null);
+      }
+    } finally {
+      if (pagesRead.getCount() > 0)
+        abort.set(true);
+      pagesRead.countDown();
+      committer.join(TimeUnit.MINUTES.toMillis(1));
+    }
+    assertThat(committer.isAlive()).as("the committer ended").isFalse();
+    assertThat(failure.get()).as("the committer").isNull();
+    vectors.put(missedRid.get(), missed);
+
+    assertThat(stat(index, "graphNodeCount")).as("main graph, the vector of the commit in flight left out").isEqualTo(BASE + 199L);
+    assertThat(stat(index, "graphState")).as("graph state after the rebuild (2 = MUTABLE)").isEqualTo(2L);
+    assertThat(stat(index, "mutationsSinceRebuild")).as("charge kept for the write the graph missed").isEqualTo(1L);
+    assertThat(index.inactivityRebuildIsWorthIt()).as("an inactivity rebuild would fold it in").isTrue();
+    assertEveryRecordFoundOnce(index);
+  }
+
+  /**
+   * The buffer half of the charge (issue #11962, no segment): an INT8 index reads its rows from the index pages, so a build that runs
+   * while a commit is between its phases cannot read that commit's row and keeps the buffered vector. The publish keeps its charge and
+   * the graph MUTABLE, so the vector is folded in by a later rebuild with no further write.
+   */
+  @Test
+  void aCommitWindowEntryKeptInTheBufferKeepsItsCharge() throws Exception {
+    final LSMVectorIndex index = createIndex("COSINE", ", \"quantization\": \"INT8\"");
+    buildMainGraph(index);
+
+    final float[] missed = vector(-44);
+    final AtomicReference<RID> missedRid = new AtomicReference<>();
+    final CountDownLatch replayed = new CountDownLatch(1);
+    final CountDownLatch pagesRead = new CountDownLatch(1);
+    final AtomicBoolean abort = new AtomicBoolean();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread committer = new Thread(() -> {
+      try {
+        database.begin();
+        missedRid.set(database.newDocument("Doc").set("embedding", missed).save().getIdentity());
+        final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+        final TransactionContext.TransactionPhase1 phase1 = transaction.commit1stPhase(true);
+        replayed.countDown();
+        if (!pagesRead.await(1, TimeUnit.MINUTES))
+          throw new IllegalStateException("the rebuild did not read the pages");
+        if (abort.get())
+          database.rollback();
+        else
+          transaction.commit2ndPhase(phase1);
+      } catch (final Throwable t) {
+        failure.set(t);
+        replayed.countDown();
+      }
+    });
+    committer.start();
+    try {
+      assertThat(replayed.await(1, TimeUnit.MINUTES)).isTrue();
+      assertThat(failure.get()).isNull();
+      assertThat(index.getDeltaSizeForTest()).as("the replayed vector is buffered").isEqualTo(1);
+      // The commit completes once the pages were read, before the publish (the persist of the graph waits for its file lock)
+      index.setBeforeGraphPublishForTest(() -> {
+        pagesRead.countDown();
+        try {
+          committer.join(TimeUnit.MINUTES.toMillis(1));
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      });
+      try {
+        index.buildVectorGraphNow();
+      } finally {
+        index.setBeforeGraphPublishForTest(null);
+      }
+    } finally {
+      if (pagesRead.getCount() > 0)
+        abort.set(true);
+      pagesRead.countDown();
+      committer.join(TimeUnit.MINUTES.toMillis(1));
+    }
+    assertThat(committer.isAlive()).as("the committer ended").isFalse();
+    assertThat(failure.get()).as("the committer").isNull();
+    vectors.put(missedRid.get(), missed);
+
+    assertThat(stat(index, "graphNodeCount")).as("main graph, the row of the commit in flight left out").isEqualTo(BASE);
+    assertThat(index.getDeltaSizeForTest()).as("the buffer keeps the vector").isEqualTo(1);
+    assertThat(stat(index, "graphState")).as("graph state after the rebuild (2 = MUTABLE)").isEqualTo(2L);
+    assertThat(stat(index, "mutationsSinceRebuild")).as("charge kept for the write the graph missed").isEqualTo(1L);
+    assertEveryRecordFoundOnce(index);
+  }
+
+  /**
+   * A vector no build can take (here a test seam stands in for a row that cannot be read) is charged by the first rebuild that misses
+   * it, which asks for one inactivity rebuild, and not again: that rebuild misses it too, and charging it once more would rebuild this
+   * small index every inactivity window, forever. The rebuild count stays flat across many windows after it.
+   */
+  @Test
+  void aVectorNoBuildCanTakeDoesNotRebuildTheIndexEveryInactivityWindow() {
+    final LSMVectorIndex index = createIndex("COSINE");
+    buildMainGraph(index);
+    insert(1);
+    final int stuck = index.deltaVectorIdsForTest()[0];
+    index.setForcedUnbuildableVectorIdsForTest(new int[] { stuck });
+    try {
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, 100);
+      index.buildVectorGraphNow();
+      assertThat(stat(index, "mutationsSinceRebuild")).as("charge of the vector the first build missed").isEqualTo(1L);
+      final long afterFirst = stat(index, "graphRebuildCount");
+
+      // The one inactivity rebuild the charge asks for
+      Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(20)).until(() -> stat(index, "graphRebuildCount") > afterFirst);
+      Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(20)).until(() -> stat(index, "mutationsSinceRebuild") == 0L);
+      final long settled = stat(index, "graphRebuildCount");
+      // Twenty windows and more with the count flat; the loop this guards against rebuilt once per window
+      Awaitility.await().during(Duration.ofSeconds(2)).atMost(Duration.ofMinutes(1)).pollInterval(Duration.ofMillis(50))
+          .until(() -> stat(index, "graphRebuildCount") == settled);
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, 0);
+      index.setForcedUnbuildableVectorIdsForTest(null);
+    }
+    assertThat(stat(index, "graphState")).as("graph state: the vector is still pending (2 = MUTABLE)").isEqualTo(2L);
+    assertThat(index.deltaVectorIdsForTest()).as("the buffer still serves the vector").contains(stuck);
     assertEveryRecordFoundOnce(index);
   }
 
@@ -897,9 +1126,11 @@ class VectorDeltaSegmentRebuildTest {
 
   /**
    * Joins, bounded, a writer a hook started, once the operation that held it back released its locks: a hook whose own wait timed out
-   * returned with the writer still running, and the teardown must not drop the database under it.
+   * returned with the writer still running, and the teardown must not drop the database under it. A writer still running after the
+   * join is cancelled (it stops between batches) and given the cleanup limit to finish its batch; one still running after that is left
+   * the database, which the teardown then does not drop.
    */
-  private static void joinWriter(final AtomicReference<Thread> writerRef) {
+  private void joinWriter(final AtomicReference<Thread> writerRef) {
     final Thread writer = writerRef.get();
     if (writer == null)
       return;
@@ -908,7 +1139,18 @@ class VectorDeltaSegmentRebuildTest {
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
     }
+    if (writer.isAlive()) {
+      cancelWriters.set(true);
+      try {
+        writer.join(TimeUnit.MINUTES.toMillis(1));
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      if (writer.isAlive())
+        strandedWriter = writer;
+    }
     assertThat(writer.isAlive()).as("the writer the hook started ended").isFalse();
+    assertThat(cancelWriters.get()).as("the writer the hook started was cancelled").isFalse();
   }
 
   private static long stat(final LSMVectorIndex index, final String name) {
@@ -916,7 +1158,7 @@ class VectorDeltaSegmentRebuildTest {
   }
 
   private void insert(final int count) {
-    for (int done = 0; done < count; done += BATCH) {
+    for (int done = 0; done < count && !cancelWriters.get(); done += BATCH) {
       final int n = Math.min(BATCH, count - done);
       final float[][] batch = new float[n][];
       synchronized (this) {
