@@ -32,6 +32,8 @@ import java.util.Locale;
  *
  * <p>Usage: {@code geo.distance(<point1>, <point2>[, <unit>])}</p>
  * <p>Unit: "m" (default), "km", "mi", "nmi"</p>
+ * <p>Legacy usage, kept for the SQL {@code distance()} function: {@code distance(<lat1>, <lon1>, <lat2>, <lon2>[, <unit>])},
+ * four numbers in degrees, answered in kilometers unless a unit is named</p>
  * <p>Returns: Double distance value</p>
  */
 public class SQLFunctionGeoDistance extends SQLFunctionAbstract {
@@ -53,7 +55,7 @@ public class SQLFunctionGeoDistance extends SQLFunctionAbstract {
 
   @Override
   public int getMaxArgs() {
-    return 3;
+    return 5;
   }
 
   @Override
@@ -61,6 +63,9 @@ public class SQLFunctionGeoDistance extends SQLFunctionAbstract {
       final Object[] iParams, final CommandContext iContext) {
     if (iParams == null || iParams.length < 2 || iParams[0] == null || iParams[1] == null)
       return null;
+
+    if (iParams.length >= 4)
+      return legacyDistance(iParams);
 
     final Shape shape1 = toShape(iParams[0]);
     final Shape shape2 = toShape(iParams[1]);
@@ -79,11 +84,35 @@ public class SQLFunctionGeoDistance extends SQLFunctionAbstract {
       // bounding boxes (issue #10210)
       distance = Math.toRadians(GeoUtils.distanceDegrees(shape1, shape2)) * GeoUtils.EARTH_RADIUS_KM;
 
+    return inUnit(distance, unit);
+  }
+
+  /**
+   * The form {@code distance(<lat1>, <lon1>, <lat2>, <lon2>[, <unit>])} the SQL function documents, as
+   * {@code WHERE distance(x, y, 52.20472, 0.14056) <= 30}: the coordinates are numbers of degrees (the first of each pair is the
+   * latitude) and the answer is in kilometers unless the fifth argument names a unit. It was a form of the {@code distance()}
+   * function until the geo.* functions replaced it (#3510), which left the statements written for it failing on the argument count.
+   */
+  private static Object legacyDistance(final Object[] params) {
+    final double[] degrees = new double[4];
+    for (int i = 0; i < 4; ++i) {
+      if (params[i] == null)
+        return null;
+      if (!(params[i] instanceof Number number))
+        throw new IllegalArgumentException("distance() expects numbers of degrees as its coordinates, but received '" + params[i] + "'");
+      degrees[i] = number.doubleValue();
+    }
+    final double kilometers =
+        GeoUtils.haversineRadians(degrees[1], degrees[0], degrees[3], degrees[2]) * GeoUtils.EARTH_RADIUS_KM;
+    return inUnit(kilometers, params.length > 4 && params[4] != null ? params[4].toString() : "km");
+  }
+
+  private static double inUnit(final double kilometers, final String unit) {
     return switch (unit.toLowerCase(Locale.ROOT)) {
-      case "km" -> distance;
-      case "m" -> distance * 1000;
-      case "mi" -> distance * 0.621371192;
-      case "nmi" -> distance * 0.539956803;
+      case "km" -> kilometers;
+      case "m" -> kilometers * 1000;
+      case "mi" -> kilometers * 0.621371192;
+      case "nmi" -> kilometers * 0.539956803;
       default ->
           throw new IllegalArgumentException("Unsupported unit '" + unit + "'. Use m (default), km, mi, nmi.");
     };
@@ -106,6 +135,6 @@ public class SQLFunctionGeoDistance extends SQLFunctionAbstract {
 
   @Override
   public String getSyntax() {
-    return "geo.distance(<point1>, <point2>[, <unit>])";
+    return "geo.distance(<point1>, <point2>[, <unit>]) or distance(<lat1>, <lon1>, <lat2>, <lon2>[, <unit>])";
   }
 }
