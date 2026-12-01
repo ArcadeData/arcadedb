@@ -106,6 +106,35 @@ class MongoUpdatePathNamesTest extends BaseMongoServerTest {
   }
 
   @Test
+  void anOperatorOtherThanSetIsRefusedWithoutConvertingItsOperand() {
+    // the operand of $unset is not read: it cannot answer BadValue before the immutable field is refused
+    assertRefused("{$unset: {_id: {$bson: 'x'}}}", 66);
+    assertRefused("{$unset: {_id: ''}}", 66);
+    assertUnchanged();
+  }
+
+  @Test
+  void anIdStoredAsAShortOrAByteMayBeSetToItsOwnBsonValue() {
+    getServerDatabase(0, getDatabaseName()).transaction(() -> {
+      getServerDatabase(0, getDatabaseName()).newDocument("doc").set("_id", (short) 5).set("tag", "short").save();
+      getServerDatabase(0, getDatabaseName()).newDocument("doc").set("_id", (byte) 6).set("tag", "byte").save();
+    });
+
+    // the translator answers both as int32, so a client that sends the _id back sends an int32
+    assertThat(collection.find(new Document("tag", "short")).first().get("_id")).isEqualTo(5);
+    collection.updateOne(new Document("tag", "short"), Document.parse("{$set: {_id: 5, a: 2}}"));
+    collection.updateOne(new Document("tag", "byte"), Document.parse("{$set: {_id: 6, a: 2}}"));
+    assertThat(collection.find(new Document("tag", "short")).first().get("a")).isEqualTo(2);
+    assertThat(collection.find(new Document("tag", "byte")).first().get("a")).isEqualTo(2);
+
+    // a change of the BSON type is still refused
+    final MongoWriteException refused = catchThrowableOfType(MongoWriteException.class,
+        () -> collection.updateOne(new Document("tag", "short"), Document.parse("{$set: {_id: {$numberLong: '5'}}}")));
+    assertThat(refused).isNotNull();
+    assertThat(refused.getError().getCode()).isEqualTo(66);
+  }
+
+  @Test
   void aReplacementMayGiveTheIdAsAnotherNumberTypeOfTheSameValue() {
     collection.replaceOne(new Document("_id", 1), Document.parse("{_id: 1.0, a: 3}"));
 

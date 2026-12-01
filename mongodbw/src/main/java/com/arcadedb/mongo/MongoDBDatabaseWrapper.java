@@ -1663,9 +1663,10 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         final String path = field.getKey();
         // first: nothing else reads a path that is deeper than the limit
         MongoUpdatePaths.checkDepth(path);
-        MongoUpdatePaths.checkFieldNames(path);
-        // a key property is the plugin's, not the client's (issue #12073)
+        // a key property is the plugin's, not the client's (issue #12073): checked before the field names, as its own name starts with a
+        // dollar sign
         MongoKeys.checkNotKey(path);
+        MongoUpdatePaths.checkFieldNames(path);
         if ("$inc".equals(op) && !(field.getValue() instanceof Number))
           throw new MongoServerError(TYPE_MISMATCH, "TypeMismatch", "Cannot increment with non-numeric argument: {" + path + ": " + field.getValue() + "}");
         paths.add(path);
@@ -1706,10 +1707,22 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     for (final Map.Entry<String, Object> op : u.entrySet()) {
       if (!(op.getValue() instanceof Document fields) || !fields.containsKey("_id"))
         continue;
+      // the operand of another operator is refused as it is, not converted: a value that cannot be converted would answer BadValue first
+      if (!"$set".equals(op.getKey()))
+        throw immutableId();
       final Object value = idValue(fields.get("_id"));
-      if (!"$set".equals(op.getKey()) || (stored != null && !(sameId(stored, value) && (!(stored instanceof Number) || stored.getClass() == value.getClass()))))
-        throw new MongoServerError(IMMUTABLE_FIELD, "ImmutableField", "Performing an update on the path '_id' would modify the immutable field '_id'");
+      if (stored != null && !(sameId(stored, value) && (!(stored instanceof Number) || bsonNumberClass(stored) == bsonNumberClass(value))))
+        throw immutableId();
     }
+  }
+
+  private static MongoServerError immutableId() {
+    return new MongoServerError(IMMUTABLE_FIELD, "ImmutableField", "Performing an update on the path '_id' would modify the immutable field '_id'");
+  }
+
+  /** The class of the BSON number a stored one is read back as: a Short or a Byte is an int32 and a Float a double, see the translator. */
+  private static Class<?> bsonNumberClass(final Object number) {
+    return number instanceof Short || number instanceof Byte ? Integer.class : number instanceof Float ? Double.class : number.getClass();
   }
 
   private UpdateCount executeUpdateOnRecords(final String collectionName, final MongoFilter filter, final Document u, final boolean multi) {
