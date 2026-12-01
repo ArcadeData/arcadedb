@@ -267,11 +267,14 @@ class CypherCorrelatedCountPushDownIssue5758Test extends TestHelper {
         .containsExactly(1L);
   }
 
-  /** A bound value that is not a vertex matches no node pattern, whichever plan answers it. */
+  /**
+   * A bound value that is not a vertex matches no node pattern, whichever plan answers it. The value comes from a property here: a
+   * name bound to a literal or an UNWIND of literals is refused before it runs, as Neo4j does (issue #14193).
+   */
   @Test
   void aSeededNameBoundToANonVertexMatchesNothing() {
-    assertThat(countsOf("UNWIND [1, 2] AS p RETURN COUNT { (p)-[:LINKS]->(:Q) } AS c"))
-        .containsExactly(0L, 0L);
+    assertThat(countsOf("MATCH (q:Q {k: 1}) WITH q.k AS p RETURN COUNT { (p)-[:LINKS]->(:Q) } AS c"))
+        .containsExactly(0L);
   }
 
   /**

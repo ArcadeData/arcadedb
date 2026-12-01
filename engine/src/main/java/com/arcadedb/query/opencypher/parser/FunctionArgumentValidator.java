@@ -158,11 +158,14 @@ final class FunctionArgumentValidator {
         return;
       if (path.isSingleNode())
         checkSingleNodePredicate(path.getFirstNode());
+      // {@code (flag)} alone is a parenthesized variable when flag holds a value, which checkSingleNodePredicate leaves to the
+      // runtime check: only a pattern with a relationship is a node pattern whatever the name holds
+      final boolean valueIsNoNode = !path.isSingleNode();
       for (final NodePattern node : path.getNodes())
-        checkUsedAs(node.getVariable(), VarType.NODE);
+        checkUsedAs(node.getVariable(), VarType.NODE, valueIsNoNode);
       for (final RelationshipPattern rel : path.getRelationships())
         if (!(rel instanceof QuantifiedPathPattern))
-          checkUsedAs(rel.getVariable(), relationshipKind(rel));
+          checkUsedAs(rel.getVariable(), relationshipKind(rel), valueIsNoNode);
     }
 
     private static VarType relationshipKind(final RelationshipPattern rel) {
@@ -189,14 +192,23 @@ final class FunctionArgumentValidator {
 
     /**
      * A name already bound as a node, a relationship, the list a variable-length relationship binds, or a path, cannot be
-     * another of those in a later pattern. Only these four kinds are checked: the other kinds a {@code WITH} can leave behind
-     * are approximations, and guessing there is how a check starts rejecting valid queries.
+     * another of those in a later pattern, and a name bound to a value that is plainly none of them cannot be any (issue #14193).
+     * Only these kinds are checked: the other kinds a {@code WITH} can leave behind are approximations, and guessing there is how a
+     * check starts rejecting valid queries.
      */
     private void checkUsedAs(final String name, final VarType used) {
+      checkUsedAs(name, used, true);
+    }
+
+    /**
+     * @param valueIsNoNode whether a name bound to a value that is plainly not a graph element ({@code SCALAR}) conflicts with
+     *                      the use: it is no node, relationship or list of them
+     */
+    private void checkUsedAs(final String name, final VarType used, final boolean valueIsNoNode) {
       if (name == null || unreliable.contains(name))
         return;
       final VarType declared = scope.get(name);
-      if (isGraphKind(declared) && declared != used)
+      if ((isGraphKind(declared) || (valueIsNoNode && declared == VarType.SCALAR)) && declared != used)
         throw typeConflict(name, declared, used);
     }
 

@@ -285,7 +285,14 @@ public class CypherSemanticValidator {
         declarePatternVarTypes(mergeClause.getPathPattern(), scope, declaredHere);
     }
     case WITH -> applyWithProjection(entry.getTypedClause(), scope, declaredHere);
-    case UNWIND -> forget(((UnwindClause) entry.getTypedClause()).getVariable(), scope, declaredHere);
+    case UNWIND -> {
+      final UnwindClause unwind = entry.getTypedClause();
+      // The variable of an UNWIND over values that are plainly not graph elements is one of them, so using it as one is caught
+      if (unwindsOnlyScalars(unwind.getListExpression()))
+        declareVar(unwind.getVariable(), VarType.SCALAR, scope, declaredHere);
+      else
+        forget(unwind.getVariable(), scope, declaredHere);
+    }
     case LOAD_CSV -> forget(((LoadCSVClause) entry.getTypedClause()).getVariable(), scope, declaredHere);
     // Only the FOREACH variable itself: what the clause's inner CREATE/MERGE bind lives and dies inside the loop
     // and is not in scope after it, so declaring those kinds here would be declaring them where they cannot be
@@ -387,8 +394,44 @@ public class CypherSemanticValidator {
     // A list holding node variables, [n], is itself not a node.
     if (expr instanceof ListExpression && VariableScopeValidator.containsNodeVariable(expr, scope))
       return VarType.SCALAR;
+    // The result of an aggregation that counts, sums or collects is a number or a list. min() and max() are left out: they answer
+    // one of their inputs, whatever it is
+    if (expr instanceof FunctionCallExpression call && isNonGraphAggregation(call.getFunctionName()))
+      return VarType.SCALAR;
 
     return null;
+  }
+
+  private static boolean isNonGraphAggregation(final String functionName) {
+    return switch (functionName.toLowerCase(Locale.ROOT)) {
+      case "count", "sum", "avg", "collect", "collect_list", "stdev", "stdev_samp", "stdevp", "stdev_pop", "percentilecont",
+           "percentile_cont", "percentiledisc", "percentile_disc" -> true;
+      default -> false;
+    };
+  }
+
+  /**
+   * Whether the values an {@code UNWIND} of {@code list} hands out are plainly not graph elements: a list of literals, one of them
+   * not {@code null} (a {@code null} is as good a node as a value, so {@code UNWIND [null] AS x MATCH (x)} stays valid, as in Neo4j),
+   * or the integers of {@code range()}. Any other list is left untracked: it may hold nodes.
+   */
+  private static boolean unwindsOnlyScalars(final Expression list) {
+    if (list instanceof ListExpression listExpression) {
+      boolean anyValue = false;
+      for (final Expression element : listExpression.getElements()) {
+        if (!(element instanceof LiteralExpression literal))
+          return false;
+        anyValue |= literal.getValue() != null;
+      }
+      return anyValue;
+    }
+    if (list instanceof LiteralExpression literal && literal.getValue() instanceof Collection<?> values) {
+      for (final Object value : values)
+        if (value != null)
+          return true;
+      return false;
+    }
+    return list instanceof FunctionCallExpression call && "range".equalsIgnoreCase(call.getFunctionName());
   }
 
   private static void declarePatternVarTypes(final PathPattern path, final Map<String, VarType> scope,
