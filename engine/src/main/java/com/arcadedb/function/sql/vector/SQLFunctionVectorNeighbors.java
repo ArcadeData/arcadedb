@@ -123,7 +123,10 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
     if (params.length >= 4 && params[3] != null) {
       if (params[3] instanceof Map<?, ?> rawMap) {
         final FunctionOptions opts = new FunctionOptions(NAME, rawMap, OPTIONS);
+        // -1 is the internal "unset" sentinel, so an explicit value below 1 is refused rather than read as the default (#14489)
         efSearch = opts.getInt("efSearch", -1);
+        if (opts.get("efSearch") != null && efSearch < 1)
+          throw new CommandSQLParsingException(NAME + " efSearch must be >= 1, got " + efSearch);
         // `rerank` is the number of candidates per requested neighbour that a PRODUCT (issue #10514) or BINARY (issue #10968)
         // index scores again on the stored vectors after walking its graph on its codes: absent is the default of the index,
         // 0 keeps the PQ scores
@@ -147,6 +150,8 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
           throw new CommandSQLParsingException(NAME + " maxDistance must be a number, not NaN");
       } else {
         efSearch = parseInteger(params[3], "efSearch");
+        if (efSearch < 1)
+          throw new CommandSQLParsingException(NAME + " efSearch must be >= 1, got " + efSearch);
       }
     }
 

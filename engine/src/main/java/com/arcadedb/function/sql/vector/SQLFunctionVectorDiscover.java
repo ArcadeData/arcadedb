@@ -116,6 +116,8 @@ public class SQLFunctionVectorDiscover extends SQLFunctionVectorAbstract {
     }
     final FunctionOptions opts = new FunctionOptions(NAME, rawOpts, OPTIONS);
     final int efSearch = opts.getInt("efSearch", -1);
+    if (opts.get("efSearch") != null && efSearch < 1)
+      throw new CommandSQLParsingException(NAME + " efSearch must be >= 1, got " + efSearch);
     final int overfetchFactor = opts.getInt("overfetch", DEFAULT_OVERFETCH);
     if (overfetchFactor < 1)
       throw new CommandSQLParsingException(NAME + " overfetch must be >= 1, got " + overfetchFactor);
