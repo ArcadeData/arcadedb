@@ -669,7 +669,7 @@ class RemoteHttpComponentTest {
   @Test
   void manageExceptionReplication() {
     final JSONObject json = new JSONObject();
-    json.put("exception", "com.arcadedb.server.ha.ReplicationException");
+    json.put("exception", "com.arcadedb.server.ha.raft.ReplicationException");
     json.put("detail", "Replication error");
 
     final HttpResponse<String> response = createMockResponse(500, json.toString());
