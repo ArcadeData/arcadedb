@@ -84,12 +84,14 @@ class UndeclaredIndexSqlRangeTest extends TestHelper {
   }
 
   @Test
-  void aCompositeIndexWithOneUndeclaredColumnIsNotRanged() {
-    database.transaction(() -> database.command("opencypher", "CREATE (:D {g: 1, id: 1}), (:D {g: 1, id: 7}), (:D {g: 1, id: 12}), (:D {g: 1, id: 30})"));
+  void aCompositeIndexWithOnlyItsTrailingColumnUndeclaredIsNotRanged() {
+    database.getSchema().createVertexType("D").createProperty("g", Type.STRING);
+    database.transaction(() -> database.command("opencypher", "CREATE (:D {g: 'a', id: 1}), (:D {g: 'a', id: 7}), (:D {g: 'a', id: 12}), (:D {g: 'a', id: 30})"));
     database.command("opencypher", "CREATE INDEX did FOR (n:D) ON (n.g, n.id)");
-    assertThat(ids("SELECT id FROM D WHERE g = 1 AND id < 7 ORDER BY id")).containsExactly(1);
-    assertThat(ids("SELECT id FROM D WHERE g = 1 AND id > 7 ORDER BY id")).containsExactly(12, 30);
-    assertThat(ids("SELECT id FROM D WHERE g = 1 ORDER BY id")).containsExactly(1, 7, 12, 30);
+    assertThat(database.getSchema().getType("D").existsProperty("id")).isFalse();
+    assertThat(ids("SELECT id FROM D WHERE g = 'a' AND id < 7 ORDER BY id")).containsExactly(1);
+    assertThat(ids("SELECT id FROM D WHERE g = 'a' AND id > 7 ORDER BY id")).containsExactly(12, 30);
+    assertThat(ids("SELECT id FROM D WHERE g = 'a' ORDER BY id")).containsExactly(1, 7, 12, 30);
   }
 
   @Test
