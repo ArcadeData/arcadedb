@@ -1030,24 +1030,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       if (!subTypes.isEmpty()) {
         // MODIFIABLE COPY
         polymorphicIndexesOnKeys = new ArrayList<>(polymorphicIndexesOnKeys);
-
-        for (final DocumentType s : subTypes) {
-          // `bucketIndex` is only meaningful modulo the bucket count it was computed against (the
-          // parent's). A subtype is free to declare a different bucket count, so reusing it here can
-          // index past the end of the subtype's own bucket list (issue #5645). Each subtype has to
-          // re-derive its own placement through its own strategy and its own modulus instead.
-          final int subBucketIndex = s.getBucketIndexByKeys(propNames, keys, async);
-          if (subBucketIndex > -1) {
-            final List<IndexInternal> subIndexes = s.getPolymorphicBucketIndexByBucketId(
-                s.getBuckets(false).get(subBucketIndex).getFileId(), propNames);
-            polymorphicIndexesOnKeys.addAll(subIndexes);
-          } else {
-            // This subtype cannot prune (not partitioned, or its strategy declines): fall back to
-            // its own full bucket list rather than skip it or guess with the parent's bucket index.
-            for (final Bucket subBucket : s.getBuckets(false))
-              polymorphicIndexesOnKeys.addAll(s.getPolymorphicBucketIndexByBucketId(subBucket.getFileId(), propNames));
-          }
-        }
+        addSubTypeIndexesByKeys(subTypes, propNames, keys, async, polymorphicIndexesOnKeys);
       }
 
       // The bucket lists are pruned by property names only, and a COLUMNAR index can sit on the same properties as this one
@@ -1056,6 +1039,34 @@ public class TypeIndex implements RangeIndex, IndexInternal {
 
     // SEARCH ON ALL THE UNDERLYING INDEXES
     return indexesOnBuckets;
+  }
+
+  /**
+   * The sub-indexes of {@code subTypes} that can hold {@code keys}, and of THEIR sub types at any depth: the records of a grandchild
+   * sit in the grandchild's own buckets, so stopping at the type's direct children made a lookup of a key held by a grandchild record
+   * answer nothing, and a UNIQUE index of the root accept a duplicate of it.
+   */
+  private void addSubTypeIndexesByKeys(final List<DocumentType> subTypes, final List<String> propNames, final Object[] keys,
+      final boolean async, final List<IndexInternal> result) {
+    for (final DocumentType s : subTypes) {
+      // `bucketIndex` is only meaningful modulo the bucket count it was computed against (the
+      // parent's). A subtype is free to declare a different bucket count, so reusing it here can
+      // index past the end of the subtype's own bucket list (issue #5645). Each subtype has to
+      // re-derive its own placement through its own strategy and its own modulus instead.
+      final int subBucketIndex = s.getBucketIndexByKeys(propNames, keys, async);
+      if (subBucketIndex > -1) {
+        final List<IndexInternal> subIndexes = s.getPolymorphicBucketIndexByBucketId(
+            s.getBuckets(false).get(subBucketIndex).getFileId(), propNames);
+        result.addAll(subIndexes);
+      } else {
+        // This subtype cannot prune (not partitioned, or its strategy declines): fall back to
+        // its own full bucket list rather than skip it or guess with the parent's bucket index.
+        for (final Bucket subBucket : s.getBuckets(false))
+          result.addAll(s.getPolymorphicBucketIndexByBucketId(subBucket.getFileId(), propNames));
+      }
+
+      addSubTypeIndexesByKeys(s.getSubTypes(), propNames, keys, async, result);
+    }
   }
 
   /**
