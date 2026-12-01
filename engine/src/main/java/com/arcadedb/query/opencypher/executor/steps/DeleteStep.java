@@ -296,9 +296,13 @@ public class DeleteStep extends AbstractExecutionStep {
             // Mark deleted variables in the result so subsequent access throws DeletedEntityAccess
             if (!deletedVars.isEmpty() && inputResult instanceof ResultInternal mutableResult) {
               // The marker keeps the identity the entity had, which id() and elementId() still answer (issue #13582), and
-              // the type of a relationship, which type() still answers
-              for (final String var : deletedVars)
-                mutableResult.setProperty(var, DeletedEntityMarker.of(mutableResult.getProperty(var)));
+              // the type of a relationship, which type() still answers. A path stays a path: next() reads it through its
+              // deletion view, so length(), nodes() and relationships() still answer while its members read as deleted (issue #14545)
+              for (final String var : deletedVars) {
+                final Object value = mutableResult.getProperty(var);
+                if (!(value instanceof TraversalPath))
+                  mutableResult.setProperty(var, DeletedEntityMarker.of(value));
+              }
             }
 
             // Pass through the result (elements are now deleted)
