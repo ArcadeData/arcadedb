@@ -28,6 +28,8 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -226,6 +228,52 @@ class GrpcInsertStreamExternalTransactionIT extends BaseGraphServerTest {
 
       assertThat(resp.committed.get()).as("no Committed response on a half-close without COMMIT").isFalse();
       assertThat(countRows(typeName)).as("half-close without COMMIT must commit nothing").isZero();
+      // Issue #14529: the call ends, and says why nothing was committed; it never ended and a client without a deadline waited
+      assertThat(resp.terminalLatch.await(30, TimeUnit.SECONDS)).as("a terminal status on half-close").isTrue();
+      assertThat(Status.fromThrowable(resp.error.get()).getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+      assertThat(Status.fromThrowable(resp.error.get()).getDescription()).contains("without COMMIT");
+    } finally {
+      service.close();
+      getServer(0).getDatabaseForOperator(getDatabaseName()).command("sql", "DROP TYPE " + typeName + " IF EXISTS UNSAFE");
+    }
+  }
+
+  // Regression: #14529
+  /**
+   * The chunks of {@code insertBidirectional} are numbered 1, 2, 3, ... An unset {@code chunk_seq} (the proto3 default 0) or a
+   * negative one read as a replay below the watermark: the rows were dropped and the stream answered OK. Now refused.
+   */
+  @ParameterizedTest
+  @ValueSource(longs = { 0, -1 })
+  void bidirectionalChunkSeqBelowOneIsRefused(final long chunkSeq) throws Exception {
+    final String typeName = "Issue14529ChunkSeq_" + System.nanoTime();
+    getServer(0).getDatabaseForOperator(getDatabaseName()).command("sql", "CREATE DOCUMENT TYPE " + typeName);
+
+    final ArcadeDbGrpcService service = new ArcadeDbGrpcService(getDatabaseName(), getServer(0));
+    try {
+      final BidiResponseObserver resp = new BidiResponseObserver();
+      final StreamObserver<InsertRequest> req = service.insertBidirectional(resp);
+      req.onNext(InsertRequest.newBuilder().setStart(Start.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setOptions(InsertOptions.newBuilder()
+              .setDatabase(getDatabaseName())
+              .setCredentials(credentials())
+              .setTargetClass(typeName)
+              .setTransactionMode(InsertOptions.TransactionMode.PER_STREAM)
+              .build())
+          .build()).build());
+      assertThat(resp.startedLatch.await(30, TimeUnit.SECONDS)).isTrue();
+
+      final InsertChunk.Builder chunk = InsertChunk.newBuilder().setSessionId(resp.sessionId.get()).setChunkSeq(chunkSeq);
+      for (int i = 0; i < 5; i++)
+        chunk.addRows(GrpcRecord.newBuilder().setType(typeName).putProperties("name", stringValue("v" + i)).build());
+      req.onNext(InsertRequest.newBuilder().setChunk(chunk.build()).build());
+
+      assertThat(resp.terminalLatch.await(30, TimeUnit.SECONDS)).isTrue();
+      assertThat(Status.fromThrowable(resp.error.get()).getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+      assertThat(Status.fromThrowable(resp.error.get()).getDescription()).contains("chunk_seq must be 1 or more");
+      assertThat(resp.committed.get()).isFalse();
+      assertThat(countRows(typeName)).isZero();
     } finally {
       service.close();
       getServer(0).getDatabaseForOperator(getDatabaseName()).command("sql", "DROP TYPE " + typeName + " IF EXISTS UNSAFE");
