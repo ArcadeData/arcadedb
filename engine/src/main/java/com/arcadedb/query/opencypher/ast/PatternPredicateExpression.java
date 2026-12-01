@@ -66,6 +66,8 @@ public class PatternPredicateExpression implements BooleanExpression {
   private final OneHopPattern oneHop;
   // THE NAMED NODE AND RELATIONSHIP VARIABLES OF THE PATTERN, DECIDED ONCE (issue #13124)
   private final String[] namedVariables;
+  // The EXISTS { MATCH <pattern> } of a pattern that names a bound relationship, built from the pattern on first use (issue #14169)
+  private volatile ExistsExpression boundRelationshipSubquery;
 
   public PatternPredicateExpression(final PathPattern pathPattern, final boolean isNegated) {
     this(pathPattern, isNegated, null);
@@ -617,6 +619,12 @@ public class PatternPredicateExpression implements BooleanExpression {
    * matching the semantics used by {@link ExistsExpression}.
    */
   private boolean evaluateAsSubquery(final Result result, final CommandContext context) {
+    // A relationship the row binds cannot be pinned by the text copy below, which pins the variables it names with node patterns: the
+    // copy refused itself (VariableTypeConflict) in every predicate that reached it. Such a pattern is run from its AST, with the row
+    // as a seed, as the EXISTS { } it stands for is (issue #14169)
+    if (namesBoundRelationship(result))
+      return evaluateFromPattern(result, context);
+
     if (patternText == null || patternText.isEmpty())
       return false;
 
@@ -624,6 +632,30 @@ public class PatternPredicateExpression implements BooleanExpression {
     final ExistsExpression exists = new ExistsExpression(matchQuery, getText());
     final Object value = exists.evaluate(result, context);
     return Boolean.TRUE.equals(value);
+  }
+
+  private boolean namesBoundRelationship(final Result result) {
+    if (result == null)
+      return false;
+    for (final String variable : namedVariables)
+      if (result.getProperty(variable) instanceof Edge)
+        return true;
+    return false;
+  }
+
+  private boolean evaluateFromPattern(final Result result, final CommandContext context) {
+    ExistsExpression exists = boundRelationshipSubquery;
+    if (exists == null) {
+      final MatchClause match = new MatchClause(new ArrayList<>(List.of(pathPattern)), false);
+      final ReturnClause returned = new ReturnClause(new ArrayList<>(List.of(new ReturnClause.ReturnItem(new LiteralExpression(1L, "1"), null))), false);
+      final List<ClauseEntry> clauses = new ArrayList<>(List.of(new ClauseEntry(ClauseEntry.ClauseType.MATCH, match, 0),
+          new ClauseEntry(ClauseEntry.ClauseType.RETURN, returned, 1)));
+      final String text = "MATCH " + pathPattern + " RETURN 1";
+      final CypherStatement body = new SimpleCypherStatement(text, new ArrayList<>(List.of(match)), null, returned, null, null, null, null, null,
+          null, null, null, null, null, null, clauses, false, false, false, false);
+      boundRelationshipSubquery = exists = new ExistsExpression(text, getText(), body);
+    }
+    return Boolean.TRUE.equals(exists.evaluate(result, context));
   }
 
   @Override
