@@ -62,9 +62,8 @@ import java.util.logging.Level;
  * enters through one of the {@code MongoBackend} methods overridden here, and each of them tags the thread with the
  * {@value #MONGO_PROTOCOL} protocol for its duration (issue #10390). The tag lives here, where the module's work begins,
  * and not on one of the {@code MongoDatabase} methods the library calls next: it reaches the database wrapper through
- * several doors ({@code handleCommand}; {@code handleQuery} for an OP_QUERY; {@code drop} for a {@code dropDatabase};
- * {@code dropCollection} and {@code unregisterCollection} for a {@code renameCollection}), and a thread that reaches one
- * of them untagged reads {@link ProtocolContext#INTERNAL}, which exempts it from the HA gate that refuses client work on a
+ * several doors ({@code handleCommand}; {@code handleQuery} for an OP_QUERY; {@code drop} for a {@code dropDatabase}), and a thread
+ * that reaches one of them untagged reads {@link ProtocolContext#INTERNAL}, which exempts it from the HA gate that refuses client work on a
  * database whose directory is being replaced from the leader's snapshot, and reports it as the engine's own work.
  */
 public class MongoDBBackend extends AbstractMongoBackend {
@@ -77,6 +76,7 @@ public class MongoDBBackend extends AbstractMongoBackend {
   // THE RETRYABLE CODE THE DRIVERS RETRY READS AND WRITES ON: THE CLOSEST TO "BUSY, TRY AGAIN" THE PROTOCOL HAS (ISSUE #9518)
   private static final int    EXCEEDED_TIME_LIMIT   = 262;
   private static final int    MECHANISM_UNAVAILABLE = 334;
+  private static final int    NOT_IMPLEMENTED       = 238;
 
   // The only SASL mechanism ArcadeDB can support: ArcadeDB stores passwords as one-way PBKDF2 hashes, so
   // challenge-response mechanisms (SCRAM-SHA-1/256) that require the clear-text password server-side are not feasible.
@@ -320,6 +320,10 @@ public class MongoDBBackend extends AbstractMongoBackend {
       if (("dropdatabase".equals(normalizedCommand) || "getmore".equals(normalizedCommand)) && !user.canAccessToDatabase(
           databaseName))
         throw notAuthorizedOn(user, databaseName);
+      // the library resolves the source collection through the database and then drops the target when dropTarget is set, before it
+      // asks the database to move the collection, which the wrapper cannot: refused here, with the collections untouched
+      if ("renamecollection".equals(normalizedCommand))
+        throw new Refusal(NOT_IMPLEMENTED, "NotImplemented", "renameCollection is not supported by ArcadeDB");
     }
     return super.handleCommand(channel, databaseName, command, query);
   }

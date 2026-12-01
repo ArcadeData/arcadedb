@@ -505,6 +505,11 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       return firstBatchCursorResponse(collectionName, "firstBatch", new ArrayList<>(), 0);
     }
 
+    // the bundled library writes the collection a stage names through createCollectionOrThrowIfExists and moveCollection, which this
+    // wrapper does not implement: refused as mongod refuses what it does not have, before any document is read
+    if (writesTo(document.get("pipeline")))
+      throw new MongoServerError(NOT_IMPLEMENTED, "NotImplemented", "The $out and $merge stages are not supported by ArcadeDB");
+
     final MongoCollection<Long> collection = getCollection(collectionName);
 
     final List<Document> pipeline = boundedPipeline(document.get("pipeline"));
@@ -520,7 +525,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Aggregation aggregation = Aggregation.fromPipeline(pipeline, plugin, this, collection, oplog);
     aggregation.validate(document);
 
-    // THE PIPELINE RUNS OVER EVERY DOCUMENT, A STAGE THAT WRITES ($out, $merge) INCLUDED: THE QUOTA CAPS THE DOCUMENTS IT ANSWERS
+    // THE PIPELINE RUNS OVER EVERY DOCUMENT: THE QUOTA CAPS THE DOCUMENTS IT ANSWERS
     return firstBatchCursorResponse(collectionName, "firstBatch", computeResult(aggregation, pipeline, collection, oplog, quota), 0);
   }
 
@@ -533,8 +538,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * <p>
    * The collection is read as the stages consume it, so a pipeline that keeps little (a count, a group, a limit) never holds the
    * collection. What is held is counted against the heap limits, as the buffers of the SQL operations are: the documents a
-   * {@code $sort} takes in, which it all holds, and the documents of the answer. The pipeline runs over every document, a stage that
-   * writes ({@code $out}, {@code $merge}) included: only the answer is cut at the quota.
+   * {@code $sort} takes in, which it all holds, and the documents of the answer. The pipeline runs over every document: only the
+   * answer is cut at the quota.
    */
   private List<Document> computeResult(final Aggregation aggregation, final List<Document> pipeline, final MongoCollection<?> collection,
       final Oplog oplog, final long quota) {
@@ -654,9 +659,22 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return null;
   }
 
+  /**
+   * The collection a stage of a pipeline names ({@code $lookup}, {@code $graphLookup}): the library resolves its {@code from} through
+   * this method, and answering {@code null} would make every join an empty one. The documents are read through the collection like
+   * those of a {@code find}, so the engine refuses them to a user who may not read the collection.
+   *
+   * @return the collection, or {@code null} when there is none and {@code throwExceptionIfNotFound} is not set
+   */
   @Override
   public MongoCollection<?> resolveCollection(final String collectionName, final boolean throwExceptionIfNotFound) {
-    return null;
+    final MongoCollection<Long> collection = getCollection(collectionName);
+    if (collection == null) {
+      if (throwExceptionIfNotFound)
+        throw new MongoServerError(26, "NamespaceNotFound", "ns does not exist: " + getFullCollectionNamespace(collectionName));
+      return null;
+    }
+    return collection;
   }
 
   @Override
