@@ -405,6 +405,7 @@ final class VariableScopeValidator {
         if (rel.hasProperties())
           checkPropertyValuesScope(rel.getProperties(), scope);
       checkPatternVarsNotShadowed(path, scope, shadowed);
+      checkPatternDeclaresNewVariables(path, scope, false);
       VariableBindingValidator.addBoundVarsFromPattern(path, scope);
     }
   }
@@ -414,6 +415,7 @@ final class VariableScopeValidator {
     if (mergeClause == null)
       return;
     checkPatternVarsNotShadowed(mergeClause.getPathPattern(), scope, shadowed);
+    checkPatternDeclaresNewVariables(mergeClause.getPathPattern(), scope, true);
     VariableBindingValidator.addBoundVarsFromPattern(mergeClause.getPathPattern(), scope);
     // the inline property maps of the pattern (issue #13848)
     checkPatternPropertyScope(mergeClause.getPathPattern(), scope);
@@ -1122,12 +1124,44 @@ final class VariableScopeValidator {
   }
 
   /**
+   * A CREATE or MERGE pattern declares its relationship and path variables, so one the scope already holds, or one the pattern names
+   * twice, is refused as Neo4j does (issue #14161); a node variable may be an endpoint of the pattern but not be defined again by it, with
+   * labels or properties or as the whole pattern. The binding phase keeps a set of its own, which {@code WITH *} clears and which holds
+   * neither the variables a CALL subquery exports nor the ones a YIELD names: this scope follows all of them, so the statement used to
+   * run and write a new node, relationship or path under the old name.
+   */
+  private static void checkPatternDeclaresNewVariables(final PathPattern path, final Set<String> scope, final boolean merge) {
+    final Set<String> declared = new HashSet<>();
+    if (path.hasPathVariable())
+      checkDeclaresNewVariable(path.getPathVariable(), scope, declared);
+    for (final RelationshipPattern rel : path.getRelationships())
+      if (rel.getVariable() != null)
+        checkDeclaresNewVariable(rel.getVariable(), scope, declared);
+    for (final NodePattern node : path.getNodes()) {
+      final String name = node.getVariable();
+      if (name != null && isBound(name, scope) && (node.hasLabels() || node.hasDynamicLabels() || node.hasProperties()
+          || (!merge && node.hasExplicitProperties()) || path.isSingleNode()))
+        throw new CommandParsingException("VariableAlreadyBound: Variable '" + name + "' already defined, cannot rebind in "
+            + (merge ? "MERGE" : "CREATE"));
+    }
+  }
+
+  private static void checkDeclaresNewVariable(final String name, final Set<String> scope, final Set<String> declaredByPattern) {
+    if (name != null && CypherSemanticValidator.isValidVariableName(name) && (!declaredByPattern.add(name) || isBound(name, scope)))
+      throw new CommandParsingException("VariableAlreadyBound: Variable '" + name + "' already declared");
+  }
+
+  private static boolean isBound(final String name, final Set<String> scope) {
+    return scope instanceof Scope tracked ? tracked.isBound(name) : scope.contains(name);
+  }
+
+  /**
    * A clause that declares a variable (UNWIND, LOAD CSV, the YIELD of a CALL, the path variable of a MATCH) must declare a new name:
    * one the scope already holds used to be replaced on every row instead of being refused (issue #13880). An open scope cannot tell
    * whether a name is new, so it stays unchecked.
    */
   private static void checkNotAlreadyBound(final String name, final Set<String> scope) {
-    if (name != null && CypherSemanticValidator.isValidVariableName(name) && (scope instanceof Scope tracked ? tracked.isBound(name) : scope.contains(name)))
+    if (name != null && CypherSemanticValidator.isValidVariableName(name) && isBound(name, scope))
       throw new CommandParsingException("VariableAlreadyBound: Variable '" + name + "' already declared");
   }
 
