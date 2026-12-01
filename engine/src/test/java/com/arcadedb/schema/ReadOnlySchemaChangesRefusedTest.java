@@ -20,11 +20,20 @@ package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
+import com.arcadedb.function.java.JavaClassFunctionLibraryDefinition;
+import com.arcadedb.function.sql.SQLFunctionLibraryDefinition;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -111,6 +120,56 @@ class ReadOnlySchemaChangesRefusedTest extends TestHelper {
     assertThat(entered[0]).as("the batch of a read-only database is refused before its callback runs").isFalse();
   }
 
+  @Test
+  void renameOfATypeIsRefusedBeforeAnyFileIsMoved() {
+    // THE RENAME MOVES THE FILES OF THE TYPE FIRST AND PUBLISHES THE NEW NAME AFTER: A REFUSAL FROM THE PUBLISH ALONE WOULD HAVE MOVED THEM
+    // UNDER THE NEW NAME AND BACK, IN A DIRECTORY THE HANDLE DOES NOT OWN (THE DIRECTORY'S MODIFICATION TIME IS CHECKED BY THE HELPER)
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().getType("Note").rename("Renamed"));
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().getType("Person").rename("Renamed"));
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().getType("Knows").rename("Renamed"));
+  }
+
+  @Test
+  void dropOfATypeIndexIsRefusedBeforeItTakesTheIndexAway() {
+    // THE DROP OF A TypeIndex TAKES ITS SUB-INDEXES OUT OF SERVICE BEFORE IT ASKS THE SCHEMA TO DROP THEM: REFUSED ONLY BY THE SCHEMA, THE
+    // INDEX STAYED MARKED AS BEING DROPPED, WITH EVERY SUB-INDEX UNAVAILABLE, AND NO DROP COULD EVER RUN AGAIN ON A READ-ONLY HANDLE
+    reopenDatabaseInReadOnlyMode();
+    final List<String> before = listDirectory();
+    final TypeIndex index = database.getSchema().getType("Note").getAllIndexes(false).iterator().next();
+
+    assertThatThrownBy(index::drop).isInstanceOf(DatabaseIsReadOnlyException.class);
+
+    assertThat(index.isDropping()).as("the index is not being dropped").isFalse();
+    assertThat(index.isReadyForQueries()).as("the index still serves the queries").isTrue();
+    for (final IndexInternal subIndex : index.getIndexesOnBuckets())
+      assertThat(subIndex.isUsable()).as("the sub-index " + subIndex.getName() + " is usable").isTrue();
+    assertThat(index.get(new Object[] { 1 }).hasNext()).as("a lookup through the index").isTrue();
+    assertThat(database.query("sql", "select from Note where rank = 1").stream().count()).isEqualTo(1);
+    assertThat(listDirectory()).as("the files of a database open in read-only mode").isEqualTo(before);
+
+    reopenDatabase();
+    assertThat(database.getSchema().getType("Note").getAllIndexes(false)).hasSize(1);
+    assertThat(database.countType("Note", true)).isEqualTo(1);
+  }
+
+  @Test
+  void aFunctionLibraryOfTheSchemaFileIsRefusedAndANativeOneStaysInMemory() throws Exception {
+    // A LIBRARY WRITTEN TO THE SCHEMA FILE (SQL, JAVASCRIPT, CYPHER) IS A SCHEMA CHANGE AND IS REFUSED, AS THE SQL STATEMENT IS
+    assertRefusedWithoutTouchingTheDirectory(
+        () -> database.getSchema().registerFunctionLibrary(new SQLFunctionLibraryDefinition(database, "sqllib")));
+
+    // A LIBRARY BACKED BY NATIVE JAVA CODE IS NEVER IN THE SCHEMA FILE: ITS REGISTRATION IS IN MEMORY ONLY AND TOUCHES NO FILE, AS BEFORE
+    reopenDatabaseInReadOnlyMode();
+    final List<String> before = listDirectory();
+    database.getSchema().registerFunctionLibrary(new JavaClassFunctionLibraryDefinition("javalib", Math.class));
+    assertThat(database.getSchema().hasFunctionLibrary("javalib")).isTrue();
+    assertThat(listDirectory()).as("the files of a database open in read-only mode").isEqualTo(before);
+
+    reopenDatabase();
+    assertThat(database.getSchema().hasFunctionLibrary("javalib")).isFalse();
+    assertThat(database.getSchema().hasFunctionLibrary("sqllib")).isFalse();
+  }
+
   /**
    * The refusal leaves the directory as it was, the read-only handle keeps answering its reads, and a read-write open finds every
    * record in place.
@@ -118,13 +177,17 @@ class ReadOnlySchemaChangesRefusedTest extends TestHelper {
   private void assertRefusedWithoutTouchingTheDirectory(final ThrowingCallable schemaChange) {
     reopenDatabaseInReadOnlyMode();
     final List<String> before = listDirectory();
+    final FileTime directoryModifiedBefore = directoryModificationTime();
 
     assertThatThrownBy(schemaChange).isInstanceOf(DatabaseIsReadOnlyException.class);
 
     assertThat(listDirectory()).as("the files of a database open in read-only mode").isEqualTo(before);
+    // A FILE MOVED AND MOVED BACK LEAVES THE LISTING AS IT WAS AND THE DIRECTORY'S MODIFICATION TIME NOT
+    assertThat(directoryModificationTime()).as("no file was created, deleted or moved, not even to be put back").isEqualTo(directoryModifiedBefore);
 
     // THE REFUSAL LEFT NOTHING BEHIND IN THE HANDLE EITHER: THE SCHEMA IT ANSWERS AND THE READS IT SERVES ARE THE ONES OF BEFORE
     assertThat(database.getSchema().existsType("Other")).isFalse();
+    assertThat(database.getSchema().existsType("Renamed")).isFalse();
     assertThat(database.getSchema().existsBucket("other_bucket")).isFalse();
     assertThat(database.getSchema().existsBucket("loose")).isTrue();
     assertThat(database.getSchema().getType("Note").existsProperty("title")).isFalse();
@@ -140,6 +203,14 @@ class ReadOnlySchemaChangesRefusedTest extends TestHelper {
     assertThat(database.countType("Knows", true)).isEqualTo(1);
     assertThat(database.countType("Note", true)).isEqualTo(1);
     assertThat(database.getSchema().existsType("Other")).isFalse();
+  }
+
+  private FileTime directoryModificationTime() {
+    try {
+      return Files.getLastModifiedTime(Path.of(database.getDatabasePath()));
+    } catch (final IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   private List<String> listDirectory() {

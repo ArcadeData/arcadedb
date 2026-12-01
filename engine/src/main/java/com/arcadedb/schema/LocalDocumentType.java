@@ -885,6 +885,10 @@ public class LocalDocumentType implements DocumentType {
   public void rename(final String newName) {
     checkForSchemaMutation();
 
+    // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
+    // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
+    schema.requireReadWriteMode("rename the type '" + name + "'");
+
     // Refused rather than nested (issue #9891): this thread is already inside a rename of this type, which publishes once
     // with what it moved, so a rename() from in there would either publish a second time from inside the first one's
     // session or - had it been taken for a nested call - never publish at all. A subclass moves the document part
