@@ -6956,7 +6956,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       case DECIMAL:
         return switch (v.getKindCase()) {
           case DECIMAL_VALUE -> GrpcTypeConverter.toBigDecimal(v.getDecimalValue());
-          case STRING_VALUE -> new BigDecimal(v.getStringValue());
+          case STRING_VALUE -> GrpcTypeConverter.requireBoundedScale(new BigDecimal(v.getStringValue()));
           case DOUBLE_VALUE -> BigDecimal.valueOf(v.getDoubleValue());
           case INT32_VALUE -> BigDecimal.valueOf(v.getInt32Value());
           case INT64_VALUE -> BigDecimal.valueOf(v.getInt64Value());

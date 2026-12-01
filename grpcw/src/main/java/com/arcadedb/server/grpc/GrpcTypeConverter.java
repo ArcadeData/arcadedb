@@ -50,6 +50,17 @@ class GrpcTypeConverter {
   // The classes toGrpcString() has reported, so each is logged once per process rather than once per value
   private static final Set<Class<?>> REPORTED_STRING_FALLBACKS = ConcurrentHashMap.newKeySet();
 
+  /**
+   * The widest scale, in either direction, a {@code decimal_value} may carry. {@link GrpcDecimal#getScale()} is a bare int32 and a
+   * BigDecimal of a large scale is a few bytes, but any arithmetic with it ({@code select :x + 1}) builds 10^scale, which costs
+   * seconds of CPU at 10^7 and minutes at 10^8 for a request of a dozen bytes. The HTTP API refuses a JSON number whose exponent is
+   * beyond 1,000 or that is longer than 1,000 characters ({@code JSONObject.parseNumber}); the widest number it accepts has up to
+   * 1,000 digits after the point and an exponent of up to 1,000, so the bound here covers both.
+   */
+  static final int MAX_DECIMAL_SCALE          = 2_000;
+  /** The longest {@code unscaled_bytes} a {@code decimal_value} may carry: 512 bytes hold the 1,000 digits of the widest JSON number. */
+  static final int MAX_DECIMAL_UNSCALED_BYTES = 512;
+
   private GrpcTypeConverter() {
     // Utility class - prevent instantiation
   }
@@ -367,9 +378,27 @@ class GrpcTypeConverter {
    * {@code unscaled} sint64 field (issue #5046, COR-10).
    */
   static BigDecimal toBigDecimal(final GrpcDecimal d) {
+    if (d.getScale() > MAX_DECIMAL_SCALE || d.getScale() < -MAX_DECIMAL_SCALE)
+      throw new IllegalArgumentException("A decimal_value scale of " + d.getScale() + " is out of range: its magnitude must not exceed "
+          + MAX_DECIMAL_SCALE + ", the bound the HTTP API applies to the exponent of a JSON number");
+    if (d.getUnscaledBytes().size() > MAX_DECIMAL_UNSCALED_BYTES)
+      throw new IllegalArgumentException("A decimal_value of " + d.getUnscaledBytes().size() + " unscaled bytes is out of range: it must not exceed "
+          + MAX_DECIMAL_UNSCALED_BYTES + " bytes (about 1,000 digits), the bound the HTTP API applies to a JSON number");
     final BigInteger unscaled = d.getUnscaledBytes().isEmpty()
         ? BigInteger.valueOf(d.getUnscaled())
         : new BigInteger(d.getUnscaledBytes().toByteArray());
     return new BigDecimal(unscaled, d.getScale());
+  }
+
+  /**
+   * Refuses a decimal whose scale is beyond {@link #MAX_DECIMAL_SCALE}, the bound {@link #toBigDecimal} applies to a
+   * {@code decimal_value}, for a decimal that arrived as text: the arithmetic of a statement rescales an operand to the other's
+   * scale, which is a number of 10^scale.
+   */
+  static BigDecimal requireBoundedScale(final BigDecimal value) {
+    if (value.scale() > MAX_DECIMAL_SCALE || value.scale() < -MAX_DECIMAL_SCALE)
+      throw new IllegalArgumentException("A decimal of scale " + value.scale() + " is out of range: its magnitude must not exceed "
+          + MAX_DECIMAL_SCALE + ", the bound the HTTP API applies to the exponent of a JSON number");
+    return value;
   }
 }
