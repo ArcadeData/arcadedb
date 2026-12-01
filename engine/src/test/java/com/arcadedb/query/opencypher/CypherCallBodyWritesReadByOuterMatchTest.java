@@ -99,6 +99,15 @@ class CypherCallBodyWritesReadByOuterMatchTest extends TestHelper {
   }
 
   @Test
+  void aNameAWithInsideTheBodyDropsIsANewVariableWhenItIsCreatedAgain() {
+    seedLabelA();
+    database.command("opencypher", "CREATE (:B {p: 1})").close();
+    // n is dropped by WITH a, so CREATE (n:A) creates a node on every row instead of referring to the one MATCH (n:B) bound
+    assertThat(rows("MATCH (a:A) CALL { WITH a MATCH (n:B) WITH a CREATE (n:A {p: a.p}) } RETURN a.p AS p")).isEqualTo(SIZE);
+    assertThat(count("MATCH (n:A) RETURN count(n) AS c")).as("one copy per original node").isEqualTo(2L * SIZE);
+  }
+
+  @Test
   void aBodyThatCreatesAnotherLabelStillStreams() {
     seedLabelA();
     assertThat(rows("MATCH (n:A) CALL { WITH n CREATE (:B {p: n.p}) } RETURN n.p AS p")).isEqualTo(SIZE);

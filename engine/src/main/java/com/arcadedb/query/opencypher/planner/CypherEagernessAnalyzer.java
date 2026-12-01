@@ -775,16 +775,31 @@ public final class CypherEagernessAnalyzer {
       case CREATE -> collectBoundNames(((CreateClause) clause.getClause()).getPathPatterns(), bound);
       case MERGE -> collectBoundNames(List.of(((MergeClause) clause.getClause()).getPathPattern()), bound);
       case UNWIND -> bound.add(((UnwindClause) clause.getClause()).getVariable());
-      case WITH -> {
-        for (final ReturnClause.ReturnItem item : ((WithClause) clause.getClause()).getItems())
-          if (!item.isStar())
-            bound.add(item.getAlias() != null ? item.getAlias() : item.getExpression().getText());
-      }
+      case WITH -> projectBodyScope(((WithClause) clause.getClause()).getItems(), bound);
       default -> {
       }
       }
     }
     return false;
+  }
+
+  /**
+   * Applies a {@code WITH} of a subquery body to the names in scope: an explicit projection leaves exactly the names it lists, so a
+   * name it drops is a new variable when a later clause binds it again, and {@code WITH *} forwards the incoming names. The star is
+   * told by {@link ReturnClause.ReturnItem#isStar()}, as the step builder does.
+   */
+  private static void projectBodyScope(final List<ReturnClause.ReturnItem> items, final Set<String> scope) {
+    boolean forwardsAll = false;
+    final List<String> projected = new ArrayList<>(items.size());
+    for (final ReturnClause.ReturnItem item : items) {
+      if (item.isStar())
+        forwardsAll = true;
+      else
+        projected.add(item.getAlias() != null ? item.getAlias() : item.getExpression().getText());
+    }
+    if (!forwardsAll)
+      scope.clear();
+    scope.addAll(projected);
   }
 
   private static void collectBoundNames(final List<PathPattern> pathPatterns, final Set<String> target) {
