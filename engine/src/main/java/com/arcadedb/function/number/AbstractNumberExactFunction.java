@@ -52,7 +52,7 @@ abstract class AbstractNumberExactFunction extends AbstractNumberFunction {
 
   protected MathContext mathContext(final Object[] args, final int firstIndex) {
     final int precision = args.length > firstIndex && args[firstIndex] != null ?
-        Math.toIntExact(CypherFunctionHelper.requireWholeNumberArgument(args[firstIndex], getName(), "precision")) :
+        CypherFunctionHelper.requireWholeIntArgument(args[firstIndex], getName(), "precision") :
         0;
     final String mode = args.length > firstIndex + 1 && args[firstIndex + 1] != null ? args[firstIndex + 1].toString() : "HALF_UP";
     try {
