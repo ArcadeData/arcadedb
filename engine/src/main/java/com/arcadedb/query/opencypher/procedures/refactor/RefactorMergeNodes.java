@@ -35,11 +35,14 @@ import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
+import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.CypherVertexReload;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 
 import java.util.ArrayList;
@@ -141,7 +144,11 @@ public class RefactorMergeNodes implements CypherProcedure {
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
 
-    final List<Vertex> nodes = RefactorProcedureArgs.extractVertices(getName(), args[0]);
+    // A node an earlier row of the statement moved (a label write) is reached through the vertex that replaced it
+    final LabelReplacements replacements = LabelReplacements.of(context);
+    final List<Vertex> nodes = new ArrayList<>();
+    for (final Vertex node : RefactorProcedureArgs.extractVertices(getName(), args[0]))
+      nodes.add(replacements.resolve(node));
 
     final Map<String, Object> config = optionalMapArg(args, 1, "config");
     final String globalPolicy = extractPropertiesPolicy(config);
@@ -168,6 +175,9 @@ public class RefactorMergeNodes implements CypherProcedure {
     // endpoints (issues #7174 and #7177).
     final Vertex survivor = CypherVertexReload.latest(database, nodes.get(0));
     final MutableVertex survivorMutable = survivor.modify();
+    // The labels the survivor does not have yet, taken from the nodes before they are deleted: it carries the labels of every node
+    // it absorbs, as APOC leaves it (issue #14167)
+    final List<String> labelsToAdd = labelsOfAbsorbedMissingOnSurvivor(database, survivor, nodes);
     // The loops the merge creates, recorded as rewireEdges makes them: only those merge with each other, the loops the
     // survivor already had stay as they are
     final CreatedLoops createdLoops = mergeRels ? new CreatedLoops() : null;
@@ -187,7 +197,39 @@ public class RefactorMergeNodes implements CypherProcedure {
     if (mergeRels)
       mergeParallelEdges(survivorMutable, createdLoops, globalPolicy, context);
 
-    return createResultStream(survivorMutable);
+    return createResultStream(labelsToAdd.isEmpty() ? survivorMutable : withLabels(database, survivorMutable, labelsToAdd, context));
+  }
+
+  /** The labels of the absorbed nodes, their own ones, that the survivor does not answer to yet, in first-seen order. */
+  private static List<String> labelsOfAbsorbedMissingOnSurvivor(final Database database, final Vertex survivor,
+      final List<Vertex> nodes) {
+    final DocumentType survivorType = survivor.getType();
+    final List<String> missing = new ArrayList<>();
+    for (int i = 1; i < nodes.size(); i++)
+      for (final String label : Labels.getOwnLabels(CypherVertexReload.latest(database, nodes.get(i))))
+        if (!survivorType.instanceOf(label) && !missing.contains(label))
+          missing.add(label);
+    return missing;
+  }
+
+  /**
+   * The survivor under its own labels and {@code labelsToAdd}. A vertex's labels are its (composite) type, so adding one moves the
+   * record to another type: the vertex and its edges get new identities and the move is recorded in the statement's
+   * {@link LabelReplacements}, as a {@code SET n:Label} records it, so the rows that still hold the old vertex follow it. It is
+   * done last, once every edge of the absorbed nodes is on the survivor, as {@code SET n:Label} moves a vertex that is complete:
+   * a unidirectional edge type finds its incoming edges through a lookup that a move earlier in the merge would outdate.
+   */
+  private static MutableVertex withLabels(final Database database, final MutableVertex survivor, final List<String> labelsToAdd,
+      final CommandContext context) {
+    final List<String> labels = new ArrayList<>(Labels.getOwnLabels(survivor));
+    labels.addAll(labelsToAdd);
+    final String newTypeName = Labels.ensureCompositeType(database.getSchema(), labels);
+    if (survivor.getTypeName().equals(newTypeName))
+      return survivor;
+
+    final MutableVertex moved = LabelReplacements.of(context).replace(survivor, newTypeName);
+    context.getStatistics().addLabelsAdded(labelsToAdd.size());
+    return moved;
   }
 
   private void mergeProperties(final MutableDocument survivor, final Document absorbed, final String policy) {
