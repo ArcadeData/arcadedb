@@ -19,6 +19,7 @@
 package com.arcadedb.server.security;
 
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -40,6 +41,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SecurityUserFileRepositoryTest {
   private static final String TEST_CONFIG_PATH = "target/test-security-users";
@@ -150,5 +152,35 @@ class SecurityUserFileRepositoryTest {
     assertThat(pool.awaitTermination(60, SECONDS)).isTrue();
     if (failure.get() != null)
       throw new AssertionError("Concurrent save/load observed a corrupt or partial file", failure.get());
+  }
+
+  /**
+   * A blank line is not a record: an empty line at the end of a hand-edited file, or between two users, used to make the whole file
+   * unreadable, and the server then started with the root user alone.
+   */
+  @Test
+  void blankLinesAreSkipped() throws Exception {
+    final List<JSONObject> users = users(3);
+    final String text = "\n" + users.get(0) + "\n\n" + users.get(1) + "\r\n   \n" + users.get(2) + "\n\n\n";
+    Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(), text);
+
+    final List<JSONObject> loaded = new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords();
+    assertThat(loaded).hasSize(3);
+    assertThat(loaded.get(0).getString("name")).isEqualTo("user0");
+    assertThat(loaded.get(2).getString("name")).isEqualTo("user2");
+
+    Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(), "\n\n");
+    assertThat(new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isEmpty();
+  }
+
+  /** A line that is not JSON is refused with its number, so the message says what to fix. */
+  @Test
+  void aLineThatIsNotJsonIsReportedWithItsNumber() throws Exception {
+    final List<JSONObject> users = users(2);
+    Files.writeString(new File(TEST_CONFIG_PATH, SecurityUserFileRepository.FILE_NAME).toPath(),
+        users.get(0) + "\n\n" + users.get(1) + "\n{\"name\":\"truncated\",\"passw\n");
+
+    assertThatThrownBy(() -> new SecurityUserFileRepository(TEST_CONFIG_PATH).loadRecords()).isInstanceOf(JSONException.class)
+        .hasMessageContaining("Line 4").hasMessageContaining(SecurityUserFileRepository.FILE_NAME);
   }
 }

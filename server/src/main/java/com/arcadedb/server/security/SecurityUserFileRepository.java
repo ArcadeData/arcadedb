@@ -274,9 +274,13 @@ public class SecurityUserFileRepository {
    * for a missing or empty file: an empty list then. A reload on a running server (issue #10326) has users in force to
    * keep, so an empty file - typically an editor caught between truncating and writing it - must not turn into a
    * root-only configuration there.
+   * <p>
+   * A blank line is not a record and is skipped (an empty line at the end of a hand-edited file used to make the whole file
+   * unreadable). A line that is not a JSON object is reported with its number: the caller keeps a copy of the file as
+   * {@link #ERROR_FILE_NAME} and the message says which line to fix.
    *
    * @throws IOException   if the file cannot be read
-   * @throws JSONException if a line is not a JSON object
+   * @throws JSONException if a line is not a JSON object, naming the line
    */
   List<JSONObject> loadRecords() throws IOException {
     final File file = new File(securityConfPath, FILE_NAME);
@@ -287,8 +291,18 @@ public class SecurityUserFileRepository {
 
       try (final InputStreamReader is = new InputStreamReader(new FileInputStream(file));//
           final BufferedReader reader = new BufferedReader(is, BUFFER_SIZE)) {
-        while (reader.ready())
-          resultSet.add(new JSONObject(reader.readLine()));
+        int lineNumber = 0;
+        String line;
+        while ((line = reader.readLine()) != null) {
+          ++lineNumber;
+          if (line.isBlank())
+            continue;
+          try {
+            resultSet.add(new JSONObject(line));
+          } catch (final JSONException e) {
+            throw new JSONException("Line " + lineNumber + " of '" + file.getName() + "' is not a JSON object (" + e.getMessage() + ")", e);
+          }
+        }
       }
     }
     return resultSet;
