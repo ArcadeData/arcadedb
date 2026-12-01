@@ -56,6 +56,7 @@ import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.MutableEdge;
@@ -313,6 +314,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   // Sentinel used as the per-principal counter key when a transaction is opened on a security-disabled server
   // (no authenticated identity to bind to).
   private static final String ANONYMOUS_PRINCIPAL = "";
+
+  /** The three values of {@code @cat}, immutable and shared by every record that carries one. */
+  private static final GrpcValue CATEGORY_VERTEX   = GrpcValue.newBuilder().setStringValue("v").build();
+  private static final GrpcValue CATEGORY_EDGE     = GrpcValue.newBuilder().setStringValue("e").build();
+  private static final GrpcValue CATEGORY_DOCUMENT = GrpcValue.newBuilder().setStringValue("d").build();
 
   private final long                     txMaxIdleMs;
   private final long                     txMaxAgeMs;
@@ -1366,9 +1372,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (outStr == null || inStr == null)
           throw new IllegalArgumentException("Edge requires 'out' and 'in' RIDs");
 
-        final var outEl = db.lookupByRID(new RID(outStr), false);
-        final var inEl = db.lookupByRID(new RID(inStr), false);
-        final Vertex outV = outEl.asVertex(false);
+        // Both endpoints are read before the edge is created: the engine saves the edge record first and wires it after, so
+        // an endpoint that is no vertex raised a ClassCastException (INTERNAL) from inside the wiring
+        final Vertex outV = requireEndpointVertex(db, outStr);
+        final Vertex inV = requireEndpointVertex(db, inStr);
 
         // The properties are set on the edge BEFORE it is saved, so they are part of the create: a listener's veto and a unique index
         // that refuses one of them refuse the whole edge, and nothing is left wired in an externally managed transaction (issue #10085)
@@ -1377,7 +1384,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (!"out".equals(k) && !"in".equals(k))
             edge.set(k, toJavaForProperty(db, edge, dt, k, val));
         });
-        final MutableEdge e = ((DatabaseInternal) db).getGraphEngine().newEdgeInitializedReportingVeto(outV, cls, inEl, setProperties);
+        final MutableEdge e = ((DatabaseInternal) db).getGraphEngine().newEdgeInitializedReportingVeto(outV, cls, inV, setProperties);
         if (e == null)
           throw vetoed(cls, outStr, inStr);
 
@@ -1419,6 +1426,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       db.rollback();
     else
       db.commit();
+  }
+
+  /**
+   * The vertex an edge is created from or to, read before anything of the edge is stored. A record that does not exist is refused as
+   * SQL {@code CREATE EDGE} refuses it (NOT_FOUND), and one that is no vertex as a {@link TypeMismatchException} (INVALID_ARGUMENT).
+   * Left to the engine, an endpoint was refused only after the edge record was saved: a ClassCastException (INTERNAL) for a document,
+   * and, for a row of a load that goes on after a failed row, an edge stored and half wired under a row reported as failed.
+   */
+  private static Vertex requireEndpointVertex(final Database db, final String rid) {
+    final Record record = db.lookupByRID(new RID(rid), true);
+    if (record instanceof Vertex vertex)
+      return vertex;
+    throw new TypeMismatchException(
+        "Invalid vertex for edge creation: the " + (record instanceof Edge ? "edge " : "document ") + rid + " is not a vertex");
   }
 
   /** The refusal of a write that has to answer a record, which a listener's veto leaves without one (issue #10085). */
@@ -5437,13 +5458,32 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               c.errors.add(InsertError.newBuilder().setRowIndex(c.received - 1).setCode("MISSING_ENDPOINTS")
                   .setMessage("Edge requires 'out' and 'in'").build());
             } else {
-              final var outV = ctx.db.lookupByRID(new RID(outRid), false).asVertex(false);
+              // Both endpoints are read before the edge is created, as SQL CREATE EDGE does: the engine saves the edge record first
+              // and wires it after, so an endpoint refused only then left a stored edge behind a row reported as failed
+              final Vertex outV = requireEndpointVertex(ctx.db, outRid);
+              requireEndpointVertex(ctx.db, inRid);
 
-              // Create edge from the OUT vertex. The `in` RID is stored in the edge record; use DatabaseRID so edge.getIn() resolves across threads.
-              // The properties go INTO the creation, so one a unique index refuses refuses the create and a listener's veto is the answer
-              // to the whole edge: created and then updated, a refusal arrived at the update with the edge already wired (issue #10085)
-              c.inserted(((DatabaseInternal) ctx.db).getGraphEngine()
-                  .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null);
+              // Under NONE nothing begins a transaction for the row: the edge is saved and then wired, which needs one, so the
+              // record stayed stored, wired to neither vertex, under a row reported as failed. A row with no transaction around it is
+              // its own
+              final boolean ownTransaction = !ctx.db.isTransactionActive();
+              if (ownTransaction)
+                ctx.db.begin();
+              try {
+                // Create edge from the OUT vertex. The `in` RID is stored in the edge record; use DatabaseRID so edge.getIn() resolves across threads.
+                // The properties go INTO the creation, so one a unique index refuses refuses the create and a listener's veto is the answer
+                // to the whole edge: created and then updated, a refusal arrived at the update with the edge already wired (issue #10085)
+                final boolean created = ((DatabaseInternal) ctx.db).getGraphEngine()
+                    .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null;
+                if (ownTransaction)
+                  ctx.db.commit();
+                // Counted after the row's own commit: a unique index refuses a duplicate there, and a row counted before it was
+                // reported as inserted and as failed (or ignored) at once
+                c.inserted(created);
+              } finally {
+                if (ownTransaction && ctx.db.isTransactionActive())
+                  ctx.db.rollback();
+              }
             }
           }
         } else {
@@ -5725,25 +5765,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   "null");
         GrpcMap.Builder mb = GrpcMap.newBuilder();
 
-        // meta
-        if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
-          GrpcValue ridVal =
-              GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-                  .setLogicalType("rid").build();
-          // soft limit accounting (precise, using serialized sizes)
-          if (!pc.wouldExceed(GrpcTypeConverter.bytesOf("@rid") + ridVal.getSerializedSize())) {
-            mb.putEntries("@rid", ridVal);
-          } else {
-            pc.truncated = true;
-          }
-        }
-        if (doc.getType() != null) {
-          GrpcValue typeVal = GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build();
-          if (!pc.wouldExceed(GrpcTypeConverter.bytesOf("@type") + typeVal.getSerializedSize())) {
-            mb.putEntries("@type", typeVal);
-          } else {
-            pc.truncated = true;
-          }
+        // meta: the keys the top-level record carries (issue #13545), each one counted by the soft limit and by the budget of
+        // the message
+        if (doc.getIdentity() != null && doc.getIdentity().isValid())
+          putProjectedMeta(mb, pc, budget, Property.RID_PROPERTY, ridValue(doc.getIdentity()));
+        if (doc.getType() != null)
+          putProjectedMeta(mb, pc, budget, Property.TYPE_PROPERTY, GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
+
+        putProjectedMeta(mb, pc, budget, Property.CAT_PROPERTY, categoryOf(doc));
+
+        if (doc instanceof Edge edge) {
+          if (edge.getOut() != null)
+            putProjectedMeta(mb, pc, budget, Property.OUT_PROPERTY, ridValue(edge.getOut()));
+          if (edge.getIn() != null)
+            putProjectedMeta(mb, pc, budget, Property.IN_PROPERTY, ridValue(edge.getIn()));
         }
 
         for (String k : doc.getPropertyNames()) {
@@ -5760,6 +5795,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             pc.truncated = true;
             break;
           }
+          budget.charge(k.length());
           mb.putEntries(k, child);
         }
 
@@ -5893,7 +5929,15 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (excluded == null && res.getPropertyNames().equals(element.getPropertyNames()))
           return toGrpcValue(element, pc, budget);
         // A row with columns of its own besides the record (SELECT *, name AS alias; a Cypher RETURN n row): its columns, with the
-        // record's @rid and @type, as the HTTP serializer sends it
+        // record's @rid, @type, @cat and, for an edge, @out and @in, as the HTTP serializer sends it (issue #13545)
+        if (!isExcluded(excluded, Property.CAT_PROPERTY))
+          mb.putEntries(Property.CAT_PROPERTY, chargedCategoryOf(element, budget));
+        if (element instanceof Edge edge) {
+          if (edge.getOut() != null && !isExcluded(excluded, Property.OUT_PROPERTY))
+            mb.putEntries(Property.OUT_PROPERTY, chargedRidValue(edge.getOut(), budget));
+          if (edge.getIn() != null && !isExcluded(excluded, Property.IN_PROPERTY))
+            mb.putEntries(Property.IN_PROPERTY, chargedRidValue(edge.getIn(), budget));
+        }
         if (element.getIdentity() != null && element.getIdentity().isValid() && !isExcluded(excluded, Property.RID_PROPERTY))
           mb.putEntries(Property.RID_PROPERTY, GrpcValue.newBuilder()
               .setLinkValue(GrpcLink.newBuilder().setRid(element.getIdentity().toString()).build()).setLogicalType("rid").build());
@@ -6791,8 +6835,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // HTTP (issue #6404). Sending it removes the client's need to resolve the type through the remote schema -
       // RemoteGrpcDatabase.lookupByRID() has no result to fall back to when that resolution fails or lags.
       if (!builder.getPropertiesMap().containsKey(Property.CAT_PROPERTY) && !isExcluded(excluded, Property.CAT_PROPERTY))
-        builder.putProperties(Property.CAT_PROPERTY,
-            toGrpcValue(document instanceof Vertex ? "v" : document instanceof Edge ? "e" : "d", null, budget));
+        builder.putProperties(Property.CAT_PROPERTY, chargedCategoryOf(document, budget));
     }
 
     // If this is an Edge and @out/@in are not already in properties, add them
@@ -6893,8 +6936,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // HTTP (issue #6404). Sending it removes the client's need to resolve the type through the remote schema -
       // RemoteGrpcDatabase.lookupByRID() has no result to fall back to when that resolution fails or lags.
       if (!builder.getPropertiesMap().containsKey(Property.CAT_PROPERTY))
-        builder.putProperties(Property.CAT_PROPERTY,
-            toGrpcValue(dbRecord instanceof Vertex ? "v" : dbRecord instanceof Edge ? "e" : "d", null, budget));
+        builder.putProperties(Property.CAT_PROPERTY, chargedCategoryOf(doc, budget));
     }
 
     LogManager.instance().log(this, Level.FINE, "ENC-REC DONE rid=%s type=%s props=%s", builder.getRid(),
@@ -6974,7 +7016,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       case DECIMAL:
         return switch (v.getKindCase()) {
           case DECIMAL_VALUE -> GrpcTypeConverter.toBigDecimal(v.getDecimalValue());
-          case STRING_VALUE -> new BigDecimal(v.getStringValue());
+          case STRING_VALUE -> GrpcTypeConverter.parseBoundedDecimal(v.getStringValue());
           case DOUBLE_VALUE -> BigDecimal.valueOf(v.getDoubleValue());
           case INT32_VALUE -> BigDecimal.valueOf(v.getInt32Value());
           case INT64_VALUE -> BigDecimal.valueOf(v.getInt64Value());
@@ -7292,11 +7334,58 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       case LINK_VALUE:
         return "LINK(" + v.getLinkValue().getRid() + ")";
       case DECIMAL_VALUE:
-        return "DECIMAL(" + GrpcTypeConverter.toBigDecimal(v.getDecimalValue()) + ")";
+        // Unbounded: this also describes the values the server encodes, and a stored decimal may be beyond the request bounds
+        return "DECIMAL(" + GrpcTypeConverter.toUnboundedBigDecimal(v.getDecimalValue()) + ")";
       case KIND_NOT_SET:
       default:
         return "GrpcValue(KIND_NOT_SET)";
     }
+  }
+
+  private static GrpcValue ridValue(final RID rid) {
+    return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(rid.toString()).build()).setLogicalType("rid")
+        .build();
+  }
+
+  /** A link charged to {@code budget} as a value of the message. */
+  private static GrpcValue chargedRidValue(final RID rid, final GrpcEncodingBudget budget) {
+    budget.chargeValue();
+    return ridValue(rid);
+  }
+
+  /**
+   * The {@code @cat} of a record: its Java shape and, for a record that has none of its own (a detached document), its schema
+   * type. The rule of {@code JsonSerializer}, so the three encodings of a record agree on it. The values are shared: there are
+   * only three, and the MAP encoding asks for one per nested record.
+   */
+  private static GrpcValue categoryOf(final Document document) {
+    if (document instanceof Vertex)
+      return CATEGORY_VERTEX;
+    if (document instanceof Edge)
+      return CATEGORY_EDGE;
+    final DocumentType type = document.getType();
+    return type instanceof VertexType ? CATEGORY_VERTEX : type instanceof EdgeType ? CATEGORY_EDGE : CATEGORY_DOCUMENT;
+  }
+
+  /** Charges {@code budget} what {@link #toGrpcValue(Object, ProjectionConfig, GrpcEncodingBudget)} charges for a text. */
+  private static GrpcValue chargedCategoryOf(final Document document, final GrpcEncodingBudget budget) {
+    budget.chargeValue();
+    return budget.chargeScalar(categoryOf(document));
+  }
+
+  /**
+   * Puts one metadata entry of a record nested in a MAP projection, unless the soft limit of the projection has no room for it.
+   * An entry that goes out is charged to the budget of the message as a property is: its key, and its value.
+   */
+  private static void putProjectedMeta(final GrpcMap.Builder mb, final ProjectionConfig pc, final GrpcEncodingBudget budget,
+      final String key, final GrpcValue value) {
+    if (pc.wouldExceed(GrpcTypeConverter.bytesOf(key) + value.getSerializedSize())) {
+      pc.truncated = true;
+      return;
+    }
+    budget.charge(key.length() + GrpcEncodingBudget.VALUE_COST);
+    budget.chargeScalar(value);
+    mb.putEntries(key, value);
   }
 
   /**
