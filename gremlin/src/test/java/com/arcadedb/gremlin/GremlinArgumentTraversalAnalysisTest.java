@@ -103,6 +103,10 @@ class GremlinArgumentTraversalAnalysisTest {
       "g.V().has('name', " + NAMES + ".next())",//
       "g.V().has('name', P.within(" + NAMES + ".toList()))",//
       "g.V().has('name', P.eq(" + NAMES + ".next()))",//
+      "g.V().has('name', P.gt(g.V().hasLabel('Probe').count().next()))",//
+      "g.V().has('name', P.lt(g.V().hasLabel('Probe').count().next()))",//
+      "g.V().has('name', P.between(g.V().hasLabel('Probe').count().next(), g.V().hasLabel('Probe').count().next()))",//
+      "g.V().has('name', P.inside(g.V().hasLabel('Probe').count().next(), g.V().hasLabel('Probe').count().next()))",//
       "g.inject(g.V().has('name', P.within(" + NAMES + ".toList())).id().next())",//
       "g.inject(g.V().hasLabel('Probe').tryNext())",//
       "g.withSack(" + NAMES + ".next()).V().sack()",//
