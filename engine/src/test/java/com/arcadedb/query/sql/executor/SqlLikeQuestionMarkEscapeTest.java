@@ -49,7 +49,7 @@ class SqlLikeQuestionMarkEscapeTest extends TestHelper {
     assertThat(match("s LIKE 'a\\?\\?c'")).containsExactly("a??c");
     assertThat(match("s LIKE 'a\\%c'")).containsExactly("a%c");
     assertThat(match("s ILIKE 'A\\?C'")).containsExactly("a?c");
-    assertThat(match("s NOT LIKE 'a\\?c' AND s LIKE 'a_c'")).isEmpty();
+    assertThat(match("s NOT LIKE 'a\\?c'")).containsExactlyInAnyOrder("abc", "a%c", "a\\c", "a??c");
     // the unescaped wildcard still stands for any one character
     assertThat(match("s LIKE 'a?c'")).containsExactlyInAnyOrder("a?c", "abc", "a%c", "a\\c");
   }
