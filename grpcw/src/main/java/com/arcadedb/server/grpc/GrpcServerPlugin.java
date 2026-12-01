@@ -25,6 +25,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.utility.StringUtils;
+import com.arcadedb.server.http.ClusterAuthSessionResolver;
 import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.network.MultiAddressServerSocket;
@@ -321,6 +322,10 @@ public class GrpcServerPlugin implements ServerPlugin {
     // Read-your-writes on a cluster (issue #11948): the x-arcadedb-commit-index bookmark on every response, and the
     // x-arcadedb-read-after / x-arcadedb-read-consistency a read sends back, as X-ArcadeDB-* do over HTTP
     serverBuilder.intercept(new GrpcReadConsistencyInterceptor());
+    // The packed array negotiation (issue #11714): every response announces that this server decodes float_array_value /
+    // double_array_value, and a call's consent decides whether its float[] / double[] results are sent packed or as list_value,
+    // which every client decodes. On this shared path, so the standard and the xDS builder answer alike.
+    serverBuilder.intercept(new GrpcPackedArraysInterceptor());
     // The query admission gate (issue #9518). Added after the interceptors above so it runs outside them and inside the
     // authentication one added below: an unauthenticated call is refused before it can take a slot or wait for one.
     serverBuilder.intercept(new GrpcAdmissionInterceptor(arcadeServer));
@@ -341,15 +346,21 @@ public class GrpcServerPlugin implements ServerPlugin {
     final ServerSecurity serverSecurity = arcadeServer.getSecurity();
     if (serverSecurity != null) {
       HttpAuthSessionManager authSessionManager = null;
+      ClusterAuthSessionResolver clusterResolver = null;
       final HttpServer httpServer = arcadeServer.getHttpServer();
       if (httpServer != null) {
         authSessionManager = httpServer.getAuthSessionManager();
+        clusterResolver = httpServer.getClusterAuthSessionResolver();
       } else {
         LogManager.instance().log(this, Level.INFO,
             "HTTP server not available - token authentication disabled for gRPC");
       }
-      serverBuilder.intercept(new GrpcAuthInterceptor(serverSecurity, authSessionManager));
+      serverBuilder.intercept(new GrpcAuthInterceptor(serverSecurity, authSessionManager, clusterResolver));
     }
+
+    // Bounds the description of every status to what a client's metadata limit lets through (issue #13440). LAST, so it runs
+    // outside every interceptor above and sees the status whichever of them, or the handler, closed the call with
+    serverBuilder.intercept(new GrpcDescriptionBoundInterceptor());
   }
 
   /** What the endpoint can compress its responses with: everything gRPC ships with, or nothing when compression is disabled (#9782). */

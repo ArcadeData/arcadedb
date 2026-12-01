@@ -284,6 +284,8 @@ class VectorRerankTest {
     private static final String SQL_OPTIONS = "SELECT vid, distance FROM (SELECT expand(`vector.neighbors`('Doc[embedding]', ?, ?, ?)))";
     private static final String CYPHER = "CALL db.index.vector.queryNodes('Doc[embedding]', " + K
         + ", $v) YIELD node, score RETURN node.vid AS vid, score";
+    private static final String CYPHER_OPTIONS = "CALL db.index.vector.queryNodes('Doc[embedding]', " + K
+        + ", $v, $options) YIELD node, score RETURN node.vid AS vid, score";
 
     @Test
     void theCypherProcedureWalksOnThePqCodesOfAProductIndex() {
@@ -356,6 +358,93 @@ class VectorRerankTest {
         assertThat(distance).isGreaterThanOrEqualTo(previous);
         previous = distance;
       }
+    }
+
+    /**
+     * Issue #11829: the openCypher procedure takes the {@code rerank} option of {@code vector.neighbors}, and it overrides the
+     * index default there as it does in SQL.
+     */
+    @Test
+    void theCypherProcedureTakesTheRerankOptionOfAProductIndex() {
+      final float[][] base = clustered(new Random(11829L), VECTORS);
+      load(base, "PRODUCT", "\"rerankOversample\": 0, ");
+      final LSMVectorIndex index = indexOf();
+      index.buildVectorGraphNow();
+      assertThat(index.isPQSearchAvailable()).as("the scenario needs a trained codebook").isTrue();
+
+      final float[] query = base[29];
+      final long start = index.metrics.getVectorFetchFromDocuments();
+      final List<Result> rows = cypher(query, Map.of("rerank", 10));
+      final long reads = index.metrics.getVectorFetchFromDocuments() - start;
+
+      assertThat(rows).hasSize(K);
+      assertThat(reads).as("queryNodes {rerank: 10} beats the index default of 0").isBetween((long) K, 200L);
+      assertThat(rows).extracting(r -> (int) r.getProperty("vid")).containsExactlyElementsOf(
+          sql(query, Map.of("rerank", 10)).stream().map(r -> (int) r.getProperty("vid")).toList());
+    }
+
+    @Test
+    void aCypherRerankOfZeroReturnsThePqScoresWithoutReadingTheStoredVectors() {
+      final float[][] base = clustered(new Random(118290L), VECTORS);
+      load(base, "PRODUCT", "");
+      final LSMVectorIndex index = indexOf();
+      index.buildVectorGraphNow();
+      assertThat(index.isPQSearchAvailable()).as("the scenario needs a trained codebook").isTrue();
+
+      final float[] query = base[41];
+      final long start = index.metrics.getVectorFetchFromDocuments();
+      final List<Result> rows = cypher(query, Map.of("rerank", 0));
+      assertThat(index.metrics.getVectorFetchFromDocuments() - start).as("queryNodes {rerank: 0} reads no stored vector")
+          .isZero();
+      assertThat(rows).extracting(r -> (int) r.getProperty("vid")).containsExactlyElementsOf(
+          sql(query, Map.of("rerank", 0)).stream().map(r -> (int) r.getProperty("vid")).toList());
+    }
+
+    /**
+     * A BINARY index re-ranks in place on its bucket pages, which no read counter sees, so the option is shown to reach it by
+     * the recall it buys: one candidate per neighbour against twenty.
+     */
+    @Test
+    void theCypherProcedureTakesTheRerankOptionOfABinaryIndex() {
+      final float[][] base = clustered(new Random(118291L), VECTORS);
+      load(base, "BINARY", "");
+      indexOf().buildVectorGraphNow();
+
+      final float[][] queries = clustered(new Random(118292L), 20);
+      double narrow = 0, wide = 0;
+      for (final float[] query : queries) {
+        final Set<Integer> truth = exactNearest(base, query);
+        for (final int rerank : new int[] { 1, 20 }) {
+          final List<Integer> cypher = cypher(query, Map.of("rerank", rerank)).stream().map(r -> (int) r.getProperty("vid")).toList();
+          assertThat(cypher).as("queryNodes {rerank: %d} against vector.neighbors", rerank).containsExactlyElementsOf(
+              sql(query, Map.of("rerank", rerank)).stream().map(r -> (int) r.getProperty("vid")).toList());
+          int hits = 0;
+          for (final int vid : cypher)
+            if (truth.contains(vid))
+              hits++;
+          if (rerank == 1)
+            narrow += (double) hits / K;
+          else
+            wide += (double) hits / K;
+        }
+      }
+      narrow /= queries.length;
+      wide /= queries.length;
+      assertThat(wide).as("recall of queryNodes {rerank: 20}, against %.3f with {rerank: 1}", narrow).isGreaterThan(narrow + 0.1);
+    }
+
+    private static Set<Integer> exactNearest(final float[][] base, final float[] query) {
+      final Integer[] order = new Integer[base.length];
+      final float[] distances = new float[base.length];
+      for (int i = 0; i < base.length; i++) {
+        order[i] = i;
+        distances[i] = squaredDistance(query, base[i]);
+      }
+      Arrays.sort(order, (a, b) -> Float.compare(distances[a], distances[b]));
+      final Set<Integer> truth = new HashSet<>();
+      for (int i = 0; i < K; i++)
+        truth.add(order[i]);
+      return truth;
     }
 
     @Test
@@ -562,6 +651,15 @@ class VectorRerankTest {
     private List<Result> cypher(final float[] query) {
       final List<Result> rows = new ArrayList<>();
       try (final ResultSet rs = database.query("opencypher", CYPHER, Map.of("v", query))) {
+        while (rs.hasNext())
+          rows.add(rs.next());
+      }
+      return rows;
+    }
+
+    private List<Result> cypher(final float[] query, final Map<String, Object> options) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", CYPHER_OPTIONS, Map.of("v", query, "options", options))) {
         while (rs.hasNext())
           rows.add(rs.next());
       }

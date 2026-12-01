@@ -28,6 +28,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
@@ -409,9 +410,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
     // IndexMetadata so it propagates to each per-bucket index and ultimately to
     // {@link LocalDocumentType#addIndexInternal} which reads it when minting the TypeIndex.
     // Without this hop the manual name is dropped and the auto-derived
-    // typeName + "[propertyNames]" form is used (issue #4139).
+    // typeName + "[propertyNames]" form is used (issue #4139). Only a name that differs from the derived one travels (issue #12774):
+    // a REBUILD hands the derived name back, and the metadata outlives a rename of the type.
     if (indexName != null && !indexName.isEmpty())
-      metadata.typeIndexName = indexName;
+      metadata.typeIndexName = LocalDocumentType.manualIndexName(metadata.typeName, metadata.propertyNames, indexType, indexName);
 
     final LocalSchema schema = database.getSchema().getEmbedded();
 
@@ -643,6 +645,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           final ReplacedIndexDefinition definition = ReplacedIndexDefinition.of(current);
           current.drop();
           replaced[0] = definition;
+        }
+
+        // The derived name may be taken by the index of the other family on the same properties (issue #13472). Decided here,
+        // under the lock and after the replaced index is dropped, so two builds of the two families cannot both take it. A
+        // name the metadata already carries (a manual one, or the one of an index put back by restoreReplacedIndex) stays
+        if (metadata.typeIndexName == null || metadata.typeIndexName.isEmpty()) {
+          final String derived = LocalDocumentType.defaultIndexName(schema, metadata.typeName, metadata.propertyNames, indexType);
+          if (!derived.equals(LocalDocumentType.defaultIndexName(metadata.typeName, metadata.propertyNames, indexType)))
+            metadata.typeIndexName = derived;
         }
 
         if (deferredUniqueCheck) {
@@ -909,7 +920,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           + Arrays.asList(metadata.propertyNames) + "' for type '" + metadata.typeName + "'" + (satisfied ?
           ". It already provides what was requested: use IF NOT EXISTS to make this statement idempotent" :
           ". Drop it first if the definition has to change");
-      throw satisfied ? new EquivalentIndexException(message) : new IllegalArgumentException(message);
+      if (!satisfied)
+        throw new IllegalArgumentException(message);
+      // The name the request asked for, or derives when it names none: an equivalent index under another one is what Neo4j
+      // answers as IndexAlreadyExists, under the same one as an equivalent schema rule (issue #13664)
+      final String requestedName = indexName != null && !indexName.isEmpty() ?
+          indexName :
+          LocalDocumentType.defaultIndexName(metadata.typeName, metadata.propertyNames, indexType);
+      throw new EquivalentIndexException(message, AlreadyExistsException.Kind.INDEX,
+          !requestedName.equals(existingTypeIndex.getName()));
     }
   }
 

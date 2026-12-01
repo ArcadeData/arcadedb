@@ -184,7 +184,7 @@ final class ProjectionValidator {
           if (d != Math.floor(d) || Double.isInfinite(d))
             throw new CommandParsingException("InvalidArgumentType: " + clauseName + " value must be an integer, got: Float(" + d + ")");
         }
-        if (((Number) val).intValue() < 0)
+        if (((Number) val).longValue() < 0)
           throw new CommandParsingException("NegativeIntegerArgument: " + clauseName + " value cannot be negative: " + val);
       }
     }
@@ -234,9 +234,13 @@ final class ProjectionValidator {
     for (final ReturnClause.ReturnItem item : items) {
       if (item.isStar())
         continue;
+      // An unaliased variable or map projection is a column named after its variable, so RETURN n, n {.a} names two
+      // columns "n" (issue #13562); any other unaliased expression is named after its text
       String name = item.getAlias();
-      if (name == null && item.getExpression() instanceof VariableExpression)
-        name = ((VariableExpression) item.getExpression()).getVariableName();
+      if (name == null && item.getExpression() instanceof VariableExpression variable)
+        name = variable.getVariableName();
+      else if (name == null && item.getExpression() instanceof MapProjectionExpression projection)
+        name = projection.getVariableName();
       if (name != null && !seen.add(name))
         throw new CommandParsingException("ColumnNameConflict: Column name '" + name + "' is defined more than once");
     }

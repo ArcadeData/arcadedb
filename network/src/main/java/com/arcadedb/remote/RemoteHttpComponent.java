@@ -25,22 +25,18 @@ import com.arcadedb.database.DatabaseStats;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryTerminatedException;
-import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionException;
-import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.exception.ValidationException;
-import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.BoundedHttpExchange;
 import com.arcadedb.network.HostUtil;
@@ -66,6 +62,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -74,6 +71,7 @@ import java.util.Base64;
 import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -81,6 +79,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -391,6 +390,66 @@ public class RemoteHttpComponent extends RWLockContext {
     return leaderServer;
   }
 
+  /**
+   * How many servers a request that may go to any of them is tried against before giving up: the configured HA error retries,
+   * or every known server once when none is configured.
+   */
+  int maxFailoverAttempts() {
+    return Math.max(1, haServerErrorRetries == 0 ? getReplicaServerList().size() + 1 : haServerErrorRetries);
+  }
+
+  /**
+   * The server a request that failed over goes to next, once the caller has run {@link #reloadClusterConfiguration()}: the leader
+   * when the request prefers it, else the server that answered the reload, else the next known server not tried yet. Shared by
+   * {@code httpCommand()} and {@code RemoteDatabase.begin()} so the two failover paths cannot drift (issue #12615). The advertised
+   * leader is not trusted otherwise: during an election the server that answered can still name the stopped node as leader.
+   * <p>
+   * Without an answer to the reload the replicas are walked first, then the leader, which can still accept requests while it
+   * refuses the topology, skipping every server this call already tried; only once each known server was tried does the walk
+   * revisit them. A walk that ignored the attempts could start on the server that just failed (the replica list names it too when
+   * the client was connected to a replica) and never reach the leader at all.
+   *
+   * @param failed    the server the last attempt could not reach
+   * @param attempted every server this call could not reach so far, {@code failed} included
+   *
+   * @return the server to try next, or {@code null} when none is known
+   */
+  Pair<String, Integer> nextFailoverServer(final Pair<String, Integer> failed, final boolean leaderIsPreferable,
+      final Set<Pair<String, Integer>> attempted) {
+    final Pair<String, Integer> snapshotLeader = leaderServer;
+    if (leaderIsPreferable && snapshotLeader != null && !failed.equals(snapshotLeader))
+      return snapshotLeader;
+
+    // The server's list names every configured peer, dead ones included, so its first entry proves nothing (issue #11304). A responder
+    // this call already could not reach goes behind the servers not tried yet
+    final Pair<String, Integer> answeringServer = lastConfigurationSource;
+    if (answeringServer != null && !answeringServer.equals(failed) && !attempted.contains(answeringServer))
+      return answeringServer;
+
+    for (int i = 0, known = replicaServerList.size(); i < known; i++) {
+      final Pair<String, Integer> replica = getNextReplicaAddress();
+      if (replica != null && !attempted.contains(replica))
+        return replica;
+    }
+
+    if (snapshotLeader != null && !attempted.contains(snapshotLeader))
+      return snapshotLeader;
+
+    // EVERY KNOWN SERVER WAS TRIED: WALK THEM AGAIN, AS THE BUDGET MAY OUTLAST ONE ROUND
+    return getNextReplicaAddress();
+  }
+
+  /** The server a raw request ({@link #getUrl(String)}) is routed to: the sticky pin, else the current server. */
+  Pair<String, Integer> getRoutedServer() {
+    final Pair<String, Integer> pin = getStickyPin();
+    return pin != null ? pin : new Pair<>(currentServer, currentPort);
+  }
+
+  /** The URL of {@code command} on an explicit server, for a raw request that failed over away from {@link #getUrl(String)}. */
+  String getUrl(final Pair<String, Integer> server, final String command) {
+    return buildUrl(server.getFirst(), server.getSecond(), command);
+  }
+
   List<Pair<String, Integer>> getReplicaServerList() {
     return replicaServerList;
   }
@@ -526,7 +585,7 @@ public class RemoteHttpComponent extends RWLockContext {
     int maxRetry =
         leaderIsPreferable || connectionStrategy == CONNECTION_STRATEGY.FIXED || stickyPinned ?
             sameServerErrorRetries :
-            haServerErrorRetries == 0 ? getReplicaServerList().size() + 1 : haServerErrorRetries;
+            maxFailoverAttempts();
     if (maxRetry < 1)
       maxRetry = 1;
 
@@ -566,6 +625,8 @@ public class RemoteHttpComponent extends RWLockContext {
     final Map<String, String> instancesAtStart = requestId != null ? new HashMap<>(serverReplayInstances) : Map.of();
     // Once a reload found no server able to answer, asking them all again on every retry only multiplies the timeouts of a dead cluster
     boolean reloadFailed = false;
+    // The servers this call could not reach, so a failover walks the ones not tried yet first: allocated on the first failover only
+    Set<Pair<String, Integer>> unreachable = null;
 
     for (int retry = 0; retry < maxAttempts && connectToServer != null; ++retry) {
       server = connectToServer.getFirst() + ":" + connectToServer.getSecond();
@@ -714,16 +775,10 @@ public class RemoteHttpComponent extends RWLockContext {
             reloadFailed = !reloadClusterConfiguration();
 
           final Pair<String, Integer> currentConnectToServer = connectToServer;
-          final Pair<String, Integer> snapshotLeader = leaderServer;
-          final Pair<String, Integer> answeringServer = lastConfigurationSource;
-
-          if (leaderIsPreferable && snapshotLeader != null && !currentConnectToServer.equals(snapshotLeader)) {
-            connectToServer = snapshotLeader;
-          } else if (answeringServer != null && !answeringServer.equals(currentConnectToServer))
-            // The server's list names every configured peer, dead ones included, so its first entry proves nothing (issue #11304)
-            connectToServer = answeringServer;
-          else
-            connectToServer = getNextReplicaAddress();
+          if (unreachable == null)
+            unreachable = new HashSet<>();
+          unreachable.add(currentConnectToServer);
+          connectToServer = nextFailoverServer(currentConnectToServer, leaderIsPreferable, unreachable);
 
           if (connectToServer != null)
             LogManager.instance()
@@ -747,7 +802,11 @@ public class RemoteHttpComponent extends RWLockContext {
                 + ": a hop in front of the server answered 503 (" + e.getMessage()
                 + "), possibly after forwarding the request, so the server may already have applied it. It is not sent again,"
                 + " because a replay could apply it twice", e);
-        }
+        } else if (this instanceof RemoteDatabase sessionDb && sessionDb.getSessionId() != null)
+          // The server itself answered a request of a remote transaction (issue #13405). A failure while the request ran rolls
+          // the session's transaction back, so a resend in that session is refused, or runs without the work it lost: the
+          // answer goes to the caller, and the retry is the transaction owner's (RemoteDatabase.transaction() re-runs the block)
+          throw e;
         // Transient server-side condition (election in progress, snapshot install) - retry the SAME
         // server after a delay. Bounded by the election budget only, never by maxRetry, so the FIXED
         // strategy's maxRetry of 1 does not reduce this to a single attempt.
@@ -869,6 +928,10 @@ public class RemoteHttpComponent extends RWLockContext {
    * <li>{@link Date}: {@code {"$datetime": <epoch millis>}}; {@link LocalDateTime}, {@link Instant} and {@link ZonedDateTime}:
    * {@code $localDateTime}, {@code $instant} and {@code $zonedDateTime} with their ISO-8601 text, nanoseconds and zone kept,
    * rather than LONG epoch milliseconds (issue #12187)</li>
+   * <li>{@link OffsetDateTime}: {@code $zonedDateTime} with its ISO-8601 offset text, the zone being the fixed offset, so it
+   * binds as the {@link ZonedDateTime} of the same instant and offset rather than LONG epoch milliseconds (issue #13181). A
+   * predicate binds it exactly as the embedded {@link OffsetDateTime}; an undeclared property stores it as a ZONED_DATETIME
+   * that keeps the offset, a declared DATETIME or ZONED_DATETIME property converts it as it converts the embedded value</li>
    * <li>a document without an identity (an embedded document): a map of its properties, encoded the same way, with its
    * {@code @type}</li>
    * </ul>
@@ -906,6 +969,8 @@ public class RemoteHttpComponent extends RWLockContext {
       return Map.of("$instant", instant.toString());
     if (value instanceof ZonedDateTime zoned)
       return Map.of("$zonedDateTime", zoned.format(DateTimeFormatter.ISO_ZONED_DATE_TIME));
+    if (value instanceof OffsetDateTime offset)
+      return Map.of("$zonedDateTime", offset.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
     if (value instanceof Document document) {
       if (document.getIdentity() != null)
         return Map.of("$rid", document.getIdentity().toString());
@@ -1427,32 +1492,19 @@ public class RemoteHttpComponent extends RWLockContext {
       if (detail == null)
         detail = "Unknown";
 
+      // A MISSING RECORD, WITH THE RID ITS MESSAGE NAMES (e.g. "Record #12:7 not found", null WHEN IT NAMES NONE OR A MALFORMED
+      // ONE, ISSUE #4551), A MISSING EDGE ENDPOINT AS ITS OWN TYPE (ISSUE #11045), AND A TAKEN SCHEMA OBJECT NAME (ISSUE #10153)
+      // WITH THE KIND OF OBJECT THAT HOLDS IT IN exceptionArgs. READ IN ONE PLACE, WHICH A FOLLOWER REBUILDING ITS LEADER'S
+      // ANSWER SHARES (ISSUE #12931)
+      final RuntimeException withArguments = RemoteExceptionRebuilder.rebuildWithArguments(exception, exceptionArgs, detail);
+      if (withArguments != null)
+        return withArguments;
+
       if (exception.equals(ServerIsNotTheLeaderException.class.getName())) {
         // The leader-address hint travels in its own field (exceptionArgs); it is not parsed out of the
         // human-readable detail. Keep the detail message intact so a period in it no longer truncates the
         // text, and preserve the leader address so the client retains the hint to the current leader.
         return new ServerIsNotTheLeaderException(detail, exceptionArgs);
-      } else if (exception.equals(RecordNotFoundException.class.getName()) || exception.equals(
-          VertexNotFoundException.class.getName())) {
-        // PARSE THE RID OUT OF THE DETAIL MESSAGE (e.g. "Record #12:7 not found"). BE ROBUST: THE MESSAGE MAY NOT CONTAIN A '#',
-        // MAY NOT HAVE A TRAILING SPACE AFTER THE RID, OR MAY CARRY A MALFORMED TOKEN (see issue #4551). FALL BACK TO A null RID.
-        RID rid = null;
-        final int begin = detail.indexOf("#");
-        if (begin > -1) {
-          int end = detail.indexOf(" ", begin);
-          if (end < 0)
-            end = detail.length();
-          try {
-            rid = new RID(detail.substring(begin, end));
-          } catch (final Exception e) {
-            // INVALID RID FORMAT: KEEP rid null SO THE TYPED EXCEPTION IS STILL RETURNED
-            rid = null;
-          }
-        }
-        // A MISSING EDGE ENDPOINT KEEPS ITS OWN TYPE (ISSUE #11045), WHICH IS STILL A RecordNotFoundException
-        return exception.equals(VertexNotFoundException.class.getName()) ?
-            new VertexNotFoundException(detail, rid, null) :
-            new RecordNotFoundException(detail, rid);
       } else if (exception.equals(DatabaseNotFoundException.class.getName())) {
         // THE NAME IS NO DATABASE OF THE SERVER (ISSUE #10872): PERMANENT, NOTHING TO RETRY
         return new DatabaseNotFoundException(detail);
@@ -1488,11 +1540,6 @@ public class RemoteHttpComponent extends RWLockContext {
       } else if (exception.equals(QueryTerminatedException.class.getName())) {
         // STOPPED ON REQUEST (issue #9689): ITS OWN TYPE, SO NO RETRY LOOP MISTAKES IT FOR A FAILURE WORTH REPEATING
         return new QueryTerminatedException(detail);
-      } else if (exception.equals(AlreadyExistsException.class.getName())
-          || exception.equals(TypeAlreadyExistsException.class.getName())) {
-        // A TAKEN SCHEMA OBJECT NAME (ISSUE #10153): STILL A SchemaException, WHICH IS WHAT THESE CAME BACK AS BEFORE, WITH THE
-        // KIND OF OBJECT THAT HOLDS THE NAME IN exceptionArgs
-        return new AlreadyExistsException(AlreadyExistsException.Kind.fromName(exceptionArgs), detail);
       } else if (exception.equals(SchemaException.class.getName())) {
         return new SchemaException(detail);
       } else if (exception.equals(RecordVetoedException.class.getName())) {

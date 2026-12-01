@@ -41,8 +41,8 @@ public class DistinctExecutionStep extends AbstractExecutionStep {
   ResultSet lastResult = null;
   Result    nextValue;
   // THE KEYS REMEMBERED, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585, #8591). THE
-  // RIDS OF THE FAST PATH ARE NOT ELEMENTS UNDER THE CAP - A BITMAP TAKES A BIT PER RECORD POSITION - BUT THE BITMAP
-  // GROWS TO THE HIGHEST POSITION OF EACH BUCKET, SO WHAT IT TAKES IS CHARGED TO THE BUDGET
+  // RIDS OF THE FAST PATH ARE NOT ELEMENTS UNDER THE CAP - A BITMAP TAKES A BIT PER RECORD POSITION - BUT IT TAKES A
+  // PAGE OF THEM WHERE ONE RID FALLS, SO WHAT IT TAKES IS CHARGED TO THE BUDGET
   private final OperationHeapLimit heapLimit;
   /** Checks the statement's deadline and termination while duplicates are skipped (issue #9680). */
   private       WorkGuard          guard;

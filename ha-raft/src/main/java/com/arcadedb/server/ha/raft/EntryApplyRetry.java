@@ -48,6 +48,8 @@ final class EntryApplyRetry {
   // persists supersedes the held one, so the hold is released then (releaseHeldEntry) instead of keeping the log from being
   // purged until the process ends. The two retry keys do NOT heal: nothing supersedes an entry that could not be applied, so
   // they hold until a restart replays it or a Raft install covers it, and takeSnapshot() says so while they do.
+  // A drop whose files could not be removed ("drop:<database>", issue #12611) heals like a document: the deletion is tried
+  // again by DropDatabaseApplier.retryUndeletedDropsIfDue, and a drop of the name that completes releases the hold.
   // In memory only: after a restart the replay itself is the cure.
   final ConcurrentHashMap<String, Long> heldEntryFloors = new ConcurrentHashMap<>();
 
@@ -395,7 +397,18 @@ final class EntryApplyRetry {
       // Bounded escalation: a node that can never resync (no stable leader) must not swallow
       // errors forever and degrade silently. Once the swallow count exceeds the threshold, let
       // the error propagate to the fatal halt path so a truly stuck node surfaces loudly.
-      if (sm.quarantine.divergedSwallowedErrors.incrementAndGet() > ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS) {
+      //
+      // The budget counts only errors swallowed while a resync could have run and is not running (issue #14270). With no
+      // leader known (a restart replays its retained log before the leader's first heartbeat) the resync is refused and
+      // notifyLeaderChanged re-drives it; while a resync is downloading, the errors are the wait for it. Charging either
+      // spent the budget on the length of the replay or of the download, and the quarantine persisted by the halt made
+      // the node halt again on every restart. A download cannot hold the exemption forever: a stalled one fails at the
+      // read timeout (HA_SNAPSHOT_DOWNLOAD_TIMEOUT) and clears the flag, and a resync that keeps failing is retried at most
+      // once per watchdog interval, so the errors between its attempts still spend the budget. No HA server wired (raftHA
+      // null) keeps the old behaviour: every error is charged.
+      final boolean resyncCouldHaveRun = raftHA == null || (raftHA.getLeaderId() != null && !sm.snapshotDownloadInProgress.get());
+      if (resyncCouldHaveRun
+          && sm.quarantine.divergedSwallowedErrors.incrementAndGet() > ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS) {
         LogManager.instance().log(sm, Level.SEVERE,
             "Quarantined database '%s' swallowed over %d unexpected errors without resyncing (index %d); escalating to fatal halt: %s",
             databaseName, ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS, index, t.getMessage());

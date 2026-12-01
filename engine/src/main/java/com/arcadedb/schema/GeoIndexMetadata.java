@@ -89,6 +89,12 @@ public class GeoIndexMetadata extends IndexMetadata {
    * cells a scan no longer agrees with: it is not used to answer a query until it is rebuilt. A new index is planar.
    */
   private boolean      planar       = true;
+  /**
+   * Whether the cells of a shape are cut at a level never finer than half the diagonal of its box in degrees. An index written before
+   * the bound, which a shape along a pole made cut into millions of cells, has cells at the finer level, and removing a record has to
+   * derive the same cells: it keeps its level until a rebuild rewrites every posting. A new index is bounded.
+   */
+  private boolean      boundedDetail = true;
 
   /**
    * Creates a new GeoIndexMetadata instance.
@@ -108,6 +114,7 @@ public class GeoIndexMetadata extends IndexMetadata {
     this.precision = metadata.getInt("precision", DEFAULT_PRECISION);
     this.tokenization = readTokenization(metadata);
     this.planar = readPlanar(metadata);
+    this.boundedDetail = readBoundedDetail(metadata);
   }
 
   /**
@@ -122,7 +129,7 @@ public class GeoIndexMetadata extends IndexMetadata {
    * @param tokenization storage layout of the index
    */
   public static GeoIndexMetadata from(final IndexMetadata base, final int precision, final TOKENIZATION tokenization,
-      final boolean planar) {
+      final boolean planar, final boolean boundedDetail) {
     final GeoIndexMetadata metadata = base != null ?
         base.copyCommonTo(new GeoIndexMetadata(base.typeName, base.propertyNames.toArray(new String[0]),
             base.associatedBucketId)) :
@@ -130,6 +137,7 @@ public class GeoIndexMetadata extends IndexMetadata {
     metadata.setPrecision(precision);
     metadata.setTokenization(tokenization);
     metadata.planar = planar;
+    metadata.boundedDetail = boundedDetail;
     return metadata;
   }
 
@@ -145,6 +153,7 @@ public class GeoIndexMetadata extends IndexMetadata {
     copy.precision = precision;
     copy.tokenization = tokenization;
     copy.planar = planar;
+    copy.boundedDetail = boundedDetail;
     return copy;
   }
 
@@ -203,6 +212,11 @@ public class GeoIndexMetadata extends IndexMetadata {
     return indexJSON.getBoolean("planar", false);
   }
 
+  /** Reads whether a PERSISTED index definition cuts shapes at the bounded level: a definition without the field was written before it. */
+  public static boolean readBoundedDetail(final JSONObject indexJSON) {
+    return indexJSON.getBoolean("boundedDetail", false);
+  }
+
   /**
    * Serializes geospatial-specific metadata into the provided JSON object.
    *
@@ -212,6 +226,7 @@ public class GeoIndexMetadata extends IndexMetadata {
     json.put("precision", precision);
     json.put("tokenization", tokenization.name());
     json.put("planar", planar);
+    json.put("boundedDetail", boundedDetail);
   }
 
   /**
@@ -237,6 +252,16 @@ public class GeoIndexMetadata extends IndexMetadata {
   /** Whether the index tokenizes shapes as written on the longitude/latitude plane, see the field. */
   public boolean isPlanar() {
     return planar;
+  }
+
+  /** Whether the index cuts shapes at the bounded level, see the field. */
+  public boolean isBoundedDetail() {
+    return boundedDetail;
+  }
+
+  /** Only a rebuild may mark an index bounded: it rewrites every posting. */
+  public void setBoundedDetail(final boolean boundedDetail) {
+    this.boundedDetail = boundedDetail;
   }
 
   /** Only a rebuild may mark an index planar: it re-tokenizes every record. */
