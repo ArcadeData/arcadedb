@@ -24,6 +24,7 @@ import com.arcadedb.engine.timeseries.DownsamplingTier;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -33,6 +34,7 @@ import com.arcadedb.schema.TimeSeriesTypeBuilder;
 import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -120,8 +122,7 @@ public class CreateTimeSeriesTypeStatement extends DDLStatement {
         builder = addColumn(builder, timestampColumn, Type.LONG, ColumnDefinition.ColumnRole.TIMESTAMP,
             timestampCodec);
       if (i < columns.size())
-        builder = addColumn(builder, columns.get(i).name, Type.getTypeByName(columns.get(i).type.getStringValue()),
-            columns.get(i).role, columns.get(i).codec);
+        builder = addColumn(builder, columns.get(i).name, columnType(columns.get(i)), columns.get(i).role, columns.get(i).codec);
     }
 
     if (shards != null)
@@ -139,6 +140,16 @@ public class CreateTimeSeriesTypeStatement extends DDLStatement {
     builder.create();
 
     return new InternalResultSet(describe(context, true));
+  }
+
+  /** The type a column names, refused with the types there are when it names none (it was dereferenced as null). */
+  private static Type columnType(final ColumnDef column) {
+    final String typeName = column.type.getStringValue();
+    final Type type = Type.getTypeByName(typeName);
+    if (type == null)
+      throw new InvalidArgumentException("Unknown type '" + typeName + "' for the column '" + column.name.getStringValue() + "' of a TIMESERIES type: expected one of "
+          + Arrays.toString(Type.values()));
+    return type;
   }
 
   /**

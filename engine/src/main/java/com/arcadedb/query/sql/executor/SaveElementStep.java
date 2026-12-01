@@ -31,6 +31,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
@@ -281,7 +282,7 @@ public class SaveElementStep extends AbstractExecutionStep {
     if (rejectUndeclared)
       for (final String property : doc.getPropertyNames())
         if (!tsType.isDeclaredColumn(property))
-          throw new CommandExecutionException("Cannot insert into the TIMESERIES type '" + tsType.getName() + "': property '"
+          throw new InvalidArgumentException("Cannot insert into the TIMESERIES type '" + tsType.getName() + "': property '"
               + property + "' is not a declared column. Declare it on the type, fix the name, or set "
               + GlobalConfiguration.TIMESERIES_UNDECLARED_KEYS.getKey() + "=ignore to discard such properties");
 
@@ -439,11 +440,11 @@ public class SaveElementStep extends AbstractExecutionStep {
         try {
           return LocalDate.parse(s).atStartOfDay(zoneId).toInstant().toEpochMilli();
         } catch (final Exception e2) {
-          throw new CommandExecutionException("Cannot parse timestamp: '" + s + "'", e);
+          throw new InvalidArgumentException("Cannot parse timestamp: '" + s + "'", e);
         }
       }
     }
-    throw new CommandExecutionException("Cannot convert to timestamp: " + (value != null ? value.getClass().getName() : "null"));
+    throw new InvalidArgumentException("Cannot convert to timestamp: " + (value != null ? value.getClass().getName() : "null"));
   }
 
   @Override
