@@ -290,6 +290,39 @@ class ArcadeStateMachineApplyRetryTest {
   }
 
   @Test
+  void errorsWhileAResyncIsDownloadingAreNotChargedToTheSwallowBudget() {
+    // Issue #14270, the other half: the leader becomes known while the replay still has more than the budget to go, or new
+    // entries for the quarantined database keep arriving under write load, while the resync the leader's election re-drove
+    // is still downloading. Those errors are the wait for that resync, not a node that cannot resync: charging them halted
+    // the node seconds before the resync would have lifted the quarantine.
+    final ArcadeStateMachine sm = new ArcadeStateMachine();
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.leaderId(RaftPeerId.valueOf("peer-2"));
+    sm.setRaftHAServer(raft);
+    sm.markStateDiverged("missing-db");
+    final NullPointerException npe = new NullPointerException("Database 'missing-db' does not exist");
+    sm.snapshotDownloadInProgress.set(true);
+    try {
+      for (int i = 1; i <= 3 * ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS; i++) {
+        final long index = i;
+        assertThatThrownBy(() -> sm.applyWithRetry(index, "missing-db", () -> { throw npe; }))
+            .as("entry #%d failing while the resync downloads must wrap as recoverable", i)
+            .isInstanceOf(ReplicationException.class);
+      }
+      assertThat(sm.divergedSwallowedErrorCount()).isZero();
+    } finally {
+      sm.snapshotDownloadInProgress.set(false);
+    }
+
+    // No resync running and the leader known: a node that cannot resync still spends the budget and halts
+    for (int i = 1; i <= ArcadeStateMachine.MAX_DIVERGED_SWALLOWED_ERRORS; i++)
+      assertThatThrownBy(() -> sm.applyWithRetry(1000L, "missing-db", () -> { throw npe; }))
+          .as("swallow #%d must wrap as recoverable", i)
+          .isInstanceOf(ReplicationException.class);
+    assertThatThrownBy(() -> sm.applyWithRetry(1001L, "missing-db", () -> { throw npe; })).isSameAs(npe);
+  }
+
+  @Test
   void clearDivergedStateResetsSetAndCounter() {
     // Regression guard: a completed snapshot resync calls clearDivergedState(), which must clear both
     // the diverged-database set and the bounded-escalation counter so the node returns to normal
