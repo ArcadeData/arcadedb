@@ -86,6 +86,7 @@ class AsyncTransactionAfterFailedBatchFlushTest extends TestHelper {
     assertThat(txErrors.get()).isZero();
     assertThat(database.lookupByKey("T", "id", 2).hasNext()).isTrue();
     // only the competitor's record of the abandoned batch's key is there
-    assertThat(database.countType("T", true)).isEqualTo(2);
+    // count(@rid) scans the records: countType() would answer from the bucket counter without looking at them
+    assertThat(database.query("sql", "select count(@rid) as c from T").next().<Long>getProperty("c")).isEqualTo(2L);
   }
 }
