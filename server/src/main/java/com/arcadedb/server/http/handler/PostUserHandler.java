@@ -19,10 +19,10 @@
 package com.arcadedb.server.http.handler;
 
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityUser;
-import com.arcadedb.server.security.UserNameCheck;
 import io.undertow.server.HttpServerExchange;
 
 import java.io.IOException;
@@ -34,13 +34,20 @@ import java.io.IOException;
  * (through {@link ServerSecurity#createUserClusterWide}), which a follower must not do. The equivalent
  * {@code POST /server} {@code create user} command has always forwarded; this route did not, which made the
  * behaviour of one HTTP API depend on which of its two routes the client picked (issue #7380).
+ * <p>
+ * The validation and the creation are the ones {@link ServerControlPlane#createUser} runs, the same the
+ * {@code create user} server command runs: the two routes are one operation with two spellings and must not
+ * answer differently for the same request (issue #14075).
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class PostUserHandler extends AbstractServerHttpHandler {
 
+  private final ServerControlPlane controlPlane;
+
   public PostUserHandler(final HttpServer httpServer) {
     super(httpServer);
+    this.controlPlane = new ServerControlPlane(httpServer.getServer());
   }
 
   @Override
@@ -60,41 +67,19 @@ public class PostUserHandler extends AbstractServerHttpHandler {
     if (payload == null)
       return new ExecutionResponse(400, new JSONObject().put("error", "Request body is required").toString());
 
-    final String name = payload.getString("name", "");
-    if (name.isBlank())
-      return new ExecutionResponse(400, new JSONObject().put("error", "User name is required").toString());
-    if (name.startsWith("apitoken:"))
-      return new ExecutionResponse(400, new JSONObject().put("error", "User name cannot start with 'apitoken:'").toString());
-    final String nameProblem = UserNameCheck.storedNameProblem(name);
-    if (nameProblem != null)
-      return new ExecutionResponse(400, new JSONObject().put("error", "The user name " + nameProblem).toString());
-
-    final String password = payload.getString("password", "");
-    if (password.length() < 8)
-      return new ExecutionResponse(400, new JSONObject().put("error", "User password must be at least 8 characters").toString());
-    if (password.length() > 256)
-      return new ExecutionResponse(400,
-          new JSONObject().put("error", "User password cannot be longer than 256 characters").toString());
-
-    final ServerSecurity security = httpServer.getServer().getSecurity();
-
-    // Encode password and build user config
-    final JSONObject userConfig = new JSONObject();
-    userConfig.put("name", name);
-    userConfig.put("password", security.encodePassword(password));
-
-    if (payload.has("databases"))
-      userConfig.put("databases", payload.getJSONObject("databases"));
-    else
+    // The same validation, and the same creation, the 'create user' server command runs: the two routes are one
+    // operation with two spellings, so they must not answer differently for the same request (issue #14075).
+    final JSONObject userConfig = new JSONObject(payload.toString());
+    if (!userConfig.has("databases"))
       userConfig.put("databases", new JSONObject());
 
     // Cluster-aware: on an HA cluster this replicates as a Raft entry so every peer applies the new user.
     // Calling security.createUser() directly created it only on the node that served the request, silently
     // diverging the cluster's security state (issue #6808).
-    security.createUserClusterWide(userConfig);
+    controlPlane.createUser(userConfig);
 
     final JSONObject response = new JSONObject();
-    response.put("result", "User '" + name + "' created");
+    response.put("result", "User '" + userConfig.getString("name") + "' created");
     return new ExecutionResponse(201, response.toString());
   }
 
