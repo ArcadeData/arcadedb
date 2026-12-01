@@ -32,10 +32,16 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #14462: a compaction deleted its source files (the previous mutable file, and on a full compaction the previous
@@ -49,6 +55,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * keeps a kill from finding them still queued. The kill is simulated with the page flush held back
  * ({@link PageManager#suspendFlushAndExecute}) while the compaction runs, and {@link DatabaseInternal#kill()} inside it, which
  * drops every page the flush did not write: exactly what a process kill leaves on disk.
+ * <p>
+ * The failure variants force a file to fail its fsync ({@link LSMTreeIndex#setForceFailureTestHook}): the compaction, or the
+ * {@code REBUILD INDEX} that publishes its result the same way, must then leave the index on the files it had, drop the new ones
+ * and succeed on the next attempt.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -121,6 +131,135 @@ class Issue14462CompactionDurableBeforeDropTest extends TestHelper {
     assertThat(bucketIndex().getMutableIndex().getSubIndex()).as("the last round must be a full compaction").isNotSameAs(beforeFull);
 
     assertEveryKeyFoundAfterReopen(3 * ROUND);
+  }
+
+  /**
+   * A swap whose new mutable file cannot be forced (the disk refuses the fsync) must not be published: published, the commits
+   * that follow go into a file the schema on disk does not name, and a restart replays them into a file the index never opens.
+   * The round fails before the publication instead, the replaced files stay the live ones, the header of the compacted file
+   * publishes what it published before (so the series of the round stay unpublished and are overwritten by the next one) and
+   * the new mutable file is dropped. Checked on the first, an incremental and a full round, each retried once the disk accepts
+   * the fsync again.
+   */
+  @Test
+  void aSwapWhoseNewMutableFileCannotBeForcedIsNotPublished() throws Exception {
+    createType();
+    insert(0, ROUND);
+    assertRoundRefused(component -> component instanceof LSMTreeIndexMutable, true, ROUND);
+    compact();
+
+    insert(ROUND, ROUND);
+    assertRoundRefused(component -> component instanceof LSMTreeIndexMutable, true, 2 * ROUND);
+    compact();
+
+    ((DatabaseInternal) database).getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_FULL_SERIES, 1);
+    final LSMTreeIndexCompacted beforeFull = bucketIndex().getMutableIndex().getSubIndex();
+    insert(2 * ROUND, ROUND);
+    assertRoundRefused(component -> component instanceof LSMTreeIndexMutable, true, 3 * ROUND);
+    compact();
+    assertThat(bucketIndex().getMutableIndex().getSubIndex()).as("the last round must be a full compaction").isNotSameAs(beforeFull);
+
+    assertEveryKeyFoundAfterReopen(3 * ROUND);
+  }
+
+  /**
+   * The series a round wrote, or their bloom filter, cannot be forced: the round is refused before its swap, rolled back, and
+   * retried later ({@link LSMTreeIndex#compact()} answers false). Checked on the first, an incremental and a full round.
+   */
+  @Test
+  void aRoundWhoseSeriesCannotBeForcedIsRolledBack() throws Exception {
+    createType();
+    insert(0, ROUND);
+    assertRoundRefused(component -> component instanceof LSMTreeIndexCompacted, false, ROUND);
+    compact();
+
+    insert(ROUND, ROUND);
+    assertRoundRefused(component -> component instanceof LSMTreeIndexBloomFilter, false, 2 * ROUND);
+    compact();
+
+    ((DatabaseInternal) database).getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_FULL_SERIES, 1);
+    insert(2 * ROUND, ROUND);
+    assertRoundRefused(component -> component instanceof LSMTreeIndexCompacted, false, 3 * ROUND);
+    compact();
+
+    assertEveryKeyFoundAfterReopen(3 * ROUND);
+  }
+
+  /**
+   * {@code REBUILD INDEX} writes the new compacted file with the sorted bulk loader and publishes it as a full compaction does,
+   * dropping the files it replaces. A new file that cannot be forced fails the rebuild before the publication: the index keeps
+   * the files it had, and the new ones are dropped.
+   */
+  @Test
+  void aRebuildWhoseFilesCannotBeForcedKeepsTheIndexItHad() throws Exception {
+    createType();
+    insert(0, ROUND);
+    compact();
+    insert(ROUND, ROUND);
+
+    for (final Predicate<PaginatedComponent> failing : List.<Predicate<PaginatedComponent>>of(
+        component -> component instanceof LSMTreeIndexMutable, component -> component instanceof LSMTreeIndexCompacted)) {
+      final LSMTreeIndexMutable mutableBefore = bucketIndex().getMutableIndex();
+      final LSMTreeIndexCompacted compactedBefore = mutableBefore.getSubIndex();
+      final Set<String> filesBefore = indexFilesOnDisk();
+
+      LSMTreeIndex.setForceFailureTestHook(failing);
+      try {
+        assertThatThrownBy(() -> database.command("sql", "REBUILD INDEX `" + typeIndex().getName() + "`")).as("rebuild")
+            .isNotNull();
+      } finally {
+        LSMTreeIndex.setForceFailureTestHook(null);
+      }
+
+      assertThat(bucketIndex().getMutableIndex()).as("live mutable file").isSameAs(mutableBefore);
+      assertThat(bucketIndex().getMutableIndex().getSubIndex()).as("live compacted file").isSameAs(compactedBefore);
+      assertThat(indexFilesOnDisk()).as("index files").isEqualTo(filesBefore);
+      assertThat(countByIndex(2 * ROUND)).as("keys found through the index").isEqualTo(2 * ROUND);
+    }
+
+    database.command("sql", "REBUILD INDEX `" + typeIndex().getName() + "`");
+    assertEveryKeyFoundAfterReopen(2 * ROUND);
+  }
+
+  private void assertRoundRefused(final Predicate<PaginatedComponent> failing, final boolean throwsFromTheSwap, final int keys)
+      throws Exception {
+    final LSMTreeIndex index = bucketIndex();
+    final LSMTreeIndexMutable mutableBefore = index.getMutableIndex();
+    final LSMTreeIndexCompacted compactedBefore = mutableBefore.getSubIndex();
+    final int publishedBefore = compactedBefore != null ? compactedBefore.getPublishedTotalPages() : -1;
+    final int pagesBefore = compactedBefore != null ? compactedBefore.getTotalPages() : -1;
+    final Set<String> filesBefore = indexFilesOnDisk();
+
+    LSMTreeIndex.setForceFailureTestHook(failing);
+    try {
+      assertThat(index.scheduleCompaction()).isTrue();
+      if (throwsFromTheSwap)
+        assertThatThrownBy(index::compact).as("compaction").hasRootCauseInstanceOf(IOException.class)
+            .rootCause().hasMessageContaining("could not be forced to the disk");
+      else
+        assertThat(index.compact()).as("compaction").isFalse();
+    } finally {
+      LSMTreeIndex.setForceFailureTestHook(null);
+    }
+
+    assertThat(index.getMutableIndex()).as("live mutable file").isSameAs(mutableBefore);
+    assertThat(index.getMutableIndex().getSubIndex()).as("live compacted file").isSameAs(compactedBefore);
+    if (compactedBefore != null) {
+      assertThat(compactedBefore.getPublishedTotalPages()).as("pages the compacted header publishes").isEqualTo(publishedBefore);
+      assertThat(compactedBefore.getTotalPages()).as("pages of the compacted file").isEqualTo(pagesBefore);
+    }
+    assertThat(indexFilesOnDisk()).as("index files: the ones of the refused round are dropped").isEqualTo(filesBefore);
+    assertThat(countByIndex(keys)).as("keys found through the index").isEqualTo(keys);
+  }
+
+  private Set<String> indexFilesOnDisk() {
+    final Set<String> names = new TreeSet<>();
+    final String[] files = new File(database.getDatabasePath()).list();
+    if (files != null)
+      for (final String name : files)
+        if (name.endsWith("idx"))
+          names.add(name);
+    return names;
   }
 
   private void assertPublishedFilesDurableAtTheSwap() throws Exception {
