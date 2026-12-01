@@ -337,6 +337,8 @@ public class ArcadeDBServer {
    * until startup concludes that no HA plugin is coming and the node runs standalone.
    */
   private volatile    boolean                               awaitingHAWrapper;
+  // A wrapper is installed and the databases opened before it have not been re-wrapped yet (setDatabaseWrapper .. rewrapDatabases)
+  private volatile    boolean                               rewrapPending;
   // Micrometer's global composite registry, the meter binders and the per-tuple timer caches of
   // MicrometerQueryMetricsRecorder/AbstractServerHttpHandler are JVM-wide, while a start()/stop() pair is
   // not: a start that adds a backing registry and a stop that removes none grows the composite by one
@@ -2361,7 +2363,9 @@ public class ArcadeDBServer {
    * Raft log has been replayed over it.
    */
   public boolean isAwaitingHAWrapper() {
-    return awaitingHAWrapper;
+    // Read in this order: setDatabaseWrapper() sets rewrapPending before it clears awaitingHAWrapper, so a cleared flag read first
+    // guarantees the pending one is seen. The window between the two used to let a read through, answered unchecked
+    return awaitingHAWrapper || rewrapPending;
   }
 
   /**
@@ -2370,10 +2374,15 @@ public class ArcadeDBServer {
    */
   public void setDatabaseWrapper(final Function<LocalDatabase, DatabaseInternal> wrapper) {
     this.databaseWrapper = wrapper;
-    if (wrapper != null)
+    if (wrapper != null) {
+      // Until rewrapDatabases() has wrapped the databases opened before the wrapper existed they are still plain instances: a read
+      // that asks for LINEARIZABLE must keep being refused for that window too
+      rewrapPending = true;
       // From here on every database opened is wrapped at open time; the ones opened before are wrapped - and their
       // write refusal lifted - by rewrapDatabases().
       awaitingHAWrapper = false;
+    } else
+      rewrapPending = false;
   }
 
   /**
@@ -2430,6 +2439,14 @@ public class ArcadeDBServer {
     if (databaseWrapper == null)
       return;
 
+    try {
+      rewrapDatabasesUnderLock();
+    } finally {
+      rewrapPending = false;
+    }
+  }
+
+  private void rewrapDatabasesUnderLock() {
     synchronized (databasesLock) {
       for (final var entry : databases.entrySet()) {
         final ServerDatabase serverDb = entry.getValue();

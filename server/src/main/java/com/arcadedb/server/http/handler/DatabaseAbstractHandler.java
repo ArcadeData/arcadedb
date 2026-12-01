@@ -134,6 +134,10 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
 
     DatabaseContext.DatabaseContextTL current;
 
+    // Read BEFORE the database is resolved: a database resolved while the flag is false is the HA wrapped one, and one resolved while
+    // it is true may be the plain instance, which a read that asks for more than EVENTUAL consistency must not be served from
+    final boolean haWrapperPending = httpServer.getServer().isAwaitingHAWrapper();
+
     if (requiresDatabase()) {
       final Deque<String> databaseName = exchange.getQueryParameters().get("database");
       if (databaseName.isEmpty())
@@ -254,7 +258,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
       // A server that is configured for HA but whose HA plugin has not wrapped the databases yet serves them as plain instances, from
       // what the crash recovery left on disk and before the Raft log was replayed over it: a read that asks for LINEARIZABLE or
       // READ_YOUR_WRITES would be answered from a copy that misses acknowledged writes
-      if (haDbForRead == null && httpServer.getServer().isAwaitingHAWrapper() && asksForAConsistentRead(exchange.getRequestHeaders()))
+      if (haDbForRead == null && haWrapperPending && asksForAConsistentRead(exchange.getRequestHeaders()))
         throw new NeedRetryException("This server is starting: its database is not part of the Raft cluster yet, so a read that asks for "
             + "LINEARIZABLE or READ_YOUR_WRITES consistency cannot be answered. Retry in a moment");
       // Set read consistency context for HA follower reads.
