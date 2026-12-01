@@ -128,7 +128,10 @@ class CypherFunctionArityRegistryTest extends TestHelper {
       // construct rather than as a zero-argument call, so count() with no argument is not valid Cypher.
       "count", "count(*) is a separate parser construct in Cypher, not a zero-argument call", //
       // SQLFunctionSum is variadic: sum(a, b) adds one row's arguments. Cypher exposes only the aggregation.
-      "sum", "Cypher exposes only the single-argument aggregation, not SQL's per-row variadic sum");
+      "sum", "Cypher exposes only the single-argument aggregation, not SQL's per-row variadic sum", //
+      // SQLFunctionGeoDistance also answers SQL's four-coordinate distance(lat1, lon1, lat2, lon2[, unit]) (#14260).
+      // Cypher's distance() takes two points and an optional unit, as in Neo4j.
+      "distance", "Cypher distance() takes points only; the four-coordinate form is SQL's");
 
   /**
    * Holds every executor to its declaration, so the parser can never refuse a call the executor would have accepted.

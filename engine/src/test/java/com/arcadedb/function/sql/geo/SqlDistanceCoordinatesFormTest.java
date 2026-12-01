@@ -88,6 +88,33 @@ class SqlDistanceCoordinatesFormTest extends TestHelper {
   }
 
   @Test
+  void aCoordinateStoredAsANumericStringIsConvertedAsBefore() {
+    assertThat(value("SELECT distance('0', '0', '0', '1') AS d")).isCloseTo(ONE_DEGREE_KM, within(1e-9));
+
+    database.getSchema().createDocumentType("StringPOI");
+    database.transaction(() -> {
+      database.newDocument("StringPOI").set("name", "cambridge").set("x", "52.2053").set("y", "0.1218").save();
+      database.newDocument("StringPOI").set("name", "london").set("x", "51.5072").set("y", "-0.1276").save();
+    });
+    final List<String> names = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql",
+        "SELECT name FROM StringPOI WHERE distance(x, y, 52.20472, 0.14056) <= 30 ORDER BY name")) {
+      while (rs.hasNext())
+        names.add(rs.next().getProperty("name"));
+    }
+    assertThat(names).containsExactly("cambridge");
+  }
+
+  @Test
+  void theCypherDistanceStillTakesPointsOnly() {
+    assertThatThrownBy(() -> {
+      try (final ResultSet rs = database.query("opencypher", "RETURN distance(0, 0, 0, 1) AS d")) {
+        rs.next();
+      }
+    }).hasMessageContaining("distance");
+  }
+
+  @Test
   void theTwoPointFormIsUnchanged() {
     assertThat(value("SELECT geo.distance('POINT (0 0)', 'POINT (1 0)') AS d")).isCloseTo(ONE_DEGREE_KM * 1000, within(1e-6));
     assertThat(value("SELECT distance('POINT (0 0)', 'POINT (1 0)', 'km') AS d")).isCloseTo(ONE_DEGREE_KM, within(1e-9));

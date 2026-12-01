@@ -18,9 +18,11 @@
  */
 package com.arcadedb.function.sql.geo;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.Type;
 import org.locationtech.spatial4j.shape.Point;
 import org.locationtech.spatial4j.shape.Shape;
 
@@ -47,6 +49,10 @@ public class SQLFunctionGeoDistance extends SQLFunctionAbstract {
    * Two points and an optional unit. The optional third argument is the whole point of declaring this: Cypher's
    * {@code distance()} reaches here through {@code SQLFunctionBridge} and had been registered with the parser as
    * taking exactly two, which rejected every call that named a unit once the declaration became a gate (#5484).
+   * <p>
+   * Up to five for the SQL four-coordinate form {@code distance(<lat1>, <lon1>, <lat2>, <lon2>[, <unit>])} (#14260). The
+   * function cannot tell which of its names invoked it, so {@code geo.distance} accepts that form too. Cypher's parser
+   * keeps {@code distance()} at two or three arguments: in Cypher it takes points only.
    */
   @Override
   public int getMinArgs() {
@@ -65,7 +71,7 @@ public class SQLFunctionGeoDistance extends SQLFunctionAbstract {
       return null;
 
     if (iParams.length >= 4)
-      return legacyDistance(iParams);
+      return legacyDistance(iParams, iContext != null ? iContext.getDatabase() : null);
 
     final Shape shape1 = toShape(iParams[0]);
     final Shape shape2 = toShape(iParams[1]);
@@ -93,18 +99,33 @@ public class SQLFunctionGeoDistance extends SQLFunctionAbstract {
    * latitude) and the answer is in kilometers unless the fifth argument names a unit. It was a form of the {@code distance()}
    * function until the geo.* functions replaced it (#3510), which left the statements written for it failing on the argument count.
    */
-  private static Object legacyDistance(final Object[] params) {
-    final double[] degrees = new double[4];
-    for (int i = 0; i < 4; ++i) {
-      if (params[i] == null)
-        return null;
-      if (!(params[i] instanceof Number number))
-        throw new IllegalArgumentException("distance() expects numbers of degrees as its coordinates, but received '" + params[i] + "'");
-      degrees[i] = number.doubleValue();
-    }
-    final double kilometers =
-        GeoUtils.haversineRadians(degrees[1], degrees[0], degrees[3], degrees[2]) * GeoUtils.EARTH_RADIUS_KM;
+  private static Object legacyDistance(final Object[] params, final Database database) {
+    if (params[2] == null || params[3] == null)
+      return null;
+    final double lat1 = degrees(params[0], database);
+    final double lon1 = degrees(params[1], database);
+    final double lat2 = degrees(params[2], database);
+    final double lon2 = degrees(params[3], database);
+    final double kilometers = GeoUtils.haversineRadians(lon1, lat1, lon2, lat2) * GeoUtils.EARTH_RADIUS_KM;
     return inUnit(kilometers, params.length > 4 && params[4] != null ? params[4].toString() : "km");
+  }
+
+  /**
+   * A coordinate of the four-number form as a double. Any value the DOUBLE type converts is accepted, as the removed
+   * {@code SQLFunctionDistance} did, so a coordinate stored as a numeric STRING keeps working.
+   */
+  private static double degrees(final Object param, final Database database) {
+    if (param instanceof Number number)
+      return number.doubleValue();
+    Object converted;
+    try {
+      converted = Type.convert(database, param, Double.class);
+    } catch (final RuntimeException e) {
+      converted = null;
+    }
+    if (!(converted instanceof Number number))
+      throw new IllegalArgumentException("distance() expects numbers of degrees as its coordinates, but received '" + param + "'");
+    return number.doubleValue();
   }
 
   private static double inUnit(final double kilometers, final String unit) {
