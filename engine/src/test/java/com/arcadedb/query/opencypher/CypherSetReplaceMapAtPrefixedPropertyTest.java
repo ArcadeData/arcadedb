@@ -99,6 +99,15 @@ class CypherSetReplaceMapAtPrefixedPropertyTest extends TestHelper {
   }
 
   @Test
+  void replaceMapOnAJustCreatedRelationshipRemovesAtPrefixedPropertiesToo() {
+    // the folded form on a relationship: the SET is written onto the properties map the CREATE is about to store
+    final Map<String, Object> properties = run(
+        "CREATE (:T {id: 7})-[r:E {`@a`: 1, uuid: 'u2'}]->(:T {id: 8}) SET r = {uuid: 'u2'} RETURN properties(r) AS p", "p");
+
+    assertThat(properties.keySet()).containsExactly("uuid");
+  }
+
+  @Test
   void replaceMapCountsTheRemovedAtPrefixedPropertyLikeAnyOther() {
     database.transaction(() -> database.command("opencypher", "CREATE (n:T {id: 1, `@x`: 1})").close());
 
