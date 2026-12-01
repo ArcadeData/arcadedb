@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.tck;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.function.procedure.ProcedureRegistry;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -83,8 +84,11 @@ public class TCKStepDefinitions {
 
   @After
   public void tearDown() {
-    for (final String procedure : registeredProcedures)
+    for (final String procedure : registeredProcedures) {
       CypherProcedureRegistry.unregister(procedure);
+      // registerOrReplace put it in the unified registry too, which unregister of the Cypher one leaves alone
+      ProcedureRegistry.unregister(procedure);
+    }
     registeredProcedures.clear();
     if (database != null) {
       try {

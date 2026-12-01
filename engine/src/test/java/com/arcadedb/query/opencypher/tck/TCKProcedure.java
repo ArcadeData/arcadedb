@@ -141,7 +141,7 @@ final class TCKProcedure implements CypherProcedure {
         throw new CommandExecutionException("InvalidArgumentType: " + name + " does not take null for " + inputNames.get(index));
       return null;
     }
-    final boolean integer = value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte;
+    final boolean integer = isIntegral(value);
     final boolean valid = switch (type) {
       case "INTEGER" -> integer;
       case "FLOAT", "NUMBER" -> value instanceof Number;
@@ -159,7 +159,12 @@ final class TCKProcedure implements CypherProcedure {
     if (argument == null || cell == null)
       return argument == cell;
     if (argument instanceof Number a && cell instanceof Number c)
-      return a.doubleValue() == c.doubleValue();
+      // Two integers are compared as integers: above 2^53 distinct ones round to the same double
+      return isIntegral(a) && isIntegral(c) ? a.longValue() == c.longValue() : a.doubleValue() == c.doubleValue();
     return argument.equals(cell);
+  }
+
+  private static boolean isIntegral(final Object value) {
+    return value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte;
   }
 }
