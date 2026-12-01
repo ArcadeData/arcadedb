@@ -234,6 +234,9 @@ public class MergeStep extends AbstractExecutionStep {
                 // pattern of the MERGE then starts from: merged against the live record, not the deleted one (issue #13655).
                 // Free while the statement replaced nothing
                 labelReplacements.redirect(inputResult);
+                // ...and a node the pattern only reads ({v: x.c}) is read as the earlier rows left it, not as the row got it
+                // (issue #14500). Free while the transaction has written nothing
+                SetClauseApplier.alignAliasesWithWrittenDocs(inputResult, Map.of());
                 final List<Result> mergedResults = executeMerge(inputResult, labelReplacements);
                 buffer.addAll(mergedResults);
                 if (heapLimit != null)

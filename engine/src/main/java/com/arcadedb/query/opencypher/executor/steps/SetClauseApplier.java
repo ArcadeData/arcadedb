@@ -599,11 +599,14 @@ public final class SetClauseApplier {
    * Points each node, relationship and path the row binds at the copy the statement wrote so far, so a right-hand side reads
    * that write (issue #14500). The step writes one row at a time, so what the transaction wrote is what the rows before this
    * one wrote: never a later row's write. The caller's map is asked first (a write of this clause not saved yet), then the
-   * transaction, which also covers a MERGE action and a FOREACH body, whose map is new for each row. One hash lookup per
+   * transaction, which also covers a MERGE action and a FOREACH body, whose map is new for each row, and the pattern of a
+   * MERGE ({@link MergeStep}). One hash lookup per
    * record, nothing while the transaction has written nothing; the records in the row's lists and maps are the
    * {@link HeldCollectionRefresher}'s.
    */
-  private static void alignAliasesWithWrittenDocs(final Result result, final Map<RID, MutableDocument> writtenDocs) {
+  static void alignAliasesWithWrittenDocs(final Result result, final Map<RID, MutableDocument> writtenDocs) {
+    if (!(result instanceof ResultInternal row))
+      return;
     final UnaryOperator<Document> latest = doc -> {
       final MutableDocument written = doc.getIdentity() != null ? writtenDocs.get(doc.getIdentity()) : null;
       return written != null ? written : WrittenCopy.of(doc);
@@ -613,7 +616,7 @@ public final class SetClauseApplier {
       if (value instanceof Document || value instanceof TraversalPath) {
         final Object live = RowAliases.liveValue(value, latest);
         if (live != value) // NOPMD: liveValue answers the value itself, by identity, when nothing in it was stale
-          ((ResultInternal) result).setProperty(name, live);
+          row.setProperty(name, live);
       }
     }
   }

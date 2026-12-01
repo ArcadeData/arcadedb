@@ -67,6 +67,19 @@ class Issue14500SetReadsEarlierRowWriteTest extends TestHelper {
     assertThat(balances()).containsExactly(1L, 2L, 3L);
   }
 
+  /** The pattern of a MERGE reads a bound node as the earlier rows left it: row 2 merges a Log of 2, not of 1. */
+  @Test
+  void mergePatternPropertiesReadWhatTheEarlierRowsWrote() {
+    command(CHAIN + "MERGE (b)-[:LOG]->(l:Log {v: a.bal}) ON CREATE SET b.bal = b.bal + a.bal");
+    assertThat(balances()).containsExactly(1L, 2L, 3L);
+    final List<Long> logs = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", "MATCH (l:Log) RETURN l.v AS v ORDER BY v")) {
+      while (rs.hasNext())
+        logs.add(rs.next().<Number>getProperty("v").longValue());
+    }
+    assertThat(logs).containsExactly(1L, 2L);
+  }
+
   @Test
   void aNodeReadThroughAPathReadsWhatTheEarlierRowsWrote() {
     command("MATCH p = (a:Acct)-[:NEXT]->(b:Acct) WITH p, b ORDER BY nodes(p)[0].id SET b.bal = b.bal + nodes(p)[0].bal");
