@@ -1333,6 +1333,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     }
 
     parserSettings.setReadInputOnSeparateThread(false);
+    applyTrimText(parserSettings, settings);
 
     final int maxProperties = settings.getIntValue("maxProperties", 0);
     if (maxProperties > 0)
@@ -1467,6 +1468,16 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     return "CSV";
   }
 
+  /**
+   * {@code -trimText} (default true) decides whether the whitespace around an unquoted value is dropped. It was only read by the XML
+   * importer: for a CSV or TSV source the parser's own default (always trim) applied, so {@code trimText = false} was accepted and
+   * ignored and the whitespace of {@code " a "} could not be imported.
+   */
+  private static void applyTrimText(final CommonParserSettings<?> parserSettings, final ImporterSettings settings) {
+    parserSettings.setIgnoreLeadingWhitespaces(settings.trimText);
+    parserSettings.setIgnoreTrailingWhitespaces(settings.trimText);
+  }
+
   protected AbstractParser createCSVParser(final ImporterSettings settings) {
     final String delimiter = delimiterFor(settings);
 
@@ -1474,6 +1485,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       final TsvParserSettings tsvParserSettings = new TsvParserSettings();
       tsvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", tsvParserSettings.getMaxColumns()));
       tsvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", tsvParserSettings.getMaxCharsPerColumn()));
+      applyTrimText(tsvParserSettings, settings);
       return new TsvParser(tsvParserSettings);
     } else {
       final CsvParserSettings csvParserSettings = new CsvParserSettings();
@@ -1490,6 +1502,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         applyDelimiter(csvParserSettings, delimiter);
       csvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", csvParserSettings.getMaxColumns()));
       csvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", csvParserSettings.getMaxCharsPerColumn()));
+      applyTrimText(csvParserSettings, settings);
       return new CsvParser(csvParserSettings);
     }
 
