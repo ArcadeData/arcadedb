@@ -20,6 +20,7 @@ package com.arcadedb.utility;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
@@ -262,6 +263,38 @@ class Issue7500RemoteFetchReadTimeoutTest {
 
     // A caller with no overlay - the CLI importer, an embedded restore - still reads the enum.
     assertThat(SafeHttpFetcher.configuredReadTimeoutMs(null)).isEqualTo(TIMEOUT_MS);
+  }
+
+  /** A fetch made with a guard that can abort reports a stalled body with the same diagnostic. */
+  @Test
+  @Timeout(60)
+  void aGuardedFetchReportsAStalledSourceTheSameWay() throws IOException {
+    try (final InputStream in = SafeHttpFetcher.openBody(baseUrl + "/stall", BLOCK_LINK_LOCAL, "LOAD CSV",
+        new ContextConfiguration(), farDeadline())) {
+      assertThatThrownBy(() -> in.readAllBytes())
+          .isInstanceOf(SocketTimeoutException.class)
+          .hasMessageContaining("/stall")
+          .hasMessageContaining(GlobalConfiguration.NETWORK_REMOTE_FETCH_READ_TIMEOUT.getKey());
+    }
+  }
+
+  /** An interrupt of the reading thread does not end a guarded fetch, and is still set when it returns. */
+  @Test
+  @Timeout(60)
+  void aGuardedFetchKeepsTheInterruptOfTheReadingThread() throws IOException {
+    boolean stillInterrupted = false;
+    Thread.currentThread().interrupt();
+    try (final InputStream in = SafeHttpFetcher.openBody(baseUrl + "/content", BLOCK_LINK_LOCAL, "LOAD CSV",
+        new ContextConfiguration(), farDeadline())) {
+      assertThat(new String(in.readAllBytes(), StandardCharsets.UTF_8)).isEqualTo("id,name\n1,Jay\n");
+    } finally {
+      stillInterrupted = Thread.interrupted();
+    }
+    assertThat(stillInterrupted).isTrue();
+  }
+
+  private static WorkGuard farDeadline() {
+    return WorkGuard.forDeadline("the fetch", System.currentTimeMillis() + 60_000);
   }
 
 }
