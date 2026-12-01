@@ -31,7 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * A GEOSPATIAL index cuts a shape into GeoHash cells, boxes of longitude and latitude, at a level it sizes from the great-circle length
  * of the diagonal of the shape's bounding box. Near a pole that length is a small part of the extent of the shape in longitude, so a
- * line along a parallel was cut into cells thousands of times narrower than it is long: the same ten degrees of line cost 229 entries on
+ * line along a parallel was cut into cells thousands of times narrower than it is long: the same ten degrees of line cost 458 entries on
  * the equator and tens of thousands at 89.5 degrees, and a line along the parallel of 90 degrees (or a thin band round the pole) never
  * finished and filled the heap.
  */
@@ -56,8 +56,33 @@ class LSMTreeGeoIndexPolarShapeTest extends TestHelper {
     final long equator = entries("Equator");
     final long polar = entries("Polar");
     assertThat(equator).isPositive();
-    // the same extent in degrees, a few times the cells at most (it was 127 times as many)
+    // the same extent in degrees, so the same order of cells. The level of a line on the equator and of one at 30 or 60 degrees already
+    // differs by one (458 against 229 entries), so a factor of 4 leaves room for one level either way and still fails the 63 times as
+    // many (29,128) the polar line cost before
     assertThat(polar).isLessThan(equator * 4);
+  }
+
+  /**
+   * The floor only ever raises the tolerated error where a degree of longitude is less than half a degree of arc, so up to about the
+   * parallel of 60 degrees a shape is cut at the level it always was and the data already indexed there keeps its layout. The counts are
+   * the ones the index wrote before the floor existed.
+   */
+  @Test
+  void aShapeAwayFromThePolesIsCutIntoTheCellsItAlwaysWas() {
+    final String[] shapes = { EQUATOR_LINE, "LINESTRING (10 30, 20 30)", "LINESTRING (10 45, 20 45)", "LINESTRING (10 60, 20 60)",
+        "LINESTRING (10 -45, 20 -45)", "LINESTRING (12 41, 13 42)", "LINESTRING (0 -60, 0 60)", "LINESTRING (-170 20, 170 20)",
+        "POLYGON ((0 40, 10 40, 10 50, 0 50, 0 40))", "POLYGON ((-180 -60, 180 -60, 180 60, -180 60, -180 -60))",
+        "POLYGON ((-180 -90, 180 -90, 180 90, -180 90, -180 -90))" };
+    final long[] expected = { 458, 229, 458, 229, 458, 274, 172, 242, 2302, 1680, 32 };
+    for (int i = 0; i < shapes.length; i++) {
+      final String type = "Mid" + i;
+      database.command("sql", "CREATE DOCUMENT TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".g STRING");
+      database.command("sql", "CREATE INDEX ON " + type + " (g) GEOSPATIAL");
+      final String shape = shapes[i];
+      database.transaction(() -> database.command("sql", "INSERT INTO " + type + " SET g = ?", shape));
+      assertThat(entries(type)).as("entries of %s", shape).isEqualTo(expected[i]);
+    }
   }
 
   @Test
