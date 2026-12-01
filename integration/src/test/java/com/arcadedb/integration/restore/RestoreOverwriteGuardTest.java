@@ -80,6 +80,22 @@ class RestoreOverwriteGuardTest {
     assertNothingWasStaged();
   }
 
+  /** A subdirectory named like a database file does not make the directory around it a database. */
+  @Test
+  void aDirectoryWithASubdirectoryNamedLikeTheSchemaIsNotReplacedEvenWithOverwrite() throws Exception {
+    final String archive = backup();
+    final Path lookalike = new File(BASE + "/precious/" + LocalSchema.SCHEMA_FILE_NAME).toPath();
+    Files.createDirectories(lookalike);
+    final Path file = lookalike.resolve("notes.txt");
+    Files.writeString(file, "years of work");
+
+    assertThatThrownBy(() -> new Restore(new String[] { "-f", archive, "-d", BASE + "/precious", "-o" }).restoreDatabase())
+        .hasStackTraceContaining("does not hold a database");
+
+    assertThat(file).exists();
+    assertNothingWasStaged();
+  }
+
   @Test
   void aRegularFileIsNotReplacedEvenWithOverwrite() throws Exception {
     final String archive = backup();

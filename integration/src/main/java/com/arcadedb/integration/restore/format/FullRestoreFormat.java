@@ -200,9 +200,10 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
           "The path '%s' is not a directory: it will not be replaced by the restore, even with '-o'".formatted(
               settings.databaseDirectory));
 
-    if (new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).exists()
-        || new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME).exists()
-        || new File(databaseDirectory, LocalDatabase.CONFIGURATION_FILE_NAME).exists())
+    // isFile(), NOT exists(): A SUBDIRECTORY THAT HAPPENS TO CARRY ONE OF THESE NAMES DOES NOT MAKE ITS PARENT A DATABASE
+    if (new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).isFile()
+        || new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME).isFile()
+        || new File(databaseDirectory, LocalDatabase.CONFIGURATION_FILE_NAME).isFile())
       return;
 
     // ONLY WHETHER THERE IS A FIRST ENTRY MATTERS: NO NEED TO LIST A DIRECTORY THAT MAY HOLD MILLIONS OF FILES
