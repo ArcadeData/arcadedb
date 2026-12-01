@@ -760,46 +760,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
       return new InternalResultSet();
     }
 
-    // Try to get cached physical plan first (saves optimization time: 200-500ms)
-    final CypherExecutionPlan plan;
     final DatabaseInternal execDb = executionDatabase(statement);
-
-    // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would
-    // read past those changes, and a plan built now carries none, so it must not reach the cache either. The same holds for a user
-    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not
-    if (!explain && !profile && queryString != null && !GraphTraversalProviderRegistry.isWithheld(execDb)
-        && !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb)) {
-      // Only use plan cache for normal execution (not explain/profile)
-      final PhysicalPlan physicalPlan = database.getCypherPlanCache().get(queryString);
-      // A cached plan that reads a view no longer usable (gone stale, dropped), or that walks the records because a view was
-      // not ready when it was planned and now is (issue #9587), is planned again, and the new plan replaces it in the cache
-      if (physicalPlan != null && !physicalPlan.readsAnUnavailableView() && !physicalPlan.passesOverAReadyView()) {
-        // Reuse cached physical plan (avoids expensive statistics collection and optimization)
-        plan = new CypherExecutionPlan(
-            execDb, statement, parameters, configuration, physicalPlan, EXPRESSION_EVALUATOR);
-      } else {
-        // Create new plan from scratch and cache it. planningEpoch is read before planning begins so put() can
-        // detect a DDL (DROP INDEX/ALTER TYPE/create-index) that invalidated the cache concurrently with this
-        // planning and skip caching a plan already built against stale schema/index state (issue #6671).
-        final long planningEpoch = database.getCypherPlanCache().getInvalidationEpoch();
-        final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-            EXPRESSION_EVALUATOR);
-        try (final ViewsPassedOver passedOver = GraphTraversalProviderRegistry.recordViewsPassedOver()) {
-          plan = planner.createExecutionPlan(configuration);
-
-          // Cache the physical plan for future use, with the views it passed over so it is planned again once one is ready
-          if (plan.getPhysicalPlan() != null) {
-            plan.getPhysicalPlan().setViewsPassedOver(passedOver.getViews());
-            database.getCypherPlanCache().put(queryString, plan.getPhysicalPlan(), planningEpoch);
-          }
-        }
-      }
-    } else {
-      // explain/profile mode, a bulk text (no key), or views withheld: always create new plan without caching
-      final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
-          EXPRESSION_EVALUATOR);
-      plan = planner.createExecutionPlan(configuration);
-    }
+    final CypherExecutionPlan plan = planStatement(queryString, statement, configuration, parameters, execDb, explain, profile);
 
     if (explain)
       return plan.explain();
@@ -810,7 +772,14 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // (issue #7945). A nested plan (CALL subquery, FOREACH body, UNION branch) joins this scope rather than opening
     // one of its own, so the whole statement is covered by this single pair.
     if (statement.isReadOnly())
-      return profile ? plan.profile() : plan.execute(null, timeExecution);
+      // A plan that reads an index a concurrent DDL drops or rebuilds before the first row is planned again (issues #9331, #9615 for
+      // SQL): the request was fine and the same statement succeeds once the schema has settled. The first attempt runs the plan
+      // above, which may be a cached one that predates the DDL, so the next attempts plan afresh, past the cache
+      return new StaleIndexRetryResultSet(attempt -> {
+        final CypherExecutionPlan attemptPlan =
+            attempt == 1 ? plan : planStatement(null, statement, configuration, parameters, execDb, false, profile);
+        return profile ? attemptPlan.profile() : attemptPlan.execute(null, timeExecution);
+      });
 
     if (execDb.isTransactionActive()) {
       // CALL { ... } IN TRANSACTIONS commits its batches on their own, so inside a transaction its CALLER owns (HTTP /begin,
@@ -855,6 +824,53 @@ public class OpenCypherQueryEngine implements QueryEngine {
       throw e;
     }
     return result[0];
+  }
+
+  /**
+   * Plans a statement, from the plan cache when {@code queryString} is its key and the statement may use the cache (a bulk text
+   * has no key, and nothing is cached for EXPLAIN, PROFILE or while a view is withheld).
+   */
+  private CypherExecutionPlan planStatement(final String queryString, final CypherStatement statement,
+      final ContextConfiguration configuration, final Map<String, Object> parameters, final DatabaseInternal execDb, final boolean explain,
+      final boolean profile) {
+    final CypherExecutionPlan plan;
+    // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would
+    // read past those changes, and a plan built now carries none, so it must not reach the cache either. The same holds for a user
+    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not
+    if (!explain && !profile && queryString != null && !GraphTraversalProviderRegistry.isWithheld(execDb)
+        && !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb)) {
+      // Only use plan cache for normal execution (not explain/profile)
+      final PhysicalPlan physicalPlan = database.getCypherPlanCache().get(queryString);
+      // A cached plan that reads a view no longer usable (gone stale, dropped), or that walks the records because a view was
+      // not ready when it was planned and now is (issue #9587), is planned again, and the new plan replaces it in the cache
+      if (physicalPlan != null && !physicalPlan.readsAnUnavailableView() && !physicalPlan.passesOverAReadyView()) {
+        // Reuse cached physical plan (avoids expensive statistics collection and optimization)
+        plan = new CypherExecutionPlan(
+            execDb, statement, parameters, configuration, physicalPlan, EXPRESSION_EVALUATOR);
+      } else {
+        // Create new plan from scratch and cache it. planningEpoch is read before planning begins so put() can
+        // detect a DDL (DROP INDEX/ALTER TYPE/create-index) that invalidated the cache concurrently with this
+        // planning and skip caching a plan already built against stale schema/index state (issue #6671).
+        final long planningEpoch = database.getCypherPlanCache().getInvalidationEpoch();
+        final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
+            EXPRESSION_EVALUATOR);
+        try (final ViewsPassedOver passedOver = GraphTraversalProviderRegistry.recordViewsPassedOver()) {
+          plan = planner.createExecutionPlan(configuration);
+
+          // Cache the physical plan for future use, with the views it passed over so it is planned again once one is ready
+          if (plan.getPhysicalPlan() != null) {
+            plan.getPhysicalPlan().setViewsPassedOver(passedOver.getViews());
+            database.getCypherPlanCache().put(queryString, plan.getPhysicalPlan(), planningEpoch);
+          }
+        }
+      }
+    } else {
+      // explain/profile mode, a bulk text (no key), or views withheld: always create new plan without caching
+      final CypherExecutionPlanner planner = new CypherExecutionPlanner(execDb, statement, parameters,
+          EXPRESSION_EVALUATOR);
+      plan = planner.createExecutionPlan(configuration);
+    }
+    return plan;
   }
 
   /** Closes the result set an attempt of a write statement left, if any, which gives back the heap of its rows. */
