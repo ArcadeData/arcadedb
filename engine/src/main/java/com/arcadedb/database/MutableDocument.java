@@ -187,6 +187,11 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     assignedAfterSave = false;
   }
 
+  @Override
+  protected boolean isAwaitingIdentity() {
+    return rid == null && !(this instanceof EmbeddedDocument);
+  }
+
   public MutableDocument fromMap(final Map<String, Object> map) {
     this.map = new LinkedHashMap<>(map.size());
     // AN EXPLICIT OVERWRITE OF THE WHOLE CONTENT: WHAT COULD NOT BE READ IS REPLACED ON PURPOSE
