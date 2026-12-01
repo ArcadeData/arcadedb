@@ -190,7 +190,8 @@ class FullTextQueryNestingTest extends TestHelper {
       assertThat(search(type, "\\(".repeat(many) + "alpha")).as(type).isEqualTo(holding("alpha"));
       assertThat(search(type, "alpha OR \"" + "(".repeat(many) + "\"")).as(type).isEqualTo(holding("alpha"));
       assertThat(search(type, "alpha OR /" + "(".repeat(many) + "a" + ")".repeat(many) + "/")).as(type).isEqualTo(holding("alpha"));
-      assertThat(search(type, "alpha OR [a" + "(".repeat(many) + " TO z]")).as(type).isEqualTo(holding("alpha"));
+      // the range [a((((( TO z] holds every word of the records (issue #14147): it is answered, not refused for its parentheses
+      assertThat(search(type, "alpha OR [a" + "(".repeat(many) + " TO z]")).as(type).isEqualTo(matching(k -> true));
     }
   }
 

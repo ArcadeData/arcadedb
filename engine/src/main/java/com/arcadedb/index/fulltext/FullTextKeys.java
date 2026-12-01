@@ -55,9 +55,14 @@ final class FullTextKeys {
   static String unqualifiedToken(final List<String> propertyNames, final String key) {
     if (!qualifies(propertyNames))
       return key;
-    if (!key.isEmpty() && key.charAt(0) == ESCAPE && needsEscape(propertyNames, key, 1))
+    if (isEscaped(propertyNames, key))
       return key.substring(1);
     return isQualified(propertyNames, key, 0) ? null : key;
+  }
+
+  /** Whether {@code key} is an unprefixed token stored escaped, because it would read as a qualified key otherwise. */
+  static boolean isEscaped(final List<String> propertyNames, final String key) {
+    return qualifies(propertyNames) && !key.isEmpty() && key.charAt(0) == ESCAPE && needsEscape(propertyNames, key, 1);
   }
 
   /** Whether every character of {@code text} is the escape: then the keys that start with it include the escaped ones. */

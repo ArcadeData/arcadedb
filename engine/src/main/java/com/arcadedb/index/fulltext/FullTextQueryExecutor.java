@@ -44,10 +44,12 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.FuzzyQuery;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TermRangeQuery;
 
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -103,6 +105,9 @@ public class FullTextQueryExecutor {
    * the complement) logs a throttled WARNING so operators notice the O(index) cost.
    */
   static final int PURE_NEGATIVE_WARN_THRESHOLD = 100_000;
+
+  /** A key a walk with no upper bound stops past: the largest code point, which no token of an analyzer starts with. */
+  private static final String PAST_EVERY_KEY = new String(Character.toChars(Character.MAX_CODE_POINT));
 
   /** Characters of keys measured against a fuzzy term between two checks of the work guard (see {@link #chargeCharacters}). */
   private static final int GUARD_CHARACTERS_PER_CHECK = 65_536;
@@ -685,8 +690,14 @@ public class FullTextQueryExecutor {
       collectFuzzyMatches(fq, scoreMap);
     } else if (query instanceof final RegexpClause rc) {
       collectRegexpMatches(rc, scoreMap);
+    } else if (query instanceof final TermRangeQuery rq) {
+      collectRangeMatches(rq, scoreMap);
+    } else if (query instanceof MatchAllDocsQuery) {
+      // `*:*`: every indexed record, which no token is there to score
+      if (!tokensOnly)
+        collectIndexedRids(Map.of(), scoreMap);
     }
-    // Other Lucene query types (e.g., TermRangeQuery) are intentionally ignored.
+    // Any other Lucene query type is not evaluated and matches nothing
   }
 
   /**
@@ -845,6 +856,16 @@ public class FullTextQueryExecutor {
    * constant score of 1 because no positive clause contributed to its presence in the result set.
    */
   private void collectIndexedRidsExcept(final Map<RID, AtomicInteger> excluded, final Map<RID, AtomicInteger> scoreMap) {
+    collectIndexedRids(excluded, scoreMap);
+    // A pure-negative query (only MUST_NOT clauses) has no candidate set, so the whole index must be materialized to subtract the
+    // excluded RIDs and form the complement. This is O(index) in time and memory; warn (throttled) when the materialized universe
+    // is large so an operator who wrote e.g. `-the` notices the cost and adds a positive clause to bound it.
+    if (scoreMap.size() >= PURE_NEGATIVE_WARN_THRESHOLD)
+      maybeWarnPureNegativeScan(scoreMap.size());
+  }
+
+  /** Adds to {@code scoreMap}, with a score of 1, every record reachable through the underlying index but those in {@code excluded}. */
+  private void collectIndexedRids(final Map<RID, AtomicInteger> excluded, final Map<RID, AtomicInteger> scoreMap) {
     final IndexCursor cursor = index.iterateUnderlying(true, null, true);
     try {
       while (cursor.hasNext()) {
@@ -858,11 +879,6 @@ public class FullTextQueryExecutor {
       // lifetime of the database
       cursor.close();
     }
-    // A pure-negative query (only MUST_NOT clauses) has no candidate set, so the whole index must be materialized to subtract the
-    // excluded RIDs and form the complement. This is O(index) in time and memory; warn (throttled) when the materialized universe
-    // is large so an operator who wrote e.g. `-the` notices the cost and adds a positive clause to bound it.
-    if (scoreMap.size() >= PURE_NEGATIVE_WARN_THRESHOLD)
-      maybeWarnPureNegativeScan(scoreMap.size());
   }
 
   private void collectTermMatches(final TermQuery query, final Map<RID, AtomicInteger> scoreMap) {
@@ -1088,6 +1104,50 @@ public class FullTextQueryExecutor {
       return;
 
     matchTokens(field, prefix, token -> true, scoreMap);
+  }
+
+  /**
+   * Matches the terms of a range clause ({@code title:[a TO d]}, {@code {a TO c}}, {@code [a TO *]}): the tokens of the clause's
+   * field between its bounds, an end included when its bracket is square, in the index's own key order (unsigned UTF-8 bytes, i.e.
+   * code points) as Lucene orders terms (issue #14147). A bound that is not written is open. The walk starts at the lower bound and
+   * stops past the upper one, so it reads the range and not the field. An unqualified clause reads the unprefixed tokens and nothing
+   * else, in two walks as {@link #matchTokens} makes them: the escaped tokens sort where their escape puts them, not where the token
+   * would, so they have a span of their own.
+   */
+  private void collectRangeMatches(final TermRangeQuery query, final Map<RID, AtomicInteger> scoreMap) {
+    final String field = query.getField();
+    final String lower = query.getLowerTerm() == null ? null : normalizeText(field, query.getLowerTerm().utf8ToString());
+    final String upper = query.getUpperTerm() == null ? null : normalizeText(field, query.getUpperTerm().utf8ToString());
+    final boolean includeLower = query.includesLower();
+    final boolean includeUpper = query.includesUpper();
+    final Predicate<String> inRange = token -> {
+      if (lower != null) {
+        final int atLower = compareCodePoints(token, lower);
+        if (atLower < 0 || atLower == 0 && !includeLower)
+          return false;
+      }
+      if (upper != null) {
+        final int atUpper = compareCodePoints(token, upper);
+        return atUpper < 0 || atUpper == 0 && includeUpper;
+      }
+      return true;
+    };
+
+    final float boost = boostFor(field);
+    final String fieldPrefix = fieldPrefix(field);
+    if (!fieldPrefix.isEmpty()) {
+      iterateAndMatch(fieldPrefix + (lower == null ? "" : lower), fieldPrefix + (upper == null ? PAST_EVERY_KEY : upper),
+          key -> key.startsWith(fieldPrefix) && inRange.test(key.substring(fieldPrefix.length())), scoreMap, boost);
+      return;
+    }
+
+    iterateAndMatch(lower, upper == null ? PAST_EVERY_KEY : upper, key -> {
+      final String token = FullTextKeys.isEscaped(propertyNames, key) ? null : FullTextKeys.unqualifiedToken(propertyNames, key);
+      return token != null && inRange.test(token);
+    }, scoreMap, boost);
+    if (FullTextKeys.qualifies(propertyNames))
+      iterateAndMatch(FullTextKeys.ESCAPE + (lower == null ? "" : lower), FullTextKeys.ESCAPE + (upper == null ? PAST_EVERY_KEY : upper),
+          key -> FullTextKeys.isEscaped(propertyNames, key) && inRange.test(key.substring(1)), scoreMap, boost);
   }
 
   private void collectWildcardMatches(final WildcardClause query, final Map<RID, AtomicInteger> scoreMap) {
