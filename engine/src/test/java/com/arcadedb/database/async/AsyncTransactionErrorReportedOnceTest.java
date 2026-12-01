@@ -62,4 +62,29 @@ class AsyncTransactionErrorReportedOnceTest extends TestHelper {
     assertThat(executorErrors.get()).isEqualTo(1);
     assertThat(seenByExecutor.get()).isSameAs(failure);
   }
+
+  @Test
+  void executorStillGetsTheTransactionFailureWhenTheTaskCallbackThrows() {
+    final AtomicInteger executorErrors = new AtomicInteger();
+    final AtomicReference<Throwable> seenByExecutor = new AtomicReference<>();
+
+    database.async().onError(e -> {
+      executorErrors.incrementAndGet();
+      seenByExecutor.set(e);
+    });
+
+    final IllegalStateException failure = new IllegalStateException("block failure");
+    database.async().transaction(() -> {
+      throw failure;
+    }, 3, null, e -> {
+      throw new IllegalArgumentException("callback failure");
+    });
+
+    database.async().waitCompletion();
+
+    assertThat(executorErrors.get()).isEqualTo(1);
+    assertThat(seenByExecutor.get()).isSameAs(failure);
+    assertThat(failure.getSuppressed()).hasSize(1);
+    assertThat(failure.getSuppressed()[0]).isInstanceOf(IllegalArgumentException.class).hasMessage("callback failure");
+  }
 }
