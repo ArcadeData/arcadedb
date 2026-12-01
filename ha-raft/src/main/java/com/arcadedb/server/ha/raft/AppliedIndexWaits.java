@@ -29,6 +29,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
+import org.apache.ratis.client.RaftClient;
 import org.apache.ratis.protocol.Message;
 import org.apache.ratis.protocol.RaftClientReply;
 import org.apache.ratis.protocol.exceptions.NotLeaderException;
@@ -301,8 +302,11 @@ final class AppliedIndexWaits {
    *                           a {@link ReplicationException} is thrown with leader info
    */
   public long fetchReadIndex(final boolean expectSelfIsLeader) {
+    final RaftClient client = ha.raftClient;
+    if (client == null)
+      throw new ReplicationException("ReadIndex unavailable: the Raft client of this node is not started yet");
     try {
-      return readIndexOf(ha.raftClient.io().sendReadOnly(Message.EMPTY), expectSelfIsLeader);
+      return readIndexOf(client.io().sendReadOnly(Message.EMPTY), expectSelfIsLeader);
     } catch (final ReplicationException e) {
       throw e;
     } catch (final IOException e) {
@@ -317,7 +321,10 @@ final class AppliedIndexWaits {
    * client back, and it is cancelled when the wait gives up.
    */
   public long fetchReadIndex(final boolean expectSelfIsLeader, final long timeoutMs) {
-    final CompletableFuture<RaftClientReply> request = ha.raftClient.async().sendReadOnlyUnordered(Message.EMPTY);
+    final RaftClient client = ha.raftClient;
+    if (client == null)
+      throw new ReplicationException("ReadIndex unavailable: the Raft client of this node is not started yet");
+    final CompletableFuture<RaftClientReply> request = client.async().sendReadOnlyUnordered(Message.EMPTY);
     try {
       return readIndexOf(request.get(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS), expectSelfIsLeader);
     } catch (final TimeoutException e) {

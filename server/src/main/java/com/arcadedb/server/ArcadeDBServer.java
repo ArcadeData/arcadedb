@@ -2356,6 +2356,15 @@ public class ArcadeDBServer {
   }
 
   /**
+   * Whether this server is configured for high availability and its databases have not been wrapped by the HA plugin yet: they are
+   * plain, unreplicated instances that refuse writes but serve reads from whatever the crash recovery left on disk, before the
+   * Raft log has been replayed over it.
+   */
+  public boolean isAwaitingHAWrapper() {
+    return awaitingHAWrapper;
+  }
+
+  /**
    * Sets a custom database wrapper function used by HA plugins (e.g., Raft) to wrap
    * LocalDatabase instances with a replicated database implementation.
    */

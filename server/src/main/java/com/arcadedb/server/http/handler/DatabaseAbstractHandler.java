@@ -41,6 +41,7 @@ import com.arcadedb.server.http.HttpSessionException;
 import com.arcadedb.server.http.HttpSessionManager;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpServerExchange;
+import io.undertow.util.HeaderMap;
 import io.undertow.util.HeaderValues;
 import io.undertow.util.HttpString;
 
@@ -250,6 +251,12 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
       keepsTheLeadersAnswer = haDbForRead != null && activeSession == null && commandForwardIsWholeRequest();
       if (keepsTheLeadersAnswer)
         ForwardedRequestIdContext.armCommittedWriteAnswer();
+      // A server that is configured for HA but whose HA plugin has not wrapped the databases yet serves them as plain instances, from
+      // what the crash recovery left on disk and before the Raft log was replayed over it: a read that asks for LINEARIZABLE or
+      // READ_YOUR_WRITES would be answered from a copy that misses acknowledged writes
+      if (haDbForRead == null && httpServer.getServer().isAwaitingHAWrapper() && asksForAConsistentRead(exchange.getRequestHeaders()))
+        throw new NeedRetryException("This server is starting: its database is not part of the Raft cluster yet, so a read that asks for "
+            + "LINEARIZABLE or READ_YOUR_WRITES consistency cannot be answered. Retry in a moment");
       // Set read consistency context for HA follower reads.
       // Must be inside the try block so the finally always clears the ThreadLocal.
       if (haDbForRead != null) {
@@ -550,6 +557,24 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
     } catch (final NumberFormatException e) {
       throw new IllegalArgumentException("Invalid read-consistency bookmark header value");
     }
+  }
+
+  /**
+   * Whether the request asks for more than EVENTUAL consistency in its own headers: LINEARIZABLE or READ_YOUR_WRITES, or a bookmark
+   * to read after. Package-private for direct unit testing.
+   */
+  static boolean asksForAConsistentRead(final HeaderMap headers) {
+    final HeaderValues consistency = headers.get("X-ArcadeDB-Read-Consistency");
+    if (consistency != null && !consistency.isEmpty()) {
+      final String level = consistency.getFirst();
+      if ("linearizable".equalsIgnoreCase(level) || "read_your_writes".equalsIgnoreCase(level))
+        return true;
+    }
+    final HeaderValues readAfter = headers.get("X-ArcadeDB-Read-After");
+    if (readAfter != null && !readAfter.isEmpty())
+      return true;
+    final HeaderValues legacy = headers.get("X-ArcadeDB-Commit-Index");
+    return legacy != null && !legacy.isEmpty();
   }
 
   /**
