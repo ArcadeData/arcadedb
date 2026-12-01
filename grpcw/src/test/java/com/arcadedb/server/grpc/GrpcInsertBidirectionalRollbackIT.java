@@ -182,6 +182,25 @@ public class GrpcInsertBidirectionalRollbackIT extends BaseGrpcServerTest {
   }
 
   @Test
+  void rollbackKeepsTheRowsStoredAsTheyCame() throws Exception {
+    // PER_ROW commits each row and NONE stores it outside any transaction of the session: a rollback finds nothing open
+    for (final InsertOptions.TransactionMode mode : new InsertOptions.TransactionMode[] { InsertOptions.TransactionMode.PER_ROW,
+        InsertOptions.TransactionMode.NONE }) {
+      final String typeName = "BidiRollbackStored" + mode.name() + System.currentTimeMillis();
+      cmd("CREATE DOCUMENT TYPE " + typeName);
+
+      final Outcome outcome = session(typeName, mode, 100, 3, Commit.newBuilder().setRollback(true));
+
+      assertThat(outcome.error.get()).as("%s", mode).isNull();
+      assertThat(stored(typeName)).as("rows stored, %s", mode).isEqualTo(3);
+      final InsertSummary summary = outcome.summary();
+      assertThat(summary.getInserted()).as("%s", mode).isEqualTo(3);
+      assertThat(summary.getFailed()).as("%s", mode).isZero();
+      assertThat(summary.getErrorsList()).as("%s", mode).isEmpty();
+    }
+  }
+
+  @Test
   void aCommitThatSetsBothFlagsIsRefusedAndStoresNothing() throws Exception {
     final String typeName = "BidiRollbackBoth" + System.currentTimeMillis();
     cmd("CREATE DOCUMENT TYPE " + typeName);
@@ -189,6 +208,7 @@ public class GrpcInsertBidirectionalRollbackIT extends BaseGrpcServerTest {
     final Outcome outcome = session(typeName, InsertOptions.TransactionMode.PER_STREAM, 100, 3,
         Commit.newBuilder().setCommit(true).setRollback(true));
 
+    assertThat(outcome.error.get()).as("the session is refused").isNotNull();
     assertThat(Status.fromThrowable(outcome.error.get()).getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
     assertThat(stored(typeName)).isZero();
   }
