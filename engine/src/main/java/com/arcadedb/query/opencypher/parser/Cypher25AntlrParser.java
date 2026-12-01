@@ -29,9 +29,13 @@ import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.utility.StringUtils;
+import org.antlr.v4.runtime.BailErrorStrategy;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.DefaultErrorStrategy;
 import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.atn.PredictionMode;
+import org.antlr.v4.runtime.misc.ParseCancellationException;
 import org.antlr.v4.runtime.tree.ParseTree;
 
 import java.util.ArrayDeque;
@@ -171,16 +175,8 @@ public class Cypher25AntlrParser {
 
       final Cypher25Parser parser = new Cypher25Parser(tokens);
 
-      // Custom error handling
-      parser.removeErrorListeners();
-      parser.addErrorListener(errorListener);
-
-      // Bound expression nesting depth so a pathologically nested/long query fails with a normal parse
-      // error instead of a StackOverflowError (issue #5851)
-      parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
-
       // Parse the statement
-      final Cypher25Parser.StatementContext statementContext = parser.statement();
+      final Cypher25Parser.StatementContext statementContext = parseStatement(parser, tokens, errorListener, maxExpressionDepth, maxClauses);
 
       // Ensure all input was consumed (no trailing tokens)
       final Token nextToken = parser.getTokenStream().LT(1);
@@ -235,6 +231,42 @@ public class Cypher25AntlrParser {
       throw new CommandParsingException("Failed to parse Cypher query: " + query, e);
     } finally {
       ExpressionRewriter.restoreMaxExpressionDepth(previousMaxDepth);
+    }
+  }
+
+  /**
+   * Parses the statement in two stages, the strategy the ANTLR documentation recommends for speed (issue #14127): a first pass in
+   * {@link PredictionMode#SLL} that bails out on the first thing it cannot decide, then, only if that bailed out, a second pass
+   * with the full-context LL prediction and the normal error reporting.
+   * <p>
+   * The grammar makes every {@code CASE} (and every {@code true}, {@code false} and {@code null}, which the {@code expression1}
+   * rule can also read as a name) a decision that the default mode settles with a full-context simulation looking ahead over the
+   * whole rest of the query, so a {@code CASE} nested in the {@code THEN} branch of another one cost the cube of its depth: 2.4 s
+   * for 100 levels, 19 s and a stack overflow for 190, against a millisecond in SLL. SLL gives the tree LL gives or an error; an
+   * error (a syntax error in the query, or a decision SLL cannot take) is parsed again in LL mode, so the messages of a rejected
+   * statement are those of the LL parse and the DFA cache the two modes share is untouched.
+   */
+  private static Cypher25Parser.StatementContext parseStatement(final Cypher25Parser parser, final CommonTokenStream tokens,
+      final CypherErrorListener errorListener, final int maxExpressionDepth, final int maxClauses) {
+    parser.removeErrorListeners();
+    parser.getInterpreter().setPredictionMode(PredictionMode.SLL);
+    parser.setErrorHandler(new BailErrorStrategy());
+    // Bound expression nesting depth so a pathologically nested/long query fails with a normal parse
+    // error instead of a StackOverflowError (issue #5851)
+    parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
+    try {
+      return parser.statement();
+    } catch (final ParseCancellationException e) {
+      // SLL could not decide, or the query is not valid: LL decides, and reports
+      tokens.seek(0);
+      parser.reset();
+      parser.removeParseListeners();
+      parser.getInterpreter().setPredictionMode(PredictionMode.LL);
+      parser.setErrorHandler(new DefaultErrorStrategy());
+      // Custom error handling
+      parser.addErrorListener(errorListener);
+      parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
+      return parser.statement();
     }
   }
 
