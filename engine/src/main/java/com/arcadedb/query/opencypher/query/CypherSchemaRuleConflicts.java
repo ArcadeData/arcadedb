@@ -138,15 +138,22 @@ final class CypherSchemaRuleConflicts {
     if (labels.size() != 1 || !schema.existsIndex(name))
       return false;
     final Index index = schema.getIndexByName(name);
-    return !index.isUnique() && labels.getFirst().equals(index.getTypeName()) && ddl.getPropertyNames().equals(index.getPropertyNames())
-        && index.getType() == indexType(ddl.getIndexKind())
-        && (index.getType() != Schema.INDEX_TYPE.FULL_TEXT || TextTrigramAnalyzer.isTextIndex(index) == (ddl.getIndexKind() == IndexKind.TEXT))
-        && schema.getType(index.getTypeName()) instanceof EdgeType == ddl.isForRelationship();
+    if (index.isUnique() || !labels.getFirst().equals(index.getTypeName()) || !ddl.getPropertyNames().equals(index.getPropertyNames()))
+      return false;
+    if (index.getType() != indexType(ddl.getIndexKind()))
+      return false;
+    if (index.getType() == Schema.INDEX_TYPE.FULL_TEXT && TextTrigramAnalyzer.isTextIndex(index) != (ddl.getIndexKind() == IndexKind.TEXT))
+      return false;
+    // a point index is an LSM_TREE, told apart from a range one by the kind recorded on the type (issue #14107)
+    if (ddl.getIndexKind() == IndexKind.POINT
+        && !CypherIndexKinds.isOfKind(schema.getType(index.getTypeName()), name, IndexKind.POINT))
+      return false;
+    return schema.getType(index.getTypeName()) instanceof EdgeType == ddl.isForRelationship();
   }
 
   private static Schema.INDEX_TYPE indexType(final IndexKind kind) {
     return switch (kind) {
-      case RANGE -> Schema.INDEX_TYPE.LSM_TREE;
+      case RANGE, POINT -> Schema.INDEX_TYPE.LSM_TREE;
       case FULLTEXT, TEXT -> Schema.INDEX_TYPE.FULL_TEXT;
       case VECTOR -> Schema.INDEX_TYPE.LSM_VECTOR;
     };
