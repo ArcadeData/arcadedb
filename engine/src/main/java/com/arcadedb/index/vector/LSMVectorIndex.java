@@ -6871,7 +6871,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // The larger of the two, not their sum: a vector that is still in the delta buffer is persisted and located already (the buffer
     // is a view of the located vectors no graph has absorbed yet), so after an ingest with no graph the sum counted every vector
     // twice and the heap gate refused, or cut the cache of, a build that fits
-    final long scope = Math.max(Math.max(vectorIndex().size(), 0), Math.max(deltaVectors.size(), 0));
+    // The delta buffer is read FIRST: a batch locates a vector before it queues it (putBatchUnderLock), and the located set only grows, so
+    // whatever the buffer held when it was read is located by the time the located count is read. Read the other way round, a batch
+    // that landed between the two reads was in the buffer and not in the count, and the larger of the two undercounted it
+    final long delta = Math.max(deltaVectors.size(), 0);
+    final long scope = Math.max(Math.max(vectorIndex().size(), 0), delta);
     return (int) Math.min(scope, Integer.MAX_VALUE);
   }
 
