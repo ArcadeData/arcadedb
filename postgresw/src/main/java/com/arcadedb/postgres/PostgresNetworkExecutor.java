@@ -5406,7 +5406,8 @@ public class PostgresNetworkExecutor extends Thread {
    * @param limit the bytes the message has left; nothing is read past it
    *
    * @return the text, or null when the message ends before its terminator or the text is longer than the maximum ({@link
-   * #statementTextTooLong} tells which), in which case the bytes read so far are dropped and the rest of the text is not read
+   * #statementTextTooLong} tells which: a text past the maximum whose message ends before its terminator is an unterminated one),
+   * in which case the bytes read so far are dropped, and what is left of the message is read only to look for the terminator
    */
   private String readStatementText(final long limit) throws IOException {
     final int maxLength = statementTextLimit();
@@ -5422,13 +5423,23 @@ public class PostgresNetworkExecutor extends Thread {
         return new String(bytes, 0, len, DatabaseFactory.getDefaultCharset());
       }
       if (len >= maxLength) {
-        statementTextTooLong = true;
+        // Too long is told from unterminated only by the message's own end: what is left of it is read, not kept, to see whether
+        // the terminator is in it. A text with no bound (limit) is read to its terminator by the caller
+        statementTextTooLong = limit == Long.MAX_VALUE || hasTerminatorWithin(limit - len - 1);
         return null;
       }
       if (len == bytes.length)
         bytes = Arrays.copyOf(bytes, (int) Math.min(2L * len, maxLength));
       bytes[len++] = (byte) b;
     }
+  }
+
+  /** Reads at most {@code remaining} bytes, keeping none, and tells whether a terminator is among them. */
+  private boolean hasTerminatorWithin(final long remaining) throws IOException {
+    for (long i = 0; i < remaining; i++)
+      if (readNextByte() == 0)
+        return true;
+    return false;
   }
 
   private int statementTextLimit() {
