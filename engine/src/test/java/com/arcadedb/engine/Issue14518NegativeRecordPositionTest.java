@@ -20,6 +20,7 @@ package com.arcadedb.engine;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -67,6 +68,50 @@ class Issue14518NegativeRecordPositionTest extends TestHelper {
       assertThatThrownBy(() -> database.lookupByRID(rid, true)).isInstanceOf(RecordNotFoundException.class);
       assertThat(database.existsRecord(rid)).isFalse();
     });
+  }
+
+  /**
+   * RESTORE takes the position from the statement too: a negative one names page 0 and a slot in the page header, so the write of
+   * the "slot" went over the record count of the page.
+   */
+  @ParameterizedTest
+  @ValueSource(longs = { -1, -2, -5, -2048, -2049, Long.MIN_VALUE })
+  void aRestoreAtANegativePositionIsRefusedAndWritesNothing(final long position) {
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("sql", "RESTORE DOCUMENT D RID {\"@rid\": \"#" + bucketId + ":" + position + "\"} SET x = 99"))).isInstanceOf(
+        DatabaseOperationException.class).hasMessageContaining("not a valid record position");
+
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(bucketId);
+    assertThatThrownBy(() -> database.transaction(
+        () -> bucket.restoreRecordAtPosition(position, database.newDocument("D").set("x", 99)))).isInstanceOf(
+        DatabaseOperationException.class).hasMessageContaining("not a valid record position");
+
+    assertThat(scanned()).isEqualTo(10);
+    assertThat(database.countType("D", false)).isEqualTo(10);
+  }
+
+  /**
+   * A position past the last page an int can number wraps as a negative one does: page 2^32 is read as page 0, so the position
+   * named the live record #N:0.
+   */
+  @ParameterizedTest
+  @ValueSource(longs = { 1L << 31, 1L << 32, (1L << 32) + 1, 1L << 33 })
+  void aPositionPastTheAddressablePagesNamesNoRecord(final long page) {
+    final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(bucketId);
+    final RID rid = new RID(bucketId, page * bucket.getMaxRecordsInPage());
+
+    database.transaction(() -> {
+      assertThatThrownBy(() -> database.lookupByRID(rid, true)).isInstanceOf(RecordNotFoundException.class);
+      assertThat(database.existsRecord(rid)).isFalse();
+    });
+    assertThatThrownBy(() -> database.transaction(() -> database.lookupByRID(rid, false).delete()))
+        .isInstanceOf(RecordNotFoundException.class);
+    assertThatThrownBy(() -> database.transaction(
+        () -> database.command("sql", "RESTORE DOCUMENT D RID " + rid + " SET x = 99"))).isInstanceOf(
+        DatabaseOperationException.class);
+
+    assertThat(scanned()).isEqualTo(10);
+    assertThat(database.countType("D", false)).isEqualTo(10);
   }
 
   private int scanned() {

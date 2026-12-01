@@ -278,6 +278,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   static volatile        Runnable                  committedWalkHookForTesting;
   protected final        int                       contentHeaderSize;
   private final          int                       maxRecordsInPage;
+  /** The first position past the last page an {@code int} can number: see {@link #namesNoSlot(long)}. */
+  private final          long                      positionsLimit;
   private final          AtomicLong                cachedRecordCount                = new AtomicLong(-1);
   // Task 14 of #10662: walks of a newest committed chain redone because a publication overlapped them, and redos under the lock
   private final          AtomicLong                committedWalkRedos               = new AtomicLong();
@@ -593,6 +595,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                      final int pageSize, final int version) throws IOException {
     super(database, name, filePath, BUCKET_EXT, mode, pageSize, version);
     this.maxRecordsInPage = maxRecordsInPageForVersion(version);
+    this.positionsLimit = (Integer.MAX_VALUE + 1L) * maxRecordsInPage;
     this.contentHeaderSize = contentHeaderSizeForVersion(version);
     this.cachedRecordCount.set(0);
     this.reuseSpaceMode = reuseSpaceModeOf(database);
@@ -614,6 +617,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                      final ComponentFile.MODE mode, final int pageSize, final int version) throws IOException {
     super(database, name, filePath, id, mode, pageSize, version);
     this.maxRecordsInPage = maxRecordsInPageForVersion(version);
+    this.positionsLimit = (Integer.MAX_VALUE + 1L) * maxRecordsInPage;
     contentHeaderSize = contentHeaderSizeForVersion(version);
     this.reuseSpaceMode = reuseSpaceModeOf(database);
     // Derive purpose from the bucket file version - the version itself is persisted in the on-disk file name
@@ -714,6 +718,18 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     return maxRecordsInPage;
   }
 
+  /**
+   * Whether {@code position} can name no slot of this bucket, so it must be refused BEFORE it is split into a page and a slot
+   * (#14518). A negative position (the temporary identity of a record not saved yet, or anything a client typed) divides into
+   * page 0 and a NEGATIVE slot, which is read and written in the page header: the delete of {@code #N:-1} zeroed the record
+   * count of the first page. A position past the last page an {@code int} can number wraps on the cast: page 2^32 is page 0,
+   * so such a position named the live record {@code #N:0}. Every entry point that takes a position from a caller asks this
+   * first; a pointer read from a page (a chunk link, a placeholder's content) is the bucket's own and is not checked here.
+   */
+  private boolean namesNoSlot(final long position) {
+    return position < 0 || position >= positionsLimit;
+  }
+
   /** Slot-table sizing for the bucket file format version. v0=2048 (legacy), v1=256 (paired external buckets). */
   private static int maxRecordsInPageForVersion(final int version) {
     return version >= EXTERNAL_BUCKET_VERSION ? DEF_MAX_RECORDS_IN_PAGE_V1 : DEF_MAX_RECORDS_IN_PAGE;
@@ -788,7 +804,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * checked for READ_RECORD on the bucket, except as the refusal of an operation on a RID that user named.
    */
   public boolean isRecordPresent(final RID rid) {
-    if (rid.getPosition() < 0)
+    if (namesNoSlot(rid.getPosition()))
       return false;
 
     try {
@@ -825,7 +841,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * Reads the CURRENT state through the transaction (the caller holds the file's commit lock).
    */
   public boolean isRecordStoredInSinglePage(final RID rid) {
-    if (rid == null || rid.getPosition() < 0)
+    if (rid == null || namesNoSlot(rid.getPosition()))
       return false;
 
     try {
@@ -1627,7 +1643,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * to read the record right after does not have to resolve the very same page a second time (#6129).
    */
   public MutablePage fetchPageInTransaction(final RID rid) throws IOException {
-    if (rid.getPosition() < 0L) {
+    if (namesNoSlot(rid.getPosition())) {
       LogManager.instance().log(this, Level.WARNING, "Cannot load a page from a record with invalid RID (" + rid + ")");
       return null;
     }
@@ -3056,13 +3072,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    *                   user ever sees (#8312). And for {@link #getRecordForDeleteCleanup(RID)}
    */
   Binary getRecordInternal(final RID rid, final boolean readPlaceHolderContent, final boolean fireEvents) {
+    // A position that names no slot names no record: read as a slot, a negative one lands in the page header. Before the
+    // events: a listener is not asked about the read of a record that cannot exist
+    if (namesNoSlot(rid.getPosition()))
+      throw new RecordNotFoundException("Record " + rid + " not found", rid);
+
     // INVOKE EVENT CALLBACKS
     if (fireEvents && !fireBeforeReadEvents(rid))
       return null;
-
-    // A negative position names no record: read as a slot, it lands in the page header
-    if (rid.getPosition() < 0)
-      throw new RecordNotFoundException("Record " + rid + " not found", rid);
 
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
@@ -3180,9 +3197,11 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       throws IOException {
     database.checkPermissionsOnFile(fileId, SecurityDatabaseUser.ACCESS.READ_RECORD);
 
+    if (namesNoSlot(position))
+      return null;
     final int pageId = (int) (position / maxRecordsInPage);
     final int positionInPage = (int) (position % maxRecordsInPage);
-    if (position < 0 || pageId >= getReadablePageCount())
+    if (pageId >= getReadablePageCount())
       return null;
 
     final PageId id = recentPageId != null && recentPageId.getPageNumber() == pageId && recentPageId.getFileId() == file.getFileId()
@@ -3712,6 +3731,12 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // caller with no CREATE_RECORD on the bucket could use the two error messages to probe which slots are live.
     database.checkPermissionsOnFile(fileId, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
 
+    // #14518: before the position is split. A negative one names page 0 and a slot in the page header, which the restore
+    // would write as if it were the slot table
+    if (namesNoSlot(position))
+      throw new DatabaseOperationException(
+          "Cannot restore record at position " + position + " in bucket '" + componentName + "': it is not a valid record position");
+
     final int pageId = (int) (position / maxRecordsInPage);
     final int positionInPage = (int) (position % maxRecordsInPage);
 
@@ -4044,7 +4069,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   private long committedSizeMarker(final RID rid) {
     final long position = rid.getPosition();
-    if (position < 0)
+    if (namesNoSlot(position))
       return 0L;
 
     final int pageNumber = (int) (position / maxRecordsInPage);
@@ -4083,7 +4108,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   public boolean isRecordHiddenByOwnPageImage(final RID rid) {
     final long position = rid.getPosition();
-    if (position < 0)
+    if (namesNoSlot(position))
       return false;
 
     final TransactionContext tx = database.getTransactionIfExists();
@@ -4131,7 +4156,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   public Binary getRecordFromCommittedPage(final RID rid) {
     final long position = rid.getPosition();
-    if (position < 0)
+    if (namesNoSlot(position))
       return null;
 
     final int pageNumber = (int) (position / maxRecordsInPage);
@@ -5126,7 +5151,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     // the content behind a placeholder pointer is rewritten by the update that already reached the point
     if (!updatePlaceholderContent)
       FailPoints.hit(FailPoints.BUCKET_UPDATE_RECORD);
-    if (rid.getPosition() < 0)
+    if (namesNoSlot(rid.getPosition()))
       throw new IllegalArgumentException("Cannot update a record with invalid RID");
 
     final Binary buffer = database.getSerializer().serialize(database, record);
@@ -5969,7 +5994,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       FailPoints.hit(FailPoints.BUCKET_DELETE_RECORD);
     // A negative position names no record: its slot index falls in the page header, and zeroing it wiped the record count of
     // the page, so every record of the page was gone while the delete reported success
-    if (rid.getPosition() < 0)
+    if (namesNoSlot(rid.getPosition()))
       throw new RecordNotFoundException("Record " + rid + " not found", rid);
     final int pageId = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
