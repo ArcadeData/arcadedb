@@ -28,6 +28,7 @@ import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.gremlin.ArcadeGraph;
 import com.arcadedb.gremlin.ArcadeGremlin;
+import com.arcadedb.gremlin.ArcadeQuery;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalResultSet;
@@ -35,7 +36,6 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
@@ -66,13 +66,7 @@ public class GremlinQueryEngine implements QueryEngine {
 
   @Override
   public ResultSet query(final String query, ContextConfiguration configuration, final Object... parameters) {
-    if (parameters.length % 2 != 0)
-      throw new IllegalArgumentException("Command parameters must be as pairs `<key>, <value>`");
-
-    final Map<String, Object> map = new HashMap<>(parameters.length / 2);
-    for (int i = 0; i < parameters.length; i += 2)
-      map.put((String) parameters[i], parameters[i + 1]);
-    return query(query, configuration, map);
+    return query(query, configuration, ArcadeQuery.namedParameters(parameters));
   }
 
   /**
@@ -125,13 +119,7 @@ public class GremlinQueryEngine implements QueryEngine {
 
   @Override
   public ResultSet command(final String query, ContextConfiguration configuration, final Object... parameters) {
-    if (parameters.length % 2 != 0)
-      throw new IllegalArgumentException("Command parameters must be as pairs `<key>, <value>`");
-
-    final Map<String, Object> map = new HashMap<>(parameters.length / 2);
-    for (int i = 0; i < parameters.length; i += 2)
-      map.put((String) parameters[i], parameters[i + 1]);
-    return command(query, null, map);
+    return command(query, null, ArcadeQuery.namedParameters(parameters));
   }
 
   @Override
