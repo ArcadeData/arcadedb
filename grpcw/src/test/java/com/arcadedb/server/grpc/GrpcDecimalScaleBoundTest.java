@@ -140,7 +140,7 @@ class GrpcDecimalScaleBoundTest extends BaseGraphServerTest {
     // The bound is on what a client sends: a decimal that reached a record another way must still be readable over gRPC
     createDecimalType();
     final BigDecimal wide = new BigDecimal(BigInteger.valueOf(7), GrpcTypeConverter.MAX_DECIMAL_SCALE + 1_000);
-    final Database database = getServer(0).getDatabase(getDatabaseName());
+    final Database database = getServer(0).getDatabaseForOperator(getDatabaseName());
     database.transaction(() -> database.newDocument(TYPE).set("d", wide).save());
 
     final Outcome<ExecuteQueryResponse> outcome = run("select d from " + TYPE, null);
@@ -199,7 +199,7 @@ class GrpcDecimalScaleBoundTest extends BaseGraphServerTest {
   }
 
   private void createDecimalType() {
-    final Database database = getServer(0).getDatabase(getDatabaseName());
+    final Database database = getServer(0).getDatabaseForOperator(getDatabaseName());
     database.getSchema().createDocumentType(TYPE).createProperty("d", BigDecimal.class);
   }
 
@@ -212,7 +212,7 @@ class GrpcDecimalScaleBoundTest extends BaseGraphServerTest {
   }
 
   private List<BigDecimal> storedDecimals() {
-    final Database database = getServer(0).getDatabase(getDatabaseName());
+    final Database database = getServer(0).getDatabaseForOperator(getDatabaseName());
     final List<BigDecimal> stored = new ArrayList<>();
     database.transaction(() -> database.iterateType(TYPE, false).forEachRemaining(r -> stored.add(r.asDocument().getDecimal("d"))));
     return stored;
