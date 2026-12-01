@@ -168,6 +168,39 @@ public class GrpcEdgeRowAtomicityIT extends BaseGrpcServerTest {
     }
   }
 
+  /**
+   * Under {@code NONE} the row commits its own transaction, and a UNIQUE index refuses a duplicate there, after the edge was
+   * created. A row the commit refused was not inserted: counted before the commit, it was reported as inserted and as failed.
+   */
+  @Test
+  void anEdgeRowRefusedAtItsOwnCommitIsNotCountedAsInserted() {
+    final long suffix = System.currentTimeMillis();
+    final String vType = "UniqueV" + suffix;
+    final String eType = "UniqueE" + suffix;
+    cmd("CREATE VERTEX TYPE " + vType);
+    cmd("CREATE EDGE TYPE " + eType);
+    cmd("CREATE PROPERTY " + eType + ".code STRING");
+    cmd("CREATE INDEX ON " + eType + " (code) UNIQUE");
+    final String from = cmd("CREATE VERTEX " + vType + " SET n = 0").getRecords(0).getRid();
+    final String to = cmd("CREATE VERTEX " + vType + " SET n = 1").getRecords(0).getRid();
+
+    final BulkInsertRequest request = BulkInsertRequest.newBuilder()
+        .setOptions(InsertOptions.newBuilder().setDatabase(getDatabaseName()).setTargetClass(eType)
+            .setTransactionMode(InsertOptions.TransactionMode.NONE).setConflictMode(InsertOptions.ConflictMode.CONFLICT_ERROR))
+        .addRows(GrpcRecord.newBuilder().putProperties("out", text(from)).putProperties("in", text(to)).putProperties("code", text("a")))
+        .build();
+
+    final InsertSummary first = stub.bulkInsert(request);
+    assertThat(first.getInserted()).as("first: %s", first.getErrorsList()).isEqualTo(1);
+    assertThat(first.getFailed()).isZero();
+
+    final InsertSummary duplicate = stub.bulkInsert(request);
+    assertThat(duplicate.getFailed()).as("duplicate: %s", duplicate.getErrorsList()).isEqualTo(1);
+    assertThat(duplicate.getInserted()).as("a row its commit refused is not inserted").isZero();
+    assertThat(count("SELECT count(*) AS n FROM " + eType)).isEqualTo(1);
+    assertThat(count("SELECT count(*) AS n FROM (SELECT expand(out('" + eType + "')) FROM " + from + ")")).isEqualTo(1);
+  }
+
   @Test
   void createRecordOfAnEdgeAnswersAnEndpointThatIsNoVertexAsTheCallersMistake() {
     final long suffix = System.currentTimeMillis();

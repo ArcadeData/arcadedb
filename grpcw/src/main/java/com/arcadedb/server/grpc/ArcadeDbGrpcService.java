@@ -5450,10 +5450,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 // Create edge from the OUT vertex. The `in` RID is stored in the edge record; use DatabaseRID so edge.getIn() resolves across threads.
                 // The properties go INTO the creation, so one a unique index refuses refuses the create and a listener's veto is the answer
                 // to the whole edge: created and then updated, a refusal arrived at the update with the edge already wired (issue #10085)
-                c.inserted(((DatabaseInternal) ctx.db).getGraphEngine()
-                    .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null);
+                final boolean created = ((DatabaseInternal) ctx.db).getGraphEngine()
+                    .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null;
                 if (ownTransaction)
                   ctx.db.commit();
+                // Counted after the row's own commit: a unique index refuses a duplicate there, and a row counted before it was
+                // reported as inserted and as failed (or ignored) at once
+                c.inserted(created);
               } finally {
                 if (ownTransaction && ctx.db.isTransactionActive())
                   ctx.db.rollback();
