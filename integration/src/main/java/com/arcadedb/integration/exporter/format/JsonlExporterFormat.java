@@ -22,6 +22,7 @@ import com.arcadedb.Constants;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
@@ -41,6 +42,7 @@ import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.LocalVertexType;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.JsonGraphSerializer;
 import com.arcadedb.serializer.json.JSONArray;
@@ -76,6 +78,8 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
   private final static int                TIMESERIES_CHUNK_SIZE = 1_000;
   private              OutputStreamWriter writer;
   protected final      JSONObject         sharedJson = new JSONObject();
+  /** The vertex types a type filter kept, or null when no type filter is set. */
+  private              Set<String>        vertexTypesOfTheExport;
 
   public JsonlExporterFormat(final DatabaseInternal database, final ExporterSettings settings, final ExporterContext context,
       final ConsoleLogger logger) {
@@ -150,6 +154,12 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           documentTypes.add(typeName);
       }
 
+      // THE VERTEX TYPES THE EXPORT KEEPS, ONLY WHEN A TYPE FILTER KEPT SOME: AN EDGE OF A SELECTED EDGE TYPE IS THEN EXPORTED ONLY WITH
+      // BOTH ENDS. A FILTER THAT KEPT NO VERTEX TYPE AT ALL (includeTypes = 'E') ASKS FOR THE EDGES ALONE, WHICH IS WHAT IT GETS
+      vertexTypesOfTheExport = (settings.includeTypes != null || settings.excludeTypes != null) && !vertexTypes.isEmpty() ?
+          new HashSet<>(vertexTypes) :
+          null;
+
       final JSONObject recordJson = new JSONObject();
 
       // Issue #6455: the importer feeds the exported JSON straight back through MutableDocument.fromMap(), so
@@ -218,6 +228,9 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           if (settings.includeRecords != null && !settings.includeRecords.contains(record.getIdentity().toString()))
             continue;
 
+          if (hasEndpointOutsideTheSelectedTypes(record.getOut(), record.getIn()))
+            continue;
+
           writeJsonLine("e", typed(record, graphSerializer));
           context.edges.incrementAndGet();
         } catch (Exception e) {
@@ -267,6 +280,9 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           if (!(edge instanceof LightEdge) || !edgeTypes.contains(edge.getTypeName()))
             continue;
 
+          if (hasEndpointOutsideTheSelectedTypes(edge.getOut(), edge.getIn()))
+            continue;
+
           try {
             writeJsonLine("e", graphSerializer.serializeGraphElement(edge));
             context.edges.incrementAndGet();
@@ -278,6 +294,25 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
         }
       }
     }
+  }
+
+  /**
+   * Whether an edge has an endpoint whose vertex type the type filters left out of the export. Such an edge would be a line of the
+   * file that names a vertex the file does not hold: the importer refuses it ("In vertex not found") and the whole import fails
+   * although the export reported success. Counted in {@code skippedEdges} of the export report. Only the type filters decide: a
+   * record list ({@code includeRecords}) names the records to keep itself.
+   */
+  private boolean hasEndpointOutsideTheSelectedTypes(final RID out, final RID in) {
+    if (vertexTypesOfTheExport == null)
+      return false;
+
+    final Schema schema = database.getSchema();
+    if (vertexTypesOfTheExport.contains(schema.getTypeNameByBucketId(out.getBucketId())) && vertexTypesOfTheExport.contains(
+        schema.getTypeNameByBucketId(in.getBucketId())))
+      return false;
+
+    context.skippedEdges.incrementAndGet();
+    return true;
   }
 
   private void exportDocuments(final List<String> documentTypes, final JsonGraphSerializer graphSerializer) throws IOException {
