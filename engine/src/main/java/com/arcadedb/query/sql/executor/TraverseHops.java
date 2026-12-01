@@ -95,8 +95,12 @@ final class TraverseHops extends AbstractList<Object> implements RandomAccess {
 
   @Override
   public Iterator<Object> iterator() {
-    if (rootFirst || array != null)
-      return new ArrayIterator(elements());
+    final Object[] hops = array;
+    if (hops != null)
+      return new ArrayIterator(hops);
+    if (rootFirst)
+      // A ROW IS USUALLY ITERATED ONCE (PROJECTED, SERIALIZED): THE ARRAY IS NOT KEPT, SO A KEPT ROW HOLDS ONLY ITS HOP
+      return new ArrayIterator(fill());
     // NEWEST FIRST IS THE ORDER OF THE CHAIN: NO ARRAY TO BUILD
     return new Iterator<>() {
       private Hop next = head;
@@ -119,18 +123,33 @@ final class TraverseHops extends AbstractList<Object> implements RandomAccess {
 
   @Override
   public Object[] toArray() {
-    return elements().clone();
+    final Object[] hops = array;
+    return hops != null ? hops.clone() : fill();
+  }
+
+  /**
+   * The slots of the array this list keeps for reads by position, 0 when it keeps none: what it holds besides its own hop, which
+   * {@link HeapEstimator#estimateTraverseEntry} charges.
+   */
+  int cachedSlots() {
+    final Object[] hops = array;
+    return hops == null ? 0 : hops.length;
   }
 
   private Object[] elements() {
     Object[] hops = array;
     if (hops == null) {
-      hops = new Object[size()];
-      int i = rootFirst ? hops.length - 1 : 0;
-      for (Hop hop = head; hop != null; hop = hop.previous, i += rootFirst ? -1 : 1)
-        hops[i] = hop.identity;
+      hops = fill();
       array = hops;
     }
+    return hops;
+  }
+
+  private Object[] fill() {
+    final Object[] hops = new Object[size()];
+    int i = rootFirst ? hops.length - 1 : 0;
+    for (Hop hop = head; hop != null; hop = hop.previous, i += rootFirst ? -1 : 1)
+      hops[i] = hop.identity;
     return hops;
   }
 

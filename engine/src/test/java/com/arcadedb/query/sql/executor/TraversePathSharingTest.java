@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -99,7 +100,7 @@ class TraversePathSharingTest extends TestHelper {
 
           assertThat(path).as("%s path at depth %d", strategy, depth).containsExactlyElementsOf(chain.subList(0, depth + 1));
           final List<RID> reversed = new ArrayList<>(chain.subList(0, depth + 1));
-          java.util.Collections.reverse(reversed);
+          Collections.reverse(reversed);
           assertThat(stack).as("%s stack at depth %d", strategy, depth).containsExactlyElementsOf(reversed);
           assertThat(path.get(depth)).isEqualTo(chain.get(depth));
           assertThat(path.size()).isEqualTo(depth + 1);

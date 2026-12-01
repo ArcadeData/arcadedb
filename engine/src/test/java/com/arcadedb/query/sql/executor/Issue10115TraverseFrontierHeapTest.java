@@ -49,14 +49,15 @@ class Issue10115TraverseFrontierHeapTest extends TestHelper {
   }
 
   /**
-   * A chain of 500 vertices ending on a hub of 500 leaves: the visited set takes some 24KB breadth first and 170KB depth first,
-   * while the frontier, once the hub is expanded, holds 500 rows each carrying two lists of 500 identities, about 4MB. Under a
-   * 1MB budget the traversal used to run; it now fails on the budget, and gives back what it took.
+   * A chain of 500 vertices ending on a hub of 5,000 leaves: once the hub is expanded the frontier holds 5,000 rows, each with its
+   * record and its metadata, some 3MB. Under a 1MB budget the traversal used to run; it now fails on the budget, and gives back
+   * what it took. The rows share the hops of their {@code $path} and {@code $stack} with the hub's (#14292), so it is the width of
+   * the frontier that is charged here, not the length of the paths.
    */
   @Test
   void aWideFrontierAtTheEndOfLongPathsIsChargedToTheBudget() {
     final int chain = 500;
-    final int leaves = 500;
+    final int leaves = 5_000;
     createChain(chain, leaves);
 
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
@@ -103,7 +104,7 @@ class Issue10115TraverseFrontierHeapTest extends TestHelper {
    */
   @Test
   void aResultSetClosedBeforeTheEndGivesTheFrontierBack() {
-    createChain(500, 500);
+    createChain(500, 5_000);
 
     QueryHeapBudgetTestSupport.awaitNoReservationLeft();
     final long baseline = QueryHeapBudget.getReservedBytes();
@@ -115,7 +116,7 @@ class Issue10115TraverseFrontierHeapTest extends TestHelper {
           assertThat(rs.hasNext()).as(strategy).isTrue();
           rs.next();
         }
-        // past the hub, its leaves fill the frontier: about 4MB, beyond what a query holds before reserving
+        // past the hub, its leaves fill the frontier: about 3MB, beyond what a query holds before reserving
         assertThat(QueryHeapBudget.getReservedBytes()).as(strategy).isGreaterThan(baseline + QueryHeapTracker.UNRESERVED_BYTES);
       }
       assertThat(QueryHeapBudget.getReservedBytes()).as(strategy).isLessThanOrEqualTo(baseline);
@@ -169,6 +170,47 @@ class Issue10115TraverseFrontierHeapTest extends TestHelper {
     final TraverseResult withOther = entry(shortPath);
     withOther.setMetadata("other", longPath);
     assertThat(HeapEstimator.estimateTraverseEntry(withOther)).isGreaterThan(longEntry);
+  }
+
+  /**
+   * A TRAVERSE row shares every hop of its {@code $path} and {@code $stack} but the last with the row it was reached from
+   * (#14292): it is charged one hop per list whatever its depth, or a deep traversal is charged the n squared slots the sharing
+   * no longer allocates and trips the budget long before the heap holds that much. An array kept for a read by position is
+   * charged once the list holds one.
+   */
+  @Test
+  void aFrontierEntryOfSharedHopsIsChargedItsOwnHopOnly() {
+    TraverseHops shortPath = TraverseHops.emptyPath();
+    TraverseHops longPath = TraverseHops.emptyPath();
+    for (int i = 0; i < 1_000; i++) {
+      final RID rid = new RID(3, i);
+      if (i < 10)
+        shortPath = shortPath.with(rid);
+      longPath = longPath.with(rid);
+    }
+    final long shortEntry = HeapEstimator.estimateTraverseEntry(entry(shortPath, shortPath.reversed()));
+    final long longEntry = HeapEstimator.estimateTraverseEntry(entry(longPath, longPath.reversed()));
+    assertThat(longEntry).isEqualTo(shortEntry);
+
+    // ITERATING THE PATH (A PROJECTION, A SERIALIZER) KEEPS NO ARRAY, A READ BY POSITION DOES AND IS CHARGED FOR IT
+    int iterated = 0;
+    for (final Object hop : longPath)
+      assertThat(hop).isEqualTo(new RID(3, iterated++));
+    assertThat(iterated).isEqualTo(1_000);
+    assertThat(longPath.cachedSlots()).isZero();
+    assertThat(longPath.get(999)).isEqualTo(new RID(3, 999));
+    assertThat(longPath.cachedSlots()).isEqualTo(1_000);
+    assertThat(HeapEstimator.estimateTraverseEntry(entry(longPath, longPath.reversed())) - longEntry).isEqualTo(
+        // AN ARRAY'S HEADER AND ITS SLOTS
+        16L + HeapEstimator.REFERENCE_BYTES * 1_000L);
+  }
+
+  private static TraverseResult entry(final List<Object> path, final List<Object> stack) {
+    final TraverseResult entry = new TraverseResult();
+    entry.setMetadata("$depth", path.size() - 1);
+    entry.setMetadata("$path", path);
+    entry.setMetadata("$stack", stack);
+    return entry;
   }
 
   private static TraverseResult entry(final List<Object> path) {
