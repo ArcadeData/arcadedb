@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.opencypher.ast.*;
+import com.arcadedb.query.opencypher.rewriter.ProjectedOrderByNormalizer;
 import java.util.*;
 
 /**
@@ -94,8 +95,10 @@ final class AggregationValidator {
       final GroupingScope groupingVars = collectGroupingScope(statement.getReturnClause().getReturnItems(), true);
       for (final OrderByClause.OrderByItem item : statement.getOrderByClause().getItems()) {
         final Expression expr = item.getExpressionAST();
-        if (expr != null && expr.containsAggregation())
+        if (expr != null && expr.containsAggregation()) {
+          checkAggregationsAreProjected(expr, statement.getReturnClause().getReturnItems());
           checkMixedAggregation(expr, groupingVars);
+        }
       }
     }
 
@@ -103,34 +106,28 @@ final class AggregationValidator {
     for (final WithClause withClause : statement.getWithClauses()) {
       if (withClause.hasAggregations() && withClause.getOrderByClause() != null) {
         final GroupingScope groupingVars = collectGroupingScope(withClause.getItems(), true);
-        // Collect projected names and expression texts for non-projected aggregation check
-        final Set<String> projectedNames = new HashSet<>();
-        for (final ReturnClause.ReturnItem projItem : withClause.getItems()) {
-          projectedNames.add(projItem.getOutputName());
-          if (projItem.getAlias() != null)
-            projectedNames.add(projItem.getAlias());
-          // Also add the expression text so ORDER BY sum(x) matches WITH sum(x) AS s
-          if (projItem.getExpression() != null) {
-            final String exprText = projItem.getExpression().getText();
-            if (exprText != null)
-              projectedNames.add(exprText);
-          }
-        }
         for (final OrderByClause.OrderByItem item : withClause.getOrderByClause().getItems()) {
           final Expression expr = item.getExpressionAST();
-          if (expr == null)
-            continue;
-          // Check for non-projected aggregation function in ORDER BY
-          if (expr instanceof FunctionCallExpression && ((FunctionCallExpression) expr).isAggregation()) {
-            final String exprText = expr.getText();
-            if (exprText != null && !projectedNames.contains(exprText))
-              throw new CommandSemanticException("UndefinedVariable: Aggregation in ORDER BY is not projected");
-          }
-          if (expr.containsAggregation())
+          if (expr != null && expr.containsAggregation()) {
+            checkAggregationsAreProjected(expr, withClause.getItems());
             checkMixedAggregation(expr, groupingVars);
+          }
         }
       }
     }
+  }
+
+  /**
+   * Refuses an ORDER BY key holding an aggregate that no item of the aggregating projection computes on its own, as Neo4j
+   * does: after the projection there is no group value to sort it on (issue #14543). It used to be accepted after a RETURN, and
+   * after a WITH only when it was the whole key, so {@code ORDER BY sum(x) + 0} sorted every row on the same value. Function
+   * names match whatever their case: {@code ORDER BY COUNT(*)} is the projected {@code count(*)}.
+   */
+  private static void checkAggregationsAreProjected(final Expression key, final List<ReturnClause.ReturnItem> items) {
+    final String unprojected = ProjectedOrderByNormalizer.findUnprojectedAggregate(key, items);
+    if (unprojected != null)
+      throw new CommandSemanticException("UndefinedVariable: Aggregation in ORDER BY is not projected: " + unprojected
+          + ". An aggregation used in ORDER BY must also be a projection item on its own");
   }
 
   private static void checkNestedAggregation(final Expression expr, final boolean insideAggregation) {
