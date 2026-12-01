@@ -626,6 +626,8 @@ class WholeNumberArgumentsTest {
         // toInteger() of a text: the number is range-checked against the long limits just before, so nothing wraps, and truncating
         // a fraction towards zero IS the conversion (toInteger('12.5') is 12 in Neo4j too)
         Map.entry("function/convert/ToIntegerFunction#parseInteger: java/math/BigDecimal.longValue", 1),
+        // toInteger() of a hexadecimal text: the value is tested against the long limits just before, so nothing wraps
+        Map.entry("function/convert/ToIntegerFunction#parseHexadecimal: java/math/BigInteger.longValue", 1),
         Map.entry("function/convert/ConvertToInteger#execute: d2l", 1),
         Map.entry("function/convert/ConvertToInteger#execute: java/lang/Number.longValue", 1),
         // toBoolean(): FLOAT and DOUBLE are refused before it, the integral value is tested against zero

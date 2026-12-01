@@ -35,7 +35,8 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
  * Neo4j 5 on the surrounding whitespace and on the integers out of the 64-bit range. The expected values are the ones
  * Neo4j 5.26.33 answers (measured for this issue):
  * <ul>
- *   <li>{@code toInteger(' 12 ')} is {@code null}, a text is parsed as it is written</li>
+ *   <li>{@code toInteger(' 12 ')} is {@code 12}: the text is trimmed (issue #14084, the reference implementation reads it
+ *   that way)</li>
  *   <li>{@code toInteger('12.5')} is {@code 12}, a fraction is truncated</li>
  *   <li>{@code toInteger('9223372036854775808')} raises "integer, 9223372036854775808, is too large"</li>
  *   <li>{@code toIntegerOrNull('9223372036854775808')} is {@code null}</li>
@@ -45,12 +46,13 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 class CypherToIntegerToBooleanParsingIssue12400Test extends TestHelper {
 
   @Test
-  void anIntegerTextIsNotTrimmed() {
-    assertThat(single("RETURN toInteger(' 12 ') AS r")).isNull();
-    assertThat(single("RETURN toInteger('\\t12\\n') AS r")).isNull();
-    assertThat(single("RETURN toInteger(' 12.5 ') AS r")).isNull();
-    assertThat(single("RETURN toInteger('  1e3  ') AS r")).isNull();
-    assertThat(single("RETURN toInteger('12 ') AS r")).isNull();
+  void anIntegerTextIsTrimmed() {
+    // issue #14084: the reference implementation reads the text with the surrounding whitespace trimmed away
+    assertThat(single("RETURN toInteger(' 12 ') AS r")).isEqualTo(12L);
+    assertThat(single("RETURN toInteger('\\t12\\n') AS r")).isEqualTo(12L);
+    assertThat(single("RETURN toInteger(' 12.5 ') AS r")).isEqualTo(12L);
+    assertThat(single("RETURN toInteger('  1e3  ') AS r")).isEqualTo(1000L);
+    assertThat(single("RETURN toInteger('12 ') AS r")).isEqualTo(12L);
   }
 
   @Test
@@ -117,8 +119,9 @@ class CypherToIntegerToBooleanParsingIssue12400Test extends TestHelper {
   @Test
   void theOrNullAndListFormsAnswerNullForATextOutOfRange() {
     assertThat(single("RETURN toIntegerOrNull('9223372036854775808') AS r")).isNull();
-    assertThat(single("RETURN toIntegerOrNull(' 12 ') AS r")).isNull();
-    assertThat(list("RETURN toIntegerList([' 12 ']) AS r")).containsExactly((Object) null);
+    // issue #14084: the text is trimmed, so it is a number
+    assertThat(single("RETURN toIntegerOrNull(' 12 ') AS r")).isEqualTo(12L);
+    assertThat(list("RETURN toIntegerList([' 12 ']) AS r")).containsExactly(12L);
     assertThat(list("RETURN toIntegerList(['9223372036854775808']) AS r")).containsExactly((Object) null);
     assertThat(list("RETURN toIntegerList(['12','13']) AS r")).containsExactly(12L, 13L);
   }
