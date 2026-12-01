@@ -249,16 +249,12 @@ final class AggregationValidator {
   }
 
   /**
-   * An aggregate in a {@code WHERE} is an error wherever in an operand it sits: under a function call or an arithmetic expression,
-   * but also in a list literal or index, a slice, a {@code CASE}, a map, a comprehension, as an element of the right-hand list of
-   * {@code IN} (issues #10559, #14319). {@link Expression#containsAggregation} looks through all of them; a subquery expression
-   * keeps the aggregates of its own body.
+   * Every operand of the condition, through AND/OR/NOT: a comparison, IN, IS NULL (count(x) IS NOT NULL is as much an
+   * aggregate in a WHERE as count(x) > 0, issue #10559), STARTS WITH, =~, IS NORMALIZED, IS TYPED, a label check, a coerced
+   * value.
    */
   private static void checkAggregationInBooleanExpression(final BooleanExpression boolExpr) {
-    BooleanWrapperExpression.forEachOperand(boolExpr, operand -> {
-      if (operand.containsAggregation())
-        throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in WHERE");
-    });
+    BooleanWrapperExpression.forEachOperand(boolExpr, AggregationValidator::checkAggregationInExpression);
   }
 
   private static void checkAggregationInOrderBy(final Expression expr) {
@@ -574,5 +570,11 @@ final class AggregationValidator {
       for (final Expression arg : ((FunctionCallExpression) expr).getArguments())
         collectVariableNamesFromExpression(arg, vars);
     }
+  }
+
+  /** Any aggregate in any position: {@code {a: count(x)}.a > 0} as much as {@code count(x) > 0} (issue #13019). */
+  private static void checkAggregationInExpression(final Expression expr) {
+    if (expr != null && expr.containsAggregation())
+      throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in WHERE");
   }
 }
