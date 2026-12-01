@@ -17,10 +17,12 @@ package com.arcadedb.function.polyglot;/*
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.function.FunctionExecutionException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.proxy.ProxyArray;
 import org.graalvm.polyglot.proxy.ProxyObject;
@@ -175,6 +177,15 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
 
   @Override
   public Object execute(final Object... parameters) {
+    UserCodeNesting.enter(library.database, "JavaScript function '" + functionName + "'");
+    try {
+      return executeNested(parameters);
+    } finally {
+      UserCodeNesting.exit();
+    }
+  }
+
+  private Object executeNested(final Object... parameters) {
     return library.execute(polyglotEngine -> {
       try {
         final Value fn = polyglotEngine.context.getBindings("js").getMember(functionName);
@@ -185,11 +196,16 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
         for (int i = 0; i < parameters.length; i++)
           args[i] = argumentCopy.toJs(parameters[i]);
         return jsValueToJava(fn.execute(args), new ResultCopy(library, functionName));
-      } catch (final FunctionExecutionException | HeapLimitExceededException e) {
+      } catch (final FunctionExecutionException | HeapLimitExceededException | UserCodeNesting.UserCodeNestingException e) {
         throw e;
       } catch (final StackOverflowError e) {
         // A VALUE NESTED TOO DEEPLY, OR THAT HOLDS ITSELF, IS COPIED BY RECURSION: THE STACK IS UNWOUND TO THIS FRAME
         throw new FunctionExecutionException("Error on execution of function '" + functionName + "': a value is nested too deeply", e);
+      } catch (final PolyglotException e) {
+        // The refusal of a statement the function ran, nested too deep, comes back as the host exception of the polyglot one
+        if (e.isHostException() && e.asHostException() instanceof UserCodeNesting.UserCodeNestingException refusal)
+          throw refusal;
+        throw new FunctionExecutionException("Error on execution of function '" + functionName + "'", e);
       } catch (final Exception e) {
         throw new FunctionExecutionException("Error on execution of function '" + functionName + "'", e);
       }
