@@ -1180,8 +1180,9 @@ public class SelectExecutionPlanner {
         final List<String> propNames = index.getPropertyNames();
         if (propNames.size() == 1 && propNames.getFirst().equals(propertyName)) {
           // Must support ordered iterations (RangeIndex like LSM_TREE). A case-insensitive index holds its keys folded, so
-          // its ends are not the ends of the values and its key is not a value any record holds (issue #8698)
-          if (index.supportsOrderedIterations() && !holdsFoldedKeys(index))
+          // its ends are not the ends of the values and its key is not a value any record holds (issue #8698). A DURATION
+          // index orders its keys by component, not by length (issue #14253)
+          if (index.supportsOrderedIterations() && !ordersKeysUnlikeValues(index))
             return index;
         }
       } catch (final IndexException e) {
@@ -5768,8 +5769,9 @@ public class SelectExecutionPlanner {
       try {
         if (!idx.supportsOrderedIterations())
           continue;
-        // A case-insensitive index iterates its folded keys, which is not the order of the values (issue #8700)
-        if (holdsFoldedKeys(idx))
+        // A case-insensitive index iterates its folded keys, which is not the order of the values (issue #8700), and a DURATION
+        // index iterates its keys by component, not by length (issue #14253)
+        if (ordersKeysUnlikeValues(idx))
           continue;
         indexFields = idx.getPropertyNames();
         nullStrategy = idx.getNullStrategy();
@@ -6283,7 +6285,7 @@ public class SelectExecutionPlanner {
     boolean expandedLeadingIndex = false;
     for (final TypeIndex index : indexes) {
       try {
-        if (!index.supportsOrderedIterations() || holdsFoldedKeys(index))
+        if (!index.supportsOrderedIterations() || ordersKeysUnlikeValues(index))
           continue;
         final List<String> properties = index.getPropertyNames();
         if (!sortKey.equals(properties.getFirst()))
@@ -6628,7 +6630,7 @@ public class SelectExecutionPlanner {
   }
 
   private boolean fullySorted(final QueryPlanningInfo info, final AndBlock conditions, final Index idx) {
-    if (!idx.supportsOrderedIterations() || holdsFoldedKeys(idx))
+    if (!idx.supportsOrderedIterations() || ordersKeysUnlikeValues(idx))
       return false;
 
     final List<String> orderItems = new ArrayList<>();
@@ -7380,7 +7382,8 @@ public class SelectExecutionPlanner {
       final boolean byKey = isIndexByKey(index, baseFieldName);
       final boolean byValue = isIndexByValue(index, baseFieldName);
       final boolean wholeCollection = !byItem && !byKey && !byValue && isWholeCollectionKey(index, indexFields.indexOf(indexField));
-      final IndexSearchInfo info = new IndexSearchInfo(baseFieldName, allowsRangeQueries(index) && !wholeCollection,
+      final boolean durationKey = isDurationKey(index, indexFields.indexOf(indexField));
+      final IndexSearchInfo info = new IndexSearchInfo(baseFieldName, allowsRangeQueries(index) && !wholeCollection && !durationKey,
           isMap(clazz, baseFieldName), byKey, byValue, byItem, supportNull, ciCollation, context);
       if (!ciCollation && info.allowsRange() && baseFieldName.equals(indexField))
         addLikePrefixRange(blockCopy, info, clazz);
@@ -7737,6 +7740,50 @@ public class SelectExecutionPlanner {
       return false;
     final byte[] keyTypes = internal.getBinaryKeyTypes();
     return position < keyTypes.length && (keyTypes[position] == BinaryTypes.TYPE_LIST || keyTypes[position] == BinaryTypes.TYPE_MAP);
+  }
+
+  /**
+   * Whether the key at {@code position} is a DURATION. The index orders such keys by their components (months, days, seconds,
+   * nanoseconds), while the scan, ORDER BY, min() and max() order durations by average length (issue #10200): a range on that
+   * key is answered by the scan, an equality or an IN by the index (issue #14253).
+   */
+  private static boolean isDurationKey(final Index index, final int position) {
+    if (!(index instanceof IndexInternal internal) || position < 0)
+      return false;
+    final byte[] keyTypes = internal.getBinaryKeyTypes();
+    return position < keyTypes.length && keyTypes[position] == BinaryTypes.TYPE_DURATION;
+  }
+
+  /**
+   * Whether the index walks its keys in an order that is not the order of the values they hold, so its walk can neither stand in
+   * for a sort nor answer min() / max() with its ends: a case-insensitive index walks its folded keys (issue #8700), and a
+   * DURATION key is ordered by its components while durations are ordered by average length (issue #14253). Conservative for a
+   * composite index, as {@link #holdsFoldedKeys(Index)} is. Only the order is wrong: an equality, an IN and a prefix lookup on
+   * such an index answer the right rows.
+   */
+  public static boolean ordersKeysUnlikeValues(final Index index) {
+    return holdsFoldedKeys(index) || holdsDurationKeys(index);
+  }
+
+  /**
+   * Whether any key of the index is a DURATION (see {@link #ordersKeysUnlikeValues(Index)}). False for an index a concurrent
+   * DROP INDEX took away while this is asked: the read that follows reports it.
+   */
+  private static boolean holdsDurationKeys(final Index index) {
+    if (!(index instanceof IndexInternal internal))
+      return false;
+    final byte[] keyTypes;
+    try {
+      keyTypes = internal.getBinaryKeyTypes();
+    } catch (final IndexException e) {
+      return false;
+    }
+    if (keyTypes == null)
+      return false;
+    for (final byte keyType : keyTypes)
+      if (keyType == BinaryTypes.TYPE_DURATION)
+        return true;
+    return false;
   }
 
   private boolean isMap(final DocumentType clazz, final String indexField) {

@@ -19,11 +19,14 @@
 package com.arcadedb.index;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Document;
+import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -42,11 +45,69 @@ class DurationIndexMatchesScanTest extends TestHelper {
     database.command("sql", "CREATE DOCUMENT TYPE Span");
     database.command("sql", "CREATE PROPERTY Span.du DURATION");
     database.command("sql", "CREATE PROPERTY Span.dp DURATION");
+    database.command("sql", "CREATE PROPERTY Span.grp STRING");
     database.command("sql", "CREATE INDEX ON Span (du) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON Span (grp, du) NOTUNIQUE");
     database.transaction(() -> {
       for (int i = 0; i < VALUES.length; i++)
-        database.command("sql", "INSERT INTO Span SET id = ?, du = ?, dp = ?", i, VALUES[i], VALUES[i]);
+        database.command("sql", "INSERT INTO Span SET id = ?, du = ?, dp = ?, grp = ?", i, VALUES[i], VALUES[i], i % 2 == 0 ? "a" : "b");
     });
+  }
+
+  @Test
+  void aCompositeIndexWithADurationColumnAnswersWhatTheScanAnswers() {
+    for (final String bound : VALUES)
+      for (final String operator : new String[] { "<", "<=", ">", ">=" })
+        assertThat(ids("SELECT id FROM Span WHERE grp = 'a' AND du " + operator + " '" + bound + "'"))
+            .as("grp = 'a' AND du %s '%s'", operator, bound)
+            .isEqualTo(ids("SELECT id FROM Span WHERE grp = 'a' AND dp " + operator + " '" + bound + "'"));
+    for (final String direction : new String[] { "ASC", "DESC" })
+      assertThat(orderedIds("SELECT id FROM Span WHERE grp = 'a' ORDER BY du " + direction + " LIMIT 3"))
+          .as("grp = 'a' ORDER BY du %s LIMIT 3", direction)
+          .isEqualTo(orderedIds("SELECT id FROM Span WHERE grp = 'a' ORDER BY dp " + direction + " LIMIT 3"));
+  }
+
+  /**
+   * Only the order of a DURATION key differs from the order of its values: an equality on the leading column of a composite index
+   * that holds one is a prefix lookup whose rows are right, and keeps the index.
+   */
+  @Test
+  void aPrefixLookupOnACompositeIndexWithADurationColumnStillUsesTheIndex() {
+    assertThat(plan("SELECT id FROM Span WHERE grp = 'a'")).contains("FETCH FROM INDEX");
+    assertThat(ids("SELECT id FROM Span WHERE grp = 'a'")).containsExactly(0, 2, 4, 6, 8, 10);
+  }
+
+  @Test
+  void theIndexCanStillBeReadAsATarget() {
+    assertThat(count("SELECT FROM index:`Span[du]`")).isEqualTo(VALUES.length);
+    assertThat(count("SELECT FROM index:`Span[du]` WHERE key = 'PT1H'")).isEqualTo(1);
+  }
+
+  @Test
+  void theJavaSelectApiAnswersWhatTheScanAnswers() {
+    for (final String bound : VALUES) {
+      final CypherDuration value = CypherDuration.parse(bound);
+      assertThat(nativeIds(database.select().fromType("Span").where().property("du").lt().value(value).documents()))
+          .as("du < '%s'", bound)
+          .isEqualTo(nativeIds(database.select().fromType("Span").where().property("dp").lt().value(value).documents()));
+      assertThat(nativeIds(database.select().fromType("Span").where().property("du").ge().value(value).documents()))
+          .as("du >= '%s'", bound)
+          .isEqualTo(nativeIds(database.select().fromType("Span").where().property("dp").ge().value(value).documents()));
+    }
+  }
+
+  private static List<Integer> nativeIds(final Iterator<Document> documents) {
+    final List<Integer> ids = new ArrayList<>();
+    while (documents.hasNext())
+      ids.add(documents.next().getInteger("id"));
+    ids.sort(Integer::compare);
+    return ids;
+  }
+
+  private long count(final String sql) {
+    try (final ResultSet result = database.query("sql", sql)) {
+      return result.stream().count();
+    }
   }
 
   @Test
@@ -104,7 +165,7 @@ class DurationIndexMatchesScanTest extends TestHelper {
     return ids;
   }
 
-  private Object single(final String sql) {
+  private String single(final String sql) {
     try (final ResultSet result = database.query("sql", sql)) {
       return String.valueOf(result.next().<Object>getProperty("v"));
     }

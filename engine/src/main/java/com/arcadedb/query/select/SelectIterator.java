@@ -226,7 +226,7 @@ public class SelectIterator<T extends Document> implements Iterator<T>, AutoClos
       final SelectExecutor.IndexInfo usedIndex = executor.usedIndexes.getFirst();
 
       // A FOLDED (COLLATE ci) INDEX ITERATES IN THE ORDER OF ITS FOLDED KEYS, NOT OF THE VALUES: THE SORT MUST RUN (#8937)
-      if (!usedIndex.foldsKeys && orderBy.getFirst().equals(usedIndex.property) &&//
+      if (!usedIndex.ordersKeysUnlikeValues && orderBy.getFirst().equals(usedIndex.property) &&//
           orderBy.getSecond() == usedIndex.order)
         // ORDER BY THE INDEX USED, RESULTSET IS ALREADY ORDERED
         return;
