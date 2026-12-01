@@ -379,6 +379,7 @@ public class GrpcStreamingLoadRunningQueryIT extends BaseGrpcServerTest {
     Runnable                         cancelHandler = () -> {
     };
 
+    // The methods with an empty body are empty on purpose: the test drives the callbacks itself and reads nothing but the error
     @Override public void onNext(final GraphBatchResult value) { }
     @Override public void onError(final Throwable t) { error.compareAndSet(null, t); }
     @Override public void onCompleted() { }

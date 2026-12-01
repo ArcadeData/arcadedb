@@ -21,6 +21,7 @@ package com.arcadedb.graph;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -31,6 +32,7 @@ import java.util.Collection;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 // Regression: #13163
 /**
@@ -96,11 +98,12 @@ class Issue13163GraphBatchAbandonTest extends TestHelper {
 
   /**
    * A thread holding a transaction of its own on the database cannot run the batch's writes: they would be committed together with
-   * the caller's. abandon() still gives the slot back and leaves the caller's transaction alone, and a close() afterwards, outside
-   * that transaction, finishes the flushed edges.
+   * the caller's. With flushed edges still to finish, abandon() is refused as close() is, and keeps the slot: the head pointers it
+   * has to write are only safe while no other batch moves the edge lists of the same vertices. Outside the transaction it
+   * finishes the flushed edges and gives the slot back.
    */
   @Test
-  void abandonInsideACallerTransactionLeavesItAloneAndCloseFinishesTheFlushedEdges() {
+  void abandonInsideACallerTransactionIsRefusedAndKeepsTheSlotUntilItRunsOutsideIt() {
     final GraphBatch batch = database.batch().withBatchSize(2).build();
     final RID[] v = batch.createVertices(NODE, namedVertices(4));
     loadTwoFlushedEdgesAndOneBuffered(batch, v);
@@ -108,19 +111,36 @@ class Issue13163GraphBatchAbandonTest extends TestHelper {
     database.begin();
     final MutableDocument callersVertex = database.newVertex(NODE).set("name", "caller");
     callersVertex.save();
-    batch.abandon();
+    assertThatThrownBy(batch::abandon).isInstanceOf(IllegalStateException.class).hasMessageContaining("abandon()");
     assertThat(database.isTransactionActive()).as("the caller's transaction is still the caller's").isTrue();
+    assertThat(batch.getBufferedEdgeCount()).as("a refused abandon() dropped nothing").isEqualTo(1);
     database.rollback();
 
     assertThat(countRecords(NODE)).as("nothing of the caller's transaction was committed by abandon()").isEqualTo(4);
 
-    // The slot was given back
+    // The slot is kept: another batch writing head pointers of the same vertices now would have them overwritten by this one's
+    assertThatThrownBy(() -> database.batch().build()).isInstanceOf(DatabaseOperationException.class);
+
+    batch.abandon();
+    assertTheFlushedEdgesAreWholeAndTheBufferedOneIsGone(batch, v);
+  }
+
+  /** A batch that flushed nothing has nothing to finish: inside a caller's transaction it is abandoned, and the slot given back. */
+  @Test
+  void abandonInsideACallerTransactionWithNothingFlushedGivesTheSlotBack() {
+    final GraphBatch batch = database.batch().withBatchSize(100).build();
+    final RID[] v = createVerticesOutsideTheBatch(2);
+    batch.newEdge(v[0], LINK, v[1]);
+
+    database.begin();
+    batch.abandon();
+    assertThat(database.isTransactionActive()).as("the caller's transaction is still the caller's").isTrue();
+    database.rollback();
+
+    assertThat(countRecords(LINK)).as("the buffered edge was dropped").isZero();
     try (final GraphBatch next = database.batch().build()) {
       assertThat(next).isNotNull();
     }
-
-    batch.close();
-    assertTheFlushedEdgesAreWholeAndTheBufferedOneIsGone(batch, v);
   }
 
   private void loadTwoFlushedEdgesAndOneBuffered(final GraphBatch batch, final RID[] v) {

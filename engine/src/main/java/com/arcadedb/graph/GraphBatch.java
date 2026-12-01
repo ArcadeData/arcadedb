@@ -1855,9 +1855,11 @@ public class GraphBatch implements AutoCloseable {
    * <p>
    * It may run on a thread other than the one that opened the batch. Its own transactions apply the batch's WAL policy
    * to themselves and the calling thread's WAL flush setting is put back afterwards. On a thread that holds a
-   * transaction of its own on the database the pass cannot run (its writes would be committed with the caller's), so it
-   * is skipped with a warning: a {@link #close()} outside that transaction still finishes it, and a
-   * {@code CHECK DATABASE FIX} relinks the edges otherwise.
+   * transaction of its own on the database the pass cannot run (its writes would be committed with the caller's), so
+   * with such work pending the call is refused as {@link #close()} refuses it (#9242), before anything is dropped or
+   * released: the batch keeps the slot, because the head pointers it still has to write are only safe to write while no
+   * other batch moves the same vertices' edge lists. End the transaction and call abandon() again. A batch that flushed
+   * nothing has nothing to finish and is abandoned inside a caller's transaction as before.
    * <p>
    * The read-your-writes policy is database wide and was relaxed for the load, so it is put back here: a
    * batch that ends this way is never closed and would otherwise leave every later reader on that database
@@ -1866,8 +1868,18 @@ public class GraphBatch implements AutoCloseable {
    * restored here: unlike the per-thread one, it is database-wide and, when {@code parallelFlush} is true, was already
    * relaxed at construction regardless of whether any flush ever ran - leaving it behind would permanently downgrade
    * durability for every other async caller on this database.
+   *
+   * @throws IllegalStateException when the calling thread holds a transaction of its own and edges already flushed are
+   *                               still to be finished: nothing was dropped or released
    */
   public void abandon() {
+    if (database.isTransactionActive() && hasDeferredWork()) {
+      LogManager.instance().log(this, Level.WARNING,
+          "GraphBatch.abandon() was called inside a transaction the caller opened: %d deferred incoming edge(s) and the head pointers of %d vertices of the edges already committed are kept, the batch stays open until abandon() or close() is called again outside it",
+          null, inEdgeCount, deferredHeads.size());
+      throw callerTransactionRefusal("abandon");
+    }
+
     // The guard release sits in the outermost finally, as in close(): a guard left behind locks the database out of
     // batching until the process restarts (issue #5666)
     try {
@@ -1887,34 +1899,29 @@ public class GraphBatch implements AutoCloseable {
   }
 
   /**
-   * The part of {@link #abandon()} that writes (issue #13163): drops the buffered edges, then connects the deferred
-   * incoming side of the flushed ones and writes the head pointers their vertices' edge lists moved to. The two steps
-   * are tried independently, so a failure of the first still writes the head pointers of the outgoing side. Never
-   * throws.
+   * The part of {@link #abandon()} that writes (issue #13163): drops the buffered edges, then runs the two steps
+   * {@link #close()} ends a batch with, {@link #connectDeferredIncomingEdges()} and {@link #batchUpdateVertexHeadChunks()}.
+   * The error policy is what differs from close(), which stops at the first failure and rethrows it: here each step is
+   * tried on its own, so a failure of the first still writes the head pointers of the outgoing side, and a failure is
+   * logged, because the caller is already handling the one the batch ended on. Never throws a RuntimeException.
    */
   private void dropBufferedAndFinishFlushedEdges() {
     // Never written and never counted: dropped, so neither this pass nor a close() afterwards writes them
     Arrays.fill(edgeProperties, 0, edgeProperties.length, null);
     edgeCount = 0;
 
-    final boolean incomingPending = bidirectional && inEdgeCount > 0;
-    if (!incomingPending && deferredHeads.isEmpty())
+    // Nothing deferred, or a caller's transaction with nothing deferred (abandon() refused the other case)
+    if (!hasDeferredWork())
       return;
-
-    if (database.isTransactionActive()) {
-      LogManager.instance().log(this, Level.WARNING,
-          "GraphBatch.abandon() was called inside a transaction the caller opened: %d deferred incoming edge(s) and the head pointers of %d vertices of the edges already committed are not written. Call close() outside that transaction to write them, or run CHECK DATABASE FIX to relink the edges",
-          null, inEdgeCount, deferredHeads.size());
-      return;
-    }
 
     final WALFile.FlushType walFlushBefore = threadWalFlush();
     try {
-      if (incomingPending)
+      if (bidirectional && inEdgeCount > 0)
         try {
           connectDeferredIncomingEdges();
         } catch (final RuntimeException e) {
-          rollbackAfterFailedFinish();
+          // The transaction a failed step began is the batch's own: never left open on the caller's thread
+          rollbackOpenTransaction(e);
           LogManager.instance().log(this, Level.WARNING,
               "GraphBatch.abandon(): connecting the incoming side of the edges already committed failed, %d deferred incoming edge(s) are not connected (CHECK DATABASE FIX relinks them)",
               e, inEdgeCount);
@@ -1924,7 +1931,7 @@ public class GraphBatch implements AutoCloseable {
         try {
           batchUpdateVertexHeadChunks();
         } catch (final RuntimeException e) {
-          rollbackAfterFailedFinish();
+          rollbackOpenTransaction(e);
           LogManager.instance().log(this, Level.WARNING,
               "GraphBatch.abandon(): writing the head pointers of %d vertices of the edges already committed failed (CHECK DATABASE FIX relinks the edges)",
               e, deferredHeads.size());
@@ -1934,14 +1941,9 @@ public class GraphBatch implements AutoCloseable {
     }
   }
 
-  /** The transaction a failed step of {@link #dropBufferedAndFinishFlushedEdges()} began is its own: never left open. */
-  private void rollbackAfterFailedFinish() {
-    try {
-      if (database.isTransactionActive())
-        database.rollback();
-    } catch (final RuntimeException e) {
-      LogManager.instance().log(this, Level.WARNING, "GraphBatch.abandon(): rolling back the failed step failed", e);
-    }
+  /** Whether edges already committed still wait for their incoming side or for the head pointers of their vertices. */
+  private boolean hasDeferredWork() {
+    return (bidirectional && inEdgeCount > 0) || !deferredHeads.isEmpty();
   }
 
   /**
