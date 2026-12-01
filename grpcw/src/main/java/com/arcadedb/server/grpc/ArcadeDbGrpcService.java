@@ -124,6 +124,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -3522,6 +3523,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // Vertex accumulation state
     final ArrayList<Object[]> vertexPropsBatch = new ArrayList<>();
     final ArrayList<String> vertexTempIds = new ArrayList<>();
+    // Every temp_id the load declared, flushed or still buffered: a second declaration is refused (issue #14527)
+    final Set<String> declaredTempIds = new HashSet<>();
     final String[] currentType = { null };
     final long[] counts = new long[2]; // [0]=vertices, [1]=edges
     final boolean[] inEdgePhase = { false };
@@ -3668,9 +3671,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 counts[0] += flushVertexBatch(batch, prevType, vertexPropsBatch, vertexTempIds, tempIdMap);
               currentType[0] = rec.getTypeName();
 
+              final String tempId = rec.getTempId().isEmpty() ? null : rec.getTempId();
+              // A temporary id names one vertex, as HTTP /batch refuses it (#11801): a second one took the id over, and the
+              // edges that named it attached to the later vertex only (issue #14527)
+              if (tempId != null && !declaredTempIds.add(tempId))
+                throw new IllegalArgumentException("Vertex record declares temp_id '" + tempId
+                    + "', which an earlier vertex record of the load already declared. A temporary id names one vertex: give every"
+                    + " vertex its own temp_id, or none if no edge references it");
               final Object[] props = rec.getPropertiesMap().isEmpty() ? new Object[0] : toPropertyArray(rec.getPropertiesMap());
               vertexPropsBatch.add(props);
-              vertexTempIds.add(rec.getTempId().isEmpty() ? null : rec.getTempId());
+              vertexTempIds.add(tempId);
 
               if (vertexPropsBatch.size() >= vertexBatchSize[0])
                 counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
