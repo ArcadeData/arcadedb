@@ -25,12 +25,15 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.MaterializedViewSources;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Resolves the per-type ACL check for a {@link DocumentType} regardless of whether it owns a bucket a
@@ -247,6 +250,68 @@ public final class SecurityHelper {
 
     final String typeName = index.getTypeName();
     return typeName == null || canAccessType(user, database.getSchema().getTypeOrNull(typeName), SecurityDatabaseUser.ACCESS.READ_RECORD);
+  }
+
+  /**
+   * Whether {@code user} may read every type of {@code database}: what a route asks before it presents something that belongs to
+   * no one type and may name any of them, such as the dictionary. A {@code null} user may.
+   */
+  public static boolean canReadEveryType(final Database database, final SecurityDatabaseUser user) {
+    if (user == null)
+      return true;
+
+    for (final DocumentType type : database.getSchema().getTypes())
+      if (!canAccessType(user, type, SecurityDatabaseUser.ACCESS.READ_RECORD))
+        return false;
+    return true;
+  }
+
+  /**
+   * The names of the types {@code user} may read and of their properties, the inherited ones included: what of the names of a
+   * database a user who may not read every type ({@link #canReadEveryType}) is shown.
+   */
+  public static Set<String> readableNames(final Database database, final SecurityDatabaseUser user) {
+    final Set<String> names = new HashSet<>();
+    for (final DocumentType type : readableTypes(database, user)) {
+      names.add(type.getName());
+      names.addAll(type.getPolymorphicPropertyNames());
+    }
+    return names;
+  }
+
+  /**
+   * A copy of {@code typeNames} without the types {@code user} may not read, for a route that presents the names of types another
+   * object refers to. A name no type has is kept.
+   */
+  public static List<String> readableTypeNames(final Database database, final SecurityDatabaseUser user,
+      final Collection<String> typeNames) {
+    final List<String> readable = new ArrayList<>(typeNames.size());
+    for (final String typeName : typeNames)
+      if (user == null || canAccessType(user, database.getSchema().getTypeOrNull(typeName), SecurityDatabaseUser.ACCESS.READ_RECORD))
+        readable.add(typeName);
+    return readable;
+  }
+
+  /**
+   * Whether {@code user} may be shown {@code query}, the defining query of a materialized view or of a continuous aggregate. The
+   * text names the types, properties and values of what it reads, so the user must be able to read every type it names, at any
+   * depth, in a FROM or anywhere else. A query that also reads something no type name announces (a bucket, an index, a MATCH, a
+   * TRAVERSE...), or that does not parse, is shown only to a user who may read every type. A {@code null} user is shown every
+   * query.
+   */
+  public static boolean canReadQuery(final Database database, final SecurityDatabaseUser user, final String query) {
+    // the common case, and the cheap one: a user who reads every type is answered without the query being parsed
+    if (canReadEveryType(database, user))
+      return true;
+
+    final Set<String> typeNames;
+    try {
+      typeNames = MaterializedViewSources.everyTypeNamedBy(database, query);
+    } catch (final RuntimeException e) {
+      return false;
+    }
+
+    return typeNames != null && readableTypeNames(database, user, typeNames).size() == typeNames.size();
   }
 
   /**

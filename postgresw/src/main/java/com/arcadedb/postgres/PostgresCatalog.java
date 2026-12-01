@@ -1968,6 +1968,8 @@ public class PostgresCatalog {
     private Map<String, DocumentType> typesByFoldedName;
     /** The types that hold the rows of a materialized view or a continuous aggregate, by name (issue #10691). */
     private Map<String, MaterializedRelation> materializedRelations;
+    /** Whether the principal may be given the defining query of each materialized view asked for, see {@link #definitionOf}. */
+    private final Map<String, Boolean>        readableDefinitions = new HashMap<>();
     /** The columns of each relation, by type name: built at most once per statement, see {@link #columnsOf}. */
     private final Map<String, List<Column>>   columnsByType = new HashMap<>();
     /**
@@ -2068,6 +2070,20 @@ public class PostgresCatalog {
         materializedRelations = relations;
       }
       return materializedRelations.get(typeName);
+    }
+
+    /**
+     * The defining query of the materialized view {@code typeName} holds the rows of, as the principal may be given it: null for a
+     * name that is no materialized view, for a view the principal may not read and for a query that reads what the principal may
+     * not, the rule {@code SELECT FROM schema:materializedViews} applies. Every relation that gives the query reads it from here.
+     */
+    String definitionOf(final String typeName) {
+      final MaterializedRelation view = materializedRelation(typeName);
+      if (view == null)
+        return null;
+      final boolean readable = readableDefinitions.computeIfAbsent(typeName, name -> typeNamed(name) != null
+          && SecurityHelper.canReadQuery(database, SecurityHelper.currentUser(database), view.definition()));
+      return readable ? view.definition() : null;
     }
 
     /**
@@ -2547,7 +2563,7 @@ public class PostgresCatalog {
 
     if (view != null)
       return row.with("pg_matviews", "schemaname", schema, "matviewname", name, "matviewowner", context.userName(),//
-          "hasindexes", hasIndexes, "ispopulated", view.populated(), "definition", view.definition());
+          "hasindexes", hasIndexes, "ispopulated", view.populated(), "definition", context.definitionOf(name));
 
     return row//
         .with("pg_tables", "schemaname", schema, "tablename", name, "tableowner", context.userName(),//
@@ -4149,7 +4165,8 @@ public class PostgresCatalog {
 
     /**
      * {@code pg_get_viewdef(view [, pretty])}: the query of a materialized view, named by its OID or by its name (issue #10691).
-     * NULL for any other relation, and for an argument this catalog cannot read, which is what it answered before it had views.
+     * NULL for any other relation, for one whose query the principal may not be given ({@link Context#definitionOf}), and for an
+     * argument this catalog cannot read, which is what it answered before it had views.
      */
     private Object viewDefinition(final List<Object> arguments) {
       if (arguments.isEmpty())
@@ -4162,8 +4179,7 @@ public class PostgresCatalog {
         name = text;
       else
         return null;
-      final MaterializedRelation view = name == null ? null : context.materializedRelation(name);
-      return view == null ? null : view.definition();
+      return name == null ? null : context.definitionOf(name);
     }
 
     /**
@@ -4177,11 +4193,11 @@ public class PostgresCatalog {
       if (!(arguments.get(0) instanceof Number oid))
         return null;
       final String name = context.ruleViewNamed(oid.intValue());
-      final MaterializedRelation view = name == null ? null : context.materializedRelation(name);
-      if (view == null)
+      final String definition = name == null ? null : context.definitionOf(name);
+      if (definition == null)
         return null;
       final boolean pretty = arguments.size() > 1 && PostgresCatalogExpression.truth(arguments.get(1));
-      final String query = view.definition().strip();
+      final String query = definition.strip();
       // the view's name quoted as quote_ident does: PostgreSQL would read a bare Owners as owners
       return "CREATE RULE \"" + VIEW_RULE_NAME + "\" AS" + (pretty ? "\n    " : " ") + "ON SELECT TO "
           + PostgresCatalogIndexes.quoteIdentifier(name) + " DO INSTEAD  " + query + (query.endsWith(";") ? "" : ";");
