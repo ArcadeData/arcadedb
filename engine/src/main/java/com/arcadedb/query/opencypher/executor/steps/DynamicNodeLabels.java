@@ -68,6 +68,34 @@ final class DynamicNodeLabels {
     return node.withResolvedLabels(labels);
   }
 
+  /**
+   * The labels a MATCH pattern's node must carry, as far as they are known before the node is bound: its static labels followed by
+   * what its dynamic labels evaluated to against {@code row}. A dynamic label of a read pattern is a filter over the bound pattern
+   * (the parser adds it to the node as a predicate), so its expression may read a variable the same pattern binds later, or the
+   * node's own variable (issue #14099); when {@code row} does not carry them all there is nothing to narrow the scan by, and the
+   * predicate answers alone.
+   *
+   * @return the labels to scan and match by; none for a disjunction (a disjunct that is not known matches every node)
+   */
+  static List<String> resolveForMatch(final NodePattern node, final Result row, final ExpressionEvaluator evaluator,
+      final CommandContext context) {
+    final List<String> staticLabels = node.getLabels();
+    if (!node.hasDynamicLabels())
+      return staticLabels;
+    if (!node.dynamicLabelsAreBoundIn(row))
+      return node.isLabelDisjunction() ? List.of() : staticLabels;
+
+    final List<String> labels = new ArrayList<>(staticLabels.size() + node.getDynamicLabels().size());
+    labels.addAll(staticLabels);
+    // (n:A|$([])) is A OR the empty conjunction: every node (issue #12338). Every operand is still evaluated, so a value that
+    // is not a label is the same type error whatever the order of the operands
+    boolean emptyDisjunct = false;
+    for (final Expression dynamicLabel : node.getDynamicLabels())
+      if (!Labels.appendDynamicMatchLabels(labels, evaluator.evaluate(dynamicLabel, row, context)))
+        emptyDisjunct = true;
+    return emptyDisjunct && node.isLabelDisjunction() ? List.of() : labels;
+  }
+
   /** {@link #resolve} for every node of a path; the path itself when none has a dynamic label. */
   static PathPattern resolve(final PathPattern path, final Result row, final ExpressionEvaluator evaluator,
       final CommandContext context, final String clause) {

@@ -18,10 +18,14 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.query.sql.executor.Result;
+
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Represents a node pattern in a Cypher query.
@@ -34,6 +38,8 @@ import java.util.Objects;
  * - (n:Person WHERE n.age > 18) - node with an inline WHERE predicate
  */
 public class NodePattern implements PatternElement {
+  private static final String[] NO_VARIABLES = new String[0];
+
   private final String variable;
   private final List<String> labels;
   private final List<Expression> dynamicLabels;
@@ -42,6 +48,7 @@ public class NodePattern implements PatternElement {
   private final String propertiesParameterName;
   private final boolean labelDisjunction;
   private final BooleanExpression whereExpression;
+  private final String[] dynamicLabelVariables;
 
   public NodePattern(final String variable, final List<String> labels, final Map<String, Object> properties) {
     this(variable, labels, properties, null);
@@ -74,6 +81,28 @@ public class NodePattern implements PatternElement {
     this.propertiesParameterName = propertiesParameterName;
     this.labelDisjunction = labelDisjunction;
     this.whereExpression = whereExpression;
+    this.dynamicLabelVariables = this.dynamicLabels.isEmpty() ? NO_VARIABLES : readVariables(this.dynamicLabels);
+  }
+
+  private static String[] readVariables(final List<Expression> expressions) {
+    final Set<String> variables = new LinkedHashSet<>();
+    for (final Expression expression : expressions)
+      variables.addAll(WhereClause.collectExpressionVariables(expression));
+    return variables.toArray(new String[0]);
+  }
+
+  /**
+   * Whether every variable the dynamic labels read is bound in {@code row}. A dynamic label of a read pattern is a filter over the
+   * bound pattern, so its expression may read a variable the same pattern binds later, or the node's own variable: it cannot be
+   * evaluated against the input row of the node then, and the scan of the node may not use it to pick the labels to scan.
+   *
+   * @param row the row the node is matched against, null when the clause has no input
+   */
+  public boolean dynamicLabelsAreBoundIn(final Result row) {
+    for (final String name : dynamicLabelVariables)
+      if (row == null || !row.hasProperty(name))
+        return false;
+    return true;
   }
 
   /**
