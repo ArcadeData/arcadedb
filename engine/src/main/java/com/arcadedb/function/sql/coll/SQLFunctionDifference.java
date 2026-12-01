@@ -28,7 +28,8 @@ import java.util.Collection;
 import java.util.Set;
 
 /**
- * This operator can work inline. Returns the DIFFERENCE between the collections received as parameters. Works also with no
+ * This operator can work as aggregate or inline. If only one argument is passed than aggregates, otherwise executes, and returns,
+ * the DIFFERENCE between the collections received as parameters: the first one less the items of all the others. Works also with no
  * collection values.
  *
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
@@ -50,6 +51,24 @@ public class SQLFunctionDifference extends SQLAggregatedCollectionFunction<Set<O
       final CommandContext context) {
     if (params[0] == null)
       return null;
+
+    if (params.length == 1) {
+      // AGGREGATION MODE (STATEFUL): THE ITEMS OF THE FIRST VALUE, LESS THOSE OF EVERY VALUE AFTER IT. THIS MODE WAS NOT THERE,
+      // SO difference(<field>) ANSWERED NULL WHATEVER THE ROWS HELD
+      final Object items = MultiValue.isSequenceArray(params[0]) ? MultiValue.getMultiValueAsList(params[0]) : params[0];
+      // THE PARAMETER NAMED context IS THE COMMAND CONTEXT, NOT THE ACCUMULATED SET: this.context
+      if (this.context == null) {
+        this.context = new DistinctValueSet();
+        if (items instanceof Collection<?> collection)
+          this.context.addAll((Collection<Object>) collection);
+        else
+          this.context.add(items);
+      } else if (items instanceof Collection<?> collection)
+        this.context.removeAll((Collection<Object>) collection);
+      else
+        this.context.remove(items);
+      return null;
+    }
 
     // IN-LINE MODE (STATELESS)
     final Set<Object> result = new DistinctValueSet();
@@ -84,7 +103,10 @@ public class SQLFunctionDifference extends SQLAggregatedCollectionFunction<Set<O
     return "difference(<field>, <field> [, <field]*)";
   }
 
-  /** Every call answers on its own arguments: nothing is kept from one row to the next, so nothing is charged (issue #9793). */
+  /**
+   * The inline mode answers on its own arguments, and the aggregation keeps the items of the first value only, which every row
+   * after it can just shrink: the input never grows what is held, so nothing is charged (issue #9793).
+   */
   @Override
   public boolean holdsEveryValue() {
     return false;
