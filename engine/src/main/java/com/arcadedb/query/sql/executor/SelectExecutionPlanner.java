@@ -6797,6 +6797,9 @@ public class SelectExecutionPlanner {
     final Index index = desc.getIndex();
     if (index.getType() != Schema.INDEX_TYPE.LSM_TREE)
       return null;
+    // The fallback re-evaluates the key conditions on the records, which a folded key does not answer exactly. A DURATION
+    // key needs no such guard: the planner never puts a range on it in the key (issue #14253), and an equality matches the
+    // same records on the index and on the scan
     if (holdsFoldedKeys(index))
       return null;
     final List<String> indexProperties = index.getPropertyNames();
@@ -7758,8 +7761,9 @@ public class SelectExecutionPlanner {
    * Whether the index walks its keys in an order that is not the order of the values they hold, so its walk can neither stand in
    * for a sort nor answer min() / max() with its ends: a case-insensitive index walks its folded keys (issue #8700), and a
    * DURATION key is ordered by its components while durations are ordered by average length (issue #14253). Conservative for a
-   * composite index, as {@link #holdsFoldedKeys(Index)} is. Only the order is wrong: an equality, an IN and a prefix lookup on
-   * such an index answer the right rows.
+   * composite index, as {@link #holdsFoldedKeys(Index)} is: a composite index with one DURATION column serves no sort and no
+   * min() / max(), not even on a column before it. Only the order is wrong: an equality, an IN and a prefix lookup on such an
+   * index answer the right rows, and a range is refused on the DURATION column only ({@link #isDurationKey(Index, int)}).
    */
   public static boolean ordersKeysUnlikeValues(final Index index) {
     return holdsFoldedKeys(index) || holdsDurationKeys(index);

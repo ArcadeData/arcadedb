@@ -78,6 +78,54 @@ class DurationIndexMatchesScanTest extends TestHelper {
   }
 
   @Test
+  void rangesAndSortsOnTheDurationKeyAreNotServedByTheIndex() {
+    assertThat(plan("SELECT id FROM Span WHERE du < 'P1D'")).doesNotContain("FETCH FROM INDEX");
+    assertThat(plan("SELECT id FROM Span WHERE du BETWEEN 'PT1H' AND 'P1D'")).doesNotContain("FETCH FROM INDEX");
+    assertThat(plan("SELECT id FROM Span ORDER BY du LIMIT 3")).doesNotContain("FETCH FROM INDEX");
+    // the leading column of the composite index still bounds the walk, the DURATION range is checked on what it returns
+    assertThat(plan("SELECT id FROM Span WHERE grp = 'a' AND du < 'P1D'")).contains("FETCH FROM INDEX Span[grp,du]");
+  }
+
+  /**
+   * openCypher already kept DURATION out of the index-ordered key types and refuses a duration range bound (#9348): ORDER BY,
+   * min() and max() over an indexed DURATION property answer as over an unindexed one.
+   */
+  @Test
+  void cypherOrderByMinAndMaxAnswerWhatTheScanAnswers() {
+    database.command("sql", "CREATE VERTEX TYPE SpanV");
+    database.command("sql", "CREATE PROPERTY SpanV.du DURATION");
+    database.command("sql", "CREATE PROPERTY SpanV.dp DURATION");
+    database.command("sql", "CREATE INDEX ON SpanV (du) NOTUNIQUE");
+    database.transaction(() -> {
+      for (int i = 0; i < VALUES.length; i++)
+        database.command("sql", "CREATE VERTEX SpanV SET id = ?, du = ?, dp = ?", i, VALUES[i], VALUES[i]);
+    });
+    for (final String direction : new String[] { "ASC", "DESC" })
+      assertThat(cypherIds("MATCH (s:SpanV) RETURN s.id AS id ORDER BY s.du " + direction + " LIMIT 5"))
+          .as("ORDER BY s.du %s LIMIT 5", direction)
+          .isEqualTo(cypherIds("MATCH (s:SpanV) RETURN s.id AS id ORDER BY s.dp " + direction + " LIMIT 5"));
+    for (final String function : new String[] { "min", "max" })
+      assertThat(cypherSingle("MATCH (s:SpanV) RETURN " + function + "(s.du) AS v"))
+          .as(function)
+          .isEqualTo(cypherSingle("MATCH (s:SpanV) RETURN " + function + "(s.dp) AS v"));
+  }
+
+  private List<Integer> cypherIds(final String cypher) {
+    final List<Integer> ids = new ArrayList<>();
+    try (final ResultSet result = database.query("opencypher", cypher)) {
+      while (result.hasNext())
+        ids.add(((Number) result.next().getProperty("id")).intValue());
+    }
+    return ids;
+  }
+
+  private String cypherSingle(final String cypher) {
+    try (final ResultSet result = database.query("opencypher", cypher)) {
+      return String.valueOf(result.next().<Object>getProperty("v"));
+    }
+  }
+
+  @Test
   void theIndexCanStillBeReadAsATarget() {
     assertThat(count("SELECT FROM index:`Span[du]`")).isEqualTo(VALUES.length);
     assertThat(count("SELECT FROM index:`Span[du]` WHERE key = 'PT1H'")).isEqualTo(1);

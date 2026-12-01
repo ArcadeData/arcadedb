@@ -844,7 +844,9 @@ public class SelectExecutor {
    * Whether a probe of {@code index} returns only records the where-tree keeps. A folded (COLLATE ci) index answers
    * {@code 'Smith'} with every record whose value differs from it only in case, and {@code evaluateWhere()} discards the
    * extras: a cap on the candidates pulled would then stop on records about to be discarded, before reaching the ones
-   * that match (issue #9613). Whether the query sorts is irrelevant: the defect is in which candidates are pulled.
+   * that match (issue #9613). Whether the query sorts is irrelevant: the defect is in which candidates are pulled. A DURATION
+   * index answers an equality probe exactly (its keys are equal exactly when the durations are), only its ORDER differs from
+   * the values', so it is not {@link SelectExecutionPlanner#ordersKeysUnlikeValues(Index)} that applies here (issue #14253).
    */
   private static boolean answersExactly(final Index index) {
     return !SelectExecutionPlanner.holdsFoldedKeys(index);
