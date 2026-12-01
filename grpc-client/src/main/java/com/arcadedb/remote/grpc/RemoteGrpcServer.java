@@ -95,7 +95,9 @@ import io.grpc.DecompressorRegistry;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.StatusException;
+import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
 import io.grpc.netty.shaded.io.netty.channel.EventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.nio.NioEventLoopGroup;
 import io.grpc.netty.shaded.io.netty.channel.socket.nio.NioSocketChannel;
@@ -155,6 +157,7 @@ public class RemoteGrpcServer implements AutoCloseable {
 
   private final List<ClientInterceptor> interceptors;
   private final boolean                 plaintext;
+  private final GrpcClientTls           tls;
   private final boolean                 allowInsecureCredentials;
   // Whole decision is fixed at construction (host/plaintext/opt-in are all final): true means credentials would
   // travel in cleartext to a non-loopback host and must be refused. Resolving it once keeps the credential-attach
@@ -196,7 +199,23 @@ public class RemoteGrpcServer implements AutoCloseable {
 
   public RemoteGrpcServer(final String host, final int port, final String user, final String pass, boolean plaintext,
       List<ClientInterceptor> interceptors, final long defaultTimeoutMs, final boolean allowInsecureCredentials) {
+    this(host, port, user, pass, plaintext, null, interceptors, defaultTimeoutMs, allowInsecureCredentials);
+  }
 
+  /**
+   * Opens a TLS channel configured by {@code tls}: which certificates to trust, an optional client certificate and an optional
+   * authority override (issue #14401). Credentials always travel over TLS here, so the cleartext guard does not apply.
+   */
+  public RemoteGrpcServer(final String host, final int port, final String user, final String pass, final GrpcClientTls tls,
+      List<ClientInterceptor> interceptors, final long defaultTimeoutMs) {
+    this(host, port, user, pass, false, Objects.requireNonNull(tls, "tls"), interceptors, defaultTimeoutMs, false);
+  }
+
+  private RemoteGrpcServer(final String host, final int port, final String user, final String pass, final boolean plaintext,
+      final GrpcClientTls tls, List<ClientInterceptor> interceptors, final long defaultTimeoutMs,
+      final boolean allowInsecureCredentials) {
+
+    this.tls = tls;
     this.host = Objects.requireNonNull(host, "host");
 
     this.port = port;
@@ -245,9 +264,26 @@ public class RemoteGrpcServer implements AutoCloseable {
 
     if (plaintext)
       chBuilder.usePlaintext();
+    else if (tls != null)
+      applyTls(chBuilder);
 
     channel = chBuilder.build();
     channelGeneration++;
+  }
+
+  private void applyTls(final NettyChannelBuilder chBuilder) {
+    try {
+      final SslContextBuilder ssl = GrpcSslContexts.forClient();
+      if (tls.getTrustCertificate() != null)
+        ssl.trustManager(tls.getTrustCertificate().toFile());
+      if (tls.getClientCertificate() != null)
+        ssl.keyManager(tls.getClientCertificate().toFile(), tls.getClientPrivateKey().toFile());
+      chBuilder.sslContext(ssl.build());
+    } catch (final Exception e) {
+      throw new IllegalStateException("Cannot build the TLS context of the gRPC channel to '" + host + "': " + e.getMessage(), e);
+    }
+    if (tls.getAuthority() != null)
+      chBuilder.overrideAuthority(tls.getAuthority());
   }
 
   /**
