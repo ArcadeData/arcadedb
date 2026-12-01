@@ -83,6 +83,24 @@ class PostgresStartupParameterLogTest {
   }
 
   @Test
+  void aLoggedTextNeverExceedsTheLimitTheCutMarkIncluded() {
+    final String atTheLimit = "x".repeat(PostgresSessionSettings.MAX_LOGGED_TEXT);
+    assertThat(PostgresSessionSettings.loggedText(atTheLimit)).isSameAs(atTheLimit);
+
+    final String cut = PostgresSessionSettings.loggedText(atTheLimit + "x");
+    assertThat(cut).hasSize(PostgresSessionSettings.MAX_LOGGED_TEXT).endsWith("...").startsWith("xxx");
+
+    // The cut falls between the two halves of a surrogate pair: the pair is dropped whole
+    final String pairs = "x".repeat(PostgresSessionSettings.MAX_LOGGED_TEXT - 4) + "😀😀😀";
+    final String cutBeforePair = PostgresSessionSettings.loggedText(pairs);
+    assertThat(cutBeforePair.length()).isLessThanOrEqualTo(PostgresSessionSettings.MAX_LOGGED_TEXT);
+    assertThat(cutBeforePair).endsWith("x...");
+
+    assertThat(PostgresSessionSettings.loggedText(null)).isNull();
+    assertThat(PostgresSessionSettings.loggedText("a\r\nb")).isEqualTo("a  b");
+  }
+
+  @Test
   void aDateStyleWithManyOutputStylesIsNotedOnceFromTheStartupPacket() {
     final PostgresSessionSettings settings = new PostgresSessionSettings();
     final String value = String.join(",", Collections.nCopies(2_500, "SQL"));

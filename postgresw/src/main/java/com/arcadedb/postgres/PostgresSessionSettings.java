@@ -120,8 +120,9 @@ final class PostgresSessionSettings {
   private static final String  DEFAULT_DATE_ORDER  = "MDY";
   private static final Pattern DURATION            = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*(us|ms|s|min|h|d)?", Pattern.CASE_INSENSITIVE);
   private static final Pattern DATESTYLE_SEPARATOR = Pattern.compile("[,\\s]+");
-  /** The most characters of one client text a log record shows. */
-  private static final int MAX_LOGGED_TEXT = 256;
+  /** The most characters of one client text a log record shows, the mark of a cut included. */
+  static final int MAX_LOGGED_TEXT = 256;
+  private static final String TRUNCATED_MARK = "...";
 
   /**
    * A parsed {@code SET [SESSION | LOCAL] <name> = <value>}, {@code RESET <name>} or {@code RESET ALL}. A null
@@ -270,13 +271,14 @@ final class PostgresSessionSettings {
    * A text the client sent as a log record shows it: on one line and no longer than {@link #MAX_LOGGED_TEXT} characters, the
    * cut marked. The same instance when there is nothing to change.
    */
-  private static String loggedText(final String text) {
+  static String loggedText(final String text) {
     if (text == null || text.length() <= MAX_LOGGED_TEXT)
       return ErrorConcealment.singleLine(text);
 
+    final int kept = MAX_LOGGED_TEXT - TRUNCATED_MARK.length();
     // Never between the two halves of a surrogate pair
-    final int end = Character.isHighSurrogate(text.charAt(MAX_LOGGED_TEXT - 1)) ? MAX_LOGGED_TEXT - 1 : MAX_LOGGED_TEXT;
-    return ErrorConcealment.singleLine(text.substring(0, end)) + "...";
+    final int end = Character.isHighSurrogate(text.charAt(kept - 1)) ? kept - 1 : kept;
+    return ErrorConcealment.singleLine(text.substring(0, end)) + TRUNCATED_MARK;
   }
 
   /**
