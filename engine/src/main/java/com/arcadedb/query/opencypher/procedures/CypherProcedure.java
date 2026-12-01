@@ -19,6 +19,11 @@
 package com.arcadedb.query.opencypher.procedures;
 
 import com.arcadedb.function.procedure.Procedure;
+import com.arcadedb.query.OperationType;
+import com.arcadedb.query.opencypher.ast.Expression;
+
+import java.util.List;
+import java.util.Set;
 
 /**
  * Interface for namespaced Cypher procedures (e.g., merge.relationship, algo.dijkstra).
@@ -56,5 +61,22 @@ public interface CypherProcedure extends Procedure {
    */
   default boolean isSchemaProcedure() {
     return false;
+  }
+
+  /**
+   * Adds to {@code operations} the kinds of operation one call of this write procedure can run, for the operation-type gates (see
+   * {@link com.arcadedb.query.opencypher.ast.CypherStatement#collectWriteOperations}). Asked only for a call that is a write
+   * ({@link #isWriteProcedure()} and {@link #isWriteProcedure(Object[])}) of a procedure that is not a schema one.
+   * <p>
+   * What a procedure does is not narrowed by default: every data write. A procedure that runs a statement taken from its own
+   * arguments ({@code apoc.do.when}) overrides it to declare what that statement runs, whatever the kind.
+   *
+   * @param arguments  the arguments as written at the call site
+   * @param operations the set the operation types are added to
+   */
+  default void collectWriteOperations(final List<Expression> arguments, final Set<OperationType> operations) {
+    operations.add(OperationType.CREATE);
+    operations.add(OperationType.UPDATE);
+    operations.add(OperationType.DELETE);
   }
 }

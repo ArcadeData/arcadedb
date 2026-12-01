@@ -19,9 +19,12 @@
 package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.query.OperationType;
+import com.arcadedb.utility.CollectionUtils;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * AST node for Cypher DDL statements (constraints and indexes).
@@ -221,6 +224,11 @@ public class CypherDDLStatement implements CypherStatement {
   @Override
   public boolean isReadOnly() {
     return false;
+  }
+
+  @Override
+  public Set<OperationType> getOperationTypes() {
+    return CollectionUtils.singletonSet(OperationType.SCHEMA);
   }
 
   // All structural query accessors (getMatchClauses, getReturnClause, hasCreate, ...) inherit the
