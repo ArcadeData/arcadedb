@@ -145,7 +145,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/ha/raft/ArcadeStateMachine#localVersionsOf", RETRY),
       Map.entry("console/Console#executeLoad", FILE),
       Map.entry("integration/importer/Neo4jImporter#openInputStream", FILE),
-      Map.entry("integration/importer/OrientDBImporter#run", FILE),
+      Map.entry("integration/importer/OrientDBImporter#runImport", FILE),
       Map.entry("integration/importer/SourceDiscovery#seekZipEntry", FILE),
       Map.entry("server/ServerControlPlane#resolveBackupFile", FILE),
       Map.entry("server/monitor/ServerQueryProfiler#loadSavedRun", FILE),
