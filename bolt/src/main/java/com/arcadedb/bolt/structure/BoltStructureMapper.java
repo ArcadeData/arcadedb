@@ -311,7 +311,7 @@ public class BoltStructureMapper {
       for (final Map.Entry<String, Object> entry : read.entrySet())
         // Skip internal properties
         if (!entry.getKey().startsWith("@"))
-          properties.put(entry.getKey(), toPackStreamValue(entry.getValue()));
+          properties.put(entry.getKey(), toPropertyValue(entry.getValue()));
       return properties;
     }
 
@@ -322,9 +322,26 @@ public class BoltStructureMapper {
       // Skip internal properties
       if (propertyName.startsWith("@"))
         continue;
-      properties.put(propertyName, toPackStreamValue(document.get(propertyName)));
+      properties.put(propertyName, toPropertyValue(document.get(propertyName)));
     }
     return properties;
+  }
+
+  /**
+   * The value of a property of a node, relationship or document. A record held in a property is a LINK: it travels as the text of
+   * its RID, as a stored link does, and never as a nested node, which a property cannot hold in Bolt and which sent a record that
+   * refers to itself (SET n.z = n) into a recursion without end, answered as a stack exhaustion (issue #14031).
+   */
+  private static Object toPropertyValue(final Object value) {
+    if (value instanceof Identifiable identifiable && !(value instanceof RID))
+      return identifiable.getIdentity() != null ? identifiable.getIdentity().toString() : null;
+    if (value instanceof List<?> list) {
+      final List<Object> converted = new ArrayList<>(list.size());
+      for (final Object element : list)
+        converted.add(toPropertyValue(element));
+      return converted;
+    }
+    return toPackStreamValue(value);
   }
 
   /**
