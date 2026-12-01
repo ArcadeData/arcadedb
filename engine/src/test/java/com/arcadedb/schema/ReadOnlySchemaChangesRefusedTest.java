@@ -46,7 +46,9 @@ class ReadOnlySchemaChangesRefusedTest extends TestHelper {
     database.getSchema().createEdgeType("Knows");
     final DocumentType doc = database.getSchema().createDocumentType("Note");
     doc.createProperty("rank", Type.INTEGER);
+    doc.createProperty("score", Type.INTEGER);
     database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "Note", "rank");
+    database.getSchema().createBucket("loose");
     database.transaction(() -> {
       final MutableVertex a = database.newVertex("Person").set("name", "a").save();
       final MutableVertex b = database.newVertex("Person").set("name", "b").save();
@@ -83,8 +85,35 @@ class ReadOnlySchemaChangesRefusedTest extends TestHelper {
     assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().getType("Note").setCustomValue("key", "value"));
   }
 
+  @Test
+  void indexCreationIsRefusedAsReadOnlyAndLeavesNoFile() {
+    // NOT WRAPPED IN THE IndexException OF A FAILED BUILD: THE CALLER IS TOLD THE DATABASE IS READ-ONLY, AS BY EVERY OTHER SCHEMA CHANGE
+    assertRefusedWithoutTouchingTheDirectory(
+        () -> database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "Note", "score"));
+  }
+
+  @Test
+  void bucketDropAndAttachmentsAreRefused() {
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().dropBucket("loose"));
+    assertRefusedWithoutTouchingTheDirectory(
+        () -> database.getSchema().getType("Note").addBucket(database.getSchema().getBucketByName("loose")));
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().getType("Person")
+        .removeBucket(database.getSchema().getType("Person").getBuckets(false).getFirst()));
+  }
+
+  @Test
+  void aBatchOfSchemaChangesIsRefusedBeforeItsFirstStatement() {
+    final boolean[] entered = new boolean[1];
+    assertRefusedWithoutTouchingTheDirectory(() -> database.getSchema().bulkChange(() -> {
+      entered[0] = true;
+      database.getSchema().createVertexType("Other");
+    }));
+    assertThat(entered[0]).as("the batch of a read-only database is refused before its callback runs").isFalse();
+  }
+
   /**
-   * The refusal leaves the directory as it was, and a read-write open finds every record in place.
+   * The refusal leaves the directory as it was, the read-only handle keeps answering its reads, and a read-write open finds every
+   * record in place.
    */
   private void assertRefusedWithoutTouchingTheDirectory(final ThrowingCallable schemaChange) {
     reopenDatabaseInReadOnlyMode();
@@ -93,6 +122,18 @@ class ReadOnlySchemaChangesRefusedTest extends TestHelper {
     assertThatThrownBy(schemaChange).isInstanceOf(DatabaseIsReadOnlyException.class);
 
     assertThat(listDirectory()).as("the files of a database open in read-only mode").isEqualTo(before);
+
+    // THE REFUSAL LEFT NOTHING BEHIND IN THE HANDLE EITHER: THE SCHEMA IT ANSWERS AND THE READS IT SERVES ARE THE ONES OF BEFORE
+    assertThat(database.getSchema().existsType("Other")).isFalse();
+    assertThat(database.getSchema().existsBucket("other_bucket")).isFalse();
+    assertThat(database.getSchema().existsBucket("loose")).isTrue();
+    assertThat(database.getSchema().getType("Note").existsProperty("title")).isFalse();
+    assertThat(database.getSchema().getType("Note").getAllIndexes(false)).hasSize(1);
+    assertThat(database.getSchema().getType("Note").getBuckets(false)).doesNotContain(database.getSchema().getBucketByName("loose"));
+    assertThat(database.getSchema().getType("Person").getBuckets(false)).isNotEmpty();
+    assertThat(database.query("sql", "select from Person").stream().count()).isEqualTo(2);
+    assertThat(database.query("sql", "select from Knows").stream().count()).isEqualTo(1);
+    assertThat(database.query("sql", "select from Note where rank = 1").stream().count()).isEqualTo(1);
 
     reopenDatabase();
     assertThat(database.countType("Person", true)).isEqualTo(2);
