@@ -39,6 +39,7 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.NullIndexKeyException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
@@ -781,8 +782,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       // cause chain is read, not one level, so no wrapper in between can hide the reason again (issue #10382).
       final String failure = "Error on creating index on type '" + metadata.typeName + "', properties " + metadata.propertyNames
           + describeFailure(e);
-      // a refusal of the definition or of a key (an IllegalArgumentException anywhere under the build) is not a failed build
-      throw CauseChain.find(e, IllegalArgumentException.class) != null ?
+      // a refusal of the definition (an IllegalArgumentException the index factory raised, which is the failure itself) or of a stored key
+      // (a null one under NULL_STRATEGY ERROR, anywhere under the build) is not a failed build; any other IllegalArgumentException
+      // deeper in it may be an invariant of the build and keeps the plain IndexException
+      throw e instanceof IllegalArgumentException || CauseChain.find(e, NullIndexKeyException.class) != null ?
           new IndexBuildRefusedException(failure, e) :
           new IndexException(failure, e);
     } finally {

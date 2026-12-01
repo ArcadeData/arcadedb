@@ -1205,7 +1205,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     if (keys != null)
       for (int i = 0; i < keys.length; ++i)
         if (keys[i] == null)
-          throw new IllegalArgumentException(
+          throw new com.arcadedb.index.NullIndexKeyException(
               "Indexed key " + typeName + propertyNames + " cannot be NULL (" + Arrays.toString(keys) + ")");
   }
 
