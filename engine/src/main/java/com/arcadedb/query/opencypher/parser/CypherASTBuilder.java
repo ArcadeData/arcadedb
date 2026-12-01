@@ -355,7 +355,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     if (variable.equals(scoreVariable))
       throw new CommandSemanticException("SEARCH: the score variable '" + scoreVariable + "' is the binding variable");
 
-    return new SearchCallClause(variable, indexName, queryVector, where, limit, scoreVariable);
+    return new SearchCallClause(variable, indexName, queryVector, where, limit, scoreVariable,
+        !isNodeVariableOf(match, variable));
   }
 
   /**

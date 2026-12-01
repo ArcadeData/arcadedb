@@ -92,7 +92,7 @@ class CypherVectorQueryRelationshipsTest extends TestHelper {
 
     assertThat(rows).hasSize(5);
     assertThat(rows.getFirst().<String>getProperty("uuid")).isEqualTo("e3");
-    assertThat(rows.getFirst().<Number>getProperty("score").doubleValue()).isEqualTo(1.0, org.assertj.core.data.Offset.offset(1e-5));
+    assertThat(rows.getFirst().<Number>getProperty("score").doubleValue()).isEqualTo(1.0, Offset.offset(1e-5));
     assertThat(new LinkedHashSet<>(uuids(rows))).as("rows %s must be distinct relationships", uuids(rows)).hasSize(5);
     for (int i = 1; i < rows.size(); i++)
       assertThat(rows.get(i).<Number>getProperty("score").doubleValue())
@@ -231,6 +231,15 @@ class CypherVectorQueryRelationshipsTest extends TestHelper {
             + "SEARCH r IN (VECTOR INDEX $idx FOR $v WHERE r.uuid = 'e3' LIMIT 5) RETURN r.uuid AS uuid, x.id AS x, y.id AS y",
         Map.of("idx", "RELATES_TO[fact_embedding]", "v", vector(3))))
         .hasMessageContaining("shortestPath");
+  }
+
+  /** A relationship variable cannot be bound by an index over a vertex type: it would be rebound to every edge. */
+  @Test
+  void theSearchClauseRefusesAVertexIndexForARelationshipVariable() {
+    assertThatThrownBy(() -> query(
+        "MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity) SEARCH r IN (VECTOR INDEX $idx FOR $v LIMIT 5) RETURN r.uuid AS uuid",
+        Map.of("idx", "Entity[embedding]", "v", vector(3))))
+        .hasMessageContaining("node type 'Entity'");
   }
 
   /** A variable that is neither a node nor a (single) relationship of the pattern is still refused. */
