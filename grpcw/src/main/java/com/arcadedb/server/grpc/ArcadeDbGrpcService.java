@@ -6956,7 +6956,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       case DECIMAL:
         return switch (v.getKindCase()) {
           case DECIMAL_VALUE -> GrpcTypeConverter.toBigDecimal(v.getDecimalValue());
-          case STRING_VALUE -> GrpcTypeConverter.requireBoundedScale(new BigDecimal(v.getStringValue()));
+          case STRING_VALUE -> GrpcTypeConverter.parseBoundedDecimal(v.getStringValue());
           case DOUBLE_VALUE -> BigDecimal.valueOf(v.getDoubleValue());
           case INT32_VALUE -> BigDecimal.valueOf(v.getInt32Value());
           case INT64_VALUE -> BigDecimal.valueOf(v.getInt64Value());
@@ -7274,7 +7274,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       case LINK_VALUE:
         return "LINK(" + v.getLinkValue().getRid() + ")";
       case DECIMAL_VALUE:
-        return "DECIMAL(" + GrpcTypeConverter.toBigDecimal(v.getDecimalValue()) + ")";
+        // Unbounded: this also describes the values the server encodes, and a stored decimal may be beyond the request bounds
+        return "DECIMAL(" + GrpcTypeConverter.toUnboundedBigDecimal(v.getDecimalValue()) + ")";
       case KIND_NOT_SET:
       default:
         return "GrpcValue(KIND_NOT_SET)";

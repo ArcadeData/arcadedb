@@ -60,6 +60,12 @@ class GrpcTypeConverter {
   static final int MAX_DECIMAL_SCALE          = 2_000;
   /** The longest {@code unscaled_bytes} a {@code decimal_value} may carry: 512 bytes hold the 1,000 digits of the widest JSON number. */
   static final int MAX_DECIMAL_UNSCALED_BYTES = 512;
+  /**
+   * The longest text a decimal may arrive as. Parsing the digits is quadratic in their number, so megabytes of them cost what a
+   * wide scale costs. The widest {@code decimal_value} accepted above is about 3,250 characters in plain notation (1,234 digits
+   * followed by the 2,000 zeros of a scale of -2,000).
+   */
+  static final int MAX_DECIMAL_TEXT_LENGTH    = 4_096;
 
   private GrpcTypeConverter() {
     // Utility class - prevent instantiation
@@ -384,10 +390,31 @@ class GrpcTypeConverter {
     if (d.getUnscaledBytes().size() > MAX_DECIMAL_UNSCALED_BYTES)
       throw new IllegalArgumentException("A decimal_value of " + d.getUnscaledBytes().size() + " unscaled bytes is out of range: it must not exceed "
           + MAX_DECIMAL_UNSCALED_BYTES + " bytes (about 1,000 digits), the bound the HTTP API applies to a JSON number");
+    return toUnboundedBigDecimal(d);
+  }
+
+  /**
+   * {@link #toBigDecimal} without its bounds, for a {@code decimal_value} the server itself encoded: the bounds are for what a
+   * client sends, and a record may hold a decimal beyond them that reached it another way. Describing such a value in a log line
+   * must not fail the statement that returns it.
+   */
+  static BigDecimal toUnboundedBigDecimal(final GrpcDecimal d) {
     final BigInteger unscaled = d.getUnscaledBytes().isEmpty()
         ? BigInteger.valueOf(d.getUnscaled())
         : new BigInteger(d.getUnscaledBytes().toByteArray());
     return new BigDecimal(unscaled, d.getScale());
+  }
+
+  /**
+   * Reads a decimal that arrived as text, within the bounds {@link #toBigDecimal} applies to a {@code decimal_value}: the text is
+   * no longer than {@link #MAX_DECIMAL_TEXT_LENGTH}, checked before any digit is parsed, and its scale is within
+   * {@link #MAX_DECIMAL_SCALE}. Text that is not a number is a {@link NumberFormatException}, as it always was.
+   */
+  static BigDecimal parseBoundedDecimal(final String text) {
+    if (text.length() > MAX_DECIMAL_TEXT_LENGTH)
+      throw new IllegalArgumentException("A decimal of " + text.length() + " characters is out of range: it must not exceed "
+          + MAX_DECIMAL_TEXT_LENGTH + " characters");
+    return requireBoundedScale(new BigDecimal(text));
   }
 
   /**
