@@ -134,7 +134,7 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
     else if (nextStep instanceof Map map)
       addNextEntryPoints(map.values().iterator(), depth, path, stack, context);
     else if (nextStep instanceof Result result)
-      addNextEntryPoint(result, depth, path, stack, context);
+      addNextEntryPoint(result, depth, path, context);
   }
 
   private void addNextEntryPoints(final Iterator nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
@@ -158,7 +158,7 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
     tryAddEntryPoint(res, context);
   }
 
-  private void addNextEntryPoint(final Result nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
+  private void addNextEntryPoint(final Result nextStep, final int depth, final TraverseHops path,
       final CommandContext context) {
     if (!nextStep.isElement())
       return;

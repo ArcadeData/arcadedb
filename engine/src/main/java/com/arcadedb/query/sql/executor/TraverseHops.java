@@ -37,6 +37,14 @@ import java.util.RandomAccess;
  * newest first, which {@link #reversed()} reads the other way round.
  */
 final class TraverseHops extends AbstractList<Object> implements RandomAccess {
+  private static final TraverseHops EMPTY_PATH  = new TraverseHops(null, true);
+  private static final TraverseHops EMPTY_STACK = new TraverseHops(null, false);
+
+  private final Hop     head;
+  private final boolean rootFirst;
+  // THE HOPS AS AN ARRAY, FILLED THE FIRST TIME A CALLER READS THE LIST BY POSITION: THE CONTENT NEVER CHANGES, SO A RACE ONLY BUILDS IT TWICE
+  private volatile Object[] array;
+
   private static final class Hop {
     final Hop    previous;
     final Object identity;
@@ -48,14 +56,6 @@ final class TraverseHops extends AbstractList<Object> implements RandomAccess {
       this.size = previous == null ? 1 : previous.size + 1;
     }
   }
-
-  private static final TraverseHops EMPTY_PATH  = new TraverseHops(null, true);
-  private static final TraverseHops EMPTY_STACK = new TraverseHops(null, false);
-
-  private final Hop     head;
-  private final boolean rootFirst;
-  // THE HOPS AS AN ARRAY, FILLED THE FIRST TIME A CALLER READS THE LIST BY POSITION: THE CONTENT NEVER CHANGES, SO A RACE ONLY BUILDS IT TWICE
-  private volatile Object[] array;
 
   private TraverseHops(final Hop head, final boolean rootFirst) {
     this.head = head;
