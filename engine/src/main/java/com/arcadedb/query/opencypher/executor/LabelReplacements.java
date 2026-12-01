@@ -218,7 +218,15 @@ public final class LabelReplacements {
   public Object distinctKey(final Object value) {
     if (origins.isEmpty())
       return value;
+    return distinctKey(value, value instanceof List<?> || value instanceof Map<?, ?> ? new IdentityHashMap<>() : null);
+  }
 
+  /**
+   * @param keys the key of each list and map met so far, by identity: a container held at several positions is read once.
+   *             {@code null} for a value that is no container, which holds nothing to remember
+   */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // identity says whether the element was replaced: a copy is built only then
+  private Object distinctKey(final Object value, final IdentityHashMap<Object, Object> keys) {
     if (value instanceof Vertex || value instanceof Edge) {
       final Identifiable origin = originOf((Identifiable) value);
       return origin != null ? origin.getIdentity() : value;
@@ -251,32 +259,47 @@ public final class LabelReplacements {
 
     // A lazy range holds numbers only: walking it would materialise what it exists not to
     if (value instanceof List<?> list && !(value instanceof LongRangeList)) {
+      final Object known = keys.get(value);
+      if (known != null)
+        return known;
       List<Object> rebuilt = null;
       for (int i = 0; i < list.size(); i++) {
         final Object element = list.get(i);
-        final Object key = distinctKey(element);
+        final Object key = distinctKey(element, containerKeys(element, keys));
         if (key != element && rebuilt == null)
           rebuilt = new ArrayList<>(list);
         if (rebuilt != null)
           rebuilt.set(i, key);
       }
-      return rebuilt != null ? rebuilt : value;
+      final Object answer = rebuilt != null ? rebuilt : value;
+      keys.put(value, answer);
+      return answer;
     }
 
     if (value instanceof Map<?, ?> map) {
+      final Object known = keys.get(value);
+      if (known != null)
+        return known;
       Map<Object, Object> rebuilt = null;
       for (final Map.Entry<?, ?> entry : map.entrySet()) {
         final Object element = entry.getValue();
-        final Object key = distinctKey(element);
+        final Object key = distinctKey(element, containerKeys(element, keys));
         if (key != element && rebuilt == null)
           rebuilt = new LinkedHashMap<>(map);
         if (rebuilt != null)
           rebuilt.put(entry.getKey(), key);
       }
-      return rebuilt != null ? rebuilt : value;
+      final Object answer = rebuilt != null ? rebuilt : value;
+      keys.put(value, answer);
+      return answer;
     }
 
     return value;
+  }
+
+  /** The memory of the containers met, for an element that is one: an element that is not holds nothing to remember. */
+  private static IdentityHashMap<Object, Object> containerKeys(final Object element, final IdentityHashMap<Object, Object> keys) {
+    return element instanceof List<?> || element instanceof Map<?, ?> ? keys : null;
   }
 
   /**

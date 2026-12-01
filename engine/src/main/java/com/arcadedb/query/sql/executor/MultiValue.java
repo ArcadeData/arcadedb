@@ -715,8 +715,8 @@ public class MultiValue {
     if (element == null)
       return false;
     // The commonest case, two numbers or two records of one class equal by equals(), needs no key of the element: two equal values
-    // always share their key
-    if (element.getClass() == item.getClass() && element.equals(item))
+    // always share their key. A list or a map is left to its key, which reads a container held at several positions once
+    if (element.getClass() == item.getClass() && !(item instanceof List || item instanceof Map) && element.equals(item))
       return true;
     return DistinctNumericKey.needsKey(element) && key.equals(DistinctNumericKey.canonicalize(element));
   }

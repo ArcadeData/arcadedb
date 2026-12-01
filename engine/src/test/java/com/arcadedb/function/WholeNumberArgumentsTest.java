@@ -616,7 +616,7 @@ class WholeNumberArgumentsTest {
         Map.entry("function/graph/IdFunction#decodeLongToRid: l2i", 1),
         // the canonical key of a value: a double tested to be an exact integer, and a value known to be Long/Integer/Short/Byte
         Map.entry("function/DistinctNumericKey#canonicalDouble: d2l", 1),
-        Map.entry("function/DistinctNumericKey#canonicalize: java/lang/Number.longValue", 1),
+        Map.entry("function/DistinctNumericKey#canonicalizeShallow: java/lang/Number.longValue", 1),
         // a value already known to be Long/Integer/Short/Byte: widening, nothing to lose
         Map.entry("function/math/AbsFunction#execute: java/lang/Number.longValue", 1),
         Map.entry("function/number/NumberFormat#execute: java/lang/Number.longValue", 1),
