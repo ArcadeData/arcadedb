@@ -24,6 +24,7 @@ import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.security.ServerSecurity;
 import com.arcadedb.server.security.ServerSecurityException;
+import com.arcadedb.server.security.ServerSecurityUser;
 import com.google.protobuf.Descriptors.FieldDescriptor;
 import com.google.protobuf.Message;
 import io.grpc.Context;
@@ -62,6 +63,9 @@ class GrpcAuthInterceptor implements ServerInterceptor {
   private static final Set<String> UNAUTHENTICATED_ADMIN_METHODS = Set.of(
       ArcadeDbAdminServiceGrpc.getHealthMethod().getFullMethodName(),
       ArcadeDbAdminServiceGrpc.getReadyMethod().getFullMethodName());
+  // Context key for the user object the name under USER_CONTEXT_KEY stood for when the call was authenticated, for the work
+  // of a call that goes on later and compares the user as it stands then with the one that authenticated (see GrpcCallUser)
+  static final Context.Key<ServerSecurityUser> AUTHENTICATED_USER_KEY = Context.key("authenticatedUser");
 
   // ---- Authentication faults (issue #10142) ----
   //
@@ -266,8 +270,10 @@ class GrpcAuthInterceptor implements ServerInterceptor {
           return new ServerCall.Listener<ReqT>() {
           };
         }
-        // Add user to context from session
-        final Context context = Context.current().withValue(USER_CONTEXT_KEY, session.getUser().getName());
+        // Add user to context from session, with the user the token stands for now (see AUTHENTICATED_USER_KEY)
+        final String sessionUser = session.getUser().getName();
+        final Context context = Context.current().withValue(USER_CONTEXT_KEY, sessionUser)
+            .withValue(AUTHENTICATED_USER_KEY, security != null ? security.getUser(sessionUser) : null);
         return Contexts.interceptCall(context, call, headers, next);
       } else {
         // Try basic authentication
@@ -282,14 +288,16 @@ class GrpcAuthInterceptor implements ServerInterceptor {
         } else {
           // Validate credentials. The refusal repeats the reason security gave, so a missing grant does
           // not read as a mistyped password - the complaint in issue #7320.
-          final String failure = authenticationFailure(username, password, database);
+          final ServerSecurityUser[] authenticated = new ServerSecurityUser[1];
+          final String failure = authenticationFailure(username, password, database, authenticated);
           if (failure != null) {
             call.close(Status.UNAUTHENTICATED.withDescription(failure), new Metadata());
             return new ServerCall.Listener<ReqT>() {
             };
           }
           // Add user to context
-          final Context context = Context.current().withValue(USER_CONTEXT_KEY, username);
+          final Context context = Context.current().withValue(USER_CONTEXT_KEY, username)
+              .withValue(AUTHENTICATED_USER_KEY, authenticated[0]);
           return Contexts.interceptCall(context, call, headers, next);
         }
       }
@@ -334,7 +342,7 @@ class GrpcAuthInterceptor implements ServerInterceptor {
     if (username == null || username.isBlank())
       return AUTHENTICATION_REQUIRED;
 
-    return authenticationFailure(username, credentials.getPassword(), null);
+    return authenticationFailure(username, credentials.getPassword(), null, null);
   }
 
   private HttpAuthSession getValidSession(final String token, final String database) {
@@ -386,15 +394,23 @@ class GrpcAuthInterceptor implements ServerInterceptor {
    * when one is named. Returns {@code null} when the caller is authenticated, otherwise the reason to
    * report - the message {@link ServerSecurity} itself produced, so "user has no access to database X"
    * is not reported as a bad password (issue #7320).
+   *
+   * @param authenticated receives the user the credentials were verified as, or {@code null} for a caller that needs none
    */
-  private String authenticationFailure(final String username, final String password, final String database) {
+  private String authenticationFailure(final String username, final String password, final String database,
+      final ServerSecurityUser[] authenticated) {
     if (security == null)
       return null; // No security configured
 
     try {
       // ArcadeDB's authenticate method takes the database name as well, and enforces the grant only when
       // it is non-null.
-      return security.authenticate(username, password, database) != null ? null : "Invalid credentials";
+      final ServerSecurityUser user = security.authenticate(username, password, database);
+      if (user == null)
+        return "Invalid credentials";
+      if (authenticated != null)
+        authenticated[0] = user;
+      return null;
     } catch (final ServerSecurityException e) {
       // Expected refusal (bad password, missing grant, lockout): FINE, not SEVERE, and the caller is told
       // which of them it was. A blank message would read as SUCCESS to the caller of this method, so it
