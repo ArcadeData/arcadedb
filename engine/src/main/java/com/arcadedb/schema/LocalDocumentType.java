@@ -2438,9 +2438,10 @@ public class LocalDocumentType implements DocumentType {
 
   @Override
   public int getBucketIndexByKeys(final List<String> propertyNames, final Object[] keys, final boolean async) {
+    // A type left without buckets by ALTER TYPE ... BUCKET - holds no record of its own, so no bucket can be named for the keys: -1,
+    // as for a strategy that cannot tell. The index lookup then reads every bucket index of the index, those of the sub types included
     if (buckets.isEmpty())
-      throw new SchemaException(
-          "Cannot retrieve a bucket for keys '" + Arrays.toString(keys) + "' because there are no buckets associated");
+      return -1;
     return bucketSelectionStrategy.getBucketIdByKeys(propertyNames, keys, async);
   }
 
