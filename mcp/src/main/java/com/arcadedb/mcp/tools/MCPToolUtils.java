@@ -325,13 +325,16 @@ public class MCPToolUtils {
       final String variable, final String typeName, final JSONObject matchKeys, final String paramPrefix) {
     cypher.append("MERGE (").append(variable).append(':')
         .append(quoteIdentifier("type name", typeName)).append(" {");
+    // The values as Java objects, a list as a List: a JSONArray bound as it is never equals the list a property holds, so a
+    // match key that is a list found no node and every call created another one
+    final Map<String, Object> keyValues = matchKeys.toMap();
     int i = 0;
-    for (final String key : matchKeys.keySet()) {
+    for (final Map.Entry<String, Object> entry : keyValues.entrySet()) {
       if (i > 0)
         cypher.append(", ");
       final String p = paramPrefix + i;
-      cypher.append(quoteIdentifier("match key", key)).append(": $").append(p);
-      params.put(p, matchKeys.get(key));
+      cypher.append(quoteIdentifier("match key", entry.getKey())).append(": $").append(p);
+      params.put(p, entry.getValue());
       i++;
     }
     cypher.append("})");

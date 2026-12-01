@@ -2920,6 +2920,54 @@ class MCPServerPluginTest extends BaseGraphServerTest {
     assertThat(countPayload.getJSONArray("records").getJSONObject(0).getInt("c")).isEqualTo(1);
   }
 
+  /**
+   * A match key whose value is a list is a plain property value: the second call must find the node the first one created. The
+   * list used to be bound as the JSON array it arrived as, which never equals the list the property holds, so every call created
+   * another node (and another edge for upsert_relationship).
+   */
+  @Test
+  void upsertWithAListMatchKeyIsIdempotent() throws Exception {
+    saveMCPConfig(new JSONObject()
+        .put("enabled", true)
+        .put("allowReads", true)
+        .put("allowInsert", true)
+        .put("allowUpdate", true)
+        .put("allowSchemaChange", true)
+        .put("allowedUsers", new JSONArray().put("root")));
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+      final JSONObject entity = callTool("upsert_entity", new JSONObject()
+          .put("database", "graph")
+          .put("typeName", "ListKeyEntity")
+          .put("matchKeys", new JSONObject().put("tags", new JSONArray().put("a").put("b")).put("ids", new JSONArray().put(1).put(2)))
+          .put("setProperties", new JSONObject().put("attempt", attempt)));
+      assertThat(entity.getBoolean("isError", true)).isFalse();
+
+      final JSONObject relationship = callTool("upsert_relationship", new JSONObject()
+          .put("database", "graph")
+          .put("fromType", "ListKeyFrom")
+          .put("fromMatchKeys", new JSONObject().put("ids", new JSONArray().put(1).put(2)))
+          .put("toType", "ListKeyTo")
+          .put("toMatchKeys", new JSONObject().put("name", "to"))
+          .put("relType", "ListKeyEdge")
+          .put("relProperties", new JSONObject().put("attempt", attempt)));
+      assertThat(relationship.getBoolean("isError", true)).isFalse();
+    }
+
+    assertThat(countOf("MATCH (n:ListKeyEntity) RETURN count(n) AS c")).isEqualTo(1);
+    assertThat(countOf("MATCH (n:ListKeyFrom) RETURN count(n) AS c")).isEqualTo(1);
+    assertThat(countOf("MATCH ()-[r:ListKeyEdge]->() RETURN count(r) AS c")).isEqualTo(1);
+  }
+
+  private int countOf(final String cypher) throws Exception {
+    final JSONObject response = callTool("query", new JSONObject()
+        .put("database", "graph")
+        .put("language", "cypher")
+        .put("query", cypher));
+    final JSONObject payload = new JSONObject(response.getJSONArray("content").getJSONObject(0).getString("text"));
+    return payload.getJSONArray("records").getJSONObject(0).getInt("c");
+  }
+
   @Test
   void upsertEntityWithoutSetPropertiesCreatesNode() throws Exception {
     // A bare MERGE (no SET) analyzes to {CREATE, UPDATE}, so both flags are required. This test covers the
