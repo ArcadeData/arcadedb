@@ -1153,7 +1153,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       for (int i = 0; i < documentFrequency.length; i++)
         documentFrequency[i] += partial[i];
 
-    final long n = totalDocuments();
+    final long n = totalDocuments(typeIndexes);
     final float[] effectiveWeights = new float[queryValues.length];
     for (int i = 0; i < queryValues.length; i++)
       if (queryValues[i] != 0.0f)
@@ -1162,8 +1162,8 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Every bucket index of the type this index belongs to, itself included: the population an IDF document frequency is
-   * counted over, as {@code N} counts every record of the type. Just this index when it is not part of a type's indexes.
+   * Every bucket index of the type index this index belongs to, itself included (the buckets of a sub-type too): the
+   * population an IDF document frequency and {@code N} are counted over. Just this index when it is not part of a type's indexes.
    */
   private List<LSMSparseVectorIndex> bucketIndexesOfType() {
     final IndexInternal[] bucketIndexes = typeIndex != null ? typeIndex.getIndexesOnBuckets() : null;
@@ -1219,13 +1219,16 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Total number of documents in the indexed type, used as {@code N} in the IDF formula.
+   * {@code N} of the IDF formula: the records of the buckets whose postings the document frequency is counted over, so both
+   * count one population. The type's own record count left out the records of a sub-type, whose postings a parent index
+   * holds, and the weight of a dim the sub-type holds more often than the parent has records went negative (issue #14525).
    */
-  private long totalDocuments() {
-    final String typeName = getTypeName();
-    if (typeName == null)
-      return 0;
-    return underlyingIndex.getMutableIndex().getDatabase().countType(typeName, false);
+  private long totalDocuments(final List<LSMSparseVectorIndex> typeIndexes) {
+    final DatabaseInternal database = underlyingIndex.getMutableIndex().getDatabase();
+    long total = 0;
+    for (final LSMSparseVectorIndex bucketIndex : typeIndexes)
+      total += database.getSchema().getBucketById(bucketIndex.getAssociatedBucketId()).count();
+    return total;
   }
 
   /**
