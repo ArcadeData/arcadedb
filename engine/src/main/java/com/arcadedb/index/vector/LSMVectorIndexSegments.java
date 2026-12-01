@@ -1004,6 +1004,8 @@ public final class LSMVectorIndexSegments {
    * thread, one query.
    */
   static final class SegmentWalk {
+    // The floor, by the bits of the main graph's unreadable-node score: no real score is a negative zero
+    private static final float UNSCORABLE = -0.0f;
     private final Segment[]                segments;
     private final VectorFloat<?>           query;
     private final VectorSimilarityFunction similarity;
@@ -1075,16 +1077,18 @@ public final class LSMVectorIndexSegments {
 
     /**
      * The walk's score provider: the exact similarity on the inline vectors, or the caller's {@link VectorIdScorer} by the vector id of
-     * each ordinal (an unscorable one scoring 0, as an unreadable node of the main graph does).
+     * each ordinal. An unscorable one scores the floor with the bits of an unreadable node of the main graph
+     * ({@link LSMVectorIndex#isUnreadableNodeScore}), so the walk ranks it last and {@link #hand} drops it, as the buffer's scan and the
+     * main graph's candidates do: it must not be offered with a score its vector does not have.
      */
     private DefaultSearchScoreProvider scoreProvider(final int[] ids, final OnDiskGraphIndex.View view) {
       if (scorer == null)
         return DefaultSearchScoreProvider.exact(query, similarity, view);
       final ScoreFunction.ExactScoreFunction byId = ordinal -> {
         if (ordinal < 0 || ordinal >= ids.length || ids[ordinal] < 0)
-          return 0.0f;
+          return UNSCORABLE;
         final float score = scorer.score(ids[ordinal]);
-        return Float.isNaN(score) ? 0.0f : score;
+        return Float.isNaN(score) ? UNSCORABLE : score;
       };
       return new DefaultSearchScoreProvider(byId, byId);
     }
@@ -1195,8 +1199,9 @@ public final class LSMVectorIndexSegments {
         if (hit.score < lowest[s])
           lowest[s] = hit.score;
         // Walked, so neither offered again by the scan nor counted as a row unless the filter accepts it now: a resumption hands back
-        // results a previous pass kept aside, judged against the filter as it stood then
-        if (!accepts(ids, hit.node))
+        // results a previous pass kept aside, judged against the filter as it stood then. A row the caller's scorer cannot score is
+        // walked too, at the floor, and never offered (the scan would score it NaN and skip it as well)
+        if (!accepts(ids, hit.node) || (scorer != null && LSMVectorIndex.isUnreadableNodeScore(hit.score)))
           continue;
         handed++;
         final int id = ids[hit.node];

@@ -35,8 +35,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 
 import java.io.File;
+import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -51,6 +53,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 
@@ -64,7 +67,10 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  */
 @Tag("vector")
 class VectorDeltaSegmentCompactionTest {
-  private static final String            DB_PATH      = "target/test-databases/VectorDeltaSegmentCompactionTest";
+  // Each test invocation gets a directory of its own under it, so a writer a test leaves running keeps its fixture: no later setUp()
+  // deletes it
+  private static final String            DB_BASE_PATH = "target/test-databases/VectorDeltaSegmentCompactionTest";
+  private static final AtomicInteger     INVOCATIONS  = new AtomicInteger();
   private static final int               DIMENSIONS   = 16;
   private static final int               BASE         = 200;
   private static final int               SEGMENT_SIZE = 200;
@@ -79,14 +85,16 @@ class VectorDeltaSegmentCompactionTest {
   private final AtomicBoolean     cancelWriters = new AtomicBoolean();
   // A writer still running after its cancellation: the teardown leaves the database to it rather than drop it from under it
   private volatile Thread         strandedWriter;
+  private       String            dbPath;
   private       DatabaseFactory   factory;
   private       Database          database;
   private       int               seed;
 
   @BeforeEach
-  void setUp() {
-    FileUtils.deleteRecursively(new File(DB_PATH));
-    factory = new DatabaseFactory(DB_PATH);
+  void setUp(final TestInfo testInfo) {
+    dbPath = DB_BASE_PATH + "/" + testInfo.getTestMethod().map(Method::getName).orElse("test") + "-" + INVOCATIONS.incrementAndGet();
+    FileUtils.deleteRecursively(new File(dbPath));
+    factory = new DatabaseFactory(dbPath);
     database = factory.create();
     configure(database);
   }
@@ -98,13 +106,13 @@ class VectorDeltaSegmentCompactionTest {
       // Not dropped under a live transaction. Failed loudly, with where the writer is stuck, rather than skipped: the next test of the
       // class would start on the same path next to it, and a quiet skip turns one red test into several confusing ones
       final AssertionError error = new AssertionError("writer " + stranded.getName()
-          + " still running after its cancellation: database left in place at " + DB_PATH);
+          + " still running after its cancellation: database left in place at " + dbPath);
       error.setStackTrace(stranded.getStackTrace());
       throw error;
     }
     if (database != null && database.isOpen())
       database.drop();
-    FileUtils.deleteRecursively(new File(DB_PATH));
+    FileUtils.deleteRecursively(new File(dbPath));
   }
 
   private static void configure(final Database db) {
@@ -567,23 +575,40 @@ class VectorDeltaSegmentCompactionTest {
     final Thread writer = writerRef.get();
     if (writer == null)
       return;
+    boolean interrupted = false;
     try {
       writer.join(TimeUnit.MINUTES.toMillis(2));
     } catch (final InterruptedException e) {
-      Thread.currentThread().interrupt();
+      // Recorded and restored after the cleanup wait: restored now, it would make that wait throw at once
+      interrupted = true;
     }
     if (writer.isAlive()) {
       cancelWriters.set(true);
-      try {
-        writer.join(TimeUnit.MINUTES.toMillis(1));
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
+      interrupted |= awaitEnd(writer, TimeUnit.MINUTES.toNanos(1));
       if (writer.isAlive())
         strandedWriter = writer;
     }
+    if (interrupted)
+      Thread.currentThread().interrupt();
     assertThat(writer.isAlive()).as("the writer the hook started ended").isFalse();
     assertThat(cancelWriters.get()).as("the writer the hook started was cancelled").isFalse();
+  }
+
+  /**
+   * Waits up to {@code timeoutNanos} for {@code thread} to end, through interrupts: an interrupt is recorded, not obeyed, so the cleanup
+   * wait is not cut short. Returns whether one came, for the caller to restore once it is done waiting.
+   */
+  private static boolean awaitEnd(final Thread thread, final long timeoutNanos) {
+    final long deadline = System.nanoTime() + timeoutNanos;
+    boolean interrupted = false;
+    for (long left = timeoutNanos; thread.isAlive() && left > 0; left = deadline - System.nanoTime()) {
+      try {
+        thread.join(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(left)));
+      } catch (final InterruptedException e) {
+        interrupted = true;
+      }
+    }
+    return interrupted;
   }
 
   private static long stat(final LSMVectorIndex index, final String name) {
@@ -615,9 +640,9 @@ class VectorDeltaSegmentCompactionTest {
   }
 
   /** The segment graph and id files in the database directory, staged ones included; the segment list is not one. */
-  private static List<String> segmentFiles() {
+  private List<String> segmentFiles() {
     final List<String> found = new ArrayList<>();
-    final File[] files = new File(DB_PATH).listFiles();
+    final File[] files = new File(dbPath).listFiles();
     if (files != null)
       for (final File file : files) {
         final String name = file.getName();

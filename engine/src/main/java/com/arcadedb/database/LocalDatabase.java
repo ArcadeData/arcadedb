@@ -364,7 +364,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    */
   private final      Map<String, Object>                       wrappers                  = new ConcurrentHashMap<>();
   private            File                                      lockFile;
-  // Whether this open found database.lck (the database was not closed cleanly) and so replayed the WAL, for the whole session
+  // Whether this open detected the unclean-shutdown marker (database.lck present) and so required recovery, for the whole session. Set
+  // when the marker is found, before the WAL replay runs: it says recovery was needed, not that it completed
   private volatile   boolean                                   openedAfterUncleanShutdown;
   private            RandomAccessFile                          lockFileIO;
   private            FileChannel                               lockFileIOChannel;
@@ -5054,7 +5055,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   /**
-   * Whether this open of the database found it not closed cleanly ({@code database.lck} present, so the WAL was replayed). Kept for
+   * Whether this open of the database detected the unclean-shutdown marker ({@code database.lck} present) and so required recovery.
+   * Set when the marker is found, before the WAL replay starts: it says recovery was needed, not that it completed. Kept for
    * the whole session: a component that trusts what a clean close forced to the disk, and verifies it only after a crash, asks this
    * also when it loads lazily, after the open.
    */

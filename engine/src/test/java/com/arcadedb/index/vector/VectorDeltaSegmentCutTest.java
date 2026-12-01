@@ -29,6 +29,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.StallAwareStopwatch;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
@@ -456,6 +457,7 @@ class VectorDeltaSegmentCutTest {
     index.setBuildPoolForTest(broken);
     try {
       final AtomicReference<Set<RID>> written = new AtomicReference<>();
+      final float[] first = vector(seed);
       assertThat(catchThrowable(() -> written.set(insert(500)))).as("the commits that asked for the cut").isNull();
       assertThat(written.get()).as("records committed").hasSize(500);
       assertThat(threadsAsked.get()).as("worker starts tried").isGreaterThanOrEqualTo(1);
@@ -463,6 +465,12 @@ class VectorDeltaSegmentCutTest {
       assertThat(broken.remembers(index)).as("the pool remembers the index for a later turn").isTrue();
       assertThat(index.getDeltaSizeForTest()).as("buffer, nothing cut").isEqualTo(500);
       assertThat(index.countEntries()).as("live vectors").isEqualTo(500L);
+      // Searchable, not only counted: the nearest record to the first vector written is the record holding it
+      final List<Pair<RID, Float>> found = index.findNeighborsFromVector(first, 1, 100);
+      assertThat(found).as("search after the failed submission").hasSize(1);
+      final RID nearest = found.getFirst().getFirst();
+      assertThat(written.get()).as("committed records").contains(nearest);
+      assertThat((float[]) nearest.asDocument().get("embedding")).as("vector of the nearest record").containsExactly(first);
     } finally {
       index.setBuildPoolForTest(LSMVectorIndexSegments.BUILD_POOL);
       broken.shutdown();
@@ -866,7 +874,8 @@ class VectorDeltaSegmentCutTest {
     // refusals on it
     final LSMVectorIndexSegments.BuildPool pool = new LSMVectorIndexSegments.BuildPool(1);
     busy.setBuildPoolForTest(pool);
-    // The pool is shut in the outermost finally, whatever fails before: an assertion, the settle wait or the bounded in-flight wait
+    // The pool is shut in the outermost finally, whatever fails before (an assertion, the settle wait), after the bounded in-flight
+    // wait that finally runs first, and even when that wait fails
     try {
       for (final LSMVectorIndex index : refused)
         index.setBuildPoolForTest(pool);
@@ -899,13 +908,15 @@ class VectorDeltaSegmentCutTest {
         release.countDown();
         busy.setBeforeSegmentPublishForTest(null);
       }
-      try {
-        awaitCutsSettled(busy, 100);
-      } finally {
-        awaitNoCutInFlight(busy);
-      }
+      awaitCutsSettled(busy, 100);
     } finally {
-      pool.shutdown();
+      // The released cut is waited for in the same scope that shuts the pool, so a failed assertion above, which skips the settle
+      // wait, does not leave it publishing or cleaning up into the teardown. The pool is shut even when that bounded wait fails
+      try {
+        awaitNoCutInFlight(busy);
+      } finally {
+        pool.shutdown();
+      }
     }
   }
 

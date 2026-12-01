@@ -476,6 +476,37 @@ class LSMVectorIndexSegmentsTest {
   }
 
   /**
+   * A vector the caller's scorer cannot score (a BINARY row whose one-bit code cannot be read) is offered neither by the walk nor by
+   * the scan of what the walk left, as the buffer's scan and the main graph's candidates skip it: the walk must not hand it over with a
+   * score the vector does not have. The walk runs dry, so it reaches every node, the unscorable one included.
+   */
+  @Test
+  void aVectorTheScorerCannotScoreIsNeverOffered() throws Exception {
+    final Random rng = new Random(7);
+    final VectorFloat<?> query = randomVector(rng);
+    final List<VectorFloat<?>> vectors = new ArrayList<>();
+    for (int i = 0; i < 100; i++)
+      vectors.add(randomVector(rng));
+    final LSMVectorIndexSegments segments = new LSMVectorIndexSegments();
+    segments.publish(new LSMVectorIndexSegments.Segment[] { segment(1, 0, vectors) });
+    final int unscorable = 42;
+
+    final Map<Integer, Float> offered = new HashMap<>();
+    final LSMVectorIndexSegments.SegmentWalk walk = segments.openWalk(segments.snapshot(), query, SIMILARITY, id -> true, id -> false,
+        null, LSMVectorIndexSegmentsTest::ridOf, id -> id == unscorable ? Float.NaN : SIMILARITY.compare(query, byId.get(id)), null);
+    try {
+      walk.first(4, 4, (id, rid, score) -> offered.put(id, score));
+      walk.deepenTo(-Float.MAX_VALUE, 4, (id, rid, score) -> offered.put(id, score));
+      walk.drainRest((id, rid, score) -> offered.put(id, score));
+    } finally {
+      walk.close(true);
+    }
+    assertThat(offered).as("rows offered").doesNotContainKey(unscorable).hasSize(vectors.size() - 1);
+    for (final Map.Entry<Integer, Float> hit : offered.entrySet())
+      assertThat(hit.getValue()).as("score of %d", hit.getKey()).isEqualTo(SIMILARITY.compare(query, byId.get(hit.getKey())));
+  }
+
+  /**
    * The executor of the build pool fails to start a worker for a reason other than a rejection (no native thread left): the
    * submission fails to the submitter and the admission it took is given back, so the pool does not lose its thread for good.
    */

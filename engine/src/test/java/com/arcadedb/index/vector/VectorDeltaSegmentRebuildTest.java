@@ -40,10 +40,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -74,7 +76,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @Tag("vector")
 class VectorDeltaSegmentRebuildTest {
-  private static final String            DB_PATH    = "target/test-databases/VectorDeltaSegmentRebuildTest";
+  // Each test invocation gets a directory of its own under it, so a writer a test leaves running keeps its fixture: no later setUp()
+  // deletes it
+  private static final String            DB_BASE_PATH = "target/test-databases/VectorDeltaSegmentRebuildTest";
+  private static final AtomicInteger     INVOCATIONS  = new AtomicInteger();
   private static final int               DIMENSIONS = 16;
   private static final int               BASE       = 200;
   private static final int               BATCH      = 50;
@@ -88,14 +93,16 @@ class VectorDeltaSegmentRebuildTest {
   private final AtomicBoolean     cancelWriters = new AtomicBoolean();
   // A writer still running after its cancellation: the teardown leaves the database to it rather than drop it from under it
   private volatile Thread         strandedWriter;
+  private       String            dbPath;
   private       DatabaseFactory   factory;
   private       Database          database;
   private       int               seed;
 
   @BeforeEach
-  void setUp() {
-    FileUtils.deleteRecursively(new File(DB_PATH));
-    factory = new DatabaseFactory(DB_PATH);
+  void setUp(final TestInfo testInfo) {
+    dbPath = DB_BASE_PATH + "/" + testInfo.getTestMethod().map(Method::getName).orElse("test") + "-" + INVOCATIONS.incrementAndGet();
+    FileUtils.deleteRecursively(new File(dbPath));
+    factory = new DatabaseFactory(dbPath);
     database = factory.create();
     // No full rebuild may run behind the test's back: each one is started by the test
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, 0);
@@ -111,14 +118,14 @@ class VectorDeltaSegmentRebuildTest {
     if (stranded != null && stranded.isAlive()) {
       // Not dropped under a live transaction. Failed loudly, with where the writer is stuck, rather than skipped: the next test of the
       // class would start on the same path next to it, and a quiet skip turns one red test into several confusing ones
-      final AssertionError error = new AssertionError("writer " + stranded.getName()
-          + " still running after its cancellation: database left in place at " + DB_PATH);
+      final AssertionError error = new AssertionError("thread " + stranded.getName()
+          + " still running after its cleanup wait: database left in place at " + dbPath);
       error.setStackTrace(stranded.getStackTrace());
       throw error;
     }
     if (database != null && database.isOpen())
       database.drop();
-    FileUtils.deleteRecursively(new File(DB_PATH));
+    FileUtils.deleteRecursively(new File(dbPath));
   }
 
   @Test
@@ -357,7 +364,7 @@ class VectorDeltaSegmentRebuildTest {
       if (pagesRead.getCount() > 0)
         abort.set(true);
       pagesRead.countDown();
-      committer.join(TimeUnit.MINUTES.toMillis(1));
+      endTransactionOwner(committer);
     }
     assertThat(committer.isAlive()).isFalse();
     assertThat(failure.get()).isNull();
@@ -445,7 +452,7 @@ class VectorDeltaSegmentRebuildTest {
       if (pagesRead.getCount() > 0)
         abort.set(true);
       pagesRead.countDown();
-      committer.join(TimeUnit.MINUTES.toMillis(1));
+      endTransactionOwner(committer);
     }
     assertThat(committer.isAlive()).as("the committer ended").isFalse();
     assertThat(failure.get()).as("the committer").isNull();
@@ -515,7 +522,7 @@ class VectorDeltaSegmentRebuildTest {
       if (pagesRead.getCount() > 0)
         abort.set(true);
       pagesRead.countDown();
-      committer.join(TimeUnit.MINUTES.toMillis(1));
+      endTransactionOwner(committer);
     }
     assertThat(committer.isAlive()).as("the committer ended").isFalse();
     assertThat(failure.get()).as("the committer").isNull();
@@ -542,9 +549,18 @@ class VectorDeltaSegmentRebuildTest {
     index.setForcedUnbuildableVectorIdsForTest(new int[] { stuck });
     try {
       database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_INACTIVITY_REBUILD_TIMEOUT_MS, 100);
-      index.buildVectorGraphNow();
-      assertThat(stat(index, "mutationsSinceRebuild")).as("charge of the vector the first build missed").isEqualTo(1L);
-      final long afterFirst = stat(index, "graphRebuildCount");
+      // Background maintenance held off across the build and the baseline reads: the timer the publish arms keeps re-arming instead of
+      // rebuilding, so no inactivity rebuild can move the charge or the rebuild count before they are read, however long this thread
+      // stalls. Lifting the suspension lets the armed timer (or, had it just stood down, the resume itself) start the rebuild
+      index.suspendBackgroundMaintenance();
+      final long afterFirst;
+      try {
+        index.buildVectorGraphNow();
+        assertThat(stat(index, "mutationsSinceRebuild")).as("charge of the vector the first build missed").isEqualTo(1L);
+        afterFirst = stat(index, "graphRebuildCount");
+      } finally {
+        index.resumeBackgroundMaintenance();
+      }
 
       // The one inactivity rebuild the charge asks for
       Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(20)).until(() -> stat(index, "graphRebuildCount") > afterFirst);
@@ -731,7 +747,7 @@ class VectorDeltaSegmentRebuildTest {
       index.setBeforeSegmentMergePublishForTest(null);
       database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 0);
       abort.countDown();
-      remover.join(TimeUnit.MINUTES.toMillis(1));
+      endTransactionOwner(remover);
     }
     assertThat(removerOutlivedTheHook.get()).as("the remover was still running as the merge was about to publish").isFalse();
     assertThat(remover.isAlive()).as("the remover ended").isFalse();
@@ -1035,7 +1051,7 @@ class VectorDeltaSegmentRebuildTest {
    *
    * @return the segments left
    */
-  private static int assertOnlySegmentsHoldingAnOrphanStay(final LSMVectorIndex index) {
+  private int assertOnlySegmentsHoldingAnOrphanStay(final LSMVectorIndex index) {
     final int left = index.getSegmentCountForTest();
     assertThat((long) left).as("segments left by the rebuild").isLessThanOrEqualTo(stat(index, "unreachableGraphNodes"));
     assertThat(segmentFiles()).as("segment files left by the rebuild").hasSize(2 * left);
@@ -1134,23 +1150,53 @@ class VectorDeltaSegmentRebuildTest {
     final Thread writer = writerRef.get();
     if (writer == null)
       return;
+    boolean interrupted = false;
     try {
       writer.join(TimeUnit.MINUTES.toMillis(2));
     } catch (final InterruptedException e) {
-      Thread.currentThread().interrupt();
+      // Recorded and restored after the cleanup wait: restored now, it would make that wait throw at once
+      interrupted = true;
     }
     if (writer.isAlive()) {
       cancelWriters.set(true);
-      try {
-        writer.join(TimeUnit.MINUTES.toMillis(1));
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
+      interrupted |= awaitEnd(writer, TimeUnit.MINUTES.toNanos(1));
       if (writer.isAlive())
         strandedWriter = writer;
     }
+    if (interrupted)
+      Thread.currentThread().interrupt();
     assertThat(writer.isAlive()).as("the writer the hook started ended").isFalse();
     assertThat(cancelWriters.get()).as("the writer the hook started was cancelled").isFalse();
+  }
+
+  /**
+   * Joins, bounded and through interrupts, a thread the test released that still owns a transaction of the database (a commit between
+   * its phases, a rollback): one still running after the cleanup limit is left the database, which the teardown then does not drop. An
+   * interrupt is restored only after the wait.
+   */
+  private void endTransactionOwner(final Thread owner) {
+    final boolean interrupted = awaitEnd(owner, TimeUnit.MINUTES.toNanos(1));
+    if (owner.isAlive())
+      strandedWriter = owner;
+    if (interrupted)
+      Thread.currentThread().interrupt();
+  }
+
+  /**
+   * Waits up to {@code timeoutNanos} for {@code thread} to end, through interrupts: an interrupt is recorded, not obeyed, so the cleanup
+   * wait is not cut short. Returns whether one came, for the caller to restore once it is done waiting.
+   */
+  private static boolean awaitEnd(final Thread thread, final long timeoutNanos) {
+    final long deadline = System.nanoTime() + timeoutNanos;
+    boolean interrupted = false;
+    for (long left = timeoutNanos; thread.isAlive() && left > 0; left = deadline - System.nanoTime()) {
+      try {
+        thread.join(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(left)));
+      } catch (final InterruptedException e) {
+        interrupted = true;
+      }
+    }
+    return interrupted;
   }
 
   private static long stat(final LSMVectorIndex index, final String name) {
@@ -1182,23 +1228,23 @@ class VectorDeltaSegmentRebuildTest {
   }
 
   /** The segment list of the index in the database directory. */
-  private static LSMVectorIndexSegmentList.Content segmentList() {
+  private LSMVectorIndexSegmentList.Content segmentList() {
     final String base = segmentListBase();
     return base == null ? null : new LSMVectorIndexSegmentList(base).read();
   }
 
   /** The base the segment files of the index are named from, read off its segment list file. */
-  private static String segmentListBase() {
-    final File[] files = new File(DB_PATH).listFiles((dir, name) -> name.endsWith("." + LSMVectorIndexSegmentList.FILE_EXT));
+  private String segmentListBase() {
+    final File[] files = new File(dbPath).listFiles((dir, name) -> name.endsWith("." + LSMVectorIndexSegmentList.FILE_EXT));
     if (files == null || files.length == 0)
       return null;
     final String path = files[0].getAbsolutePath();
     return path.substring(0, path.length() - LSMVectorIndexSegmentList.FILE_EXT.length() - 1);
   }
 
-  private static List<String> segmentFiles() {
+  private List<String> segmentFiles() {
     final List<String> found = new ArrayList<>();
-    final File[] files = new File(DB_PATH).listFiles();
+    final File[] files = new File(dbPath).listFiles();
     if (files != null)
       for (final File file : files) {
         final String name = file.getName();
