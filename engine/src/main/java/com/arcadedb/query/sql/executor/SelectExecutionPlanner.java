@@ -3503,7 +3503,8 @@ public class SelectExecutionPlanner {
         return filterClusters;  // Strategy returned an out-of-range index; abort defensively.
       }
       derivedBuckets.add(typeBuckets.get(bucketIndex).getName());
-      addSubTypeBuckets(docType, partitionProps, keyValues, derivedBuckets);
+      if (!docType.getSubTypes().isEmpty())
+        addSubTypeBuckets(docType, partitionProps, keyValues, derivedBuckets, new HashSet<>());
       prunedOnParameter |= parameterInBlock;
     }
 
@@ -3568,11 +3569,16 @@ public class SelectExecutionPlanner {
    * of a sub type sit in the sub type's own buckets, placed by the sub type's own strategy and bucket count. Pruning to the type's
    * bucket alone made {@code SELECT FROM Parent WHERE key = 'a'} miss every record of a sub type. Each sub type, at any depth,
    * contributes the bucket its own strategy derives for the key, or all of its buckets when it cannot prune (the same rule
-   * {@code TypeIndex#getIndexesByKeys} applies to the index sub-indexes).
+   * {@code TypeIndex#getIndexesByKeys} applies to the index sub-indexes). A sub type whose partition mapping is stale, or that has
+   * no bucket, answers -1 there, so all of its buckets are read, as the type itself is when its own mapping is stale.
+   * {@code visited} keeps a sub type reached by two paths of a multiple inheritance from being derived twice.
    */
   private static void addSubTypeBuckets(final DocumentType docType, final List<String> partitionProps, final Object[] keyValues,
-      final Set<String> derivedBuckets) {
+      final Set<String> derivedBuckets, final Set<DocumentType> visited) {
     for (final DocumentType subType : docType.getSubTypes()) {
+      if (!visited.add(subType))
+        continue;
+      // FQN on purpose: the file's Bucket import is the SQL parser AST node, see derivePartitionPrunedClusters
       final List<com.arcadedb.engine.Bucket> subBuckets = subType.getBuckets(false);
       final int subBucketIndex = subType.getBucketIndexByKeys(partitionProps, keyValues, false);
       if (subBucketIndex > -1 && subBucketIndex < subBuckets.size())
@@ -3580,7 +3586,7 @@ public class SelectExecutionPlanner {
       else
         for (final com.arcadedb.engine.Bucket subBucket : subBuckets)
           derivedBuckets.add(subBucket.getName());
-      addSubTypeBuckets(subType, partitionProps, keyValues, derivedBuckets);
+      addSubTypeBuckets(subType, partitionProps, keyValues, derivedBuckets, visited);
     }
   }
 
