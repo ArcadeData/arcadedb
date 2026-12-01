@@ -248,40 +248,17 @@ final class AggregationValidator {
       }
   }
 
+  /**
+   * An aggregate in a {@code WHERE} is an error wherever in an operand it sits: under a function call or an arithmetic expression,
+   * but also in a list literal or index, a slice, a {@code CASE}, a map, a comprehension, as an element of the right-hand list of
+   * {@code IN} (issues #10559, #14319). {@link Expression#containsAggregation} looks through all of them; a subquery expression
+   * keeps the aggregates of its own body.
+   */
   private static void checkAggregationInBooleanExpression(final BooleanExpression boolExpr) {
-    if (boolExpr == null)
-      return;
-
-    if (boolExpr instanceof LogicalExpression) {
-      final LogicalExpression logExpr = (LogicalExpression) boolExpr;
-      checkAggregationInBooleanExpression(logExpr.getLeft());
-      if (logExpr.getRight() != null)
-        checkAggregationInBooleanExpression(logExpr.getRight());
-    } else if (boolExpr instanceof ComparisonExpression) {
-      final ComparisonExpression comp = (ComparisonExpression) boolExpr;
-      checkAggregationInExpression(comp.getLeft());
-      checkAggregationInExpression(comp.getRight());
-    } else if (boolExpr instanceof InExpression) {
-      final InExpression inExpr = (InExpression) boolExpr;
-      checkAggregationInExpression(inExpr.getExpression());
-      for (final Expression elem : inExpr.getList())
-        checkAggregationInExpression(elem);
-    } else if (boolExpr instanceof IsNullExpression isNull) {
-      // count(x) IS NOT NULL is as much an aggregate in a WHERE as count(x) > 0 (issue #10559)
-      checkAggregationInExpression(isNull.getExpression());
-    } else if (boolExpr instanceof RegexExpression regex) {
-      checkAggregationInExpression(regex.getExpression());
-      checkAggregationInExpression(regex.getPattern());
-    } else if (boolExpr instanceof StringMatchExpression match) {
-      checkAggregationInExpression(match.getExpression());
-      checkAggregationInExpression(match.getPattern());
-    } else if (boolExpr instanceof IsNormalizedExpression normalized) {
-      checkAggregationInExpression(normalized.getValueExpression());
-    } else if (boolExpr instanceof IsTypedExpression typed) {
-      checkAggregationInExpression(typed.getValueExpression());
-    } else if (boolExpr instanceof BooleanCoercionExpression coercion) {
-      checkAggregationInExpression(coercion.getExpression());
-    }
+    BooleanWrapperExpression.forEachOperand(boolExpr, operand -> {
+      if (operand.containsAggregation())
+        throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in WHERE");
+    });
   }
 
   private static void checkAggregationInOrderBy(final Expression expr) {
@@ -596,21 +573,6 @@ final class AggregationValidator {
     } else if (expr instanceof FunctionCallExpression) {
       for (final Expression arg : ((FunctionCallExpression) expr).getArguments())
         collectVariableNamesFromExpression(arg, vars);
-    }
-  }
-
-  private static void checkAggregationInExpression(final Expression expr) {
-    if (expr == null)
-      return;
-
-    if (expr instanceof FunctionCallExpression) {
-      if (((FunctionCallExpression) expr).isAggregation())
-        throw new CommandParsingException("InvalidAggregation: Aggregation functions are not allowed in WHERE");
-      for (final Expression arg : ((FunctionCallExpression) expr).getArguments())
-        checkAggregationInExpression(arg);
-    } else if (expr instanceof ArithmeticExpression) {
-      checkAggregationInExpression(((ArithmeticExpression) expr).getLeft());
-      checkAggregationInExpression(((ArithmeticExpression) expr).getRight());
     }
   }
 }
