@@ -203,8 +203,10 @@ public class LoadCSVStep extends AbstractExecutionStep {
 
             if (loadCSVClause.isWithHeaders()) {
               String headerLine = readRecord();
-              while (headerLine != null && headerLine.isEmpty())
+              while (headerLine != null && headerLine.isEmpty()) {
+                guard.check();
                 headerLine = readRecord();
+              }
               if (headerLine != null) {
                 currentLineNumber++;
                 final List<String> headerFields = parseCSVLine(headerLine, loadCSVClause.getFieldTerminator());
@@ -503,7 +505,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
     while (i <= len) {
       if (i == len) {
         // Trailing delimiter: the empty field after it, which is null like any unquoted empty field
-        if (fields.isEmpty() || (i > 0 && line.substring(i - delimLen, i).equals(delimiter)))
+        if (fields.isEmpty() || (i >= delimLen && line.startsWith(delimiter, i - delimLen)))
           fields.add(null);
         break;
       }

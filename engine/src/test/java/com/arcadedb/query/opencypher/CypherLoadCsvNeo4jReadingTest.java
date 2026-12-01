@@ -107,6 +107,14 @@ class CypherLoadCsvNeo4jReadingTest extends TestHelper {
         .hasMessageContaining("not closed");
   }
 
+  @Test
+  void aQuotedEmptyRecordShorterThanALongTerminatorIsOneEmptyString() throws IOException {
+    final String url = writeBom("short.csv", "\"\"\n\"\"|||x\n");
+
+    assertThat(read("LOAD CSV FROM '" + url + "' AS row FIELDTERMINATOR '|||' RETURN row")).containsExactly(//
+        List.of(""), List.of("", "x"));
+  }
+
   /** The {@code row} column of every result of {@code query}. */
   private List<Object> read(final String query) {
     final List<Object> rows = new ArrayList<>();
