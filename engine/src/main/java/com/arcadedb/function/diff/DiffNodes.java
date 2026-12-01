@@ -86,10 +86,11 @@ public class DiffNodes implements StatelessFunction {
   /** A stored INTEGER reads back as an Integer, where a Cypher integer is a Long: the values are compared and answered as the latter. */
   private static Map<String, Object> widened(final Map<String, Object> properties) {
     final Map<String, Object> widened = new HashMap<>();
-    for (final Map.Entry<String, Object> entry : properties.entrySet())
-      widened.put(entry.getKey(), entry.getValue() instanceof Integer || entry.getValue() instanceof Short || entry.getValue() instanceof Byte ?
-          ((Number) entry.getValue()).longValue() :
-          entry.getValue());
+    for (final Map.Entry<String, Object> entry : properties.entrySet()) {
+      final Object value = entry.getValue();
+      widened.put(entry.getKey(), value instanceof Integer integer ? (Object) (long) integer : value instanceof Short small ? (Object) (long) small :
+          value instanceof Byte tiny ? (Object) (long) tiny : value);
+    }
     return widened;
   }
 
