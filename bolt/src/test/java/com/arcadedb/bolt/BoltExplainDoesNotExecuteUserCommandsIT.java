@@ -53,19 +53,24 @@ public class BoltExplainDoesNotExecuteUserCommandsIT extends BaseBoltServerTest 
 
   @Test
   void anExplainOfAUserOrSchemaCommandAnswersAPlanAndChangesNothing() {
-    try (Driver driver = GraphDatabase.driver(getServerBoltUrl(), AuthTokens.basic("root", DEFAULT_PASSWORD_FOR_TESTS),
-        Config.builder().withoutEncryption().build()); Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
+    try (final Driver driver = GraphDatabase.driver(getServerBoltUrl(), AuthTokens.basic("root", DEFAULT_PASSWORD_FOR_TESTS),
+        Config.builder().withoutEncryption().build()); final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
       session.run("CREATE USER alice SET PASSWORD 'alice-pw-1234' CHANGE NOT REQUIRED").consume();
-      session.run("CREATE INDEX keep_ix FOR (n:Keep) ON (n.a)").consume();
+      try {
+        session.run("CREATE INDEX keep_ix FOR (n:Keep) ON (n.a)").consume();
 
-      for (final String statement : new String[] { "EXPLAIN CREATE USER bob SET PASSWORD 'bob-pw-12345' CHANGE NOT REQUIRED", "EXPLAIN DROP USER alice",
-          "EXPLAIN CREATE OR REPLACE USER alice SET PASSWORD 'other-pw-1234' CHANGE NOT REQUIRED", "EXPLAIN CREATE INDEX new_ix FOR (n:Fresh) ON (n.a)",
-          "EXPLAIN DROP INDEX keep_ix" })
-        assertThat(session.run(statement).consume().hasPlan()).as(statement).isTrue();
+        for (final String statement : new String[] { "EXPLAIN CREATE USER bob SET PASSWORD 'bob-pw-12345' CHANGE NOT REQUIRED", "EXPLAIN DROP USER alice",
+            "EXPLAIN CREATE OR REPLACE USER alice SET PASSWORD 'other-pw-1234' CHANGE NOT REQUIRED", "EXPLAIN CREATE INDEX new_ix FOR (n:Fresh) ON (n.a)",
+            "EXPLAIN DROP INDEX keep_ix" })
+          assertThat(session.run(statement).consume().hasPlan()).as(statement).isTrue();
 
-      assertThat(names(session, "SHOW USERS YIELD user RETURN user AS n")).contains("alice").doesNotContain("bob");
-      assertThat(names(session, "SHOW INDEXES YIELD name RETURN name AS n")).contains("keep_ix").doesNotContain("new_ix");
-      session.run("DROP USER alice IF EXISTS").consume();
+        assertThat(names(session, "SHOW USERS YIELD user RETURN user AS n")).contains("alice").doesNotContain("bob");
+        assertThat(names(session, "SHOW INDEXES YIELD name RETURN name AS n")).contains("keep_ix").doesNotContain("new_ix");
+      } finally {
+        // The users outlive the database of the test: dropped whatever the assertions above answered
+        session.run("DROP USER alice IF EXISTS").consume();
+        session.run("DROP USER bob IF EXISTS").consume();
+      }
     }
   }
 
