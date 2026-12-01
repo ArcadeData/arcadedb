@@ -37,6 +37,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * without the JVM-wide stalls a full-suite run can add.
  */
 class CypherNestedCaseParseTimeIssue14148Test extends TestHelper {
+  /** More one-level siblings than the guard's depth plus the pre-check's slack, so a level that is not closed adds up to a refusal. */
+  private static final int    SIBLINGS              = 300;
   private static final String LINEAR_FROM_QUADRATIC = "a linear parse of the nesting from the quadratic full-LL prediction";
 
   @Test
@@ -102,6 +104,19 @@ class CypherNestedCaseParseTimeIssue14148Test extends TestHelper {
   }
 
   /**
+   * A nesting beyond the guard's limit plus the slack is refused by the linear pre-check, before either parse stage: its message names
+   * the CASE expressions it counts, the guard's does not. The statement holds no '{': the pre-check used to read only what the
+   * deprecated-syntax check had lexed, which is nothing for such a statement, so it was skipped.
+   */
+  @Test
+  void aNestingWithoutABraceIsRefusedByThePreCheck() {
+    assertThatThrownBy(() -> database.command("opencypher", "RETURN " + nestedCase(400, "1") + " AS v").close())
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("subqueries and CASE expressions");
+    assertThatThrownBy(() -> database.command("opencypher", "RETURN " + "(".repeat(400) + "1" + ")".repeat(400) + " AS v").close())
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("subqueries and CASE expressions");
+  }
+
+  /**
    * {@code case} is a name as well as a keyword: a property key, a map key or a parameter. The pre-check counts only
    * the keyword, so a statement that names it more times than the depth limit is not refused as nested.
    */
@@ -130,6 +145,35 @@ class CypherNestedCaseParseTimeIssue14148Test extends TestHelper {
       params.append(i == 0 ? "" : ", ").append("$case");
     try (final ResultSet rs = database.command("opencypher", params + "] | t + x) AS v", "case", 1)) {
       assertThat(rs.next().<Long>getProperty("v")).isEqualTo((long) count);
+    }
+  }
+
+  /**
+   * An {@code END} after a property named {@code as} closes its {@code CASE}: that {@code AS} is a name, not the alias keyword. Were the
+   * {@code END} skipped, sibling expressions that are each one level deep would add up to a refused nesting.
+   */
+  @Test
+  void aCaseEndAfterAPropertyNamedAsClosesItsLevel() {
+    final StringBuilder query = new StringBuilder("WITH {as: 1} AS m RETURN reduce(t = 0, x IN [");
+    for (int i = 0; i < SIBLINGS; i++)
+      query.append(i == 0 ? "" : ", ").append("CASE WHEN true THEN m.as END");
+    try (final ResultSet rs = database.command("opencypher", query + "] | t + x) AS v")) {
+      assertThat(rs.next().<Long>getProperty("v")).isEqualTo((long) SIBLINGS);
+    }
+  }
+
+  /**
+   * An {@code END} before a label predicate ({@code CASE ... END:Label}) closes its {@code CASE}: the colon does not make it a map key.
+   * The statement holds no '{', so this also shows the pre-check reads the whole token stream, which it did not before.
+   */
+  @Test
+  void aCaseEndBeforeALabelPredicateClosesItsLevel() {
+    database.command("opencypher", "CREATE (:Label)").close();
+    final StringBuilder query = new StringBuilder("MATCH (n:Label) RETURN size([x IN [");
+    for (int i = 0; i < SIBLINGS; i++)
+      query.append(i == 0 ? "" : ", ").append("CASE WHEN true THEN n END:Label");
+    try (final ResultSet rs = database.command("opencypher", query + "] WHERE x]) AS v")) {
+      assertThat(rs.next().<Long>getProperty("v")).isEqualTo((long) SIBLINGS);
     }
   }
 
