@@ -94,6 +94,28 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
   }
 
   @Test
+  void aKeyOfANonUniqueIndexIsNeverRefused() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("EukPlain").createProperty("k", Type.STRING);
+      database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "EukPlain", "k");
+      database.newVertex("EukPlain").set("k", "a").save();
+    });
+    database.begin();
+    try {
+      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+      tx.armEarlyUniqueCheck();
+      database.newVertex("EukPlain").set("k", "a").save();
+      database.newVertex("EukPlain").set("k", "a").save();
+      tx.checkClaimedUniqueKeys();
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(database.countType("EukPlain", false)).isEqualTo(3L);
+  }
+
+  @Test
   void aTransactionThatIsNotArmedIsRefusedAtCommit() {
     database.begin();
     final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
