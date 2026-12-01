@@ -45,6 +45,7 @@ import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.schema.Property;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.serializer.json.NonFiniteNumbers;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RWLockContext;
 
@@ -924,6 +925,10 @@ public class RemoteHttpComponent extends RWLockContext {
    * {@code WHERE fecha = ?} never matched the epoch milliseconds the plain JSON form carried (issue #10908)</li>
    * <li>{@link RID}, and a record that has an identity: {@code {"$rid": "#12:0"}}, a link rather than its text</li>
    * <li>{@link BigDecimal}: {@code {"$decimal": "0.10"}}, rather than a JSON number the server parses as a double</li>
+   * <li>a non-finite {@link Double} or {@link Float} ({@code NaN}, the infinities): {@code {"$double": "NaN"}} or
+   * {@code {"$float": "PosInfinity"}}, with the {@link NonFiniteNumbers} spelling the server writes them with. JSON has no
+   * number for them, and the writer sent {@code null}: the parameter was bound as null, and the value stored was null, with no
+   * error</li>
    * <li>{@code byte[]}: {@code {"$bytes": "<base64>"}}, rather than a list of integers</li>
    * <li>{@link Date}: {@code {"$datetime": <epoch millis>}}; {@link LocalDateTime}, {@link Instant} and {@link ZonedDateTime}:
    * {@code $localDateTime}, {@code $instant} and {@code $zonedDateTime} with their ISO-8601 text, nanoseconds and zone kept,
@@ -951,6 +956,10 @@ public class RemoteHttpComponent extends RWLockContext {
   }
 
   static Object encodeParameter(final Object value) {
+    if (value instanceof Double d && !Double.isFinite(d))
+      return Map.of("$double", NonFiniteNumbers.encode(d));
+    if (value instanceof Float f && !Float.isFinite(f))
+      return Map.of("$float", NonFiniteNumbers.encode(f));
     if (value == null || value instanceof String || value instanceof Number && !(value instanceof BigDecimal) || value instanceof Boolean)
       return value;
     if (value instanceof LocalDate date)
