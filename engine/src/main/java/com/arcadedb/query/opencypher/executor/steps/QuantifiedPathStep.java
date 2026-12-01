@@ -257,7 +257,7 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
     final Object targetValue = input.getProperty(targetVariable);
     // A target an earlier clause bound to null (an OPTIONAL MATCH that found nothing, #12728) or to a value that is not a node (a
     // link or a string a WITH projected, #13534) is bound, and no vertex can be reached as it
-    if (targetValue == null ? input.hasProperty(targetVariable) : !(targetValue instanceof Vertex))
+    if (BoundNodeCheckStep.isUnmatchableNodeBinding(input, targetVariable, targetValue))
       return null;
     final Vertex boundTarget = targetValue instanceof Vertex vertex ? vertex : null;
 

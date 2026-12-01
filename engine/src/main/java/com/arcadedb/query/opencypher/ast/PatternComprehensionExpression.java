@@ -29,6 +29,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
+import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
@@ -431,11 +432,9 @@ public class PatternComprehensionExpression implements Expression {
       if (bound instanceof Vertex boundVertex) {
         if (!boundVertex.getIdentity().equals(vertex.getIdentity()))
           return false;
-      } else if (bound != null)
-        // An end variable bound to a value that is not a node (a link, a string) matches no vertex (issue #13534)
-        return false;
-      else if (baseResult.hasProperty(endNodePattern.getVariable()))
-        // An end variable in scope but bound to null matches no vertex (issue #11685)
+      } else if (BoundNodeCheckStep.isUnmatchableNodeBinding(baseResult, endNodePattern.getVariable(), bound))
+        // An end variable in scope but bound to null (issue #11685) or to a value that is not a node, such as a link or a
+        // string (issue #13534), matches no vertex
         return false;
     }
     // Inline WHERE predicate, e.g. the WHERE x.v = 2 in [(a)-[:E]->(x:A WHERE x.v = 2) | x] (issue #5480).
@@ -641,8 +640,7 @@ public class PatternComprehensionExpression implements Expression {
     final String variable = nodePattern.getVariable();
     if (variable == null || variable.isEmpty())
       return false;
-    final Object value = result.getProperty(variable);
-    return value == null ? result.hasProperty(variable) : !(value instanceof Vertex);
+    return BoundNodeCheckStep.isUnmatchableNodeBinding(result, variable, result.getProperty(variable));
   }
 
   @Override

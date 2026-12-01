@@ -420,9 +420,7 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
    * reach for the row, as a bare {@code (m)} over the same binding matches nothing ({@link BoundNodeCheckStep}).
    */
   private boolean isUnmatchableBoundTarget(final Result row, final Object boundTargetValue) {
-    if (boundTargetValue == null)
-      return row.hasProperty(targetVariable);
-    return !(boundTargetValue instanceof Vertex);
+    return BoundNodeCheckStep.isUnmatchableNodeBinding(row, targetVariable, boundTargetValue);
   }
 
   /**

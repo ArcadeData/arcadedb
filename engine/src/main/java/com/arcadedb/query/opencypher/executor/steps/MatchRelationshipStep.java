@@ -833,10 +833,7 @@ public class MatchRelationshipStep extends AbstractExecutionStep {
   private boolean isUnmatchableBoundTarget(final Result lastResult) {
     if (boundVariableNames == null || !boundVariableNames.contains(targetVariable))
       return false;
-    final Object boundValue = lastResult.getProperty(targetVariable);
-    if (boundValue == null)
-      return lastResult.hasProperty(targetVariable);
-    return !(boundValue instanceof Vertex);
+    return BoundNodeCheckStep.isUnmatchableNodeBinding(lastResult, targetVariable, lastResult.getProperty(targetVariable));
   }
 
   /**

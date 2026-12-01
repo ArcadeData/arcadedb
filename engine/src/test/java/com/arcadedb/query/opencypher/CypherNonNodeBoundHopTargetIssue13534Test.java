@@ -52,7 +52,11 @@ class CypherNonNodeBoundHopTargetIssue13534Test {
 
   @BeforeEach
   void setup() {
-    database = new DatabaseFactory("./target/databases/cypher13534").create();
+    // a database an aborted run left behind would fail every test in setup
+    final DatabaseFactory factory = new DatabaseFactory("./target/databases/cypher13534");
+    if (factory.exists())
+      factory.open().drop();
+    database = factory.create();
     database.getSchema().createVertexType("person");
     database.getSchema().createEdgeType("knows");
     database.transaction(() -> {

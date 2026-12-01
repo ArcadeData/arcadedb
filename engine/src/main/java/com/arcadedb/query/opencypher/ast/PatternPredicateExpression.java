@@ -28,6 +28,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.traversal.GraphTraverser;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.opencypher.traversal.VariableLengthPathTraverser;
@@ -142,11 +143,9 @@ public class PatternPredicateExpression implements BooleanExpression {
   private boolean namesUnmatchableBoundVariable(final Result result) {
     if (result == null)
       return false;
-    for (final String variable : namedNodeVariables) {
-      final Object value = result.getProperty(variable);
-      if (value == null ? result.hasProperty(variable) : !(value instanceof Vertex))
+    for (final String variable : namedNodeVariables)
+      if (BoundNodeCheckStep.isUnmatchableNodeBinding(result, variable, result.getProperty(variable)))
         return true;
-    }
     for (final String variable : namedRelationshipVariables)
       if (result.getProperty(variable) == null && result.hasProperty(variable))
         return true;
