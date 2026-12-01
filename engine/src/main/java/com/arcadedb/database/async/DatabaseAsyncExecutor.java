@@ -112,9 +112,10 @@ public interface DatabaseAsyncExecutor {
   void command(String language, String query, AsyncResultsetCallback callback, Map<String, Object> args);
 
   /**
-   * Schedules the scan of the records contained in all the buckets defined by a type. This operation scans in sequence each bucket looking for documents, vertices and edges.
-   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan is terminated, otherwise it continues to
-   * the next record.
+   * Schedules the scan of the records contained in all the buckets defined by a type, looking for documents, vertices and edges. Each bucket is scanned by
+   * the async worker that owns it and the workers run concurrently, so the callback can be invoked from several threads at the same time.
+   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan of the whole type is terminated (a record
+   * another worker is delivering at that moment is still delivered), otherwise it continues to the next record.
    * <p>
    * If a bucket's own scan fails (I/O error, corruption - as opposed to a per-record error, which is instead routed
    * to {@code errorRecordCallback} in the overload below), every other bucket is still scanned to completion and the
@@ -129,9 +130,10 @@ public interface DatabaseAsyncExecutor {
   void scanType(String typeName, boolean polymorphic, DocumentCallback callback);
 
   /**
-   * Schedules the scan of the records contained in all the buckets defined by a type. This operation scans in sequence each bucket looking for documents, vertices and edges.
-   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan is terminated, otherwise it continues to
-   * the next record.
+   * Schedules the scan of the records contained in all the buckets defined by a type, looking for documents, vertices and edges. Each bucket is scanned by
+   * the async worker that owns it and the workers run concurrently, so the callback can be invoked from several threads at the same time.
+   * For each record found a call to #DocumentCallback.onRecord is invoked. If the callback returns false, the scan of the whole type is terminated (a record
+   * another worker is delivering at that moment is still delivered), otherwise it continues to the next record.
    * <p>
    * If a bucket's own scan fails (I/O error, corruption - as opposed to a per-record error, which is instead routed
    * to {@code errorRecordCallback}), every other bucket is still scanned to completion and the failure is then
