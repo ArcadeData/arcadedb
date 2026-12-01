@@ -114,6 +114,23 @@ class Issue14518NegativeRecordPositionTest extends TestHelper {
     assertThat(database.countType("D", false)).isEqualTo(10);
   }
 
+  /**
+   * The refusal is the one of a record that is not there, so a transaction that catches it goes on and commits what it wrote
+   * before.
+   */
+  @ParameterizedTest
+  @ValueSource(longs = { -1, -5, Long.MIN_VALUE })
+  void aRefusedPositionLeavesTheTransactionUsable(final long position) {
+    final RID rid = new RID(bucketId, position);
+    database.transaction(() -> {
+      database.newDocument("D").set("x", 100).save();
+      assertThatThrownBy(() -> database.lookupByRID(rid, true)).isInstanceOf(RecordNotFoundException.class);
+      assertThatThrownBy(() -> database.lookupByRID(rid, false).delete()).isInstanceOf(RecordNotFoundException.class);
+    });
+    assertThat(scanned()).isEqualTo(11);
+    assertThat(database.countType("D", false)).isEqualTo(11);
+  }
+
   private int scanned() {
     int n = 0;
     try (final ResultSet rs = database.query("sql", "SELECT x FROM D")) {
