@@ -373,7 +373,7 @@ public class CypherFunctionFactory {
    * Whether {@code lowercaseName} is one of APOC's aggregating {@code apoc.agg.*} functions, unless an application registered a
    * function of its own under the name (issue #12102).
    */
-  private static boolean isApocAggregate(final String lowercaseName) {
+  public static boolean isApocAggregate(final String lowercaseName) {
     return lowercaseName.startsWith(ApocAggregates.PREFIX) && ApocAggregates.isAggregate(lowercaseName)
         && CypherFunctionRegistry.isBuiltInOrUnregistered(lowercaseName);
   }
