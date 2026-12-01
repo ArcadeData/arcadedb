@@ -1908,6 +1908,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   public ResultSet command(final String language, final String query, final ContextConfiguration configuration,
       final Object... args) {
     refuseClientWhileDirectoryIsReplaced();
+    refuseDdlWhileASchemaChangeIsUnpublished(language, query);
     if (!isLeader()) {
       final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
       final QueryEngine.AnalyzedQuery analyzed = queryEngine.analyze(query);
@@ -2171,6 +2172,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   public ResultSet command(final String language, final String query, final ContextConfiguration configuration,
       final Map<String, Object> args) {
     refuseClientWhileDirectoryIsReplaced();
+    refuseDdlWhileASchemaChangeIsUnpublished(language, query);
     if (!isLeader()) {
       final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
       final QueryEngine.AnalyzedQuery analyzed = queryEngine.analyze(query);
@@ -2958,6 +2960,31 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return;
     final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
     applyReadConsistencyForReadOnlyCommand(queryEngine.analyze(query));
+  }
+
+  /**
+   * A leader whose schema change could not be published ({@link DivergenceCause#UNPUBLISHED_SCHEMA_CHANGE}) holds that change in its
+   * own schema until the resync it asked for replaces the copy. A DDL statement run meanwhile - typically the retry of the very
+   * statement that was refused - is judged against that schema: {@code CREATE ... IF NOT EXISTS} finds the unpublished object and
+   * {@code DROP ... IF EXISTS} misses one, they run no schema session, publish nothing and answer success, and the resync then
+   * removes what the client was told exists. The statement is refused instead, retryable, so the client's retry lands on the leader
+   * that follows. Reads and records writes are untouched, and so are the node's own calls ({@link ProtocolContext#INTERNAL}).
+   * A node that is not the leader forwards DDL and judges nothing locally.
+   * <p>
+   * The statement is analyzed only while the quarantine stands, so every other request pays one map read.
+   */
+  private void refuseDdlWhileASchemaChangeIsUnpublished(final String language, final String query) {
+    final RaftHAServer raft = raftHAServer;
+    if (raft == null)
+      return;
+    final ArcadeStateMachine stateMachine = raft.getStateMachine();
+    if (stateMachine == null || stateMachine.quarantineCause(getName()) != DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE || !isLeader()
+        || ProtocolContext.INTERNAL.equals(ProtocolContext.get()))
+      return;
+    if (proxied.getQueryEngineManager().getEngine(language, this).analyze(query).isDDL())
+      throw new NeedRetryException("Database '" + getName() + "' holds a schema change on this server that the cluster refused to "
+          + "publish, and it is being resynced from the leader: a schema statement run now would be judged against a schema the "
+          + "cluster does not hold. Retry shortly, the retry goes to the leader that follows");
   }
 
   /**
