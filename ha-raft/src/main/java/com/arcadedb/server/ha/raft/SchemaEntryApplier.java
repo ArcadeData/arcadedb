@@ -578,6 +578,9 @@ final class SchemaEntryApplier {
    * others. Skipping its file creation and applying its pages would write them into those files whenever their versions line up,
    * so such an entry takes the full apply, whose {@link ArcadeStateMachine#createNewFiles} refuses the id and sends the database
    * to the quarantine and the resync, before any of its pages or its document is applied.
+   * <p>
+   * Asked only for a copy with no creation boundary on record (issue #14578): with one, the state machine has already skipped the
+   * entries of an earlier incarnation, and a file id held under another name is this incarnation's own file, renamed since.
    */
   private static boolean createsAFileTheCopyHoldsUnderAnotherName(final DatabaseInternal db, final Map<Integer, String> filesToAdd) {
     if (filesToAdd == null)
