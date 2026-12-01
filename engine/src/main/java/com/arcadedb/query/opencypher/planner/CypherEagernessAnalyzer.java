@@ -1799,6 +1799,37 @@ public final class CypherEagernessAnalyzer {
     }
   }
 
+  /**
+   * Applies a {@code WITH} projection to the set of variables in scope after it.
+   * <p>
+   * An explicit projection list resets the scope to exactly what it names, which is what makes a variable the
+   * following clauses do not import unavailable. {@code WITH *} names nothing: it forwards the incoming scope
+   * unchanged, so the names stay bound (#6311). Treating its single {@code "*"} item as if it were a projected
+   * variable used to leave the scope holding the literal name {@code *} and nothing else, which is how a
+   * variable shared with a following MATCH stopped being recognised as already bound - and a shared variable
+   * that is not recognised is a Cartesian product rather than a join. A {@code WITH *, expr AS alias} both
+   * forwards and adds.
+   * <p>
+   * The star is recognised by {@link ReturnClause.ReturnItem#isStar()}, not by the projected name being {@code *}:
+   * a user can write a variable called {@code `*`}, and {@code WITH n AS `*`} is an ordinary projection that resets
+   * the scope to that one name, not a star that forwards it (issue #6334).
+   */
+  private static void projectBodyScope(final List<ReturnClause.ReturnItem> items, final Set<String> scope) {
+    boolean forwardsAll = false;
+    final List<String> projected = new ArrayList<>(items.size());
+    for (final ReturnClause.ReturnItem item : items) {
+      if (item.isStar())
+        forwardsAll = true;
+      else {
+        final String alias = item.getAlias();
+        projected.add(alias != null ? alias : item.getExpression().getText());
+      }
+    }
+    if (!forwardsAll)
+      scope.clear();
+    scope.addAll(projected);
+  }
+
   /** Records that a DELETE was planned: what a MATCH after it reads is what the deletions of every row left, see {@link #needsBarrierForCreatedReads}. */
   public void observeDeletion() {
     deletes = true;
@@ -1908,10 +1939,10 @@ public final class CypherEagernessAnalyzer {
         }
       }
       case UNWIND -> bound.add(((UnwindClause) clause.getClause()).getVariable());
-      case WITH -> {
-        for (final ReturnClause.ReturnItem item : ((WithClause) clause.getClause()).getItems())
-          if (!item.isStar())
-            bound.add(item.getAlias() != null ? item.getAlias() : item.getExpression().getText());
+      case WITH -> projectBodyScope(((WithClause) clause.getClause()).getItems(), bound);
+      case DELETE -> {
+        if (!((DeleteClause) clause.getClause()).isEmpty())
+          deletes = true;
       }
       default -> {
       }
