@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * An ORDER BY key that is a whole projected expression is the alias the expression is projected as, also when another alias
@@ -67,6 +68,13 @@ class CypherOrderByProjectedExpressionShadowedAliasTest extends TestHelper {
   @Test
   void aBareShadowedNameStaysTheColumn() {
     assertThat(rows("MATCH (n:Shd) RETURN n.w AS n, n.id AS x ORDER BY n")).containsExactly("a|3", "b|2", "z|1");
+  }
+
+  /** A key that only contains the projected expression is not the column: its {@code n} is the shadowing alias, as in Neo4j, which refuses it. */
+  @Test
+  void aKeyThatOnlyContainsTheProjectedExpressionReadsTheShadowingAlias() {
+    assertThatThrownBy(() -> rows("MATCH (n:Shd) RETURN n.id AS a, true AS n ORDER BY n.id + 1")).hasMessageContaining("id");
+    assertThatThrownBy(() -> rows("MATCH (n:Shd) RETURN n.id AS a, true AS n ORDER BY -n.id")).hasMessageContaining("id");
   }
 
   private List<String> rows(final String query) {
