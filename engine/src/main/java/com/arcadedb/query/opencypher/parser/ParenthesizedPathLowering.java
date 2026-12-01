@@ -356,7 +356,8 @@ final class ParenthesizedPathLowering {
       min = exact;
       max = exact;
     }
+    // The inline WHERE of the relationship ([r:KNOWS WHERE r.since < 2011]->{1,4}) rides along: every hop evaluates it (issue #14345)
     return new RelationshipPattern(rel.getVariable(), rel.getTypes().isEmpty() ? null : rel.getTypes(), rel.getDirection(),
-        rel.getProperties().isEmpty() ? null : rel.getProperties(), rel.getPropertiesParameterName(), min, max);
+        rel.getProperties().isEmpty() ? null : rel.getProperties(), rel.getPropertiesParameterName(), min, max, rel.getWhereExpression());
   }
 }
