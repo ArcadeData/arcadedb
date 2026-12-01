@@ -793,6 +793,9 @@ final class CypherStepBuilder {
         // A property an earlier clause writes must be fully written before this one reads it (issue #8733)
         if (currentStep != null && eagerness.needsBarrier(matchClause))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
+        // A label or relationship type an earlier CREATE, MERGE or subquery adds to must be fully written before this one reads it
+        if (currentStep != null && eagerness.needsBarrierForCreatedReads(matchClause, boundVariables))
+          currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         eagerness.observeRead(matchClause);
         eagerness.observeClause(entry, currentStep == singleRowSource, boundVariables);
         if (matchClause.isOptional()) {
@@ -892,6 +895,7 @@ final class CypherStepBuilder {
         }
         currentStep = mergeStep;
         eagerness.observeWrite(mergeClause);
+        eagerness.observeCreation(List.of(mergeClause.getPathPattern()), boundVariables);
         if (mergeRunsPerRow)
           eagerness.observeMergeRead(mergeClause);
         eagerness.observeClause(entry, false, boundVariables);
@@ -911,6 +915,7 @@ final class CypherStepBuilder {
           }
           currentStep = createStep;
           eagerness.observeWriteClause();
+          eagerness.observeCreation(createClause.getPathPatterns(), boundVariables);
           eagerness.observeClause(entry, false, boundVariables);
           EagerBarriers.collectPatternVariables(createClause.getPathPatterns(), boundVariables);
         }
@@ -1075,8 +1080,10 @@ final class CypherStepBuilder {
           subqueryStep.setPrevious(currentStep);
         }
         currentStep = subqueryStep;
-        if (!subqueryClause.getInnerStatement().isReadOnly())
+        if (!subqueryClause.getInnerStatement().isReadOnly()) {
           eagerness.observeWriteClause();
+          eagerness.observeCreation(subqueryClause);
+        }
         eagerness.observeClause(entry, false, boundVariables);
         // What the subquery returns joins the outer scope, exactly as a CALL's YIELD names do, so a following
         // MATCH can push a predicate that reads one of them into its scan instead of filtering behind it.

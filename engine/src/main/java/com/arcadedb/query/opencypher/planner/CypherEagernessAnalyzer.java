@@ -116,6 +116,14 @@ public final class CypherEagernessAnalyzer {
   private       boolean     anyRead                = false;
   private       boolean     readsAnyNodeLabel      = false;
   private       boolean     readsAnyRelationshipType = false;
+  // Another mirror image: what the CREATE and MERGE clauses (and the subqueries that hold them) planned since the last barrier
+  // add to the graph, the labels and relationship types of their patterns. A MATCH that comes after them reads the graph the
+  // creations of every row made, however many rows the pipeline carried past the write by the time the MATCH opens its scan.
+  private final Set<String> createdNodeLabels         = new HashSet<>();
+  private final Set<String> createdRelationshipTypes  = new HashSet<>();
+  private       boolean     createsNodes              = false;
+  private       boolean     createsDynamicNodeLabel   = false;
+  private       boolean     createsRelationships      = false;
   // The mirror image, for a read that comes AFTER a write: the property keys written so far that no barrier has drained.
   private final Set<String> writtenPropertyKeys    = new HashSet<>();
   private       boolean     writesAnyPropertyKey   = false;
@@ -354,6 +362,11 @@ public final class CypherEagernessAnalyzer {
   }
 
   private void clearReadFootprint() {
+    createdNodeLabels.clear();
+    createdRelationshipTypes.clear();
+    createsNodes = false;
+    createsDynamicNodeLabel = false;
+    createsRelationships = false;
     readNodeLabels.clear();
     readRelationshipTypes.clear();
     anyRead = false;
@@ -1774,6 +1787,193 @@ public final class CypherEagernessAnalyzer {
       } else
         pendingLabelReads.add(null);
     }
+  }
+
+  /**
+   * Folds the nodes and relationships the patterns of a CREATE or a MERGE add into the footprint
+   * {@link #needsBarrierForCreatedReads} weighs a later MATCH against. A pattern node that names a variable already bound refers to
+   * an entity that exists and adds nothing.
+   *
+   * @param boundVariables the names already bound when the clause runs
+   */
+  public void observeCreation(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
+    if (pathPatterns == null)
+      return;
+    for (final PathPattern pathPattern : pathPatterns) {
+      for (final NodePattern node : pathPattern.getNodes()) {
+        if (node.getVariable() != null && boundVariables != null && boundVariables.contains(node.getVariable()))
+          continue;
+        createsNodes = true;
+        if (node.hasDynamicLabels())
+          createsDynamicNodeLabel = true;
+        createdNodeLabels.addAll(node.getLabels());
+      }
+      for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+        if (relationship.getVariable() != null && boundVariables != null && boundVariables.contains(relationship.getVariable()))
+          continue;
+        createsRelationships = true;
+        createdRelationshipTypes.addAll(relationship.getTypes());
+      }
+    }
+  }
+
+  /** {@link #observeCreation(List, Set)} for the creations of a {@code CALL { }} subquery body, at any depth and in every UNION branch. */
+  public void observeCreation(final SubqueryClause subqueryClause) {
+    if (subqueryClause == null)
+      return;
+    final Set<String> imported = new HashSet<>();
+    if (subqueryClause.getScopeVariables() != null)
+      imported.addAll(subqueryClause.getScopeVariables());
+    observeBodyCreation(subqueryClause.getInnerStatement(), imported);
+  }
+
+  private void observeBodyCreation(final CypherStatement body, final Set<String> imported) {
+    if (body == null || body.isReadOnly())
+      return;
+    if (body instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        observeBodyCreation(branch, imported);
+      return;
+    }
+    final List<ClauseEntry> clauses = body.getClausesInOrder();
+    if (clauses == null || clauses.isEmpty()) {
+      // a body that kept no clause order cannot be weighed: it may add any node or relationship
+      createsNodes = true;
+      createsDynamicNodeLabel = true;
+      createsRelationships = true;
+      createdRelationshipTypes.add(null);
+      return;
+    }
+    final Set<String> bound = new HashSet<>(imported);
+    for (final ClauseEntry clause : clauses) {
+      switch (clause.getType()) {
+      case MATCH -> collectBoundNames(((MatchClause) clause.getClause()).getPathPatterns(), bound);
+      case CREATE -> {
+        final List<PathPattern> patterns = ((CreateClause) clause.getClause()).getPathPatterns();
+        observeCreation(patterns, bound);
+        collectBoundNames(patterns, bound);
+      }
+      case MERGE -> {
+        final List<PathPattern> patterns = List.of(((MergeClause) clause.getClause()).getPathPattern());
+        observeCreation(patterns, bound);
+        collectBoundNames(patterns, bound);
+      }
+      case FOREACH -> observeForeachCreation((ForeachClause) clause.getClause(), bound);
+      case SUBQUERY -> observeCreation((SubqueryClause) clause.getClause());
+      case CALL -> {
+        if (SimpleCypherStatement.isWriteProcedureCall((CallClause) clause.getClause())) {
+          createsNodes = true;
+          createsDynamicNodeLabel = true;
+          createsRelationships = true;
+          createdRelationshipTypes.add(null);
+        }
+      }
+      case UNWIND -> bound.add(((UnwindClause) clause.getClause()).getVariable());
+      case WITH -> {
+        for (final ReturnClause.ReturnItem item : ((WithClause) clause.getClause()).getItems())
+          if (!item.isStar())
+            bound.add(item.getAlias() != null ? item.getAlias() : item.getExpression().getText());
+      }
+      default -> {
+      }
+      }
+    }
+  }
+
+  private void observeForeachCreation(final ForeachClause foreachClause, final Set<String> bound) {
+    for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
+      switch (innerClause.getType()) {
+      case CREATE -> observeCreation(((CreateClause) innerClause.getClause()).getPathPatterns(), bound);
+      case MERGE -> observeCreation(List.of(((MergeClause) innerClause.getClause()).getPathPattern()), bound);
+      case FOREACH -> observeForeachCreation((ForeachClause) innerClause.getClause(), bound);
+      default -> {
+      }
+      }
+    }
+  }
+
+  private static void collectBoundNames(final List<PathPattern> pathPatterns, final Set<String> target) {
+    for (final PathPattern pathPattern : pathPatterns) {
+      for (final NodePattern node : pathPattern.getNodes())
+        if (node.getVariable() != null)
+          target.add(node.getVariable());
+      for (final RelationshipPattern relationship : pathPattern.getRelationships())
+        if (relationship.getVariable() != null)
+          target.add(relationship.getVariable());
+      if (pathPattern.hasPathVariable())
+        target.add(pathPattern.getPathVariable());
+    }
+  }
+
+  /**
+   * True when a MATCH needs the barrier in FRONT of it: one of its patterns reads a label or a relationship type that a CREATE or
+   * a MERGE ahead of it adds to, and no barrier has drained those writes since. Cypher runs a clause for all its rows before the
+   * next one starts, so the MATCH reads the nodes and relationships every row created; streamed, its scan opens once the pipeline
+   * has carried the first two pull batches past the write, and a scan that is the same for every row keeps that first answer for
+   * all of them: {@code UNWIND range(1, 300) AS i MERGE (a:P {id: i}) WITH a, i MATCH (b:P {id: i + 250}) MERGE (a)-[:K]->(b)}
+   * created no relationship where Neo4j created 50, because the :P nodes of the rows past the first 200 did not exist yet.
+   * <p>
+   * A pattern node that names a bound variable is a lookup of an entity that exists, not a scan of its labels, and conflicts
+   * with nothing. Weighed like the creations of {@link #needsBarrier(CreateClause, Set)}: a label-less node reads every label, so
+   * every node the clause ahead adds counts.
+   *
+   * @param boundVariables the names already bound when the MATCH runs
+   */
+  public boolean needsBarrierForCreatedReads(final MatchClause matchClause, final Set<String> boundVariables) {
+    if (matchClause == null || !(createsNodes || createsRelationships))
+      return false;
+    if (patternsReadCreated(matchClause.getPathPatterns(), boundVariables))
+      return true;
+    if (!matchClause.hasWhereClause() || matchClause.getWhereClause().getConditionExpression() == null)
+      return false;
+    // the patterns of a predicate in the WHERE read the graph per row too
+    final List<PathPattern> predicatePatterns = new ArrayList<>();
+    CypherExpressionWalker.walk(matchClause.getWhereClause().getConditionExpression(), new CypherExpressionWalker.Visitor() {
+      @Override
+      public void visit(final Expression expression) {
+      }
+
+      @Override
+      public void visitPattern(final PathPattern pattern) {
+        predicatePatterns.add(pattern);
+      }
+    });
+    return patternsReadCreated(predicatePatterns, boundVariables);
+  }
+
+  private boolean patternsReadCreated(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
+    for (final PathPattern pathPattern : pathPatterns) {
+      for (final NodePattern node : pathPattern.getNodes()) {
+        if (node.getVariable() != null && boundVariables != null && boundVariables.contains(node.getVariable()))
+          continue;
+        if (node.hasDynamicLabels()) {
+          if (createsNodes)
+            return true;
+        } else if (!node.hasLabels()) {
+          if (createsNodes)
+            return true;
+        } else if (createsDynamicNodeLabel) {
+          return true;
+        } else
+          for (final String label : node.getLabels())
+            if (createdNodeLabels.contains(label))
+              return true;
+      }
+      for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+        if (relationship.getVariable() != null && boundVariables != null && boundVariables.contains(relationship.getVariable()))
+          continue;
+        if (!relationship.hasTypes()) {
+          if (createsRelationships)
+            return true;
+        } else if (createdRelationshipTypes.contains(null))
+          return true;
+        else
+          for (final String type : relationship.getTypes())
+            if (createdRelationshipTypes.contains(type))
+              return true;
+      }
+    }
+    return false;
   }
 
   /**
