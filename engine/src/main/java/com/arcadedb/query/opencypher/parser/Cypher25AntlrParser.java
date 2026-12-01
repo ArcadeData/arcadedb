@@ -54,6 +54,8 @@ import java.util.regex.Pattern;
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
 public class Cypher25AntlrParser {
+  /** Slack over the guard's limit: this count also sees brackets the guard does not count, and the guard stays the one that words the limit. */
+  private static final int PRE_CHECK_SLACK = 20;
 
   // The database whose configuration the per-database parse limits are read from (issue #7922). Null for a
   // syntax-only parse with no database in hand, which keeps the JVM-wide defaults.
@@ -315,24 +317,56 @@ public class Cypher25AntlrParser {
     }
   }
 
-  /** Slack over the guard's limit: this count also sees brackets the guard does not count, and the guard stays the one that words the limit. */
-  private static final int PRE_CHECK_SLACK = 20;
-
+  /**
+   * Refuses, in one pass over the tokens, a nesting far beyond what the guard accepts, before either parse stage pays for it. {@code CASE}
+   * and {@code END} are names as well as keywords (a property or map key, a parameter, an alias), so they count only where they are the
+   * keyword (see {@link #isKeywordNotName}): a statement naming a property {@code case} three hundred times is not nested, and a name
+   * {@code end} inside a deep nesting must not close a level of it.
+   */
   private static void checkNestingBeforeParsing(final CommonTokenStream tokens, final int maxExpressionDepth) {
     final int limit = maxExpressionDepth + PRE_CHECK_SLACK;
+    final List<Token> all = tokens.getTokens();
     int depth = 0;
-    for (final Token token : tokens.getTokens())
-      switch (token.getType()) {
+    int previousType = Token.INVALID_TYPE;
+    for (int i = 0; i < all.size(); i++) {
+      final Token token = all.get(i);
+      if (token.getChannel() != Token.DEFAULT_CHANNEL)
+        continue;
+
+      final int type = token.getType();
+      switch (type) {
       case Cypher25Lexer.LPAREN, Cypher25Lexer.LBRACKET, Cypher25Lexer.LCURLY, Cypher25Lexer.CASE -> {
-        if (++depth > limit)
+        if ((type != Cypher25Lexer.CASE || isKeywordNotName(all, i, previousType)) && ++depth > limit)
           throw new CommandParsingException("Expression is too deeply nested (parentheses, list/map literals, function arguments, pattern "
               + "parentheses, subqueries and CASE expressions nested inside one another) - exceeds the maximum allowed depth of "
               + maxExpressionDepth);
       }
-      case Cypher25Lexer.RPAREN, Cypher25Lexer.RBRACKET, Cypher25Lexer.RCURLY, Cypher25Lexer.END -> depth = Math.max(0, depth - 1);
+      case Cypher25Lexer.RPAREN, Cypher25Lexer.RBRACKET, Cypher25Lexer.RCURLY -> depth = Math.max(0, depth - 1);
+      case Cypher25Lexer.END -> {
+        if (isKeywordNotName(all, i, previousType))
+          depth = Math.max(0, depth - 1);
+      }
       default -> {
       }
       }
+      previousType = type;
+    }
+  }
+
+  /**
+   * Whether the {@code CASE} or {@code END} token at {@code index} is the keyword: not a property key ({@code n.case}), a parameter
+   * ({@code $end}), an alias ({@code AS end}) or a map key ({@code {case: 1}}). A bare variable of that name still counts, which can only
+   * err towards the guard's own limit plus the slack.
+   */
+  private static boolean isKeywordNotName(final List<Token> all, final int index, final int previousType) {
+    if (previousType == Cypher25Lexer.DOT || previousType == Cypher25Lexer.DOLLAR || previousType == Cypher25Lexer.AS)
+      return false;
+    for (int i = index + 1; i < all.size(); i++) {
+      final Token next = all.get(i);
+      if (next.getChannel() == Token.DEFAULT_CHANNEL)
+        return next.getType() != Cypher25Lexer.COLON;
+    }
+    return true;
   }
 
   private static boolean containsToken(final CommonTokenStream tokens, final int type) {
