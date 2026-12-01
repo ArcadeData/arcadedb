@@ -20,6 +20,7 @@ package com.arcadedb.index.geospatial;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -108,7 +109,7 @@ class LSMTreeGeoIndexPolarShapeTest extends TestHelper {
       final Set<Integer> scanned = new TreeSet<>();
       try (final ResultSet rs = database.query("sql", "SELECT id, geo.intersects(g, ?) AS hit FROM Shape", probe)) {
         while (rs.hasNext()) {
-          final var row = rs.next();
+          final Result row = rs.next();
           if (Boolean.TRUE.equals(row.getProperty("hit")))
             scanned.add(row.<Number>getProperty("id").intValue());
         }
