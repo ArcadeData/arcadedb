@@ -249,6 +249,12 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       // (issue #7782).
       final List<AnalyzedProperty> properties = new ArrayList<>();
       if (entity != null) {
+        // THE VERTICES ROUTE REFUSES A typeIdProperty THE SOURCE HAS NO COLUMN FOR (loadVertices()); THE DOCUMENTS ROUTE CREATED THE
+        // PROPERTY AND ITS INDEX ANYWAY AND IMPORTED EVERY DOCUMENT WITHOUT A KEY, ANSWERING OK
+        if (settings.typeIdProperty != null && settings.vertices == null && settings.edges == null
+            && entity.getProperty(settings.typeIdProperty) == null)
+          throw new IllegalArgumentException(
+              "Property Id '" + settings.documentTypeName + "." + settings.typeIdProperty + "' is null. Importing is aborted");
         if (!"*".equalsIgnoreCase(settings.documentPropertiesInclude)) {
           final String[] includes = settings.documentPropertiesInclude.split(",");
 
