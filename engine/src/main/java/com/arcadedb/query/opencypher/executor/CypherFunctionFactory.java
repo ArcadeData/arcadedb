@@ -48,6 +48,8 @@ import com.arcadedb.function.convert.ToStringFunction;
 import com.arcadedb.function.convert.ToStringListFunction;
 import com.arcadedb.function.convert.ValueTypeFunction;
 import com.arcadedb.function.cypher.CustomFunctionAdapter;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.cypher.CypherNumericAggregateBridge;
 import com.arcadedb.function.cypher.LoadCSVFileFunction;
 import com.arcadedb.function.cypher.LoadCSVLineNumberFunction;
 import com.arcadedb.function.cypher.SQLFunctionBridge;
@@ -146,6 +148,14 @@ import java.util.logging.Level;
  */
 public class CypherFunctionFactory {
   private static final String SQL_PREFIX = "sql.";
+  // THE AGGREGATIONS BRIDGED TO A SQL FUNCTION THAT WOULD ADD THE ELEMENTS OF A LIST OR MAP OPERAND: IN CYPHER THAT OPERAND IS A
+  // TYPE ERROR, AS IN avg() AND NEO4J (ISSUE #13516). THE VALUE IS THE ACCEPTED DOMAIN, PHRASED FOR THE ERROR MESSAGE
+  private static final Map<String, String> NUMERIC_AGGREGATE_DOMAINS = Map.of(//
+      "sum", "an INTEGER, a FLOAT or a DURATION",//
+      "stdev", CypherFunctionHelper.NUMERIC_DOMAIN,//
+      "stdevp", CypherFunctionHelper.NUMERIC_DOMAIN,//
+      "stdev_samp", CypherFunctionHelper.NUMERIC_DOMAIN,//
+      "stdev_pop", CypherFunctionHelper.NUMERIC_DOMAIN);
 
   private final DefaultSQLFunctionFactory sqlFunctionFactory;
   private final Map<String, String>       cypherToSqlMapping;
@@ -340,7 +350,10 @@ public class CypherFunctionFactory {
     final String sqlFunctionName = cypherToSqlMapping.getOrDefault(functionName, functionName);
     if (sqlFunctionFactory.hasFunction(sqlFunctionName)) {
       final SQLFunction sqlFunction = sqlFunctionFactory.getFunctionInstance(sqlFunctionName);
-      final SQLFunctionBridge bridge = new SQLFunctionBridge(sqlFunction, functionName);
+      final String numericDomain = NUMERIC_AGGREGATE_DOMAINS.get(functionName);
+      final SQLFunctionBridge bridge = numericDomain != null ?
+          new CypherNumericAggregateBridge(sqlFunction, functionName, numericDomain) :
+          new SQLFunctionBridge(sqlFunction, functionName);
       if (distinct && bridge.aggregateResults())
         return new DistinctAggregationWrapper(bridge);
       return bridge;
