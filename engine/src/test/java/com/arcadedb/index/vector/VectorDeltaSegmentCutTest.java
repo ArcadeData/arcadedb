@@ -113,6 +113,23 @@ class VectorDeltaSegmentCutTest {
     assertEveryIdCoveredOnce(index, inserted);
   }
 
+  /**
+   * The publish of a cut opens the segment it just wrote under the index write lock: it must not read the graph file through for its
+   * checksum again there (every writer and searcher of the index would wait on a read of the whole file). The write computed the
+   * checksum from the forced file already: one read per cut, none under the lock.
+   */
+  @Test
+  void aCutReadsItsGraphFileForTheChecksumOnceOutsideThePublish() {
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 500);
+    final LSMVectorIndex index = index();
+    final long readsBefore = LSMVectorIndexSegmentFile.graphChecksumReadsForTest();
+    insert(500);
+    awaitCutsSettled(index, 500);
+    assertThat(index.getSegmentCountForTest()).as("segments cut").isEqualTo(1);
+    assertThat(LSMVectorIndexSegmentFile.graphChecksumReadsForTest() - readsBefore).as("graph files read for their checksum")
+        .isEqualTo(1L);
+  }
+
   @Test
   void entriesAddedDuringACutStayInTheBuffer() {
     final LSMVectorIndex index = index();
@@ -437,6 +454,175 @@ class VectorDeltaSegmentCutTest {
   }
 
   /**
+   * A pool that cannot start a worker at all, and an index remembered there after its own submission failed. Another submission fails
+   * too, its cancel gives the admission back and asks the remembered index, whose retry fails the same way and registers again. That
+   * pass asks each index it found waiting at most once, so the second submission returns with its failure instead of spinning on the
+   * retry for as long as no thread can be created (on a writer's thread, its commit would never return).
+   */
+  @Test
+  void aPoolThatCannotStartAThreadDoesNotSpinOnARememberedFailedSubmission() throws Exception {
+    final LSMVectorIndex index = index();
+    insert(500);
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 500);
+    final AtomicInteger threadsAsked = new AtomicInteger();
+    final LSMVectorIndexSegments.BuildPool broken = new LSMVectorIndexSegments.BuildPool(2, r -> {
+      threadsAsked.incrementAndGet();
+      throw new OutOfMemoryError("unable to create native thread");
+    });
+    try {
+      assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the first submission").isInstanceOf(OutOfMemoryError.class);
+      assertThat(broken.remembers(index)).as("the index remembered after its failed submission").isTrue();
+      final int askedBefore = threadsAsked.get();
+
+      final AtomicReference<Throwable> second = new AtomicReference<>();
+      final Thread submitter = new Thread(() -> second.set(catchThrowable(() -> broken.trySubmit(() -> {
+      }, () -> {
+      }))));
+      submitter.setDaemon(true);
+      final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
+      submitter.start();
+      // A hang detector: the bounded pass returns at once, the spin never does
+      submitter.join(TimeUnit.SECONDS.toMillis(30));
+      assertThat(submitter.isAlive()).as("the second failed submission returned").isFalse();
+      stopwatch.assertGaveUpWithin(30_000, "one pass over the remembered retries, from a spin on one whose submission keeps failing");
+      assertThat(second.get()).as("the second submission's failure").isInstanceOf(OutOfMemoryError.class);
+      // Its own worker start, and one for the remembered index's retry
+      assertThat(threadsAsked.get() - askedBefore).as("worker starts tried by the second submission").isEqualTo(2);
+      assertThat(broken.remembers(index)).as("the index remembered again after its retry failed").isTrue();
+    } finally {
+      broken.shutdown();
+    }
+  }
+
+  /**
+   * Several indexes remembered after their submissions failed, on a pool that cannot start a worker. A failed submission's cancel
+   * asks them, and each of their retries fails and cancels in turn: a cancel reached from inside a retry must not start a pass of its
+   * own (each nested pass would ask the rest again, and the work would multiply with the indexes waiting). The outer pass asks each
+   * once, so the submission tries its own worker start and one per remembered index.
+   */
+  @Test
+  void failedRetriesInsideAPassStartNoNestedPass() throws Exception {
+    final List<LSMVectorIndex> indexes = new ArrayList<>();
+    indexes.add(index());
+    insert(500);
+    for (final String type : List.of("Second", "Third", "Fourth")) {
+      database.transaction(() -> {
+        database.getSchema().buildDocumentType().withName(type).withTotalBuckets(1).create()
+            .createProperty("embedding", Type.ARRAY_OF_FLOATS);
+        database.command("sql", "CREATE INDEX ON " + type + " (embedding) LSM_VECTOR METADATA {\"dimensions\": " + DIMENSIONS
+            + ", \"similarity\": \"COSINE\", \"maxConnections\": 16, \"beamWidth\": 100}");
+      });
+      database.transaction(() -> {
+        for (int i = 0; i < 500; i++)
+          database.newDocument(type).set("embedding", vector(4_000_000 + i)).save();
+      });
+      indexes.add((LSMVectorIndex) database.getSchema().getType(type).getPolymorphicIndexByProperties("embedding")
+          .getIndexesOnBuckets()[0]);
+    }
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 500);
+    final AtomicInteger threadsAsked = new AtomicInteger();
+    final LSMVectorIndexSegments.BuildPool broken = new LSMVectorIndexSegments.BuildPool(2, r -> {
+      threadsAsked.incrementAndGet();
+      throw new OutOfMemoryError("unable to create native thread");
+    });
+    try {
+      for (final LSMVectorIndex index : indexes) {
+        assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the submission of %s", index.getName())
+            .isInstanceOf(OutOfMemoryError.class);
+        assertThat(broken.remembers(index)).as("%s remembered after its failed submission", index.getName()).isTrue();
+      }
+      final int askedBefore = threadsAsked.get();
+
+      final AtomicReference<Throwable> second = new AtomicReference<>();
+      final Thread submitter = new Thread(() -> second.set(catchThrowable(() -> broken.trySubmit(() -> {
+      }, () -> {
+      }))));
+      submitter.setDaemon(true);
+      final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
+      submitter.start();
+      // A hang detector: one pass returns at once
+      submitter.join(TimeUnit.SECONDS.toMillis(30));
+      assertThat(submitter.isAlive()).as("the failed submission returned").isFalse();
+      stopwatch.assertGaveUpWithin(30_000, "one pass over the remembered retries, from nested passes multiplying the work");
+      assertThat(second.get()).as("the submission's failure").isInstanceOf(OutOfMemoryError.class);
+      assertThat(threadsAsked.get() - askedBefore).as("worker starts tried: its own, and one per remembered index")
+          .isEqualTo(indexes.size() + 1);
+      for (final LSMVectorIndex index : indexes)
+        assertThat(broken.remembers(index)).as("%s remembered again after its retry failed", index.getName()).isTrue();
+    } finally {
+      broken.shutdown();
+    }
+  }
+
+  /**
+   * A submission that fails to start a worker (no native thread) leaves the index remembered by the pool, once its flag is clear, so
+   * the next task to end on that pool asks it again instead of the index waiting for its next write. Not asked at once: a pool that
+   * cannot start a thread would fail the retry the same way, over and over, on the submitter's stack.
+   */
+  @Test
+  void aCutWhoseSubmissionFailedIsRememberedByThePool() {
+    final LSMVectorIndex index = index();
+    insert(500);
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 500);
+    final AtomicInteger threadsAsked = new AtomicInteger();
+    final LSMVectorIndexSegments.BuildPool broken = new LSMVectorIndexSegments.BuildPool(1, r -> {
+      threadsAsked.incrementAndGet();
+      throw new OutOfMemoryError("unable to create native thread");
+    });
+    try {
+      assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the submission's failure").isInstanceOf(OutOfMemoryError.class);
+      assertThat(index.isSegmentCutInFlightForTest()).as("cut in flight after the failed submission").isFalse();
+      assertThat(broken.remembers(index)).as("the pool remembers the index whose submission failed").isTrue();
+      assertThat(threadsAsked.get()).as("worker starts tried").isEqualTo(1);
+    } finally {
+      broken.shutdown();
+    }
+  }
+
+  /**
+   * The task saw the buffer at the segment size, but it shrank before the cut read it (a delete's replay took a row out), so the cut
+   * stopped; a write then filled it back while the cut was still marked in flight, and submitted nothing. The task's end looks at the
+   * buffer once more, as it does after it found the buffer short, so the cut happens with no further write.
+   */
+  @Test
+  void aCutStoppedByAShrunkBufferIsAskedAgainWhenTheBufferRefilled() {
+    final LSMVectorIndex index = index();
+    insert(100);
+    final int first = index.deltaVectorIdsForTest()[0];
+    final AtomicBoolean shrunk = new AtomicBoolean();
+    final AtomicBoolean refilled = new AtomicBoolean();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    index.setBeforeSegmentCutReadForTest(() -> {
+      if (shrunk.compareAndSet(false, true) && index.takeDeltaEntryForTest(first) == null)
+        failure.set(new AssertionError("no buffer row to take out"));
+    });
+    index.setAfterSegmentCutTurnForTest(() -> {
+      if (!refilled.compareAndSet(false, true))
+        return;
+      try {
+        // The write finds the cut in flight and submits nothing
+        insert(1);
+      } catch (final Throwable t) {
+        failure.set(t);
+      }
+    });
+    try {
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 100);
+      index.maybeCutSegment();
+      Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(20))
+          .until(() -> refilled.get() && !index.isSegmentCutInFlightForTest());
+      assertThat(failure.get()).as("the hooks").isNull();
+      // Asked again with no further write: the buffer is back at the segment size
+      Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(20))
+          .until(() -> index.getSegmentCountForTest() == 1 && !index.isSegmentCutInFlightForTest());
+      assertThat(index.getDeltaSizeForTest()).as("buffer once the second cut ran").isZero();
+    } finally {
+      index.setBeforeSegmentCutReadForTest(null);
+      index.setAfterSegmentCutTurnForTest(null);
+    }
+  }
+
+  /**
    * The JVM's one build thread is busy with another index's cut when this index asks for one: the refusal is remembered, and the
    * thread asks this index again once it is free, though no further write comes to ask.
    */
@@ -457,6 +643,10 @@ class VectorDeltaSegmentCutTest {
         database.newDocument("Other").set("embedding", vector(1_000_000 + i)).save();
     });
 
+    // One thread of the test's own, whatever arcadedb.vectorIndex.segmentBuildThreads says
+    final LSMVectorIndexSegments.BuildPool pool = new LSMVectorIndexSegments.BuildPool(1);
+    busy.setBuildPoolForTest(pool);
+    refused.setBuildPoolForTest(pool);
     final CountDownLatch parked = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
     busy.setBeforeSegmentPublishForTest(() -> {
@@ -468,24 +658,100 @@ class VectorDeltaSegmentCutTest {
       }
     });
     try {
+      try {
+        database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 100);
+        busy.maybeCutSegment();
+        assertThat(parked.await(1, TimeUnit.MINUTES)).as("the busy index's cut holds the thread").isTrue();
+        assertThat(pool.getPoolStats().queueCapacityRemaining()).as("free build threads").isZero();
+
+        final long skippedBefore = ((Number) refused.getStats().get("segmentCutsSkipped")).longValue();
+        refused.maybeCutSegment();
+        assertThat(((Number) refused.getStats().get("segmentCutsSkipped")).longValue()).as("cuts refused").isEqualTo(skippedBefore + 1);
+        assertThat(refused.getSegmentCountForTest()).isZero();
+      } finally {
+        release.countDown();
+        busy.setBeforeSegmentPublishForTest(null);
+      }
+
+      Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(50))
+          .until(() -> refused.getSegmentCountForTest() == 1 && !refused.isSegmentCutInFlightForTest());
+      assertThat(busy.getSegmentCountForTest()).as("segments of the busy index").isEqualTo(1);
+      assertThat(refused.getDeltaSizeForTest()).as("buffer of the refused index").isZero();
+    } finally {
+      awaitNoCutInFlight(busy, refused);
+      pool.shutdown();
+    }
+  }
+
+  /**
+   * The thread frees between this index's refusal and the moment the refusal is remembered, and the retry runs at once, while this
+   * index still marks its cut in flight. The retry must not be spent on that mark: the refusal clears it first, then asks to be
+   * remembered, so the free thread takes this index's cut with no further write.
+   */
+  @Test
+  void aThreadFreedWhileTheRefusalIsBeingRememberedTakesTheCut() throws Exception {
+    database.transaction(() -> {
+      database.getSchema().buildDocumentType().withName("Other").withTotalBuckets(1).create()
+          .createProperty("embedding", Type.ARRAY_OF_FLOATS);
+      database.command("sql", "CREATE INDEX ON Other (embedding) LSM_VECTOR METADATA {\"dimensions\": " + DIMENSIONS
+          + ", \"similarity\": \"COSINE\", \"maxConnections\": 16, \"beamWidth\": 100}");
+    });
+    final LSMVectorIndex busy = index();
+    final LSMVectorIndex refused = (LSMVectorIndex) database.getSchema().getType("Other").getPolymorphicIndexByProperties("embedding")
+        .getIndexesOnBuckets()[0];
+    insert(100);
+    database.transaction(() -> {
+      for (int i = 0; i < 100; i++)
+        database.newDocument("Other").set("embedding", vector(3_000_000 + i)).save();
+    });
+
+    final LSMVectorIndexSegments.BuildPool pool = new LSMVectorIndexSegments.BuildPool(1);
+    busy.setBuildPoolForTest(pool);
+    refused.setBuildPoolForTest(pool);
+    final CountDownLatch parked = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    busy.setBeforeSegmentPublishForTest(() -> {
+      parked.countDown();
+      try {
+        release.await(1, TimeUnit.MINUTES);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    // Once: the busy index's cut is let go right after the refusal, and the refusal goes on only once its thread is free again
+    final AtomicBoolean refusedOnce = new AtomicBoolean();
+    final AtomicBoolean threadFreed = new AtomicBoolean();
+    pool.setOnRefusalForTest(() -> {
+      if (!refusedOnce.compareAndSet(false, true))
+        return;
+      release.countDown();
+      try {
+        Awaitility.await().atMost(Duration.ofMinutes(1)).pollInterval(Duration.ofMillis(5))
+            .until(() -> pool.getPoolStats().queueCapacityRemaining() == 1 && !busy.isSegmentCutInFlightForTest());
+        threadFreed.set(true);
+      } catch (final Throwable t) {
+        // Reported below by threadFreed
+      }
+    });
+    try {
       database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 100);
       busy.maybeCutSegment();
       assertThat(parked.await(1, TimeUnit.MINUTES)).as("the busy index's cut holds the thread").isTrue();
-      assertThat(LSMVectorIndexSegments.BUILD_POOL.getPoolStats().queueCapacityRemaining()).as("free build threads").isZero();
-
-      final long skippedBefore = ((Number) refused.getStats().get("segmentCutsSkipped")).longValue();
       refused.maybeCutSegment();
-      assertThat(((Number) refused.getStats().get("segmentCutsSkipped")).longValue()).as("cuts refused").isEqualTo(skippedBefore + 1);
-      assertThat(refused.getSegmentCountForTest()).isZero();
+      assertThat(refusedOnce.get()).as("the refused index was refused").isTrue();
+      assertThat(threadFreed.get()).as("the thread freed before the refusal was remembered").isTrue();
+
+      Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(50))
+          .until(() -> refused.getSegmentCountForTest() == 1 && !refused.isSegmentCutInFlightForTest());
+      assertThat(refused.getDeltaSizeForTest()).as("buffer of the refused index").isZero();
+      assertThat(pool.pendingCount()).as("refusals the pool still remembers").isZero();
     } finally {
       release.countDown();
       busy.setBeforeSegmentPublishForTest(null);
+      pool.setOnRefusalForTest(null);
+      awaitNoCutInFlight(busy, refused);
+      pool.shutdown();
     }
-
-    Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(50))
-        .until(() -> refused.getSegmentCountForTest() == 1 && !refused.isSegmentCutInFlightForTest());
-    assertThat(busy.getSegmentCountForTest()).as("segments of the busy index").isEqualTo(1);
-    assertThat(refused.getDeltaSizeForTest()).as("buffer of the refused index").isZero();
   }
 
   /**
@@ -512,7 +778,12 @@ class VectorDeltaSegmentCutTest {
     }
     final LSMVectorIndex busy = index();
     insert(100);
-    final int pendingBefore = LSMVectorIndexSegments.BUILD_POOL.pendingCount();
+    // One thread of the test's own, whatever arcadedb.vectorIndex.segmentBuildThreads says; the close and the retirement forget the
+    // refusals on it
+    final LSMVectorIndexSegments.BuildPool pool = new LSMVectorIndexSegments.BuildPool(1);
+    busy.setBuildPoolForTest(pool);
+    for (final LSMVectorIndex index : refused)
+      index.setBuildPoolForTest(pool);
 
     final CountDownLatch parked = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
@@ -530,19 +801,24 @@ class VectorDeltaSegmentCutTest {
       assertThat(parked.await(1, TimeUnit.MINUTES)).as("the busy index's cut holds the thread").isTrue();
       for (final LSMVectorIndex index : refused)
         index.maybeCutSegment();
-      assertThat(LSMVectorIndexSegments.BUILD_POOL.pendingCount()).as("refused indexes the pool remembers").isEqualTo(pendingBefore + 2);
+      assertThat(pool.pendingCount()).as("refused indexes the pool remembers").isEqualTo(2);
 
       refused.get(0).onSuperseded();
-      assertThat(LSMVectorIndexSegments.BUILD_POOL.pendingCount()).as("after the retirement").isEqualTo(pendingBefore + 1);
+      assertThat(pool.pendingCount()).as("after the retirement").isEqualTo(1);
       database.command("sql", "DROP INDEX `Dropped[embedding]`");
-      assertThat(LSMVectorIndexSegments.BUILD_POOL.pendingCount()).as("after the drop, which closes it").isEqualTo(pendingBefore);
+      assertThat(pool.pendingCount()).as("after the drop, which closes it").isZero();
       for (final LSMVectorIndex index : refused)
-        assertThat(LSMVectorIndexSegments.BUILD_POOL.remembers(index)).as("the pool still references %s", index.getName()).isFalse();
+        assertThat(pool.remembers(index)).as("the pool still references %s", index.getName()).isFalse();
     } finally {
       release.countDown();
       busy.setBeforeSegmentPublishForTest(null);
     }
-    awaitCutsSettled(busy, 100);
+    try {
+      awaitCutsSettled(busy, 100);
+    } finally {
+      awaitNoCutInFlight(busy);
+      pool.shutdown();
+    }
   }
 
   /**
@@ -599,6 +875,8 @@ class VectorDeltaSegmentCutTest {
       conclude.countDown();
       committer.join(TimeUnit.MINUTES.toMillis(1));
     }
+    // A rollback still running would use the database under the teardown's drop
+    assertThat(committer.isAlive()).as("the committer ended").isFalse();
     assertThat(failure.get()).as("the committer").isNull();
   }
 
@@ -671,6 +949,16 @@ class VectorDeltaSegmentCutTest {
       conclude.countDown();
       committer.join(TimeUnit.MINUTES.toMillis(1));
     }
+  }
+
+  /** Waits, bounded, for the cuts of {@code indexes} to end, so the test's own pool is shut down under none. */
+  private static void awaitNoCutInFlight(final LSMVectorIndex... indexes) {
+    Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(20)).until(() -> {
+      for (final LSMVectorIndex index : indexes)
+        if (index.isSegmentCutInFlightForTest())
+          return false;
+      return true;
+    });
   }
 
   private void awaitCutsSettled(final LSMVectorIndex index, final int segmentSize) {

@@ -328,6 +328,7 @@ class VectorDeltaSegmentCompactionTest {
     final String baseBefore = index.segmentBasePathForTest();
 
     final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final AtomicReference<Thread> writerRef = new AtomicReference<>();
     index.setAfterLiveSetReadForTest(() -> {
       final Thread writer = new Thread(() -> {
         try {
@@ -336,6 +337,7 @@ class VectorDeltaSegmentCompactionTest {
           failure.set(t);
         }
       });
+      writerRef.set(writer);
       writer.start();
       try {
         // Bounded: a writer stuck behind the build that waits here would hang the test instead of failing it
@@ -351,6 +353,7 @@ class VectorDeltaSegmentCompactionTest {
       compact();
     } finally {
       index.setAfterLiveSetReadForTest(null);
+      joinWriter(writerRef);
     }
     assertThat(failure.get()).as("the writes made during the compaction").isNull();
 
@@ -496,6 +499,22 @@ class VectorDeltaSegmentCompactionTest {
   private void awaitCutsSettled(final LSMVectorIndex index) {
     Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50))
         .until(() -> !index.isSegmentCutInFlightForTest() && index.getDeltaSizeForTest() < SEGMENT_SIZE);
+  }
+
+  /**
+   * Joins, bounded, a writer a hook started, once the operation that held it back released its locks: a hook whose own wait timed out
+   * returned with the writer still running, and the teardown must not drop the database under it.
+   */
+  private static void joinWriter(final AtomicReference<Thread> writerRef) {
+    final Thread writer = writerRef.get();
+    if (writer == null)
+      return;
+    try {
+      writer.join(TimeUnit.MINUTES.toMillis(2));
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    assertThat(writer.isAlive()).as("the writer the hook started ended").isFalse();
   }
 
   private static long stat(final LSMVectorIndex index, final String name) {

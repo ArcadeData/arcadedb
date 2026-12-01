@@ -599,6 +599,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   /** At most one cut in flight per index, see {@link #maybeCutSegment()}. */
   private final AtomicBoolean segmentCutInFlight = new AtomicBoolean();
+  // The pool this index cuts on: the JVM's, or a test's own
+  private volatile LSMVectorIndexSegments.BuildPool segmentBuildPool = LSMVectorIndexSegments.BUILD_POOL;
 
   /** The thread running this index's cut, so a close made from that very thread does not wait for itself. */
   private volatile Thread segmentCutThread;
@@ -649,6 +651,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   // Run by the cut task after its last look at the buffer, before it ends, so a test can write in that window
   private volatile Runnable afterSegmentCutTurnForTest;
+  // Run by a cut before its first read of the buffer, so a test can change the buffer between the task's look at it and the cut's
+  private volatile Runnable beforeSegmentCutReadForTest;
   // Run by a cut between writing its segment files and publishing the segment, so a test can write or close in between
   private volatile Runnable beforeSegmentPublishForTest;
   // Run by a merge between writing the merged segment's files and publishing it
@@ -1404,7 +1408,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final long checksum = LSMVectorIndexSegmentFile.checksumOfIds(renumbered, metadata.dimensions, metadata.similarityFunction,
           segment.loaded.graphLength());
       kept.add(segment.withIds(
-          new LSMVectorIndexSegmentList.Entry(segment.entry.number(), renumbered.length, minId, maxId, checksum), renumbered));
+          new LSMVectorIndexSegmentList.Entry(segment.entry.number(), renumbered.length, minId, maxId, checksum,
+              segment.entry.graphChecksum()), renumbered));
     }
     final LSMVectorIndexSegments.Segment[] remapped = kept.toArray(new LSMVectorIndexSegments.Segment[0]);
     // Served by the new ids from here on, whatever the disk does
@@ -5194,7 +5199,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // unlike rebuildGraphBeforeSearch() - then rebuilds the whole graph when a session that built or wrote
         // closes, with nothing to flush. The mutation counter is already guarded against this same loop above
         // ("would rebuild itself forever"); the state flag was not.
-        final boolean hasPendingWrites = !remaining.isEmpty();
+        // A write this build missed that a cut moved into a delta segment before the publish (issue #13954) is as pending as one still
+        // in the buffer: the segment keeps serving it, and only a later rebuild takes it into the graph
+        final boolean hasPendingWrites = !remaining.isEmpty() || segmentsHoldIdsTheGraphLacks(finalActiveVectorIds);
 
         // The survivors are published FIRST, and the orphans queued through the door afterwards, rather than the
         // one addAll() this replaces (PR #7360 review). addAll() went around queueDeltaEntry(), so the payload
@@ -5372,7 +5379,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
                   // holds it as firmly as the field did (issue #12380): hand it back now, as the publication does for the
                   // generation before it
                   releasePooledSearchers();
-                  if (deltaVectors.isEmpty())
+                  // Nothing pending: no buffer row, and no segment row the graph lacks (issue #13954), as the publish decided above
+                  if (deltaVectors.isEmpty() && !segmentsHoldIdsTheGraphLacks(ordinalToVectorId))
                     this.graphState = GraphState.IMMUTABLE;
                 } finally {
                   lock.writeLock().unlock();
@@ -7769,6 +7777,22 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * record on the aborted vector, so the allocator stays past it as it stays past a tombstoned id.
    */
   private int maxSegmentVectorId() {
+    int max = maxPublishedSegmentVectorId();
+    // Not loaded yet: an index that does not know its dimensions at open (a follower, which learns them from the vectors it replicates
+    // and never saves them; a crash before the schema save) cannot validate its segments, and its first put allocates an id before
+    // they are loaded. What the list names is kept burnt all the same, read off the list alone
+    if (!segmentsLoaded) {
+      final String base = segmentBasePath();
+      final LSMVectorIndexSegmentList.Content listed = base != null ? new LSMVectorIndexSegmentList(base).read() : null;
+      if (listed != null)
+        for (final LSMVectorIndexSegmentList.Entry entry : listed.entries())
+          max = Math.max(max, entry.maxId());
+    }
+    return max;
+  }
+
+  /** The highest vector id a published delta segment holds, or -1. */
+  private int maxPublishedSegmentVectorId() {
     int max = -1;
     for (final LSMVectorIndexSegments.Segment segment : segments.snapshot())
       max = Math.max(max, segment.entry.maxId());
@@ -11707,14 +11731,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   /**
    * Offers one pass of {@link #findNeighborsFromVectorGrouped}'s search output to the group cap, interleaved with
-   * whatever the delta buffer has that is at least as near (issue #6501). The nodes arrive in descending score order
-   * and every pass is strictly worse than the one before it, so feeding successive passes into the same
-   * {@link GroupedSearchState} keeps the whole walk in rank order: the {@code groupSize} members admitted for a group
-   * really are its best, and the {@code limit} groups admitted really are the nearest.
+   * whatever the delta buffer has that is at least as near (issue #6501), and with the rows the delta segments' walks find at least as
+   * near (issue #13954). The nodes arrive in descending score order and every pass is strictly worse than the one before it, so
+   * feeding successive passes into the same {@link GroupedSearchState} keeps what the walks return in rank order: the
+   * {@code groupSize} members admitted for a group are its best among the candidates the walks reached, and the {@code limit} groups
+   * admitted the nearest of those. The walks are approximate graph walks, the main graph's and the segments' alike, so that is the
+   * ranking of an ANN search, not an exact one: a row reachable only past a lower-scoring frontier node can be missed or come late.
    */
   private void admitGroupedCandidates(final SearchResult searchResult, final int[] ordinalToVectorId,
       final GroupedSearchState state, final TransactionVectorOverlay overlay, final LSMVectorIndexSegments.SegmentWalk segmentWalk,
       final int segmentStep) {
+    final int[] forcedUnreadable = forcedUnreadableVectorIdsForTest;
     for (final SearchResult.NodeScore nodeScore : searchResult.getNodes()) {
       if (state.isFull())
         return;
@@ -11735,22 +11762,27 @@ public class LSMVectorIndex implements Index, IndexInternal {
         state.deletedOrNull++;
         continue;
       }
-      final float distance = scoreToDistance(metadata.similarityFunction, nodeScore.score);
+      final float score = forcedUnreadable != null && holdsId(forcedUnreadable, vectorId) ? UNREADABLE_NODE_SCORE : nodeScore.score;
+      final float distance = scoreToDistance(metadata.similarityFunction, score);
 
-      // The delta segments' rows at least as near as this candidate have to be offered before it, as the buffer's all are: a
-      // segment whose walk has not reached this far is walked deeper first (issue #13954). Only for a candidate the cap would take:
-      // one it turns away (a full group, past maxDistance) takes no slot a nearer row is owed, and deepening for it would walk the
-      // segments after every candidate of a dominant group. Such a candidate does not drain either: the segments are not known to
-      // be walked out to its distance, so draining to it could admit a row of one segment before a nearer one of another. The rows
-      // it leaves are drained by the next candidate the cap takes, or at the end. An unreadable node is not deepened for (its score
-      // says nothing about where it lies), and drains as a candidate always has.
+      // The delta segments' rows the walks find at least as near as this candidate are offered before it, as the buffer's all are: a
+      // segment whose walk has not reached this far is walked deeper first (issue #13954). The walks are approximate, as the main
+      // graph's own is, so this orders the segments' rows as well as their walks find them, not exactly. Only for a candidate the cap
+      // would take: one it turns away (a full group, past maxDistance) takes no slot a nearer row is owed, and deepening for it would
+      // walk the segments after every candidate of a dominant group. Such a candidate does not drain either: the segments are not
+      // known to be walked out to its distance, so draining to it could admit a row of one segment before a nearer one of another.
+      // The rows it leaves are drained by the next candidate the cap takes, or at the end. An unreadable node scores the floor, so
+      // every row outranks it: the segments are offered whole first (what the walks have not offered yet, as the buffer's scan
+      // offers every buffer row before it), rather than letting it take a slot a segment row is owed
       if (segmentWalk != null) {
         if (distance >= state.maxDistance || !state.wouldAdmit(rid)) {
           state.admit(rid, distance);
           continue;
         }
-        if (!isUnreadableNodeScore(nodeScore.score))
-          segmentWalk.deepenTo(nodeScore.score, segmentStep, state::offerSegmentRow);
+        if (isUnreadableNodeScore(score))
+          segmentWalk.drainRest(state::offerSegmentRow);
+        else
+          segmentWalk.deepenTo(score, segmentStep, state::offerSegmentRow);
       }
 
       // Everything in the delta buffer at least as near as this graph candidate outranks it, so it goes first. Ties
@@ -13174,10 +13206,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
       count++;
     }
 
-    /** The {@code keep} highest-scored hits as rows, in no particular order (every merge ranks them itself). */
+    /**
+     * The {@code keep} highest-scored hits as rows, in no particular order (every merge ranks them itself). A vector id offered by two
+     * segments (an id a rebuild left unreachable and re-queued while its segment stayed, cut again into another) keeps its best hit
+     * only when the hits are more than {@code keep}: two copies of it would take two of the slots, and the merge, which drops the
+     * second by RID, would have lost the row the second slot was owed to. With no more hits than slots every hit is kept and the merge
+     * drops the copy, so nothing is spent on finding it. By vector id: a RID has one live vector id (a re-embedding tombstones the old
+     * one, which the walks skip), so that is one row per RID, found on primitives.
+     */
     private List<DeltaVectorEntry> best(final int keep) {
       if (count == 0)
         return Collections.emptyList();
+      if (keep < count)
+        onePerVectorId();
       int[] chosen = null;
       int chosenCount = count;
       if (keep < count) {
@@ -13200,6 +13241,49 @@ public class LSMVectorIndex implements Index, IndexInternal {
         rows.add(new SegmentRow(ids[position], rids[position], scores[position]));
       }
       return rows;
+    }
+
+    /**
+     * Compacts the hits to the best one of each vector id, in place: one primitive array of (id, position) pairs, sorted so the copies of
+     * an id sit side by side.
+     */
+    private void onePerVectorId() {
+      final long[] byId = new long[count];
+      for (int i = 0; i < count; i++)
+        byId[i] = ((long) ids[i] << 32) | (i & 0xFFFFFFFFL);
+      Arrays.sort(byId);
+      boolean duplicated = false;
+      for (int i = 1; i < count && !duplicated; i++)
+        duplicated = (int) (byId[i] >> 32) == (int) (byId[i - 1] >> 32);
+      if (!duplicated)
+        return;
+      // The position of the best hit of each id, first occurrence of each id in the original order
+      final boolean[] dropped = new boolean[count];
+      for (int i = 0; i < count; ) {
+        final int id = (int) (byId[i] >> 32);
+        int best = (int) byId[i];
+        int j = i + 1;
+        for (; j < count && (int) (byId[j] >> 32) == id; j++) {
+          final int other = (int) byId[j];
+          if (scores[other] > scores[best]) {
+            dropped[best] = true;
+            best = other;
+          } else
+            dropped[other] = true;
+        }
+        i = j;
+      }
+      int kept = 0;
+      for (int i = 0; i < count; i++)
+        if (!dropped[i]) {
+          ids[kept] = ids[i];
+          rids[kept] = rids[i];
+          scores[kept] = scores[i];
+          kept++;
+        }
+      for (int i = kept; i < count; i++)
+        rids[i] = null;
+      count = kept;
     }
 
     private void siftUp(final int[] heap, int at) {
@@ -13283,6 +13367,20 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   /** The vector ids a test declares unreachable in the next build's graph, on top of what the walk finds. */
   private volatile int[] forcedUnreachableVectorIdsForTest;
+  // Vector ids a grouped walk takes for unreadable nodes (their vector read failed), whatever they scored: a read failure a test cannot
+  // otherwise cause on a node whose record still resolves
+  private volatile int[] forcedUnreadableVectorIdsForTest;
+
+  void setForcedUnreadableVectorIdsForTest(final int[] vectorIds) {
+    forcedUnreadableVectorIdsForTest = vectorIds;
+  }
+
+  private static boolean holdsId(final int[] ids, final int id) {
+    for (final int each : ids)
+      if (each == id)
+        return true;
+    return false;
+  }
 
   void setForcedUnreachableVectorIdsForTest(final int[] vectorIds) {
     forcedUnreachableVectorIdsForTest = vectorIds;
@@ -15128,7 +15226,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // search that resolved this instance before the swap is then refused as retriable (searchableSegments), not answered short
     closePublishedSegments(true);
     // A cut the JVM-wide build pool refused and remembered would keep this retired instance reachable from it
-    LSMVectorIndexSegments.BUILD_POOL.forget(this);
+    segmentBuildPool.forget(this);
   }
 
   /**
@@ -15243,7 +15341,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     awaitSegmentCut();
     closePublishedSegments(false);
     // Nor may the JVM-wide build pool keep a closed (or dropped, which closes) index reachable through a refusal it remembered
-    LSMVectorIndexSegments.BUILD_POOL.forget(this);
+    segmentBuildPool.forget(this);
 
     // Issue #6657, closing a false-negative gap in the deferral flag above: flush() runs BEFORE this method, so
     // an async rebuild that flush() found already holding graphBuildLock - and therefore skipped marking, trusting
@@ -16308,6 +16406,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
     afterSegmentCutTurnForTest = hook;
   }
 
+  void setBeforeSegmentCutReadForTest(final Runnable hook) {
+    beforeSegmentCutReadForTest = hook;
+  }
+
   void setBeforeOnDiskGraphSwapForTest(final Runnable hook) {
     beforeOnDiskGraphSwapForTest = hook;
   }
@@ -16319,7 +16421,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * is counted as skipped; the pool asks this index again once a thread frees, and so does the next write.
    */
   void maybeCutSegment() {
-    maybeCutSegment(LSMVectorIndexSegments.BUILD_POOL);
+    maybeCutSegment(segmentBuildPool);
+  }
+
+  /** Cuts on {@code pool} from now on, a test's own one-thread pool, and forgets refusals there on a close or a retirement. */
+  void setBuildPoolForTest(final LSMVectorIndexSegments.BuildPool pool) {
+    segmentBuildPool = pool;
   }
 
   /** {@link #maybeCutSegment()} on {@code pool}, a test's own to make a submission fail. */
@@ -16354,25 +16461,32 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final AtomicBoolean drained = new AtomicBoolean();
     final boolean taken;
     try {
-      // Refused for want of a thread, this index is remembered by the pool, which asks it again once a thread frees: an index that
-      // stops writing is not left with its buffer past the segment size
       taken = pool.trySubmit(() -> runSegmentCuts(base, drained), () -> {
         ended.run();
         // Also when a commit whose entries the task left in the buffer concluded while it ran: that conclusion found the cut in flight
         // and could not submit one itself
         if (drained.get() || aReplayHoldingBackTheCutConcluded())
           maybeCutSegment(pool);
-      }, this, () -> maybeCutSegment(pool));
+      });
     } catch (final Throwable e) {
-      // The submission itself failed (no thread for a worker): the pool gave the admission back, the flag is cleared here
+      // The submission itself failed (no thread for a worker): the pool gave the admission back, the flag is cleared here. Then the
+      // index is remembered for the next task to end on this pool, as a refusal is: a retry the pool ran while the flag was still set
+      // was spent on nothing
       ended.run();
+      pool.rememberFailedSubmission(this, () -> maybeCutSegment(pool));
+      if (!valid || superseded)
+        pool.forget(this);
       throw e;
     }
     if (!taken) {
       metrics.incrementSegmentCutsSkipped();
       ended.run();
-      // A close or a supersede that ran its forget() while this refusal was being remembered would leave the retired instance
-      // reachable from the pool: both flags are written before that forget(), and the refusal is fully remembered by now
+      // Refused for want of a thread, this index is remembered by the pool, which asks it again once a thread frees: an index that
+      // stops writing is not left with its buffer past the segment size. Only now that the flag is clear: a thread freed in the
+      // meantime runs the retry at once, which would otherwise find the cut still in flight and be spent on nothing
+      pool.rememberRefusal(this, () -> maybeCutSegment(pool));
+      // A close or a supersede that ran its forget() before the refusal was remembered would leave the retired instance reachable from
+      // the pool: both flags are written before that forget(), and the refusal is fully remembered by now
       if (!valid || superseded)
         pool.forget(this);
     }
@@ -16413,7 +16527,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
           drained.set(segmentSize > 0);
         else {
           final int outcome = cutSegment(base, segmentSize);
-          if (outcome == CUT_FAILED)
+          if (outcome == CUT_STOPPED)
+            // The buffer the cut read was below the segment size (a delete's replay or a rebuild's trim took rows out after the look
+            // above), or the cut's snapshot went stale: a write that refilled it meanwhile found the cut in flight and submitted
+            // nothing, so the end of the task looks once more, as below. A closing or retired index is not asked again
+            drained.set(valid && !superseded);
+          else if (outcome == CUT_FAILED)
             backOffSegmentCuts(segmentSize, null);
           else if (outcome == CUT_SHORT)
             // Not a failure: the buffer holds entries that cannot be read, which stay in it. Asked again once more were written
@@ -16473,6 +16592,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private int cutSegment(final String base, final int segmentSize) throws IOException {
     final long start = System.nanoTime();
+    final Runnable readHook = beforeSegmentCutReadForTest;
+    if (readHook != null)
+      readHook.run();
     final List<DeltaVectorEntry> pinned;
     final int epoch;
     lock.readLock().lock();
@@ -16599,19 +16721,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // The graph parameters of the main graph build, so a segment walks like the main graph does. Written under staging names of
       // this cut only, renamed to the final ones at the publish
-      final Long checksum;
+      final LSMVectorIndexSegmentFile.Written written;
       segmentBuildOffIndex = true;
       try {
         final Runnable buildHook = duringSegmentBuildForTest;
         if (buildHook != null)
           buildHook.run();
-        checksum = LSMVectorIndexSegments.buildAndWrite(file, vectors, segmentIds, metadata.dimensions, metadata.similarityFunction,
+        written = LSMVectorIndexSegments.buildAndWrite(file, vectors, segmentIds, metadata.dimensions, metadata.similarityFunction,
             metadata.maxConnections, metadata.beamWidth, metadata.neighborOverflowFactor, metadata.alphaDiversityRelaxation,
             metadata.addHierarchy, () -> !valid || superseded, () -> segmentBuildOffIndex = false);
       } finally {
         segmentBuildOffIndex = false;
       }
-      if (checksum == null)
+      if (written == null)
         return CUT_STOPPED;
 
       final Runnable hook = beforeSegmentPublishForTest;
@@ -16619,7 +16741,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         hook.run();
 
       final LSMVectorIndexSegmentList.Entry entry = new LSMVectorIndexSegmentList.Entry(number, count, segmentIds[0],
-          segmentIds[count - 1], checksum);
+          segmentIds[count - 1], written.ids(), written.graph());
 
       lock.writeLock().lock();
       try {
@@ -16644,7 +16766,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // Flagged before the rename, so a rename that fails halfway still removes the final name it did write
         renamed = true;
         file.publishStaged();
-        loaded = file.load(metadata.dimensions, metadata.similarityFunction, checksum);
+        loaded = file.loadWritten(metadata.dimensions, metadata.similarityFunction, written.ids());
         if (loaded == null)
           return CUT_FAILED;
 
@@ -16806,17 +16928,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
     boolean renamed = false;
     boolean published = false;
     try {
-      Long checksum = null;
+      LSMVectorIndexSegmentFile.Written written = null;
       if (file != null) {
         segmentBuildOffIndex = true;
         try {
-          checksum = LSMVectorIndexSegments.buildAndWrite(file, mergedVectors, segmentIds, metadata.dimensions,
+          written = LSMVectorIndexSegments.buildAndWrite(file, mergedVectors, segmentIds, metadata.dimensions,
               metadata.similarityFunction, metadata.maxConnections, metadata.beamWidth, metadata.neighborOverflowFactor,
               metadata.alphaDiversityRelaxation, metadata.addHierarchy, () -> !valid || superseded, () -> segmentBuildOffIndex = false);
         } finally {
           segmentBuildOffIndex = false;
         }
-        if (checksum == null)
+        if (written == null)
           return CUT_STOPPED;
       }
 
@@ -16837,11 +16959,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // Flagged before the rename, so a rename that fails halfway still removes the final name it did write
           renamed = true;
           file.publishStaged();
-          loaded = file.load(metadata.dimensions, metadata.similarityFunction, checksum);
+          loaded = file.loadWritten(metadata.dimensions, metadata.similarityFunction, written.ids());
           if (loaded == null)
             return CUT_FAILED;
           merged = new LSMVectorIndexSegments.Segment(
-              new LSMVectorIndexSegmentList.Entry(number, count, segmentIds[0], segmentIds[count - 1], checksum), loaded);
+              new LSMVectorIndexSegmentList.Entry(number, count, segmentIds[0], segmentIds[count - 1], written.ids(), written.graph()),
+              loaded);
         }
 
         final LSMVectorIndexSegments.Segment[] current = segments.snapshot();
@@ -16980,6 +17103,24 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * Whether a published segment holds a live vector id that {@code sortedGraphIds}, the ordinal map of the main graph, does not: a
+   * write the graph never took in, pending for the next rebuild. An id the graph holds at an unreachable ordinal is not one: no rebuild
+   * repairs it (a build orphans a fresh set), so it is not pending work. Stops at the first such id; a segment the rebuild kept holds
+   * one in its first ids unless it was kept for unreachable ordinals alone. <b>The caller must hold {@link #lock}.</b>
+   */
+  private boolean segmentsHoldIdsTheGraphLacks(final int[] sortedGraphIds) {
+    final LSMVectorIndexSegments.Segment[] published = segments.snapshot();
+    if (published.length == 0)
+      return false;
+    final VectorLocationIndex locations = vectorIndex();
+    for (final LSMVectorIndexSegments.Segment segment : published)
+      for (final int id : segment.loaded.ordinalToVectorId())
+        if (id >= 0 && (sortedGraphIds == null || Arrays.binarySearch(sortedGraphIds, id) < 0) && locations.isLive(id))
+          return true;
+    return false;
+  }
+
+  /**
    * Removes from the buffer the entries whose vector id is in {@code sortedIds}, into a new list so a holder of the old one keeps
    * a stable view. <b>The caller must hold {@link #lock}'s write lock.</b>
    */
@@ -17035,7 +17176,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * Loads the delta segments the {@code .vecsegs} list names (issue #13954), once per instance: at schema load, or later when the
    * dimensions were not known yet, and always before the first cut (which rewrites the list from the published segments) and the
    * first persisted-graph decision (whose gap leaves out what the segments hold). A segment whose files are missing, whose header
-   * names another dimension or similarity (an index dropped and created again under the same name), or whose ids fail their
+   * names another dimension or similarity (an index dropped and created again under the same name), or whose ids or graph fail their
    * checksum is dropped: the list is rewritten without it and its vectors are left to the gap, which puts them back into the buffer.
    * The segment files no list names and no writer of this JVM holds are deleted. A read-only database loads and deletes nothing it
    * would have to write.
@@ -17074,12 +17215,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
     } else if (listed != null)
       for (final LSMVectorIndexSegmentList.Entry entry : listed.entries()) {
         final LSMVectorIndexSegmentFile.Loaded segment = new LSMVectorIndexSegmentFile(base, entry.number()).load(metadata.dimensions,
-            metadata.similarityFunction, entry.checksum());
+            metadata.similarityFunction, entry.checksum(), entry.graphChecksum());
         if (segment == null || segment.ordinalToVectorId().length != entry.count()) {
           if (segment != null)
             closeQuietly(segment);
           LogManager.instance().log(this, Level.WARNING,
-              "Delta segment %d of index %s cannot be served (missing, unreadable or built for another index): dropped, its vectors "
+              "Delta segment %d of index %s cannot be served (missing, unreadable, corrupt or built for another index): dropped, its vectors "
                   + "return to the delta buffer", entry.number(), indexName);
           invalid++;
           continue;
@@ -17107,7 +17248,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           segments.publish(next);
         publishedAll = true;
         // Whichever of this and the location load comes first, the allocator ends past every id a listed segment holds
-        nextId.accumulateAndGet(maxSegmentVectorId() + 1, Math::max);
+        nextId.accumulateAndGet(maxPublishedSegmentVectorId() + 1, Math::max);
         // Reached through the late load of an index whose dimensions were unknown at open: a main graph may be published by then,
         // and the segments it covers are dropped like a rebuild drops them
         if (writable && ordinalToVectorId != null && ordinalToVectorId.length > 0)

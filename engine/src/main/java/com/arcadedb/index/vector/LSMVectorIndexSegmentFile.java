@@ -34,15 +34,18 @@ import io.github.jbellis.jvector.vector.types.VectorFloat;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
 import java.util.logging.Level;
+import java.util.zip.CRC32C;
 
 /**
  * One delta segment of an LSM vector index: a small immutable JVector graph with its vectors inline ({@code .vecseg}) and
@@ -56,6 +59,11 @@ import java.util.logging.Level;
  * was written with (a long), count, then {@code count} ints, then an FNV-1a checksum of everything before it. A graph file of
  * another length is not the one the ids describe, and the segment is dropped. The ids are plain ints and are not required to be
  * ascending: a negative id marks an ordinal that compaction found dead.
+ * <p>
+ * The graph file's body is pinned by a CRC32C of its bytes ({@link #graphChecksumOf}), taken once it is forced to the disk and
+ * recorded with the segment in the {@code .vecsegs} list: {@link #load} reads the file through once and drops a segment whose bytes
+ * changed at the same length (a flipped bit, a torn write inside the body), which the length check cannot see and a search would
+ * otherwise serve as wrong distances or wrong neighbours.
  */
 public class LSMVectorIndexSegmentFile {
   public static final String GRAPH_EXT = "vecseg";
@@ -64,6 +72,11 @@ public class LSMVectorIndexSegmentFile {
   static final         int  MAGIC          = 0x56534547; // "VSEG"
   static final         int  FORMAT_VERSION = 2;
   static final         int  HEADER_BYTES   = 5 * Integer.BYTES + Long.BYTES;
+  /** The block a graph file is read in to checksum it. */
+  private static final int  CHECKSUM_BLOCK = 1 << 16;
+
+  /** Graph files read through for their checksum, by the whole JVM: one per write and one per open, for tests. */
+  private static final AtomicLong GRAPH_CHECKSUM_READS = new AtomicLong();
 
   /** Makes the staging names of every writer of the JVM unique, see {@link #writeStaged}. */
   private static final AtomicLong STAGING_SEQUENCE = new AtomicLong();
@@ -85,6 +98,15 @@ public class LSMVectorIndexSegmentFile {
     final String staging = "." + ProcessHandle.current().pid() + "-" + STAGING_SEQUENCE.incrementAndGet() + ".tmp";
     this.graphStaged = graphPath.resolveSibling(graphPath.getFileName() + staging);
     this.idsStaged = idsPath.resolveSibling(idsPath.getFileName() + staging);
+  }
+
+  /**
+   * What a write produced: the checksums the segment list records for the segment.
+   *
+   * @param ids   the checksum of the ids file (its last 8 bytes)
+   * @param graph the CRC32C of the graph file
+   */
+  public record Written(long ids, long graph) {
   }
 
   /**
@@ -124,22 +146,22 @@ public class LSMVectorIndexSegmentFile {
   /**
    * Writes the graph with its vectors inline, then the ids, and renames both into place.
    *
-   * @return the checksum of the ids file, to be recorded in the segment list
+   * @return the checksums of both files, to be recorded in the segment list
    */
-  public long write(final ImmutableGraphIndex graph, final RandomAccessVectorValues vectors, final int[] ordinalToVectorId,
+  public Written write(final ImmutableGraphIndex graph, final RandomAccessVectorValues vectors, final int[] ordinalToVectorId,
       final int dimensions, final VectorSimilarityFunction similarity) throws IOException {
-    final long checksum = writeStaged(graph, vectors, ordinalToVectorId, dimensions, similarity);
+    final Written written = writeStaged(graph, vectors, ordinalToVectorId, dimensions, similarity);
     publishStaged();
-    return checksum;
+    return written;
   }
 
   /**
    * Writes the graph and the ids under staging names unique to this writer, leaving the final names untouched. Followed by
    * {@link #publishStaged()} or {@link #discardStaged()}.
    *
-   * @return the checksum of the ids file
+   * @return the checksums of both files
    */
-  public long writeStaged(final ImmutableGraphIndex graph, final RandomAccessVectorValues vectors, final int[] ordinalToVectorId,
+  public Written writeStaged(final ImmutableGraphIndex graph, final RandomAccessVectorValues vectors, final int[] ordinalToVectorId,
       final int dimensions, final VectorSimilarityFunction similarity) throws IOException {
     final Path parent = graphPath.getParent();
     if (parent != null)
@@ -157,7 +179,9 @@ public class LSMVectorIndexSegmentFile {
       }
       // The rename only makes the name durable: the content behind it must be on the disk first
       FileUtils.syncFile(graphStaged.toFile());
-      return writeIdsFile(ordinalToVectorId, dimensions, similarity, Files.size(graphStaged), idsStaged);
+      // Read back once it is forced, while it is still in the page cache: what the list records is what the disk was handed
+      final long graphChecksum = graphChecksumOf(graphStaged);
+      return new Written(writeIdsFile(ordinalToVectorId, dimensions, similarity, Files.size(graphStaged), idsStaged), graphChecksum);
     } catch (final IOException | RuntimeException e) {
       discardStaged();
       throw e;
@@ -208,10 +232,30 @@ public class LSMVectorIndexSegmentFile {
   }
 
   /**
+   * @param expectedChecksum      the checksum of the ids file the segment list records
+   * @param expectedGraphChecksum the CRC32C of the graph file the segment list records
+   *
    * @return the opened segment, or {@code null} when a file is missing or unreadable, the header does not describe an
-   * index of the expected dimensions and similarity, or the checksum is not the expected one
+   * index of the expected dimensions and similarity, or a checksum is not the expected one
    */
-  public Loaded load(final int expectedDimensions, final VectorSimilarityFunction expectedSimilarity, final long expectedChecksum) {
+  public Loaded load(final int expectedDimensions, final VectorSimilarityFunction expectedSimilarity, final long expectedChecksum,
+      final long expectedGraphChecksum) {
+    return load(expectedDimensions, expectedSimilarity, expectedChecksum, expectedGraphChecksum, true);
+  }
+
+  /**
+   * Opens the segment this writer has just written and published, without reading its graph file through for the checksum: the write
+   * took that checksum from the very file, forced, moments earlier on this thread. For the publish of a cut or a merge, which opens the
+   * segment under the index write lock, where a read of the whole file would hold every writer and searcher of the index. The ids are
+   * still checked, which costs a read of the small ids file.
+   */
+  public Loaded loadWritten(final int expectedDimensions, final VectorSimilarityFunction expectedSimilarity,
+      final long expectedChecksum) {
+    return load(expectedDimensions, expectedSimilarity, expectedChecksum, 0L, false);
+  }
+
+  private Loaded load(final int expectedDimensions, final VectorSimilarityFunction expectedSimilarity, final long expectedChecksum,
+      final long expectedGraphChecksum, final boolean verifyGraph) {
     if (!Files.exists(graphPath) || !Files.exists(idsPath))
       return null;
 
@@ -226,6 +270,17 @@ public class LSMVectorIndexSegmentFile {
     final int[] ids = readIds(expectedDimensions, expectedSimilarity, expectedChecksum, graphLength);
     if (ids == null)
       return null;
+    // After the ids, which are cheap to check: a segment they already disqualify is not read through
+    if (verifyGraph)
+      try {
+        if (graphChecksumOf(graphPath) != expectedGraphChecksum) {
+          LogManager.instance().log(this, Level.WARNING, "Vector segment '%s' fails its checksum: ignoring the segment", graphPath);
+          return null;
+        }
+      } catch (final IOException e) {
+        LogManager.instance().log(this, Level.WARNING, "Could not read the vector segment '%s': %s", graphPath, e.getMessage());
+        return null;
+      }
 
     ReaderSupplier reader = null;
     try {
@@ -262,6 +317,10 @@ public class LSMVectorIndexSegmentFile {
     moveIntoPlace(idsPath, target.idsPath);
     FileUtils.forceDirectory(target.idsPath.getParent());
     return target;
+  }
+
+  static long graphChecksumReadsForTest() {
+    return GRAPH_CHECKSUM_READS.get();
   }
 
   /** Removes both final files and this writer's staged ones, quietly. */
@@ -308,6 +367,21 @@ public class LSMVectorIndexSegmentFile {
       LogManager.instance().log(this, Level.WARNING, "Could not read the vector segment ids '%s': %s", idsPath, e.getMessage());
       return null;
     }
+  }
+
+  /** The CRC32C of the whole file at {@code path}, read in blocks through one reused buffer. */
+  static long graphChecksumOf(final Path path) throws IOException {
+    GRAPH_CHECKSUM_READS.incrementAndGet();
+    final CRC32C crc = new CRC32C();
+    final ByteBuffer buffer = ByteBuffer.allocate(CHECKSUM_BLOCK);
+    try (final FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+      while (channel.read(buffer) >= 0) {
+        buffer.flip();
+        crc.update(buffer);
+        buffer.clear();
+      }
+    }
+    return crc.getValue();
   }
 
   /**

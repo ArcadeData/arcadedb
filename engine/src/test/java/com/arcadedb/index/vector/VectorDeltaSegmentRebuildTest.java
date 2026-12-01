@@ -56,6 +56,7 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
@@ -145,6 +146,7 @@ class VectorDeltaSegmentRebuildTest {
       cutBefore.add(id);
 
     final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final AtomicReference<Thread> writerRef = new AtomicReference<>();
     index.setAfterLiveSetReadForTest(() -> {
       final Thread writer = new Thread(() -> {
         try {
@@ -153,6 +155,7 @@ class VectorDeltaSegmentRebuildTest {
           failure.set(t);
         }
       });
+      writerRef.set(writer);
       writer.start();
       try {
         // Bounded: a writer stuck behind the build that waits here would hang the test instead of failing it
@@ -169,6 +172,7 @@ class VectorDeltaSegmentRebuildTest {
       index.buildVectorGraphNow();
     } finally {
       index.setAfterLiveSetReadForTest(null);
+      joinWriter(writerRef);
     }
     assertThat(failure.get()).as("the writes made during the rebuild").isNull();
 
@@ -182,6 +186,63 @@ class VectorDeltaSegmentRebuildTest {
     assertThat((long) stillHeld).as("ids of segments the rebuild covered still held").isLessThanOrEqualTo(
         200L * stat(index, "unreachableGraphNodes"));
 
+    assertEveryRecordFoundOnce(index);
+  }
+
+  /**
+   * Writes the rebuild did not read, all cut into segments before it publishes: its buffer is empty, but the segments hold rows its
+   * graph lacks, so the graph stays MUTABLE (the next search past the threshold, or the close, rebuilds them in) rather than turning
+   * IMMUTABLE with work pending. Also when the graph is swapped for its on-disk form afterwards.
+   */
+  @Test
+  void aRebuildWhoseMissedWritesWereCutIntoSegmentsStaysMutable() throws Exception {
+    rebuildWithItsMissedWritesCut("");
+  }
+
+  @Test
+  void aRebuildReloadedFromDiskWhoseMissedWritesWereCutStaysMutable() throws Exception {
+    rebuildWithItsMissedWritesCut(", \"storeVectorsInGraph\": true");
+  }
+
+  private void rebuildWithItsMissedWritesCut(final String extra) throws Exception {
+    final LSMVectorIndex index = createIndex("COSINE", extra);
+    buildMainGraph(index);
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 200);
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final AtomicReference<Thread> writerRef = new AtomicReference<>();
+    final AtomicInteger bufferedAtPublish = new AtomicInteger(-1);
+    index.setAfterLiveSetReadForTest(() -> {
+      final Thread writer = new Thread(() -> {
+        try {
+          insert(1_000);
+        } catch (final Throwable t) {
+          failure.set(t);
+        }
+      });
+      writerRef.set(writer);
+      writer.start();
+      try {
+        // Bounded: a writer stuck behind the build that waits here would hang the test instead of failing it
+        writer.join(TimeUnit.MINUTES.toMillis(2));
+        if (writer.isAlive())
+          throw new AssertionError("the writer did not finish within 2 minutes");
+        awaitCutsSettled(index, 200);
+        bufferedAtPublish.set(index.getDeltaSizeForTest());
+      } catch (final Throwable t) {
+        failure.set(t);
+      }
+    });
+    try {
+      index.buildVectorGraphNow();
+    } finally {
+      index.setAfterLiveSetReadForTest(null);
+      joinWriter(writerRef);
+    }
+    assertThat(failure.get()).as("the writes made during the rebuild").isNull();
+    assertThat(bufferedAtPublish.get()).as("buffer as the rebuild publishes: every missed write was cut").isZero();
+    assertThat(index.getSegmentCountForTest()).as("segments holding the missed writes").isGreaterThanOrEqualTo(5);
+    assertThat(stat(index, "graphNodeCount")).as("main graph, the missed writes left out").isEqualTo(BASE);
+    assertThat(stat(index, "graphState")).as("graph state after the rebuild (2 = MUTABLE)").isEqualTo(2L);
     assertEveryRecordFoundOnce(index);
   }
 
@@ -223,10 +284,18 @@ class VectorDeltaSegmentRebuildTest {
     assertThat(failure.get()).isNull();
     assertThat(index.getDeltaSizeForTest()).as("the replayed vector is buffered").isEqualTo(200);
 
-    // A cut while the commit is in flight: the replayed vector stays in the buffer, which leaves the cut a row short
+    // A cut while the commit is in flight: the replayed vector stays in the buffer, which leaves the cut a row short. Waited for by its
+    // turn, not by the in-flight flag alone: a submission the pool refused clears the flag too, without the cut ever looking
+    final AtomicInteger turns = new AtomicInteger();
+    index.setAfterSegmentCutTurnForTest(turns::incrementAndGet);
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 200);
-    index.maybeCutSegment();
-    Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50)).until(() -> !index.isSegmentCutInFlightForTest());
+    try {
+      index.maybeCutSegment();
+      Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50))
+          .until(() -> turns.get() >= 1 && !index.isSegmentCutInFlightForTest());
+    } finally {
+      index.setAfterSegmentCutTurnForTest(null);
+    }
     assertThat(index.getSegmentCountForTest()).as("segments cut while the commit is in flight").isZero();
     final int missedId = index.residentLocationsForTest().getVectorIdsForRid(missedRid.get())[0];
     assertThat(index.deltaVectorIdsForTest()).as("the buffer, while the commit is in flight").contains(missedId).hasSize(200);
@@ -287,6 +356,7 @@ class VectorDeltaSegmentRebuildTest {
     for (final int id : index.segmentVectorIdsForTest())
       cutBefore.add(id);
     final AtomicReference<Integer> pastSnapshot = new AtomicReference<>();
+    final AtomicReference<Thread> writerRef = new AtomicReference<>();
     index.setAfterPagesParsedForTest(() -> {
       final Thread writer = new Thread(() -> {
         try {
@@ -295,6 +365,7 @@ class VectorDeltaSegmentRebuildTest {
           failure.set(t);
         }
       });
+      writerRef.set(writer);
       writer.start();
       try {
         // Bounded: a writer stuck behind the build that waits here would hang the test instead of failing it
@@ -317,6 +388,7 @@ class VectorDeltaSegmentRebuildTest {
     } finally {
       index.setAfterPagesParsedForTest(null);
       index.setForcedUnreachableVectorIdsForTest(null);
+      joinWriter(writerRef);
     }
     assertThat(failure.get()).as("the writes made during the rebuild").isNull();
     assertThat(index.getStats().get("graphNodeCount")).as("main graph, the records committed during the build included")
@@ -403,6 +475,7 @@ class VectorDeltaSegmentRebuildTest {
     assertThat(index.residentLocationsForTest().isLive(orphan)).as("tombstoned by the replay").isFalse();
 
     final AtomicInteger hookCalls = new AtomicInteger();
+    final AtomicBoolean removerOutlivedTheHook = new AtomicBoolean();
     index.setBeforeSegmentMergePublishForTest(() -> {
       if (hookCalls.incrementAndGet() != 1)
         return;
@@ -413,6 +486,11 @@ class VectorDeltaSegmentRebuildTest {
         remover.join(TimeUnit.MINUTES.toMillis(1));
       } catch (final InterruptedException e) {
         Thread.currentThread().interrupt();
+      }
+      // The merge must publish after the rollback settled, never before: a hook whose wait timed out fails the merge instead
+      if (remover.isAlive()) {
+        removerOutlivedTheHook.set(true);
+        throw new IllegalStateException("the removal did not settle before the merge's publish");
       }
     });
     try {
@@ -426,6 +504,7 @@ class VectorDeltaSegmentRebuildTest {
       abort.countDown();
       remover.join(TimeUnit.MINUTES.toMillis(1));
     }
+    assertThat(removerOutlivedTheHook.get()).as("the remover was still running as the merge was about to publish").isFalse();
     assertThat(remover.isAlive()).as("the remover ended").isFalse();
     assertThat(failure.get()).as("the remover").isNull();
     assertThat(stat(index, "segmentMerges")).as("merges published").isEqualTo(1L);
@@ -785,11 +864,15 @@ class VectorDeltaSegmentRebuildTest {
   }
 
   private LSMVectorIndex createIndex(final String similarity) {
+    return createIndex(similarity, "");
+  }
+
+  private LSMVectorIndex createIndex(final String similarity, final String extra) {
     database.transaction(() -> {
       database.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(1).create()
           .createProperty("embedding", Type.ARRAY_OF_FLOATS);
       database.command("sql", "CREATE INDEX ON Doc (embedding) LSM_VECTOR METADATA {\"dimensions\": " + DIMENSIONS
-          + ", \"similarity\": \"" + similarity + "\", \"maxConnections\": 16, \"beamWidth\": 100}");
+          + ", \"similarity\": \"" + similarity + "\", \"maxConnections\": 16, \"beamWidth\": 100" + extra + "}");
     });
     return index();
   }
@@ -810,6 +893,22 @@ class VectorDeltaSegmentRebuildTest {
       throw new AssertionError("cuts did not settle: in flight=" + index.isSegmentCutInFlightForTest() + ", buffered="
           + index.getDeltaSizeForTest() + ", stats=" + index.getStats(), e);
     }
+  }
+
+  /**
+   * Joins, bounded, a writer a hook started, once the operation that held it back released its locks: a hook whose own wait timed out
+   * returned with the writer still running, and the teardown must not drop the database under it.
+   */
+  private static void joinWriter(final AtomicReference<Thread> writerRef) {
+    final Thread writer = writerRef.get();
+    if (writer == null)
+      return;
+    try {
+      writer.join(TimeUnit.MINUTES.toMillis(2));
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    assertThat(writer.isAlive()).as("the writer the hook started ended").isFalse();
   }
 
   private static long stat(final LSMVectorIndex index, final String name) {

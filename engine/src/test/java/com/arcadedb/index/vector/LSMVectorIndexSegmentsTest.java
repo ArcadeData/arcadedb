@@ -110,7 +110,7 @@ class LSMVectorIndexSegmentsTest {
       byId.put(ids[i], vectors.get(i));
     }
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(dir.resolve("idx").toString(), number);
-    final long checksum;
+    final LSMVectorIndexSegmentFile.Written checksum;
     try (final GraphIndexBuilder builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(values, SIMILARITY),
         DIMENSIONS, 16, 100, 1.2f, 1.2f, false, true)) {
       for (int i = 0; i < count; i++)
@@ -118,10 +118,10 @@ class LSMVectorIndexSegmentsTest {
       builder.cleanup();
       checksum = file.write(builder.getGraph(), values, ids, DIMENSIONS, SIMILARITY);
     }
-    final LSMVectorIndexSegmentFile.Loaded loaded = file.load(DIMENSIONS, SIMILARITY, checksum);
+    final LSMVectorIndexSegmentFile.Loaded loaded = file.load(DIMENSIONS, SIMILARITY, checksum.ids(), checksum.graph());
     assertThat(loaded).isNotNull();
     final LSMVectorIndexSegments.Segment segment = new LSMVectorIndexSegments.Segment(
-        new LSMVectorIndexSegmentList.Entry(number, count, firstId, firstId + count - 1, checksum), loaded);
+        new LSMVectorIndexSegmentList.Entry(number, count, firstId, firstId + count - 1, checksum.ids(), checksum.graph()), loaded);
     opened.add(segment);
     return segment;
   }
@@ -223,7 +223,7 @@ class LSMVectorIndexSegmentsTest {
         renumbered[ordinal] = next++;
       }
     final LSMVectorIndexSegments.Segment remapped = seg.withIds(
-        new LSMVectorIndexSegmentList.Entry(1, PER_SEG, 0, PER_SEG - 4, 0L), renumbered);
+        new LSMVectorIndexSegmentList.Entry(1, PER_SEG, 0, PER_SEG - 4, 0L, 0L), renumbered);
 
     assertThat(remapped.ordinalOf(-1)).as("a tombstone is no id").isEqualTo(-1);
     assertThat(remapped.ordinalOf(0)).isEqualTo(1);
@@ -306,7 +306,7 @@ class LSMVectorIndexSegmentsTest {
     final int[] counts = { 500, 100, 300, 100, 900, 200 };
     for (int i = 0; i < counts.length; i++)
       // Only the entry counts here: a stub with no graph, never searched nor closed
-      current[i] = new LSMVectorIndexSegments.Segment(new LSMVectorIndexSegmentList.Entry(i, counts[i], 0, 0, 0L),
+      current[i] = new LSMVectorIndexSegments.Segment(new LSMVectorIndexSegmentList.Entry(i, counts[i], 0, 0, 0L, 0L),
           new LSMVectorIndexSegmentFile.Loaded(null, null, new int[0]));
 
     // Six segments down to two: five merged into one, the largest left alone
@@ -346,7 +346,7 @@ class LSMVectorIndexSegmentsTest {
     LSMVectorIndexSegments.releaseNumber(base, listed);
     LSMVectorIndexSegments.releaseNumber(base, orphan);
     new LSMVectorIndexSegmentList(base).write(new LSMVectorIndexSegmentList.Content(3,
-        List.of(new LSMVectorIndexSegmentList.Entry(listed, 1, 0, 0, 0L)), 7));
+        List.of(new LSMVectorIndexSegmentList.Entry(listed, 1, 0, 0, 0L, 0L)), 7));
 
     final List<Path> kept = new ArrayList<>();
     final List<Path> deleted = new ArrayList<>();
@@ -524,7 +524,8 @@ class LSMVectorIndexSegmentsTest {
           // Another submitter is refused while this submission holds the only admission: remembered, to be asked once it frees
           assertThat(poolRef.get().trySubmit(() -> {
           }, () -> {
-          }, waiting, waitingRetries::incrementAndGet)).as("a submission while the admission is held").isFalse();
+          })).as("a submission while the admission is held").isFalse();
+          poolRef.get().rememberRefusal(waiting, waitingRetries::incrementAndGet);
           offering.countDown();
           Awaitility.await().atMost(Duration.ofMinutes(1)).pollInterval(Duration.ofMillis(5))
               .until(() -> poolRef.get().getPoolStats().poolSize() == 0);
@@ -579,6 +580,54 @@ class LSMVectorIndexSegmentsTest {
   }
 
   /**
+   * A submitter retired (closed, dropped, superseded) while its refusal is being remembered: its forget() must not slip between the two
+   * halves of the registration and leave the pool holding it in the refusal order, which the JVM-wide pool would keep until some
+   * later task's end polled it.
+   */
+  @Test
+  void aForgetDuringTheRegistrationOfARefusalLeavesNothingBehind() throws Exception {
+    final LSMVectorIndexSegments.BuildPool pool = pool(new LSMVectorIndexSegments.BuildPool(1));
+    final CountDownLatch release = new CountDownLatch(1);
+    final CountDownLatch running = new CountDownLatch(1);
+    // The thread stays busy, so the remembered retry is not run at once
+    assertThat(pool.trySubmit(() -> {
+      running.countDown();
+      try {
+        release.await(1, TimeUnit.MINUTES);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }, () -> {
+    })).isTrue();
+    assertThat(running.await(1, TimeUnit.MINUTES)).isTrue();
+
+    final Object owner = new Object();
+    final AtomicReference<Thread> forgetter = new AtomicReference<>();
+    pool.setWhileRememberingForTest(() -> {
+      final Thread t = new Thread(() -> pool.forget(owner));
+      forgetter.set(t);
+      t.start();
+      try {
+        // Expected to time out once the registration is atomic: the forget waits for it
+        t.join(200);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    try {
+      pool.rememberRefusal(owner, () -> {
+      });
+    } finally {
+      pool.setWhileRememberingForTest(null);
+    }
+    forgetter.get().join(TimeUnit.MINUTES.toMillis(1));
+    assertThat(forgetter.get().isAlive()).as("the forget ended").isFalse();
+    assertThat(pool.remembers(owner)).as("the pool still references the forgotten submitter").isFalse();
+    assertThat(pool.pendingCount()).as("submitters waiting for a thread").isZero();
+    release.countDown();
+  }
+
+  /**
    * One thread, a submitter refused while it is busy: the refusal is remembered, and the worker that frees the thread asks that
    * submitter again before its own next turn, so a submitter that stops writing is not forgotten.
    */
@@ -602,11 +651,13 @@ class LSMVectorIndexSegmentsTest {
     final AtomicInteger retries = new AtomicInteger();
     assertThat(pool.trySubmit(() -> {
     }, () -> {
-    }, owner, retries::incrementAndGet)).as("refused while the thread is busy").isFalse();
+    })).as("refused while the thread is busy").isFalse();
+    pool.rememberRefusal(owner, retries::incrementAndGet);
     // Once per submitter, however often it is refused
     assertThat(pool.trySubmit(() -> {
     }, () -> {
-    }, owner, retries::incrementAndGet)).isFalse();
+    })).isFalse();
+    pool.rememberRefusal(owner, retries::incrementAndGet);
     assertThat(pool.pendingCount()).as("submitters waiting for a thread").isEqualTo(1);
 
     release.countDown();

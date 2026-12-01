@@ -254,7 +254,9 @@ class VectorDeltaSegmentHATest extends BaseRaftHATest {
 
   private static List<String> segmentFiles(final String databasePath) {
     final String[] names = new File(databasePath).list((dir, name) -> isSegmentFile(name));
-    return names == null ? List.of() : List.of(names);
+    // A listing that failed (no such directory, an I/O error) is not an empty one: the follower check would pass without looking
+    assertThat(names).as("listing of %s", databasePath).isNotNull();
+    return List.of(names);
   }
 
   /** The three segment extensions, and a staged write of one of them. */

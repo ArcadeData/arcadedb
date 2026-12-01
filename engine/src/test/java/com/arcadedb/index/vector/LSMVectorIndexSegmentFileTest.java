@@ -91,13 +91,13 @@ class LSMVectorIndexSegmentFileTest {
     }
   }
 
-  /** Writes a small segment and returns its checksum. */
-  private long writeSegment(final LSMVectorIndexSegmentFile file, final int count, final long seed) throws Exception {
+  /** Writes a small segment and returns its checksums. */
+  private LSMVectorIndexSegmentFile.Written writeSegment(final LSMVectorIndexSegmentFile file, final int count, final long seed) throws Exception {
     return writeSegment(file, count, seed, false);
   }
 
-  /** Writes a small segment, under the writer's staging names only when {@code staged}, and returns its checksum. */
-  private long writeSegment(final LSMVectorIndexSegmentFile file, final int count, final long seed, final boolean staged)
+  /** Writes a small segment, under the writer's staging names only when {@code staged}, and returns its checksums. */
+  private LSMVectorIndexSegmentFile.Written writeSegment(final LSMVectorIndexSegmentFile file, final int count, final long seed, final boolean staged)
       throws Exception {
     final Random rng = new Random(seed);
     final JVectorIncrementalBuildTest.InMemoryVectorValues values = new JVectorIncrementalBuildTest.InMemoryVectorValues(DIMENSIONS);
@@ -128,14 +128,14 @@ class LSMVectorIndexSegmentFileTest {
     final LSMVectorIndexSegmentFile published = new LSMVectorIndexSegmentFile(base(), 5);
 
     writeSegment(discarded, 100, 1, true);
-    final long checksum = writeSegment(published, 120, 2, true);
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(published, 120, 2, true);
     published.publishStaged();
     discarded.discardStaged();
 
     try (final var listing = Files.list(dir)) {
       assertThat(listing.map(p -> p.getFileName().toString()).sorted().toList()).containsExactly("idx.5.vecseg", "idx.5.vecsegord");
     }
-    try (final LSMVectorIndexSegmentFile.Loaded loaded = published.load(DIMENSIONS, SIMILARITY, checksum)) {
+    try (final LSMVectorIndexSegmentFile.Loaded loaded = published.load(DIMENSIONS, SIMILARITY, checksum.ids(), checksum.graph())) {
       assertThat(loaded).isNotNull();
       assertThat(loaded.ordinalToVectorId()).isEqualTo(ids(120));
     }
@@ -158,12 +158,12 @@ class LSMVectorIndexSegmentFileTest {
         builder.addGraphNode(i, vectors.get(i));
       builder.cleanup();
       final ImmutableGraphIndex graph = builder.getGraph();
-      final long checksum = file.write(graph, values, ids(count), DIMENSIONS, SIMILARITY);
+      final LSMVectorIndexSegmentFile.Written checksum = file.write(graph, values, ids(count), DIMENSIONS, SIMILARITY);
 
       assertThat(file.graphPath().getFileName().toString()).isEqualTo("idx.3.vecseg");
       assertThat(file.idsPath().getFileName().toString()).isEqualTo("idx.3.vecsegord");
 
-      try (final LSMVectorIndexSegmentFile.Loaded loaded = file.load(DIMENSIONS, SIMILARITY, checksum)) {
+      try (final LSMVectorIndexSegmentFile.Loaded loaded = file.load(DIMENSIONS, SIMILARITY, checksum.ids(), checksum.graph())) {
         assertThat(loaded).isNotNull();
         assertThat(loaded.ordinalToVectorId()).isEqualTo(ids(count));
         for (int q = 0; q < 20; q++) {
@@ -177,46 +177,46 @@ class LSMVectorIndexSegmentFileTest {
   @Test
   void loadRejectsAChecksumMismatch() throws Exception {
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
-    final long checksum = writeSegment(file, 100, 1);
-    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum + 1)).isNull();
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(file, 100, 1);
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum.ids() + 1, checksum.graph())).isNull();
   }
 
   @Test
   void loadRejectsACorruptedIdsFile() throws Exception {
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
-    final long checksum = writeSegment(file, 100, 1);
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(file, 100, 1);
     final byte[] bytes = Files.readAllBytes(file.idsPath());
     bytes[bytes.length / 2] ^= 0x55;
     Files.write(file.idsPath(), bytes);
-    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum)).isNull();
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum.ids(), checksum.graph())).isNull();
   }
 
   @Test
   void loadRejectsAnotherDimension() throws Exception {
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
-    final long checksum = writeSegment(file, 100, 1);
-    assertThat(file.load(DIMENSIONS + 1, SIMILARITY, checksum)).isNull();
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(file, 100, 1);
+    assertThat(file.load(DIMENSIONS + 1, SIMILARITY, checksum.ids(), checksum.graph())).isNull();
   }
 
   @Test
   void loadRejectsAnotherSimilarity() throws Exception {
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
-    final long checksum = writeSegment(file, 100, 1);
-    assertThat(file.load(DIMENSIONS, VectorSimilarityFunction.EUCLIDEAN, checksum)).isNull();
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(file, 100, 1);
+    assertThat(file.load(DIMENSIONS, VectorSimilarityFunction.EUCLIDEAN, checksum.ids(), checksum.graph())).isNull();
   }
 
   @Test
   void loadReturnsNullWhenIdsFileMissing() throws Exception {
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
-    final long checksum = writeSegment(file, 100, 1);
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(file, 100, 1);
     Files.delete(file.idsPath());
-    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum)).isNull();
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum.ids(), checksum.graph())).isNull();
   }
 
   @Test
   void writeIdsRewritesOnlyTheIds() throws Exception {
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
-    final long checksum = writeSegment(file, 100, 1);
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(file, 100, 1);
     final byte[] graphBefore = Files.readAllBytes(file.graphPath());
 
     final int[] rewritten = ids(100);
@@ -225,8 +225,8 @@ class LSMVectorIndexSegmentFileTest {
     final long newChecksum = file.writeIds(rewritten);
 
     assertThat(Files.readAllBytes(file.graphPath())).isEqualTo(graphBefore);
-    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum)).isNull();
-    try (final LSMVectorIndexSegmentFile.Loaded loaded = file.load(DIMENSIONS, SIMILARITY, newChecksum)) {
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum.ids(), checksum.graph())).isNull();
+    try (final LSMVectorIndexSegmentFile.Loaded loaded = file.load(DIMENSIONS, SIMILARITY, newChecksum, checksum.graph())) {
       assertThat(loaded).isNotNull();
       assertThat(loaded.ordinalToVectorId()).isEqualTo(rewritten);
     }
@@ -246,8 +246,8 @@ class LSMVectorIndexSegmentFileTest {
   void segmentListRoundTrips() {
     final LSMVectorIndexSegmentList list = new LSMVectorIndexSegmentList(base());
     final LSMVectorIndexSegmentList.Content content = new LSMVectorIndexSegmentList.Content(5, List.of(
-        new LSMVectorIndexSegmentList.Entry(2, 100, 0, 198, 123456789012345L),
-        new LSMVectorIndexSegmentList.Entry(4, 7, 3, 9, -42L)), 12);
+        new LSMVectorIndexSegmentList.Entry(2, 100, 0, 198, 123456789012345L, 987654321L),
+        new LSMVectorIndexSegmentList.Entry(4, 7, 3, 9, -42L, 4294967295L)), 12);
     list.write(content);
     assertThat(dir.resolve("idx.vecsegs")).exists();
     assertThat(list.read()).isEqualTo(content);
@@ -270,21 +270,21 @@ class LSMVectorIndexSegmentFileTest {
   @Test
   void loadRejectsATruncatedGraphFile() throws Exception {
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
-    final long checksum = writeSegment(file, 200, 1);
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(file, 200, 1);
     final long length = Files.size(file.graphPath());
     try (final FileChannel channel = FileChannel.open(file.graphPath(), StandardOpenOption.WRITE)) {
       channel.truncate(length - 64);
     }
-    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum)).as("segment whose graph file lost its tail").isNull();
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum.ids(), checksum.graph())).as("segment whose graph file lost its tail").isNull();
   }
 
   /** A graph file longer than the one the ids file was written for is not the segment's graph either. */
   @Test
   void loadRejectsAGraphFileOfAnotherLength() throws Exception {
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
-    final long checksum = writeSegment(file, 200, 1);
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(file, 200, 1);
     Files.write(file.graphPath(), new byte[64], StandardOpenOption.APPEND);
-    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum)).as("segment whose graph file grew").isNull();
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum.ids(), checksum.graph())).as("segment whose graph file grew").isNull();
   }
 
   /**
@@ -294,14 +294,38 @@ class LSMVectorIndexSegmentFileTest {
   @Test
   void loadRejectsAGraphFileMissingPartOfItsBody() throws Exception {
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
-    final long checksum = writeSegment(file, 200, 1);
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(file, 200, 1);
     final byte[] bytes = Files.readAllBytes(file.graphPath());
     final int cut = bytes.length / 2;
     final byte[] shorter = new byte[bytes.length - 4096];
     System.arraycopy(bytes, 0, shorter, 0, cut);
     System.arraycopy(bytes, cut + 4096, shorter, cut, bytes.length - cut - 4096);
     Files.write(file.graphPath(), shorter);
-    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum)).as("segment whose graph file lost part of its body").isNull();
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum.ids(), checksum.graph())).as("segment whose graph file lost part of its body").isNull();
+  }
+
+  /**
+   * A graph file whose body changed at the same length (a flipped bit): the length recorded in the ids file cannot tell, the
+   * checksum of the graph file can, and the segment is not served.
+   */
+  @Test
+  void loadRejectsAGraphFileWhoseBodyChangedAtTheSameLength() throws Exception {
+    final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base(), 1);
+    final LSMVectorIndexSegmentFile.Written checksum = writeSegment(file, 200, 1);
+    assertThat(checksum.graph()).as("the checksum of the graph file as written").isEqualTo(
+        LSMVectorIndexSegmentFile.graphChecksumOf(file.graphPath()));
+    final byte[] bytes = Files.readAllBytes(file.graphPath());
+    bytes[bytes.length / 2] ^= 0x01;
+    Files.write(file.graphPath(), bytes);
+    assertThat(file.load(DIMENSIONS, SIMILARITY, checksum.ids(), checksum.graph())).as("segment whose graph body changed").isNull();
+  }
+
+  /** A list written by an earlier format (no graph checksum) reads as absent: its segments are not served unchecked. */
+  @Test
+  void aSegmentListOfTheEarlierFormatReadsNull() throws Exception {
+    Files.writeString(dir.resolve("idx.vecsegs"), "{\"version\":1,\"nextNumber\":3,\"dataFileId\":4,\"segments\":[{\"number\":1,"
+        + "\"count\":10,\"minId\":0,\"maxId\":9,\"checksum\":7}]}");
+    assertThat(new LSMVectorIndexSegmentList(base()).read()).isNull();
   }
 
   /**
@@ -351,7 +375,7 @@ class LSMVectorIndexSegmentFileTest {
     Files.createDirectory(dir.resolve("idx.vecsegs.tmp"));
     final LSMVectorIndexSegmentList list = new LSMVectorIndexSegmentList(base());
     final LSMVectorIndexSegmentList.Content content = new LSMVectorIndexSegmentList.Content(3, List.of(
-        new LSMVectorIndexSegmentList.Entry(2, 10, 0, 18, 7L)), 4);
+        new LSMVectorIndexSegmentList.Entry(2, 10, 0, 18, 7L, 8L)), 4);
     assertThat(catchThrowable(() -> list.write(content))).as("write next to a stray fixed staging name").isNull();
     assertThat(list.read()).isEqualTo(content);
   }
@@ -361,7 +385,8 @@ class LSMVectorIndexSegmentFileTest {
   void segmentListOfAnUnknownVersionReadsAsAbsentAndSweepsNothing() throws Exception {
     writeSegment(new LSMVectorIndexSegmentFile(base(), 3), 50, 1);
     Files.writeString(dir.resolve("idx.vecsegs"),
-        "{\"version\":2,\"nextNumber\":4,\"dataFileId\":1,\"segments\":[],\"segmentsV2\":[{\"number\":3}]}");
+        "{\"version\":" + (LSMVectorIndexSegmentList.VERSION + 1)
+            + ",\"nextNumber\":4,\"dataFileId\":1,\"segments\":[],\"segmentsV3\":[{\"number\":3}]}");
     assertThat(new LSMVectorIndexSegmentList(base()).read()).as("list of a newer format").isNull();
     assertThat(LSMVectorIndexSegments.sweepOrphanFiles(base())).as("files the sweep deleted").isZero();
     assertThat(dir.resolve("idx.3.vecseg")).exists();

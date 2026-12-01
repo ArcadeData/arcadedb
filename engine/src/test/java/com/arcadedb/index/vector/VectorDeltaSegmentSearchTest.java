@@ -535,32 +535,41 @@ class VectorDeltaSegmentSearchTest {
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0.01f);
     final LSMVectorIndex index = loadIntoSegments();
     final List<RID> written = new ArrayList<>(vectors.keySet());
-    final AtomicBoolean slept = new AtomicBoolean();
-    // Wide enough that the query reaches the segments before it, whatever a stall of the JVM costs the setup (#6260)
-    final long deadline = System.currentTimeMillis() + 3_000;
-    // The allow-list of the rows written after the main graph, which the graph walk accepts none of: it runs dry at once and the
-    // segments are scanned. The first time the scan of what the walks did not reach asks about a row, the thread sleeps until the
-    // deadline has passed, by the clock and not by a fixed sleep, so the rest of that scan is past it whatever the sleep was delayed by.
-    // Armed in the scan only: the walks check the deadline too, and a timeout they raised would prove nothing about the scan
-    final Set<RID> allowed = new HashSet<>(written.subList(BASE, written.size())) {
-      @Override
-      public boolean contains(final Object o) {
-        final boolean member = super.contains(o);
-        if (member && !slept.get() && inTheScan() && slept.compareAndSet(false, true))
-          try {
-            long left;
-            while ((left = deadline + 100 - System.currentTimeMillis()) > 0)
-              Thread.sleep(left);
-          } catch (final InterruptedException e) {
-            Thread.currentThread().interrupt();
-          }
-        return member;
-      }
-    };
-    final WorkGuard guard = WorkGuard.forDeadline("segment scan test", deadline);
-    final Throwable thrown = catchThrowable(
-        () -> index.findNeighborsFromVectorGrouped(vector(18_000_000), 6, 2, 50, allowed, groupOf::get, guard));
-    assertThat(slept.get()).as("a segment row was asked about by the scan").isTrue();
+    final Set<RID> members = new HashSet<>(written.subList(BASE, written.size()));
+    // The deadline is the guard's own, fixed when the query starts. A stall of the JVM (#6260) longer than it before the scan is
+    // reached makes an earlier step time out, rightly, and proves nothing about the scan: that attempt is run again with a fresh
+    // deadline, a few times at most, rather than failed
+    AtomicBoolean slept = null;
+    Throwable thrown = null;
+    for (int attempt = 0; attempt < 5; attempt++) {
+      final AtomicBoolean asked = new AtomicBoolean();
+      final long deadline = System.currentTimeMillis() + 3_000;
+      // The allow-list of the rows written after the main graph, which the graph walk accepts none of: it runs dry at once and the
+      // segments are scanned. The first time the scan of what the walks did not reach asks about a row, the thread sleeps until the
+      // deadline has passed, by the clock and not by a fixed sleep, so the rest of that scan is past it whatever the sleep was delayed
+      // by. Armed in the scan only: the walks check the deadline too, and a timeout they raised would prove nothing about the scan
+      final Set<RID> allowed = new HashSet<>(members) {
+        @Override
+        public boolean contains(final Object o) {
+          final boolean member = super.contains(o);
+          if (member && !asked.get() && inTheScan() && asked.compareAndSet(false, true))
+            try {
+              long left;
+              while ((left = deadline + 100 - System.currentTimeMillis()) > 0)
+                Thread.sleep(left);
+            } catch (final InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          return member;
+        }
+      };
+      final WorkGuard guard = WorkGuard.forDeadline("segment scan test", deadline);
+      slept = asked;
+      thrown = catchThrowable(() -> index.findNeighborsFromVectorGrouped(vector(18_000_000), 6, 2, 50, allowed, groupOf::get, guard));
+      if (asked.get())
+        break;
+    }
+    assertThat(slept.get()).as("a segment row was asked about by the scan, in one of the attempts").isTrue();
     assertThat(thrown).as("the query").isNotNull();
     Throwable cause = thrown;
     while (cause.getCause() != null && !(cause instanceof TimeoutException))
@@ -616,6 +625,8 @@ class VectorDeltaSegmentSearchTest {
           maxDistance);
       assertThat(rows).as("query %d, bound %f: as many rows as the group holds inside it, up to 10", q, maxDistance)
           .hasSize(expected.size());
+      // One row per RID: a duplicate in place of a missed row would pass the size check and cost the recall below almost nothing
+      assertThat(ridsOf(rows)).as("query %d: rows of the answer", q).doesNotHaveDuplicates();
       for (final Pair<RID, Float> row : rows) {
         assertThat(groupOf.get(row.getFirst())).as("query %d: group of %s", q, row.getFirst()).isEqualTo(1);
         assertThat(row.getSecond()).as("query %d: distance of %s", q, row.getFirst()).isLessThan(maxDistance);
@@ -784,6 +795,42 @@ class VectorDeltaSegmentSearchTest {
         .containsExactlyInAnyOrderElementsOf(bruteForce(query, 2, null));
   }
 
+  /**
+   * One vector id held by two segments: a rebuild that leaves it unreachable keeps its segment and re-queues it, and a later cut takes
+   * the re-queued row into a second segment. Both segments offer it ahead of the next-nearest row, and the segments' best k are taken
+   * per RID, so the duplicate does not push that row out of the k the merge is handed.
+   */
+  @Test
+  void aRidHeldByTwoSegmentsTakesOneSlotOfTheSegmentHits() {
+    final LSMVectorIndex index = loadIntoSegments();
+    final Set<RID> inSegments = segmentRids(index);
+    RID rid = null;
+    for (final RID candidate : inSegments)
+      if (inSegments.contains(bruteForce(vectors.get(candidate), 2, null).get(1))) {
+        rid = candidate;
+        break;
+      }
+    assertThat(rid).as("a segment row whose next-nearest row is a segment row too").isNotNull();
+    final float[] query = vectors.get(rid);
+    final int segmentsBefore = index.getSegmentCountForTest();
+    final int vectorId = index.requeueSegmentVectorIntoDeltaBufferForTest(rid, query);
+    assertThat(vectorId).as("vector id requeued").isNotNegative();
+
+    // The re-queued row is cut with the rows written behind it
+    insert(segmentSize - index.getDeltaSizeForTest());
+    Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50))
+        .until(() -> !index.isSegmentCutInFlightForTest() && index.getSegmentCountForTest() == segmentsBefore + 1);
+    int held = 0;
+    for (final int id : index.segmentVectorIdsForTest())
+      if (id == vectorId)
+        held++;
+    assertThat(held).as("segments holding vector id %d", vectorId).isEqualTo(2);
+
+    final List<Pair<RID, Float>> found = index.findNeighborsFromVector(query, 2, EF_SEARCH);
+    assertThat(ridsOf(found)).as("k=2 by the vector of %s", rid).doesNotHaveDuplicates()
+        .containsExactlyInAnyOrderElementsOf(bruteForce(query, 2, null));
+  }
+
   @Test
   void aRidInTheBufferAndInASegmentIsReturnedOnceByThePqSearch() {
     type = "DocPq";
@@ -815,13 +862,19 @@ class VectorDeltaSegmentSearchTest {
     index.findNeighborsFromVectorGrouped(vector(22_000_000), 5, 2, EF_SEARCH, null, groupOf::get);
     assertThat(searchers.lentForTest()).as("searchers lent after a search that completed").isZero();
 
+    final IllegalStateException injected = new IllegalStateException("segment setup failed");
     index.setBeforeGroupedSegmentSetupForTest(() -> {
-      throw new IllegalStateException("segment setup failed");
+      throw injected;
     });
     try {
       final Throwable thrown = catchThrowable(() -> index.findNeighborsFromVectorGrouped(vector(22_000_001), 5, 2, EF_SEARCH, null,
           groupOf::get));
       assertThat(thrown).as("the search").isNotNull();
+      // The failure the setup hook raised, so the search did reach its segment setup with the searcher borrowed
+      Throwable cause = thrown;
+      while (cause != null && cause != injected)
+        cause = cause.getCause();
+      assertThat(cause).as("the setup failure in the chain of " + thrown).isSameAs(injected);
     } finally {
       index.setBeforeGroupedSegmentSetupForTest(null);
     }
@@ -875,6 +928,47 @@ class VectorDeltaSegmentSearchTest {
     final List<RID> found = ridsOf(index.findNeighborsFromVectorForGroups(query, Set.of(2), 10, 50, null, groupOf::get,
         Float.POSITIVE_INFINITY));
     assertThat(found).as("the answer").doesNotContain(antipodeRid).hasSize(10);
+  }
+
+  /**
+   * A main graph node whose vector cannot be read, while its record and group key still resolve: it scores the floor, so every row of
+   * the segments outranks it, as every buffer row does. With one slot to fill and the group's rows all past the segments' first walks,
+   * the segments are offered whole before it is admitted, and their nearest row of the group takes the slot.
+   */
+  @Test
+  void anUnreadableCandidateTakesNoSlotASegmentRowIsOwed() {
+    segmented = 6_000;
+    segmentSize = 2_000;
+    final float[] query = new float[DIMENSIONS];
+    query[0] = 1;
+    groupFn = ordinal -> ordinal == 7 || (ordinal >= BASE && ordinal % 25 == 0) ? 2 : 0;
+    vectorFn = ordinal -> {
+      final float[] v = vector(ordinal);
+      // The group's segment rows face away from the query: past every first walk
+      if (ordinal >= BASE && ordinal % 25 == 0)
+        v[0] = -3;
+      return v;
+    };
+    final LSMVectorIndex index = loadIntoSegments();
+    final RID unreadableRid = new ArrayList<>(vectors.keySet()).get(7);
+    final int unreadableId = index.residentLocationsForTest().getVectorIdsForRid(unreadableRid)[0];
+    assertThat(index.deltaVectorIdsForTest()).as("a node of the main graph, not a buffer row").doesNotContain(unreadableId);
+
+    final List<Pair<RID, Float>> inGroup = new ArrayList<>();
+    for (final Map.Entry<RID, float[]> e : vectors.entrySet())
+      if (groupOf.get(e.getKey()) == 2 && !e.getKey().equals(unreadableRid))
+        inGroup.add(new Pair<>(e.getKey(), distance(query, e.getValue())));
+    inGroup.sort(Comparator.comparing(Pair::getSecond));
+    assertThat(segmentRids(index)).as("the nearest row of the group lies in a segment").contains(inGroup.getFirst().getFirst());
+
+    index.setForcedUnreadableVectorIdsForTest(new int[] { unreadableId });
+    try {
+      final List<RID> found = ridsOf(index.findNeighborsFromVectorForGroups(query, Set.of(2), 1, 50, null, groupOf::get,
+          Float.POSITIVE_INFINITY));
+      assertThat(found).as("the answer").containsExactly(inGroup.getFirst().getFirst());
+    } finally {
+      index.setForcedUnreadableVectorIdsForTest(null);
+    }
   }
 
   @Test

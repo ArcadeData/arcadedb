@@ -41,17 +41,22 @@ import java.util.logging.Level;
 public class LSMVectorIndexSegmentList {
   public static final String FILE_EXT = "vecsegs";
 
-  /** The format this class writes, and the only one it reads: a list of another version reads as absent. */
-  static final int VERSION = 1;
+  /**
+   * The format this class writes, and the only one it reads: a list of another version reads as absent. Version 2 records the
+   * checksum of each segment's graph file; a version 1 list (an earlier, unreleased build) is dropped, and its segments' vectors
+   * return to the buffer through the gap.
+   */
+  static final int VERSION = 2;
 
   /**
-   * @param number   the segment number
-   * @param count    ordinals in the segment
-   * @param minId    smallest vector id it holds
-   * @param maxId    largest vector id it holds
-   * @param checksum checksum of its ids file
+   * @param number        the segment number
+   * @param count         ordinals in the segment
+   * @param minId         smallest vector id it holds
+   * @param maxId         largest vector id it holds
+   * @param checksum      checksum of its ids file
+   * @param graphChecksum CRC32C of its graph file
    */
-  public record Entry(int number, int count, int minId, int maxId, long checksum) {
+  public record Entry(int number, int count, int minId, int maxId, long checksum, long graphChecksum) {
   }
 
   /**
@@ -93,7 +98,8 @@ public class LSMVectorIndexSegmentList {
       final List<Entry> entries = new ArrayList<>(array.length());
       for (int i = 0; i < array.length(); i++) {
         final JSONObject e = array.getJSONObject(i);
-        entries.add(new Entry(e.getInt("number"), e.getInt("count"), e.getInt("minId"), e.getInt("maxId"), e.getLong("checksum")));
+        entries.add(new Entry(e.getInt("number"), e.getInt("count"), e.getInt("minId"), e.getInt("maxId"), e.getLong("checksum"),
+            e.getLong("graphChecksum")));
       }
       return new Content(json.getInt("nextNumber"), entries, json.getInt("dataFileId", -1));
     } catch (final Exception e) {
@@ -106,7 +112,7 @@ public class LSMVectorIndexSegmentList {
     final JSONArray array = new JSONArray();
     for (final Entry e : content.entries())
       array.put(new JSONObject().put("number", e.number()).put("count", e.count()).put("minId", e.minId())
-          .put("maxId", e.maxId()).put("checksum", e.checksum()));
+          .put("maxId", e.maxId()).put("checksum", e.checksum()).put("graphChecksum", e.graphChecksum()));
     final JSONObject json = new JSONObject().put("version", VERSION).put("nextNumber", content.nextNumber())
         .put("dataFileId", content.dataFileId()).put("segments", array);
 

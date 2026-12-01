@@ -41,16 +41,17 @@ import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -117,9 +118,17 @@ public final class LSMVectorIndexSegments {
     private final ForkJoinPool       forkJoin;
     private final AtomicLong         rejected = new AtomicLong();
     // The submitters refused for want of a thread, in refusal order, at most one entry each: a worker freeing its thread asks the
-    // oldest again (issue #13954), so an index that stopped writing is not left with a buffer past the segment size
-    private final ConcurrentLinkedQueue<Object>        pendingOrder   = new ConcurrentLinkedQueue<>();
-    private final ConcurrentHashMap<Object, Runnable>  pendingRetries = new ConcurrentHashMap<>();
+    // oldest again (issue #13954), so an index that stopped writing is not left with a buffer past the segment size. Both are only
+    // touched under pendingLock, so a registration and a forget() never interleave; a retry is run outside it
+    private final Object                    pendingLock    = new Object();
+    private final ArrayDeque<Object>        pendingOrder   = new ArrayDeque<>();
+    private final HashMap<Object, Runnable> pendingRetries = new HashMap<>();
+    // Test hooks: run right after a submission is refused, and between the two halves of remembering a refusal
+    private volatile Runnable onRefusalForTest;
+    private volatile Runnable whileRememberingForTest;
+
+    // Set while this thread runs a pass over this pool's remembered retries, see retryPending
+    private final ThreadLocal<Boolean> inRetryPass = new ThreadLocal<>();
 
     private static final int TASK_NEW       = 0;
     private static final int TASK_STARTED   = 1;
@@ -162,6 +171,10 @@ public final class LSMVectorIndexSegments {
     }
 
     /**
+     * Submits {@code task} if a thread is free. A refused submitter that wants the next free turn asks for it with
+     * {@link #rememberRefusal} once it has undone what the submission began: a retry can run as soon as it is remembered, on whichever
+     * thread frees an admission, so it must find the submitter in the state a fresh submission expects.
+     *
      * @param afterRelease run on the worker once the task ended and its admission was given back; never run when the task was
      *                     not taken, nor when the submission failed
      *
@@ -171,21 +184,11 @@ public final class LSMVectorIndexSegments {
      *               given back first, and the submitter ends what it began
      */
     boolean trySubmit(final Runnable task, final Runnable afterRelease) {
-      return trySubmit(task, afterRelease, null, null);
-    }
-
-    /**
-     * {@link #trySubmit(Runnable, Runnable)}, remembering a refused submitter: {@code retry} is run, once, by the next worker that
-     * frees its thread, before that worker's own {@code afterRelease}, so a submitter refused while every thread was busy gets the next
-     * free turn even if nothing asks for it again. At most one retry per {@code owner} is remembered, however often it is refused.
-     *
-     * @param owner the submitter, the key of its remembered retry; {@code null} to remember nothing
-     * @param retry run on a worker thread once a thread frees; it must only submit, never do the work itself
-     */
-    boolean trySubmit(final Runnable task, final Runnable afterRelease, final Object owner, final Runnable retry) {
       if (!admitted.tryAcquire()) {
         rejected.incrementAndGet();
-        remember(owner, retry);
+        final Runnable refusalHook = onRefusalForTest;
+        if (refusalHook != null)
+          refusalHook.run();
         return false;
       }
       // A task the executor queued and then could not start a worker for stays in the queue after the submission failed: a later
@@ -211,7 +214,6 @@ public final class LSMVectorIndexSegments {
         if (!cancel(state, wrapper))
           return true;
         rejected.incrementAndGet();
-        remember(owner, retry);
         return false;
       } catch (final Throwable e) {
         // Anything else (no native thread left for a worker): the task never runs, so its admission is given back here, or the pool
@@ -233,24 +235,86 @@ public final class LSMVectorIndexSegments {
       return true;
     }
 
-    private void remember(final Object owner, final Runnable retry) {
-      if (owner == null || retry == null || pendingRetries.putIfAbsent(owner, retry) != null)
-        return;
-      pendingOrder.add(owner);
-      // A worker that freed its thread between the refusal and the line above found nothing to retry: asked here instead, or the
-      // refusal would wait for the next task to end
-      if (admitted.availablePermits() > 0)
+    /**
+     * Remembers a submitter {@link #trySubmit} refused: {@code retry} is run, once, by the next worker that frees its thread, before that
+     * worker's own {@code afterRelease}, so a submitter refused while every thread was busy gets the next free turn even if nothing
+     * asks for it again. At most one retry per {@code owner} is remembered, however often it is refused. Called by the submitter once it
+     * undid what its refused submission began (an index clears its "cut in flight" flag first): a thread freed meanwhile runs the retry
+     * at once, from here, and a retry that still found the refused submission's state would be spent on nothing.
+     *
+     * @param owner the submitter, the key of its remembered retry
+     * @param retry run on a worker thread once a thread frees; it must only submit, never do the work itself
+     */
+    void rememberRefusal(final Object owner, final Runnable retry) {
+      if (register(owner, retry) && admitted.availablePermits() > 0)
+        // A worker that freed its thread between the refusal and the registration found nothing to retry: asked here instead, or the
+        // refusal would wait for the next task to end
         retryPending();
     }
 
     /**
+     * Remembers a submitter whose submission failed (the executor could not start a worker), for the next task to end: never asked
+     * from here, since a pool that cannot start a thread would fail the retry the same way, over and over, on the submitter's stack.
+     * Called once the submitter undid what its submission began, as {@link #rememberRefusal} is.
+     */
+    void rememberFailedSubmission(final Object owner, final Runnable retry) {
+      register(owner, retry);
+    }
+
+    /** @return whether {@code owner} was not remembered yet and now is */
+    private boolean register(final Object owner, final Runnable retry) {
+      if (owner == null || retry == null)
+        return false;
+      synchronized (pendingLock) {
+        if (pendingRetries.putIfAbsent(owner, retry) != null)
+          return false;
+        final Runnable hook = whileRememberingForTest;
+        if (hook != null)
+          hook.run();
+        pendingOrder.add(owner);
+      }
+      return true;
+    }
+
+    /**
      * Runs the retries of the submitters refused the longest ago while a thread is free: a retry that finds nothing left to do takes no
-     * thread, and the next one is asked. A failing retry is logged, never thrown at the worker.
+     * thread, and the next one is asked. A failing retry is logged, never thrown at the worker. A retry runs outside {@code pendingLock}:
+     * it submits, and a refusal of it registers again.
+     * <p>
+     * One pass asks at most as many submitters as were waiting when it started. A retry whose submission fails gives its admission
+     * back and registers again at the tail; without the bound the pass would find the admission free and ask it again, for as long
+     * as the pool cannot start a thread, on whatever thread runs the pass (a writer whose own submission failed, or a worker). The
+     * submitters it does not reach are asked by the next pass: the next task's end, refusal or failed submission.
+     * <p>
+     * Not reentrant on one thread: a retry whose submission fails cancels it, and that cancel (or a refusal of the retry) would start a
+     * pass of its own, inside this one, asking the rest again; with several submitters waiting the work would multiply. Such an inner
+     * call returns at once and this pass carries on. Per thread, not for the pool: a pass on another thread is no reason for this one
+     * not to ask.
      */
     private void retryPending() {
-      Object owner;
-      while (admitted.availablePermits() > 0 && (owner = pendingOrder.poll()) != null) {
-        final Runnable retry = pendingRetries.remove(owner);
+      if (inRetryPass.get() != null)
+        return;
+      inRetryPass.set(Boolean.TRUE);
+      try {
+        retryPendingOnce();
+      } finally {
+        inRetryPass.remove();
+      }
+    }
+
+    private void retryPendingOnce() {
+      int left;
+      synchronized (pendingLock) {
+        left = pendingOrder.size();
+      }
+      while (left-- > 0 && admitted.availablePermits() > 0) {
+        final Runnable retry;
+        synchronized (pendingLock) {
+          final Object owner = pendingOrder.poll();
+          if (owner == null)
+            return;
+          retry = pendingRetries.remove(owner);
+        }
         if (retry == null)
           continue;
         try {
@@ -267,18 +331,34 @@ public final class LSMVectorIndexSegments {
      * also holds it: a linear walk of that queue, which holds at most one entry per index refused and not yet asked again.
      */
     void forget(final Object owner) {
-      if (owner != null && pendingRetries.remove(owner) != null)
-        pendingOrder.remove(owner);
+      if (owner == null)
+        return;
+      synchronized (pendingLock) {
+        if (pendingRetries.remove(owner) != null)
+          pendingOrder.remove(owner);
+      }
     }
 
     /** Whether the pool holds {@code owner} anywhere, as a remembered retry or in the refusal order. For tests. */
     boolean remembers(final Object owner) {
-      return pendingRetries.containsKey(owner) || pendingOrder.contains(owner);
+      synchronized (pendingLock) {
+        return pendingRetries.containsKey(owner) || pendingOrder.contains(owner);
+      }
+    }
+
+    void setOnRefusalForTest(final Runnable hook) {
+      onRefusalForTest = hook;
+    }
+
+    void setWhileRememberingForTest(final Runnable hook) {
+      whileRememberingForTest = hook;
     }
 
     /** Submitters refused for want of a thread, waiting for one. */
     int pendingCount() {
-      return pendingRetries.size();
+      synchronized (pendingLock) {
+        return pendingRetries.size();
+      }
     }
 
     private static ThreadFactory workerFactory() {
@@ -296,13 +376,16 @@ public final class LSMVectorIndexSegments {
 
     /**
      * Stops the pool's threads, the fork-join ones included, and refuses every later submission. Only for a pool a test built: the
-     * JVM's {@link #BUILD_POOL} lives as long as the JVM, its threads are daemons that end after their keep-alive.
+     * JVM's {@link #BUILD_POOL} lives as long as the JVM, its threads are daemons that end after their keep-alive. A task still queued
+     * is dropped without its {@code afterRelease}, so a test shuts its pool down only once the cuts it submitted there ended.
      */
     void shutdown() {
       executor.shutdownNow();
       forkJoin.shutdownNow();
-      pendingRetries.clear();
-      pendingOrder.clear();
+      synchronized (pendingLock) {
+        pendingRetries.clear();
+        pendingOrder.clear();
+      }
     }
 
     public PoolStats getPoolStats() {
@@ -326,9 +409,9 @@ public final class LSMVectorIndexSegments {
    * @param beforeWrite run once the graph is built, before {@code cancelled} is polled for the write: up to there the build touches
    *                    nothing but its own copies, from there it writes files
    *
-   * @return the checksum of the ids file, or {@code null} when the build was cancelled (nothing written)
+   * @return the checksums of the files written, or {@code null} when the build was cancelled (nothing written)
    */
-  static Long buildAndWrite(final LSMVectorIndexSegmentFile file, final List<VectorFloat<?>> vectors, final int[] ids,
+  static LSMVectorIndexSegmentFile.Written buildAndWrite(final LSMVectorIndexSegmentFile file, final List<VectorFloat<?>> vectors, final int[] ids,
       final int dimensions, final VectorSimilarityFunction similarity, final int maxConnections, final int beamWidth,
       final float neighborOverflow, final float alpha, final boolean addHierarchy, final BooleanSupplier cancelled,
       final Runnable beforeWrite) throws IOException {
@@ -885,7 +968,8 @@ public final class LSMVectorIndexSegments {
     private final int[]                    offeredCount;
     // Whether the last walk of a segment came back full: only then can a deeper walk find more
     private final boolean[]                full;
-    // The lowest score each segment's walks handed over: the walk has offered every row nearer than that
+    // The lowest score each segment's walks handed over: how deep the walk has gone, not a bound on what it left (an approximate walk
+    // can leave a row nearer than that, reachable only past a frontier node that scores lower)
     private final float[]                  lowest;
     private final boolean[]                drained;
     private       int                      walks;
