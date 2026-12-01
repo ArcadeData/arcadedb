@@ -29,9 +29,13 @@ import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.utility.StringUtils;
+import org.antlr.v4.runtime.BailErrorStrategy;
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.DefaultErrorStrategy;
 import org.antlr.v4.runtime.Token;
+import org.antlr.v4.runtime.atn.PredictionMode;
+import org.antlr.v4.runtime.misc.ParseCancellationException;
 import org.antlr.v4.runtime.tree.ParseTree;
 
 import java.util.ArrayDeque;
@@ -40,6 +44,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 
 /**
@@ -169,18 +174,15 @@ public class Cypher25AntlrParser {
       // token stream, so no second lex. The catch below re-throws CommandParsingException as-is.
       checkDeprecatedSyntax(query, tokens);
 
+      // linear, before either parse stage: a statement that fails to parse is parsed again in full LL, whose cost on a nested searched CASE
+      // grows with the square of the depth, so a deep one is refused here instead (issue #14148)
+      checkNestingBeforeParsing(tokens, maxExpressionDepth);
+
       final Cypher25Parser parser = new Cypher25Parser(tokens);
 
-      // Custom error handling
-      parser.removeErrorListeners();
-      parser.addErrorListener(errorListener);
-
-      // Bound expression nesting depth so a pathologically nested/long query fails with a normal parse
-      // error instead of a StackOverflowError (issue #5851)
-      parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
-
       // Parse the statement
-      final Cypher25Parser.StatementContext statementContext = parser.statement();
+      final Cypher25Parser.StatementContext statementContext = parseInTwoStages(parser, tokens, errorListener, maxExpressionDepth,
+          maxClauses, Cypher25Parser::statement);
 
       // Ensure all input was consumed (no trailing tokens)
       final Token nextToken = parser.getTokenStream().LT(1);
@@ -268,11 +270,7 @@ public class Cypher25AntlrParser {
 
       final CommonTokenStream tokens = new CommonTokenStream(lexer);
       final Cypher25Parser parser = new Cypher25Parser(tokens);
-      parser.removeErrorListeners();
-      parser.addErrorListener(errorListener);
-      parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
-
-      parser.showCommandYield();
+      parseInTwoStages(parser, tokens, errorListener, maxExpressionDepth, maxClauses, Cypher25Parser::showCommandYield);
 
       final Token next = tokens.LT(1);
       if (next.getType() != Token.EOF)
@@ -282,6 +280,59 @@ public class Cypher25AntlrParser {
     } catch (final StackOverflowError e) {
       throw new CommandParsingException("Query is too deeply nested to be parsed (stack exhausted); simplify the query", e);
     }
+  }
+
+  /**
+   * Runs {@code rule} the way ANTLR recommends for a grammar whose prediction can need the whole input: first in SLL mode with a
+   * bail-out error strategy and no error listener, which is linear in the input, then, only when that fails, in full LL mode with the
+   * listener that words the error. The generated parser's own default (full LL) takes time that grows with the square of the depth on
+   * a searched {@code CASE} nested in a {@code THEN}, where {@code caseExpression} and {@code extendedCaseExpression} share their first
+   * token and {@code WHEN} is also a variable name: depth 200 took four seconds to parse, and a depth that was refused still paid for
+   * the prediction of the levels before the guard (issue #14148). {@code SQLAntlrParser} parses the same way.
+   * <p>
+   * A statement SLL accepts has the parse tree LL gives it; one SLL refuses, rightly or by a conflict LL resolves, is parsed again by
+   * LL, so every error message and every accepted statement is the one the single LL pass produced. The depth guard is installed per
+   * stage, as its counters belong to one pass.
+   */
+  private static <T> T parseInTwoStages(final Cypher25Parser parser, final CommonTokenStream tokens, final CypherErrorListener listener,
+      final int maxExpressionDepth, final int maxClauses, final Function<Cypher25Parser, T> rule) {
+    parser.removeErrorListeners();
+    parser.removeParseListeners();
+    parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
+    parser.getInterpreter().setPredictionMode(PredictionMode.SLL);
+    parser.setErrorHandler(new BailErrorStrategy());
+    try {
+      return rule.apply(parser);
+    } catch (final ParseCancellationException e) {
+      tokens.seek(0);
+      parser.reset();
+      parser.removeParseListeners();
+      parser.addParseListener(new CypherExpressionDepthGuard(maxExpressionDepth, maxClauses));
+      parser.addErrorListener(listener);
+      parser.setErrorHandler(new DefaultErrorStrategy());
+      parser.getInterpreter().setPredictionMode(PredictionMode.LL);
+      return rule.apply(parser);
+    }
+  }
+
+  /** Slack over the guard's limit: this count also sees brackets the guard does not count, and the guard stays the one that words the limit. */
+  private static final int PRE_CHECK_SLACK = 20;
+
+  private static void checkNestingBeforeParsing(final CommonTokenStream tokens, final int maxExpressionDepth) {
+    final int limit = maxExpressionDepth + PRE_CHECK_SLACK;
+    int depth = 0;
+    for (final Token token : tokens.getTokens())
+      switch (token.getType()) {
+      case Cypher25Lexer.LPAREN, Cypher25Lexer.LBRACKET, Cypher25Lexer.LCURLY, Cypher25Lexer.CASE -> {
+        if (++depth > limit)
+          throw new CommandParsingException("Expression is too deeply nested (parentheses, list/map literals, function arguments, pattern "
+              + "parentheses, subqueries and CASE expressions nested inside one another) - exceeds the maximum allowed depth of "
+              + maxExpressionDepth);
+      }
+      case Cypher25Lexer.RPAREN, Cypher25Lexer.RBRACKET, Cypher25Lexer.RCURLY, Cypher25Lexer.END -> depth = Math.max(0, depth - 1);
+      default -> {
+      }
+      }
   }
 
   private static boolean containsToken(final CommonTokenStream tokens, final int type) {
