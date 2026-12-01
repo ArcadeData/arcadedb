@@ -722,6 +722,85 @@ public final class CypherEagernessAnalyzer {
   }
 
   /**
+   * True when a {@code CALL { ... }} subquery needs the barrier in front of it: its body, at any nesting depth or in any
+   * branch of a UNION, adds a node or a relationship that a read still in flight ahead of it could match, or writes a label.
+   * It is the subquery counterpart of {@link #needsBarrier(ForeachClause, Set)}, and each clause of the body is weighed as the
+   * same clause of the outer statement would be. The body runs once per row the read hands over, so streamed, the read goes on
+   * to find what the body wrote for the rows before: {@code MATCH (n:A) CALL { WITH n CREATE (:A {p: n.p + 1}) }} matched the
+   * nodes it had created itself once the label held more than the first scan pages, and answered more rows than the label held.
+   * <p>
+   * A node of the body's patterns that names a variable the body has bound (imported by its {@code WITH}, named by
+   * {@code CALL (n)}, matched by it) refers to that entity and creates nothing. The names of a {@code WITH *} and of a clause
+   * the analysis does not model are left out of that set, which only keeps a barrier that is not strictly needed. A body that
+   * kept no clause order cannot be weighed and conflicts with every read in flight.
+   */
+  public boolean needsBarrier(final SubqueryClause subqueryClause) {
+    if (subqueryClause == null)
+      return false;
+    final Set<String> imported = new HashSet<>();
+    if (subqueryClause.getScopeVariables() != null)
+      imported.addAll(subqueryClause.getScopeVariables());
+    return bodyNeedsBarrier(subqueryClause.getInnerStatement(), imported);
+  }
+
+  private boolean bodyNeedsBarrier(final CypherStatement body, final Set<String> imported) {
+    if (body == null || body.isReadOnly())
+      return false;
+    if (body instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        if (bodyNeedsBarrier(branch, imported))
+          return true;
+      return false;
+    }
+    final List<ClauseEntry> clauses = body.getClausesInOrder();
+    if (clauses == null || clauses.isEmpty())
+      return anyRead || !pendingLabelReads.isEmpty();
+    final Set<String> bound = new HashSet<>(imported);
+    for (final ClauseEntry clause : clauses) {
+      final boolean conflicts = switch (clause.getType()) {
+        case CREATE -> needsBarrier((CreateClause) clause.getClause(), bound);
+        case MERGE -> needsBarrier((MergeClause) clause.getClause(), bound)
+            || mergeWritesConflictingLabel((MergeClause) clause.getClause(), Set.of());
+        case SET -> needsBarrier((SetClause) clause.getClause());
+        case REMOVE -> needsBarrier((RemoveClause) clause.getClause());
+        case FOREACH -> needsBarrier((ForeachClause) clause.getClause(), bound);
+        case SUBQUERY -> needsBarrier((SubqueryClause) clause.getClause());
+        case CALL -> SimpleCypherStatement.isWriteProcedureCall((CallClause) clause.getClause()) && needsBarrierForWriteProcedure();
+        default -> false;
+      };
+      if (conflicts)
+        return true;
+      switch (clause.getType()) {
+      case MATCH -> collectBoundNames(((MatchClause) clause.getClause()).getPathPatterns(), bound);
+      case CREATE -> collectBoundNames(((CreateClause) clause.getClause()).getPathPatterns(), bound);
+      case MERGE -> collectBoundNames(List.of(((MergeClause) clause.getClause()).getPathPattern()), bound);
+      case UNWIND -> bound.add(((UnwindClause) clause.getClause()).getVariable());
+      case WITH -> {
+        for (final ReturnClause.ReturnItem item : ((WithClause) clause.getClause()).getItems())
+          if (!item.isStar())
+            bound.add(item.getAlias() != null ? item.getAlias() : item.getExpression().getText());
+      }
+      default -> {
+      }
+      }
+    }
+    return false;
+  }
+
+  private static void collectBoundNames(final List<PathPattern> pathPatterns, final Set<String> target) {
+    for (final PathPattern pathPattern : pathPatterns) {
+      for (final NodePattern node : pathPattern.getNodes())
+        if (node.getVariable() != null)
+          target.add(node.getVariable());
+      for (final RelationshipPattern relationship : pathPattern.getRelationships())
+        if (relationship.getVariable() != null)
+          target.add(relationship.getVariable());
+      if (pathPattern.hasPathVariable())
+        target.add(pathPattern.getPathVariable());
+    }
+  }
+
+  /**
    * True when a call to a write procedure needs the barrier. What such a procedure creates is not visible to
    * the planner - {@code merge.relationship} takes its type as a runtime argument - so any read at all counts
    * as a conflict.
