@@ -93,6 +93,67 @@ class CypherUnionColumnOrderIssue13841Test extends TestHelper {
     assertThat(pair(rows.get(1))).containsExactly(10L, 20L);
   }
 
+  /** Whatever reads a row in property order or by position sees the columns in the order the first branch names them. */
+  @Test
+  void everyRowAnswersTheColumnsInTheOrderOfTheFirstBranch() {
+    for (final String query : new String[] {
+        "RETURN 1 AS x, 2 AS y UNION ALL RETURN 20 AS y, 10 AS x",
+        "RETURN 1 AS x, 2 AS y UNION RETURN 20 AS y, 10 AS x",
+        "RETURN 20 AS y, 10 AS x UNION ALL RETURN 1 AS x, 2 AS y UNION ALL RETURN 3 AS y, 4 AS x" }) {
+      final List<Result> rows = rows(query);
+      assertThat(rows).as(query).hasSizeGreaterThan(1);
+      final List<String> first = names(rows.getFirst());
+      for (final Result row : rows)
+        assertThat(names(row)).as(query).isEqualTo(first);
+    }
+    final List<Result> rows = rows("RETURN 1 AS x, 2 AS y UNION ALL RETURN 20 AS y, 10 AS x");
+    assertThat(names(rows.get(1))).containsExactly("x", "y");
+    assertThat(pair(rows.get(1))).containsExactly(10L, 20L);
+  }
+
+  @Test
+  void threeBranchesAnswerOneColumnOrder() {
+    final List<Result> rows = rows("RETURN 1 AS a, 2 AS b, 3 AS c UNION ALL RETURN 6 AS c, 4 AS a, 5 AS b UNION ALL RETURN 8 AS b, 9 AS c, 7 AS a");
+
+    assertThat(rows).hasSize(3);
+    for (final Result row : rows)
+      assertThat(names(row)).containsExactly("a", "b", "c");
+    assertThat(rows.get(1).<Long>getProperty("a")).isEqualTo(4L);
+    assertThat(rows.get(2).<Long>getProperty("c")).isEqualTo(9L);
+  }
+
+  /** The columns are the first branch's even when it answers no row, and the first row seen comes from a later branch. */
+  @Test
+  void anEmptyFirstBranchStillNamesTheColumnOrder() {
+    final List<Result> rows = rows("MATCH (n:Nothing) RETURN n.x AS x, n.y AS y UNION ALL RETURN 20 AS y, 10 AS x UNION ALL RETURN 30 AS y, 40 AS x");
+
+    assertThat(rows).hasSize(2);
+    for (final Result row : rows)
+      assertThat(names(row)).containsExactly("x", "y");
+    assertThat(pair(rows.get(0))).containsExactly(10L, 20L);
+    assertThat(pair(rows.get(1))).containsExactly(40L, 30L);
+  }
+
+  @Test
+  void aBranchThatAnswersNoRowInTheMiddle() {
+    final List<Result> rows = rows(
+        "RETURN 1 AS x, 2 AS y UNION ALL MATCH (n:Nothing) RETURN n.y AS y, n.x AS x UNION ALL RETURN 20 AS y, 10 AS x");
+
+    assertThat(rows).hasSize(2);
+    for (final Result row : rows)
+      assertThat(names(row)).containsExactly("x", "y");
+  }
+
+  @Test
+  void aCallSubqueryAnswersTheColumnOrderOfItsFirstBranch() {
+    final List<Result> rows = rows("CALL { RETURN 1 AS x, 2 AS y UNION ALL RETURN 20 AS y, 10 AS x } RETURN *");
+
+    assertThat(rows).hasSize(2);
+    for (final Result row : rows)
+      assertThat(names(row)).containsExactly("x", "y");
+    assertThat(pair(rows.get(1))).containsExactly(10L, 20L);
+  }
+
   @Test
   void differentNamesAreStillRefused() {
     assertThatThrownBy(() -> rows("RETURN 1 AS x, 2 AS y UNION RETURN 1 AS x, 3 AS z")).isInstanceOf(CommandParsingException.class)
@@ -101,6 +162,10 @@ class CypherUnionColumnOrderIssue13841Test extends TestHelper {
         .hasMessageContaining("same return column names");
     assertThatThrownBy(() -> rows("RETURN 1 AS x, 2 AS y UNION RETURN 1 AS x, 2 AS y, 3 AS z")).isInstanceOf(CommandParsingException.class)
         .hasMessageContaining("same return column names");
+  }
+
+  private static List<String> names(final Result row) {
+    return new ArrayList<>(row.getPropertyNames());
   }
 
   private static List<Object> pair(final Result row) {

@@ -103,6 +103,7 @@ import com.arcadedb.query.opencypher.optimizer.rules.IndexSelectionRule;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.IndexStatistics;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
@@ -381,6 +382,16 @@ public class CypherExecutionPlan {
       return true;
     }
     return statement.getReturnClause() != null && statement.getLimit() != null;
+  }
+
+  /**
+   * The columns the RETURN of this statement declares, in order, or {@code null} when they are not known before it runs (a statement
+   * with no RETURN, a {@code RETURN *} over a scope only the run knows, a {@code UNION}, which declares those of its first branch).
+   */
+  public List<String> declaredColumns() {
+    if (statement == null || statement instanceof UnionStatement || statement.hasFinishClause() || statement.getReturnClause() == null)
+      return null;
+    return ReturnScope.returnedColumns(statement, statement.getReturnClause());
   }
 
   /**

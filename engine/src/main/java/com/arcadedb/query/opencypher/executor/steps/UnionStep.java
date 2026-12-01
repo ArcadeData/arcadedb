@@ -28,6 +28,7 @@ import com.arcadedb.query.sql.executor.HeapEstimator;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 
@@ -103,8 +104,9 @@ public class UnionStep extends AbstractExecutionStep {
       private final Set<List<Object>> seenResults = removeDuplicates ? new HashSet<>() : null;
       private final OperationHeapLimit distinctLimit = removeDuplicates ? distinctHeapLimit(context, "UNION") : null;
       private boolean finished = false;
-      // THE COLUMN NAMES OF THE FIRST ROW, IN ITS ORDER: A BRANCH THAT WRITES THE SAME COLUMNS IN ANOTHER ORDER IS KEYED BY THEM
-      private List<String> keyColumns = null;
+      // THE COLUMNS OF THE RESULT, IN THE ORDER OF THE FIRST BRANCH: THE ONES ITS RETURN DECLARES, OR THOSE OF THE FIRST ROW WHEN IT
+      // DECLARES NONE IT CAN NAME BEFORE IT RUNS. A ROW OF A BRANCH THAT WRITES THE SAME COLUMNS IN ANOTHER ORDER IS LINED UP TO THEM
+      private List<String> columns = null;
 
       @Override
       public boolean hasNext() {
@@ -163,7 +165,7 @@ public class UnionStep extends AbstractExecutionStep {
               if (context.isProfiling())
                 rowCount++;
 
-              final Result result = currentResultSet.next();
+              final Result result = inColumnOrder(currentResultSet.next());
 
               // Apply deduplication for UNION (not UNION ALL)
               if (removeDuplicates) {
@@ -183,30 +185,50 @@ public class UnionStep extends AbstractExecutionStep {
       }
 
       /**
+       * The row with its columns in the order of the result: UNION matches the columns of its branches by name, and the first branch
+       * names them ({@code RETURN 1 AS x, 2 AS y UNION ALL RETURN 20 AS y, 10 AS x} answers {@code (x, y)} twice), so whatever reads
+       * a row by position or in property order sees one order. A row already in it is answered as it is. A graph element, and a row
+       * that names other columns (a {@code RETURN *} whose scope is only known at run time), keep their own.
+       */
+      private Result inColumnOrder(final Result result) {
+        final Set<String> names = result.getPropertyNames();
+        if (columns == null) {
+          final List<String> declared = queryPlans.getFirst().declaredColumns();
+          columns = declared != null ? declared : new ArrayList<>(names);
+        }
+        if (result.isElement() || names.size() != columns.size() || !names.containsAll(columns))
+          return result;
+
+        int position = 0;
+        boolean inOrder = true;
+        for (final String name : names)
+          if (!name.equals(columns.get(position++))) {
+            inOrder = false;
+            break;
+          }
+        if (inOrder)
+          return result;
+
+        final ResultInternal lined = new ResultInternal();
+        for (final String column : columns)
+          lined.setProperty(column, result.getProperty(column));
+        return lined;
+      }
+
+      /**
        * Builds a key for deduplication based on result properties. Values are canonicalized via
        * DistinctNumericKey so numerically-equal values (issue #5789) and graph-element references
-       * sharing one RID (issue #6488) collapse together. The columns are read in the order of the first row, so a branch that
+       * sharing one RID (issue #6488) collapse together. The row is already in the order of the result's columns, so a branch that
        * writes the same column names in another order ({@code RETURN 1 AS x, 2 AS y UNION RETURN 2 AS y, 1 AS x}) keys the same row
-       * alike: UNION matches the columns of its branches by name.
+       * alike.
        */
       private List<Object> buildResultKey(final Result result) {
-        final Iterable<String> columns = keyColumns(result.getPropertyNames());
         // A node a later branch's label write replaced is keyed by its original identity, so the row of an earlier branch
         // holding the original and the row of a later one holding the replacement are one row (issue #10614)
         final LabelReplacements replacements = LabelReplacements.existing(context);
         if (replacements != null)
-          return DistinctNumericKey.buildKey(columns, name -> replacements.distinctKey(result.getProperty(name)));
-        return DistinctNumericKey.buildKey(columns, result::getProperty);
-      }
-
-      private Iterable<String> keyColumns(final Set<String> names) {
-        if (keyColumns == null) {
-          keyColumns = new ArrayList<>(names);
-          return names;
-        }
-        // the same names in another order: the order of the first row. Other names (a RETURN * whose scope is only known at run
-        // time) keep their own order
-        return names.size() == keyColumns.size() && names.containsAll(keyColumns) ? keyColumns : names;
+          return DistinctNumericKey.buildKey(result.getPropertyNames(), name -> replacements.distinctKey(result.getProperty(name)));
+        return DistinctNumericKey.buildKey(result.getPropertyNames(), result::getProperty);
       }
 
       @Override
