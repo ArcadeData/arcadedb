@@ -476,10 +476,36 @@ public class TruncateTypeStatement extends DDLStatement {
    * recreating the (empty) indexes is both faster and safer - and it is only ever correct here, where no caller
    * transaction can be committed through.
    */
+  /**
+   * Takes out of {@code indexDefs} every index whose properties are also indexed, with the same index kind, by an index the truncate
+   * does not drop: an index a super type of the index's type declares and the truncate leaves alone. The create path would refuse to
+   * recreate such an index once it is dropped.
+   */
+  private static void keepIndexesCoveredOutsideTheScope(final Schema schema, final List<IndexDefinition> indexDefs) {
+    final Set<String> dropped = new HashSet<>();
+    for (final IndexDefinition def : indexDefs)
+      dropped.add(def.name);
+
+    indexDefs.removeIf(def -> {
+      if (!schema.existsType(def.typeName))
+        return false;
+      for (final TypeIndex other : schema.getType(def.typeName).getAllIndexes(true))
+        if (!dropped.contains(other.getName()) && other.getType() == def.indexType
+            && other.getPropertyNames().equals(Arrays.asList(def.propertyNames)))
+          return true;
+      return false;
+    });
+  }
+
   private void truncateInOwnTransaction(final Database db, final Schema schema, final DocumentType typez) {
     // Capture index definitions BEFORE truncating records: the drop below is a committed schema change and the
     // definitions are all that is left to rebuild from.
     final List<IndexDefinition> indexDefs = collectIndexDefinitions(typez, polymorphic);
+
+    // An index of the scope that an index OUTSIDE it covers as well is left in place: once dropped, the create path refuses to build it
+    // again (EquivalentIndexException, or "Drop it first if the definition has to change" when the definitions differ), after every record
+    // was deleted, and the index would be gone for good. It is maintained by the deletes, as in a transaction of the caller
+    keepIndexesCoveredOutsideTheScope(schema, indexDefs);
 
     // One statement: the indexes go together or not at all (issue #10589). Dropped one after the other, a refusal from the second
     // came after the first was gone, and the truncate was refused with its indexes half dropped
