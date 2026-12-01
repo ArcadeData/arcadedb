@@ -184,7 +184,8 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         if (database.getTransaction().isActive())
           database.rollback();
 
-        async.onError(e);
+        // NOT reported to the executor-wide onError() here: the exception is rethrown below and the worker loop reports it
+        // there (AsyncThread#runTask), so calling it here too told that callback about the one failure twice
 
         if (onErrorCallback != null)
           onErrorCallback.call(e);
