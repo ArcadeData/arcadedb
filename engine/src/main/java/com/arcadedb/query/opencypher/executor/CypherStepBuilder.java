@@ -973,10 +973,14 @@ final class CypherStepBuilder {
                   rowsMayRepeatBefore)
               // a subquery before it reads the graph again for the rows that follow (issue #13653)
               || subqueryReadsPerRow;
+          // The MERGE of every row runs before the DELETE of any of them
+          if (eagerness.needsBarrierAfterMerge(deleteClause))
+            currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final DeleteStep deleteStep = new DeleteStep(deleteClause, context, eagerMaterialize);
           deleteStep.setPrevious(currentStep);
           currentStep = deleteStep;
           eagerness.observeWriteClause();
+          eagerness.observeDeletion();
           eagerness.observeClause(entry, false, boundVariables);
         }
         break;

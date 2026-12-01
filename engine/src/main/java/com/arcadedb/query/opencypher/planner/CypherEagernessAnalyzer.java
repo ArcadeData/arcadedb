@@ -25,6 +25,7 @@ import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.DeleteClause;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
@@ -124,6 +125,8 @@ public final class CypherEagernessAnalyzer {
   private       boolean     createsNodes              = false;
   private       boolean     createsDynamicNodeLabel   = false;
   private       boolean     createsRelationships      = false;
+  // Whether a DELETE was planned since the last barrier: a MATCH after it reads the graph the deletions of every row left
+  private       boolean     deletes                   = false;
   // The mirror image, for a read that comes AFTER a write: the property keys written so far that no barrier has drained.
   private final Set<String> writtenPropertyKeys    = new HashSet<>();
   private       boolean     writesAnyPropertyKey   = false;
@@ -367,6 +370,7 @@ public final class CypherEagernessAnalyzer {
     createsNodes = false;
     createsDynamicNodeLabel = false;
     createsRelationships = false;
+    deletes = false;
     readNodeLabels.clear();
     readRelationshipTypes.clear();
     anyRead = false;
@@ -1789,6 +1793,21 @@ public final class CypherEagernessAnalyzer {
     }
   }
 
+  /** Records that a DELETE was planned: what a MATCH after it reads is what the deletions of every row left, see {@link #needsBarrierForCreatedReads}. */
+  public void observeDeletion() {
+    deletes = true;
+  }
+
+  /**
+   * A DELETE after a MERGE that can receive more than one row: the MERGE of every row runs before the DELETE of any of them, as
+   * Cypher runs a clause for all its rows before the next one starts. Streamed, the MERGE of the next row no longer finds what the
+   * DELETE of the previous one removed and creates it again (the DELETE counterpart of {@link #needsBarrierAfterMerge(ForeachClause)}).
+   * What the DELETE removes is an entity the planner does not name by label, so it conflicts with any MERGE read.
+   */
+  public boolean needsBarrierAfterMerge(final DeleteClause deleteClause) {
+    return deleteClause != null && !deleteClause.isEmpty() && mergeReadsAnything();
+  }
+
   /**
    * Folds the nodes and relationships the patterns of a CREATE or a MERGE add into the footprint
    * {@link #needsBarrierForCreatedReads} weighs a later MATCH against. A pattern node that names a variable already bound refers to
@@ -1920,7 +1939,7 @@ public final class CypherEagernessAnalyzer {
    * @param boundVariables the names already bound when the MATCH runs
    */
   public boolean needsBarrierForCreatedReads(final MatchClause matchClause, final Set<String> boundVariables) {
-    if (matchClause == null || !(createsNodes || createsRelationships))
+    if (matchClause == null || !(createsNodes || createsRelationships || deletes))
       return false;
     if (patternsReadCreated(matchClause.getPathPatterns(), boundVariables))
       return true;
@@ -1946,6 +1965,8 @@ public final class CypherEagernessAnalyzer {
       for (final NodePattern node : pathPattern.getNodes()) {
         if (node.getVariable() != null && boundVariables != null && boundVariables.contains(node.getVariable()))
           continue;
+        if (deletes)
+          return true;
         if (node.hasDynamicLabels()) {
           if (createsNodes)
             return true;
@@ -1962,6 +1983,8 @@ public final class CypherEagernessAnalyzer {
       for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
         if (relationship.getVariable() != null && boundVariables != null && boundVariables.contains(relationship.getVariable()))
           continue;
+        if (deletes)
+          return true;
         if (!relationship.hasTypes()) {
           if (createsRelationships)
             return true;
