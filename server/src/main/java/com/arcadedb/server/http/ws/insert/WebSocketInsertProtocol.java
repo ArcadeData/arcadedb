@@ -22,6 +22,7 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -328,6 +329,13 @@ public class WebSocketInsertProtocol {
       }
     } catch (final SecurityException e) {
       send(channel, error("Security error", e.getMessage(), message.getString("sessionId", null), e));
+    } catch (final DatabaseOperationException e) {
+      // A database the server does not have, or cannot serve now: the caller's mistake, and the SUBSCRIBE frame of
+      // the same connection answers it as a "Database error" (issue #14120). Without this arm it reached the
+      // catch-all below and the client was told the server broke.
+      send(channel, error("Database error",
+          ErrorConcealment.clientMessage(ArcadeDBServer.isProductionMode(configuration), this, "/ws insert", e.getMessage(), e),
+          message.getString("sessionId", null), e));
     } catch (final DuplicatedKeyException e) {
       // The per_stream commit refusing a key the client sent twice (issue #7404): the client's data, not the server's
       // fault. Its message carries the key VALUES, stored data, so production mode conceals it (issue #8749)
