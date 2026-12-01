@@ -52,9 +52,9 @@ import org.apache.lucene.spatial.prefix.tree.CellIterator;
 import org.apache.lucene.spatial.prefix.tree.GeohashPrefixTree;
 import org.apache.lucene.spatial.prefix.tree.SpatialPrefixTree;
 import org.apache.lucene.spatial.query.SpatialArgs;
-import org.apache.lucene.spatial.query.SpatialOperation;
 import org.apache.lucene.util.BytesRef;
 import org.locationtech.spatial4j.shape.Point;
+import org.locationtech.spatial4j.shape.Rectangle;
 import org.locationtech.spatial4j.shape.Shape;
 
 import java.io.IOException;
@@ -323,10 +323,8 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     if (searchShape == null)
       return new EmptyIndexCursor();
 
-    // Determine the detail level for the query (same heuristic as RecursivePrefixTreeStrategy)
-    final SpatialArgs args = new SpatialArgs(SpatialOperation.Intersects, searchShape);
-    final double distErr = args.resolveDistErr(GeoUtils.getSpatialContext(), strategy.getDistErrPct());
-    final int detailLevel = grid.getLevelForDistance(distErr);
+    // The detail level of the query is the one an indexed shape of the same extent is cut at
+    final int detailLevel = detailLevel(searchShape);
 
     // #5601: the covering cells are walked LAZILY, one underlying scan open at a time, instead of draining every cell
     // into a candidate set before the caller sees the first row. A wide-area query resolves into thousands of cells,
@@ -727,6 +725,24 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     }
   }
 
+  /**
+   * The level of the grid a shape is cut at, for the cells written for it and for the cells a search with it reads. Lucene sizes the
+   * error it tolerates from the great-circle length of the diagonal of the bounding box, but a GeoHash cell is a box of longitude and
+   * latitude: near a pole a few degrees of longitude are a few metres, so a thin shape that runs along a parallel got a level of cells
+   * thousands of times narrower than the shape is long, and tens of thousands to millions of cells (a line along the parallel of 90
+   * degrees: no end, the heap). The error is never taken below half the diagonal of the box in degrees, which is what it already is
+   * wherever a degree of longitude is at least half a degree of arc, that is up to the parallel of 60 degrees.
+   */
+  private int detailLevel(final Shape shape) {
+    final double distErrPct = strategy.getDistErrPct();
+    double distErr = SpatialArgs.calcDistanceFromErrPct(shape, distErrPct, GeoUtils.getSpatialContext());
+    final Rectangle box = shape.getBoundingBox();
+    final double floor = Math.hypot(box.getWidth(), box.getHeight()) * 0.5 * distErrPct * 0.5;
+    if (floor > distErr)
+      distErr = floor;
+    return grid.getLevelForDistance(distErr);
+  }
+
   private List<String> extractTokens(final Object wktOrShape) {
     final Shape shape = toShape(wktOrShape);
     if (shape == null)
@@ -737,8 +753,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
 
     // FRONTIER: only the cells the decomposition stops at. A point yields exactly one token instead of `precision` of
     // them (issue #5478), and no continent-sized cell collects a posting per indexed record.
-    final int detailLevel = grid.getLevelForDistance(
-        SpatialArgs.calcDistanceFromErrPct(shape, strategy.getDistErrPct(), GeoUtils.getSpatialContext()));
+    final int detailLevel = detailLevel(shape);
 
     final List<String> tokens = new ArrayList<>();
     forEachPrunedFrontierCell(grid, shape, detailLevel, token -> {
