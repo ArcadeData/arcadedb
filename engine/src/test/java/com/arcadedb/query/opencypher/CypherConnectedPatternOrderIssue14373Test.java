@@ -115,11 +115,45 @@ class CypherConnectedPatternOrderIssue14373Test extends TestHelper {
     assertThat(distinctPairs(join + ", " + b + ", " + a)).isEqualTo(written);
   }
 
+  @Test
+  void aMatchAfterAnotherClauseIsOrderedToo() {
+    final String last = FIRST_CHAIN + ", " + SECOND_CHAIN + ", " + CONNECTING;
+    final String second = FIRST_CHAIN + ", " + CONNECTING + ", " + SECOND_CHAIN;
+    for (final String before : List.of("WITH 1 AS one ", "UNWIND [1] AS u ", "MATCH (zz:G {name: 'g1'}) ")) {
+      assertThat(pairs(before, last)).as(before).hasSize(PAIRS).isEqualTo(pairs(before, second));
+      final long slowWork = profileTotalRows(before, last);
+      assertThat(slowWork).as(before + ": rows processed with the connecting pattern last (%d)", slowWork)
+          .isEqualTo(profileTotalRows(before, second)).isLessThan((long) PAIRS * PAIRS);
+    }
+  }
+
+  @Test
+  void thePatternThatSharesAVariableTheRowHoldsGoesFirst() {
+    // a0 is the first L; its one KNOWS partner y fixes g, and the other PAIRS - 1 nodes z of g answer (z = y would use the IN
+    // relationship of y twice), whichever order the patterns are written in
+    final String patterns = "(y:L)-[:IN]->(g:G), (z:L)-[:IN]->(g), (a0)-[:KNOWS]->(y)";
+    final String before = "MATCH (a0:L {id: 1}) WITH a0 ";
+    final List<String> rows = new ArrayList<>();
+    database.transaction(() -> {
+      final ResultSet rs = database.query("opencypher", before + "MATCH " + patterns + " OPTIONAL MATCH (a0)-[:LIKES]->(l) RETURN z.id AS z ORDER BY z");
+      while (rs.hasNext()) {
+        final Object z = rs.next().getProperty("z");
+        rows.add(String.valueOf(z));
+      }
+    });
+    assertThat(rows).hasSize(PAIRS - 1).first().isEqualTo(String.valueOf(PAIRS + 2));
+    assertThat(profileTotalRows(before, patterns, " OPTIONAL MATCH (a0)-[:LIKES]->(l) RETURN count(*) AS c")).isLessThan((long) PAIRS * PAIRS);
+  }
+
   private List<String> pairs(final String patterns) {
+    return pairs("", patterns);
+  }
+
+  private List<String> pairs(final String before, final String patterns) {
     final List<String> rows = new ArrayList<>();
     database.transaction(() -> {
       final ResultSet rs = database.query("opencypher",
-          "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN x.id AS x, y.id AS y ORDER BY x, y");
+          before + "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN x.id AS x, y.id AS y ORDER BY x, y");
       while (rs.hasNext()) {
         final Result row = rs.next();
         final Object x = row.getProperty("x");
@@ -147,9 +181,17 @@ class CypherConnectedPatternOrderIssue14373Test extends TestHelper {
 
   /** The sum of every {@code <n> rows} counter of the PROFILE: a deterministic measure of the work the plan did. */
   private long profileTotalRows(final String patterns) {
+    return profileTotalRows("", patterns);
+  }
+
+  private long profileTotalRows(final String before, final String patterns) {
+    return profileTotalRows(before, patterns, " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN count(*) AS c");
+  }
+
+  private long profileTotalRows(final String before, final String patterns, final String tail) {
     final StringBuilder plan = new StringBuilder();
     database.transaction(() -> {
-      final ResultSet rs = database.query("opencypher", "PROFILE MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN count(*) AS c");
+      final ResultSet rs = database.query("opencypher", "PROFILE " + before + "MATCH " + patterns + tail);
       while (rs.hasNext())
         rs.next();
       plan.append(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2));

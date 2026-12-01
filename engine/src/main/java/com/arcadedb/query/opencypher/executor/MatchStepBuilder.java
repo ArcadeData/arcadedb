@@ -148,12 +148,12 @@ final class MatchStepBuilder {
     // component drives the Cartesian product as the outer loop regardless of the written order
     // (issue #5117). The legacy path chains parts left-deep and re-executes every later part once per
     // outer row; writing a cheap standalone node first would otherwise re-run an expensive traversal
-    // once per node. Scoped to a leading, non-optional MATCH (no prior input row) so it never
-    // interacts with input-driven reverse-traversal or OPTIONAL null semantics. Cartesian product is
-    // commutative, so the result set is unchanged.
-    List<PathPattern> pathPatterns = (!isOptional && stepBeforeMatch == null
-        && matchClause.getPathPatterns().size() > 1)
-        ? reorderIndependentComponents(matchClause.getPathPatterns())
+    // once per node. The passes that rank independent components are scoped to a leading, non-optional MATCH (no prior input
+    // row) so they never interact with input-driven reverse-traversal or OPTIONAL null semantics; the connectivity order of the
+    // parts of one component (issue #14373) also applies to a MATCH after another clause, which knows the variables that
+    // clause bound. Cartesian product is commutative, so the result set is unchanged.
+    List<PathPattern> pathPatterns = (!isOptional && matchClause.getPathPatterns().size() > 1)
+        ? reorderIndependentComponents(matchClause.getPathPatterns(), stepBeforeMatch == null ? null : boundVariables)
         : matchClause.getPathPatterns();
     // Never written back to the parsed clause: the patterns this clause walks back to front go in a copy
     boolean pathPatternsCopied = false;
@@ -1224,7 +1224,7 @@ final class MatchStepBuilder {
    * top-level WHERE is intentionally ignored here because it is re-applied by a filter step after the
    * whole match chain, so it never constrains the safe ordering.
    */
-  private static List<PathPattern> reorderIndependentComponents(final List<PathPattern> pathPatterns) {
+  private static List<PathPattern> reorderIndependentComponents(final List<PathPattern> pathPatterns, final Set<String> outerBound) {
     final int n = pathPatterns.size();
 
     // Node variables per pattern part (anonymous nodes never bridge two parts). Bail out entirely if
@@ -1258,9 +1258,10 @@ final class MatchStepBuilder {
     for (int i = 0; i < n; i++)
       components.computeIfAbsent(find(parent, i), k -> new ArrayList<>()).add(i);
 
-    // Parts with constant properties are ordered by connectivity only, inside the slots they already hold
-    if (!pure)
-      return connectWithinSlots(pathPatterns, components.values(), partVars);
+    // Parts with constant properties, and every part of a MATCH that follows another clause, are ordered by connectivity only,
+    // inside the slots they already hold
+    if (!pure || outerBound != null)
+      return connectWithinSlots(pathPatterns, components.values(), partVars, outerBound == null ? Set.of() : outerBound);
 
     // Order the parts inside every component so the most selective occurrence of a shared variable
     // binds first (issue #5116). A node variable may repeat across single-node parts with different
@@ -1271,7 +1272,7 @@ final class MatchStepBuilder {
     // parts (the traversal spine) keep their absolute positions, so this never reorders a traversal.
     for (final Map.Entry<Integer, List<Integer>> entry : components.entrySet()) {
       reorderSingleNodePartsBySelectivity(pathPatterns, entry.getValue());
-      entry.setValue(connectedOrder(pathPatterns, entry.getValue(), partVars));
+      entry.setValue(connectedOrder(pathPatterns, entry.getValue(), partVars, Set.of()));
     }
 
     if (components.size() < 2)
@@ -1319,9 +1320,11 @@ final class MatchStepBuilder {
    * ends bound, and a variable-length hop walked from one end only would enumerate every path before the other end checks it.
    */
   private static List<Integer> connectedOrder(final List<PathPattern> pathPatterns, final List<Integer> component,
-      final List<Set<String>> partVars) {
-    if (component.size() < 3)
-      return component; // two parts of one component always share a variable
+      final List<Set<String>> partVars, final Set<String> outerBound) {
+    // two parts of one component always share a variable; after another clause one of them may be the only one that shares
+    // a variable the row holds, and then it goes first
+    if (component.size() < (outerBound.isEmpty() ? 3 : 2))
+      return component;
     for (final int index : component) {
       final PathPattern part = pathPatterns.get(index);
       if (part instanceof ShortestPathPattern || part.hasVariableLengthRelationships())
@@ -1330,10 +1333,17 @@ final class MatchStepBuilder {
 
     final List<Integer> remaining = new ArrayList<>(component);
     final List<Integer> ordered = new ArrayList<>(component.size());
-    final Set<String> bound = new HashSet<>();
+    final Set<String> bound = new HashSet<>(outerBound);
     while (!remaining.isEmpty()) {
       int pick = 0;
-      if (!ordered.isEmpty())
+      if (ordered.isEmpty()) {
+        if (!outerBound.isEmpty())
+          for (int k = 0; k < remaining.size(); k++)
+            if (!Collections.disjoint(partVars.get(remaining.get(k)), outerBound)) {
+              pick = k;
+              break;
+            }
+      } else
         for (int k = 0; k < remaining.size(); k++) {
           final int part = remaining.get(k);
           if (pathPatterns.get(part).getRelationshipCount() == 0 || !Collections.disjoint(partVars.get(part), bound)) {
@@ -1354,10 +1364,10 @@ final class MatchStepBuilder {
    * the order of the components themselves is the one written.
    */
   private static List<PathPattern> connectWithinSlots(final List<PathPattern> pathPatterns,
-      final Iterable<List<Integer>> components, final List<Set<String>> partVars) {
+      final Iterable<List<Integer>> components, final List<Set<String>> partVars, final Set<String> outerBound) {
     List<PathPattern> result = null;
     for (final List<Integer> slots : components) {
-      final List<Integer> ordered = connectedOrder(pathPatterns, slots, partVars);
+      final List<Integer> ordered = connectedOrder(pathPatterns, slots, partVars, outerBound);
       if (ordered == slots)
         continue;
       if (result == null)
