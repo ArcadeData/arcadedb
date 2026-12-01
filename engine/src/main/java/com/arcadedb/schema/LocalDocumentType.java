@@ -884,6 +884,13 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
+    // the rules CREATE TYPE applies to a name, before anything moves: the name itself, and the names its buckets would get
+    LocalSchema.checkValidTypeName(newName);
+    for (final Bucket bucket : getInvolvedBuckets()) {
+      final String target = LocalSchema.rebaseComponentName(bucket.getName(), name, newName, schema.getEncoding());
+      if (target != null)
+        LocalSchema.checkValidBucketName(target);
+    }
 
     // Refused rather than nested (issue #9891): this thread is already inside a rename of this type, which publishes once
     // with what it moved, so a rename() from in there would either publish a second time from inside the first one's

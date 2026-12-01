@@ -332,8 +332,7 @@ public class TypeBuilder<T> {
     if (buckets > 32)
       throw new IllegalArgumentException("Cannot create " + buckets + " buckets: maximum is 32");
 
-    if (typeName.contains(","))
-      throw new IllegalArgumentException("Type name '" + typeName + "' contains non valid characters");
+    LocalSchema.checkValidTypeName(typeName);
 
     return schema.recordFileChanges(() -> {
       // BEFORE ANYTHING IS CREATED: the type is registered in the schema, because the buckets and the indexes that follow find it
