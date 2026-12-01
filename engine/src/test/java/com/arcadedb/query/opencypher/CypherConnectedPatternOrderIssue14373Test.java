@@ -1,0 +1,163 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Issue #14373: the comma-separated patterns of one MATCH that form a single connected group ran in the order written, so a
+ * pattern that shares no variable with the ones before it was joined as a Cartesian product and the pattern that connects it
+ * (written last) only filtered the product. Two chains of N start nodes built N x N pairs. The statements end in an OPTIONAL
+ * MATCH, which keeps them on the step planner that executes the patterns in the order it is given.
+ * <p>
+ * The work is counted from the PROFILE row counters, not from a clock.
+ */
+class CypherConnectedPatternOrderIssue14373Test extends TestHelper {
+  private static final int PAIRS = 30;
+
+  private static final String FIRST_CHAIN   = "(x:L)-[:IN]->(gx:G {name: 'g1'})";
+  private static final String SECOND_CHAIN  = "(y:L)-[:IN]->(gy:G {name: 'g2'})";
+  private static final String FIRST_LABELS  = "(x:L)-[:IN]->(gx:G1)";
+  private static final String SECOND_LABELS = "(y:L)-[:IN]->(gy:G2)";
+  private static final String CONNECTING    = "(x)-[:KNOWS]-(y)";
+
+  @Override
+  protected void beginTest() {
+    database.transaction(() -> {
+      database.command("opencypher", "CREATE (:G:G1 {name: 'g1'}), (:G:G2 {name: 'g2'})");
+      database.command("opencypher",
+          "UNWIND range(1, " + PAIRS + ") AS i MATCH (g:G {name: 'g1'}) CREATE (:L {id: i})-[:IN]->(g)");
+      database.command("opencypher",
+          "UNWIND range(1, " + PAIRS + ") AS i MATCH (g:G {name: 'g2'}) CREATE (:L {id: i + " + PAIRS + "})-[:IN]->(g)");
+      database.command("opencypher",
+          "UNWIND range(1, " + PAIRS + ") AS i MATCH (a:L {id: i}), (b:L {id: i + " + PAIRS + "}) CREATE (a)-[:KNOWS]->(b)");
+    });
+  }
+
+  @Test
+  void theConnectingPatternWrittenLastDoesNotBuildTheCartesianProduct() {
+    final String last = FIRST_CHAIN + ", " + SECOND_CHAIN + ", " + CONNECTING;
+    final String second = FIRST_CHAIN + ", " + CONNECTING + ", " + SECOND_CHAIN;
+
+    assertThat(pairs(last)).hasSize(PAIRS).isEqualTo(pairs(second));
+
+    final long slowWork = profileTotalRows(last);
+    final long fastWork = profileTotalRows(second);
+    assertThat(slowWork).as("rows processed with the connecting pattern last (%d) and second (%d)", slowWork, fastWork)
+        .isEqualTo(fastWork);
+    assertThat(slowWork).as("the %d x %d pairs of the two chains are never built", PAIRS, PAIRS).isLessThan((long) PAIRS * PAIRS);
+  }
+
+  @Test
+  void aChainWithoutPropertiesIsReorderedToo() {
+    final String last = FIRST_LABELS + ", " + SECOND_LABELS + ", " + CONNECTING;
+    final String second = FIRST_LABELS + ", " + CONNECTING + ", " + SECOND_LABELS;
+
+    assertThat(pairs(last)).hasSize(PAIRS).isEqualTo(pairs(second));
+    assertThat(profileTotalRows(last)).isEqualTo(profileTotalRows(second)).isLessThan((long) PAIRS * PAIRS);
+  }
+
+  @Test
+  void everyOrderOfTheThreePatternsAnswersTheSamePairs() {
+    final List<String> parts = List.of(FIRST_CHAIN, SECOND_CHAIN, CONNECTING);
+    final List<String> expected = pairs(String.join(", ", parts));
+    assertThat(expected).hasSize(PAIRS).first().isEqualTo("1>" + (PAIRS + 1));
+
+    final int[][] orders = { { 0, 1, 2 }, { 0, 2, 1 }, { 1, 0, 2 }, { 1, 2, 0 }, { 2, 0, 1 }, { 2, 1, 0 } };
+    for (final int[] order : orders) {
+      final String patterns = parts.get(order[0]) + ", " + parts.get(order[1]) + ", " + parts.get(order[2]);
+      assertThat(pairs(patterns)).as(patterns).isEqualTo(expected);
+    }
+  }
+
+  @Test
+  void aPartThatReadsAnotherPartsVariableStaysAfterIt() {
+    // y is found by the id x holds, so the second part cannot run before the first
+    final List<String> rows = pairs(FIRST_CHAIN + ", (y:L {id: x.id + " + PAIRS + "}), (y)-[:IN]->(gy:G {name: 'g2'})");
+    assertThat(rows).hasSize(PAIRS).first().isEqualTo("1>" + (PAIRS + 1));
+  }
+
+  @Test
+  void relationshipUniquenessHoldsAcrossTheReorderedParts() {
+    // r1 and r2 must be two different relationships: a KNOWS pair joined to itself is not an answer
+    final String a = "(x)-[r1:KNOWS]->(y)";
+    final String b = "(p)-[r2:KNOWS]->(q)";
+    final String join = "(y)-[:IN]->(:G {name: 'g2'})<-[:IN]-(q)";
+    final List<String> written = distinctPairs(a + ", " + b + ", " + join);
+    assertThat(written).hasSize(PAIRS * (PAIRS - 1));
+    assertThat(distinctPairs(a + ", " + join + ", " + b)).isEqualTo(written);
+    assertThat(distinctPairs(join + ", " + b + ", " + a)).isEqualTo(written);
+  }
+
+  private List<String> pairs(final String patterns) {
+    final List<String> rows = new ArrayList<>();
+    database.transaction(() -> {
+      final ResultSet rs = database.query("opencypher",
+          "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN x.id AS x, y.id AS y ORDER BY x, y");
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        final Object x = row.getProperty("x");
+        final Object y = row.getProperty("y");
+        rows.add(x + ">" + y);
+      }
+    });
+    return rows;
+  }
+
+  private List<String> distinctPairs(final String patterns) {
+    final List<String> rows = new ArrayList<>();
+    database.transaction(() -> {
+      final ResultSet rs = database.query("opencypher",
+          "MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN x.id AS x, p.id AS p ORDER BY x, p");
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        final Object x = row.getProperty("x");
+        final Object p = row.getProperty("p");
+        rows.add(x + ">" + p);
+      }
+    });
+    return rows;
+  }
+
+  /** The sum of every {@code <n> rows} counter of the PROFILE: a deterministic measure of the work the plan did. */
+  private long profileTotalRows(final String patterns) {
+    final StringBuilder plan = new StringBuilder();
+    database.transaction(() -> {
+      final ResultSet rs = database.query("opencypher", "PROFILE MATCH " + patterns + " OPTIONAL MATCH (x)-[:LIKES]->(z) RETURN count(*) AS c");
+      while (rs.hasNext())
+        rs.next();
+      plan.append(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2));
+    });
+    long total = 0;
+    final Matcher m = Pattern.compile("([\\d,]+) rows").matcher(plan.toString());
+    while (m.find())
+      total += Long.parseLong(m.group(1).replace(",", ""));
+    return total;
+  }
+}
