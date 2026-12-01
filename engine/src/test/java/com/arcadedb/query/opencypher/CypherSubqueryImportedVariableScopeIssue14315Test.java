@@ -143,6 +143,21 @@ class CypherSubqueryImportedVariableScopeIssue14315Test extends TestHelper {
         .isInstanceOfAny(CommandSemanticException.class, CommandParsingException.class).hasMessageContaining("g");
   }
 
+  @Test
+  void anOldStyleBodyInsideAScopeClauseBodyDoesNotInheritWhatThatBodyKeeps() {
+    // the scope clause keeps `g` across the WITHs of its own body, the old-style body inside it restores nothing: Neo4j refuses both
+    assertThatThrownBy(() -> rows("WITH 1 AS g CALL (g) { CALL { WITH * WITH 2 AS y RETURN g AS z } RETURN z } RETURN z", "z"))
+        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("UndefinedVariable");
+    assertThatThrownBy(() -> rows("WITH 1 AS g CALL (g) { CALL { WITH g WITH 2 AS y RETURN g AS z } RETURN z } RETURN z", "z"))
+        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("UndefinedVariable");
+  }
+
+  @Test
+  void aScopeClauseBodyInsideAScopeClauseBodyKeepsItsOwnImport() {
+    assertThat(rows("WITH 1 AS g CALL (g) { CALL (g) { WITH 2 AS y RETURN g AS z } RETURN z } RETURN z", "z")).containsExactly("1");
+    assertThat(rows("WITH 1 AS g CALL (g) { CALL { WITH g WITH 2 AS y RETURN y AS z } RETURN z } RETURN z", "z")).containsExactly("2");
+  }
+
   /** The rows of {@code query} as the {@code columns} joined with a bar. */
   private List<String> rows(final String query, final String... columns) {
     final List<String> rows = new ArrayList<>();

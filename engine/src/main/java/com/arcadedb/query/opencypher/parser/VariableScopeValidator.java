@@ -500,7 +500,9 @@ final class VariableScopeValidator {
       final WithClause importingWith = branch.getClausesInOrder().get(0).getTypedClause();
       if (!hasStar(importingWith.getItems()))
         plainlyImported = plainlyImportedNames(importingWith, outerScope);
-      seed = plainlyImported != null ? new Scope(plainlyImported) : new Scope(outerScope);
+      // An importing WITH * copies the outer scope, which may be the body of a scope clause: what that one keeps across a WITH is not
+      // kept here, an old-style body restores nothing at run time
+      seed = plainlyImported != null ? new Scope(plainlyImported) : new Scope(outerScope).keeping(Set.of());
       imported = importedNamesFromLeadingWith(branch, outerScope);
     } else {
       seed = new Scope();
