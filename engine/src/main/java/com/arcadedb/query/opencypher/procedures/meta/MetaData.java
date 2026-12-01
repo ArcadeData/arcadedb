@@ -57,10 +57,11 @@ import java.util.stream.Stream;
  * left right other otherLabels elementType}.
  * <p>
  * For the relationship rows {@code count} is the number of examined nodes of the label that have a relationship of the type leaving
- * them, {@code left} the fewest such relationships on one of them and {@code array} whether some node has more than one leaving it,
- * as Neo4j's APOC answers on every graph this was compared with. {@code right} is always 0: APOC derives it from details of its
- * sampling that this procedure does not reproduce (on the graphs compared it was 0 except where a node had a relationship to
- * itself). A property row has {@code count}, {@code left} and {@code right} 0 and {@code sample} null, as in APOC.
+ * them, {@code array} whether some node has more than one leaving it, {@code left} the average number of such relationships leaving
+ * one of them and {@code right} the average number of relationships of the type that reach one of them, both as whole numbers (the
+ * integer division of the total by {@code count}), as Neo4j's APOC answers on every graph this was compared with: out degrees
+ * 5, 1, 1 give {@code left} 2, in degrees 0, 0, 6 give {@code right} 2, and a node that has relationships of the type only
+ * arriving is not examined for it. A property row has {@code count}, {@code left} and {@code right} 0 and {@code sample} null, as in APOC.
  * <p>
  * The nodes examined are the ones {@code config} selects as {@code meta.nodeTypeProperties} examines them: {@code sample} (default 1000,
  * -1 for every node), {@code maxRels} (relationships read per node, default 100), {@code includeLabels}, {@code excludeLabels},
@@ -120,7 +121,8 @@ public class MetaData extends AbstractMetaProcedure {
   private static final class RelSeen {
     final Set<String> endLabels = new TreeSet<>();
     long    nodesWithOut;
-    long    minOut = Long.MAX_VALUE;
+    long    totalOut;
+    long    totalIn;
     boolean array;
   }
 
@@ -241,7 +243,8 @@ public class MetaData extends AbstractMetaProcedure {
     for (final Map.Entry<String, Long> entry : out.entrySet()) {
       final RelSeen seen = relsOfLabel.computeIfAbsent(entry.getKey(), k -> new RelSeen());
       ++seen.nodesWithOut;
-      seen.minOut = Math.min(seen.minOut, entry.getValue());
+      seen.totalOut += entry.getValue();
+      seen.totalIn += vertex.countEdges(Vertex.DIRECTION.IN, entry.getKey());
       seen.array |= entry.getValue() > 1L;
       seen.endLabels.addAll(ends.get(entry.getKey()));
     }
@@ -249,7 +252,7 @@ public class MetaData extends AbstractMetaProcedure {
 
   private ResultInternal relationshipRow(final String label, final String property, final RelSeen seen, final String elementType) {
     return row(label, property, "RELATIONSHIP", seen.array, elementType, new boolean[] { false, false, false },
-        seen.nodesWithOut, seen.minOut, 0L, new ArrayList<>(seen.endLabels));
+        seen.nodesWithOut, seen.totalOut / seen.nodesWithOut, seen.totalIn / seen.nodesWithOut, new ArrayList<>(seen.endLabels));
   }
 
   private static ResultInternal row(final String label, final String property, final String type, final boolean array,

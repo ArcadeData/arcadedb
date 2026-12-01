@@ -33,9 +33,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Issue #13688: {@code apoc.meta.data}, {@code apoc.schema.nodes}, {@code apoc.schema.properties.distinct} and {@code apoc.any.property},
  * which neo4j-graphrag's {@code get_structured_schema} (so langchain-neo4j's {@code Neo4jGraph} and the Text2Cypher retrievers) calls.
- * Every expectation was observed on Neo4j 5.26.33 with APOC on this very graph ({@code apoc.meta.data()} answered 18 rows). {@code right}
- * is not asserted: it is 0 here, as on Neo4j for this graph, but APOC derives it from details of its sampling this procedure does not
- * reproduce.
+ * Every expectation was observed on Neo4j 5.26.33 with APOC on this very graph ({@code apoc.meta.data()} answered 18 rows); the
+ * {@code left} and {@code right} of the degree graphs below on graphs built for the purpose.
  */
 class Issue13688ApocMetaDataTest extends TestHelper {
 
@@ -69,7 +68,7 @@ class Issue13688ApocMetaDataTest extends TestHelper {
         Map.entry("relationship/LOCATED/Company", "RELATIONSHIP"), Map.entry("relationship/WORKS_AT/Person", "RELATIONSHIP"),
         Map.entry("relationship/WORKS_AT/role", "STRING")));
 
-    // a RELATIONSHIP row, under the start label and under the type: count = nodes with one leaving, left = the fewest on one of them
+    // a RELATIONSHIP row, under the start label and under the type: count = nodes with one leaving, left = the average on one of them (1 for each of them here)
     for (final String key : List.of("node/Person/LIVES_IN", "relationship/LIVES_IN/Person")) {
       final Map<String, Object> row = row(rows, key);
       assertThat(row.get("other")).isEqualTo(List.of("City"));
@@ -92,6 +91,43 @@ class Issue13688ApocMetaDataTest extends TestHelper {
     assertThat(row(rows, "node/Person/name").get("index")).isEqualTo(true);
     assertThat(row(rows, "node/Person/age").get("index")).isEqualTo(false);
     assertThat(row(rows, "node/City/name").get("unique")).isEqualTo(false);
+  }
+
+  /**
+   * {@code left} and {@code right} of a RELATIONSHIP row are the integer averages of the relationships of the type that leave and that
+   * reach the examined start nodes (those with one leaving). The answers are Neo4j 5.26.33's for the same graphs.
+   */
+  @Test
+  void leftAndRightAreTheAverageDegreesOfTheStartNodes() {
+    // out degrees 5, 1, 1: count 3, array, left 7 / 3 = 2, right 0
+    database.transaction(() -> database.command("opencypher",
+        "CREATE (a0:Mqa)-[:MQR]->(:Mqz), (a0)-[:MQR]->(:Mqz), (a0)-[:MQR]->(:Mqz), (a0)-[:MQR]->(:Mqz), (a0)-[:MQR]->(:Mqz), "
+            + "(a1:Mqa)-[:MQR]->(:Mqz), (a2:Mqa)-[:MQR]->(:Mqz)").close());
+    // start nodes with one leaving each and in degrees 0, 0, 6: right 6 / 3 = 2
+    database.transaction(() -> database.command("opencypher",
+        "CREATE (b0:Mqb)-[:MQR]->(:Mqz), (b1:Mqb)-[:MQR]->(:Mqz), (b2:Mqb)-[:MQR]->(:Mqz), "
+            + "(:Mqy)-[:MQR]->(b2), (:Mqy)-[:MQR]->(b2), (:Mqy)-[:MQR]->(b2), (:Mqy)-[:MQR]->(b2), (:Mqy)-[:MQR]->(b2), (:Mqy)-[:MQR]->(b2)").close());
+    // a self loop: left 1, right 1
+    database.transaction(() -> database.command("opencypher", "CREATE (c:Mqc)-[:MQR]->(c)").close());
+    // a cycle between two labels: each label's row has left 1 and right 1
+    database.transaction(() -> database.command("opencypher", "CREATE (d:Mqd)-[:MQR]->(e:Mqe)-[:MQR]->(d)").close());
+    // a node that only receives the type is not examined for it: no row for its label
+    final List<Map<String, Object>> rows = rows("CALL apoc.meta.data() YIELD label, property, count, type, array, left, right, other, elementType "
+        + "WHERE type = 'RELATIONSHIP' AND elementType = 'node' RETURN *");
+
+    assertThat(degreeRow(rows, "Mqa")).containsExactly(3L, true, 2L, 0L);
+    assertThat(degreeRow(rows, "Mqb")).containsExactly(3L, false, 1L, 2L);
+    assertThat(degreeRow(rows, "Mqc")).containsExactly(1L, false, 1L, 1L);
+    assertThat(degreeRow(rows, "Mqd")).containsExactly(1L, false, 1L, 1L);
+    assertThat(degreeRow(rows, "Mqe")).containsExactly(1L, false, 1L, 1L);
+    assertThat(degreeRow(rows, "Mqy")).containsExactly(6L, false, 1L, 0L);
+    assertThat(rows).noneMatch(r -> "Mqz".equals(r.get("label")));
+  }
+
+  private static List<Object> degreeRow(final List<Map<String, Object>> rows, final String label) {
+    final Map<String, Object> row = rows.stream().filter(r -> label.equals(r.get("label")) && "MQR".equals(r.get("property"))).findFirst()
+        .orElseThrow();
+    return List.of(row.get("count"), row.get("array"), row.get("left"), row.get("right"));
   }
 
   @Test
