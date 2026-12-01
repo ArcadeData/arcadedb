@@ -606,6 +606,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private volatile CountDownLatch segmentCutDone;
 
   /**
+   * Set while the cut or merge in flight builds its segment graph off the index (issue #13954): it then reads nothing of the index
+   * or the database, only its own copies of the vectors, so a close does not wait for it (see {@link #awaitSegmentCut}). Cleared
+   * before the segment files are written, and the cancel check that follows the clear decides whether they are.
+   */
+  private volatile boolean segmentBuildOffIndex;
+
+  /**
    * Bumped by a compaction renumber under the write lock: a cut that snapshotted ids before it would drain the buffer by ids that
    * now name other vectors, so its publish is discarded.
    */
@@ -628,6 +635,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private volatile Runnable beforeSegmentPublishForTest;
   // Run by a merge between writing the merged segment's files and publishing it
   private volatile Runnable beforeSegmentMergePublishForTest;
+  // Run by a cut as its off-lock graph build starts, so a test can hold the cut inside the build
+  private volatile Runnable duringSegmentBuildForTest;
   // Run by a compaction between the rewrites of two segments' ids files, so a test can stop it there
   private volatile Runnable betweenSegmentIdRewritesForTest;
   // Run by a compaction right after it rewrote the segment list
@@ -16339,9 +16348,18 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // The graph parameters of the main graph build, so a segment walks like the main graph does. Written under staging names of
       // this cut only, renamed to the final ones at the publish
-      final Long checksum = LSMVectorIndexSegments.buildAndWrite(file, vectors, segmentIds, metadata.dimensions,
-          metadata.similarityFunction, metadata.maxConnections, metadata.beamWidth, metadata.neighborOverflowFactor,
-          metadata.alphaDiversityRelaxation, metadata.addHierarchy, () -> !valid || superseded);
+      final Long checksum;
+      segmentBuildOffIndex = true;
+      try {
+        final Runnable buildHook = duringSegmentBuildForTest;
+        if (buildHook != null)
+          buildHook.run();
+        checksum = LSMVectorIndexSegments.buildAndWrite(file, vectors, segmentIds, metadata.dimensions, metadata.similarityFunction,
+            metadata.maxConnections, metadata.beamWidth, metadata.neighborOverflowFactor, metadata.alphaDiversityRelaxation,
+            metadata.addHierarchy, () -> !valid || superseded, () -> segmentBuildOffIndex = false);
+      } finally {
+        segmentBuildOffIndex = false;
+      }
       if (checksum == null)
         return CUT_STOPPED;
 
@@ -16539,9 +16557,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
     try {
       Long checksum = null;
       if (file != null) {
-        checksum = LSMVectorIndexSegments.buildAndWrite(file, mergedVectors, segmentIds, metadata.dimensions,
-            metadata.similarityFunction, metadata.maxConnections, metadata.beamWidth, metadata.neighborOverflowFactor,
-            metadata.alphaDiversityRelaxation, metadata.addHierarchy, () -> !valid || superseded);
+        segmentBuildOffIndex = true;
+        try {
+          checksum = LSMVectorIndexSegments.buildAndWrite(file, mergedVectors, segmentIds, metadata.dimensions,
+              metadata.similarityFunction, metadata.maxConnections, metadata.beamWidth, metadata.neighborOverflowFactor,
+              metadata.alphaDiversityRelaxation, metadata.addHierarchy, () -> !valid || superseded, () -> segmentBuildOffIndex = false);
+        } finally {
+          segmentBuildOffIndex = false;
+        }
         if (checksum == null)
           return CUT_STOPPED;
       }
@@ -16729,6 +16752,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * Waits for the cut in flight to end, on a close or a drop: an index made invalid first, it stops early and deletes what it
    * wrote. Not from the cut's own thread (a test closing from the publish hook), nor while holding this index's lock, which the cut
    * needs to end.
+   * <p>
+   * Nor while the cut builds its segment graph ({@link #segmentBuildOffIndex}): that reads nothing of the index or the database,
+   * and the build's cleanup cannot be stopped, so waiting for it held the close for seconds on a large segment (CI run
+   * 46609270998). The cut finds the index invalid as soon as it leaves the build, writes no file and publishes nothing. The order
+   * is what makes that safe: {@link #valid} is cleared before this wait reads the flag, and the cut clears the flag before it reads
+   * {@link #valid} for the write, so a cut this wait leaves behind always sees the index invalid.
    */
   private void awaitSegmentCut() {
     final CountDownLatch done = segmentCutDone;
@@ -16736,9 +16765,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
         || lock.isWriteLockedByCurrentThread() || lock.getReadHoldCount() > 0)
       return;
     try {
-      if (!done.await(10, TimeUnit.SECONDS))
-        LogManager.instance().log(this, Level.WARNING,
-            "Delta segment cut of index %s did not end within 10s of close(); it deletes its files when it does", indexName);
+      final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (!segmentBuildOffIndex) {
+        if (done.await(10, TimeUnit.MILLISECONDS))
+          return;
+        if (System.nanoTime() - deadline >= 0) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Delta segment cut of index %s did not end within 10s of close(); it deletes its files when it does", indexName);
+          return;
+        }
+      }
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
     }
@@ -17025,6 +17061,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   void setBeforeSegmentPublishForTest(final Runnable hook) {
     beforeSegmentPublishForTest = hook;
+  }
+
+  void setDuringSegmentBuildForTest(final Runnable hook) {
+    duringSegmentBuildForTest = hook;
   }
 
   /**

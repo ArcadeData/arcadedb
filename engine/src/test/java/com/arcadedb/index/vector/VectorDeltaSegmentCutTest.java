@@ -27,6 +27,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.FileUtils;
+import com.arcadedb.utility.StallAwareStopwatch;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -43,6 +44,8 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -204,6 +207,47 @@ class VectorDeltaSegmentCutTest {
     assertThat(segmentFiles()).as("segment files left in the database directory").isEmpty();
     assertListedSegmentsAtMost(0);
     assertThat(severe).as("SEVERE log lines").isEmpty();
+  }
+
+  /**
+   * A close does not wait for the graph build of a cut in flight (CI run 46609270998): the build only touches its own copies of the
+   * vectors, and the cut finds the index invalid as soon as it leaves the build and deletes what it staged. Waiting for it held
+   * close() for as long as the rest of the build took, up to the 10 s bound of the wait: on the 20,000-vector fixture of
+   * {@code VectorRebuildLifecycleTest.DeferredCloseRebuild} the default segment size cuts as the corpus is written, and its close
+   * waited out the build's non-cancellable cleanup.
+   */
+  @Test
+  void closeDoesNotWaitForTheGraphBuildOfACut() throws InterruptedException {
+    final LSMVectorIndex index = index();
+    final CountDownLatch building = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    index.setDuringSegmentBuildForTest(() -> {
+      building.countDown();
+      try {
+        release.await(1, TimeUnit.MINUTES);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+
+    try {
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 100);
+      insert(100);
+      assertThat(building.await(1, TimeUnit.MINUTES)).as("the cut reached its graph build").isTrue();
+
+      final StallAwareStopwatch stopwatch = StallAwareStopwatch.start();
+      database.close();
+      stopwatch.assertGaveUpWithin(5_000,
+          "a close() that leaves the graph build of a cut behind from one that waits for the build to end (up to 10 s)");
+    } finally {
+      release.countDown();
+      index.setDuringSegmentBuildForTest(null);
+    }
+
+    Awaitility.await().atMost(SETTLE).until(() -> !index.isSegmentCutInFlightForTest());
+    assertThat(index.getSegmentCountForTest()).as("segments the abandoned cut published").isZero();
+    assertThat(segmentFiles()).as("segment files left in the database directory").isEmpty();
+    assertListedSegmentsAtMost(0);
   }
 
   @Test

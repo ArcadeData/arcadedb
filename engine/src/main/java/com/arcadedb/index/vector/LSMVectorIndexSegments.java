@@ -199,26 +199,34 @@ public final class LSMVectorIndexSegments {
    * index, single pass on the calling thread, and writes it with its ids under the file's staging names (see
    * {@link LSMVectorIndexSegmentFile#writeStaged}): nothing is visible under the final names until the caller publishes it.
    *
-   * @param cancelled polled between insertions: a build of an index that is closing stops early
+   * @param cancelled   polled before every insertion and once more before the write: a build of an index that is closing stops
+   *                    early, within one insertion (the cleanup between the last insertion and the write cannot be stopped)
+   * @param beforeWrite run once the graph is built, before {@code cancelled} is polled for the write: up to there the build touches
+   *                    nothing but its own copies, from there it writes files
    *
    * @return the checksum of the ids file, or {@code null} when the build was cancelled (nothing written)
    */
   static Long buildAndWrite(final LSMVectorIndexSegmentFile file, final List<VectorFloat<?>> vectors, final int[] ids,
       final int dimensions, final VectorSimilarityFunction similarity, final int maxConnections, final int beamWidth,
-      final float neighborOverflow, final float alpha, final boolean addHierarchy, final BooleanSupplier cancelled)
-      throws IOException {
+      final float neighborOverflow, final float alpha, final boolean addHierarchy, final BooleanSupplier cancelled,
+      final Runnable beforeWrite) throws IOException {
     final ListRandomAccessVectorValues values = new ListRandomAccessVectorValues(vectors, dimensions);
     final ForkJoinPool pool = BUILD_POOL.forkJoin();
     try (final GraphIndexBuilder builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(values, similarity),
         dimensions, maxConnections, beamWidth, neighborOverflow, alpha, addHierarchy, true, pool, pool)) {
+      // Polled before every insertion, a cheap check next to an insertion's beam search, so a build its index abandoned gives the
+      // build pool its thread back within one insertion: 256 insertions of a 20,000-vector segment took up to half a second
       for (int i = 0; i < vectors.size(); i++) {
-        if ((i & 255) == 0 && cancelled.getAsBoolean())
+        if (cancelled.getAsBoolean())
           return null;
         builder.addGraphNode(i, vectors.get(i));
       }
       if (cancelled.getAsBoolean())
         return null;
       builder.cleanup();
+      beforeWrite.run();
+      if (cancelled.getAsBoolean())
+        return null;
       return file.writeStaged(builder.getGraph(), values, ids, dimensions, similarity);
     }
   }
