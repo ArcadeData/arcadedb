@@ -125,6 +125,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     // by an earlier release is loaded without validation, so re-setting one to the same invalid text is the one case
     // where new == old and the caller still has to be told it is invalid.
     final Expression compiled = compileDefaultValue(convertedValue, database);
+    requireLiteralDefaultWithin(compiled, min, max, getRegexp());
 
     if (!Objects.equals(this.defaultValue.value(), convertedValue)) {
       // The property's own default and the owner type's default-property cache are two views of one fact, and the
@@ -377,6 +378,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.max, max);
     if (changed) {
       checkBound(max, "Maximum");
+      requireLiteralDefaultWithin(defaultValue.expression(), min, max, getRegexp());
       publish(() -> {
         // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
         checkBound(max, "Maximum");
@@ -393,6 +395,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
     final boolean changed = !Objects.equals(this.min, min);
     if (changed) {
       checkBound(min, "Minimum");
+      requireLiteralDefaultWithin(defaultValue.expression(), min, max, getRegexp());
       publish(() -> {
         // and again under the write lock: a concurrent change of the date formats the bound is read through (#9976)
         checkBound(min, "Minimum");
@@ -447,6 +450,7 @@ public class LocalProperty extends AbstractProperty implements TypeNameDependant
       final Database database = owner.getSchema().getEmbedded().getDatabase();
       final Class<?> heldWhenChecked = type.getJavaImplementation(database);
       checkRegexp(regexp);
+      requireLiteralDefaultWithin(defaultValue.expression(), min, max, regexp);
       final Regexp compiled = Regexp.of(regexp);
       publish(() -> {
         // a concurrent ALTER DATABASE may have changed that class meanwhile, and only takes effect under this lock (#9976)

@@ -19,10 +19,15 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.UnknownFunctionException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.Index;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.parser.Expression;
@@ -31,6 +36,7 @@ import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.*;
 import java.util.logging.Level;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -266,6 +272,20 @@ public abstract class AbstractProperty implements Property {
       }
     }
 
+    // A default that calls a function nobody registered fails every record create of the type, as an unconvertible literal does. Only the
+    // function a default opens with is looked up (sysdate(), uuid(), a library function): evaluating the expression here would run it
+    if (reason == null && compiled != null && !compiled.isLiteral()) {
+      final Matcher call = LEADING_FUNCTION_CALL.matcher(text);
+      if (call.find()) {
+        try {
+          ((SQLQueryEngine) database.getQueryEngine("sql")).getFunction(call.group(1));
+        } catch (final UnknownFunctionException e) {
+          unconvertible = true;
+          reason = "it calls the function '" + call.group(1) + "', which does not exist";
+        }
+      }
+    }
+
     if (reason == null)
       return compiled;
 
@@ -289,6 +309,41 @@ public abstract class AbstractProperty implements Property {
     // a bare identifier compiled, and keeping it preserves the null it has always evaluated to; an unparseable one is
     // null here, which is what makes getDefaultValue() fall back to the source text.
     return compiled;
+  }
+
+  private static final Pattern LEADING_FUNCTION_CALL = Pattern.compile("^\\s*([A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)?)\\s*\\(");
+
+  /**
+   * Refuses a default written as literals alone that the property's own MIN, MAX or REGEXP refuse: every record create that leaves the
+   * property out gets that value and fails validation, so the declaration could never be satisfied by a record that relies on it. The
+   * value is the one a record create stores (converted as {@link #requireConvertible} does), checked with the check a save runs on a stored
+   * value. A schema being loaded is not refused: a database written before this rule may carry such a pair, and must still open.
+   *
+   * @param literal the compiled default, when it is a literal
+   */
+  protected void requireLiteralDefaultWithin(final Expression literal, final String min, final String max, final String regexp) {
+    if (literal == null || !literal.isLiteral() || (min == null && max == null && regexp == null) || owner.getSchema().getEmbedded().isReadingFromFile())
+      return;
+
+    final Database database = owner.getSchema().getEmbedded().getDatabase();
+    final MutableDocument probe;
+    try {
+      probe = owner.newRecord();
+    } catch (final RuntimeException e) {
+      // a kind of record that cannot be made without its endpoints (an edge): nothing to probe with
+      return;
+    }
+    try {
+      final Object value = Type.convert(database, literal.execute((Record) null, new BasicCommandContext().setDatabase(database)),
+          type.javaDefaultType);
+      if (value == null)
+        return;
+      probe.set(name, value);
+      DocumentValidator.validateStoredValue(probe, this, DocumentValidator.StoredValueConstraints.of(database, false, min, max, regexp));
+    } catch (final ValidationException e) {
+      throw new SchemaException("The default value of property '" + owner.getName() + "." + name + "' is refused by the property's own constraint, so a record that relies on it could not be saved: "
+          + e.getMessage(), e);
+    }
   }
 
   /**
