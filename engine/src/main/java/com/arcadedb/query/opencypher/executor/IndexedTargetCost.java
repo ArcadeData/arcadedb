@@ -84,6 +84,9 @@ import java.util.logging.Level;
 final class IndexedTargetCost {
   /** The keys probed against the index for one pin, spread over its values. */
   private static final int PROBED_KEYS       = 32;
+
+  /** Beyond this many keys in one list the estimate is declined, so planning (an EXPLAIN too) never walks or copies a huge collection. */
+  private static final int MAX_RESOLVED_KEYS = 10_000;
   /** The vertices of one key whose in-degree is read, the others reading as their mean. */
   private static final int PROBED_VERTICES   = 32;
   /** The entries of one key kept to choose the vertices whose in-degree is read from. */
@@ -96,7 +99,10 @@ final class IndexedTargetCost {
   private static final Result NO_ROW = new ResultInternal(Collections.emptyMap());
 
   /** The values a property of the target is pinned to: one row's keys ({@code allKeys}), or one key per row of an UNWIND. */
-  private record Pin(List<Expression> elements, boolean fromIn) {
+  private record Pin(List<Expression> elements, boolean fromIn, boolean listLiteral) {
+    Pin(final List<Expression> elements, final boolean fromIn) {
+      this(elements, fromIn, false);
+    }
   }
 
   private final DatabaseInternal  database;
@@ -191,7 +197,7 @@ final class IndexedTargetCost {
       } else if (conjunct instanceof InExpression in && in.getExpression() instanceof PropertyAccessExpression listed
           && targetVar.equals(listed.getVariableName()) && in.getList() != null && !in.getList().isEmpty()
           && in.getList().stream().allMatch(value -> readsOnly(value, boundVariables)))
-        keepFewer(pins, listed.getPropertyName(), new Pin(unwrapped(in.getList()), true));
+        keepFewer(pins, listed.getPropertyName(), new Pin(unwrapped(in.getList()), true, in.getList().size() == 1 && in.getList().getFirst() instanceof ListExpression));
     }
     return pins;
   }
@@ -240,9 +246,13 @@ final class IndexedTargetCost {
         if (!RowIndependentValues.isRowIndependent(element))
           return null;
         final Object value = evaluator.evaluate(element, NO_ROW, context);
-        if (list.size() == 1 && !(element instanceof LiteralExpression) && value instanceof Collection<?> collection)
+        // a list written out (IN [e]) holds one key per element, a collection among them is not a key the node step seeks; only a bare
+        // IN e supplies the keys of the list it evaluates to
+        if (!pin.listLiteral() && list.size() == 1 && !(element instanceof LiteralExpression) && value instanceof Collection<?> collection) {
+          if (collection.size() > MAX_RESOLVED_KEYS)
+            return null;
           elements.addAll(collection);
-        else
+        } else
           elements.add(value);
       }
       return isScalars(elements) ? new Keys(distinctKeys(elements), null, true) : NOT_SEEKED;
@@ -254,7 +264,8 @@ final class IndexedTargetCost {
     }
     if (element instanceof VariableExpression variable) {
       final Expression unwound = unwoundList(variable.getVariableName());
-      if (unwound != null && evaluator.evaluate(unwound, NO_ROW, context) instanceof Collection<?> rows && isScalars(rows)) {
+      if (unwound != null && evaluator.evaluate(unwound, NO_ROW, context) instanceof Collection<?> rows && rows.size() <= MAX_RESOLVED_KEYS
+          && isScalars(rows)) {
         final Map<Object, Integer> occurrences = new LinkedHashMap<>();
         for (final Object row : rows)
           if (row != null)
@@ -362,8 +373,10 @@ final class IndexedTargetCost {
     if (keys == NOT_SEEKED)
       return UNSEEKABLE;
     final List<Object> values = keys.values();
+    // an IN of nothing seeks nothing; an equality with null is not a seek at all, the node step scans the label and its WHERE rejects
+    // every row
     if (values.isEmpty())
-      return 0D;
+      return pin.fromIn() ? 0D : UNSEEKABLE;
 
     final int probed = Math.min(PROBED_KEYS, values.size());
     final int[] chosen = new int[probed];

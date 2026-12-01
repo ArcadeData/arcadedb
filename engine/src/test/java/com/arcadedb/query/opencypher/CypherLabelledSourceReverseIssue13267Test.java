@@ -429,12 +429,39 @@ class CypherLabelledSourceReverseIssue13267Test {
     assertStartsFrom(query, Map.of("ids", ids), "(e:Episodic");
     assertThat(longs(query, Map.of("ids", ids))).containsExactly(0L);
 
-    final List<String> list = new ArrayList<>(ids.subList(0, 1));
-    for (int i = 0; i < 40; i++)
-      list.add("absent" + i);
+    // an IN-list is the sum of its keys, not their mean: fewer keys than the 30 Episodic vertices, all absent, walk back from the target
     final String inList = "WITH 1 AS one MATCH (e:Episodic)-[r:MENTIONS]->(n:Entity) WHERE n.uuid IN $ids RETURN count(*) AS c";
-    assertStartsFrom(inList, Map.of("ids", list), "(e:Episodic");
-    assertThat(longs(inList, Map.of("ids", list))).containsExactly(0L);
+    final List<String> absent = new ArrayList<>();
+    for (int i = 0; i < 20; i++)
+      absent.add("absent" + i);
+    assertStartsFrom(inList, Map.of("ids", absent), "(n:Entity");
+    assertThat(longs(inList, Map.of("ids", absent))).containsExactly(0L);
+
+    // the same number of keys with the popular one among them reads its 4,000 entries: the written order stays
+    final List<String> withPopular = new ArrayList<>(absent.subList(0, 19));
+    withPopular.add("popular");
+    assertStartsFrom(inList, Map.of("ids", withPopular), "(e:Episodic");
+    assertThat(longs(inList, Map.of("ids", withPopular))).containsExactly(0L);
+  }
+
+  @Test
+  void aNullKeyIsNotFreeWork() {
+    // an equality with null is no seek: the node step scans the label of the target and its WHERE rejects every row, so the walk back is
+    // not the zero entries a key that is dropped would count
+    final String query = "WITH 1 AS one MATCH (e:Episodic)-[r:MENTIONS]->(n:Entity {uuid: $key}) RETURN count(*) AS c";
+    final Map<String, Object> params = new HashMap<>();
+    params.put("key", null);
+    assertStartsFrom(query, params, "(e:Episodic");
+    assertThat(longs(query, params)).containsExactly(0L);
+  }
+
+  @Test
+  void anInListOfAListIsNotAKeyTheNodeStepSeeks() {
+    // IN [$ids] tests one element, which is itself a list: no vertex has it, and the node step scans the target where one seek was priced
+    final String query = "WITH 1 AS one MATCH (e:Episodic)-[r:MENTIONS]->(n:Entity) WHERE n.uuid IN [$ids] RETURN count(*) AS c";
+    final Map<String, Object> params = Map.of("ids", List.of("ent3"));
+    assertStartsFrom(query, params, "(e:Episodic");
+    assertThat(longs(query, params)).containsExactly(0L);
   }
 
   @Test
