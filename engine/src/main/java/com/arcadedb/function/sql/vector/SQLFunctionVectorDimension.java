@@ -53,18 +53,22 @@ public class SQLFunctionVectorDimension extends SQLFunctionVectorAbstract {
 
     final Object vector = params[0];
 
-    // Issue #3099: a NULL argument returns 0, consistent with .size()/.length() on a null collection,
-    // instead of throwing.
-    if (vector == null)
-      return 0;
-    else if (vector instanceof float[])
-      return ((float[]) vector).length;
-    else if (vector instanceof Object[])
-      return ((Object[]) vector).length;
-    else if (vector instanceof List)
-      return ((List<?>) vector).size();
-    else
-      throw new CommandSQLParsingException("Vector must be an array or list, found: " + vector.getClass().getSimpleName());
+    return switch (vector) {
+      // Issue #3099: a NULL argument returns 0, consistent with .size()/.length() on a null collection,
+      // instead of throwing.
+      case null -> 0;
+      case float[] floatArray -> floatArray.length;
+      // The shapes the HTTP handler gives a JSON array (double[] for [0.1, 0.2], long[] for [1, 2]) and the other primitive arrays that
+      // VectorUtils.toFloatArray reads, so every vector.* function takes the same arguments
+      case double[] doubleArray -> doubleArray.length;
+      case long[] longArray -> longArray.length;
+      case int[] intArray -> intArray.length;
+      case short[] shortArray -> shortArray.length;
+      case Object[] objArray -> objArray.length;
+      case List<?> list -> list.size();
+      default ->
+          throw new CommandSQLParsingException("Vector must be an array or list, found: " + vector.getClass().getSimpleName());
+    };
   }
 
   public String getSyntax() {
