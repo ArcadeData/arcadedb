@@ -69,7 +69,7 @@ class Issue14510DynamicPropertyKeyTypeTest extends TestHelper {
     command("MATCH (n:A) WITH n, null AS key SET n[key] = 8");
     command("MATCH (n:A) WITH n, 'p' AS key REMOVE n[key]");
     command("MATCH (n:A) REMOVE n[null]");
-    assertThat(properties()).isEqualTo(Map.of("k", 1, "q", 7));
+    assertThat(properties()).isEqualTo(Map.of("k", 1, "q", 7L));
   }
 
   private void command(final String cypher) {
