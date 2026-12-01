@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.parser;
 
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.query.opencypher.executor.CypherTrimFunction;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
@@ -816,15 +817,17 @@ class CypherExpressionBuilder {
       else if (ctx.TRAILING() != null)
         mode = "TRAILING";
 
-      args.add(new LiteralExpression(mode, mode));
-
-      // trimCharacterString may be absent (e.g., trim(LEADING FROM source) - trim whitespace)
-      // vs explicitly null (e.g., trim(null FROM source) - return null per Cypher spec).
-      // Use empty string to signal "default whitespace" when no character is provided.
-      if (ctx.trimCharacterString != null)
+      // trimCharacterString may be absent (trim(LEADING FROM source): trim whitespace) or given, a null or an empty string included
+      // (trim(null FROM source) is null, trim(BOTH '' FROM source) is refused, as in Neo4j). The mode says which: an absent character
+      // is not a string, so it is not told by one
+      if (ctx.trimCharacterString != null) {
+        args.add(new LiteralExpression(mode, mode));
         args.add(parseExpression(ctx.trimCharacterString));
-      else
+      } else {
+        final String whitespaceMode = mode + CypherTrimFunction.WHITESPACE_MODE_SUFFIX;
+        args.add(new LiteralExpression(whitespaceMode, whitespaceMode));
         args.add(new LiteralExpression("", "''"));
+      }
 
       args.add(parseExpression(ctx.trimSource));
     } else {

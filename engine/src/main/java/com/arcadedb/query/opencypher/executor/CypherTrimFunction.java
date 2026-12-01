@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.function.text.TrimFunction;
@@ -33,6 +34,12 @@ import com.arcadedb.query.sql.executor.CommandContext;
  * Returns null if any argument is null (Cypher behavior).
  */
 public class CypherTrimFunction implements StatelessFunction {
+  /**
+   * Added to the mode of {@code trim(BOTH FROM s)} (no trim character given), which strips whitespace, as against
+   * {@code trim(BOTH c FROM s)}, which strips the one character {@code c}.
+   */
+  public static final String WHITESPACE_MODE_SUFFIX = "_WHITESPACE";
+
   @Override
   public String getName() {
     return "trim";
@@ -70,8 +77,7 @@ public class CypherTrimFunction implements StatelessFunction {
       final String trimChar = CypherFunctionHelper.requireStringArgument(args[1], getName());
       if (source == null || trimChar == null)
         return null;
-      if (trimChar.isEmpty())
-        return source.strip();
+      // an empty set of characters strips nothing, as in Neo4j
       return TrimFunction.strip(source, trimChar, true, true);
     }
 
@@ -88,13 +94,15 @@ public class CypherTrimFunction implements StatelessFunction {
       // a null mode is a null answer, as a null operand is: it was a NullPointerException on the switch (issue #12744)
       if (source == null || trimChar == null || mode == null)
         return null;
-      if (trimChar.isEmpty()) {
-        return switch (mode) {
+      if (mode.endsWith(WHITESPACE_MODE_SUFFIX))
+        return switch (mode.substring(0, mode.length() - WHITESPACE_MODE_SUFFIX.length())) {
           case "LEADING" -> source.stripLeading();
           case "TRAILING" -> source.stripTrailing();
           default -> source.strip();
         };
-      }
+      // the trim character is one character, a code point: Neo4j refuses an empty string and a longer one
+      if (trimChar.codePointCount(0, trimChar.length()) != 1)
+        throw new InvalidArgumentException("The argument `trimCharacterString` in the `trim()` function must be of length 1");
 
       return switch (mode) {
         case "LEADING" -> TrimFunction.stripLeading(source, trimChar);
