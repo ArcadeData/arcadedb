@@ -18,7 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.parser.Skip;
 
 import java.util.ArrayDeque;
@@ -61,7 +61,11 @@ public class SkipExecutionStep extends AbstractExecutionStep {
 
     final int skipValue = skip.getValue(context);
     if (skipValue < 0)
-      throw new CommandExecutionException("Cannot execute a query with a negative SKIP");
+      // A NEGATIVE SKIP IS THE CALLER'S MISTAKE, NOT A SERVER FAULT: it is refused as a semantic error, the type the
+      // SQL engine raises for every other mistake of the caller, so that the remote protocols answer it as the client
+      // error it is (HTTP 400) instead of the generic internal error the plain execution exception can only be
+      // answered with. openCypher refuses the same mistake the same way (issue #14081).
+      throw new CommandSemanticException("Cannot execute a query with a negative SKIP");
     if (skippedUnloaded < 0) {
       skippedUnloaded = skipUnloaded(context, skipValue);
       skipped = skippedUnloaded;
