@@ -23,7 +23,6 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -311,7 +310,6 @@ class OpenCypherAdvancedFunctionTest extends TestHelper {
   }
 
   @Test
-  @Disabled("Requires WITH clause to be fully implemented")
   void combinedListFunctions() {
     final ResultSet result = database.command("opencypher",
         """
