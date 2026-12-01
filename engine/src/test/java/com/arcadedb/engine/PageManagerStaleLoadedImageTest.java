@@ -19,13 +19,16 @@
 package com.arcadedb.engine;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -202,7 +205,8 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
           assertThat(pageManager.getPendingVersionOfPage(pageId)).as("the pending copy was detached").isEqualTo(-1L);
           assertThat(materialize.isDone()).as("the materialize waits before its file write").isFalse();
 
-          final CountDownLatch readerLoaded = new CountDownLatch(1);
+          // every attempt of the reader reads the file image and is refused: it then waits for the stripe to go quiet
+          final CountDownLatch readerLoaded = new CountDownLatch(PageManager.LOAD_ATTEMPTS);
           final Thread[] readerThread = new Thread[1];
           PageManager.TEST_LOADED_IMAGE_HOOK = id -> {
             if (Thread.currentThread() == readerThread[0] && id.equals(pageId))
@@ -212,8 +216,7 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
             readerThread[0] = Thread.currentThread();
             return pageManager.getMostRecentVersionOfPage(pageId, pageSize);
           });
-          assertThat(readerLoaded.await(WAIT_S, TimeUnit.SECONDS)).as("the reader read the file's image").isTrue();
-          Thread.sleep(50);
+          assertThat(readerLoaded.await(WAIT_S, TimeUnit.SECONDS)).as("the reader read the file's image on every attempt").isTrue();
           final CachedPage cached = pageManager.readCache.get(pageId);
           if (cached != null)
             assertThat(cached.getVersion()).as("the read cache must not hold the older file image").isGreaterThan(versionBefore);
@@ -230,6 +233,69 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
 
       assertThat(pageManager.getMostRecentVersionOfPage(pageId, pageSize)).isGreaterThan(versionBefore);
       assertThat(database.lookupByRID(rid, true).asDocument().getInteger("v")).isEqualTo(2);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  /**
+   * The replicated apply: an entry is written to the file and published to the read cache, then evicted, while a reader holds the older
+   * file image it read before the apply. The reader must not cache that image over the applied version.
+   */
+  @Test
+  void anImageReadBeforeAReplicatedApplyIsNotCachedOverTheAppliedVersion() throws Exception {
+    final RID rid = createRecord();
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final PageId pageId = pageIdOf(rid);
+    final int pageSize = pageSizeOf(rid);
+
+    pageManager.waitAllPagesOfDatabaseAreFlushed(database);
+    final ImmutablePage current = pageManager.getImmutablePage(pageId, pageSize, false, false);
+    final int versionBefore = (int) current.getVersion();
+    final byte[] content = Arrays.copyOf(current.getContent().array(), pageSize);
+    final int contentSize = current.getContentSize();
+    pageManager.removePageFromCache(pageId);
+
+    // an entry that rewrites the page, whole, at the next version
+    final WALFile.WALPage walPage = new WALFile.WALPage();
+    walPage.fileId = pageId.getFileId();
+    walPage.pageNumber = pageId.getPageNumber();
+    walPage.currentPageVersion = versionBefore + 1;
+    walPage.changesFrom = BasePage.PAGE_HEADER_SIZE;
+    walPage.changesTo = pageSize - 1;
+    walPage.currentPageSize = contentSize;
+    walPage.currentContent = new Binary(Arrays.copyOfRange(content, BasePage.PAGE_HEADER_SIZE, pageSize));
+    final WALFile.WALTransaction entry = new WALFile.WALTransaction();
+    entry.txId = ((DatabaseInternal) database).getTransactionManager().getNextTransactionId();
+    entry.timestamp = System.currentTimeMillis();
+    entry.pages = new WALFile.WALPage[] { walPage };
+
+    final ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      final Thread reader = Thread.currentThread();
+      final AtomicBoolean fired = new AtomicBoolean();
+      PageManager.TEST_LOADED_IMAGE_HOOK = id -> {
+        if (Thread.currentThread() != reader || !id.equals(pageId) || !fired.compareAndSet(false, true))
+          return;
+        // the reader holds the file image: the entry is applied (file write, cache put) and the cache evicts the page
+        try {
+          assertThat(executor.submit(() -> ((DatabaseInternal) database).getTransactionManager().applyChanges(entry, Map.of(), false))
+              .get(WAIT_S, TimeUnit.SECONDS)).as("the entry was applied").isTrue();
+        } catch (final Exception e) {
+          throw new IllegalStateException(e);
+        }
+        pageManager.removePageFromCache(pageId);
+      };
+
+      final int firstVersion = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+      assertThat(fired.get()).isTrue();
+      PageManager.TEST_LOADED_IMAGE_HOOK = null;
+
+      assertThat(firstVersion).as("the reader must not answer with the older image it held").isGreaterThan(versionBefore);
+      final CachedPage cached = pageManager.readCache.get(pageId);
+      if (cached != null)
+        assertThat(cached.getVersion()).as("the read cache must not hold the older file image").isGreaterThan(versionBefore);
+      assertThat(pageManager.getMostRecentVersionOfPage(pageId, pageSize)).isEqualTo(versionBefore + 1);
     } finally {
       executor.shutdownNow();
     }

@@ -195,9 +195,9 @@ public class PageManager extends LockContext {
   // that image then answered getMostRecentVersionOfPage, so a transaction built on it passed the version check and overwrote the
   // committed version.
   private static final int PUBLICATION_STRIPES = 4096;
-  private static final int LOAD_ATTEMPTS       = 4;
-  // loadAfterQuietLook: how long a reader waits for a quiet look at its stripe, the yields before it parks, and each park
-  private static final long QUIET_STRIPE_WAIT_NANOS = 1_000_000_000L;
+  static final         int LOAD_ATTEMPTS       = 4;
+  // loadAfterQuietLook: how long a reader waits for a quiet look at its stripe before it logs it, the yields before it parks, and each park
+  private static final long QUIET_STRIPE_WARN_NANOS = 1_000_000_000L;
   private static final int  QUIET_STRIPE_SPINS      = 16;
   private static final long QUIET_STRIPE_PARK_NANOS = 50_000L;
 
@@ -2759,8 +2759,9 @@ public class PageManager extends LockContext {
     boolean handedOver = false;
     // the page after which midway runs: the first half of the pages is in the read cache then, the second half is not
     final int half = midway == null ? -1 : (updatedPages.size() + 1) / 2 - 1;
-    // the publications this call started, closed in the finally once every page is in the flush pipeline or on disk
-    final int[] stripes = new int[updatedPages.size()];
+    // the publications an asynchronous publication started, closed in the finally once every page is in the flush pipeline: until the
+    // enqueue, a page the cache evicts is in neither the cache, the queue nor the file
+    final int[] stripes = asyncFlush ? new int[updatedPages.size()] : null;
     int started = 0;
     try {
       if (asyncFlush) {
@@ -2787,25 +2788,13 @@ public class PageManager extends LockContext {
         final List<MutablePage> pages = updatedPages instanceof ArrayList ? new ArrayList<>(updatedPages) : updatedPages;
         int i = 0;
         for (final MutablePage page : pages) {
-          stripes[i] = beginVersionPublication(page.getPageId());
-          started = i + 1;
-          // An older copy of this page can still be in the asynchronous pipeline: committed before the database
-          // switched to synchronous flush, or by a commit that asked for async flush. Written after this page it would
-          // revert it on disk (issue #13441). The write is therefore recorded under the page's I/O lock, which makes the
-          // flush thread skip any older copy from then on, and the copies leave the pipeline only once this image is on
-          // disk and in the read cache: a write that fails leaves the pipeline exactly as it was, and no read can fall
-          // back to the file's older image in between.
-          final boolean pending = thread != null && thread.hasPendingCopy(page.pageId);
-          final boolean written = flushPage(page, pending ? thread : null);
-          // ADD THE PAGE IN TO READ CACHE. FROM THIS POINT THE PAGE IS NEVER MODIFIED, SO IT CAN BE CACHED
-          putPageInReadCache(new CachedPage(page, false));
-          // Only a write that reached the file supersedes the copies: one skipped for a fenced or closed database leaves
-          // them where they are, a copy with no WAL behind it included
-          if (pending && written) {
-            releaseWALOfSupersededCopies(thread.detachCopiesSupersededBy(page));
-            // Again, after the copies left the index: a read that missed the cache in between can have filled it with
-            // the older pending image, and the version-monotonic put replaces it
-            putPageInReadCache(new CachedPage(page, false));
+          // a synchronous page is published once it is in the file and the cache: its own bracket ends there, so a reader of its
+          // stripe does not wait for the I/O of the rest of the commit
+          final int stripe = beginVersionPublication(page.getPageId());
+          try {
+            publishSynchronously(page, thread);
+          } finally {
+            endVersionPublication(stripe);
           }
           if (i++ == half)
             midway.run();
@@ -2819,6 +2808,28 @@ public class PageManager extends LockContext {
         // was never reached, so the slot goes back rather than being held by a publication that is not going to
         // happen. Unlike its twin in publishPages this one IS reachable today - putPageInReadCache does I/O.
         releaseFlushQueueSlot(updatedPages);
+    }
+  }
+
+  /** One page of a synchronous publication: written to its file, then put in the read cache. */
+  private void publishSynchronously(final MutablePage page, final PageManagerFlushThread thread) throws IOException {
+    // An older copy of this page can still be in the asynchronous pipeline: committed before the database
+    // switched to synchronous flush, or by a commit that asked for async flush. Written after this page it would
+    // revert it on disk (issue #13441). The write is therefore recorded under the page's I/O lock, which makes the
+    // flush thread skip any older copy from then on, and the copies leave the pipeline only once this image is on
+    // disk and in the read cache: a write that fails leaves the pipeline exactly as it was, and no read can fall
+    // back to the file's older image in between.
+    final boolean pending = thread != null && thread.hasPendingCopy(page.pageId);
+    final boolean written = flushPage(page, pending ? thread : null);
+    // ADD THE PAGE IN TO READ CACHE. FROM THIS POINT THE PAGE IS NEVER MODIFIED, SO IT CAN BE CACHED
+    putPageInReadCache(new CachedPage(page, false));
+    // Only a write that reached the file supersedes the copies: one skipped for a fenced or closed database leaves
+    // them where they are, a copy with no WAL behind it included
+    if (pending && written) {
+      releaseWALOfSupersededCopies(thread.detachCopiesSupersededBy(page));
+      // Again, after the copies left the index: a read that missed the cache in between can have filled it with
+      // the older pending image, and the version-monotonic put replaces it
+      putPageInReadCache(new CachedPage(page, false));
     }
   }
 
@@ -3103,29 +3114,29 @@ public class PageManager extends LockContext {
       if (quiet && putLoadedPageInReadCache(page, stripe, finishedBefore))
         return page;
 
-      if (attempt >= LOAD_ATTEMPTS) {
-        // Served to this caller, not cached: caching it could poison the cache with a superseded version. The image must still be
-        // one no publication in flight had superseded when it was read, because getMostRecentVersionOfPage answers the version
-        // check of a commit with it: an image read while a commit of this page was between its cache put and its flush enqueue
-        // (and evicted in between) is the older file copy. So the last read is made after a quiet look, which waits for the
-        // publications in flight on the stripe to end. They are short (a cache put and an enqueue, or a page write) and always
-        // closed in a finally
-        if (quiet)
-          return page;
+      if (attempt >= LOAD_ATTEMPTS)
+        // The image is not served as it is, even when the look before it was quiet: a refused offer means a publication of the stripe
+        // started after the look, so the image may be the file copy a commit of this page had already superseded (a version put in
+        // the cache and evicted before its flush enqueue), and getMostRecentVersionOfPage answers the version check of a commit with it
         return loadAfterQuietLook(pageId, size, createIfNotExists, stripe);
-      }
       Thread.yield();
     }
   }
 
   /**
    * The last resort of {@link #loadPage}: waits for a look at the stripe with no publication in flight, then reads the image. That image
-   * is the newest committed one at the moment of the look; it is cached if the stripe stays quiet until the put. A stripe still busy at
-   * the deadline raises a retryable {@link ConcurrentModificationException} rather than answer an image that may be superseded.
+   * is the newest committed one at the moment of the look; it is cached if the stripe stays quiet until the put.
+   * <p>
+   * The wait cannot fail the read and cannot deadlock: every publication is closed in a finally, and none loads a page or takes, inside
+   * its bracket, a lock a loading thread may hold. A commit publishes under the page-manager lock, which a commit's own version probe
+   * holds too, but takes it before its bracket opens; the replay's materialize waits inside its bracket for the flush thread, which
+   * takes neither. A bracket is short: the cache puts and the enqueue of an asynchronous commit, one page's write and cache put for a
+   * synchronous commit or a replay. A wait past QUIET_STRIPE_WARN_NANOS is logged, because it means a bracket is held far longer.
    */
   private CachedPage loadAfterQuietLook(final PageId pageId, final int size, final boolean createIfNotExists, final int stripe)
       throws IOException {
-    final long deadline = System.nanoTime() + QUIET_STRIPE_WAIT_NANOS;
+    final long warnAt = System.nanoTime() + QUIET_STRIPE_WARN_NANOS;
+    boolean warned = false;
     for (int spins = 0; ; spins++) {
       final int finishedBefore = publicationsFinished.get(stripe);
       if (publicationsStarted.get(stripe) == finishedBefore) {
@@ -3134,12 +3145,12 @@ public class PageManager extends LockContext {
           putLoadedPageInReadCache(page, stripe, finishedBefore);
         return page;
       }
-      if (System.nanoTime() - deadline > 0)
-        // Never served as current: it may be the superseded image, and the version check of a commit would pass on it. Publications
-        // are short and always closed in a finally, so this is a stripe kept busy for a whole second: the caller retries
-        throw new ConcurrentModificationException(
-            "Page " + pageId + " could not be read at a moment with no commit in flight on it within " + QUIET_STRIPE_WAIT_NANOS / 1_000_000
-                + "ms, retry");
+      if (!warned && System.nanoTime() - warnAt > 0) {
+        warned = true;
+        LogManager.instance().log(this, Level.WARNING,
+            "Load of page %s waited more than %dms for the publications in flight on its stripe to end (threadId=%d)", null, pageId,
+            QUIET_STRIPE_WARN_NANOS / 1_000_000, Thread.currentThread().threadId());
+      }
       // a few yields cover the common publication (a cache put and an enqueue), then back off so a stripe kept busy by a hot writer
       // does not burn a core per waiting reader
       if (spins < QUIET_STRIPE_SPINS)
