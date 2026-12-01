@@ -207,6 +207,9 @@ class VectorDeltaSegmentHATest extends BaseRaftHATest {
     final HttpURLConnection conn = (HttpURLConnection) new URI(
         getServerHttpUrl(leader, "/api/v1/cluster/verify/" + getDatabaseName())).toURL().openConnection();
     try {
+      // Bounded: a verify that never answers fails the test instead of hanging it
+      conn.setConnectTimeout(10_000);
+      conn.setReadTimeout(120_000);
       conn.setRequestMethod("POST");
       conn.setRequestProperty("Authorization",
           "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)));

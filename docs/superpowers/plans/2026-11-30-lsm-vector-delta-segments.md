@@ -31,8 +31,9 @@ too many; compaction remaps their ids; open reloads them.
 - `.vecgraphfp` manifest and its `FORMAT_VERSION` are untouched.
 - Segment builds never take `REBUILD_SEMAPHORE`, `graphBuildLock`, or `ForkJoinPool.commonPool()`; read the `engine-concurrency`
   skill before adding the pool.
-- "Covered by the main graph" = present in the main graph's `ordinalToVectorId` (unreachable ordinals count as covered; they are
-  re-queued into the buffer as today). Never "below `deltaSnapshotId`".
+- "Covered by the main graph" = present in the main graph's `ordinalToVectorId` at a reachable ordinal. An unreachable ordinal is
+  not covered: the segment holding its vector keeps serving it (one below the rebuild's snapshot is also re-queued into the buffer,
+  and the duplicate row is removed by RID). Never "below `deltaSnapshotId`".
 - Results deduplicate by RID; superseded ids are excluded by the live-set filter on vector id.
 - Segments are searched at full precision: no PQ, no binary quantization.
 - Tests: `assertThat(...)` style; tests that wait on a rebuild or cut carry `@Tag("vector")`; never assert raw wall-clock elapsed
@@ -172,8 +173,9 @@ too many; compaction remaps their ids; open reloads them.
 **Interfaces:**
 - Consumes: `LSMVectorIndexSegments.search(...)` (Task 2), `segments.snapshot()` read once per query under the read lock the query
   already holds.
-- `coveredByMain` = `Arrays.binarySearch(ordinalToVectorId, id) >= 0` against the main graph map the query is using (or the
-  `OrdinalLookup` from `lookupOf` when the map is a renumbered one with tombstones).
+- `coveredByMain` = the id is in the main graph map the query is using (`Arrays.binarySearch(ordinalToVectorId, id) >= 0`, or the
+  `OrdinalLookup` from `lookupOf` when the map is a renumbered one with tombstones) at a reachable ordinal: not one of the unreachable
+  ordinals published with that map.
 
 - [ ] **Step 1: Write the failing tests** (one index, `segmentSize=300`, 3,000 vectors, rebuilds disabled), each comparing against
   brute force:
@@ -280,14 +282,14 @@ too many; compaction remaps their ids; open reloads them.
 ### Task 8: HA
 
 **Files:**
-- Test: `server/src/test/java/com/arcadedb/server/ha/VectorDeltaSegmentHATest.java` (extends `BaseRaftHATest`, 3 nodes)
+- Test: `ha-raft/src/test/java/com/arcadedb/server/ha/raft/VectorDeltaSegmentHATest.java` (extends `BaseRaftHATest`, 3 nodes)
 - Modify only if the test fails: the snapshot/backup file filters.
 
 - [ ] **Step 1: Write the test** `followerInstalledFromSnapshotServesSegmentVectors`: on the leader, `segmentSize=200`, ingest 2,000
   vectors so segments exist; add a fresh follower that installs from a snapshot; assert its database directory has no `*.vecseg*`
   file before its own cuts, and that 20 exact-vector queries on it return every record. Also assert the existing replica
   consistency check reports no divergence.
-- [ ] **Step 2: Run** `mvn -q -o -pl server -am test -Dtest=VectorDeltaSegmentHATest -DexcludedGroups= -Dsurefire.failIfNoSpecifiedTests=false`.
+- [ ] **Step 2: Run** `mvn -q -o -pl ha-raft -am test -Dtest=VectorDeltaSegmentHATest -DexcludedGroups= -Dsurefire.failIfNoSpecifiedTests=false`.
   Expected: PASS if Task 1's node-local classification is enough; otherwise fix the filter that ships or compares the file and rerun.
 - [ ] **Step 3: Run** `VectorIndexFollowerReplicationHATest`, expect PASS.
 - [ ] **Step 4: Commit** `test(#13954): segments stay node-local under HA`.

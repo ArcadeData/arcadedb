@@ -48,7 +48,9 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -84,8 +86,7 @@ public final class LSMVectorIndexSegments {
   private static final VectorTypeSupport VTS  = VectorizationProvider.getInstance().getVectorTypeSupport();
 
   /** The JVM-wide pool every vector index cuts its delta segments on. */
-  public static final BuildPool BUILD_POOL = new BuildPool(
-      Math.max(1, GlobalConfiguration.VECTOR_INDEX_SEGMENT_BUILD_THREADS.getValueAsInteger()));
+  public static final BuildPool BUILD_POOL = new BuildPool(GlobalConfiguration.VECTOR_INDEX_SEGMENT_BUILD_THREADS.getValueAsInteger());
 
   /**
    * The dedicated pool that builds delta segments (issue #13954), shared by all the vector indexes of the JVM and sized by
@@ -93,10 +94,14 @@ public final class LSMVectorIndexSegments {
    * <p>
    * <b>Deviation from the {@code DedicatedThreadPool} checklist, argued:</b> no task waits for a thread (at most one task per
    * thread is admitted, by a semaphore) and a refused task is neither queued nor run on the submitter. The submitter is a writer that has just committed (or a replication apply), and a
-   * segment build there would put seconds of graph construction on a commit thread, which caller-runs would do. A queue would
-   * only hold a cut of a buffer that the next write asks for again anyway, so a refusal is counted as a skipped cut and the next
-   * write of that index retries; meanwhile the buffer grows past the segment size and the delta scan budget is the backstop.
-   * {@link #getRejectedCount()} is the saturation signal ({@code pool=vector_segment_build}, {@code tasks.rejected}).
+   * segment build there would put seconds of graph construction on a commit thread, which caller-runs would do. A refusal is counted
+   * as a skipped cut and the refused submitter is remembered, at most once each, in refusal order: a worker that frees its thread asks
+   * the oldest again before its own submitter's next turn, and a task runs one cut and then asks for its next turn, so one index with
+   * a backlog cannot hold the threads while another waits. A retry runs on whichever thread frees an admission or finds one free: a
+   * worker ending its task, a submitter refused in the window between its refusal and its remembering, or one whose submission
+   * failed. That thread can be a writer concluding its commit, and the retry is another index's (possibly another database's)
+   * {@code maybeCutSegment}: it reads a buffer size, the configuration and a directory, and submits, nothing more. The graph is always
+   * built on a pool thread. A closed, dropped or retired index is forgotten ({@link #forget}). {@link #getRejectedCount()} is the saturation signal ({@code pool=vector_segment_build}, {@code tasks.rejected}).
    * <p>
    * Admission is a semaphore rather than a {@code SynchronousQueue}: a worker finishing a task is not yet back polling the queue,
    * so a task submitted right after the previous one ended would be refused by a pool with a free thread. The permit is released
@@ -111,6 +116,17 @@ public final class LSMVectorIndexSegments {
     private final Semaphore          admitted;
     private final ForkJoinPool       forkJoin;
     private final AtomicLong         rejected = new AtomicLong();
+    // The submitters refused for want of a thread, in refusal order, at most one entry each: a worker freeing its thread asks the
+    // oldest again (issue #13954), so an index that stopped writing is not left with a buffer past the segment size
+    private final ConcurrentLinkedQueue<Object>        pendingOrder   = new ConcurrentLinkedQueue<>();
+    private final ConcurrentHashMap<Object, Runnable>  pendingRetries = new ConcurrentHashMap<>();
+
+    private static final int TASK_NEW       = 0;
+    private static final int TASK_STARTED   = 1;
+    private static final int TASK_CANCELLED = 2;
+
+    /** The most threads a pool can have: a fork-join pool refuses more than {@code 0x7fff}, and the class would not initialise. */
+    static final int MAX_THREADS = 0x7fff;
 
     BuildPool(final int threads) {
       this(threads, workerFactory());
@@ -118,10 +134,21 @@ public final class LSMVectorIndexSegments {
 
     /** @param workers the factory of the pool's worker threads, a test's own to make thread creation fail */
     BuildPool(final int threads, final ThreadFactory workers) {
+      this(threads, workers, 60_000L, new LinkedBlockingQueue<>());
+    }
+
+    /**
+     * @param keepAliveMs how long an idle worker waits for a task before it ends, a test's own to make a worker end on demand
+     * @param queue       the executor's queue, a test's own to act between the executor's look at its workers and its re-check
+     */
+    BuildPool(final int configuredThreads, final ThreadFactory workers, final long keepAliveMs, final BlockingQueue<Runnable> queue) {
+      final int threads = Math.min(MAX_THREADS, Math.max(1, configuredThreads));
+      if (threads != configuredThreads)
+        LogManager.instance().log(this, Level.WARNING, "%d delta segment build threads asked for, %d used", configuredThreads, threads);
       this.admitted = new Semaphore(threads);
       // The queue only ever holds a task admitted while its worker is still returning from the previous one: the semaphore bounds
       // the tasks in the pool to the thread count
-      this.executor = new ThreadPoolExecutor(threads, threads, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), workers,
+      this.executor = new ThreadPoolExecutor(threads, threads, keepAliveMs, TimeUnit.MILLISECONDS, queue, workers,
           new ThreadPoolExecutor.AbortPolicy());
       this.executor.allowCoreThreadTimeOut(true);
 
@@ -144,30 +171,114 @@ public final class LSMVectorIndexSegments {
      *               given back first, and the submitter ends what it began
      */
     boolean trySubmit(final Runnable task, final Runnable afterRelease) {
+      return trySubmit(task, afterRelease, null, null);
+    }
+
+    /**
+     * {@link #trySubmit(Runnable, Runnable)}, remembering a refused submitter: {@code retry} is run, once, by the next worker that
+     * frees its thread, before that worker's own {@code afterRelease}, so a submitter refused while every thread was busy gets the next
+     * free turn even if nothing asks for it again. At most one retry per {@code owner} is remembered, however often it is refused.
+     *
+     * @param owner the submitter, the key of its remembered retry; {@code null} to remember nothing
+     * @param retry run on a worker thread once a thread frees; it must only submit, never do the work itself
+     */
+    boolean trySubmit(final Runnable task, final Runnable afterRelease, final Object owner, final Runnable retry) {
       if (!admitted.tryAcquire()) {
         rejected.incrementAndGet();
+        remember(owner, retry);
         return false;
       }
+      // A task the executor queued and then could not start a worker for stays in the queue after the submission failed: a later
+      // worker would run it with an admission it no longer holds. Whoever moves the state first decides: the worker runs the task, or
+      // the failed submission cancels it, and a cancelled task returns without running or giving an admission back
+      final AtomicInteger state = new AtomicInteger(TASK_NEW);
+      final Runnable wrapper = () -> {
+        if (!state.compareAndSet(TASK_NEW, TASK_STARTED))
+          return;
+        try {
+          task.run();
+        } finally {
+          admitted.release();
+          // Before this worker's own afterRelease, which may ask for its submitter's next turn: a submitter refused meanwhile goes first
+          retryPending();
+          afterRelease.run();
+        }
+      };
       try {
-        executor.execute(() -> {
-          try {
-            task.run();
-          } finally {
-            admitted.release();
-            afterRelease.run();
-          }
-        });
+        executor.execute(wrapper);
         return true;
       } catch (final RejectedExecutionException e) {
-        admitted.release();
+        if (!cancel(state, wrapper))
+          return true;
         rejected.incrementAndGet();
+        remember(owner, retry);
         return false;
       } catch (final Throwable e) {
         // Anything else (no native thread left for a worker): the task never runs, so its admission is given back here, or the pool
-        // would lose a thread for good
-        admitted.release();
+        // would lose a thread for good. Unless a worker took it in the meantime: then it was submitted after all
+        if (!cancel(state, wrapper))
+          return true;
         throw e;
       }
+    }
+
+    /** Cancels a task whose submission failed, unless a worker already started it; gives its admission back when cancelled. */
+    private boolean cancel(final AtomicInteger state, final Runnable wrapper) {
+      if (!state.compareAndSet(TASK_NEW, TASK_CANCELLED))
+        return false;
+      executor.remove(wrapper);
+      admitted.release();
+      // The admission is free again: a submitter refused while this one held it is asked now, as the end of a task would ask it
+      retryPending();
+      return true;
+    }
+
+    private void remember(final Object owner, final Runnable retry) {
+      if (owner == null || retry == null || pendingRetries.putIfAbsent(owner, retry) != null)
+        return;
+      pendingOrder.add(owner);
+      // A worker that freed its thread between the refusal and the line above found nothing to retry: asked here instead, or the
+      // refusal would wait for the next task to end
+      if (admitted.availablePermits() > 0)
+        retryPending();
+    }
+
+    /**
+     * Runs the retries of the submitters refused the longest ago while a thread is free: a retry that finds nothing left to do takes no
+     * thread, and the next one is asked. A failing retry is logged, never thrown at the worker.
+     */
+    private void retryPending() {
+      Object owner;
+      while (admitted.availablePermits() > 0 && (owner = pendingOrder.poll()) != null) {
+        final Runnable retry = pendingRetries.remove(owner);
+        if (retry == null)
+          continue;
+        try {
+          retry.run();
+        } catch (final Throwable e) {
+          LogManager.instance().log(this, Level.WARNING, "A delta segment cut asked again after a refusal failed: %s", e.getMessage());
+        }
+      }
+    }
+
+    /**
+     * Forgets the refusal remembered for {@code owner}, if any: a submitter that closes, is dropped or is retired calls it, so this
+     * JVM-wide pool keeps no reference to it (its retry captures it, and with it its buffer). Out of the refusal order too, which
+     * also holds it: a linear walk of that queue, which holds at most one entry per index refused and not yet asked again.
+     */
+    void forget(final Object owner) {
+      if (owner != null && pendingRetries.remove(owner) != null)
+        pendingOrder.remove(owner);
+    }
+
+    /** Whether the pool holds {@code owner} anywhere, as a remembered retry or in the refusal order. For tests. */
+    boolean remembers(final Object owner) {
+      return pendingRetries.containsKey(owner) || pendingOrder.contains(owner);
+    }
+
+    /** Submitters refused for want of a thread, waiting for one. */
+    int pendingCount() {
+      return pendingRetries.size();
     }
 
     private static ThreadFactory workerFactory() {
@@ -181,6 +292,17 @@ public final class LSMVectorIndexSegments {
 
     ForkJoinPool forkJoin() {
       return forkJoin;
+    }
+
+    /**
+     * Stops the pool's threads, the fork-join ones included, and refuses every later submission. Only for a pool a test built: the
+     * JVM's {@link #BUILD_POOL} lives as long as the JVM, its threads are daemons that end after their keep-alive.
+     */
+    void shutdown() {
+      executor.shutdownNow();
+      forkJoin.shutdownNow();
+      pendingRetries.clear();
+      pendingOrder.clear();
     }
 
     public PoolStats getPoolStats() {
@@ -621,12 +743,16 @@ public final class LSMVectorIndexSegments {
   /**
    * Searches every segment of {@code segments} for the {@code k} nearest vectors to {@code query}, with a beam of {@code max(k, efSearch)}. An ordinal is accepted only when its
    * id is not negative (a compaction tombstone), live, not covered by the main graph, and its RID is allowed ({@code null} = all). Hits are
-   * scored with the exact vectors stored inline in the segment graph.
+   * scored with the exact vectors stored inline in the segment graph. {@code guard}, the bound of the caller's search, is checked
+   * before each segment; {@code null} for none.
    */
   void search(final Segment[] segments, final VectorFloat<?> query, final VectorSimilarityFunction similarity, final int k,
       final int efSearch, final IntPredicate liveVectorId, final IntPredicate coveredByMain, final Set<RID> allowedRIDs,
-      final IntFunction<RID> ridOfVectorId, final SegmentHitConsumer out) {
+      final IntFunction<RID> ridOfVectorId, final WorkGuard guard, final SegmentHitConsumer out) {
     for (final Segment segment : segments) {
+      // Per segment, as the walk of each is bounded by its beam: the search's bound is never overrun by more than one segment's walk
+      if (guard != null)
+        guard.check();
       final int[] ids = segment.loaded.ordinalToVectorId();
       final OnDiskGraphIndex graph = segment.loaded.graph();
 
@@ -672,11 +798,14 @@ public final class LSMVectorIndexSegments {
    */
   void collectMembers(final Segment[] segments, final VectorFloat<?> query, final VectorSimilarityFunction similarity, final int[] vectorIds,
       final int count, final IntPredicate liveVectorId, final IntPredicate coveredByMain, final IntFunction<RID> ridOfVectorId,
-      final SegmentHitConsumer out) {
+      final WorkGuard guard, final SegmentHitConsumer out) {
     if (count == 0)
       return;
     VectorFloat<?> scratch = null;
+    int examined = 0;
     for (final Segment segment : segments) {
+      if (guard != null)
+        guard.check();
       final int[] ids = segment.loaded.ordinalToVectorId();
       if (ids.length == 0)
         continue;
@@ -685,6 +814,8 @@ public final class LSMVectorIndexSegments {
       boolean read = false;
       try {
         for (int i = 0; i < count; i++) {
+          if (guard != null)
+            guard.checkPeriodically(++examined);
           final int id = vectorIds[i];
           // Through the segment's lookup: after a compaction its id array holds tombstones and is no longer binary searchable
           final int ordinal = segment.ordinalOf(id);
@@ -793,6 +924,8 @@ public final class LSMVectorIndexSegments {
     /** The first walk of every segment, for {@code topK} vectors with a beam of {@code max(topK, efSearch)}. */
     void first(final int topK, final int efSearch, final SegmentHitConsumer out) {
       for (int s = 0; s < segments.length; s++) {
+        if (guard != null)
+          guard.check();
         final Segment segment = segments[s];
         final int[] ids = segment.loaded.ordinalToVectorId();
         final Bits accept = ordinal -> accepts(ids, ordinal);
@@ -824,8 +957,12 @@ public final class LSMVectorIndexSegments {
     /**
      * Deepens, by {@code step} vectors at a time, the walk of every segment whose last walk came back full and has not yet offered a
      * row as far as {@code score} (on the walk's scale), until it has or the segment runs dry. A caller about to admit a candidate of that score
-     * from another source asks this first, so no nearer row of a segment is still unseen when the candidate takes its place: what the
-     * buffer's scan, scored whole, guarantees by construction. A segment is walked no deeper than the rows nearer than the candidates
+     * from another source asks this first, so the segment's rows nearer than the candidate that its walk finds are offered before the
+     * candidate takes its place. That is the guarantee of the walk, not of the data: the walk is approximate, as the main graph's own
+     * walk is, and a row reached only through a frontier node that scores below the page can be nearer than every row handed over (no
+     * bound on what lies behind a frontier exists in a proximity graph, and JVector exposes none). The buffer's scan, scored whole,
+     * ordered every row exactly; a segment orders its rows as well as an ANN walk does, and the rows its walks never reach are offered
+     * by {@link #drainRest} when the caller's own walk runs dry. A segment is walked no deeper than the rows nearer than the candidates
      * the caller actually admits, which is at most what that scan cost before the cut.
      */
     void deepenTo(final float score, final int step, final SegmentHitConsumer out) {
@@ -849,17 +986,20 @@ public final class LSMVectorIndexSegments {
       VectorFloat<?> scratch = null;
       int scanned = 0;
       for (int s = 0; s < segments.length; s++) {
-        // A segment walked to the end of what it holds has nothing left; one never walked (a search with no graph to walk) is
-        // scanned whole
-        if (drained[s] || (searchers[s] != null && !full[s]))
+        if (drained[s])
           continue;
         drained[s] = true;
-        if (searchers[s] == null)
-          searchers[s] = segments[s].pool.borrow(segments[s].loaded.graph(), EPOCH);
         final int[] ids = segments[s].loaded.ordinalToVectorId();
         final BitSet seen = new BitSet(ids.length);
         for (int i = 0; i < offeredCount[s]; i++)
           seen.set(offered[s][i]);
+        // Skipped only when the walks handed over every ordinal. A walk that ran dry (a short page) proves nothing more: JVector
+        // drops for good a node that scores exactly as the worst row of a full page, and never reaches a node no edge leads to.
+        // One never walked (a search with no graph to walk) is scanned whole
+        if (seen.nextClearBit(0) >= ids.length)
+          continue;
+        if (searchers[s] == null)
+          searchers[s] = segments[s].pool.borrow(segments[s].loaded.graph(), EPOCH);
         final OnDiskGraphIndex.View view = (OnDiskGraphIndex.View) searchers[s].getView();
         if (scratch == null && scorer == null)
           scratch = VTS.createFloatVector(query.length());

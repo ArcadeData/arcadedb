@@ -21,7 +21,9 @@ package com.arcadedb.index.vector;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
@@ -280,6 +282,8 @@ class VectorDeltaSegmentCutTest {
     assertThat(hookFailure.get()).as("the drop the hook made").isNull();
     assertThat(database.getSchema().existsIndex("Doc[embedding]")).isFalse();
     assertThat(segmentFiles()).as("segment files left in the database directory, the published one included").isEmpty();
+    final File[] lists = new File(DB_PATH).listFiles((dir, name) -> name.contains("." + LSMVectorIndexSegmentList.FILE_EXT));
+    assertThat(lists).as("segment lists left in the database directory").isEmpty();
     assertThat(severe).as("SEVERE log lines").isEmpty();
   }
 
@@ -337,8 +341,10 @@ class VectorDeltaSegmentCutTest {
       writers.add(writer);
       writer.start();
     }
-    for (final Thread writer : writers)
-      writer.join();
+    for (final Thread writer : writers) {
+      writer.join(TimeUnit.MINUTES.toMillis(2));
+      assertThat(writer.isAlive()).as("a writer still running after 2 minutes").isFalse();
+    }
     assertThat(failure.get()).isNull();
 
     awaitCutsSettled(index, 100);
@@ -377,16 +383,15 @@ class VectorDeltaSegmentCutTest {
   }
 
   /**
-   * A write that lands after the cut task found the buffer below the segment size, but before the task ended, finds the cut still in
-   * flight and submits nothing. It is cut anyway, without waiting for another write: the index looks at its buffer once more when
-   * the task ends.
+   * A write that lands after the cut task's last look at the buffer, but before the task ended, finds the cut still in flight and
+   * submits nothing. It is cut anyway, without waiting for another write: the index looks at its buffer once more when the task ends.
    */
   @Test
   void aWriteInTheLastWindowOfACutIsCutWithoutAnotherWrite() {
     final LSMVectorIndex index = index();
     final AtomicBoolean hookRan = new AtomicBoolean();
     final AtomicReference<Throwable> hookFailure = new AtomicReference<>();
-    index.setAfterSegmentCutsDrainedForTest(() -> {
+    index.setAfterSegmentCutTurnForTest(() -> {
       if (!hookRan.compareAndSet(false, true))
         return;
       try {
@@ -398,7 +403,7 @@ class VectorDeltaSegmentCutTest {
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 500);
     insert(500);
     awaitCutsSettled(index, 500);
-    index.setAfterSegmentCutsDrainedForTest(null);
+    index.setAfterSegmentCutTurnForTest(null);
 
     assertThat(hookRan.get()).as("the write in the window").isTrue();
     assertThat(hookFailure.get()).as("the inserts the hook made").isNull();
@@ -418,13 +423,254 @@ class VectorDeltaSegmentCutTest {
     final LSMVectorIndexSegments.BuildPool broken = new LSMVectorIndexSegments.BuildPool(1, r -> {
       throw new OutOfMemoryError("unable to create native thread");
     });
-
-    assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the submission's failure").isInstanceOf(OutOfMemoryError.class);
-    assertThat(index.isSegmentCutInFlightForTest()).as("cut in flight after the failed submission").isFalse();
+    try {
+      assertThat(catchThrowable(() -> index.maybeCutSegment(broken))).as("the submission's failure")
+          .isInstanceOf(OutOfMemoryError.class);
+      assertThat(index.isSegmentCutInFlightForTest()).as("cut in flight after the failed submission").isFalse();
+    } finally {
+      broken.shutdown();
+    }
 
     index.maybeCutSegment();
     awaitCutsSettled(index, 500);
     assertThat(index.getSegmentCountForTest()).as("segments cut once a thread was there").isEqualTo(1);
+  }
+
+  /**
+   * The JVM's one build thread is busy with another index's cut when this index asks for one: the refusal is remembered, and the
+   * thread asks this index again once it is free, though no further write comes to ask.
+   */
+  @Test
+  void aCutRefusedForABusyThreadIsTakenUpOnceTheThreadFrees() throws Exception {
+    database.transaction(() -> {
+      database.getSchema().buildDocumentType().withName("Other").withTotalBuckets(1).create()
+          .createProperty("embedding", Type.ARRAY_OF_FLOATS);
+      database.command("sql", "CREATE INDEX ON Other (embedding) LSM_VECTOR METADATA {\"dimensions\": " + DIMENSIONS
+          + ", \"similarity\": \"COSINE\", \"maxConnections\": 16, \"beamWidth\": 100}");
+    });
+    final LSMVectorIndex busy = index();
+    final LSMVectorIndex refused = (LSMVectorIndex) database.getSchema().getType("Other").getPolymorphicIndexByProperties("embedding")
+        .getIndexesOnBuckets()[0];
+    insert(100);
+    database.transaction(() -> {
+      for (int i = 0; i < 100; i++)
+        database.newDocument("Other").set("embedding", vector(1_000_000 + i)).save();
+    });
+
+    final CountDownLatch parked = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    busy.setBeforeSegmentPublishForTest(() -> {
+      parked.countDown();
+      try {
+        release.await(1, TimeUnit.MINUTES);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    try {
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 100);
+      busy.maybeCutSegment();
+      assertThat(parked.await(1, TimeUnit.MINUTES)).as("the busy index's cut holds the thread").isTrue();
+      assertThat(LSMVectorIndexSegments.BUILD_POOL.getPoolStats().queueCapacityRemaining()).as("free build threads").isZero();
+
+      final long skippedBefore = ((Number) refused.getStats().get("segmentCutsSkipped")).longValue();
+      refused.maybeCutSegment();
+      assertThat(((Number) refused.getStats().get("segmentCutsSkipped")).longValue()).as("cuts refused").isEqualTo(skippedBefore + 1);
+      assertThat(refused.getSegmentCountForTest()).isZero();
+    } finally {
+      release.countDown();
+      busy.setBeforeSegmentPublishForTest(null);
+    }
+
+    Awaitility.await().atMost(Duration.ofSeconds(30)).pollInterval(Duration.ofMillis(50))
+        .until(() -> refused.getSegmentCountForTest() == 1 && !refused.isSegmentCutInFlightForTest());
+    assertThat(busy.getSegmentCountForTest()).as("segments of the busy index").isEqualTo(1);
+    assertThat(refused.getDeltaSizeForTest()).as("buffer of the refused index").isZero();
+  }
+
+  /**
+   * The JVM-wide build pool remembers an index it refused, and its retry holds the index (its buffer, its database). An index that
+   * is retired by a schema reload, or dropped (which closes it), is forgotten at once, not left reachable from the pool until some
+   * other index's cut ends.
+   */
+  @Test
+  void aRefusedIndexThatIsRetiredOrDroppedIsForgottenByThePool() throws Exception {
+    final List<LSMVectorIndex> refused = new ArrayList<>();
+    for (final String type : List.of("Retired", "Dropped")) {
+      database.transaction(() -> {
+        database.getSchema().buildDocumentType().withName(type).withTotalBuckets(1).create()
+            .createProperty("embedding", Type.ARRAY_OF_FLOATS);
+        database.command("sql", "CREATE INDEX ON " + type + " (embedding) LSM_VECTOR METADATA {\"dimensions\": " + DIMENSIONS
+            + ", \"similarity\": \"COSINE\", \"maxConnections\": 16, \"beamWidth\": 100}");
+      });
+      database.transaction(() -> {
+        for (int i = 0; i < 100; i++)
+          database.newDocument(type).set("embedding", vector(2_000_000 + i)).save();
+      });
+      refused.add((LSMVectorIndex) database.getSchema().getType(type).getPolymorphicIndexByProperties("embedding")
+          .getIndexesOnBuckets()[0]);
+    }
+    final LSMVectorIndex busy = index();
+    insert(100);
+    final int pendingBefore = LSMVectorIndexSegments.BUILD_POOL.pendingCount();
+
+    final CountDownLatch parked = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    busy.setBeforeSegmentPublishForTest(() -> {
+      parked.countDown();
+      try {
+        release.await(1, TimeUnit.MINUTES);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    try {
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 100);
+      busy.maybeCutSegment();
+      assertThat(parked.await(1, TimeUnit.MINUTES)).as("the busy index's cut holds the thread").isTrue();
+      for (final LSMVectorIndex index : refused)
+        index.maybeCutSegment();
+      assertThat(LSMVectorIndexSegments.BUILD_POOL.pendingCount()).as("refused indexes the pool remembers").isEqualTo(pendingBefore + 2);
+
+      refused.get(0).onSuperseded();
+      assertThat(LSMVectorIndexSegments.BUILD_POOL.pendingCount()).as("after the retirement").isEqualTo(pendingBefore + 1);
+      database.command("sql", "DROP INDEX `Dropped[embedding]`");
+      assertThat(LSMVectorIndexSegments.BUILD_POOL.pendingCount()).as("after the drop, which closes it").isEqualTo(pendingBefore);
+      for (final LSMVectorIndex index : refused)
+        assertThat(LSMVectorIndexSegments.BUILD_POOL.remembers(index)).as("the pool still references %s", index.getName()).isFalse();
+    } finally {
+      release.countDown();
+      busy.setBeforeSegmentPublishForTest(null);
+    }
+    awaitCutsSettled(busy, 100);
+  }
+
+  /**
+   * A cut leaves the vector of a commit whose replay has not concluded in the buffer: an abort takes it back from there, and a segment
+   * could not give it back. The abort leaves no segment holding it; a commit asks for the cut again without another write.
+   */
+  @Test
+  void aCutLeavesTheVectorOfACommitInFlightInTheBuffer() throws Exception {
+    assertThat(cutAroundACommitInFlight(false)).as("the aborted vector id").isNotNegative();
+    assertThat(cutAroundACommitInFlight(true)).as("the committed vector id").isNotNegative();
+  }
+
+  /**
+   * A buffer past the segment size only thanks to the rows of a commit in flight cannot be cut until that commit concludes: the cut
+   * finds that out without copying the buffer, so a writer's every commit meanwhile does not pay a scan of it.
+   */
+  @Test
+  void aCutShortOnlyForACommitInFlightCopiesNoRow() throws Exception {
+    final LSMVectorIndex index = index();
+    insert(99);
+    final CountDownLatch replayed = new CountDownLatch(1);
+    final CountDownLatch conclude = new CountDownLatch(1);
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread committer = new Thread(() -> {
+      try {
+        database.begin();
+        database.newDocument("Doc").set("embedding", vector(-8)).save();
+        ((DatabaseInternal) database).getTransaction().commit1stPhase(true);
+        replayed.countDown();
+        if (!conclude.await(1, TimeUnit.MINUTES))
+          throw new IllegalStateException("the test never let the commit conclude");
+        database.rollback();
+      } catch (final Throwable t) {
+        failure.set(t);
+        replayed.countDown();
+      }
+    });
+    committer.start();
+    try {
+      assertThat(replayed.await(1, TimeUnit.MINUTES)).isTrue();
+      assertThat(failure.get()).isNull();
+      assertThat(index.getDeltaSizeForTest()).as("buffered, the commit in flight included").isEqualTo(100);
+      final long copiedBefore = index.segmentCutRowsCopiedForTest();
+      final AtomicInteger turns = new AtomicInteger();
+      index.setAfterSegmentCutTurnForTest(turns::incrementAndGet);
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 100);
+      index.maybeCutSegment();
+      Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(20))
+          .until(() -> turns.get() >= 1 && !index.isSegmentCutInFlightForTest());
+      index.setAfterSegmentCutTurnForTest(null);
+      assertThat(index.getSegmentCountForTest()).as("segments").isZero();
+      assertThat(index.segmentCutRowsCopiedForTest() - copiedBefore).as("buffer rows the cut copied").isZero();
+    } finally {
+      conclude.countDown();
+      committer.join(TimeUnit.MINUTES.toMillis(1));
+    }
+    assertThat(failure.get()).as("the committer").isNull();
+  }
+
+  /**
+   * Writes committed rows until the buffer holds {@code 2 x 50 - 1}, replays a commit of one more row and holds it before its
+   * conclusion, cuts with a segment size of 50, then concludes it.
+   *
+   * @return the vector id of the held commit's row
+   */
+  private int cutAroundACommitInFlight(final boolean commit) throws Exception {
+    final LSMVectorIndex index = index();
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 0);
+    final int segmentsBefore = index.getSegmentCountForTest();
+    final int bufferedBefore = index.getDeltaSizeForTest();
+    insert(99 - bufferedBefore);
+
+    final AtomicReference<RID> heldRid = new AtomicReference<>();
+    final CountDownLatch replayed = new CountDownLatch(1);
+    final CountDownLatch conclude = new CountDownLatch(1);
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread committer = new Thread(() -> {
+      try {
+        database.begin();
+        heldRid.set(database.newDocument("Doc").set("embedding", vector(-7)).save().getIdentity());
+        final TransactionContext transaction = ((DatabaseInternal) database).getTransaction();
+        final TransactionContext.TransactionPhase1 phase1 = transaction.commit1stPhase(true);
+        replayed.countDown();
+        if (!conclude.await(1, TimeUnit.MINUTES))
+          throw new IllegalStateException("the test never let the commit conclude");
+        if (commit)
+          transaction.commit2ndPhase(phase1);
+        else
+          database.rollback();
+      } catch (final Throwable t) {
+        failure.set(t);
+        replayed.countDown();
+      }
+    });
+    committer.start();
+    try {
+      assertThat(replayed.await(1, TimeUnit.MINUTES)).isTrue();
+      assertThat(failure.get()).isNull();
+      final int heldId = index.residentLocationsForTest().getVectorIdsForRid(heldRid.get())[0];
+      assertThat(index.deltaVectorIdsForTest()).as("the replayed row is buffered").contains(heldId).hasSize(100);
+
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 50);
+      index.maybeCutSegment();
+      Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50))
+          .until(() -> !index.isSegmentCutInFlightForTest() && index.getSegmentCountForTest() > segmentsBefore);
+      assertThat(index.segmentVectorIdsForTest()).as("segments while the commit is in flight").doesNotContain(heldId);
+      assertThat(index.getSegmentCountForTest()).as("one cut: the second one is a row short").isEqualTo(segmentsBefore + 1);
+      assertThat(index.deltaVectorIdsForTest()).as("buffer while the commit is in flight").contains(heldId).hasSize(50);
+
+      conclude.countDown();
+      committer.join(TimeUnit.MINUTES.toMillis(1));
+      assertThat(committer.isAlive()).as("the committer ended").isFalse();
+      assertThat(failure.get()).as("the committer").isNull();
+      if (commit) {
+        // The conclusion asks for the cut its row held back
+        Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50))
+            .until(() -> !index.isSegmentCutInFlightForTest() && index.getSegmentCountForTest() == segmentsBefore + 2);
+        assertThat(index.segmentVectorIdsForTest()).as("segments once the commit concluded").contains(heldId);
+        assertThat(index.getDeltaSizeForTest()).as("buffer once the commit concluded").isZero();
+      } else {
+        assertThat(index.segmentVectorIdsForTest()).as("segments after the abort").doesNotContain(heldId);
+        assertThat(index.deltaVectorIdsForTest()).as("buffer after the abort").doesNotContain(heldId).hasSize(49);
+      }
+      return heldId;
+    } finally {
+      conclude.countDown();
+      committer.join(TimeUnit.MINUTES.toMillis(1));
+    }
   }
 
   private void awaitCutsSettled(final LSMVectorIndex index, final int segmentSize) {

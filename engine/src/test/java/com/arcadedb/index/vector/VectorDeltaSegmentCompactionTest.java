@@ -50,10 +50,12 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * A compaction renumbers every live vector id, and the delta segments are remapped with it (issue #13954): each segment's ids are
@@ -122,8 +124,11 @@ class VectorDeltaSegmentCompactionTest {
     final Set<RID> allowed = allowList();
     final List<List<RID>> before = topK(index, null);
     final List<List<RID>> filteredBefore = topK(index, allowed);
-    for (int q = 0; q < before.size(); q++)
+    for (int q = 0; q < before.size(); q++) {
       assertThat(before.get(q)).as("query %d before the compaction", q).containsExactlyElementsOf(bruteForce(query(q), null));
+      assertThat(filteredBefore.get(q)).as("filtered query %d before the compaction", q)
+          .containsExactlyElementsOf(bruteForce(query(q), allowed));
+    }
 
     final AtomicReference<List<List<RID>>> inWindow = new AtomicReference<>();
     final AtomicReference<List<List<RID>>> filteredInWindow = new AtomicReference<>();
@@ -243,19 +248,22 @@ class VectorDeltaSegmentCompactionTest {
     final int[] idsBefore = index.segmentVectorIdsForTest();
 
     final CountDownLatch crashed = new CountDownLatch(1);
+    final AtomicBoolean armed = new AtomicBoolean(true);
     arm.accept(index, () -> {
-      if (crashed.getCount() == 0)
+      if (!armed.getAndSet(false))
         return;
-      crashed.countDown();
       ((DatabaseInternal) database).kill();
+      // Only once the kill returned: the reopen below relies on a crash, not merely on the hook having been reached
+      crashed.countDown();
       throw new IllegalStateException("simulated crash during the compaction");
     });
-    try {
-      compact();
-    } catch (final RuntimeException expected) {
-      // the crash
-    }
+    final Throwable thrown = catchThrowable(this::compact);
     assertThat(crashed.getCount()).as("the compaction reached the crash point").isZero();
+    assertThat(thrown).as("the compaction's failure").isNotNull();
+    Throwable cause = thrown;
+    while (cause.getCause() != null && !"simulated crash during the compaction".equals(cause.getMessage()))
+      cause = cause.getCause();
+    assertThat(cause).as("the root of " + thrown).hasMessage("simulated crash during the compaction");
     // kill() left the files as a crash leaves them; close() only unregisters the instance
     database.close();
 
@@ -278,10 +286,13 @@ class VectorDeltaSegmentCompactionTest {
 
     final CountDownLatch entered = new CountDownLatch(1);
     final CountDownLatch release = new CountDownLatch(1);
+    final AtomicBoolean releaseTimedOut = new AtomicBoolean();
     index.setBeforeSegmentMergePublishForTest(() -> {
       entered.countDown();
       try {
-        release.await(2, TimeUnit.MINUTES);
+        // A merge resumed by the timeout rather than by the compaction would publish on its own schedule: reported, not hidden
+        if (!release.await(2, TimeUnit.MINUTES))
+          releaseTimedOut.set(true);
       } catch (final InterruptedException e) {
         Thread.currentThread().interrupt();
       }
@@ -297,6 +308,7 @@ class VectorDeltaSegmentCompactionTest {
       index.setBeforeSegmentMergePublishForTest(null);
     }
     awaitCutsSettled(index);
+    assertThat(releaseTimedOut.get()).as("the parked merge was resumed by the test, not by its timeout").isFalse();
 
     assertThat(stat(index, "segmentMerges")).as("merges published").isEqualTo(mergesBefore);
     assertThat(segmentFiles()).as("segment files left").hasSize(2 * index.getSegmentCountForTest());
@@ -326,7 +338,10 @@ class VectorDeltaSegmentCompactionTest {
       });
       writer.start();
       try {
-        writer.join();
+        // Bounded: a writer stuck behind the build that waits here would hang the test instead of failing it
+        writer.join(TimeUnit.MINUTES.toMillis(2));
+        if (writer.isAlive())
+          throw new AssertionError("the writer did not finish within 2 minutes");
         awaitCutsSettled(index);
       } catch (final Throwable t) {
         failure.set(t);

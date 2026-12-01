@@ -52,6 +52,8 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.IntUnaryOperator;
 
@@ -537,13 +539,14 @@ class VectorDeltaSegmentSearchTest {
     // Wide enough that the query reaches the segments before it, whatever a stall of the JVM costs the setup (#6260)
     final long deadline = System.currentTimeMillis() + 3_000;
     // The allow-list of the rows written after the main graph, which the graph walk accepts none of: it runs dry at once and the
-    // segments are scanned. The first time a segment's row is asked about, the thread sleeps until the deadline has passed, by the
-    // clock and not by a fixed sleep, so the scan that follows is past it whatever the sleep was delayed by
+    // segments are scanned. The first time the scan of what the walks did not reach asks about a row, the thread sleeps until the
+    // deadline has passed, by the clock and not by a fixed sleep, so the rest of that scan is past it whatever the sleep was delayed by.
+    // Armed in the scan only: the walks check the deadline too, and a timeout they raised would prove nothing about the scan
     final Set<RID> allowed = new HashSet<>(written.subList(BASE, written.size())) {
       @Override
       public boolean contains(final Object o) {
         final boolean member = super.contains(o);
-        if (member && slept.compareAndSet(false, true))
+        if (member && !slept.get() && inTheScan() && slept.compareAndSet(false, true))
           try {
             long left;
             while ((left = deadline + 100 - System.currentTimeMillis()) > 0)
@@ -557,12 +560,73 @@ class VectorDeltaSegmentSearchTest {
     final WorkGuard guard = WorkGuard.forDeadline("segment scan test", deadline);
     final Throwable thrown = catchThrowable(
         () -> index.findNeighborsFromVectorGrouped(vector(18_000_000), 6, 2, 50, allowed, groupOf::get, guard));
-    assertThat(slept.get()).as("a segment row was asked about").isTrue();
+    assertThat(slept.get()).as("a segment row was asked about by the scan").isTrue();
     assertThat(thrown).as("the query").isNotNull();
     Throwable cause = thrown;
     while (cause.getCause() != null && !(cause instanceof TimeoutException))
       cause = cause.getCause();
     assertThat(cause).as("the root of " + thrown).isInstanceOf(TimeoutException.class);
+    assertThat(cause.getStackTrace()).as("frames of the timeout").anyMatch(frame -> frame.getMethodName().equals("drainRest"));
+  }
+
+  private static boolean inTheScan() {
+    return StackWalker.getInstance().walk(frames -> frames.anyMatch(frame -> frame.getMethodName().equals("drainRest")));
+  }
+
+  /**
+   * A restricted search with a distance bound, for a group the main graph does not hold: the main walk offers only rows the cap turns
+   * away, so it never deepens the segments, and it stops at the bound. The group's rows inside the bound that the segments' first
+   * walks did not reach are still offered, as the buffer's scan offered every one of them before the cut.
+   * <p>
+   * A segment walk is approximate, so the answer is not held row for row to the brute force: it must be full (the walks stopped at
+   * their first beam left it at 6 of 10), every row of the group and inside the bound, and its recall over all the queries high.
+   */
+  @Test
+  void aRestrictedSearchStoppedByItsBoundOffersEverySegmentRowInsideIt() {
+    segmented = 6_000;
+    segmentSize = 2_000;
+    groupFn = ordinal -> ordinal >= BASE && ordinal % 25 == 0 ? 1 : 0;
+    final LSMVectorIndex index = loadIntoSegments();
+    final List<RID> written = new ArrayList<>(vectors.keySet());
+    int checked = 0;
+    int hits = 0;
+    int expectedRows = 0;
+    for (int q = 0; q < 10; q++) {
+      final float[] query = vector(21_000_000 + q);
+      // The bound at the 20th nearest row of the main graph: its first pass (a beam of 50) reaches past it, the second starts past it
+      final List<Float> mainDistances = new ArrayList<>();
+      for (int i = 0; i < BASE; i++)
+        mainDistances.add(distance(query, vectors.get(written.get(i))));
+      mainDistances.sort(Comparator.naturalOrder());
+      final float maxDistance = mainDistances.get(19);
+
+      final List<Pair<RID, Float>> inBound = new ArrayList<>();
+      for (final Map.Entry<RID, float[]> e : vectors.entrySet())
+        if (groupOf.get(e.getKey()) == 1) {
+          final float d = distance(query, e.getValue());
+          if (d < maxDistance)
+            inBound.add(new Pair<>(e.getKey(), d));
+        }
+      inBound.sort(Comparator.comparing(Pair::getSecond));
+      final List<RID> expected = ridsOf(inBound.subList(0, Math.min(10, inBound.size())));
+      if (expected.size() < 4)
+        continue;
+      checked++;
+      final List<Pair<RID, Float>> rows = index.findNeighborsFromVectorForGroups(query, Set.of(1), 10, 50, null, groupOf::get,
+          maxDistance);
+      assertThat(rows).as("query %d, bound %f: as many rows as the group holds inside it, up to 10", q, maxDistance)
+          .hasSize(expected.size());
+      for (final Pair<RID, Float> row : rows) {
+        assertThat(groupOf.get(row.getFirst())).as("query %d: group of %s", q, row.getFirst()).isEqualTo(1);
+        assertThat(row.getSecond()).as("query %d: distance of %s", q, row.getFirst()).isLessThan(maxDistance);
+      }
+      for (final RID rid : new HashSet<>(ridsOf(rows)))
+        if (expected.contains(rid))
+          hits++;
+      expectedRows += expected.size();
+    }
+    assertThat(checked).as("queries with enough rows of the group inside the bound").isGreaterThan(5);
+    assertThat(hits / (double) expectedRows).as("recall of the group's nearest rows inside the bound").isGreaterThanOrEqualTo(0.9);
   }
 
   /**
@@ -702,6 +766,144 @@ class VectorDeltaSegmentSearchTest {
       assertThat(stat(index, "deltaScanWorkSinceRebuild") - beforeGrouped).as("work charged by grouped query %d", q)
           .isLessThanOrEqualTo(buffered);
     }
+  }
+
+  /**
+   * One RID held by a segment and by a buffer row (a full rebuild that leaves the id unreachable re-queues it while the segment stays):
+   * the merge admits it once, so the distinct next-nearest row keeps its place. Exact and PQ-scored paths alike.
+   */
+  @Test
+  void aRidInTheBufferAndInASegmentIsReturnedOnce() {
+    final LSMVectorIndex index = loadIntoSegments();
+    final RID rid = segmentRids(index).iterator().next();
+    final float[] query = vectors.get(rid);
+    assertThat(index.requeueSegmentVectorIntoDeltaBufferForTest(rid, query)).as("vector id requeued").isNotNegative();
+
+    final List<Pair<RID, Float>> found = index.findNeighborsFromVector(query, 2, EF_SEARCH);
+    assertThat(ridsOf(found)).as("k=2 by the vector of %s", rid).doesNotHaveDuplicates()
+        .containsExactlyInAnyOrderElementsOf(bruteForce(query, 2, null));
+  }
+
+  @Test
+  void aRidInTheBufferAndInASegmentIsReturnedOnceByThePqSearch() {
+    type = "DocPq";
+    database.transaction(() -> {
+      database.getSchema().buildDocumentType().withName(type).withTotalBuckets(1).create().createProperty("embedding", Type.ARRAY_OF_FLOATS);
+      database.command("sql", "CREATE INDEX ON " + type + " (embedding) LSM_VECTOR METADATA {\"dimensions\": " + DIMENSIONS
+          + ", \"similarity\": \"COSINE\", \"quantization\": \"PRODUCT\", \"pqClusters\": 32, \"maxConnections\": 16, "
+          + "\"beamWidth\": 100}");
+    });
+    final LSMVectorIndex index = loadIntoSegments();
+    assertThat(index.isPQSearchAvailable()).as("the scenario needs a trained codebook").isTrue();
+    final RID rid = segmentRids(index).iterator().next();
+    final float[] query = vectors.get(rid);
+    assertThat(index.requeueSegmentVectorIntoDeltaBufferForTest(rid, query)).as("vector id requeued").isNotNegative();
+
+    final List<RID> pqOnly = ridsOf(index.findNeighborsFromVectorApproximate(query, 2, EF_SEARCH, 0, null,
+        WorkGuard.forCommandDeadline(null)));
+    assertThat(pqOnly).as("k=2 by the vector of %s, PQ scores alone", rid).hasSize(2).doesNotHaveDuplicates().contains(rid);
+  }
+
+  /**
+   * A grouped search that fails while it sets its segment walk up (a deadline met while it reads an allow-list's members, a walk that
+   * cannot be opened) gives its main graph searcher back like a search that fails in the walk: none is left lent.
+   */
+  @Test
+  void aGroupedSearchFailingInItsSegmentSetupLeaksNoSearcher() {
+    final LSMVectorIndex index = loadIntoSegments();
+    final GraphSearcherPool searchers = index.getSearcherPool();
+    index.findNeighborsFromVectorGrouped(vector(22_000_000), 5, 2, EF_SEARCH, null, groupOf::get);
+    assertThat(searchers.lentForTest()).as("searchers lent after a search that completed").isZero();
+
+    index.setBeforeGroupedSegmentSetupForTest(() -> {
+      throw new IllegalStateException("segment setup failed");
+    });
+    try {
+      final Throwable thrown = catchThrowable(() -> index.findNeighborsFromVectorGrouped(vector(22_000_001), 5, 2, EF_SEARCH, null,
+          groupOf::get));
+      assertThat(thrown).as("the search").isNotNull();
+    } finally {
+      index.setBeforeGroupedSegmentSetupForTest(null);
+    }
+    assertThat(searchers.lentForTest()).as("searchers lent after a search that failed in its segment setup").isZero();
+  }
+
+  /**
+   * A grouped walk deepens the segments for every graph candidate the cap takes, except one whose vector cannot be read (its score says
+   * nothing about where it lies). A real candidate that scores exactly 0, the floor of COSINE and DOT_PRODUCT (an antipodal vector), is
+   * not that one: only the sentinel's own bits mark a node unreadable.
+   */
+  /**
+   * The walk-level form of the sentinel's test: a main graph candidate that scores exactly 0 (the antipode of the query under COSINE),
+   * of the one group asked for, whose rows otherwise all lie in the segments, past their first walks. Before the antipode takes a slot
+   * the segments are deepened to its score, so their rows of the group, every one of them nearer, fill the cap first. Taken for an
+   * unreadable node, the antipode was admitted before the segments were deepened, and stayed in the answer.
+   */
+  @Test
+  void anAntipodalCandidateDeepensTheSegmentsBeforeItIsAdmitted() {
+    segmented = 6_000;
+    segmentSize = 2_000;
+    final float[] query = new float[DIMENSIONS];
+    query[0] = 1;
+    final float[] antipode = new float[DIMENSIONS];
+    antipode[0] = -1;
+    groupFn = ordinal -> ordinal == 7 || (ordinal >= BASE && ordinal % 25 == 0) ? 2 : 0;
+    vectorFn = ordinal -> {
+      if (ordinal == 7)
+        return antipode.clone();
+      final float[] v = vector(ordinal);
+      // The group's segment rows face away from the query (cosine about -0.6): past every first walk, nearer than the antipode
+      if (ordinal >= BASE && ordinal % 25 == 0)
+        v[0] = -3;
+      return v;
+    };
+    final LSMVectorIndex index = loadIntoSegments();
+    final RID antipodeRid = new ArrayList<>(vectors.keySet()).get(7);
+    final int antipodeId = index.residentLocationsForTest().getVectorIdsForRid(antipodeRid)[0];
+    assertThat(index.deltaVectorIdsForTest()).as("the antipode is a node of the main graph, not a buffer row").doesNotContain(antipodeId);
+    assertThat(VectorSimilarityFunction.COSINE.compare(VTS.createFloatVector(query), VTS.createFloatVector(antipode)))
+        .as("the antipode's score").isEqualTo(0.0f);
+
+    final List<Pair<RID, Float>> inGroup = new ArrayList<>();
+    for (final Map.Entry<RID, float[]> e : vectors.entrySet())
+      if (groupOf.get(e.getKey()) == 2)
+        inGroup.add(new Pair<>(e.getKey(), distance(query, e.getValue())));
+    inGroup.sort(Comparator.comparing(Pair::getSecond));
+    final List<RID> expected = ridsOf(inGroup.subList(0, 10));
+    assertThat(expected).as("the brute force").doesNotContain(antipodeRid);
+
+    final List<RID> found = ridsOf(index.findNeighborsFromVectorForGroups(query, Set.of(2), 10, 50, null, groupOf::get,
+        Float.POSITIVE_INFINITY));
+    assertThat(found).as("the answer").doesNotContain(antipodeRid).hasSize(10);
+  }
+
+  @Test
+  void aRealScoreOfZeroIsNotTakenForAnUnreadableNode() {
+    final float antipodal = VectorSimilarityFunction.COSINE.compare(VTS.createFloatVector(new float[] { 1, 0 }),
+        VTS.createFloatVector(new float[] { -1, 0 }));
+    assertThat(antipodal).as("the COSINE score of an antipodal vector").isEqualTo(0.0f);
+    assertThat(LSMVectorIndex.isUnreadableNodeScore(antipodal)).as("an antipodal candidate is unreadable").isFalse();
+  }
+
+  /**
+   * A group key that cannot be resolved when the walk asks whether a graph candidate would take a slot is the verdict for that
+   * candidate: it is dropped as unresolved, not resolved a second time on admission, where it would be admitted without the segments
+   * having been deepened to its distance first.
+   */
+  @Test
+  void aGroupKeyThatFailsToResolveOnceIsNotResolvedAgainOnAdmission() {
+    final LSMVectorIndex index = loadIntoSegments();
+    final List<RID> written = new ArrayList<>(vectors.keySet());
+    final RID failing = written.get(7);
+    final AtomicInteger asked = new AtomicInteger();
+    final Function<RID, Object> resolver = rid -> {
+      if (rid.equals(failing) && asked.incrementAndGet() == 1)
+        throw new IllegalStateException("record not readable right now");
+      return groupOf.get(rid);
+    };
+    final List<RID> found = ridsOf(index.findNeighborsFromVectorGrouped(vectors.get(failing), 5, 2, EF_SEARCH, null, resolver));
+    assertThat(asked.get()).as("times the failing record's group key was resolved").isEqualTo(1);
+    assertThat(found).as("the answer").doesNotContain(failing);
   }
 
   @Test

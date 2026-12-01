@@ -50,4 +50,17 @@ class PoolMetricsVectorSegmentTest {
         "arcadedb.executor.tasks.reclaimed",
         PoolMetrics.REJECTED_GAUGE);
   }
+
+  /** The pool refuses a task rather than running it on the submitter, so its free capacity is not described as a caller-runs margin. */
+  @Test
+  void segmentBuildPoolCapacityDescribesARefusalNotACallerRun() {
+    final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    new PoolMetrics().bindTo(registry);
+
+    final Meter capacity = registry.find("arcadedb.executor.queue.capacity_remaining").tag("pool", "vector_segment_build").meter();
+    assertThat(capacity).isNotNull();
+    assertThat(capacity.getId().getDescription()).as("capacity description").doesNotContain("caller-runs").contains("refused");
+    final Meter rejected = registry.find(PoolMetrics.REJECTED_GAUGE).tag("pool", "vector_segment_build").meter();
+    assertThat(rejected.getId().getDescription()).as("rejections description").contains("once a thread frees");
+  }
 }

@@ -66,7 +66,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The full rebuild absorbs the delta segments its new main graph covers, and segments past {@code maxSegments} are merged
  * (issue #13954).
  * <p>
- * "Covered" is "present in the new main graph's ordinal map": a segment is dropped only when every id it holds is covered or dead,
+ * "Covered" is "present in the new main graph's ordinal map, at a reachable ordinal": a segment is dropped only when every id it holds is
+ * covered or dead,
  * so a live id the build missed (a commit between its phases while the pages were read) stays searchable from its segment.
  */
 @Tag("vector")
@@ -154,7 +155,10 @@ class VectorDeltaSegmentRebuildTest {
       });
       writer.start();
       try {
-        writer.join();
+        // Bounded: a writer stuck behind the build that waits here would hang the test instead of failing it
+        writer.join(TimeUnit.MINUTES.toMillis(2));
+        if (writer.isAlive())
+          throw new AssertionError("the writer did not finish within 2 minutes");
         // The segments are cut while the rebuild waits to publish
         awaitCutsSettled(index, 200);
       } catch (final Throwable t) {
@@ -182,12 +186,14 @@ class VectorDeltaSegmentRebuildTest {
   }
 
   /**
-   * The commit-window case: a commit replayed (id and location handed out, vector buffered) is cut into a segment, then a whole
-   * rebuild runs before the commit writes its pages and record. The new main graph lacks the vector though its id is below the
-   * rebuild's snapshot, so the segment holding it must stay: a rule of "every id below the snapshot is covered" would drop it.
+   * The commit-window case: a commit replayed (id and location handed out, vector buffered), then a whole rebuild runs before the
+   * commit writes its pages and record. The cut asked for while the commit is in flight leaves its vector in the buffer (an abort could
+   * not take it back from a segment), so the build, which cannot read the record yet, still takes the vector from the buffer. Before
+   * issue #13954's review the cut took it into a segment, the build missed it, and only the rule that keeps a segment holding an id
+   * the new graph does not cover kept it searchable (that rule is pinned by anUnreachableOrdinalStaysServedByItsSegment).
    */
   @Test
-  void aLiveIdTheBuildMissedStaysSearchable() throws Exception {
+  void aCommitInFlightDuringACutAndARebuildStaysSearchable() throws Exception {
     final LSMVectorIndex index = createIndex("COSINE");
     buildMainGraph(index);
     insert(199);
@@ -217,16 +223,17 @@ class VectorDeltaSegmentRebuildTest {
     assertThat(failure.get()).isNull();
     assertThat(index.getDeltaSizeForTest()).as("the replayed vector is buffered").isEqualTo(200);
 
-    // Cut the buffer, the replayed vector included, into one segment
+    // A cut while the commit is in flight: the replayed vector stays in the buffer, which leaves the cut a row short
     database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 200);
     index.maybeCutSegment();
-    awaitCutsSettled(index, 200);
-    assertThat(index.getSegmentCountForTest()).isEqualTo(1);
+    Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50)).until(() -> !index.isSegmentCutInFlightForTest());
+    assertThat(index.getSegmentCountForTest()).as("segments cut while the commit is in flight").isZero();
     final int missedId = index.residentLocationsForTest().getVectorIdsForRid(missedRid.get())[0];
-    assertThat(index.segmentVectorIdsForTest()).contains(missedId);
+    assertThat(index.deltaVectorIdsForTest()).as("the buffer, while the commit is in flight").contains(missedId).hasSize(200);
 
-    // The whole build runs while the commit is between its phases: it cannot read the record and leaves the vector out. The commit
-    // completes before the publish (the persist of the graph waits for the commit's file lock), so the vector is live by then
+    // The whole build runs while the commit is between its phases: it cannot read the record, and takes the vector from the buffer.
+    // The commit completes before the publish (the persist of the graph waits for the commit's file lock), and its conclusion asks for
+    // the cut it held back
     index.setBeforeGraphPublishForTest(() -> {
       pagesRead.countDown();
       try {
@@ -246,8 +253,11 @@ class VectorDeltaSegmentRebuildTest {
     assertThat(failure.get()).isNull();
     vectors.put(missedRid.get(), missed);
 
-    assertThat(index.getStats().get("graphNodeCount")).as("main graph, without the missed vector").isEqualTo((long) (BASE + 199));
-    assertThat(index.getSegmentCountForTest()).as("the segment holding a vector the build missed").isEqualTo(1);
+    assertThat(index.getStats().get("graphNodeCount")).as("main graph, the vector of the commit in flight included")
+        .isEqualTo((long) (BASE + 200));
+    awaitCutsSettled(index, 200);
+    // A segment stays only for a vector the new graph left unreachable
+    assertOnlySegmentsHoldingAnOrphanStay(index);
     final List<Pair<RID, Float>> found = index.findNeighborsFromVector(missed, 1, EF_SEARCH);
     assertThat(found).hasSize(1);
     assertThat(found.getFirst().getFirst()).as("the record holding the query vector is the nearest").isEqualTo(missedRid.get());
@@ -287,7 +297,10 @@ class VectorDeltaSegmentRebuildTest {
       });
       writer.start();
       try {
-        writer.join();
+        // Bounded: a writer stuck behind the build that waits here would hang the test instead of failing it
+        writer.join(TimeUnit.MINUTES.toMillis(2));
+        if (writer.isAlive())
+          throw new AssertionError("the writer did not finish within 2 minutes");
         awaitCutsSettled(index, 200);
         for (final int id : index.segmentVectorIdsForTest())
           if (!cutBefore.contains(id)) {
@@ -331,6 +344,98 @@ class VectorDeltaSegmentRebuildTest {
     assertFoundOnce(index, belowSnapshot);
     assertFoundOnce(index, pastSnapshot.get());
     assertEveryRecordFoundOnce(index);
+  }
+
+  /**
+   * A vector at an unreachable ordinal of the main graph, served by one segment alone. A transaction deletes its record, the replay
+   * tombstones it, and a merge of that segment runs in the window: the merge reads the segment without it. The transaction aborts
+   * before the merge publishes, so the vector is live again, and the merged segment no longer holds it. The abort has to put it back
+   * where a search finds it, though the main map holds its id: an unreachable ordinal is no coverage.
+   */
+  @Test
+  void anAbortedRemovalRacingAMergeLeavesTheVectorSearchable() throws Exception {
+    final LSMVectorIndex index = createIndex("COSINE");
+    buildMainGraph(index);
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 200);
+    insert(200);
+    awaitCutsSettled(index, 200);
+    assertThat(index.getSegmentCountForTest()).isEqualTo(1);
+    final int orphan = index.segmentVectorIdsForTest()[17];
+    final RID orphanRid = index.residentLocationsForTest().getRid(orphan);
+
+    // A rebuild whose graph leaves the id unreachable: its segment stays, and the re-queued buffer row is taken out, so the segment
+    // is the only thing serving it
+    index.setForcedUnreachableVectorIdsForTest(new int[] { orphan });
+    try {
+      index.buildVectorGraphNow();
+    } finally {
+      index.setForcedUnreachableVectorIdsForTest(null);
+    }
+    assertThat(index.segmentVectorIdsForTest()).contains(orphan);
+    assertThat(index.takeDeltaEntryForTest(orphan)).as("the re-queued row of the unreachable id").isNotNull();
+    assertThat(index.getDeltaSizeForTest()).isZero();
+    assertFoundOnce(index, orphan);
+
+    // One more buffered row: the cut of it is what starts the merge, of the new segment with the orphan's
+    insert(1);
+    database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_MAX_SEGMENTS, 1);
+
+    final CountDownLatch replayed = new CountDownLatch(1);
+    final CountDownLatch abort = new CountDownLatch(1);
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread remover = new Thread(() -> {
+      try {
+        database.begin();
+        database.deleteRecord(orphanRid.asDocument());
+        ((DatabaseInternal) database).getTransaction().commit1stPhase(true);
+        replayed.countDown();
+        if (!abort.await(1, TimeUnit.MINUTES))
+          throw new IllegalStateException("the merge never reached its publish");
+        database.rollback();
+      } catch (final Throwable t) {
+        failure.set(t);
+        replayed.countDown();
+      }
+    });
+    remover.start();
+    assertThat(replayed.await(1, TimeUnit.MINUTES)).isTrue();
+    assertThat(failure.get()).isNull();
+    assertThat(index.residentLocationsForTest().isLive(orphan)).as("tombstoned by the replay").isFalse();
+
+    final AtomicInteger hookCalls = new AtomicInteger();
+    index.setBeforeSegmentMergePublishForTest(() -> {
+      if (hookCalls.incrementAndGet() != 1)
+        return;
+      // No further cut once this merge published: the id the abort may re-queue stays where the abort put it
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 0);
+      abort.countDown();
+      try {
+        remover.join(TimeUnit.MINUTES.toMillis(1));
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    try {
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 1);
+      index.maybeCutSegment();
+      Awaitility.await().atMost(SETTLE).pollInterval(Duration.ofMillis(50))
+          .until(() -> hookCalls.get() >= 1 && !index.isSegmentCutInFlightForTest());
+    } finally {
+      index.setBeforeSegmentMergePublishForTest(null);
+      database.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 0);
+      abort.countDown();
+      remover.join(TimeUnit.MINUTES.toMillis(1));
+    }
+    assertThat(remover.isAlive()).as("the remover ended").isFalse();
+    assertThat(failure.get()).as("the remover").isNull();
+    assertThat(stat(index, "segmentMerges")).as("merges published").isEqualTo(1L);
+    assertThat(index.residentLocationsForTest().isLive(orphan)).as("live again after the abort").isTrue();
+    assertThat(index.segmentVectorIdsForTest()).as("the merged segment, read while the id was tombstoned").doesNotContain(orphan);
+    // The forced ordinal is unreachable by declaration only (a walk may still reach it), so the search below cannot tell on its own:
+    // what serves the id has to be the buffer, the only place left once no segment holds it
+    assertThat(index.deltaVectorIdsForTest()).as("the abort re-queued the id no reachable ordinal serves").contains(orphan);
+
+    assertFoundOnce(index, orphan);
   }
 
   /**
@@ -583,9 +688,12 @@ class VectorDeltaSegmentRebuildTest {
     assertThat((long) index.getSegmentCountForTest()).as("segments after the full rebuild")
         .isLessThanOrEqualTo(stat(index, "unreachableGraphNodes"));
     assertThat(index.getStats().get("graphNodeCount")).as("one graph").isEqualTo((long) total);
+    // The baseline: one main graph over the whole corpus, plus whatever segment it kept for an ordinal it left unreachable (at most one
+    // per such ordinal, asserted above): a few rows that the segmented answer also had, so it only makes the comparison stricter
     final double singleGraphRecall = datasetRecall(index, dataset, expected, position);
 
-    assertThat(segmentedRecall).as("%s recall@%d with 8 segments, against %.4f for a single graph", similarity, K, singleGraphRecall)
+    assertThat(segmentedRecall).as("%s recall@%d with 8 segments, against %.4f for one main graph (and the segments it kept)",
+            similarity, K, singleGraphRecall)
         .isGreaterThanOrEqualTo(singleGraphRecall - 0.02);
   }
 
@@ -653,8 +761,12 @@ class VectorDeltaSegmentRebuildTest {
     for (int q = 0; q < queries; q++) {
       final float[] query = vector(1_000_000 + q);
       final Set<RID> expected = new HashSet<>(bruteForce(query, K));
+      // Distinct rows: a record returned twice must not be credited twice
+      final Set<RID> returned = new HashSet<>();
       for (final Pair<RID, Float> row : index.findNeighborsFromVector(query, K, EF_SEARCH))
-        if (expected.contains(row.getFirst()))
+        returned.add(row.getFirst());
+      for (final RID rid : returned)
+        if (expected.contains(rid))
           hits++;
     }
     return hits / (double) (queries * K);

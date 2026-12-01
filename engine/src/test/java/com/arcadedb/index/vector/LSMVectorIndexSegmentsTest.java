@@ -19,18 +19,22 @@
 package com.arcadedb.index.vector;
 
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import io.github.jbellis.jvector.graph.GraphIndexBuilder;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -39,7 +43,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntPredicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,10 +66,20 @@ class LSMVectorIndexSegmentsTest {
   private final Map<Integer, VectorFloat<?>>              byId     = new HashMap<>();
   private final List<LSMVectorIndexSegments.Segment>      opened   = new ArrayList<>();
 
+  private final List<LSMVectorIndexSegments.BuildPool> pools = new ArrayList<>();
+
   @AfterEach
   void closeAll() throws Exception {
     for (final LSMVectorIndexSegments.Segment s : opened)
       s.close();
+    for (final LSMVectorIndexSegments.BuildPool pool : pools)
+      pool.shutdown();
+  }
+
+  /** A pool this test built, shut down once it ends. */
+  private LSMVectorIndexSegments.BuildPool pool(final LSMVectorIndexSegments.BuildPool pool) {
+    pools.add(pool);
+    return pool;
   }
 
   private VectorFloat<?> randomVector(final Random rng) {
@@ -73,21 +92,28 @@ class LSMVectorIndexSegmentsTest {
   /** Builds a segment whose ordinal i carries vector id firstId + i. */
   private LSMVectorIndexSegments.Segment segment(final int number, final int firstId, final long seed) throws Exception {
     final Random rng = new Random(seed);
-    final JVectorIncrementalBuildTest.InMemoryVectorValues values = new JVectorIncrementalBuildTest.InMemoryVectorValues(DIMENSIONS);
-    final int[] ids = new int[PER_SEG];
     final List<VectorFloat<?>> vectors = new ArrayList<>();
-    for (int i = 0; i < PER_SEG; i++) {
-      final VectorFloat<?> v = randomVector(rng);
-      vectors.add(v);
-      values.addVector(i, v);
+    for (int i = 0; i < PER_SEG; i++)
+      vectors.add(randomVector(rng));
+    return segment(number, firstId, vectors);
+  }
+
+  /** Builds a segment over {@code vectors}, ordinal i carrying vector id firstId + i. */
+  private LSMVectorIndexSegments.Segment segment(final int number, final int firstId, final List<VectorFloat<?>> vectors)
+      throws Exception {
+    final int count = vectors.size();
+    final JVectorIncrementalBuildTest.InMemoryVectorValues values = new JVectorIncrementalBuildTest.InMemoryVectorValues(DIMENSIONS);
+    final int[] ids = new int[count];
+    for (int i = 0; i < count; i++) {
+      values.addVector(i, vectors.get(i));
       ids[i] = firstId + i;
-      byId.put(ids[i], v);
+      byId.put(ids[i], vectors.get(i));
     }
     final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(dir.resolve("idx").toString(), number);
     final long checksum;
     try (final GraphIndexBuilder builder = new GraphIndexBuilder(BuildScoreProvider.randomAccessScoreProvider(values, SIMILARITY),
         DIMENSIONS, 16, 100, 1.2f, 1.2f, false, true)) {
-      for (int i = 0; i < PER_SEG; i++)
+      for (int i = 0; i < count; i++)
         builder.addGraphNode(i, vectors.get(i));
       builder.cleanup();
       checksum = file.write(builder.getGraph(), values, ids, DIMENSIONS, SIMILARITY);
@@ -95,7 +121,7 @@ class LSMVectorIndexSegmentsTest {
     final LSMVectorIndexSegmentFile.Loaded loaded = file.load(DIMENSIONS, SIMILARITY, checksum);
     assertThat(loaded).isNotNull();
     final LSMVectorIndexSegments.Segment segment = new LSMVectorIndexSegments.Segment(
-        new LSMVectorIndexSegmentList.Entry(number, PER_SEG, firstId, firstId + PER_SEG - 1, checksum), loaded);
+        new LSMVectorIndexSegmentList.Entry(number, count, firstId, firstId + count - 1, checksum), loaded);
     opened.add(segment);
     return segment;
   }
@@ -114,7 +140,7 @@ class LSMVectorIndexSegmentsTest {
       final IntPredicate live, final IntPredicate covered, final Set<RID> allowed) {
     final List<Integer> hits = new ArrayList<>();
     final Map<Integer, Float> scores = new HashMap<>();
-    segments.search(segments.snapshot(), query, SIMILARITY, k, 4 * k, live, covered, allowed, LSMVectorIndexSegmentsTest::ridOf,
+    segments.search(segments.snapshot(), query, SIMILARITY, k, 4 * k, live, covered, allowed, LSMVectorIndexSegmentsTest::ridOf, null,
         (id, rid, score) -> {
           assertThat(rid).isEqualTo(ridOf(id));
           hits.add(id);
@@ -139,8 +165,10 @@ class LSMVectorIndexSegmentsTest {
       final VectorFloat<?> query = randomVector(rng);
       final Set<Integer> expected = new HashSet<>(bruteForce(query, 10));
       final List<Integer> actual = run(segments, query, 10, id -> true, id -> false, null);
-      // each segment returns its own k, the merged top 10 is the best 10 of them
-      for (final Integer id : actual.subList(0, 10))
+      // each segment returns its own k, the merged top 10 is the best 10 of them; an id is credited once however often it came back
+      final List<Integer> top = actual.subList(0, 10);
+      assertThat(top).as("query %d", q).doesNotHaveDuplicates();
+      for (final Integer id : new HashSet<>(top))
         if (expected.contains(id))
           found++;
     }
@@ -159,15 +187,15 @@ class LSMVectorIndexSegmentsTest {
     assertThat(run(segments, query, 5, id -> id % 2 == 0, id -> false, null)).allMatch(id -> id % 2 == 0).isNotEmpty();
   }
 
-  // The tombstoned Segment shares the graph and reader of the original; only the original is closed in teardown, so nothing closes twice.
+  // The tombstoned Segment shares the graph, reader, searcher pool and closed flag of the original (withIds); only the original is closed
+  // in teardown, which closes them once.
   @Test
   void negativeIdsAreTombstonesAndNeverReachTheLivenessCheck() throws Exception {
     final LSMVectorIndexSegments.Segment seg = segment(1, 0, 1);
     final int[] ids = seg.loaded.ordinalToVectorId().clone();
     ids[500] = -1;
     final LSMVectorIndexSegments segments = new LSMVectorIndexSegments();
-    final LSMVectorIndexSegments.Segment tombstoned = new LSMVectorIndexSegments.Segment(seg.entry,
-        new LSMVectorIndexSegmentFile.Loaded(seg.loaded.graph(), seg.loaded.reader(), ids));
+    final LSMVectorIndexSegments.Segment tombstoned = seg.withIds(seg.entry, ids);
     segments.publish(new LSMVectorIndexSegments.Segment[] { tombstoned });
 
     final List<Integer> hits = run(segments, byId.get(500), 5, id -> {
@@ -208,7 +236,7 @@ class LSMVectorIndexSegmentsTest {
     final VectorFloat<?> query = byId.get(100 + 1);
     final Map<Integer, Float> scored = new HashMap<>();
     segments.collectMembers(new LSMVectorIndexSegments.Segment[] { remapped }, query, SIMILARITY, members, members.length,
-        id -> true, id -> false, LSMVectorIndexSegmentsTest::ridOf, (id, rid, score) -> scored.put(id, score));
+        id -> true, id -> false, LSMVectorIndexSegmentsTest::ridOf, null, (id, rid, score) -> scored.put(id, score));
     assertThat(scored.keySet()).as("members the segment holds").containsExactlyInAnyOrder(0, 6, 498, PER_SEG - 4);
     for (final Map.Entry<Integer, Float> e : scored.entrySet())
       assertThat(e.getValue()).as("score of member %d, read at its own ordinal", e.getKey())
@@ -238,7 +266,7 @@ class LSMVectorIndexSegmentsTest {
     assertThat(segments.snapshot()).isNotSameAs(before);
     assertThat(segments.count()).isEqualTo(1);
     final List<Integer> hits = new ArrayList<>();
-    segments.search(before, byId.get(10), SIMILARITY, 5, 20, id -> true, id -> false, null, LSMVectorIndexSegmentsTest::ridOf,
+    segments.search(before, byId.get(10), SIMILARITY, 5, 20, id -> true, id -> false, null, LSMVectorIndexSegmentsTest::ridOf, null,
         (id, rid, score) -> hits.add(id));
     assertThat(hits).contains(10);
   }
@@ -385,14 +413,77 @@ class LSMVectorIndexSegmentsTest {
   }
 
   /**
+   * A search whose deadline has passed stops at the segments too: the plain search and the member read check the guard per segment,
+   * and a resumable walk checks it as it starts each segment's first walk, so no segment is walked or read past the deadline.
+   */
+  @Test
+  void segmentSearchesStopAtAPassedDeadline() throws Exception {
+    final LSMVectorIndexSegments segments = new LSMVectorIndexSegments();
+    segments.publish(new LSMVectorIndexSegments.Segment[] { segment(1, 0, 1), segment(2, 10_000, 2) });
+    final VectorFloat<?> query = byId.get(10);
+    final WorkGuard expired = WorkGuard.forDeadline("segment search test", System.currentTimeMillis() - 1);
+    final List<Integer> offered = new ArrayList<>();
+
+    assertThat(catchThrowable(() -> segments.search(segments.snapshot(), query, SIMILARITY, 5, 20, id -> true, id -> false, null,
+        LSMVectorIndexSegmentsTest::ridOf, expired, (id, rid, score) -> offered.add(id)))).as("plain search")
+        .isInstanceOf(TimeoutException.class);
+    final int[] members = { 0, 1, 2, 10_000 };
+    assertThat(catchThrowable(() -> segments.collectMembers(segments.snapshot(), query, SIMILARITY, members, members.length, id -> true,
+        id -> false, LSMVectorIndexSegmentsTest::ridOf, expired, (id, rid, score) -> offered.add(id)))).as("member read")
+        .isInstanceOf(TimeoutException.class);
+    final LSMVectorIndexSegments.SegmentWalk walk = segments.openWalk(segments.snapshot(), query, SIMILARITY, id -> true, id -> false,
+        null, LSMVectorIndexSegmentsTest::ridOf, null, expired);
+    try {
+      assertThat(catchThrowable(() -> walk.first(5, 20, (id, rid, score) -> offered.add(id)))).as("first walk")
+          .isInstanceOf(TimeoutException.class);
+    } finally {
+      walk.close(false);
+    }
+    assertThat(offered).as("rows offered past the deadline").isEmpty();
+  }
+
+  /**
+   * A walk whose result page is full drops, for good, a node that scores exactly as the worst row kept (JVector neither keeps it nor
+   * puts it aside for a resumption), and never reaches a node no edge leads to: a walk that ran dry has not handed over every ordinal.
+   * The scan of what the walk did not reach offers them, so every row is offered once. Eight copies of the query vector score alike,
+   * four more than the first page holds.
+   */
+  @Test
+  void theScanAfterAWalkThatRanDryOffersWhatTheWalkDroppedOrNeverReached() throws Exception {
+    final Random rng = new Random(42);
+    final VectorFloat<?> query = randomVector(rng);
+    final List<VectorFloat<?>> vectors = new ArrayList<>();
+    for (int i = 0; i < 8; i++)
+      vectors.add(query.copy());
+    for (int i = 0; i < 92; i++)
+      vectors.add(randomVector(rng));
+    final LSMVectorIndexSegments segments = new LSMVectorIndexSegments();
+    segments.publish(new LSMVectorIndexSegments.Segment[] { segment(1, 0, vectors) });
+
+    final List<Integer> offered = new ArrayList<>();
+    final LSMVectorIndexSegments.SegmentWalk walk = segments.openWalk(segments.snapshot(), query, SIMILARITY, id -> true, id -> false,
+        null, LSMVectorIndexSegmentsTest::ridOf, null, null);
+    try {
+      walk.first(4, 4, (id, rid, score) -> offered.add(id));
+      // Walked until it runs dry, a page of 4 at a time
+      walk.deepenTo(-Float.MAX_VALUE, 4, (id, rid, score) -> offered.add(id));
+      assertThat(walk.cutShort()).as("the walk ran dry").isFalse();
+      walk.drainRest((id, rid, score) -> offered.add(id));
+    } finally {
+      walk.close(true);
+    }
+    assertThat(offered).as("rows offered").doesNotHaveDuplicates().hasSize(vectors.size());
+  }
+
+  /**
    * The executor of the build pool fails to start a worker for a reason other than a rejection (no native thread left): the
    * submission fails to the submitter and the admission it took is given back, so the pool does not lose its thread for good.
    */
   @Test
   void aSubmissionThatFailsGivesItsAdmissionBackAndEnds() {
-    final LSMVectorIndexSegments.BuildPool pool = new LSMVectorIndexSegments.BuildPool(1, r -> {
+    final LSMVectorIndexSegments.BuildPool pool = pool(new LSMVectorIndexSegments.BuildPool(1, r -> {
       throw new OutOfMemoryError("unable to create native thread");
-    });
+    }));
     final AtomicInteger ran = new AtomicInteger();
     final AtomicInteger ended = new AtomicInteger();
     final Throwable failure = catchThrowable(() -> pool.trySubmit(ran::incrementAndGet, ended::incrementAndGet));
@@ -401,5 +492,132 @@ class LSMVectorIndexSegmentsTest {
     assertThat(ran.get()).as("task runs").isZero();
     assertThat(ended.get()).as("worker end callbacks run").isZero();
     assertThat(pool.getPoolStats().queueCapacityRemaining()).as("admissions available after the failure").isEqualTo(1);
+  }
+
+  /** A thread count past what a fork-join pool can hold is clamped, rather than failing the class's static initialiser. */
+  @Test
+  void aThreadCountPastTheForkJoinLimitIsClamped() {
+    final Throwable failure = catchThrowable(() -> pool(new LSMVectorIndexSegments.BuildPool(40_000)));
+    assertThat(failure).as("a pool of 40,000 threads").isNull();
+    assertThat(pool(new LSMVectorIndexSegments.BuildPool(40_000)).getPoolStats().queueCapacityRemaining()).as("admissions").isEqualTo(0x7fff);
+    assertThat(pool(new LSMVectorIndexSegments.BuildPool(0)).getPoolStats().queueCapacityRemaining()).as("admissions of 0").isEqualTo(1);
+  }
+
+  /**
+   * The executor queued the task and then failed to start a worker for it: its only worker timed out between the executor's look at the
+   * worker count and its re-check. The submission fails to the submitter with its admission given back, so the queued task must never
+   * run, nor give the admission back a second time, when a later submission starts a worker that drains the queue.
+   */
+  @Test
+  void aTaskQueuedBeforeAFailedWorkerStartNeverRuns() throws Exception {
+    final AtomicBoolean failNextThread = new AtomicBoolean();
+    final AtomicReference<LSMVectorIndexSegments.BuildPool> poolRef = new AtomicReference<>();
+    final CountDownLatch offering = new CountDownLatch(1);
+    final AtomicBoolean holdNextOffer = new AtomicBoolean();
+    final Object waiting = new Object();
+    final AtomicInteger waitingRetries = new AtomicInteger();
+    // The offer of the task waits for the worker to time out: the executor then re-checks, finds no worker and starts one, which fails
+    final LinkedBlockingQueue<Runnable> queue = new LinkedBlockingQueue<>() {
+      @Override
+      public boolean offer(final Runnable task) {
+        if (holdNextOffer.getAndSet(false)) {
+          // Another submitter is refused while this submission holds the only admission: remembered, to be asked once it frees
+          assertThat(poolRef.get().trySubmit(() -> {
+          }, () -> {
+          }, waiting, waitingRetries::incrementAndGet)).as("a submission while the admission is held").isFalse();
+          offering.countDown();
+          Awaitility.await().atMost(Duration.ofMinutes(1)).pollInterval(Duration.ofMillis(5))
+              .until(() -> poolRef.get().getPoolStats().poolSize() == 0);
+        }
+        return super.offer(task);
+      }
+    };
+    final LSMVectorIndexSegments.BuildPool pool = pool(new LSMVectorIndexSegments.BuildPool(1, r -> {
+      if (failNextThread.getAndSet(false))
+        throw new OutOfMemoryError("unable to create native thread");
+      final Thread t = new Thread(r, "test-segment-build");
+      t.setDaemon(true);
+      return t;
+    }, 20, queue));
+    poolRef.set(pool);
+
+    // The first task's worker is still alive when the second is submitted: it is held in the end callback until the second is offered
+    final CountDownLatch firstEnded = new CountDownLatch(1);
+    assertThat(pool.trySubmit(() -> {
+    }, () -> {
+      firstEnded.countDown();
+      try {
+        offering.await(1, TimeUnit.MINUTES);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    })).isTrue();
+    assertThat(firstEnded.await(1, TimeUnit.MINUTES)).isTrue();
+
+    final AtomicInteger staleRan = new AtomicInteger();
+    final AtomicInteger staleEnded = new AtomicInteger();
+    holdNextOffer.set(true);
+    failNextThread.set(true);
+    final Throwable failure = catchThrowable(() -> pool.trySubmit(staleRan::incrementAndGet, staleEnded::incrementAndGet));
+    assertThat(failure).as("the failed worker start reaches the submitter").isInstanceOf(OutOfMemoryError.class);
+    assertThat(pool.getPoolStats().queueCapacityRemaining()).as("admissions after the failed submission").isEqualTo(1);
+    // The admission the failed submission gave back is offered to the submitter refused meanwhile, as a task's end offers it
+    assertThat(waitingRetries.get()).as("times the submitter refused meanwhile was asked again").isEqualTo(1);
+    assertThat(pool.pendingCount()).as("submitters waiting for a thread").isZero();
+
+    // A later submission starts a worker, which drains the queue too
+    final CountDownLatch laterRan = new CountDownLatch(1);
+    assertThat(pool.trySubmit(laterRan::countDown, () -> {
+    })).isTrue();
+    assertThat(laterRan.await(1, TimeUnit.MINUTES)).isTrue();
+    Awaitility.await().atMost(Duration.ofMinutes(1)).pollInterval(Duration.ofMillis(5))
+        .until(() -> pool.getPoolStats().queueDepth() == 0 && pool.getPoolStats().activeThreads() == 0);
+
+    assertThat(staleRan.get()).as("runs of the task whose submission failed").isZero();
+    assertThat(staleEnded.get()).as("end callbacks of the task whose submission failed").isZero();
+    assertThat(pool.getPoolStats().queueCapacityRemaining()).as("admissions once idle").isEqualTo(1);
+  }
+
+  /**
+   * One thread, a submitter refused while it is busy: the refusal is remembered, and the worker that frees the thread asks that
+   * submitter again before its own next turn, so a submitter that stops writing is not forgotten.
+   */
+  @Test
+  void aRefusedSubmitterIsAskedAgainWhenTheThreadFrees() throws Exception {
+    final LSMVectorIndexSegments.BuildPool pool = pool(new LSMVectorIndexSegments.BuildPool(1));
+    final CountDownLatch release = new CountDownLatch(1);
+    final CountDownLatch firstRunning = new CountDownLatch(1);
+    assertThat(pool.trySubmit(() -> {
+      firstRunning.countDown();
+      try {
+        release.await(1, TimeUnit.MINUTES);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }, () -> {
+    })).isTrue();
+    assertThat(firstRunning.await(1, TimeUnit.MINUTES)).isTrue();
+
+    final Object owner = new Object();
+    final AtomicInteger retries = new AtomicInteger();
+    assertThat(pool.trySubmit(() -> {
+    }, () -> {
+    }, owner, retries::incrementAndGet)).as("refused while the thread is busy").isFalse();
+    // Once per submitter, however often it is refused
+    assertThat(pool.trySubmit(() -> {
+    }, () -> {
+    }, owner, retries::incrementAndGet)).isFalse();
+    assertThat(pool.pendingCount()).as("submitters waiting for a thread").isEqualTo(1);
+
+    release.countDown();
+    Awaitility.await().atMost(Duration.ofMinutes(1)).pollInterval(Duration.ofMillis(5)).until(() -> retries.get() > 0);
+    assertThat(retries.get()).as("times the refused submitter was asked again").isEqualTo(1);
+    assertThat(pool.pendingCount()).as("submitters waiting for a thread").isZero();
+
+    pool.shutdown();
+    assertThat(pool.trySubmit(() -> {
+    }, () -> {
+    })).as("a submission to a pool shut down").isFalse();
+    assertThat(pool.getPoolStats().queueCapacityRemaining()).as("admissions of a pool shut down").isEqualTo(1);
   }
 }

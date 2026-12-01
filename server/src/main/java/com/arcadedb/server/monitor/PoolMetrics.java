@@ -121,14 +121,15 @@ public final class PoolMetrics implements MeterBinder {
 
     // The pool that cuts the delta segments of the LSM vector indexes (issue #13954). Admission by a semaphore sized to the thread
     // count, so no task ever waits in its queue for a thread, and no caller-runs by design: a cut refused because every thread is
-    // busy is skipped and asked for again by the next write, so tasks.rejected is the signal
+    // busy is skipped, its index remembered and asked again once a thread frees, so tasks.rejected is the signal
     final LSMVectorIndexSegments.BuildPool segmentPool = LSMVectorIndexSegments.BUILD_POOL;
     final List<Meter> segmentMeters = bindPool(registry, "vector_segment_build",
-        "LSM vector index delta segment build pool", segmentPool::getPoolStats);
+        "LSM vector index delta segment build pool", segmentPool::getPoolStats,
+        "free build permits; at zero a cut is refused, never run on the writer, and its index is asked again once a thread frees");
     segmentMeters.add(Gauge.builder(REJECTED_GAUGE, segmentPool::getRejectedCount)
         .description("LSM vector index delta segment build pool: cumulative segment cuts refused because every thread was busy. "
-            + "Each is retried by the next write of its index, the delta buffer meanwhile growing past the segment size; sustained "
-            + "growth means arcadedb.vectorIndex.segmentBuildThreads is too low for the ingest")
+            + "Each refused index is asked again once a thread frees, the delta buffer meanwhile growing past the segment size; "
+            + "sustained growth means arcadedb.vectorIndex.segmentBuildThreads is too low for the ingest")
         .tags(Tags.of(Tag.of("pool", "vector_segment_build"))).register(registry));
 
     bindQueryAdmissionGate(registry, QueryAdmissionGate.getInstance());
@@ -229,6 +230,12 @@ public final class PoolMetrics implements MeterBinder {
 
   private static List<Meter> bindPool(final MeterRegistry registry, final String poolTag, final String description,
       final Supplier<PoolStats> stats) {
+    return bindPool(registry, poolTag, description, stats, "queue slots free before saturation triggers caller-runs fallback");
+  }
+
+  /** @param capacityDescription what {@code queue.capacity_remaining} counts on this row, for a pool whose saturation is not caller-runs */
+  private static List<Meter> bindPool(final MeterRegistry registry, final String poolTag, final String description,
+      final Supplier<PoolStats> stats, final String capacityDescription) {
     final Tags tags = Tags.of(Tag.of("pool", poolTag));
     final List<Meter> meters = new ArrayList<>(8);
     meters.add(Gauge.builder(POOL_SIZE_GAUGE, () -> stats.get().poolSize())
@@ -238,7 +245,7 @@ public final class PoolMetrics implements MeterBinder {
     meters.add(Gauge.builder("arcadedb.executor.queue.depth", () -> stats.get().queueDepth())
         .description(description + ": tasks waiting in the queue").tags(tags).register(registry));
     meters.add(Gauge.builder("arcadedb.executor.queue.capacity_remaining", () -> stats.get().queueCapacityRemaining())
-        .description(description + ": queue slots free before saturation triggers caller-runs fallback").tags(tags)
+        .description(description + ": " + capacityDescription).tags(tags)
         .register(registry));
     meters.add(Gauge.builder("arcadedb.executor.tasks.completed", () -> stats.get().completedTasks())
         .description(description + ": cumulative tasks finished by pool threads").tags(tags).register(registry));
