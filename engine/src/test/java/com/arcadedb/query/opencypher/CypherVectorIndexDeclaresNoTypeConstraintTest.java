@@ -47,11 +47,9 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
     database.command("opencypher", "DROP INDEX vn").close();
     database.command("opencypher", "DROP INDEX vr").close();
 
-    // the declaration outlives its index and is then an ordinary declared property, which can be dropped
-    assertThat(constraintNames()).containsExactly("constraint_VCN_embedding_type", "constraint_VCR_embedding_type");
-    database.command("opencypher", "DROP CONSTRAINT constraint_VCN_embedding_type").close();
-    database.command("opencypher", "DROP CONSTRAINT constraint_VCR_embedding_type").close();
+    // dropping the index gives back the declaration it made, which a tool clearing constraints before indexes relies on
     assertThat(constraintNames()).isEmpty();
+    assertThat(database.getSchema().getType("VCN").existsProperty("embedding")).isFalse();
   }
 
   @Test
@@ -60,6 +58,28 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
     database.command("opencypher", "CREATE VECTOR INDEX vti FOR (n:VCT) ON n.embedding" + OPTIONS).close();
 
     assertThat(constraintNames()).containsExactly("vt");
+  }
+
+  @Test
+  void aDeclarationWrittenBeforeTheIndexStaysAfterTheIndexIsDropped() {
+    database.command("sql", "CREATE VERTEX TYPE VCD").close();
+    database.command("sql", "CREATE PROPERTY VCD.embedding ARRAY_OF_FLOATS").close();
+    database.command("opencypher", "CREATE VECTOR INDEX vd FOR (n:VCD) ON n.embedding" + OPTIONS).close();
+    assertThat(constraintNames()).containsExactly("constraint_VCD_embedding_type");
+
+    database.command("opencypher", "DROP INDEX vd").close();
+    assertThat(database.getSchema().getType("VCD").existsProperty("embedding")).isTrue();
+    assertThat(constraintNames()).containsExactly("constraint_VCD_embedding_type");
+  }
+
+  @Test
+  void aTypeConstraintWrittenAfterTheIndexKeepsTheDeclarationWhenTheIndexIsDropped() {
+    database.command("opencypher", "CREATE VECTOR INDEX vc FOR (n:VCC) ON n.embedding" + OPTIONS).close();
+    database.command("opencypher", "CREATE CONSTRAINT vcc FOR (n:VCC) REQUIRE n.embedding IS :: VECTOR<FLOAT32>(3)").close();
+    database.command("opencypher", "DROP INDEX vc").close();
+
+    assertThat(constraintNames()).containsExactly("vcc");
+    assertThat(database.getSchema().getType("VCC").existsProperty("embedding")).isTrue();
   }
 
   @Test

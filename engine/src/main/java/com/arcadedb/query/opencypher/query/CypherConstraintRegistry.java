@@ -544,6 +544,29 @@ final class CypherConstraintRegistry {
     }
   }
 
+  /** The custom value CREATE VECTOR INDEX sets on a property it declared (as an array of floats) because the property had no declaration. */
+  static final String VECTOR_INDEX_DECLARATION = "cypherVectorIndexDeclaration";
+
+  /** Whether a CREATE VECTOR INDEX declared the property for itself and nothing but that type has been put on it since. */
+  static boolean isDeclaredByAVectorIndex(final Property property) {
+    return property.getCustomValue(VECTOR_INDEX_DECLARATION) != null && carriesOnlyItsType(property);
+  }
+
+  /**
+   * Gives back the declaration a dropped vector index made for itself, as Neo4j has nothing left of an index it dropped: the property
+   * is undeclared unless a type constraint was recorded over it since, another index is over it, or something other than its type was set
+   * on it. A declaration the user wrote (SQL CREATE PROPERTY, an explicit type constraint) carries no mark and stays.
+   */
+  static void releaseVectorIndexDeclaration(final DocumentType type, final String propertyName) {
+    final Property property = type.getPropertyIfExists(propertyName);
+    if (property == null || !isDeclaredByAVectorIndex(property))
+      return;
+    for (final Entry entry : entries(type))
+      if (entry.declared().contains(propertyName) || (entry.kind() == ConstraintKind.TYPED && entry.properties().contains(propertyName)))
+        return;
+    undeclareIfUnused(type, propertyName);
+  }
+
   static boolean carriesOnlyItsType(final Property property) {
     return !property.isMandatory() && !property.isNotNull() && !property.isReadonly() && !property.isHidden()
         && property.getDefaultValueDefinition() == null && property.getMin() == null && property.getMax() == null

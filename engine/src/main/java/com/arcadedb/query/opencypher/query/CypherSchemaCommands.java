@@ -234,13 +234,14 @@ public final class CypherSchemaCommands {
   }
 
   /**
-   * Whether a property carries nothing but the type its vector index declared for itself: CREATE VECTOR INDEX declares the property as an
-   * array of floats, which is part of the index and not a property type constraint, as in Neo4j, where the index creates none. Listing it
-   * made a tool that clears the schema (drop every constraint, then every index) fail on it, since dropping the declaration would take the
-   * index with it. A type constraint written on purpose ({@code IS :: VECTOR<FLOAT32>(n)}) is recorded and listed as before.
+   * Whether a property carries nothing but the type its vector index declared for itself: CREATE VECTOR INDEX declares an undeclared
+   * property as an array of floats, which is part of the index and not a property type constraint, as in Neo4j, where the index creates
+   * none. Listing it made a tool that clears the schema (drop every constraint, then every index) fail on it, since dropping the
+   * declaration would take the index with it. A declaration written on purpose (SQL CREATE PROPERTY, {@code IS :: VECTOR<FLOAT32>(n)})
+   * carries no mark and is listed as before; DROP INDEX gives the index's own declaration back.
    */
   private static boolean isDeclaredForAVectorIndex(final DocumentType type, final Property property) {
-    if (!CypherConstraintRegistry.carriesOnlyItsType(property))
+    if (!CypherConstraintRegistry.isDeclaredByAVectorIndex(property))
       return false;
     for (final TypeIndex index : type.getAllIndexes(false))
       if (index.getType() == Schema.INDEX_TYPE.LSM_VECTOR && index.getPropertyNames().contains(property.getName()))

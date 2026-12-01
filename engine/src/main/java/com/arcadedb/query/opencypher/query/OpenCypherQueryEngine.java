@@ -2158,6 +2158,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       throw e;
     }
 
+    // the declaration the index made for itself is marked, so that dropping the index gives it back (see releaseVectorIndexDeclarations)
+    for (final String declared : declaredHere)
+      type.getProperty(declared).setCustomValue(CypherConstraintRegistry.VECTOR_INDEX_DECLARATION, created.getName());
+
     // Build the graph of a vector index now, as SQL CREATE INDEX does by default: only for an index this statement built, and
     // not inside the caller's transaction, whose entries are not on the index pages yet (issue #10438)
     if (ddl.getIndexKind() == CypherDDLStatement.IndexKind.VECTOR && builder.isBuilt() && !builder.isBuiltInCallerTransaction())
@@ -2393,6 +2397,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (logical != null) {
       // the indexes the statement built go with the name; one that was there before it stays
       MultiTypeIndexes.drop(schema, logical);
+      releaseVectorIndexDeclarations(schema, logical.labels(), logical.properties());
       stats.incIndexesRemoved();
       return;
     }
@@ -2409,8 +2414,21 @@ public class OpenCypherQueryEngine implements QueryEngine {
     MultiTypeIndexes.requireNotMember(schema, indexName);
     // the bucket index of a type index goes with the type index, never alone (#11303)
     TypeIndex.requireNotABucketIndex(schema, indexName);
+    final Index dropped = schema.getIndexByName(indexName);
+    final String droppedType = dropped instanceof TypeIndex typeIndex ? typeIndex.getTypeName() : null;
+    final List<String> droppedProperties = dropped instanceof TypeIndex typeIndex ? typeIndex.getPropertyNames() : List.of();
     schema.dropIndex(indexName);
+    if (droppedType != null && schema.existsType(droppedType))
+      releaseVectorIndexDeclarations(schema, List.of(droppedType), droppedProperties);
     stats.incIndexesRemoved();
+  }
+
+  /** Gives back the property declarations a dropped vector index made for itself, on every type it covered. */
+  private static void releaseVectorIndexDeclarations(final Schema schema, final List<String> typeNames, final List<String> propertyNames) {
+    for (final String typeName : typeNames)
+      if (schema.existsType(typeName))
+        for (final String propertyName : propertyNames)
+          CypherConstraintRegistry.releaseVectorIndexDeclaration(schema.getType(typeName), propertyName);
   }
 
   /**
