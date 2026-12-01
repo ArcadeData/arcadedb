@@ -138,6 +138,10 @@ class RemoteTypeHierarchyTest {
     assertThat(types.get("Leaf").isSubTypeOf("Base")).isTrue();
     assertThat(types.get("Multi").isSubTypeOf("Mixin")).isTrue();
     assertThat(types.get("Base").isSuperTypeOf("Leaf")).isTrue();
+    // a descendant is found by any case of its name, as LocalDocumentType does
+    assertThat(types.get("Base").isSuperTypeOf("leaf")).isTrue();
+    assertThat(types.get("Base").isSuperTypeOf("LEAF")).isTrue();
+    assertThat(types.get("Leaf").isSuperTypeOf("base")).isFalse();
     assertThat(types.get("Leaf").isSubTypeOf("Other")).isFalse();
     assertThat(types.get("Base").isSubTypeOf("Leaf")).isFalse();
     assertThat(types.get("Leaf").isSuperTypeOf("Base")).isFalse();

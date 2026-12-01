@@ -363,7 +363,14 @@ public class RemoteDocumentType implements DocumentType {
       return false;
     if (name.equalsIgnoreCase(type))
       return true;
-    final DocumentType candidate = remoteDatabase.getSchema().getTypeOrNull(type);
+    DocumentType candidate = remoteDatabase.getSchema().getTypeOrNull(type);
+    if (candidate == null)
+      // The schema map is keyed by the exact name, a type is found here by any case, as LocalDocumentType does
+      for (final DocumentType known : remoteDatabase.getSchema().getTypes())
+        if (known.getName().equalsIgnoreCase(type)) {
+          candidate = known;
+          break;
+        }
     return candidate != null && candidate.isSubTypeOf(name);
   }
 
