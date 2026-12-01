@@ -62,7 +62,11 @@ public class MapUnflatten extends AbstractMapFunction {
     final String delimiterRegex = Pattern.quote(delimiter);
 
     for (final Map.Entry<String, Object> entry : map.entrySet()) {
-      final String[] parts = entry.getKey().split(delimiterRegex);
+      String[] parts = entry.getKey().split(delimiterRegex);
+      // String.split drops the trailing empty strings, so a key made only of delimiters (".", "..") or an empty delimiter match
+      // leaves no path at all: the key is then its own name, instead of an ArrayIndexOutOfBoundsException (HTTP 500)
+      if (parts.length == 0)
+        parts = new String[] { entry.getKey() };
       setNestedValue(result, parts, entry.getValue());
     }
 
