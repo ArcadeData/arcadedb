@@ -154,6 +154,46 @@ class CypherUnionColumnOrderIssue13841Test extends TestHelper {
     assertThat(pair(rows.get(1))).containsExactly(10L, 20L);
   }
 
+  /** A RETURN * answers its columns sorted by name, so a branch of it lines up with an explicit one in either position. */
+  @Test
+  void returnStarBranchesLineUpToo() {
+    List<Result> rows = rows("WITH 1 AS y, 2 AS x RETURN * UNION ALL RETURN 20 AS y, 10 AS x");
+    assertThat(rows).hasSize(2);
+    for (final Result row : rows)
+      assertThat(names(row)).containsExactly("x", "y");
+    assertThat(pair(rows.get(1))).containsExactly(10L, 20L);
+
+    rows = rows("RETURN 1 AS y, 2 AS x UNION ALL WITH 20 AS x, 10 AS y RETURN *");
+    assertThat(rows).hasSize(2);
+    for (final Result row : rows)
+      assertThat(names(row)).containsExactly("y", "x");
+    assertThat(rows.get(1).<Long>getProperty("y")).isEqualTo(10L);
+    assertThat(rows.get(1).<Long>getProperty("x")).isEqualTo(20L);
+  }
+
+  /** A first branch that declares no column (a standalone CALL) leaves the order to its first row, and the later branches line up to it. */
+  @Test
+  void aFirstBranchThatDeclaresNoColumnNamesTheOrderByItsFirstRow() {
+    final List<Result> rows = rows("CALL apoc.meta.stats() YIELD relCount, nodeCount UNION ALL RETURN 20 AS nodeCount, 10 AS relCount");
+    assertThat(rows).hasSize(2);
+    final List<String> first = names(rows.getFirst());
+    assertThat(first).containsExactlyInAnyOrder("nodeCount", "relCount");
+    for (final Result row : rows)
+      assertThat(names(row)).isEqualTo(first);
+    assertThat(rows.get(1).<Long>getProperty("nodeCount")).isEqualTo(20L);
+    assertThat(rows.get(1).<Long>getProperty("relCount")).isEqualTo(10L);
+  }
+
+  /** A UNION of whole nodes has one column per row, so there is no order to keep. */
+  @Test
+  void aUnionOfWholeNodesKeepsTheElementRows() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:P {id: 1}), (:Q {id: 2})"));
+    final List<Result> rows = rows("MATCH (n:P) RETURN n UNION ALL MATCH (m:Q) RETURN m AS n");
+    assertThat(rows).hasSize(2);
+    for (final Result row : rows)
+      assertThat(names(row)).containsExactly("n");
+  }
+
   @Test
   void differentNamesAreStillRefused() {
     assertThatThrownBy(() -> rows("RETURN 1 AS x, 2 AS y UNION RETURN 1 AS x, 3 AS z")).isInstanceOf(CommandParsingException.class)

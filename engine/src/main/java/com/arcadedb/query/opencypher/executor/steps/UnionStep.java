@@ -104,9 +104,15 @@ public class UnionStep extends AbstractExecutionStep {
       private final Set<List<Object>> seenResults = removeDuplicates ? new HashSet<>() : null;
       private final OperationHeapLimit distinctLimit = removeDuplicates ? distinctHeapLimit(context, "UNION") : null;
       private boolean finished = false;
-      // THE COLUMNS OF THE RESULT, IN THE ORDER OF THE FIRST BRANCH: THE ONES ITS RETURN DECLARES, OR THOSE OF THE FIRST ROW WHEN IT
-      // DECLARES NONE IT CAN NAME BEFORE IT RUNS. A ROW OF A BRANCH THAT WRITES THE SAME COLUMNS IN ANOTHER ORDER IS LINED UP TO THEM
+      // The columns of the result, in the order of the first branch: the ones its RETURN declares, or those of the first row when it
+      // declares none it can name before it runs
       private List<String> columns = null;
+      // How the rows of the branch being read reach the order of the columns, decided once per branch from what its RETURN declares
+      // (see LINING_*): the common case, a branch that writes the columns in the same order, then costs nothing per row
+      private int lining = LINING_PER_ROW;
+      private static final int LINING_IN_ORDER = 1;
+      private static final int LINING_PERMUTE  = 2;
+      private static final int LINING_PER_ROW  = 0;
 
       @Override
       public boolean hasNext() {
@@ -153,6 +159,7 @@ public class UnionStep extends AbstractExecutionStep {
             // Execute next query, on this step's context so the branch joins the enclosing statement's clock
             // instead of freezing one of its own (issue #7052).
             final CypherExecutionPlan branch = queryPlans.get(currentQueryIndex);
+            lining = liningOf(branch);
             currentResultSet = branchRunner != null ? branchRunner.apply(branch) : branch.execute(context);
             currentQueryIndex++;
           }
@@ -185,30 +192,49 @@ public class UnionStep extends AbstractExecutionStep {
       }
 
       /**
+       * How the rows of {@code branch} come to the order of the result's columns. The columns are those the first branch declares;
+       * a branch declaring the same ones in the same order needs nothing, one declaring the same ones in another order is permuted
+       * row by row without looking at the row, and any other (a {@code RETURN *} whose scope is only known at run time, on either
+       * side) is looked at row by row.
+       */
+      private int liningOf(final CypherExecutionPlan branch) {
+        final List<String> declared = branch.declaredColumns();
+        // Only the first branch names the columns: when it declares none, the first row seen does
+        if (currentQueryIndex == 0 && declared != null)
+          columns = declared;
+        if (declared == null || columns == null || declared.size() != columns.size())
+          return LINING_PER_ROW;
+        if (declared.equals(columns))
+          return LINING_IN_ORDER;
+        return new HashSet<>(declared).containsAll(columns) ? LINING_PERMUTE : LINING_PER_ROW;
+      }
+
+      /**
        * The row with its columns in the order of the result: UNION matches the columns of its branches by name, and the first branch
        * names them ({@code RETURN 1 AS x, 2 AS y UNION ALL RETURN 20 AS y, 10 AS x} answers {@code (x, y)} twice), so whatever reads
-       * a row by position or in property order sees one order. A row already in it is answered as it is. A graph element, and a row
-       * that names other columns (a {@code RETURN *} whose scope is only known at run time), keep their own.
+       * a row by position or in property order sees one order. A graph element (a lone column: it has no order to keep) and a row
+       * that names other columns keep their own.
        */
       private Result inColumnOrder(final Result result) {
+        if (lining == LINING_IN_ORDER || result.isElement())
+          return result;
+        if (lining == LINING_PERMUTE)
+          return permuted(result);
+
         final Set<String> names = result.getPropertyNames();
-        if (columns == null) {
-          final List<String> declared = queryPlans.getFirst().declaredColumns();
-          columns = declared != null ? declared : new ArrayList<>(names);
-        }
-        if (result.isElement() || names.size() != columns.size() || !names.containsAll(columns))
+        if (columns == null)
+          columns = new ArrayList<>(names);
+        if (names.size() != columns.size() || !names.containsAll(columns))
           return result;
 
         int position = 0;
-        boolean inOrder = true;
         for (final String name : names)
-          if (!name.equals(columns.get(position++))) {
-            inOrder = false;
-            break;
-          }
-        if (inOrder)
-          return result;
+          if (!name.equals(columns.get(position++)))
+            return permuted(result);
+        return result;
+      }
 
+      private Result permuted(final Result result) {
         final ResultInternal lined = new ResultInternal();
         for (final String column : columns)
           lined.setProperty(column, result.getProperty(column));
