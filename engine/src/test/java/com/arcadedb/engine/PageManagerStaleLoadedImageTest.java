@@ -22,14 +22,18 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.ConcurrentModificationException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -38,6 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A reader that read an image of a page from the file, and is overtaken by a commit of a newer version that is flushed and evicted from the
@@ -358,6 +363,131 @@ class PageManagerStaleLoadedImageTest extends TestHelper {
     } finally {
       executor.shutdownNow();
     }
+  }
+
+  /**
+   * A reader refused on every attempt waits for its stripe to go quiet and then answers, and caches, the image it reads after a quiet
+   * look.
+   */
+  @Test
+  void aReaderRefusedOnEveryAttemptWaitsForTheStripeToGoQuiet() throws Exception {
+    final RID rid = createRecord();
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final PageId pageId = pageIdOf(rid);
+    final int pageSize = pageSizeOf(rid);
+    assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(database)).isTrue();
+    final int committedVersion = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+    pageManager.removePageFromCache(pageId);
+
+    final ExecutorService executor = Executors.newSingleThreadExecutor();
+    final int stripe = pageManager.beginVersionPublication(pageId);
+    boolean ended = false;
+    try {
+      final CountDownLatch attempts = new CountDownLatch(PageManager.LOAD_ATTEMPTS);
+      final Thread[] readerThread = new Thread[1];
+      PageManager.TEST_LOADED_IMAGE_HOOK = id -> {
+        if (Thread.currentThread() == readerThread[0] && id.equals(pageId))
+          attempts.countDown();
+      };
+      final Future<Integer> reader = executor.submit(() -> {
+        readerThread[0] = Thread.currentThread();
+        return pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+      });
+      assertThat(attempts.await(WAIT_S, TimeUnit.SECONDS)).as("every attempt was refused").isTrue();
+      assertThat(pageManager.readCache.get(pageId)).as("no refused image was cached").isNull();
+      assertThat(reader.isDone()).as("the reader waits for the stripe").isFalse();
+
+      pageManager.endVersionPublication(stripe);
+      ended = true;
+      assertThat(reader.get(WAIT_S, TimeUnit.SECONDS)).isEqualTo(committedVersion);
+      assertThat(pageManager.readCache.get(pageId)).as("the image read after the quiet look is cached").isNotNull();
+    } finally {
+      if (!ended)
+        pageManager.endVersionPublication(stripe);
+      executor.shutdownNow();
+    }
+  }
+
+  /** An interrupted reader waiting for its stripe fails with a retryable conflict, never with an image that may be superseded. */
+  @Test
+  void anInterruptedReaderWaitingForTheStripeFailsAsARetryableConflict() throws Exception {
+    final RID rid = createRecord();
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final PageId pageId = pageIdOf(rid);
+    final int pageSize = pageSizeOf(rid);
+    assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(database)).isTrue();
+    pageManager.removePageFromCache(pageId);
+
+    final ExecutorService executor = Executors.newSingleThreadExecutor();
+    final int stripe = pageManager.beginVersionPublication(pageId);
+    try {
+      final CountDownLatch attempts = new CountDownLatch(PageManager.LOAD_ATTEMPTS);
+      final Thread[] readerThread = new Thread[1];
+      PageManager.TEST_LOADED_IMAGE_HOOK = id -> {
+        if (Thread.currentThread() == readerThread[0] && id.equals(pageId))
+          attempts.countDown();
+      };
+      final Future<Integer> reader = executor.submit(() -> {
+        readerThread[0] = Thread.currentThread();
+        return pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+      });
+      assertThat(attempts.await(WAIT_S, TimeUnit.SECONDS)).as("every attempt was refused").isTrue();
+      readerThread[0].interrupt();
+
+      assertThatThrownBy(() -> reader.get(WAIT_S, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+          .hasCauseInstanceOf(ConcurrentModificationException.class);
+      assertThat(pageManager.readCache.get(pageId)).as("no refused image was cached").isNull();
+    } finally {
+      pageManager.endVersionPublication(stripe);
+      executor.shutdownNow();
+    }
+  }
+
+  /** {@link PageManager#overwritePage} is a publication too: a reader holding the older file image must not cache it over it. */
+  @Test
+  void anImageReadBeforeAnOverwriteIsNotCachedOverTheOverwrittenVersion() throws Exception {
+    final RID rid = createRecord();
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final PageId pageId = pageIdOf(rid);
+    final int pageSize = pageSizeOf(rid);
+    assertThat(pageManager.waitAllPagesOfDatabaseAreFlushed(database)).isTrue();
+    final ImmutablePage current = pageManager.getImmutablePage(pageId, pageSize, false, false);
+    final int versionBefore = (int) current.getVersion();
+    final byte[] image = Arrays.copyOf(current.getContent().array(), pageSize);
+    // the page header carries the version the file read answers
+    new Binary(image).putInt(BasePage.PAGE_VERSION_OFFSET, versionBefore + 1);
+    final MutablePage newer = new MutablePage(pageId, pageSize, image, versionBefore + 1, current.getContentSize());
+    pageManager.removePageFromCache(pageId);
+
+    final Thread reader = Thread.currentThread();
+    final AtomicBoolean fired = new AtomicBoolean();
+    PageManager.TEST_LOADED_IMAGE_HOOK = id -> {
+      if (Thread.currentThread() != reader || !id.equals(pageId) || !fired.compareAndSet(false, true))
+        return;
+      // the reader holds the file image: the page is overwritten on another thread, and the cache evicts it
+      final Thread writer = new Thread(() -> {
+        try {
+          pageManager.overwritePage(newer);
+        } catch (final IOException e) {
+          throw new UncheckedIOException(e);
+        }
+      });
+      writer.start();
+      try {
+        writer.join(TimeUnit.SECONDS.toMillis(WAIT_S));
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(e);
+      }
+      assertThat(writer.isAlive()).as("the overwrite ended").isFalse();
+      pageManager.removePageFromCache(pageId);
+    };
+
+    final int firstVersion = pageManager.getMostRecentVersionOfPage(pageId, pageSize);
+    assertThat(fired.get()).isTrue();
+    PageManager.TEST_LOADED_IMAGE_HOOK = null;
+    assertThat(firstVersion).as("the reader must not answer with the older image it held").isEqualTo(versionBefore + 1);
+    assertThat(pageManager.getMostRecentVersionOfPage(pageId, pageSize)).isEqualTo(versionBefore + 1);
   }
 
   private RID createRecord() {

@@ -196,10 +196,12 @@ public class PageManager extends LockContext {
   // committed version.
   private static final int PUBLICATION_STRIPES = 4096;
   static final         int LOAD_ATTEMPTS       = 4;
-  // loadAfterQuietLook: how long a reader waits for a quiet look at its stripe before it logs it, the yields before it parks, and each park
-  private static final long QUIET_STRIPE_WARN_NANOS = 1_000_000_000L;
-  private static final int  QUIET_STRIPE_SPINS      = 16;
-  private static final long QUIET_STRIPE_PARK_NANOS = 50_000L;
+  // loadAfterQuietLook: how long a reader waits for a quiet look at its stripe before it logs it and before it gives up, the yields
+  // before it parks, and each park
+  private static final long QUIET_STRIPE_WARN_NANOS    = 1_000_000_000L;
+  private static final long QUIET_STRIPE_GIVE_UP_NANOS = 10_000_000_000L;
+  private static final int  QUIET_STRIPE_SPINS         = 16;
+  private static final long QUIET_STRIPE_PARK_NANOS    = 50_000L;
 
   private final AtomicIntegerArray publicationsStarted  = new AtomicIntegerArray(PUBLICATION_STRIPES);
   private final AtomicIntegerArray publicationsFinished = new AtomicIntegerArray(PUBLICATION_STRIPES);
@@ -3141,15 +3143,19 @@ public class PageManager extends LockContext {
    * The last resort of {@link #loadPage}: waits for a look at the stripe with no publication in flight, then reads the image, and serves it
    * (cached) only if the stripe stayed quiet until the put; otherwise it looks again. The image is then the newest committed one.
    * <p>
-   * The wait cannot fail the read and cannot deadlock: every publication is closed in a finally, and none loads a page or takes, inside
-   * its bracket, a lock a loading thread may hold. A commit publishes under the page-manager lock, which a commit's own version probe
-   * holds too, but takes it before its bracket opens; the replay's materialize waits inside its bracket for the flush thread, which
-   * takes neither. A bracket is short: the cache puts and the enqueue of an asynchronous commit, one page's write and cache put for a
-   * synchronous commit or a replay. A wait past QUIET_STRIPE_WARN_NANOS is logged, because it means a bracket is held far longer.
+   * The wait cannot deadlock: every publication is closed in a finally, and none loads a page or takes, inside its bracket, a lock a
+   * loading thread may hold. A commit publishes under the page-manager lock, which a commit's own version probe holds too, but takes it
+   * before its bracket opens. The cache puts inside a bracket may run an eviction pass, which takes only this object's monitor and loads
+   * nothing. The replay's materialize waits inside its bracket for the flush thread, which takes neither. A bracket is short: the cache
+   * puts and the enqueue of an asynchronous commit, one page's write and cache put for a synchronous commit or a replay, the in-flight
+   * batch and one page write for a materialize. A wait past QUIET_STRIPE_WARN_NANOS is logged; past QUIET_STRIPE_GIVE_UP_NANOS, or on an
+   * interrupt, the read fails with a retryable {@link ConcurrentModificationException}, never with an image that may be superseded.
    */
   private CachedPage loadAfterQuietLook(final PageId pageId, final int size, final boolean createIfNotExists, final int stripe)
       throws IOException {
-    final long warnAt = System.nanoTime() + QUIET_STRIPE_WARN_NANOS;
+    final long start = System.nanoTime();
+    final long warnAt = start + QUIET_STRIPE_WARN_NANOS;
+    final long giveUpAt = start + QUIET_STRIPE_GIVE_UP_NANOS;
     boolean warned = false;
     for (int spins = 0; ; spins++) {
       final int finishedBefore = publicationsFinished.get(stripe);
@@ -3163,7 +3169,15 @@ public class PageManager extends LockContext {
         } else if (putLoadedPageInReadCache(page, stripe, finishedBefore))
           return page;
       }
-      if (!warned && System.nanoTime() - warnAt > 0) {
+      final long now = System.nanoTime();
+      if (now - giveUpAt > 0 || Thread.currentThread().isInterrupted())
+        // The image read meanwhile is not served: it may be the superseded one, and the version check of a commit would pass on it.
+        // The read fails as a retryable conflict instead, the interrupt flag kept
+        throw new ConcurrentModificationException(
+            "Page " + pageId + " could not be read at a moment with no publication in flight on it" + (Thread.currentThread().isInterrupted() ?
+                " (interrupted)" :
+                " within " + QUIET_STRIPE_GIVE_UP_NANOS / 1_000_000 + "ms") + ", retry");
+      if (!warned && now - warnAt > 0) {
         warned = true;
         LogManager.instance().log(this, Level.WARNING,
             "Load of page %s waited more than %dms for the publications in flight on its stripe to end (threadId=%d)", null, pageId,
