@@ -121,6 +121,16 @@ class RemoteGrpcServerTlsIT extends BaseGrpcClientServerTest {
   }
 
   @Test
+  void createAndDropReportAFailedHandshakeAsATlsError() {
+    final RemoteGrpcServer server = connect("localhost", GrpcClientTls.builder().trustCertificate(strangerMaterial.cert).build());
+    assertThatThrownBy(() -> server.createDatabase("tlsNeverCreated")).isInstanceOf(SecurityException.class)
+        .hasMessageContaining("TLS handshake");
+    assertThatThrownBy(() -> server.dropDatabase(getDatabaseName())).isInstanceOf(SecurityException.class)
+        .hasMessageContaining("TLS handshake");
+    assertThat(getServer(0).getDatabaseNames()).contains(getDatabaseName()).doesNotContain("tlsNeverCreated");
+  }
+
+  @Test
   void theCertificateOfAnotherServerIsRejected() {
     final RemoteGrpcServer server = connect("localhost", GrpcClientTls.builder().trustCertificate(strangerMaterial.cert).build());
     assertThatThrownBy(server::listDatabases).isInstanceOf(SecurityException.class)

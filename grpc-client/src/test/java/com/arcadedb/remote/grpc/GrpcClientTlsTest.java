@@ -54,6 +54,47 @@ class GrpcClientTlsTest {
   }
 
   @Test
+  void aRefusedClientCertificateLeavesNoHalfPairBehind(@TempDir final Path dir) throws Exception {
+    final Path cert = Files.writeString(dir.resolve("c.pem"), "x");
+    final GrpcClientTls.Builder builder = GrpcClientTls.builder();
+    assertThatThrownBy(() -> builder.clientCertificate(cert, dir.resolve("absent-private.pem"))).isInstanceOf(
+        IllegalArgumentException.class);
+
+    final GrpcClientTls tls = builder.build();
+    assertThat(tls.getClientCertificate()).isNull();
+    assertThat(tls.getClientPrivateKey()).isNull();
+  }
+
+  @Test
+  void aRefusedReplacementKeepsTheValidPair(@TempDir final Path dir) throws Exception {
+    final Path cert = Files.writeString(dir.resolve("c.pem"), "x");
+    final Path privateKey = Files.writeString(dir.resolve("p.pem"), "x");
+    final Path otherCert = Files.writeString(dir.resolve("c2.pem"), "x");
+    final GrpcClientTls.Builder builder = GrpcClientTls.builder().clientCertificate(cert, privateKey);
+    assertThatThrownBy(() -> builder.clientCertificate(otherCert, dir.resolve("absent.pem"))).isInstanceOf(
+        IllegalArgumentException.class);
+
+    final GrpcClientTls tls = builder.build();
+    assertThat(tls.getClientCertificate()).isEqualTo(cert);
+    assertThat(tls.getClientPrivateKey()).isEqualTo(privateKey);
+  }
+
+  @Test
+  void anUnreadableTrustCertificateFailsTheStartAndCanBeRetried(@TempDir final Path dir) throws Exception {
+    final Path garbage = Files.writeString(dir.resolve("garbage.pem"), "not a certificate");
+    final RemoteGrpcServer server = new RemoteGrpcServer("192.0.2.1", 50051, "root", "secret",
+        GrpcClientTls.builder().trustCertificate(garbage).build(), List.of(), 30_000);
+    try {
+      assertThatThrownBy(server::start).isInstanceOf(IllegalStateException.class).hasMessageContaining("TLS context")
+          .hasMessageContaining("192.0.2.1");
+      // No half-built channel is left behind: a second start fails the same way instead of returning early
+      assertThatThrownBy(server::start).isInstanceOf(IllegalStateException.class).hasMessageContaining("TLS context");
+    } finally {
+      server.close();
+    }
+  }
+
+  @Test
   void aBlankAuthorityIsRefused() {
     assertThatThrownBy(() -> GrpcClientTls.builder().authority(" ").build()).isInstanceOf(IllegalArgumentException.class);
   }

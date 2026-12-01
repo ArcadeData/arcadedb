@@ -98,8 +98,11 @@ public final class GrpcClientTls {
      * @param privateKey       PEM file of its PKCS#8 private key
      */
     public Builder clientCertificate(final Path certificateChain, final Path privateKey) {
-      this.clientCertificate = requireReadable(certificateChain, "client certificate");
-      this.clientPrivateKey = requireReadable(privateKey, "client private key");
+      // Both checked before either is kept: a refused pair leaves the builder as it was, never half-assigned
+      final Path chain = requireReadable(certificateChain, "client certificate");
+      final Path key = requireReadable(privateKey, "client private key");
+      this.clientCertificate = chain;
+      this.clientPrivateKey = key;
       return this;
     }
 

@@ -312,6 +312,14 @@ final class GrpcClientErrorMapper {
   }
 
   /**
+   * Whether {@code e} is an {@code UNAVAILABLE} raised by a failed TLS handshake, which {@link #toException} reports as a
+   * {@link SecurityException}.
+   */
+  static boolean isTlsHandshakeFailure(final Throwable e) {
+    return Status.fromThrowable(e).getCode() == Status.Code.UNAVAILABLE && handshakeFailure(e) != null;
+  }
+
+  /**
    * @return the {@link SSLHandshakeException} in the cause chain of {@code e}, or null. Depth-bounded like
    * {@link #provablyNeverSent}.
    */
