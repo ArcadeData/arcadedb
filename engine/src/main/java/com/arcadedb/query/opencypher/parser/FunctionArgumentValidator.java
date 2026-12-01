@@ -106,17 +106,21 @@ final class FunctionArgumentValidator {
     // statement uses a name of its own and is not checked against the kind the outer one has. A name leaves the set once a clause
     // of the body declares it itself.
     private final Set<String> unreliable;
+    // Whether the statement walked is the UNION of an EXISTS/COUNT/COLLECT body: its branches are bodies of the same clause, so they
+    // see what the body sees, where the branch of a CALL body sees only what it imports
+    private final boolean     unionOfSubqueryExpression;
 
     private FunctionArgumentChecks(final Map<String, VarType> scope) {
-      this(scope, Set.of(), Set.of(), Set.of());
+      this(scope, Set.of(), Set.of(), Set.of(), false);
     }
 
     private FunctionArgumentChecks(final Map<String, VarType> scope, final Set<PathPattern> declaringPatterns,
-        final Set<String> inherited, final Set<String> unreliable) {
+        final Set<String> inherited, final Set<String> unreliable, final boolean unionOfSubqueryExpression) {
       this.scope = scope;
       this.declaringPatterns = declaringPatterns;
       this.inherited = inherited;
       this.unreliable = unreliable;
+      this.unionOfSubqueryExpression = unionOfSubqueryExpression;
     }
 
     @Override
@@ -131,7 +135,7 @@ final class FunctionArgumentValidator {
       for (final String variable : variables)
         if (variable != null)
           shadowed.remove(variable);
-      return new FunctionArgumentChecks(shadowed, declaringPatterns, inherited, unreliable);
+      return new FunctionArgumentChecks(shadowed, declaringPatterns, inherited, unreliable, false);
     }
 
     /**
@@ -145,7 +149,7 @@ final class FunctionArgumentValidator {
         return this;
       final Map<String, VarType> single = new HashMap<>(scope);
       single.put(variable, VarType.RELATIONSHIP);
-      return new FunctionArgumentChecks(single, declaringPatterns, inherited, unreliable);
+      return new FunctionArgumentChecks(single, declaringPatterns, inherited, unreliable, false);
     }
 
     @Override
@@ -213,16 +217,41 @@ final class FunctionArgumentValidator {
     private void checkInheritedPatterns(final MatchClause match) {
       if (!match.hasPathPatterns())
         return;
-      for (final PathPattern path : match.getPathPatterns()) {
-        final String pathVariable = path.getPathVariable();
-        if (pathVariable != null && inherited.contains(pathVariable))
-          throw new CommandParsingException("VariableAlreadyBound: Variable '" + pathVariable + "' already declared in outer scope");
-        for (final NodePattern node : path.getNodes())
-          checkInheritedUse(node.getVariable(), VarType.NODE);
-        for (final RelationshipPattern rel : path.getRelationships())
-          if (!(rel instanceof QuantifiedPathPattern))
-            checkInheritedUse(rel.getVariable(), relationshipKind(rel));
-      }
+      for (final PathPattern path : match.getPathPatterns())
+        checkInheritedPattern(path);
+    }
+
+    private void checkInheritedPattern(final PathPattern path) {
+      final String pathVariable = path.getPathVariable();
+      if (pathVariable != null && inherited.contains(pathVariable))
+        throw alreadyDeclaredOutside(pathVariable);
+      for (final NodePattern node : path.getNodes())
+        checkInheritedUse(node.getVariable(), VarType.NODE);
+      for (final RelationshipPattern rel : path.getRelationships())
+        if (rel instanceof QuantifiedPathPattern group)
+          checkInheritedGroup(group.getInnerPattern());
+        else
+          checkInheritedUse(rel.getVariable(), relationshipKind(rel));
+    }
+
+    /** A variable written inside a quantified group is a group variable (a list), so it may not be a name the outside already has. */
+    private void checkInheritedGroup(final PathPattern inner) {
+      if (inner == null)
+        return;
+      if (inner.getPathVariable() != null && inherited.contains(inner.getPathVariable()))
+        throw alreadyDeclaredOutside(inner.getPathVariable());
+      for (final NodePattern node : inner.getNodes())
+        if (node.getVariable() != null && inherited.contains(node.getVariable()))
+          throw alreadyDeclaredOutside(node.getVariable());
+      for (final RelationshipPattern rel : inner.getRelationships())
+        if (rel instanceof QuantifiedPathPattern group)
+          checkInheritedGroup(group.getInnerPattern());
+        else if (rel.getVariable() != null && inherited.contains(rel.getVariable()))
+          throw alreadyDeclaredOutside(rel.getVariable());
+    }
+
+    private static CommandParsingException alreadyDeclaredOutside(final String name) {
+      return new CommandParsingException("VariableAlreadyBound: Variable '" + name + "' already declared in outer scope");
     }
 
     private void checkInheritedUse(final String name, final VarType used) {
@@ -245,10 +274,13 @@ final class FunctionArgumentValidator {
      */
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
-      // A CALL body or a UNION branch is handed the whole scope as it stands, and sees only part of it
+      // A branch of the UNION in an EXISTS/COUNT/COLLECT body sees what the body sees
+      if (unionOfSubqueryExpression)
+        return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), inherited, unreliable, false);
+      // A CALL body is handed the whole scope as it stands, and sees only part of it
       final Set<String> outside = new HashSet<>(unreliable);
       outside.addAll(scope.keySet());
-      return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), Set.of(), outside);
+      return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), Set.of(), outside, false);
     }
 
     /**
@@ -259,7 +291,7 @@ final class FunctionArgumentValidator {
     public CypherExpressionWalker.Visitor forSubqueryExpression(final CypherStatement nested) {
       final Set<String> visible = new HashSet<>(scope.keySet());
       visible.removeAll(unreliable);
-      return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), visible, unreliable);
+      return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), visible, unreliable, nested instanceof UnionStatement);
     }
 
     @Override
@@ -275,15 +307,18 @@ final class FunctionArgumentValidator {
       // CypherSemanticValidator#validate, seeing every clause of their scope, not just the one this call was handed).
       // This walk only needs the resulting kinds, not to re-decide a question those phases already settle.
       final Map<String, VarType> advanced = new HashMap<>(scope);
-      CypherSemanticValidator.applyClauseToVarTypes(entry, advanced, new HashSet<>());
-      // A name this clause declares (or declares again as another kind) is the body's own from here on
+      final Set<String> declared = new HashSet<>();
+      CypherSemanticValidator.applyClauseToVarTypes(entry, advanced, declared);
+      // A name this clause declares (a MATCH of the body, or a WITH importing it) is the body's own from here on, whatever kind it
+      // has: the outer statement's one of the same name is not what a later pattern of the body reads
       Set<String> stillOutside = unreliable;
       if (!unreliable.isEmpty()) {
         stillOutside = new HashSet<>(unreliable);
         stillOutside.retainAll(advanced.keySet());
+        stillOutside.removeAll(declared);
         stillOutside.removeIf(name -> advanced.get(name) != scope.get(name));
       }
-      return new FunctionArgumentChecks(advanced, declaredPatterns(entry), match ? inherited : Set.of(), stillOutside);
+      return new FunctionArgumentChecks(advanced, declaredPatterns(entry), match ? inherited : Set.of(), stillOutside, false);
     }
   }
 

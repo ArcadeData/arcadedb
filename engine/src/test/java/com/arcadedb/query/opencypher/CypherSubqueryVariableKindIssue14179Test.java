@@ -100,6 +100,35 @@ class CypherSubqueryVariableKindIssue14179Test extends TestHelper {
     assertShadowing("MATCH (a:P) WHERE COUNT { MATCH a = (x)-[:R]->() } > 0 RETURN count(*) AS c");
   }
 
+  /** A variable written in a quantified group is a group variable: it may not be a name the outside already has, whatever its kind. */
+  @Test
+  void aQuantifiedGroupOfABodyMayNotReuseAnOuterName() {
+    assertShadowing(REL + "WHERE EXISTS { MATCH ((x)-[:R]->(c)){1,2} } RETURN count(*) AS c");
+    assertShadowing(NODE + "WHERE EXISTS { MATCH ((x)-[:R]->(c)){1,2} } RETURN count(*) AS c");
+    assertShadowing(NODE + "WHERE EXISTS { MATCH ((c)-[:R]->(x)){1,2} } RETURN count(*) AS c");
+    assertShadowing(REL + "WHERE EXISTS { MATCH (c) ((d)-[x:R]->(e)){1,2} } RETURN count(*) AS c");
+    assertValid(NODE + "WHERE EXISTS { MATCH (x) ((c)-[:R]->(d)){1,2} } RETURN count(*) AS c");
+    assertValid(NODE + "WHERE EXISTS { MATCH ((c)-[y:R]->(d)){1,2} } RETURN count(*) AS c");
+  }
+
+  /** The branches of a UNION inside the body see what the body sees. */
+  @Test
+  void theBranchesOfAUnionInASubqueryBodyAreCheckedToo() {
+    assertConflict(NODE + "WHERE EXISTS { MATCH (x)-[:R]->() RETURN 1 AS v UNION MATCH ()-[x:R]->() RETURN 1 AS v } RETURN count(*) AS c");
+    assertConflict(NODE + "WHERE EXISTS { MATCH ()-[x:R]->() RETURN 1 AS v UNION MATCH (x)-[:R]->() RETURN 1 AS v } RETURN count(*) AS c");
+    assertValid(NODE + "WHERE EXISTS { MATCH (x)-[:R]->() RETURN 1 AS v UNION MATCH (x) RETURN 1 AS v } RETURN count(*) AS c");
+    // the branches of a CALL body still see only what it imports
+    assertValid(NODE + "CALL { MATCH ()-[x:R]->() RETURN count(*) AS m UNION MATCH ()-[x:R]->() RETURN count(*) AS m } RETURN count(*) AS c");
+  }
+
+  /** A name the body's own MATCH declares is the body's own, also when the outer statement has it as the same kind. */
+  @Test
+  void aNameACallBodyDeclaresItselfIsCheckedAgain() {
+    assertConflict(NODE + "CALL { MATCH (x:P) RETURN [()-[x:R]->() | 1] AS m } RETURN count(*) AS c");
+    assertConflict(NODE + "CALL { MATCH (x:P) WHERE size([()-[x:R]->() | 1]) > 0 RETURN count(*) AS m } RETURN count(*) AS c");
+    assertConflict(NODE + "CALL { WITH x MATCH ()-[x:R]->() RETURN count(*) AS m } RETURN count(*) AS c");
+  }
+
   @Test
   void theSameKindAndTheNamesABodyDeclaresForItselfStayValid() {
     assertValid(NODE + "WHERE EXISTS { MATCH (x)-[:R]->() } RETURN count(*) AS c");
