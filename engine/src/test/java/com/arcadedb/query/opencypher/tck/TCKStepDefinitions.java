@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.tck;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import io.cucumber.datatable.DataTable;
@@ -63,6 +64,7 @@ public class TCKStepDefinitions {
   private Exception queryException;
   private TCKSideEffectChecker sideEffectChecker;
   private String scenarioName;
+  private final List<String> registeredProcedures = new ArrayList<>();
 
   @Before
   public void setUp(final Scenario scenario) {
@@ -81,6 +83,9 @@ public class TCKStepDefinitions {
 
   @After
   public void tearDown() {
+    for (final String procedure : registeredProcedures)
+      CypherProcedureRegistry.unregister(procedure);
+    registeredProcedures.clear();
     if (database != null) {
       try {
         database.drop();
@@ -171,10 +176,11 @@ public class TCKStepDefinitions {
     }
   }
 
-  @Given("^there exists a procedure .+$")
-  public void thereExistsAProcedure(final DataTable dataTable) {
-    // TCK procedure support - ArcadeDB does not support custom procedures
-    assumeTrue(false, "Custom procedures not supported");
+  @Given("^there exists a procedure (.+)$")
+  public void thereExistsAProcedure(final String signature, final DataTable dataTable) {
+    final TCKProcedure procedure = new TCKProcedure(signature, dataTable.asLists());
+    CypherProcedureRegistry.registerOrReplace(procedure);
+    registeredProcedures.add(procedure.getName());
   }
 
   // ---- When steps ----
