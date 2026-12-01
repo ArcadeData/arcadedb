@@ -503,9 +503,18 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   public boolean compact() throws IOException, InterruptedException {
     checkIsValid();
     boolean result = false;
-    for (final IndexInternal index : indexesOnBuckets)
-      if (index.compact())
-        result = true;
+    final List<IndexInternal> subIndexes = List.copyOf(indexesOnBuckets);
+    int next = 0;
+    try {
+      while (next < subIndexes.size())
+        if (subIndexes.get(next++).compact())
+          result = true;
+    } finally {
+      // A sub-index whose compaction fails gives its own reservation back. The ones after it were reserved by
+      // scheduleCompaction() and are never reached: hand them back too, or each stays COMPACTION_SCHEDULED for good and
+      // refuses every later compaction, rebuild and drop
+      releaseCompactionReservations(subIndexes.subList(next, subIndexes.size()));
+    }
     return result;
   }
 
@@ -521,11 +530,29 @@ public class TypeIndex implements RangeIndex, IndexInternal {
   @Override
   public boolean scheduleCompaction() {
     checkIsValid();
-    for (final IndexInternal index : indexesOnBuckets)
-      if (!index.scheduleCompaction())
+    final List<IndexInternal> reserved = new ArrayList<>(indexesOnBuckets.size());
+    for (final IndexInternal index : indexesOnBuckets) {
+      if (!index.scheduleCompaction()) {
+        // One sub-index is busy (a rebuild, or a compaction of its own): the compaction of this type index does not run, so
+        // nothing is going to release the sub-indexes reserved before it. Left COMPACTION_SCHEDULED they would never
+        // compact again (scheduleCompaction() only moves AVAILABLE to COMPACTION_SCHEDULED) and every DROP INDEX and
+        // REBUILD INDEX of them would be refused with a NeedRetryException until the database is reopened
+        releaseCompactionReservations(reserved);
         return false;
+      }
+      reserved.add(index);
+    }
 
     return true;
+  }
+
+  /**
+   * Gives back the COMPACTION_SCHEDULED reservation of sub-indexes whose compaction is not going to run. A sub-index that
+   * already moved on (compaction in progress, finished, or unavailable) is left as it is.
+   */
+  private static void releaseCompactionReservations(final List<IndexInternal> subIndexes) {
+    for (final IndexInternal index : subIndexes)
+      index.setStatus(new INDEX_STATUS[] { INDEX_STATUS.COMPACTION_SCHEDULED }, INDEX_STATUS.AVAILABLE);
   }
 
   @Override
