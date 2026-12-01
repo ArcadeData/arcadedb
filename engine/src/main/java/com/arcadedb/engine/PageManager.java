@@ -3081,7 +3081,7 @@ public class PageManager extends LockContext {
   private CachedPage loadAfterQuietLook(final PageId pageId, final int size, final boolean createIfNotExists, final int stripe,
       final CachedPage fallback) throws IOException {
     final long deadline = System.nanoTime() + QUIET_STRIPE_WAIT_NANOS;
-    while (true) {
+    for (int spins = 0; ; spins++) {
       final int finishedBefore = publicationsFinished.get(stripe);
       if (publicationsStarted.get(stripe) == finishedBefore) {
         final CachedPage page = readPageImage(pageId, size, createIfNotExists, true);
@@ -3091,7 +3091,12 @@ public class PageManager extends LockContext {
       }
       if (System.nanoTime() - deadline > 0)
         return fallback;
-      Thread.yield();
+      // a few yields cover the common publication (a cache put and an enqueue), then back off so a stripe kept busy by a hot writer
+      // does not burn a core per waiting reader
+      if (spins < QUIET_STRIPE_SPINS)
+        Thread.yield();
+      else
+        LockSupport.parkNanos(QUIET_STRIPE_PARK_NANOS);
     }
   }
 
@@ -3297,6 +3302,8 @@ public class PageManager extends LockContext {
   private static final int PUBLICATION_STRIPES = 4096;
   private static final int LOAD_ATTEMPTS       = 4;
   private static final long QUIET_STRIPE_WAIT_NANOS = 1_000_000_000L;
+  private static final int  QUIET_STRIPE_SPINS      = 16;
+  private static final long QUIET_STRIPE_PARK_NANOS = 50_000L;
 
   private final AtomicIntegerArray publicationsStarted  = new AtomicIntegerArray(PUBLICATION_STRIPES);
   private final AtomicIntegerArray publicationsFinished = new AtomicIntegerArray(PUBLICATION_STRIPES);
