@@ -149,4 +149,17 @@ class HttpSessionLazyExpiryTest {
     release.countDown();
     worker.join(5_000);
   }
+
+  @Test
+  void aSessionRefreshedAfterTheCallerSawItIdleIsNotRolledBack() throws Exception {
+    final ServerSecurityUser owner = user("owner");
+    final TransactionContext[] tx = new TransactionContext[1];
+    final HttpSession session = newSession(owner, tx);
+
+    // What a request that used the session between the caller's expiry test and its lock leaves: the clock is fresh again
+    assertThat(session.cancelIfIdle()).isEqualTo(HttpSession.IdleCancelOutcome.NOT_EXPIRED);
+    assertThat(tx[0].isActive()).as("the refreshed session keeps its transaction").isTrue();
+    assertThat(sessionManager.getActiveSessions()).isEqualTo(1);
+    assertThat(sessionManager.getSessionById(owner, session.id)).isSameAs(session);
+  }
 }

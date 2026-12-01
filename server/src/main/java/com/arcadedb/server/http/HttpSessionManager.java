@@ -110,7 +110,7 @@ public class HttpSessionManager {
 
     int expired = 0;
     for (final HttpSession session : sessions.values()) {
-      if (session.elapsedFromLastUpdate() > transactionTimeoutInMs) {
+      if (isIdleBeyondTimeout(session)) {
         // ONLY END THE SESSION IF IT'S ACTUALLY IDLE (NO COMMAND CURRENTLY EXECUTING ON IT): cancelIfIdle() ROLLS IT BACK AND
         // UNREGISTERS IT UNDER THE SESSION LOCK. A BUSY SESSION IS LEFT ALONE FOR THIS SWEEP AND RE-EVALUATED ON THE NEXT TICK, ONE ANOTHER
         // REQUEST ENDED MEANWHILE (COMMIT, ROLLBACK, TERMINATE) IS THAT REQUEST'S BUSINESS
@@ -146,9 +146,17 @@ public class HttpSessionManager {
     // 'computed from the latest command' was not honoured. The session is ended here the way the sweep ends it - rolled back and
     // unregistered under its own lock, left alone while a command runs on it - and the request is answered as one naming a session
     // that no longer resolves. After the ownership check, so a request of another principal cannot end the session.
-    if (session.elapsedFromLastUpdate() > transactionTimeoutInMs && session.cancelIfIdle() != HttpSession.IdleCancelOutcome.BUSY)
-      return null;
+    // A session that cancelIfIdle() finds refreshed meanwhile (NOT_EXPIRED) or busy is the caller's to use
+    if (isIdleBeyondTimeout(session)) {
+      final HttpSession.IdleCancelOutcome outcome = session.cancelIfIdle();
+      if (outcome != HttpSession.IdleCancelOutcome.BUSY && outcome != HttpSession.IdleCancelOutcome.NOT_EXPIRED)
+        return null;
+    }
     return session;
+  }
+
+  boolean isIdleBeyondTimeout(final HttpSession session) {
+    return session.elapsedFromLastUpdate() > transactionTimeoutInMs;
   }
 
   /**

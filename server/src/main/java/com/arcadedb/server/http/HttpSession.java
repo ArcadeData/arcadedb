@@ -202,7 +202,8 @@ public class HttpSession implements QuerySession {
    * @return {@link IdleCancelOutcome#BUSY} if a command is currently in-flight and the sweep must retry
    * later, {@link IdleCancelOutcome#ENDED} if another request (commit, rollback, close, terminate) already unregistered the
    * session and ends it itself, {@link IdleCancelOutcome#ROLLED_BACK} if idle and an active transaction was rolled back, or
-   * {@link IdleCancelOutcome#ALREADY_IDLE} if idle but there was no active transaction to roll back
+   * {@link IdleCancelOutcome#ALREADY_IDLE} if idle but there was no active transaction to roll back, or
+   * {@link IdleCancelOutcome#NOT_EXPIRED} if a request refreshed the session after the caller saw it idle, so it was left alone
    */
   IdleCancelOutcome cancelIfIdle() {
     if (!lock.tryLock())
@@ -213,6 +214,10 @@ public class HttpSession implements QuerySession {
       // waits for it before it touches the transaction, so the answer cannot turn under the rollback below
       if (!manager.isSessionRegistered(id))
         return IdleCancelOutcome.ENDED;
+      // The caller saw the session idle before it had the lock: a request may have used it and refreshed the clock since, and
+      // that request's work is not to be rolled back
+      if (!manager.isIdleBeyondTimeout(this))
+        return IdleCancelOutcome.NOT_EXPIRED;
       try {
         // ends the session's transaction: what a bounded cancel that gave up asked for is done here (issue #9774)
         rollbackOnRelease = false;
@@ -226,7 +231,7 @@ public class HttpSession implements QuerySession {
     }
   }
 
-  enum IdleCancelOutcome {BUSY, ENDED, ROLLED_BACK, ALREADY_IDLE}
+  enum IdleCancelOutcome {BUSY, ENDED, NOT_EXPIRED, ROLLED_BACK, ALREADY_IDLE}
 
   private void restartTransaction() {
     try {
