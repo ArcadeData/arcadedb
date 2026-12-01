@@ -56,17 +56,24 @@ public class CypherSubstringFunction implements StatelessFunction {
     // cast's ClassCastException, which used to escape as HTTP 500. Same treatment as the numeric family (#5484).
     // Issue #10850: a whole number or a type error - intValue() read 1.9 as 1 and 3000000000 as a negative start
     final long start = CypherFunctionHelper.requireWholeNumberArgument(args[1], getName(), "start");
-    if (start < 0)
-      // Invalid user-supplied argument value: surface as a client error (HTTP 400), matching left()/right().
-      // CommandSemanticException extends CommandParsingException, which the HTTP handler maps to 400. See issue #5793/#5296.
-      throw new CommandSemanticException("substring(): negative start index is not supported: " + start);
     // Issue #5193/#5809: an explicitly supplied null length propagates null (as Neo4j does), it must not be
     // treated as an omitted argument. This check must run before the start-past-the-end short-circuit below,
     // otherwise null propagation silently stops once start reaches the length of the string.
     if (CypherFunctionHelper.isExplicitNull(args, 2))
       return null;
-    if (args.length == 3) {
-      final long length = CypherFunctionHelper.requireWholeNumberArgument(args[2], getName(), "length");
+    // The length is read before the text is looked at, so that a length of the wrong type is refused whatever the text
+    // is, the way the reference implementation refuses it (issue #14089)
+    final Long length = args.length == 3 ?
+        CypherFunctionHelper.requireWholeNumberArgument(args[2], getName(), "length") : null;
+    if (str.isEmpty())
+      // There is nothing to slice: the reference implementation answers the empty text, whatever the start and the
+      // length are (issue #14089)
+      return "";
+    if (start < 0)
+      // Invalid user-supplied argument value: surface as a client error (HTTP 400), matching left()/right().
+      // CommandSemanticException extends CommandParsingException, which the HTTP handler maps to 400. See issue #5793/#5296.
+      throw new CommandSemanticException("substring(): negative start index is not supported: " + start);
+    if (length != null) {
       if (length < 0)
         throw new CommandSemanticException("substring(): negative length is not supported: " + length);
       return CypherFunctionHelper.substringCodePoints(str, startCodePoint(start), length);
