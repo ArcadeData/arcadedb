@@ -46,8 +46,10 @@ import java.time.ZoneOffset;
 import java.time.temporal.Temporal;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Comparison expression for WHERE clauses.
@@ -464,7 +466,9 @@ public class ComparisonExpression implements BooleanExpression {
           && CypherValues.isPointShaped(leftMap) && CypherValues.isPointShaped(rightMap)
           && Boolean.TRUE.equals(mapsEqual(leftMap, rightMap)))
         return true;
-      return null;
+      if (CypherValues.isPointShaped(leftMap) || CypherValues.isPointShaped(rightMap))
+        return null;
+      return compareMapOrder(leftMap, rightMap);
     }
 
     // Same-type objects: use equals() for = and <> (handles nodes, relationships, etc.)
@@ -658,6 +662,54 @@ public class ComparisonExpression implements BooleanExpression {
    * Equality of two maps with 3VL null propagation: {@code false} when the key sets or any pair of values differ, {@code null}
    * when no pair differs but a pair holds a null, {@code true} otherwise.
    */
+  /**
+   * Orders two maps as Neo4j does (issue #14019): the map with fewer entries is the smaller; for the same size the keys sorted are compared one by one, and when the
+   * keys are the same the values in that order, with the three-valued rules of the ordering operators (an unknown or incomparable value makes the answer null).
+   */
+  private Boolean compareMapOrder(final Map<?, ?> leftMap, final Map<?, ?> rightMap) {
+    int comparison = Integer.compare(leftMap.size(), rightMap.size());
+    if (comparison == 0) {
+      final TreeMap<String, Object> left = sortedByKey(leftMap);
+      final TreeMap<String, Object> right = sortedByKey(rightMap);
+      final Iterator<String> leftKeys = left.keySet().iterator();
+      final Iterator<String> rightKeys = right.keySet().iterator();
+      while (comparison == 0 && leftKeys.hasNext())
+        comparison = BinaryComparator.compareStrings(leftKeys.next(), rightKeys.next());
+      if (comparison == 0) {
+        for (final Map.Entry<String, Object> entry : left.entrySet()) {
+          final Object leftValue = entry.getValue();
+          final Object rightValue = right.get(entry.getKey());
+          final Object equal = new ComparisonExpression(new LiteralExpression(leftValue, ""), Operator.EQUALS, new LiteralExpression(rightValue, ""))
+              .evaluateTernary(null, null);
+          if (equal == null)
+            return null;
+          if (Boolean.TRUE.equals(equal))
+            continue;
+          final Object less = new ComparisonExpression(new LiteralExpression(leftValue, ""), Operator.LESS_THAN, new LiteralExpression(rightValue, ""))
+              .evaluateTernary(null, null);
+          if (less == null)
+            return null;
+          comparison = Boolean.TRUE.equals(less) ? -1 : 1;
+          break;
+        }
+      }
+    }
+    return switch (operator) {
+      case LESS_THAN -> comparison < 0;
+      case GREATER_THAN -> comparison > 0;
+      case LESS_THAN_OR_EQUAL -> comparison <= 0;
+      case GREATER_THAN_OR_EQUAL -> comparison >= 0;
+      default -> null;
+    };
+  }
+
+  private static TreeMap<String, Object> sortedByKey(final Map<?, ?> map) {
+    final TreeMap<String, Object> result = new TreeMap<>(BinaryComparator::compareStrings);
+    for (final Map.Entry<?, ?> entry : map.entrySet())
+      result.put(String.valueOf(entry.getKey()), entry.getValue());
+    return result;
+  }
+
   private static Boolean mapsEqual(final Map<?, ?> leftMap, final Map<?, ?> rightMap) {
     // Different key sets means definitely not equal
     if (!leftMap.keySet().equals(rightMap.keySet()))

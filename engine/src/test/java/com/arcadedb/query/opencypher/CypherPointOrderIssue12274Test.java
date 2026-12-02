@@ -124,8 +124,8 @@ class CypherPointOrderIssue12274Test extends TestHelper {
 
   @Test
   void ordinaryMapsAreNotPointsUnderInclusiveComparison() {
-    assertThat(value("RETURN {x:1,y:2} <= {x:1,y:2} AS v")).isNull();
-    assertThat(value("RETURN {x:1,y:2} >= {x:1,y:2} AS v")).isNull();
+    assertThat(value("RETURN {x:1,y:2} <= {x:1,y:2} AS v")).isEqualTo(true);
+    assertThat(value("RETURN {x:1,y:2} >= {x:1,y:2} AS v")).isEqualTo(true);
   }
 
   // A point and an ordinary map with the same keys: a map sorts before a point, so the order does not depend on the input order
@@ -156,7 +156,7 @@ class CypherPointOrderIssue12274Test extends TestHelper {
     }
     try (final ResultSet rs = database.query("opencypher", "RETURN $a <= $b AS v",
         Map.of("a", integerKeys, "b", new TreeMap<>(integerKeys)))) {
-      assertThat(rs.next().<Object>getProperty("v")).isNull();
+      assertThat(rs.next().<Object>getProperty("v")).isEqualTo(true);
     }
   }
 }
