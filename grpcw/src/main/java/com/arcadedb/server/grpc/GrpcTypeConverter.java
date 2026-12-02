@@ -259,7 +259,9 @@ class GrpcTypeConverter {
    * that asked for it with {@link GrpcPackedArrays#HEADER}, and as a list otherwise (issue #11714).
    * <p>
    * Each element is encoded by {@code element} as it is reached, and charged to {@code budget} there (the map keys here), so the
-   * encoding stops once the message would be larger than the budget allows.
+   * encoding stops once the message would be larger than the budget allows. A {@code float[]}, {@code double[]}, {@code int[]}
+   * or {@code long[]} sent as a list is encoded without {@code element}, so it is charged here, one value per element, before
+   * its first element is built (issue #13257).
    */
   static GrpcValue toGrpcContainer(final Object o, final Function<Object, GrpcValue> element, final GrpcEncodingBudget budget) {
     if (o instanceof Map<?, ?> map) {
@@ -283,9 +285,34 @@ class GrpcTypeConverter {
       if (o instanceof double[] doubles && GrpcPackedArraysInterceptor.requested())
         return GrpcPackedArrays.encode(doubles);
       final GrpcList.Builder lb = GrpcList.newBuilder();
-      final int len = Array.getLength(o);
-      for (int i = 0; i < len; i++)
-        lb.addValues(element.apply(Array.get(o, i)));
+      // The numeric arrays a vector is (issue #13257) go element by element without Array.get's boxing, and without the builder
+      // toGrpcScalar makes per element: a 1,024-dimension embedding is 1,024 messages, so each object saved is paid a thousand times
+      // per row. Each element is the value toGrpcScalar answers for the boxed one: float_value, double_value, int32_value, int64_value.
+      // These arms never call element, which is where the budget is charged for every other element, so each array is charged
+      // here what its elements would be (one value each), before the first one is built: a result of vectors is refused at the
+      // ceiling, not after it has been encoded in full
+      final GrpcValue.Builder scalar = GrpcValue.newBuilder();
+      if (o instanceof float[] floats) {
+        budget.charge((long) floats.length * GrpcEncodingBudget.VALUE_COST);
+        for (final float v : floats)
+          lb.addValues(scalar.setFloatValue(v).build());
+      } else if (o instanceof double[] doubles) {
+        budget.charge((long) doubles.length * GrpcEncodingBudget.VALUE_COST);
+        for (final double v : doubles)
+          lb.addValues(scalar.setDoubleValue(v).build());
+      } else if (o instanceof int[] ints) {
+        budget.charge((long) ints.length * GrpcEncodingBudget.VALUE_COST);
+        for (final int v : ints)
+          lb.addValues(scalar.setInt32Value(v).build());
+      } else if (o instanceof long[] longs) {
+        budget.charge((long) longs.length * GrpcEncodingBudget.VALUE_COST);
+        for (final long v : longs)
+          lb.addValues(scalar.setInt64Value(v).build());
+      } else {
+        final int len = Array.getLength(o);
+        for (int i = 0; i < len; i++)
+          lb.addValues(element.apply(Array.get(o, i)));
+      }
       // a primitive numeric array keeps its class on the client (issue #12189)
       final GrpcValue.Builder vb = GrpcValue.newBuilder().setListValue(lb.build());
       final String logicalType = GrpcArrayCodec.logicalTypeOf(o);
