@@ -15359,26 +15359,33 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (othersPlan == 0L) {
       if (budget / bytesPerEntry < MIN_SEARCH_CACHE_SIZE)
         return MIN_SEARCH_CACHE_SIZE;
-      // This cache lowers the reading by its own size once it is filled, and the budget by the percent of that: the caches the
-      // others are owed are kept out of what is left after that fall, as below
-      final long room = Math.max(0L, budget - pendingMinimum);
-      final long beyondPending = (pendingMinimum > 0L ? room * 100 / (100 + Math.min(heapPercent, 90)) : room) / bytesPerEntry;
+      final long beyondPending = entriesPastTheOwedPlans(Math.max(0L, budget - pendingMinimum), pendingMinimum, heapPercent,
+          bytesPerEntry);
       return Math.min(Math.max(beyondPending, MIN_SEARCH_CACHE_SLOTS), fair);
     }
 
-    // The caches the indexes that have none yet will ask for are owed their smallest plan before this one takes more than its
-    // own: the available-heap reading falls with the caches already planned as they fill, and the others' plans are charged
-    // whole against it, so what is left for the last indexes of a type may be none however fairly the first were cut. This
-    // cache lowers the reading too once it is filled, and with it the budget, by the percent of what it plans: the smallest
-    // plans of the others are kept out of what is left after that
-    final long room = Math.max(0L, budget - othersPlan - pendingMinimum);
-    final long spare = (pendingMinimum > 0L ? room * 100 / (100 + Math.min(heapPercent, 90)) : room) / bytesPerEntry;
+    // The indexes that have no cache yet are owed their smallest plan before this one takes more than its own: the available-heap
+    // reading falls with the caches already planned as they fill, and the others' plans are charged whole against it, so what is
+    // left for the last indexes of a type may be none however fairly the first were cut
+    final long spare = entriesPastTheOwedPlans(Math.max(0L, budget - othersPlan - pendingMinimum), pendingMinimum, heapPercent,
+        bytesPerEntry);
     final long entries = Math.max(spare, Math.min(left, MIN_SEARCH_CACHE_SLOTS));
     // A few slots are no cache: direct-mapped by id, each id of a range far larger than them evicts the one it shares its slot
     // with on every search, which costs a write per miss. The smallest cache is the smallest plan of an index
     if (entries < MIN_SEARCH_CACHE_SLOTS)
       return 0L;
     return Math.min(entries, fair);
+  }
+
+  /**
+   * The entries of the cache sized that {@code room} bytes afford, {@code room} being what the budget leaves once the plans owed
+   * to the indexes without a cache are set aside. The cache sized lowers the heap reading by its own size once it is filled, and
+   * the budget by the percent of that, so when plans are owed ({@code pendingMinimum} is not 0) they are kept out of what is left
+   * after that fall: the room is divided by {@code 1 + percent}.
+   */
+  private static long entriesPastTheOwedPlans(final long room, final long pendingMinimum, final int heapPercent,
+      final long bytesPerEntry) {
+    return (pendingMinimum > 0L ? room * 100 / (100 + Math.min(heapPercent, 90)) : room) / bytesPerEntry;
   }
 
   /**
