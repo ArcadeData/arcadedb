@@ -262,8 +262,8 @@ public enum GlobalConfiguration {
       Boolean.class, true),
 
   TX_WAL_FILES("arcadedb.txWalFiles", SCOPE.DATABASE,
-      "Number of concurrent files to use for tx log. 0 or a negative value = available cores, which is also the default",
-      Integer.class, Math.max(Runtime.getRuntime().availableProcessors(), 1)),
+      "Number of concurrent files to use for tx log, at most 1024. 0 or a negative value = available cores, which is also the default",
+      Integer.class, Math.max(Runtime.getRuntime().availableProcessors(), 1), null, () -> 1_024),
 
   TX_WAL_IDLE_TIMEOUT("arcadedb.txWalIdleTimeout", SCOPE.DATABASE, """
       Milliseconds a WAL file of the pool can stay without writes before the WAL housekeeping closes and removes it, \
@@ -280,8 +280,8 @@ public enum GlobalConfiguration {
       "Run a SQL script whose statements are ALL schema definition DDL inside a single schema recording session, so the batch is persisted - and, under HA, replicated as one Raft entry - once instead of once per statement (issue #6990). The trade is that the database write lock, and the schema recording session with it, are held for the whole script instead of once per statement. Under HA an ordinary commit on the leader waits out an active recording session for at most arcadedb.ha.quorumTimeout before proceeding anyway, so a script whose execution outlasts that widens the window the #4083 guard covers - a window a long index build already opens today. Set to false to go back to one session per statement",
       Boolean.class, true),
 
-  TYPE_DEFAULT_BUCKETS("arcadedb.typeDefaultBuckets", SCOPE.DATABASE, "Default number of buckets to create per type", Integer.class,
-      1),
+  TYPE_DEFAULT_BUCKETS("arcadedb.typeDefaultBuckets", SCOPE.DATABASE,
+      "Default number of buckets to create per type, from 1 to 32 (the most a type can have)", Integer.class, 1, () -> 1, () -> 32),
 
   BUCKET_DEFAULT_PAGE_SIZE("arcadedb.bucketDefaultPageSize", SCOPE.DATABASE,
       "Default page size in bytes for buckets. Existing buckets keep their page size. Minimum is 12298 bytes, the room a page needs for its header, its slot table and 4KB of records. Default is 64KB",
@@ -986,8 +986,8 @@ public enum GlobalConfiguration {
       from a slow legitimate query. This is checked on the token stream before any parse is attempted, so a query \
       past the limit is rejected in O(n) time with a normal parse error. Real-world queries rarely nest more than a \
       handful of parentheses, so the default is deliberately generous. Raise it only if a legitimate, deeply-nested \
-      or generated query needs it.""",
-      Integer.class, 200),
+      or generated query needs it. Minimum is 1.""",
+      Integer.class, 200, () -> 1),
 
   // OPENCYPHER
   OPENCYPHER_STATEMENT_CACHE("arcadedb.opencypher.statementCache", SCOPE.DATABASE,
@@ -3955,6 +3955,7 @@ public enum GlobalConfiguration {
    * it here would load that class while this enum is still initializing.
    */
   private final        IntSupplier              minimum;
+  private final        IntSupplier              maximum;
   public final static  String                   PREFIX = "arcadedb.";
   // Issue #7281: set for the duration of readConfiguration(), so DUMP_CONFIG_AT_STARTUP's callback can tell a
   // startup pass that has not finished applying the other settings from a later write it can dump straight away.
@@ -4046,6 +4047,12 @@ public enum GlobalConfiguration {
     this(iKey, scope, iDescription, iType, iDefValue, null, null, null, minimum);
   }
 
+  /** A setting with a floor, a ceiling or both: {@code null} for the side that has none. */
+  GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
+                      final IntSupplier minimum, final IntSupplier maximum) {
+    this(iKey, scope, iDescription, iType, iDefValue, null, null, null, minimum, maximum);
+  }
+
   GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
                       final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed) {
     this(iKey, scope, iDescription, iType, iDefValue, callback, callbackIfNoSet, allowed, null);
@@ -4054,6 +4061,12 @@ public enum GlobalConfiguration {
   GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
                       final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed,
                       final IntSupplier minimum) {
+    this(iKey, scope, iDescription, iType, iDefValue, callback, callbackIfNoSet, allowed, minimum, null);
+  }
+
+  GlobalConfiguration(final String iKey, final SCOPE scope, final String iDescription, final Class<?> iType, final Object iDefValue,
+                      final Callable<Object, Object> callback, final Callable<Object, Object> callbackIfNoSet, final Set<Object> allowed,
+                      final IntSupplier minimum, final IntSupplier maximum) {
     this.key = iKey;
     this.scope = scope;
     this.description = iDescription;
@@ -4065,6 +4078,7 @@ public enum GlobalConfiguration {
     this.callbackIfNoSet = callbackIfNoSet;
     this.allowed = allowed;
     this.minimum = minimum;
+    this.maximum = maximum;
   }
 
   /**
@@ -4782,6 +4796,17 @@ public enum GlobalConfiguration {
     if (minimum != null && coerced instanceof Number number && number.longValue() < minimum.getAsInt())
       throw new IllegalArgumentException(
           "Global setting '" + key + "=" + coerced + "' is not valid. Minimum is " + minimum.getAsInt());
+    // The ceiling of a setting whose value is a size or a count the engine allocates for or loops over: a value past it is not a
+    // choice, it is a database that cannot be opened (a stored arcadedb.txWalFiles of 2147483647 failed every later open with an
+    // OutOfMemoryError) or a type that cannot be created
+    if (maximum != null && coerced instanceof Number number && number.longValue() > maximum.getAsInt())
+      throw new IllegalArgumentException(
+          "Global setting '" + key + "=" + coerced + "' is not valid. Maximum is " + maximum.getAsInt());
+  }
+
+  /** The largest value this setting accepts, or {@code null} when it has no ceiling. */
+  public Integer getMaximum() {
+    return maximum != null ? maximum.getAsInt() : null;
   }
 
   /** The smallest value this setting accepts, or {@code null} when it has no floor. */
