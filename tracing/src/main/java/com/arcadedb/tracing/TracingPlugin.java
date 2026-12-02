@@ -47,6 +47,7 @@ import io.opentelemetry.exporter.otlp.trace.OtlpGrpcSpanExporter;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.resources.Resource;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.SpanLimits;
 import io.opentelemetry.sdk.trace.SpanProcessor;
 import io.opentelemetry.sdk.trace.export.BatchSpanProcessor;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
@@ -106,7 +107,7 @@ public class TracingPlugin implements ServerPlugin {
       final Map<String, String> resourceAttributes = OtelResourceAttributes.resolve(configuration);
       serviceName = resourceAttributes.get(OtelResourceAttributes.SERVICE_NAME);
       attach(server.getObservationRegistry(), BatchSpanProcessor.builder(exporter).build(), samplingRate,
-          resource(resourceAttributes), excludedPaths(configuration));
+          resource(resourceAttributes), excludedPaths(configuration), spanLimits(configuration));
     } catch (final Exception e) {
       enabled = false;
       serviceName = null;
@@ -156,9 +157,10 @@ public class TracingPlugin implements ServerPlugin {
    * path is in {@code excludedPaths} are declined by the tracing handler, so they get no span (issue #7295).
    */
   private void attach(final ObservationRegistry registry, final SpanProcessor processor, final double samplingRate,
-      final Resource resource, final String[] excludedPaths) {
+      final Resource resource, final String[] excludedPaths, final SpanLimits spanLimits) {
     tracerProvider = SdkTracerProvider.builder()
         .setResource(resource)
+        .setSpanLimits(spanLimits)
         .addSpanProcessor(processor)
         .setSampler(Sampler.parentBased(samplingRate >= 1.0 ?
             Sampler.alwaysOn() :
@@ -214,7 +216,17 @@ public class TracingPlugin implements ServerPlugin {
   void attachForTest(final ObservationRegistry registry, final SpanExporter exporter, final ContextConfiguration configuration,
       final Map<String, String> environment) {
     attach(registry, SimpleSpanProcessor.create(exporter), 1.0, resource(OtelResourceAttributes.resolve(configuration, environment)),
-        excludedPaths(configuration));
+        excludedPaths(configuration), spanLimits(configuration));
+  }
+
+  /**
+   * The limits of an exported span: string attributes are cut to {@link GlobalConfiguration#SERVER_METRICS_TRACING_MAX_ATTRIBUTE_LENGTH}
+   * characters, 0 or less meaning no limit. The SDK default is no limit, which let one multi-megabyte {@code db.statement} push the
+   * request carrying its batch over the collector's receive limit, and every span of the batch was lost with it.
+   */
+  static SpanLimits spanLimits(final ContextConfiguration configuration) {
+    final int maxLength = configuration.getValueAsInteger(GlobalConfiguration.SERVER_METRICS_TRACING_MAX_ATTRIBUTE_LENGTH);
+    return SpanLimits.builder().setMaxAttributeValueLength(maxLength > 0 ? maxLength : Integer.MAX_VALUE).build();
   }
 
   /**
