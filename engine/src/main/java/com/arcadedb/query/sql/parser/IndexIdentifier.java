@@ -74,7 +74,7 @@ public class IndexIdentifier extends SimpleNode {
     final IndexIdentifier result = new IndexIdentifier();
     result.type = type;
     result.indexNameString = indexNameString;
-    result.indexName = indexName.copy();
+    result.indexName = indexName == null ? null : indexName.copy();
     return result;
   }
 
