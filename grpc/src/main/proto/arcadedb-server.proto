@@ -245,6 +245,10 @@ service ArcadeDbService {
   // Insert APIs (unary, client-streaming, and bidi)
   rpc BulkInsert          (BulkInsertRequest)       returns (InsertSummary);
   rpc InsertStream        (stream InsertChunk)      returns (InsertSummary);
+  // InsertBidirectional: Start, then the Chunks (numbered 1, 2, 3, ...), then Commit. A chunk_seq below 1 ends the call with
+  // INVALID_ARGUMENT. A half-close without Commit ends the call with FAILED_PRECONDITION when a session was open (what it had
+  // not committed yet is rolled back; the rows written into a client transaction stay in it, for its owner to commit or roll
+  // back) and with OK when none was
   rpc InsertBidirectional (stream InsertRequest)    returns (stream InsertResponse);
 
   // Transaction operations
@@ -760,7 +764,7 @@ message InsertChunk {
 
   // Streaming envelope
   string session_id = 5; // client-generated stable ID
-  int64  chunk_seq  = 6; // 1,2,3,...
+  int64  chunk_seq  = 6; // 1,2,3,... (InsertBidirectional refuses a value below 1, InsertStream does not check it)
 
   // Payload
   repeated GrpcRecord rows = 7;
