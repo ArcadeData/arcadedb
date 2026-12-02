@@ -20,15 +20,12 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
-import com.arcadedb.graph.Edge;
-import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.lang.reflect.Array;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Map;
 
 /**
  * GQL value-type predicate {@code <expr> IS [NOT] TYPED <type>} (issue #3365 section 3.3).
@@ -129,15 +126,12 @@ public class IsTypedExpression implements BooleanExpression {
       // GQL float subtype hierarchy: Java Float is FLOAT32 (and therefore also FLOAT),
       // Java Double is FLOAT but not FLOAT32.
       case "FLOAT32" -> value instanceof Float;
-      case "FLOAT" -> value instanceof Float || value instanceof Double;
       case "STRING" -> value instanceof String;
-      case "DATE", "LOCAL DATETIME", "ZONED DATETIME", "LOCAL TIME", "ZONED TIME", "DURATION", "POINT" ->
-          name.equals(CypherFunctionHelper.cypherTypeName(value));
-      // a point is a map at runtime, but it is a POINT and not a MAP to the type system
-      case "MAP" -> value instanceof Map && !"POINT".equals(CypherFunctionHelper.cypherTypeName(value));
+      // a point is a map at runtime, but it is a POINT and not a MAP to the type system; a DECIMAL is a FLOAT, an EMBEDDED
+      // document a MAP and a LINK the NODE or RELATIONSHIP it points to, as valueType() names them (#15011)
+      case "FLOAT", "MAP", "NODE", "RELATIONSHIP", "DATE", "LOCAL DATETIME", "ZONED DATETIME", "LOCAL TIME", "ZONED TIME",
+           "DURATION", "POINT" -> name.equals(CypherFunctionHelper.cypherTypeName(value));
       case CypherTypeName.LIST -> isListMatch(value, elementName, elementNonNull);
-      case "NODE" -> value instanceof Vertex;
-      case "RELATIONSHIP" -> value instanceof Edge;
       case "ELEMENT" -> value instanceof Document;
       // a path is a value of its own, not any list of elements (issue #9940)
       case "PATH" -> CypherFunctionHelper.isPathValue(value);
