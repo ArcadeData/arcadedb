@@ -103,6 +103,11 @@ public class QueryPlanningInfo {
   boolean        whereless;
   GroupBy        writtenGroupBy;
   boolean        orderApplied          = false;
+  /**
+   * Set while the index searches of several sub types are planned, whose rows are concatenated one sub type after the other: no
+   * search may then claim the ORDER BY (issue #14910).
+   */
+  boolean        subTypesConcatenated  = false;
   boolean        projectionsCalculated = false;
   AndBlock       ridRangeConditions;
 
