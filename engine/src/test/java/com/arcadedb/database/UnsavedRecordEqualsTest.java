@@ -19,7 +19,9 @@
 package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.schema.EdgeType;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -33,10 +35,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code contains} and {@code remove} for another one.
  */
 class UnsavedRecordEqualsTest extends TestHelper {
+  private EdgeType knows;
+
   @Override
   protected void beginTest() {
     database.getSchema().createDocumentType("Note");
     database.getSchema().createVertexType("Person");
+    knows = database.getSchema().createEdgeType("Knows");
   }
 
   @Test
@@ -46,7 +51,34 @@ class UnsavedRecordEqualsTest extends TestHelper {
     final MutableVertex vertex = database.newVertex("Person").set("n", 1);
 
     assertThat(first).isEqualTo(first).isNotEqualTo(second).isNotEqualTo(vertex);
-    assertThat(vertex).isNotEqualTo(second);
+    assertThat(second).isNotEqualTo(first);
+    assertThat(vertex).isEqualTo(vertex).isNotEqualTo(second).isNotEqualTo(first);
+  }
+
+  @Test
+  void twoNewEdgesAreNotEqual() {
+    final RID[] ends = new RID[2];
+    database.transaction(() -> {
+      ends[0] = database.newVertex("Person").save().getIdentity();
+      ends[1] = database.newVertex("Person").save().getIdentity();
+    });
+
+    final MutableEdge first = new MutableEdge(database, knows, ends[0], ends[1]);
+    final MutableEdge second = new MutableEdge(database, knows, ends[0], ends[1]);
+
+    assertThat(first.getIdentity()).isNull();
+    assertThat(first).isEqualTo(first).isNotEqualTo(second);
+    assertThat(second).isNotEqualTo(first);
+  }
+
+  @Test
+  void aNewRecordIsNotEqualToASavedOneInEitherDirection() {
+    final MutableDocument[] saved = new MutableDocument[1];
+    database.transaction(() -> saved[0] = database.newDocument("Note").set("n", 1).save());
+    final MutableDocument fresh = database.newDocument("Note").set("n", 1);
+
+    assertThat(fresh).isNotEqualTo(saved[0]).isNotEqualTo(saved[0].getIdentity());
+    assertThat(saved[0]).isNotEqualTo(fresh);
   }
 
   @Test
