@@ -28,6 +28,24 @@ public class NumberUtils {
   private static final BigDecimal BIGDECIMAL_MAX_INT = BigDecimal.valueOf(Integer.MAX_VALUE);
   private static final BigDecimal BIGDECIMAL_MIN_INT = BigDecimal.valueOf(Integer.MIN_VALUE);
 
+  /**
+   * The widest scale, in either direction, of a decimal read from text. It is the bound the JSON numbers of the HTTP API (up to
+   * 1,000 digits after the point and an exponent of up to 1,000) and the {@code decimal_value} of the gRPC API are held to, so a
+   * decimal is read at the same width whichever way it arrives.
+   */
+  public static final int MAX_DECIMAL_SCALE        = 2_000;
+  /**
+   * The widest gap between the scales of the two operands of a decimal operator that brings them to a common scale ({@code +},
+   * {@code -}, {@code %}, {@code /}): two decimals within {@link #MAX_DECIMAL_SCALE} of zero are within this of each other.
+   */
+  public static final int MAX_DECIMAL_SCALE_SPREAD = 2 * MAX_DECIMAL_SCALE;
+  /**
+   * The longest text a decimal is read from, checked before any digit is parsed. The widest decimal within
+   * {@link #MAX_DECIMAL_SCALE} is about 3,250 characters in plain notation: 1,234 digits followed by the 2,000 zeros of a scale
+   * of -2,000.
+   */
+  public static final int MAX_DECIMAL_TEXT_LENGTH  = 4_096;
+
   public static Integer parsePositiveInteger(final String s) {
     for (int i = 0; i < s.length(); i++) {
       if (!Character.isDigit(s.charAt(i)))
@@ -83,26 +101,6 @@ public class NumberUtils {
    * to the same bound either way (issue #6389).
    */
   public static final int MAX_NUMERIC_LITERAL_LENGTH = 64;
-
-  /**
-   * The widest scale, in either direction, of a decimal read from text. It is the bound the JSON numbers of the HTTP API (up to
-   * 1,000 digits after the point and an exponent of up to 1,000) and the {@code decimal_value} of the gRPC API are held to, so a
-   * decimal is read at the same width whichever way it arrives.
-   */
-  public static final int MAX_DECIMAL_SCALE = 2_000;
-
-  /**
-   * The widest gap between the scales of the two operands of a decimal operator that brings them to a common scale ({@code +},
-   * {@code -}, {@code %}, {@code /}): two decimals within {@link #MAX_DECIMAL_SCALE} of zero are within this of each other.
-   */
-  public static final int MAX_DECIMAL_SCALE_SPREAD = 2 * MAX_DECIMAL_SCALE;
-
-  /**
-   * The longest text a decimal is read from, checked before any digit is parsed. The widest decimal within
-   * {@link #MAX_DECIMAL_SCALE} is about 3,250 characters in plain notation: 1,234 digits followed by the 2,000 zeros of a scale
-   * of -2,000.
-   */
-  public static final int MAX_DECIMAL_TEXT_LENGTH = 4_096;
 
   /**
    * Reads the text of a decimal number, within {@link #MAX_DECIMAL_TEXT_LENGTH} characters and a scale within
