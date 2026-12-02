@@ -103,6 +103,10 @@ class TransactionContextStatementStateTest {
     // taken back recorded stays recorded, as the slot reads of #11590 do, which costs at most a retry
     CLASSIFICATION.put("outHeadsReadFromOwnImage", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("inHeadsReadFromOwnImage", NOT_STATEMENT_STATE);
+    // Issue #15007: the vertices a label write named by a RID it read and re-created a relationship to, which the commit refuses,
+    // retryably, when one was deleted since the transaction began. A note a statement taken back left only refuses a transaction that
+    // read a vertex a concurrent commit deleted: like the reads of #11590 and #12320 it costs at most a retry, never a wrong write
+    CLASSIFICATION.put("verticesReadByRid", NOT_STATEMENT_STATE);
     // Issue #12472: the records written to their page at once, filled only by the immediate writes of the asynchronous executor,
     // which run in the worker's transaction and in no statement. A note a taken-back statement left could only exempt from the delete
     // refusal a record whose slot the page restore put back as it was
