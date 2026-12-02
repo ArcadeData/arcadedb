@@ -119,11 +119,21 @@ public class BackupScheduler {
     LogManager.instance().log(this, Level.INFO,
         "Scheduling backup for database '%s' every %d minutes", databaseName, frequencyMinutes);
 
-    final ScheduledFuture<?> future = executor.scheduleAtFixedRate(
+    scheduleFrequencyBased(databaseName, task, frequencyMinutes, TimeUnit.MINUTES);
+  }
+
+  /**
+   * The period runs from the END of one backup to the start of the next ({@code scheduleWithFixedDelay}), never from the START of
+   * one to the start of the next. At a fixed rate every tick a backup outlasted is still owed: a backup that took three periods was
+   * followed, the moment it ended, by the three runs it had missed, back to back, each one a full backup of the same data that
+   * pushed the older archives out of the retention window.
+   */
+  void scheduleFrequencyBased(final String databaseName, final Runnable task, final long period, final TimeUnit unit) {
+    final ScheduledFuture<?> future = executor.scheduleWithFixedDelay(
         task,
-        frequencyMinutes, // Initial delay equals frequency
-        frequencyMinutes,
-        TimeUnit.MINUTES
+        period, // Initial delay equals frequency
+        period,
+        unit
     );
 
     scheduledTasks.put(databaseName, future);
