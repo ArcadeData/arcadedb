@@ -10894,17 +10894,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * The widened caps alone still pick the wrong members when a group holds many more candidates than its widened cap: they
    * are admitted first-come in the one-bit order, which is a poor order, so the nearest member of all could be turned away
    * (issue #14916). So the candidates the widened caps turn away are kept too, up to the rows the ungrouped search reranks,
-   * and the walk does not stop on filled caps before it holds that many ({@link GroupedCandidates#minRows}), which a
-   * restricted search with its few groups would otherwise do: the candidates then hold the rows the ungrouped search would
-   * rerank, plus the widened members of each group past them, so grouping costs no recall the plain search has on the rows the walk reaches
-   * (only the plain search falls back to a scan for a row the graph leaves unreachable, issue #3722).
+   * and the walk does not stop on filled caps before it was offered that many ({@link GroupedCandidates#minRows}), which
+   * a restricted search with its few groups would otherwise do: the candidates then hold the rows the ungrouped search
+   * would rerank, plus the widened members of each group past them, so grouping costs no recall the plain search has on
+   * the rows the walk reaches (only the plain search falls back to a scan for a row the graph leaves unreachable, issue
+   * #3722).
    * <p>
    * A restricted search (issue #8002) is asked to fill a fixed set of groups, so there is no group count to widen: only
    * the members per group are.
    * <p>
    * Cost: one stored-vector read per candidate, at most {@code BINARY_RERANK_OVERSAMPLE + 1} times the rows the ungrouped
    * search reranks, and {@code limit * groupSize * BINARY_RERANK_OVERSAMPLE^2} at the least, on the first attempt (the walk
-   * clamps its rows to the vectors the index holds): both caps can pick the wrong rows, so both are widened.
+   * clamps its rows to the vectors the index holds): both caps can pick the wrong rows, so both are widened. A restricted
+   * search also walks, and resolves the group key of, at least the rows the ungrouped search reranks.
    * <p>
    * A candidate whose record is gone by the time it is rescored is dropped, and when that leaves the answer short of
    * its groups while the widened walk stopped before it had seen everything it could reach (see
@@ -10994,14 +10996,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
     /**
      * Whether the walk stopped before it had seen every candidate it could reach: a widened cap turned away a candidate
      * of a group it could have held once the {@link #spareRows} ran out, the caps filled, or the candidate budget ended
-     * the walk. Only then can a wider walk find candidates this one did not offer. Not set by a cap alone that is not the reason: a key outside the groups of a
-     * restricted search is refused whatever the cap.
+     * the walk. Only then can a wider walk find candidates this one did not offer. Not set by a cap alone that is not
+     * the reason: a key outside the groups of a restricted search is refused whatever the cap.
      */
     private       boolean      truncated;
     /**
-     * The rows the ungrouped search reranks (issue #14916). The walk holds at least as many before it stops on filled caps,
-     * and keeps up to as many of the candidates the widened caps turn away, so that a group whose nearest members come late
-     * in the one-bit order still has them reranked.
+     * The rows the ungrouped search reranks (issue #14916). The walk is offered at least as many before it stops on
+     * filled caps, and keeps up to as many of the candidates the widened caps turn away, so that a group whose nearest
+     * members come late in the one-bit order still has them reranked.
      */
     private final int          minRows;
     /** What is left of {@link #minRows} for candidates the widened caps turn away. */
@@ -11476,6 +11478,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     private int unresolvedGroup;
     private int duplicates;
     private int fromDelta;
+    /** Candidates with a resolved group key offered to the cap, admitted or not. */
+    private int offered;
 
     private GroupedSearchState(final int limit, final int groupSize, final Set<Object> onlyGroups, final float maxDistance,
         final int maxRows, final Set<RID> allowedRIDs, final Function<RID, Object> groupKeyResolver,
@@ -11497,9 +11501,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
 
     private boolean isFull() {
-      // The BINARY rerank walks on past filled caps until it holds the rows the ungrouped search would rerank: a restricted
-      // search fills its few groups long before that (issue #14916)
-      return groups.isFull() && (rerankCandidates == null || results.size() >= rerankCandidates.minRows);
+      // The BINARY rerank walks on past filled caps until it was offered the rows the ungrouped search would rerank: a
+      // restricted search fills its few groups long before that (issue #14916)
+      return groups.isFull() && (rerankCandidates == null || offered >= rerankCandidates.minRows);
     }
 
     private int distinctGroups() {
@@ -11563,6 +11567,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         unresolvedGroup++;
         return;
       }
+      offered++;
       if (!groups.admit(groupKey)) {
         // A cap, not the restriction to a group set, turned the candidate away: a wider cap would have kept it. The BINARY
         // rerank keeps it while it has spare rows, since the one-bit order may have sent a group's nearest members past

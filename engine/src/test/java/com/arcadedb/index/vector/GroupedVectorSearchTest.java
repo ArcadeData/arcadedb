@@ -1509,7 +1509,8 @@ class GroupedVectorSearchTest {
             .containsExactlyInAnyOrderElementsOf(exactOrder.subList(0, 6));
 
         // Every record the walk reaches from this query: each of the 7 groups can hold all of them
-        final Set<RID> reachable = new HashSet<>(rids(index.findNeighborsFromVectorGrouped(query, 7, records, records, null, groupOf)));
+        final Set<RID> reachable = new HashSet<>(
+            rids(index.findNeighborsFromVectorGrouped(query, 7, records, records, null, groupOf)));
         assertThat(reachable.size()).as("the walk reaches almost every record").isGreaterThan(records * 9 / 10);
         final GroupAdmissionState admission = new GroupAdmissionState(3, 2);
         final List<RID> expected = new ArrayList<>();
@@ -1519,6 +1520,19 @@ class GroupedVectorSearchTest {
 
         final List<RID> grouped = rids(index.findNeighborsFromVectorGrouped(query, 3, 2, records, null, groupOf));
         assertThat(grouped).as("query %d", q).containsExactlyInAnyOrderElementsOf(expected);
+
+        // The second phase of a multi-bucket merge asks for fixed groups, and its walk stopped as soon as those few groups
+        // held their widened caps
+        final Set<Object> fixedGroups = Set.of(0, 3, 5);
+        final GroupAdmissionState fixedAdmission = new GroupAdmissionState(fixedGroups, 2);
+        final List<RID> expectedFixed = new ArrayList<>();
+        for (final RID rid : exactOrder)
+          if (reachable.contains(rid) && !fixedAdmission.isFull() && fixedAdmission.admit(groupOf.apply(rid)))
+            expectedFixed.add(rid);
+
+        final List<RID> restricted = rids(
+            index.findNeighborsFromVectorForGroups(query, fixedGroups, 2, records, null, groupOf, Float.POSITIVE_INFINITY));
+        assertThat(restricted).as("query %d, groups %s", q, fixedGroups).containsExactlyInAnyOrderElementsOf(expectedFixed);
       }
     }
 
