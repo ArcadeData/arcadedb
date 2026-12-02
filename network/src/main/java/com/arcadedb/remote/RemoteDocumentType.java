@@ -335,15 +335,33 @@ public class RemoteDocumentType implements DocumentType {
 
   /**
    * As {@code LocalDocumentType.isSubTypeOf}: a type is a sub type of itself, of a type above it at any depth, and the names compare
-   * without regard to case.
+   * without regard to case. An alias the client knows of, here or above, matches like the name.
    */
   @Override
   public boolean isSubTypeOf(final String type) {
     if (type == null)
       return false;
-    if (name.equalsIgnoreCase(type))
+    if (isOrIsAliasedAs(this, type))
       return true;
-    return TypeHierarchy.anySuperType(this, s -> s.getName().equalsIgnoreCase(type));
+    return TypeHierarchy.anySuperType(this, s -> isOrIsAliasedAs(s, type));
+  }
+
+  private static boolean isOrIsAliasedAs(final DocumentType candidate, final String type) {
+    if (type.equalsIgnoreCase(candidate.getName()))
+      return true;
+    if (candidate instanceof RemoteDocumentType remote) {
+      final Set<String> aliases = remote.aliases;
+      if (!aliases.isEmpty())
+        for (final String alias : aliases)
+          if (type.equalsIgnoreCase(alias))
+            return true;
+    }
+    return false;
+  }
+
+  /** Whether {@code candidate} is a type below this one, at any depth. */
+  private boolean isBelow(final DocumentType candidate) {
+    return !name.equals(candidate.getName()) && TypeHierarchy.anySuperType(candidate, s -> name.equals(s.getName()));
   }
 
   @Override
@@ -363,15 +381,12 @@ public class RemoteDocumentType implements DocumentType {
       return false;
     if (name.equalsIgnoreCase(type))
       return true;
-    DocumentType candidate = remoteDatabase.getSchema().getTypeOrNull(type);
-    if (candidate == null)
-      // The schema map is keyed by the exact name, a type is found here by any case, as LocalDocumentType does
-      for (final DocumentType known : remoteDatabase.getSchema().getTypes())
-        if (known.getName().equalsIgnoreCase(type)) {
-          candidate = known;
-          break;
-        }
-    return candidate != null && candidate.isSubTypeOf(name);
+    // the names of the types below, compared ignoring case as LocalDocumentType does. A scan of the cached types and not
+    // getTypeOrNull(): that one reloads the whole schema (two server round trips) for every name it does not hold verbatim
+    for (final DocumentType candidate : remoteDatabase.getSchema().getTypes())
+      if (type.equalsIgnoreCase(candidate.getName()) && isBelow(candidate))
+        return true;
+    return false;
   }
 
   /**
@@ -382,12 +397,20 @@ public class RemoteDocumentType implements DocumentType {
    */
   @Override
   public List<Bucket> getBuckets(final boolean polymorphic) {
-    final Set<String> names = new LinkedHashSet<>(buckets);
-    if (polymorphic)
-      for (final DocumentType type : getSchema().getTypes())
-        if (!type.getName().equals(name) && type.isSubTypeOf(name))
-          names.addAll(((RemoteDocumentType) type).buckets);
-    return names.stream().map(bucketName -> getSchema().getBucketByName(bucketName)).collect(Collectors.toList());
+    final Schema schema = getSchema();
+    final Collection<String> names;
+    if (polymorphic) {
+      final Set<String> all = new LinkedHashSet<>(buckets);
+      for (final DocumentType type : schema.getTypes())
+        if (isBelow(type))
+          all.addAll(((RemoteDocumentType) type).buckets);
+      names = all;
+    } else
+      names = buckets;
+    final List<Bucket> result = new ArrayList<>(names.size());
+    for (final String bucketName : names)
+      result.add(schema.getBucketByName(bucketName));
+    return result;
   }
 
   // Issue #12193: the index lookups answer from the server's schema:indexes, as RemoteSchema.existsIndex() does, with the
