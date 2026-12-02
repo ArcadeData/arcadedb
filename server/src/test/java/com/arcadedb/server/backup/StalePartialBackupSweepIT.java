@@ -61,7 +61,9 @@ class StalePartialBackupSweepIT {
   /** What a partial and a complete archive left behind by earlier backups look like, and what the sweep may not touch. */
   private static final class Leftovers {
     final File stalePartial;
+    final File staleCustomNamedPartial;
     final File freshPartial;
+    final File freshCustomNamedPartial;
     final File completeArchive;
 
     Leftovers(final File databaseBackupDir, final String databaseName) throws IOException {
@@ -72,10 +74,19 @@ class StalePartialBackupSweepIT {
       assertThat(stalePartial.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000))
           .isTrue();
 
+      // What a killed BACKUP DATABASE 'mybackup.zip' leaves: a name of the caller's own, with nothing of the default one in it
+      // (issue #13533)
+      staleCustomNamedPartial = write(databaseBackupDir, "mybackup.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
+      assertThat(
+          staleCustomNamedPartial.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000))
+          .isTrue();
+
       // Written a moment ago: a backup of this directory, by another process, may still be at it
       freshPartial = write(databaseBackupDir,
           databaseName + "-backup-" + LocalDateTime.now().minusMinutes(1).format(ARCHIVE_TIMESTAMP) + ".zip"
               + BackupRetentionManager.PARTIAL_SUFFIX);
+
+      freshCustomNamedPartial = write(databaseBackupDir, "running.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
 
       completeArchive = write(databaseBackupDir, databaseName + "-backup-20200102-000000000.zip");
       assertThat(completeArchive.setLastModified(System.currentTimeMillis() - 2 * BackupRetentionManager.STALE_PARTIAL_MILLIS))
@@ -84,7 +95,9 @@ class StalePartialBackupSweepIT {
 
     void assertSweptButNothingElse(final String why) {
       assertThat(stalePartial).as("the partial a crashed backup left, " + why).doesNotExist();
+      assertThat(staleCustomNamedPartial).as("the partial a crashed custom-named backup left, " + why).doesNotExist();
       assertThat(freshPartial).as("a partial that may belong to a running backup").exists();
+      assertThat(freshCustomNamedPartial).as("a custom-named partial that may belong to a running backup").exists();
       assertThat(completeArchive).as("a complete archive is never swept, and with no retention nothing else prunes it").exists();
     }
 
@@ -184,6 +197,21 @@ class StalePartialBackupSweepIT {
       leftovers.assertSweptButNothingElse("swept after the BACKUP DATABASE that followed it");
       final File[] archives = databaseBackupDir.listFiles((dir, name) -> name.endsWith(".zip"));
       assertThat(archives).as("the new archive next to the complete one that was there").hasSize(2);
+    }
+
+    /** Issue #13533: the backup that follows the crashed one may carry a name of its own too. */
+    @Test
+    void aCustomNamedSqlBackupSweepsThePartialAnEarlierCrashLeft() throws Exception {
+      final File databaseBackupDir = new File(serverBackupDir, getDatabaseName());
+      final Leftovers leftovers = new Leftovers(databaseBackupDir, getDatabaseName());
+
+      final HttpResponse<String> response = postSqlCommand("BACKUP DATABASE 'issue13533.zip'");
+      assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+
+      leftovers.assertSweptButNothingElse("swept after the custom-named BACKUP DATABASE that followed it");
+      assertThat(new File(databaseBackupDir, "issue13533.zip")).as("the new archive").exists();
+      assertThat(new File(databaseBackupDir, "issue13533.zip" + BackupRetentionManager.PARTIAL_SUFFIX))
+          .as("a completed backup leaves no partial of its own").doesNotExist();
     }
   }
 

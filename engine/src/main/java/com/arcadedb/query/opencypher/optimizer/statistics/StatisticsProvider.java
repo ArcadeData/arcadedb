@@ -25,6 +25,7 @@ import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.schema.DocumentType;
@@ -61,6 +62,8 @@ public class StatisticsProvider {
   private final DatabaseInternal database;
   private final Map<String, TypeStatistics> typeStatsCache;
   private final Map<String, List<IndexStatistics>> indexStatsCache;
+  // The Cypher TEXT indexes of each type, apart from the key indexes above: they answer a trigram search, never a seek or a range
+  private final Map<String, List<IndexStatistics>> textIndexStatsCache;
   private final Map<String, Double> averageDegreeCache;
   private final Map<String, Double> meanEdgesPerConnectedPairCache;
   // Database-scoped, shared across every StatisticsProvider (i.e. every CypherOptimizer/query) on this
@@ -71,6 +74,7 @@ public class StatisticsProvider {
     this.database = database;
     this.typeStatsCache = new HashMap<>();
     this.indexStatsCache = new HashMap<>();
+    this.textIndexStatsCache = new HashMap<>();
     this.averageDegreeCache = new HashMap<>();
     this.meanEdgesPerConnectedPairCache = new HashMap<>();
     // Some tests subclass StatisticsProvider with a null database, overriding every method that would
@@ -116,6 +120,7 @@ public class StatisticsProvider {
   private void collectIndexStatistics(final DocumentType type) {
     final String typeName = type.getName();
     final List<IndexStatistics> indexStatsList = new ArrayList<>();
+    List<IndexStatistics> textIndexStatsList = null;
 
     // Polymorphic: an index declared on a supertype is inherited by this type and is just as seekable from
     // it, so leaving it out of the statistics is what made the planner fall back to a full label scan for a
@@ -126,8 +131,19 @@ public class StatisticsProvider {
       // Only a key index can anchor a seek or a range scan: a FULL_TEXT, vector or geospatial index handed an
       // equality answers by token or similarity, and misses what it cannot tokenize (issue #8439)
       final List<String> propertyNames = index.getPropertyNamesIfExactKeyLookup();
-      if (propertyNames == null)
+      if (propertyNames == null) {
+        // A TEXT index answers CONTAINS, STARTS WITH and ENDS WITH by its trigrams (issue #13472), in a list of its own
+        try {
+          if (TextTrigramAnalyzer.isTextIndex(index)) {
+            if (textIndexStatsList == null)
+              textIndexStatsList = new ArrayList<>(1);
+            textIndexStatsList.add(new IndexStatistics(typeName, index.getPropertyNames(), false, index.getName(), false, false));
+          }
+        } catch (final IndexException e) {
+          // dropped or rebuilt by a concurrent DDL while being read: not a candidate (issue #8918)
+        }
         continue;
+      }
       try {
         indexStatsList.add(new IndexStatistics(
             typeName,
@@ -146,6 +162,10 @@ public class StatisticsProvider {
     }
 
     indexStatsCache.put(typeName, indexStatsList);
+    if (textIndexStatsList != null)
+      textIndexStatsCache.put(typeName, textIndexStatsList);
+    else
+      textIndexStatsCache.remove(typeName);
   }
 
   /**
@@ -166,6 +186,17 @@ public class StatisticsProvider {
    */
   public List<IndexStatistics> getIndexesForType(final String typeName) {
     return indexStatsCache.getOrDefault(typeName, new ArrayList<>());
+  }
+
+  /**
+   * The Cypher TEXT indexes a type can be searched with, its supertypes' included (issue #13472). They are not in
+   * {@link #getIndexesForType}: a TEXT index holds the trigrams of a value, so it answers no seek and no range.
+   *
+   * @param typeName the type name
+   * @return the TEXT indexes, empty when there is none
+   */
+  public List<IndexStatistics> getTextIndexesForType(final String typeName) {
+    return textIndexStatsCache.getOrDefault(typeName, List.of());
   }
 
   /**
@@ -515,6 +546,7 @@ public class StatisticsProvider {
   public void clear() {
     typeStatsCache.clear();
     indexStatsCache.clear();
+    textIndexStatsCache.clear();
     averageDegreeCache.clear();
     meanEdgesPerConnectedPairCache.clear();
   }

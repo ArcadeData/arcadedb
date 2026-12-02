@@ -25,6 +25,8 @@ import com.arcadedb.database.DeferredExistenceChecks;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
@@ -590,18 +592,33 @@ public class CreateStep extends AbstractExecutionStep {
    * Sets properties on a document from a parameter that resolves to a map at runtime.
    * Used for bare parameter properties syntax (e.g., CREATE (n:User $props)).
    */
-  @SuppressWarnings("unchecked")
   private void setPropertiesFromParameter(final MutableDocument document, final String parameterName) {
-    final Object paramValue = context.getInputParameters().get(parameterName);
-    if (paramValue instanceof Map) {
-      for (final Map.Entry<String, Object> entry : ((Map<String, Object>) paramValue).entrySet()) {
-        final Object value = entry.getValue();
-        if (value != null)
-          document.set(entry.getKey(), convertTemporalForStorage(value, entry.getKey(), parameterName));
-        else
-          DocumentValidator.requireNullAllowed(document.getType(), entry.getKey(), null);
-      }
+    for (final Map.Entry<String, Object> entry : propertiesParameter(parameterName, "node").entrySet()) {
+      final Object value = entry.getValue();
+      if (value != null)
+        document.set(entry.getKey(), convertTemporalForStorage(value, entry.getKey(), parameterName));
+      else
+        DocumentValidator.requireNullAllowed(document.getType(), entry.getKey(), null);
     }
+  }
+
+  /**
+   * The map a bare parameter property pattern ({@code CREATE (n $p)}, {@code CREATE ()-[:R $p]->()}) takes its properties
+   * from. A value that is not a map, null included, is refused as Neo4j refuses it, before the element is created, instead of
+   * creating it without properties (issue #13288). A parameter the caller did not bind at all is refused earlier.
+   *
+   * @param element "node" or "relationship", for the message
+   */
+  @SuppressWarnings("unchecked")
+  private Map<String, Object> propertiesParameter(final String parameterName, final String element) {
+    final Object paramValue = context.getInputParameters().get(parameterName);
+    if (paramValue instanceof Map)
+      return (Map<String, Object>) paramValue;
+    if (paramValue == null)
+      throw new TypeMismatchException(
+          "Parameter '" + parameterName + "' provided for " + element + " creation is not a Map, instead got NO_VALUE");
+    throw new TypeMismatchException(
+        "Type mismatch for parameter '" + parameterName + "': expected Map but was " + CypherFunctionHelper.cypherTypeName(paramValue));
   }
 
   /**
@@ -667,12 +684,8 @@ public class CreateStep extends AbstractExecutionStep {
    * Builds an alternating key/value array of properties from a parameter that resolves to a map at
    * runtime. Used for bare parameter properties syntax (e.g., CREATE (a)-[:REL $props]->(b)).
    */
-  @SuppressWarnings("unchecked")
   private Object[] buildPropertiesFromParameter(final DocumentType edgeType, final String parameterName) {
-    final Object paramValue = context.getInputParameters().get(parameterName);
-    if (!(paramValue instanceof Map))
-      return null;
-    final Map<String, Object> map = (Map<String, Object>) paramValue;
+    final Map<String, Object> map = propertiesParameter(parameterName, "relationship");
     final List<Object> keyValues = new ArrayList<>(map.size() * 2);
     for (final Map.Entry<String, Object> entry : map.entrySet()) {
       final Object value = entry.getValue();

@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.BindMode;
 import org.testcontainers.containers.Container;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
 import org.testcontainers.containers.startupcheck.OneShotStartupCheckStrategy;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.MountableFile;
@@ -94,9 +95,13 @@ public final class ServerUnderTest implements AutoCloseable {
   private static final Duration READY_PAUSE    = Duration.ofSeconds(2);
   /** How long a {@code jcmd} inside the container may take: a wedged JVM must not hang the run. */
   private static final Duration JCMD_DEADLINE  = Duration.ofSeconds(30);
+  /** How long a short read inside the container ({@code /proc} of the server) may take before it is given up on. */
+  private static final Duration EXEC_DEADLINE  = Duration.ofSeconds(10);
 
   /** The death reason of a server whose container runs but which does not answer. */
   public static final String NOT_ANSWERING = "not answering /api/v1/ready";
+  /** The death reason of a cluster member whose container runs but which does not answer {@code /api/v1/health}. */
+  public static final String MEMBER_NOT_ANSWERING = "not answering /api/v1/health";
 
   private final GenericContainer<?> container;
   private final String              image;
@@ -165,6 +170,22 @@ public final class ServerUnderTest implements AutoCloseable {
    */
   public static ServerUnderTest start(final String image, final String cpuset, final int memLimitGb, final String heap,
       final Map<String, String> settings) {
+    return launch(image, cpuset, memLimitGb, heap, settings, null, null, "/api/v1/ready", Duration.ofSeconds(120));
+  }
+
+  /**
+   * Starts a member of a cluster: as {@link #start} but attached to {@code network} under the DNS name {@code alias}. It waits
+   * for {@code /api/v1/health} (90 s), not {@code /api/v1/ready}: with {@code readinessRequiresHA} the latter answers only once
+   * a leader is elected, and that wait belongs to the cluster, which reports a missing leader as such.
+   */
+  static ServerUnderTest startMember(final String image, final String cpuset, final int memLimitGb, final String heap,
+      final Map<String, String> settings, final Network network, final String alias) {
+    return launch(image, cpuset, memLimitGb, heap, settings, network, alias, "/api/v1/health", Duration.ofSeconds(90));
+  }
+
+  private static ServerUnderTest launch(final String image, final String cpuset, final int memLimitGb, final String heap,
+      final Map<String, String> settings, final Network network, final String alias, final String waitPath,
+      final Duration startupTimeout) {
     final Map<String, String> all = settings(settings);
 
     final String memoryOpts = "-Xms" + heap + " -Xmx" + heap;
@@ -186,10 +207,12 @@ public final class ServerUnderTest implements AutoCloseable {
     else
       container.withCommand(memoryOpts.split("\\s+"));
     container.withExposedPorts(HTTP_PORT, GRPC_PORT, BOLT_PORT, POSTGRES_PORT)
-        .withStartupTimeout(Duration.ofSeconds(120))
+        .withStartupTimeout(startupTimeout)
         .withFileSystemBind(hostDir.toString(), "/home/arcadedb/databases")
         .withCreateContainerCmdModifier(cmd -> cmd.getHostConfig().withCpusetCpus(cpuset).withMemory(memory).withMemorySwap(memory))
-        .waitingFor(Wait.forHttp("/api/v1/ready").forPort(HTTP_PORT).forStatusCode(204));
+        .waitingFor(Wait.forHttp(waitPath).forPort(HTTP_PORT).forStatusCode(204));
+    if (network != null)
+      container.withNetwork(network).withNetworkAliases(alias);
 
     ServerUnderTest server = null;
     try {
@@ -306,9 +329,23 @@ public final class ServerUnderTest implements AutoCloseable {
     return null;
   }
 
+  /**
+   * As {@link #deathReason()} for a member of a Raft cluster, probing {@code /api/v1/health} instead of {@code /api/v1/ready}:
+   * with {@code readinessRequiresHA} the latter answers 503 during an election or while the member lags, which is no death.
+   * A running member that misses every probe is {@link #MEMBER_NOT_ANSWERING}.
+   */
+  public String memberDeathReason() {
+    final String reason = deathReason(() -> answers("/api/v1/health"), this::stoppedReason, READY_PROBES, READY_PAUSE);
+    return NOT_ANSWERING.equals(reason) ? MEMBER_NOT_ANSWERING : reason;
+  }
+
   private boolean answersReady() {
+    return answers("/api/v1/ready");
+  }
+
+  private boolean answers(final String path) {
     try (final HttpClient client = HttpClient.newBuilder().connectTimeout(READY_TIMEOUT).build()) {
-      final HttpRequest request = HttpRequest.newBuilder(URI.create(httpUrl() + "/api/v1/ready")).timeout(READY_TIMEOUT).GET()
+      final HttpRequest request = HttpRequest.newBuilder(URI.create(httpUrl() + path)).timeout(READY_TIMEOUT).GET()
           .build();
       final int status = client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
       return status >= 200 && status < 300;
@@ -394,8 +431,20 @@ public final class ServerUnderTest implements AutoCloseable {
     return -1;
   }
 
-  /** The thread count of the server process as the host sees it; -1 when it cannot be read. */
-  private int threadCount() {
+  /**
+   * The thread count of the server process: read from {@code /proc/<pid>/status} on the host, or, where the host has no such file
+   * (Docker Desktop), from {@code /proc/1/status} inside the container; -1 when neither can be read. Works for the JVM and the
+   * native image alike, and sends the server no signal.
+   */
+  public int threadCount() {
+    final int host = hostThreadCount();
+    if (host >= 0)
+      return host;
+    final String status = exec(EXEC_DEADLINE, "cat", "/proc/1/status");
+    return status != null ? threadsOf(status) : -1;
+  }
+
+  private int hostThreadCount() {
     try {
       final InspectContainerResponse.ContainerState state = docker.inspectContainerCmd(container.getContainerId()).exec().getState();
       final Long pid = state != null ? state.getPidLong() : null;
@@ -408,6 +457,32 @@ public final class ServerUnderTest implements AutoCloseable {
     } catch (final IOException | RuntimeException e) {
       return -1;
     }
+  }
+
+  /**
+   * The file descriptors the server process holds open: the entries of {@code /proc/1/fd} inside the container (the server is
+   * PID 1 in the JVM and the native image alike); -1 when they cannot be listed.
+   */
+  public int openFiles() {
+    final String listing = exec(EXEC_DEADLINE, "ls", "/proc/1/fd");
+    return listing != null ? entriesOf(listing) : -1;
+  }
+
+  /** The non-blank lines of a listing, one entry per line. */
+  static int entriesOf(final String listing) {
+    int entries = 0;
+    for (final String line : listing.split("\\R"))
+      if (!line.isBlank())
+        entries++;
+    return entries;
+  }
+
+  /** The standard output of {@code command} run inside the container; null when it fails, exits non-zero or outlives {@code deadline}. */
+  private String exec(final Duration deadline, final String... command) {
+    final Container.ExecResult result = withDeadline(() -> container.execInContainer(command), deadline, command[0]);
+    if (result == null || result.getExitCode() != 0)
+      return null;
+    return result.getStdout();
   }
 
   /**

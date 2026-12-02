@@ -18,7 +18,11 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.query.OperationType;
+import com.arcadedb.utility.CollectionUtils;
+
 import java.util.List;
+import java.util.Set;
 
 /**
  * AST node for Cypher admin statements: user management, executed directly against the security manager, and
@@ -112,6 +116,12 @@ public class CypherAdminStatement implements CypherStatement {
   @Override
   public boolean isReadOnly() {
     return isTransactionsCommand();
+  }
+
+  /** Every one of them is an administration operation, the read-only {@code SHOW/TERMINATE TRANSACTIONS} included. */
+  @Override
+  public Set<OperationType> getOperationTypes() {
+    return CollectionUtils.singletonSet(OperationType.ADMIN);
   }
 
   // All structural query accessors (getMatchClauses, getReturnClause, hasCreate, ...) inherit the

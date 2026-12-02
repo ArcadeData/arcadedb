@@ -21,7 +21,6 @@ package com.arcadedb.query.opencypher.executor.steps;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
@@ -35,7 +34,9 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
+import com.arcadedb.query.opencypher.executor.DistinctKeySeek;
 import com.arcadedb.query.opencypher.executor.PartitionPruning;
+import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
@@ -47,6 +48,7 @@ import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
+import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
@@ -55,17 +57,15 @@ import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
-import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
-import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
-import com.arcadedb.utility.RidHashSet;
 import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
@@ -104,6 +104,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
   // concurrent queries (issue #4909).
   private static final Result       EMPTY_RESULT = new ResultInternal(Collections.emptyMap());
   private final Expression          dynamicIdExpression; // Pre-analyzed expression for runtime RID resolution (issue #3864)
+  // Whether that expression reads only what the input row binds, not the variable this step binds (WHERE id(a) = id(a) reads a, which
+  // the row does not hold: a null there is no answer for the row)
+  private final boolean             dynamicIdReadsOnlyTheRow;
   // The IN-lists of the WHERE filter a property index can answer, found once here rather than per input row (see InListSeek)
   private final List<InListSeek>    inListSeeks;
   // Display-only diagnostic fields surfaced through {@link #prettyPrint}. Mirrors the
@@ -231,6 +234,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
     this.idFilter = idFilter;
     this.evaluator = new ExpressionEvaluator(new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance()));
     this.dynamicIdExpression = whereFilter != null ? findIdValueExpression(whereFilter) : null;
+    this.dynamicIdReadsOnlyTheRow = dynamicIdExpression != null
+        && !WhereClause.collectExpressionVariables(dynamicIdExpression).contains(variable);
     // When the dynamic ID expression handles {@code id(variable) = X} via runtime RID lookup, the
     // same predicate is still present in the WHERE pushdown filter. Re-evaluating it row-by-row
     // would be wasted work, and after id() became Neo4j-compatible (returns Long instead of an RID
@@ -459,8 +464,14 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
               final Identifiable identifiable = iterator.next();
 
-              // Load the record if it's not already loaded
-              final Document record = identifiable.asDocument();
+              // Load the record if it's not already loaded. An index cursor answers RIDs, and a vertex a concurrent commit
+              // deleted since it answered is skipped, as the chained branch above does (issue #14058)
+              final Document record;
+              try {
+                record = identifiable.asDocument();
+              } catch (final RecordNotFoundException e) {
+                continue;
+              }
               if (record instanceof Vertex) {
                 final Vertex vertex = (Vertex) record;
 
@@ -661,14 +672,16 @@ public class MatchNodeStep extends AbstractExecutionStep {
     if ((effectiveIdFilter == null || effectiveIdFilter.isEmpty())
         && dynamicIdExpression != null && currentInputResult != null) {
       final Object resolved = evaluator.evaluate(dynamicIdExpression, currentInputResult, context);
-      if (resolved != null) {
-        if (resolved instanceof Identifiable identifiable)
-          effectiveIdFilter = identifiable.getIdentity().toString();
-        else if (resolved instanceof Number number)
-          effectiveIdFilter = IdFunction.decodeLongToRidString(number.longValue());
-        else
-          effectiveIdFilter = resolved.toString();
-      }
+      // id(n) = null is never true, and the equality was stripped from the filter: falling through would scan the whole type for a
+      // row that cannot match (issue #13236)
+      if (resolved == null && dynamicIdReadsOnlyTheRow)
+        return Collections.emptyIterator();
+      if (resolved instanceof Identifiable identifiable)
+        effectiveIdFilter = identifiable.getIdentity().toString();
+      else if (resolved instanceof Number number)
+        effectiveIdFilter = IdFunction.decodeLongToRidString(number.longValue());
+      else if (resolved != null)
+        effectiveIdFilter = resolved.toString();
     }
 
     // If ID filter is present, look up the specific vertex by ID.
@@ -1118,7 +1131,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
     boolean walkDependsOnTheRow = false;
 
     for (final InListSeek seek : inListSeeks) {
-      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult);
+      // no key type here: a RID spelled as text is not keyable by a numeric column (MultiTypeNodeIndexPlan), so the walk answers it
+      // with the same reading of = (issue #11933)
+      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult, null);
       if (keys == null) {
         // a list this row cannot resolve (an element that is a list, a value that is not one): the walk answers this row, and the
         // list of the next row may be one a seek answers
@@ -1307,7 +1322,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     }
     Iterator<Identifiable> result = found.iterator();
     if (rest != null) {
-      final DistinctKeySeek tail = new DistinctKeySeek(index, List.of(), rest, 0, false);
+      final DistinctKeySeek tail = new DistinctKeySeek(context, "MatchNodeStep", index, List.of(), rest, 0, false);
       openSeek = tail;
       result = new HeadThenTail(result, tail);
     }
@@ -1406,8 +1421,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
     if (best != null) {
       final String[] propertyNames = best.matchedProperties().toArray(new String[0]);
       final Object[] propertyValues = new Object[propertyNames.length];
+      // The WHERE compares with =, which reads a RID spelled as text as the id it stands for: that id is the key in a numeric
+      // column (issue #11933). The inline property map above compares through InlineProperties, which does not, and keeps the text
+      final Type[] keyTypes = best.index().getKeyTypes();
       for (int i = 0; i < propertyNames.length; i++)
-        propertyValues[i] = TemporalUtil.toIndexKey(equalityPredicates.get(propertyNames[i]));
+        propertyValues[i] = RidTextKeys.keyFor(TemporalUtil.toIndexKey(equalityPredicates.get(propertyNames[i])), keyTypes, i);
       return seekChosenIndex(best, label, propertyNames, propertyValues);
     }
 
@@ -1479,7 +1497,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       if (index == null)
         continue;
 
-      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult);
+      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult, index.getKeyTypes());
       if (keys != null && (bestKeys == null || keys.size() < bestKeys.size())) {
         bestIndex = index;
         bestProperty = seek.propertyName();
@@ -1508,10 +1526,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
   /**
    * The distinct index keys of the IN-list's elements, evaluated as {@code InExpression} evaluates them; null elements are
-   * dropped because they equal nothing. Null when the list cannot be resolved here or holds an element that is not a plain
-   * scalar, so the scan and the WHERE filter answer it (and raise the error a non-list right side deserves).
+   * dropped because they equal nothing. A RID spelled as text is the id it stands for in a numeric column (issue #11933). Null
+   * when the list cannot be resolved here or holds an element that is not a plain scalar, so the scan and the WHERE filter answer
+   * it (and raise the error a non-list right side deserves).
    */
-  private List<Object[]> resolveInListKeys(final InExpression in, final Result currentInputResult) {
+  private List<Object[]> resolveInListKeys(final InExpression in, final Result currentInputResult, final Type[] keyTypes) {
     final List<Expression> list = in.getList();
     final List<Object> elements = new ArrayList<>();
     try {
@@ -1531,125 +1550,20 @@ public class MatchNodeStep extends AbstractExecutionStep {
       return null;
     }
 
-    final Set<Object> distinct = new LinkedHashSet<>();
-    for (final Object element : elements) {
-      if (element == null)
-        continue;
-      if (element instanceof Collection<?> || element instanceof Map<?, ?> || element.getClass().isArray())
-        return null;
-      distinct.add(TemporalUtil.toIndexKey(element));
-    }
-
-    final List<Object[]> keys = new ArrayList<>(distinct.size());
-    for (final Object key : distinct)
-      keys.add(new Object[] { key });
-    return keys;
+    return DistinctKeySeek.keysOf(elements, keyTypes);
   }
 
   /**
-   * Every record the keys select, each once. Up to {@link ConsistentKeyLookup#MAX_ENTRIES} entries are read whole against
-   * one committed state; past that the keys are sought one at a time as the caller pulls, so a LIMIT stops the seek early,
-   * as in {@code NodeIndexSeek}. Null when a concurrent DDL dropped or rebuilt the index before the first cursor opened,
-   * for the scan to answer; once records have been returned, such a failure surfaces as it does on the optimizer path.
+   * Every record the keys select, each once ({@link DistinctKeySeek#open}). Null when a concurrent DDL dropped or rebuilt the
+   * index before the first cursor opened, for the scan to answer.
    */
   private Iterator<Identifiable> seekKeys(final TypeIndex index, final String label, final List<Object[]> keys) {
-    final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
-    final IndexCursor first;
-    final int nextKey;
-    try {
-      final IndexCursor consistent = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, keys);
-      first = consistent != null ? consistent : index.get(keys.getFirst());
-      nextKey = consistent != null ? keys.size() : 1;
-      if (!index.isUnchangedSince(subIndexes)) {
-        first.close();
-        return null;
-      }
-    } catch (final IndexException e) {
+    final DistinctKeySeek distinct = DistinctKeySeek.open(context, "MatchNodeStep", index, keys);
+    if (distinct == null)
       return null;
-    } catch (final IllegalArgumentException e) {
-      if (TypeIndex.isStaleRead(index, e) || !index.isReadyForQueries())
-        return null;
-      throw e;
-    }
     // A new seek is only opened once the one before it is drained, so there is never more than one to close
-    final DistinctKeySeek distinct = new DistinctKeySeek(index, keys, first, nextKey, true);
     openSeek = distinct;
     return Labels.isInheritedIndex(index, label) ? Labels.filterByLabel(distinct, context.getDatabase(), label) : distinct;
-  }
-
-  /**
-   * Streams the records of the seek keys, opening the next key's cursor only when the current one is drained and
-   * returning each RID once. The RIDs remembered are charged to the heap budget all queries share, as in
-   * {@code NodeIndexSeek}.
-   */
-  private final class DistinctKeySeek implements Iterator<Identifiable> {
-    private final TypeIndex          index;
-    private final List<Object[]>     keys;
-    private final WorkGuard          guard         = WorkGuard.forCommandDeadline(context);
-    private final OperationHeapLimit seenHeapLimit = OperationHeapLimit.of(context, "record addresses", "MatchNodeStep");
-    private       RidHashSet         seen;
-    private       IndexCursor        cursor;
-    private       int                nextKey;
-    private       Identifiable       next;
-
-    /** @param dedupe false for one range whose entries are distinct already: nothing is remembered then */
-    private DistinctKeySeek(final TypeIndex index, final List<Object[]> keys, final IndexCursor first, final int nextKey,
-        final boolean dedupe) {
-      this.index = index;
-      this.keys = keys;
-      this.cursor = first;
-      this.nextKey = nextKey;
-      this.seen = dedupe ? new RidHashSet() : null;
-    }
-
-    @Override
-    public boolean hasNext() {
-      while (next == null && cursor != null) {
-        guard.check();
-        if (cursor.hasNext()) {
-          final Identifiable identifiable = cursor.next();
-          if (seen == null) {
-            if (identifiable != null)
-              next = identifiable;
-          } else if (seen.add(identifiable.getIdentity())) {
-            seenHeapLimit.charge(RidHashSet.BYTES_PER_ENTRY);
-            next = identifiable;
-          }
-        } else {
-          cursor.close();
-          cursor = nextKey < keys.size() ? index.get(keys.get(nextKey++)) : null;
-          if (cursor == null)
-            releaseSeen();
-        }
-      }
-      return next != null;
-    }
-
-    /** Gives back the cursor and the heap the RIDs seen hold, whether the seek is drained or abandoned. Safe to call twice. */
-    private void close() {
-      if (cursor != null) {
-        cursor.close();
-        cursor = null;
-      }
-      next = null;
-      releaseSeen();
-    }
-
-    private void releaseSeen() {
-      if (seen != null) {
-        seen = null;
-        seenHeapLimit.release();
-      }
-    }
-
-    @Override
-    public Identifiable next() {
-      if (!hasNext())
-        throw new NoSuchElementException();
-      final Identifiable result = next;
-      next = null;
-      return result;
-    }
   }
 
   /**
