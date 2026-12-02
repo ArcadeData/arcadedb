@@ -128,6 +128,12 @@ class ArcadeGraphManagerDefaultSourceIT extends BaseGraphServerTest {
       assertThat(databaseNameOf((TraversalSource) manager.getScriptBinding("g"))).isEqualTo("graph");
       assertThat(databaseNameOf((TraversalSource) executorBindings.get("g"))).isEqualTo("graph");
 
+      // A LOOKUP THAT RESOLVED 'g' BEFORE THE REGISTRATION AND PUBLISHES AFTER IT DOES NOT LEAVE THE OLD DATABASE BEHIND
+      assertThat(databaseNameOf(manager.getTraversalSource("g", "alpha"))).isEqualTo("alpha");
+      assertThat(executorBindings.get("g")).isNull();
+      assertThat(databaseNameOf((TraversalSource) manager.getScriptBinding("g"))).isEqualTo("graph");
+      assertThat(databaseNameOf((TraversalSource) executorBindings.get("g"))).isEqualTo("graph");
+
       // A DATABASE THAT DOES NOT CHANGE WHAT 'g' RESOLVES TO LEAVES IT WHERE IT IS
       createDatabaseWithItems("zeta", 2);
       manager.onDatabaseRegistered("zeta");

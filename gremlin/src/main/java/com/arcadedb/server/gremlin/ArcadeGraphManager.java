@@ -189,7 +189,7 @@ public class ArcadeGraphManager implements GraphManager {
    * is created or dropped, and an entry kept under the alias would go on serving the database it first resolved to, while the
    * request is checked against the one it resolves to now.
    */
-  private TraversalSource getTraversalSource(final String traversalSourceName, final String dbName) {
+  TraversalSource getTraversalSource(final String traversalSourceName, final String dbName) {
     final boolean alias = !dbName.equals(traversalSourceName);
     if (alias)
       LogManager.instance().log(this, announceAliasMappingLevel(dbName), "Mapping 'g' alias to database '%s'", dbName);
@@ -229,8 +229,12 @@ public class ArcadeGraphManager implements GraphManager {
       return;
     if (ts == null)
       copy.remove(alias);
-    else if (copy.get(alias) != ts)
+    else if (copy.get(alias) != ts) {
       copy.put(alias, ts);
+      // THE DATABASE THIS LOOKUP RESOLVED TO MAY HAVE BEEN LEFT BEHIND BY A REGISTRATION THAT TOOK EFFECT BEFORE THE PUT AND DROPPED
+      // WHAT WAS PUBLISHED THEN: CHECKED AGAIN, ONLY WHEN THE PUBLISHED SOURCE CHANGES, SO THE COPY ENDS UP MATCHING WHAT IS RESOLVED NOW
+      dropMovedDefaultSource();
+    }
   }
 
   @Override
@@ -337,7 +341,8 @@ public class ArcadeGraphManager implements GraphManager {
    * A database was registered with the server, which may change the database {@code g} resolves to. The bindings of a script
    * request start as a copy of the executor's own global bindings, taken before the manager is asked for anything, and what they
    * hold for {@code g} wins over the live bindings of the script engine: {@code g} leaves that copy when it is over another
-   * database than the one it resolves to now, and the live bindings then give the request the right one.
+   * database than the one it resolves to now, and the live bindings then give the request the right one. What the registration
+   * changes is read from the server, so {@code databaseName} is not needed to decide.
    */
   void onDatabaseRegistered(final String databaseName) {
     dropMovedDefaultSource();
