@@ -166,7 +166,7 @@ class DefineFunctionLanguageMismatchTest extends TestHelper {
   }
 
   private int callFunction(final String query) {
-    try (final ResultSet rs = database.query("sql", query)) {
+    try (final ResultSet rs = database.command("sql", query)) {
       return ((Number) rs.next().getProperty("result")).intValue();
     }
   }

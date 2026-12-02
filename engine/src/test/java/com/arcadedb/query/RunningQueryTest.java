@@ -814,11 +814,11 @@ class RunningQueryTest {
       database.command("sqlscript", "DEFINE FUNCTION issue9689.answer \"return 42;\" LANGUAGE js;");
       try {
         try (final Background call = Background.run(registry, "alice", null,
-            q -> drain(database.query("sql", "SELECT `issue9689.spin`() AS v")))) {
+            q -> drain(database.command("sql", "SELECT `issue9689.spin`() AS v")))) {
           call.entry.terminate("root");
           call.awaitTerminated();
         }
-        try (final ResultSet rs = database.query("sql", "SELECT `issue9689.answer`() AS v")) {
+        try (final ResultSet rs = database.command("sql", "SELECT `issue9689.answer`() AS v")) {
           assertThat(rs.next().<Number>getProperty("v").intValue()).isEqualTo(42);
         }
       } finally {

@@ -126,7 +126,7 @@ class PolyglotFunctionTest extends TestHelper {
     String execute = (String) function.execute("UPPERCASE");
     assertThat(execute).isEqualTo("uppercase");
 
-    ResultSet resultSet = database.query("sql", """
+    ResultSet resultSet = database.command("sql", """
         SELECT `Test.lowercase`('UPPERCASE') as lowercase;
         """);
     assertThat(resultSet.next().<String>getProperty("lowercase")).isEqualTo("uppercase");

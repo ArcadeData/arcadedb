@@ -22,7 +22,6 @@ import com.arcadedb.database.Database;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.index.TypeIndex;
-import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -211,9 +210,9 @@ class HaSchemaDdlReplicationThreeNodeIT extends SharedClusterRaftHATest {
     awaitFunctionOnEveryServer(lib, "twice", true);
 
     // The replicated definition is a working function on the follower, not only a schema entry.
-    try (final ResultSet rs = onFollower.query("sql", "SELECT `" + lib + ".twice`(21) AS r")) {
-      assertThat(((Number) rs.next().getProperty("r")).intValue()).isEqualTo(42);
-    }
+    // Called through the schema of the follower: a SQL call of a JavaScript function is not a query (issue #14679), and command()
+    // would forward it to the leader
+    assertThat(((Number) onFollower.getSchema().getFunction(lib, "twice").execute(21)).intValue()).isEqualTo(42);
 
     // DEFINE FUNCTION into the library that now exists: the other branch of the statement.
     onLeader.command("sql", "DEFINE FUNCTION " + lib + ".thrice \"return n * 3;\" PARAMETERS [n] LANGUAGE js");

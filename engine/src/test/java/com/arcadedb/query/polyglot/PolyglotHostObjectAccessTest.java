@@ -105,7 +105,7 @@ class PolyglotHostObjectAccessTest extends TestHelper {
         "DEFINE FUNCTION eng.register 'database.getQueryEngine(\"java\").registerFunctions(\"java.lang.Math\"); return 1;' LANGUAGE js");
 
     assertThatThrownBy(() -> {
-      try (final ResultSet rs = database.query("sql", "SELECT `eng.register`() AS r")) {
+      try (final ResultSet rs = database.command("sql", "SELECT `eng.register`() AS r")) {
         rs.next();
       }
     }).hasStackTraceContaining("failed due to: Unknown identifier: registerFunctions");
