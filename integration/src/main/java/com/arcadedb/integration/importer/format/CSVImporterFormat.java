@@ -460,6 +460,9 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * The way out depends on where the header came from, so the message does too: a header read from the file can be fixed in the
    * file or replaced with the one setting this route reads, while a header that already came from that setting can only be fixed
    * there - telling its author to "supply the column names" would describe what they just did.
+   * <p>
+   * It also refuses a header that names a column twice (issue #14230). The comparison is case-sensitive, like property names, so
+   * {@code a} and {@code A} are two distinct columns.
    *
    * @param names          the header's column names, in order
    * @param headerSetting  the route's own header setting ({@code documentsHeader}, {@code verticesHeader} or
@@ -467,6 +470,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * @param fromTheSetting true when the names came from that setting, false when they are the first line of the file
    */
   private static void checkHeaderNames(final List<String> names, final String headerSetting, final boolean fromTheSetting) {
+    final Set<String> seen = new HashSet<>();
     for (int i = 0; i < names.size(); i++) {
       final String name = names.get(i);
       if (name == null || name.isBlank()) {
@@ -479,6 +483,15 @@ public class CSVImporterFormat extends AbstractImporterFormat {
                 // LINE WOULD BE IMPORTED AS THE FIRST RECORD
                 + headerSetting.replace("Header", "SkipEntries") + " 1, so that the header line of the file is not read as data");
       }
+
+      // A NAME TWICE IS ONE PROPERTY, SO ONE OF THE TWO COLUMNS WOULD BE DROPPED WITHOUT A WORD (BEFORE ISSUE #14230 THE ANALYSIS
+      // ALSO INDEXED A NEW PROPERTY BY HOW MANY EXISTED, SO EVERY LATER COLUMN WAS STORED UNDER THE NEXT NAME). WHICH OF THE TWO
+      // COLUMNS KEEPS THE NAME IS THE USER'S CALL
+      if (!seen.add(name))
+        throw new ImportException((fromTheSetting ?
+            "The header supplied with the -" + headerSetting + " setting" :
+            "The header on the first line of the file") + " names '" + name + "' more than once (column " + (i + 1) + " of "
+            + names.size() + " repeats an earlier column): give every column a distinct name");
     }
   }
 
@@ -1452,7 +1465,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
           entity.setRowSize(row);
           for (int i = 0; i < row.length; ++i) {
-            entity.getOrCreateProperty(fieldNames.get(i), row[i]);
+            entity.getOrCreateProperty(fieldNames.get(i), row[i], i);
           }
         }
       }
