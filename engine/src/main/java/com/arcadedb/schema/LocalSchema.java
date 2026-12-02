@@ -52,6 +52,7 @@ import com.arcadedb.event.*;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
+import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -4168,8 +4169,27 @@ public class LocalSchema implements Schema {
    */
   public <RET> RET executeDroppingFiles(final String statement, final Collection<Integer> filesToProbe,
       final Collection<Integer> filesToLock, final Callable<RET> mutation) {
+    // BEFORE THE FIRST STATE CHANGE OF THE MUTATION, WHICH CAN BE ONE OF AN OBJECT IT DOES NOT RESTORE WHEN THE SCHEMA FRAME REFUSES IT
+    // LATER: A TypeIndex TAKES ITS SUB-INDEXES OUT OF SERVICE BEFORE IT ASKS THE SCHEMA TO DROP THEM (issue #14360)
+    requireReadWriteMode(statement);
     requireFilesCanBeDeleted(statement, filesToProbe);
     return database.executeLockingFiles(filesToLock, mutation);
+  }
+
+  /**
+   * Refuses, before anything changes, a statement that creates, moves or deletes files of a database open in read-only mode: that
+   * handle owns nothing of its directory, and the schema it would then write is never saved (issue #14360). The one test of the mode
+   * for every door a schema change takes: {@link #recordFileChanges}, {@link #executeDroppingFiles} and the rename of a type, which
+   * moves its files before it opens a frame. Never refuses while the schema is being loaded: that is no change of it, and
+   * {@link #recordFileChanges} does not frame it either.
+   *
+   * @param statement what the statement does, for the message: "drop the index 'T[p]'"
+   *
+   * @throws DatabaseIsReadOnlyException when the database is open in read-only mode
+   */
+  void requireReadWriteMode(final String statement) {
+    if (database.getMode() == ComponentFile.MODE.READ_ONLY && !readingFromFile && loadInRamCompleted)
+      throw new DatabaseIsReadOnlyException("Cannot " + statement + ": the database is open in read-only mode");
   }
 
   /**
@@ -7108,6 +7128,10 @@ public class LocalSchema implements Schema {
         throw new DatabaseOperationException("Error on updating the schema", e);
       }
     }
+
+    // A DATABASE OPEN IN READ-ONLY MODE OWNS NOTHING OF ITS DIRECTORY: A SCHEMA CHANGE THROUGH THE JAVA API USED TO CREATE FILES THERE AND, FOR A
+    // DROP, DELETE THE FILES OF THE TYPE OR THE INDEX (THE SQL STATEMENTS AND THE RECORD WRITES WERE REFUSED, THIS WAS NOT)
+    requireReadWriteMode("change the schema");
 
     // READ AND MARKED UNDER THE WRITE LOCK, INSIDE THE CALLBACK BELOW (issue #11040): read before the lock, it is stale by
     // the time a caller that waited for the lock decides whether to restore it
