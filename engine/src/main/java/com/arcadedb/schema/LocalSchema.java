@@ -52,6 +52,7 @@ import com.arcadedb.event.*;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
+import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -215,6 +216,10 @@ public class LocalSchema implements Schema {
       LSMTreeIndexCompacted.UNIQUE_INDEX_EXT, //
       LSMTreeIndexCompacted.NOTUNIQUE_INDEX_EXT, //
       LSMTreeIndexBloomFilter.FILE_EXT);
+
+  // The statuses an index is taken out of service from, and given back from, by the statements that drop indexes (executeDroppingFiles)
+  private static final IndexInternal.INDEX_STATUS[]          AVAILABLE_ONLY                = { IndexInternal.INDEX_STATUS.AVAILABLE };
+  private static final IndexInternal.INDEX_STATUS[]          UNAVAILABLE_ONLY              = { IndexInternal.INDEX_STATUS.UNAVAILABLE };
 
   final               IndexFactory                           indexFactory                  = new IndexFactory();
   /**
@@ -2802,16 +2807,23 @@ public class LocalSchema implements Schema {
       // sub-index before it dropped and saved - the wrapper kept covering a subset of the buckets, and the records of the others
       // were invisible to it. Everything that can refuse is asked before the first change
       final List<Integer> fileIds = new ArrayList<>();
+      final List<IndexInternal> subIndexes = new ArrayList<>();
       for (final String indexName : indexNames) {
         checkIndexIsNotBackingAConstraint(indexName);
         final IndexInternal index = lookupIndex(indexName);
-        if (index != null)
+        if (index != null) {
           fileIds.addAll(index.getFileIds());
+          // a type index is dropped through its sub-indexes, which are the ones a compaction holds: getIndexesOnBuckets() lists every one
+          if (index instanceof TypeIndex typeIndex)
+            subIndexes.addAll(Arrays.asList(typeIndex.getIndexesOnBuckets()));
+          else
+            subIndexes.add(index);
+        }
       }
 
       executeDroppingFiles(
           indexNames.size() == 1 ? "drop the index '" + indexNames.iterator().next() + "'" : "drop the indexes " + indexNames,
-          fileIds, () -> {
+          fileIds, fileIds, subIndexes, () -> {
             for (final String indexName : indexNames)
               dropIndexInternal(indexName);
             return null;
@@ -3838,8 +3850,9 @@ public class LocalSchema implements Schema {
         // probed here, and the locks of the index files taken once, up front, so the drops below re-acquire what is held
         final List<Integer> filesOfTheDrop = new ArrayList<>();
         final List<Integer> indexFilesOfTheDrop = new ArrayList<>();
-        collectFilesOfTheDrop(type, filesOfTheDrop, indexFilesOfTheDrop);
-        executeDroppingFiles("drop the type '" + type.getName() + "'", filesOfTheDrop, indexFilesOfTheDrop, () -> {
+        final List<IndexInternal> subIndexesOfTheDrop = new ArrayList<>();
+        collectFilesOfTheDrop(type, filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop);
+        executeDroppingFiles("drop the type '" + type.getName() + "'", filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop, () -> {
           dropTypeInternal(type, typeName, canonicalTypeName);
           return null;
         });
@@ -3877,13 +3890,14 @@ public class LocalSchema implements Schema {
 
     final List<Integer> filesOfTheDrop = new ArrayList<>();
     final List<Integer> indexFilesOfTheDrop = new ArrayList<>();
+    final List<IndexInternal> subIndexesOfTheDrop = new ArrayList<>();
     final LocalDocumentType backingType = getTypeOrNull(backingTypeName);
     if (backingType != null) {
       // #12318: a sub type linked to the backing type before #11204 can hold an index on a property only the backing type declares
       checkNoSubTypeIndexLosesItsProperty(backingType);
-      collectFilesOfTheDrop(backingType, filesOfTheDrop, indexFilesOfTheDrop);
+      collectFilesOfTheDrop(backingType, filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop);
     }
-    return executeDroppingFiles(statement, filesOfTheDrop, indexFilesOfTheDrop, mutation);
+    return executeDroppingFiles(statement, filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop, mutation);
   }
 
   /**
@@ -4055,7 +4069,8 @@ public class LocalSchema implements Schema {
    * because their locks are taken up front. An index naming a type that does not exist is refused here: the drop of it would
    * fail on that name after the sub types were unlinked.
    */
-  private void collectFilesOfTheDrop(final LocalDocumentType type, final List<Integer> files, final List<Integer> indexFiles) {
+  private void collectFilesOfTheDrop(final LocalDocumentType type, final List<Integer> files, final List<Integer> indexFiles,
+      final List<IndexInternal> subIndexes) {
     final Set<Integer> ownBucketIds = new HashSet<>(type.getBucketIds(false));
     final Collection<TypeIndex> declared = type.getAllIndexes(false);
     for (final TypeIndex index : type.getAllIndexes(true)) {
@@ -4072,6 +4087,7 @@ public class LocalSchema implements Schema {
             throw new SchemaException("Cannot drop the type '" + type.getName() + "': its index '" + subIndex.getName()
                 + "' names the type '" + subIndex.getTypeName() + "', which does not exist. Nothing was changed");
           indexFiles.addAll(subIndex.getFileIds());
+          subIndexes.add(subIndex);
         }
     }
     files.addAll(indexFiles);
@@ -4168,8 +4184,89 @@ public class LocalSchema implements Schema {
    */
   public <RET> RET executeDroppingFiles(final String statement, final Collection<Integer> filesToProbe,
       final Collection<Integer> filesToLock, final Callable<RET> mutation) {
+    return executeDroppingFiles(statement, filesToProbe, filesToLock, List.of(), mutation);
+  }
+
+  /**
+   * As {@link #executeDroppingFiles(String, Collection, Collection, Callable)} for a statement that drops indexes: every one of
+   * {@code indexesToDrop} (the bucket-level indexes, not the type indexes that wrap them) is taken out of service before the mutation
+   * starts, and a compaction that holds one of them refuses the whole statement before it changes anything.
+   * <p>
+   * {@link TypeIndex#drop} takes the sub-indexes of ONE index and refuses with a {@link NeedRetryException} when one of them is being
+   * compacted, which is a refusal of that index only: asked one index at a time, it came after the sub types of a dropped type were
+   * unlinked, after the first index of {@code TRUNCATE TYPE} or {@code DROP INDEX *} was gone, and the schema was saved in that state.
+   * A compaction is scheduled by the commit of any writer, so no statement can know beforehand that none is.
+   */
+  public <RET> RET executeDroppingFiles(final String statement, final Collection<Integer> filesToProbe,
+      final Collection<Integer> filesToLock, final Collection<? extends IndexInternal> indexesToDrop, final Callable<RET> mutation) {
+    // BEFORE THE FIRST STATE CHANGE OF THE MUTATION, WHICH CAN BE ONE OF AN OBJECT IT DOES NOT RESTORE WHEN THE SCHEMA FRAME REFUSES IT
+    // LATER: A TypeIndex TAKES ITS SUB-INDEXES OUT OF SERVICE BEFORE IT ASKS THE SCHEMA TO DROP THEM (issue #14360), and so does the
+    // taking of the indexes below
+    requireReadWriteMode(statement);
     requireFilesCanBeDeleted(statement, filesToProbe);
-    return database.executeLockingFiles(filesToLock, mutation);
+    final List<IndexInternal> taken = takeIndexesOutOfServiceForDrop(statement, indexesToDrop);
+    try {
+      return database.executeLockingFiles(filesToLock, mutation);
+    } finally {
+      giveBackIndexes(taken);
+    }
+  }
+
+  /**
+   * Takes out of service (AVAILABLE to UNAVAILABLE), before the first change of a statement, every index it is going to drop. An
+   * index that is out of service already is accepted as it is, as {@link TypeIndex#drop} accepts it, and is not given back by
+   * {@link #giveBackIndexes}.
+   *
+   * @return the indexes this call took out of service
+   *
+   * @throws NeedRetryException when one of the indexes is being compacted: the ones taken are given back, nothing was changed
+   */
+  private List<IndexInternal> takeIndexesOutOfServiceForDrop(final String statement, final Collection<? extends IndexInternal> indexes) {
+    final List<IndexInternal> taken = new ArrayList<>(indexes.size());
+    for (final IndexInternal index : indexes) {
+      if (index.setStatus(AVAILABLE_ONLY, IndexInternal.INDEX_STATUS.UNAVAILABLE))
+        taken.add(index);
+      else if (!index.setStatus(UNAVAILABLE_ONLY, IndexInternal.INDEX_STATUS.UNAVAILABLE)) {
+        giveBackIndexes(taken);
+        throw new NeedRetryException("Cannot " + statement + " because the index '"
+            + (index.getTypeIndex() != null ? index.getTypeIndex().getName() : index.getName())
+            + "' is being compacted. Nothing was changed: retry the statement once the compaction is over");
+      }
+    }
+    return taken;
+  }
+
+  /**
+   * Gives back the indexes {@link #takeIndexesOutOfServiceForDrop} took and the statement did not drop. Not the sub-indexes of a type
+   * index whose drop has started ({@link TypeIndex#isDropping()}): a drop that fails past its first sub-index leaves the survivors out
+   * of service on purpose, the wrapper answers no query until the drop is run again, and a survivor given back could be taken by a
+   * compaction that refuses that run.
+   */
+  private void giveBackIndexes(final List<IndexInternal> taken) {
+    for (final IndexInternal index : taken) {
+      final TypeIndex typeIndex = index.getTypeIndex();
+      if (typeIndex != null && typeIndex.isDropping())
+        continue;
+
+      if (lookupIndex(index.getName()) == index)
+        index.setStatus(UNAVAILABLE_ONLY, IndexInternal.INDEX_STATUS.AVAILABLE);
+    }
+  }
+
+  /**
+   * Refuses, before anything changes, a statement that creates, moves or deletes files of a database open in read-only mode: that
+   * handle owns nothing of its directory, and the schema it would then write is never saved (issue #14360). The one test of the mode
+   * for every door a schema change takes: {@link #recordFileChanges}, {@link #executeDroppingFiles} and the rename of a type, which
+   * moves its files before it opens a frame. Never refuses while the schema is being loaded: that is no change of it, and
+   * {@link #recordFileChanges} does not frame it either.
+   *
+   * @param statement what the statement does, for the message: "drop the index 'T[p]'"
+   *
+   * @throws DatabaseIsReadOnlyException when the database is open in read-only mode
+   */
+  void requireReadWriteMode(final String statement) {
+    if (database.getMode() == ComponentFile.MODE.READ_ONLY && !readingFromFile && loadInRamCompleted)
+      throw new DatabaseIsReadOnlyException("Cannot " + statement + ": the database is open in read-only mode");
   }
 
   /**
@@ -4692,16 +4789,18 @@ public class LocalSchema implements Schema {
         // issue #10589: the files of the indexes and of the bucket are probed before the first index is dropped
         final List<String> indexNames = new ArrayList<>();
         final List<Integer> indexFileIds = new ArrayList<>();
+        final List<IndexInternal> bucketIndexes = new ArrayList<>();
         for (final IndexInternal idx : new ArrayList<>(indexMap.values()))
           if (idx.getAssociatedBucketId() == bucket.getFileId()) {
             indexNames.add(idx.getName());
             indexFileIds.addAll(idx.getFileIds());
+            bucketIndexes.add(idx);
           }
 
         final List<Integer> filesOfTheDrop = new ArrayList<>(indexFileIds);
         filesOfTheDrop.add(bucket.getFileId());
 
-        executeDroppingFiles("drop the bucket '" + bucketName + "'", filesOfTheDrop, indexFileIds, () -> {
+        executeDroppingFiles("drop the bucket '" + bucketName + "'", filesOfTheDrop, indexFileIds, bucketIndexes, () -> {
           for (final String indexName : indexNames)
             dropIndexInternal(indexName);
 
@@ -5298,6 +5397,7 @@ public class LocalSchema implements Schema {
                       // the full ancestor chain: reading it as anything else would make put/remove miss them.
                       index = new LSMTreeGeoIndex((LSMTreeIndex) index, precision, GeoIndexMetadata.readTokenization(indexJSON),
                           GeoIndexMetadata.readPlanar(indexJSON));
+                      ((LSMTreeGeoIndex) index).setBoundedDetail(GeoIndexMetadata.readBoundedDetail(indexJSON));
                       publishIndexDuringLoad(registeredName, index);
                     } else if (configuredIndexType.equalsIgnoreCase(Schema.INDEX_TYPE.LSM_SPARSE_VECTOR.toString())) {
                       final LSMSparseVectorIndexMetadata sparseMeta = new LSMSparseVectorIndexMetadata(typeName, properties, -1);
@@ -7107,6 +7207,10 @@ public class LocalSchema implements Schema {
         throw new DatabaseOperationException("Error on updating the schema", e);
       }
     }
+
+    // A DATABASE OPEN IN READ-ONLY MODE OWNS NOTHING OF ITS DIRECTORY: A SCHEMA CHANGE THROUGH THE JAVA API USED TO CREATE FILES THERE AND, FOR A
+    // DROP, DELETE THE FILES OF THE TYPE OR THE INDEX (THE SQL STATEMENTS AND THE RECORD WRITES WERE REFUSED, THIS WAS NOT)
+    requireReadWriteMode("change the schema");
 
     // READ AND MARKED UNDER THE WRITE LOCK, INSIDE THE CALLBACK BELOW (issue #11040): read before the lock, it is stale by
     // the time a caller that waited for the lock decides whether to restore it

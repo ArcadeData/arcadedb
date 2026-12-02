@@ -40,6 +40,18 @@ import java.util.Map;
  */
 @SuppressWarnings("unchecked")
 public class DateTimeConstructorFunction implements StatelessFunction {
+  private final boolean realtime;
+
+  /** The statement clock: {@code datetime()}, {@code datetime.statement()} and {@code datetime.transaction()}. */
+  public DateTimeConstructorFunction() {
+    this(false);
+  }
+
+  /** @param realtime true for {@code datetime.realtime()}, which reads the wall clock at each evaluation (issue #13853) */
+  public DateTimeConstructorFunction(final boolean realtime) {
+    this.realtime = realtime;
+  }
+
   @Override
   public String getName() {
     return "datetime";
@@ -61,7 +73,7 @@ public class DateTimeConstructorFunction implements StatelessFunction {
     // No argument means "now". checkArity() lets a null array through for a zero-minimum function, so treat it as empty
     // rather than dereferencing it (issue #5602).
     if (args == null || args.length == 0)
-      return CypherFunctionHelper.getStatementTime(context).get("datetime");
+      return realtime ? CypherFunctionHelper.getRealtimeValue("datetime") : CypherFunctionHelper.getStatementTime(context).get("datetime");
     if (args[0] == null)
       return null;
     if (args[0] instanceof String) {
@@ -73,7 +85,7 @@ public class DateTimeConstructorFunction implements StatelessFunction {
         throw new CommandSemanticException("datetime() " + e.getMessage());
       } catch (final Exception e) {
         try {
-          return new CypherDateTime(CypherFunctionHelper.getStatementTime(context, ZoneId.of(str)));
+          return new CypherDateTime(CypherFunctionHelper.getClockTime(context, ZoneId.of(str), realtime));
         } catch (final Exception e2) {
           // Neither a valid datetime nor a valid timezone: determined entirely by the supplied string, so it is a
           // client error (HTTP 400) rather than a CommandExecutionException (HTTP 500). See issue #5794.
@@ -87,7 +99,7 @@ public class DateTimeConstructorFunction implements StatelessFunction {
       // with no year, which defaulted to January 1 of the current year
       try {
         if (map.size() == 1 && map.containsKey("timezone") && map.get("timezone") != null) {
-          final ZonedDateTime now = CypherFunctionHelper.getStatementTime(context, TemporalUtil.parseZone(map.get("timezone").toString()));
+          final ZonedDateTime now = CypherFunctionHelper.getClockTime(context, TemporalUtil.parseZone(map.get("timezone").toString()), realtime);
           return new CypherDateTime(now);
         }
         return CypherDateTime.fromMap(map);
