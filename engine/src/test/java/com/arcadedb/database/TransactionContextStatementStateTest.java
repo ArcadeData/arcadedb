@@ -18,6 +18,7 @@
  */
 package com.arcadedb.database;
 
+import com.arcadedb.engine.TransactionManager.VertexChange;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
@@ -27,6 +28,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #10346: a statement that fails is taken back by putting the state of its transaction back, and a field a later change adds to
@@ -193,5 +195,42 @@ class TransactionContextStatementStateTest {
   private static boolean isScalar(final Class<?> type) {
     return type.isPrimitive() || type.isEnum() || type == String.class || type == Boolean.class || type == Integer.class
         || type == Long.class || Number.class.isAssignableFrom(type);
+  }
+
+  /*
+   * Issue #12123: a follower commit refused because a replicated apply wrote the page of a vertex it links to said the vertex "was
+   * deleted by a concurrent transaction" although nothing deleted it. Each cause of the refusal has its own wording; the exception and
+   * its retry are unchanged (the commit paths are covered by {@code ReplicatedApplyEdgeListHeadMergeTest} and
+   * {@code EdgeListConcurrentCommitTest}).
+   */
+  private static final RID RID = new RID(1, 0);
+
+  // Regression: #12123
+  @Test
+  void aDeletedVertexIsReportedAsDeleted() {
+    assertThat(TransactionContext.vertexChangedSinceBeginMessage(RID, VertexChange.DELETED))
+        .isEqualTo("Record #1:0 was deleted by a concurrent transaction. Please retry the operation");
+  }
+
+  // Regression: #12123
+  @Test
+  void aReplicatedPageWriteIsNotReportedAsADelete() {
+    assertThat(TransactionContext.vertexChangedSinceBeginMessage(RID, VertexChange.PAGE_REPLICATED))
+        .isEqualTo("The page of record #1:0 was written by a replicated transaction after this transaction began. Please retry the operation")
+        .doesNotContain("deleted");
+  }
+
+  // Regression: #12123
+  @Test
+  void aDroppedBucketIsReportedAsDropped() {
+    assertThat(TransactionContext.vertexChangedSinceBeginMessage(RID, VertexChange.BUCKET_DROPPED))
+        .isEqualTo("The bucket of record #1:0 was dropped after this transaction began. Please retry the operation");
+  }
+
+  // Regression: #12123
+  @Test
+  void anUnchangedVertexHasNoRefusal() {
+    assertThatThrownBy(() -> TransactionContext.vertexChangedSinceBeginMessage(RID, VertexChange.NONE))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 }

@@ -36,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Issue #12809, over the wire: a property attribute, an index definition, a script statement or a procedure argument the statement
  * alone decides is wrong answers 400 with its message, and so does a constraint the stored records violate, never 500 with a
- * stack trace in the server log. The engine half is {@code Issue12809ClientMistakesTest}; this pins the status each type is
+ * stack trace in the server log. The engine half is {@code SqlCallerMistakesTest}; this pins the status each type is
  * answered with by {@code AbstractServerHttpHandler}.
  */
 class Issue12809ClientMistakesHttpIT extends BaseGraphServerTest {
