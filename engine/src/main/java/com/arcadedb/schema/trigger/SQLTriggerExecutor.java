@@ -34,7 +34,6 @@ import com.arcadedb.schema.Trigger;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.logging.Level;
 
 /**
  * Executor for SQL-based trigger actions.
@@ -97,7 +96,7 @@ public class SQLTriggerExecutor implements TriggerExecutor {
     } catch (final UserCodeNesting.UserCodeNestingException e) {
       throw e;
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error executing SQL trigger '%s': %s", e, triggerName, e.getMessage());
+      LogManager.instance().log(this, TriggerExecutionException.logLevelOf(e), "Error executing SQL trigger '%s': %s", e, triggerName, e.getMessage());
       throw new TriggerExecutionException("SQL trigger '" + triggerName + "' failed: " + e.getMessage(), e);
     }
   }
@@ -129,7 +128,7 @@ public class SQLTriggerExecutor implements TriggerExecutor {
     } catch (final UserCodeNesting.UserCodeNestingException e) {
       throw e;
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error executing SQL trigger '%s': %s", e, triggerName, e.getMessage());
+      LogManager.instance().log(this, TriggerExecutionException.logLevelOf(e), "Error executing SQL trigger '%s': %s", e, triggerName, e.getMessage());
       throw new TriggerExecutionException("SQL trigger '" + triggerName + "' failed: " + e.getMessage(), e);
     }
   }

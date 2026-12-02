@@ -26,6 +26,7 @@ import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.LockTimeoutException;
 import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.polyglot.GraalPolyglotEngine;
@@ -160,15 +161,33 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       throw e;
     } catch (final PolyglotException e) {
       rethrowNestingRefusal(e);
-      LogManager.instance().log(this, Level.SEVERE, "Error executing JavaScript trigger '%s': %s", e, triggerName,
-          GraalPolyglotEngine.endUserMessage(e, true));
-      throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " +
-          GraalPolyglotEngine.endUserMessage(e, true), e);
+      throw failure(e);
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error executing JavaScript trigger '%s': %s", e, triggerName,
-          e.getMessage());
+      LogManager.instance().log(this, TriggerExecutionException.logLevelOf(e), "Error executing JavaScript trigger '%s': %s", e,
+          triggerName, e.getMessage());
       throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " + e.getMessage(), e);
     }
+  }
+
+  /**
+   * The failure of the script, carrying as its cause what failed rather than the {@link PolyglotException} around it, so every
+   * protocol classifies a trigger failure as what its body hit. A Java exception a host call raised (a statement the script ran on
+   * a type that does not exist) is that exception. An error the script itself threw or ran into - {@code throw new Error(...)}, the
+   * documented way for a trigger to refuse a write, or a {@code TypeError} - is the caller's code refusing the write, a
+   * {@link ValidationException}. Anything else (an internal error of the language, a cancellation, exhausted resources) stays the
+   * server fault it was.
+   */
+  private TriggerExecutionException failure(final PolyglotException e) {
+    final String message = "JavaScript trigger '" + triggerName + "' failed: " + GraalPolyglotEngine.endUserMessage(e, true);
+    final Throwable cause;
+    if (e.isHostException())
+      cause = e.asHostException();
+    else if (e.isGuestException() && !e.isInternalError() && !e.isCancelled() && !e.isResourceExhausted() && !e.isInterrupted())
+      cause = new ValidationException(message, e);
+    else
+      cause = e;
+    LogManager.instance().log(this, TriggerExecutionException.logLevelOf(cause), "Error executing %s", e, message);
+    return new TriggerExecutionException(message, cause);
   }
 
   /**
@@ -205,13 +224,10 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
       throw e;
     } catch (final PolyglotException e) {
       rethrowNestingRefusal(e);
-      LogManager.instance().log(this, Level.SEVERE, "Error executing JavaScript trigger '%s': %s", e, triggerName,
-          GraalPolyglotEngine.endUserMessage(e, true));
-      throw new TriggerExecutionException(
-          "JavaScript trigger '" + triggerName + "' failed: " + GraalPolyglotEngine.endUserMessage(e, true), e);
+      throw failure(e);
     } catch (final Exception e) {
-      LogManager.instance().log(this, Level.SEVERE, "Error executing JavaScript trigger '%s': %s", e, triggerName,
-          e.getMessage());
+      LogManager.instance().log(this, TriggerExecutionException.logLevelOf(e), "Error executing JavaScript trigger '%s': %s", e,
+          triggerName, e.getMessage());
       throw new TriggerExecutionException("JavaScript trigger '" + triggerName + "' failed: " + e.getMessage(), e);
     }
   }
