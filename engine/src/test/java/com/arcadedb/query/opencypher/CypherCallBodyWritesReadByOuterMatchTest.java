@@ -108,6 +108,23 @@ class CypherCallBodyWritesReadByOuterMatchTest extends TestHelper {
   }
 
   @Test
+  void anIsolatedCreationIsNotFedToAWalkThatOnlyMeetsNodesAtTheEndOfAnEdge() {
+    // the end of the walk is reached through an edge, so a node created with no edge is not met by it
+    assertThat(explain("MATCH p=(n:N)-[*1..3]->() CALL (n) { CREATE (:X) RETURN 1 AS x } RETURN count(*) AS c")).doesNotContain("EAGER");
+    assertThat(explain("MATCH (a:N)-[r]->(b) CALL (a) { CREATE (:X) RETURN 1 AS x } RETURN count(*) AS c")).doesNotContain("EAGER");
+    // a node of the pattern that no label names and that starts it is scanned, and finds it
+    assertThat(explain("MATCH (n) CALL (n) { CREATE (:X) RETURN 1 AS x } RETURN count(*) AS c")).contains("EAGER");
+    // one created with an edge can be met by the walk
+    assertThat(explain("MATCH p=(n:N)-[*1..3]->() CALL (n) { CREATE (n)-[:R]->(:X) RETURN 1 AS x } RETURN count(*) AS c")).contains("EAGER");
+  }
+
+  private String explain(final String cypher) {
+    try (final ResultSet plan = database.command("opencypher", "EXPLAIN " + cypher)) {
+      return plan.next().getProperty("executionPlanAsString");
+    }
+  }
+
+  @Test
   void aBodyThatCreatesAnotherLabelStillStreams() {
     seedLabelA();
     assertThat(rows("MATCH (n:A) CALL { WITH n CREATE (:B {p: n.p}) } RETURN n.p AS p")).isEqualTo(SIZE);

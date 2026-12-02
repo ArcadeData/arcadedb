@@ -115,6 +115,9 @@ public final class CypherEagernessAnalyzer {
   private final Set<String> readRelationshipTypes  = new HashSet<>();
   private       boolean     anyRead                = false;
   private       boolean     readsAnyNodeLabel      = false;
+  // The part of the above a scan can reach: a node that no label names and that starts its pattern (or is the whole of it). The end of
+  // a relationship is met by walking an edge, so a node created with no relationship cannot be found through it
+  private       boolean     scansAnyNodeLabel      = false;
   private       boolean     readsAnyRelationshipType = false;
   // The mirror image, for a read that comes AFTER a write: the property keys written so far that no barrier has drained.
   private final Set<String> writtenPropertyKeys    = new HashSet<>();
@@ -242,11 +245,15 @@ public final class CypherEagernessAnalyzer {
 
   private void observeReadPattern(final PathPattern pathPattern) {
     anyRead = true;
+    boolean first = true;
     for (final NodePattern node : pathPattern.getNodes()) {
-      if (node.hasDynamicLabels() || !node.hasLabels())
+      if (node.hasDynamicLabels() || !node.hasLabels()) {
         readsAnyNodeLabel = true;
-      else
+        if (first)
+          scansAnyNodeLabel = true;
+      } else
         readNodeLabels.addAll(node.getLabels());
+      first = false;
     }
     for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
       if (relationship instanceof QuantifiedPathPattern group) {
@@ -358,6 +365,7 @@ public final class CypherEagernessAnalyzer {
     readRelationshipTypes.clear();
     anyRead = false;
     readsAnyNodeLabel = false;
+    scansAnyNodeLabel = false;
     readsAnyRelationshipType = false;
     writtenPropertyKeys.clear();
     writesAnyPropertyKey = false;
@@ -758,8 +766,10 @@ public final class CypherEagernessAnalyzer {
     final Set<String> bound = new HashSet<>(imported);
     for (final ClauseEntry clause : clauses) {
       final boolean conflicts = switch (clause.getType()) {
-        case CREATE -> needsBarrier((CreateClause) clause.getClause(), bound);
-        case MERGE -> needsBarrier((MergeClause) clause.getClause(), bound)
+        case CREATE -> anyRead && !((CreateClause) clause.getClause()).isEmpty()
+            && pathPatternsConflict(((CreateClause) clause.getClause()).getPathPatterns(), bound, true);
+        case MERGE -> anyRead && ((MergeClause) clause.getClause()).getPathPattern() != null
+            && pathPatternsConflict(List.of(((MergeClause) clause.getClause()).getPathPattern()), bound, true)
             || mergeWritesConflictingLabel((MergeClause) clause.getClause(), Set.of());
         case SET -> needsBarrier((SetClause) clause.getClause());
         case REMOVE -> needsBarrier((RemoveClause) clause.getClause());
@@ -1933,11 +1943,21 @@ public final class CypherEagernessAnalyzer {
   }
 
   private boolean pathPatternsConflict(final List<PathPattern> pathPatterns, final Set<String> boundVariables) {
+    return pathPatternsConflict(pathPatterns, boundVariables, false);
+  }
+
+  /**
+   * @param ofABody whether the patterns are the ones of a {@code CALL} body: a node it creates with no relationship in its path is
+   *                found by a scan only, so the nodes at the end of a relationship that the reads ahead of it name no label for do not
+   *                count (a variable-length walk over {@code ()} is not fed by an isolated {@code CREATE (:X)})
+   */
+  private boolean pathPatternsConflict(final List<PathPattern> pathPatterns, final Set<String> boundVariables, final boolean ofABody) {
     for (final PathPattern pathPattern : pathPatterns) {
+      final boolean isolated = ofABody && pathPattern.getRelationships().isEmpty();
       for (final NodePattern node : pathPattern.getNodes()) {
         if (node.getVariable() != null && boundVariables != null && boundVariables.contains(node.getVariable()))
           continue; // a reference to an entity that already exists, not a creation
-        if (readsAnyNodeLabel)
+        if (isolated ? scansAnyNodeLabel : readsAnyNodeLabel)
           return true;
         if (node.hasDynamicLabels())
           return true; // the label is only known per row: it could be any of the ones read
