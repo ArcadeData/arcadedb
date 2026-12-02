@@ -95,10 +95,10 @@ public class FetchFromVariableStep extends AbstractExecutionStep {
     else if (value instanceof Identifiable identifiable)
       sources.add(identifiable.getIdentity());
     else if (value instanceof Result result) {
-      if (result.isElement())
-        sources.add(result.toElement().getIdentity());
-      else if (keepRows && isProjectionRow(result))
+      if (keepRows && isProjectionRow(result))
         sources.add(result);
+      else if (result.isElement())
+        sources.add(result.toElement().getIdentity());
       else
         result.getIdentity().ifPresent(sources::add);
     } else if (value instanceof Collection<?> collection) {
@@ -108,12 +108,13 @@ public class FetchFromVariableStep extends AbstractExecutionStep {
   }
 
   /**
-   * A row that is not a record and holds a value of its own: a property whose name does not start with {@code @}, or no
-   * {@code @rid}. A row of only {@code @rid} (and other {@code @} attributes) names a record, which is loaded.
+   * A row that holds a value of its own: a record row with projected values ({@code SELECT *, i * 10 AS z}), or a row without
+   * a record that has no {@code @rid} or a property whose name does not start with {@code @}. A plain record row, or a row of
+   * only {@code @rid} (and other {@code @} attributes), names a record, which is loaded.
    */
   private static boolean isProjectionRow(final Result result) {
     if (result.isElement())
-      return false;
+      return result.getClass() == ResultInternal.class && !ResultInternal.isPlainRecordRow(result);
     if (result.getIdentity().isEmpty())
       return true;
     for (final String name : result.getPropertyNames())

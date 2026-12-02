@@ -49,6 +49,8 @@ class Issue14674SelectFromVariableProjectionTest extends TestHelper {
     assertThat(rows(script("LET a = SELECT k, i * 10 AS z FROM T; SELECT k, z FROM $a ORDER BY k"))).containsExactly("1:20", "2:30");
     assertThat(rows(script("LET a = SELECT @rid, k, i * 10 AS z FROM T; SELECT k, z FROM $a ORDER BY k"))).containsExactly("1:20",
         "2:30");
+    // a record row with a projected value keeps the value
+    assertThat(rows(script("LET a = SELECT *, i * 10 AS z FROM T; SELECT k, z FROM $a ORDER BY k"))).containsExactly("1:20", "2:30");
     try (final ResultSet rs = script("LET a = SELECT k, i * 10 AS z FROM T; SELECT count(*) AS c FROM $a")) {
       assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(2L);
     }
@@ -85,7 +87,11 @@ class Issue14674SelectFromVariableProjectionTest extends TestHelper {
   }
 
   @Test
-  void deleteFromAProjectionWithRid() {
+  void writesToAProjectionWithRid() {
+    database.transaction(() -> database.command("sqlscript", "LET x = SELECT @rid, k FROM T WHERE k = 2; UPDATE $x SET i = 7;"));
+    try (final ResultSet rs = database.query("sql", "SELECT i FROM T WHERE k = 2")) {
+      assertThat(rs.next().<Integer>getProperty("i")).isEqualTo(7);
+    }
     database.transaction(() -> database.command("sqlscript", "LET x = SELECT @rid, k FROM T WHERE k = 1; DELETE FROM $x;"));
     assertThat(database.countType("T", true)).isEqualTo(1L);
   }
