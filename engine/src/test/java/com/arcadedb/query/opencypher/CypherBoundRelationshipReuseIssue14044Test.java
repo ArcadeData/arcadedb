@@ -106,6 +106,19 @@ class CypherBoundRelationshipReuseIssue14044Test extends TestHelper {
   }
 
   /**
+   * The gate collects the hops of every pattern of every MATCH, so a variable repeated by the comma-separated patterns of one MATCH,
+   * or by a third clause, leaves the cost-based plan too, and each bound relationship is answered once, in the direction asked.
+   */
+  @Test
+  void aRepeatBetweenThePatternsOfOneMatchOrAcrossThreeClausesIsAnsweredOnce() {
+    assertThat(weights("MATCH (x:B)-[r:S]-(y), (x)-[r:S]->(y:A) RETURN r.w AS w")).containsExactly(1L);
+    assertThat(weights("MATCH (x:B)-[r:S]-(y), (x)<-[r:S]-(y:A) RETURN r.w AS w")).containsExactly(2L);
+    assertThat(weights("MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) MATCH (y)<-[r:S]-(x:B) RETURN r.w AS w")).containsExactly(1L);
+    assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y), (x)-[r:S]->(y:A) RETURN r.w AS w")).doesNotContain(COST_BASED);
+    assertThat(planOf("EXPLAIN MATCH (x:B)-[r:S]-(y) MATCH (x)-[r:S]->(y:A) MATCH (y)<-[r:S]-(x:B) RETURN r.w AS w")).doesNotContain(COST_BASED);
+  }
+
+  /**
    * The planner gate counts only fixed-length hops. The shapes it does not count never reach a plan: like Neo4j, the semantic
    * validation refuses a variable that is a single relationship in one hop and a list in another, and a variable repeated inside one
    * pattern.
