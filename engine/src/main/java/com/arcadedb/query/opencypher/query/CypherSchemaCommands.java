@@ -224,29 +224,15 @@ public final class CypherSchemaCommands {
         constraints.add(new Constraint(name, constraintType(ConstraintKind.NOT_NULL, edge), entityType, label, properties, null, null,
             createStatement(name, edge, label, properties, "IS NOT NULL")));
       }
-      if (!claimedTypes.contains(propertyName) && !isDeclaredForAVectorIndex(type, property)) {
+      // the declaration a vector index made for itself is part of the index, not a type constraint: dropping it would take the index
+      // with it, so a tool that clears the schema (every constraint, then every index) would fail on it (issue #14412)
+      if (!claimedTypes.contains(propertyName) && !CypherConstraintRegistry.isDeclaredByAVectorIndex(type, property)) {
         final String name = CypherConstraintRegistry.generatedName(label, properties, TYPE_SUFFIX);
         final String propertyType = cypherTypeOf(property.getType(), SecurityHelper.readableOfType(database, property));
         constraints.add(new Constraint(name, constraintType(ConstraintKind.TYPED, edge), entityType, label, properties, null,
             propertyType, createStatement(name, edge, label, properties, "IS :: " + propertyType)));
       }
     }
-  }
-
-  /**
-   * Whether a property carries nothing but the type its vector index declared for itself: CREATE VECTOR INDEX declares an undeclared
-   * property as an array of floats, which is part of the index and not a property type constraint, as in Neo4j, where the index creates
-   * none. Listing it made a tool that clears the schema (drop every constraint, then every index) fail on it, since dropping the
-   * declaration would take the index with it. A declaration written on purpose (SQL CREATE PROPERTY, {@code IS :: VECTOR<FLOAT32>(n)})
-   * carries no mark and is listed as before; DROP INDEX gives the index's own declaration back.
-   */
-  private static boolean isDeclaredForAVectorIndex(final DocumentType type, final Property property) {
-    if (!CypherConstraintRegistry.isDeclaredByAVectorIndex(property))
-      return false;
-    for (final TypeIndex index : type.getAllIndexes(false))
-      if (index.getType() == Schema.INDEX_TYPE.LSM_VECTOR && index.getPropertyNames().contains(property.getName()))
-        return true;
-    return false;
   }
 
   /** The Cypher type the constraint was written with, or, for an entry recorded without it, the one its property declares. */
@@ -379,8 +365,8 @@ public final class CypherSchemaCommands {
             property.setNotNull(false);
           return true;
         }
-        if (!claimedTypes.contains(property.getName()) && !isDeclaredForAVectorIndex(type, property) && name.equals(
-            CypherConstraintRegistry.generatedName(type.getName(), properties, TYPE_SUFFIX))) {
+        if (!claimedTypes.contains(property.getName()) && !CypherConstraintRegistry.isDeclaredByAVectorIndex(type, property)
+            && name.equals(CypherConstraintRegistry.generatedName(type.getName(), properties, TYPE_SUFFIX))) {
           if (!CypherConstraintRegistry.undeclareIfUnused(type, property.getName()))
             throw new SchemaException("Cannot drop the type constraint '" + name + "': the declaration of '" + type.getName() + "."
                 + property.getName() + "' also carries " + (CypherConstraintRegistry.carriesOnlyItsType(property) ?

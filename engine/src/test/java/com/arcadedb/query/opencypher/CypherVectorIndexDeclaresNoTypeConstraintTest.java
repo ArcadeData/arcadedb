@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A vector index declares its property as an array of floats; that declaration is part of the index, not a property type constraint, as in
@@ -38,24 +39,25 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
 
   @Test
   void aVectorIndexOverANodeOrRelationshipPropertyListsNoConstraint() {
-    database.command("opencypher", "CREATE VECTOR INDEX vn FOR (n:VCN) ON n.embedding" + OPTIONS).close();
-    database.command("opencypher", "CREATE VECTOR INDEX vr FOR ()-[r:VCR]-() ON r.embedding" + OPTIONS).close();
+    cypher("CREATE VECTOR INDEX vn FOR (n:VCN) ON n.embedding" + OPTIONS);
+    cypher("CREATE VECTOR INDEX vr FOR ()-[r:VCR]-() ON r.embedding" + OPTIONS);
 
     assertThat(constraintNames()).isEmpty();
     // what a clearing tool does: drop what SHOW CONSTRAINTS lists (nothing), then the indexes
-    database.command("opencypher", "DROP CONSTRAINT constraint_VCN_embedding_type IF EXISTS").close();
-    database.command("opencypher", "DROP INDEX vn").close();
-    database.command("opencypher", "DROP INDEX vr").close();
+    cypher("DROP CONSTRAINT constraint_VCN_embedding_type IF EXISTS");
+    cypher("DROP INDEX vn");
+    cypher("DROP INDEX vr");
 
     // dropping the index gives back the declaration it made, which a tool clearing constraints before indexes relies on
     assertThat(constraintNames()).isEmpty();
     assertThat(database.getSchema().getType("VCN").existsProperty("embedding")).isFalse();
+    assertThat(database.getSchema().getType("VCR").existsProperty("embedding")).isFalse();
   }
 
   @Test
-  void aTypeConstraintWrittenOnPurposeIsStillListedAndDropped() {
-    database.command("opencypher", "CREATE CONSTRAINT vt FOR (n:VCT) REQUIRE n.embedding IS :: VECTOR<FLOAT32>(3)").close();
-    database.command("opencypher", "CREATE VECTOR INDEX vti FOR (n:VCT) ON n.embedding" + OPTIONS).close();
+  void aTypeConstraintWrittenBeforeTheIndexIsStillListed() {
+    cypher("CREATE CONSTRAINT vt FOR (n:VCT) REQUIRE n.embedding IS :: VECTOR<FLOAT32>(3)");
+    cypher("CREATE VECTOR INDEX vti FOR (n:VCT) ON n.embedding" + OPTIONS);
 
     assertThat(constraintNames()).containsExactly("vt");
   }
@@ -64,22 +66,137 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
   void aDeclarationWrittenBeforeTheIndexStaysAfterTheIndexIsDropped() {
     database.command("sql", "CREATE VERTEX TYPE VCD").close();
     database.command("sql", "CREATE PROPERTY VCD.embedding ARRAY_OF_FLOATS").close();
-    database.command("opencypher", "CREATE VECTOR INDEX vd FOR (n:VCD) ON n.embedding" + OPTIONS).close();
+    cypher("CREATE VECTOR INDEX vd FOR (n:VCD) ON n.embedding" + OPTIONS);
     assertThat(constraintNames()).containsExactly("constraint_VCD_embedding_type");
 
-    database.command("opencypher", "DROP INDEX vd").close();
+    cypher("DROP INDEX vd");
     assertThat(database.getSchema().getType("VCD").existsProperty("embedding")).isTrue();
     assertThat(constraintNames()).containsExactly("constraint_VCD_embedding_type");
   }
 
   @Test
   void aTypeConstraintWrittenAfterTheIndexKeepsTheDeclarationWhenTheIndexIsDropped() {
-    database.command("opencypher", "CREATE VECTOR INDEX vc FOR (n:VCC) ON n.embedding" + OPTIONS).close();
-    database.command("opencypher", "CREATE CONSTRAINT vcc FOR (n:VCC) REQUIRE n.embedding IS :: VECTOR<FLOAT32>(3)").close();
-    database.command("opencypher", "DROP INDEX vc").close();
+    cypher("CREATE VECTOR INDEX vc FOR (n:VCC) ON n.embedding" + OPTIONS);
+    cypher("CREATE CONSTRAINT vcc FOR (n:VCC) REQUIRE n.embedding IS :: VECTOR<FLOAT32>(3)");
+    cypher("DROP INDEX vc");
 
     assertThat(constraintNames()).containsExactly("vcc");
     assertThat(database.getSchema().getType("VCC").existsProperty("embedding")).isTrue();
+  }
+
+  @Test
+  void aDeclarationKeptWhenItsIndexWasDroppedIsNotTheDeclarationOfTheNextIndex() {
+    cypher("CREATE VECTOR INDEX vk1 FOR (n:VCK) ON n.embedding" + OPTIONS);
+    cypher("CREATE CONSTRAINT vkc FOR (n:VCK) REQUIRE n.embedding IS :: VECTOR<FLOAT32>(3)");
+    cypher("DROP INDEX vk1");
+    cypher("DROP CONSTRAINT vkc");
+    // nothing records the declaration any more: it is listed, as a declaration nobody's index made
+    assertThat(constraintNames()).containsExactly("constraint_VCK_embedding_type");
+
+    // a vector index created later over it did not make it, so it is neither hidden nor given back with that index
+    cypher("CREATE VECTOR INDEX vk2 FOR (n:VCK) ON n.embedding" + OPTIONS);
+    assertThat(constraintNames()).containsExactly("constraint_VCK_embedding_type");
+    cypher("DROP INDEX vk2");
+    assertThat(database.getSchema().getType("VCK").existsProperty("embedding")).isTrue();
+    assertThat(constraintNames()).containsExactly("constraint_VCK_embedding_type");
+  }
+
+  @Test
+  void droppingAnotherIndexNeverGivesBackTheDeclarationOfAVectorIndex() {
+    cypher("CREATE VECTOR INDEX vo1 FOR (n:VCO) ON n.embedding" + OPTIONS);
+    cypher("CREATE CONSTRAINT voc FOR (n:VCO) REQUIRE n.embedding IS :: VECTOR<FLOAT32>(3)");
+    cypher("DROP INDEX vo1");
+    cypher("DROP CONSTRAINT voc");
+
+    cypher("CREATE INDEX vor FOR (n:VCO) ON (n.embedding)");
+    cypher("DROP INDEX vor");
+
+    assertThat(database.getSchema().getType("VCO").existsProperty("embedding")).isTrue();
+  }
+
+  @Test
+  void aMultiLabelVectorIndexGivesBackTheDeclarationsItMade() {
+    database.command("sql", "CREATE VERTEX TYPE VCM1").close();
+    database.command("sql", "CREATE PROPERTY VCM1.embedding ARRAY_OF_FLOATS").close();
+    cypher("CREATE VECTOR INDEX vm FOR (n:VCM1|VCM2) ON n.embedding" + OPTIONS);
+
+    // VCM1's declaration was written on purpose and is listed, VCM2's is the index's own
+    assertThat(constraintNames()).containsExactly("constraint_VCM1_embedding_type");
+
+    cypher("DROP INDEX vm");
+    assertThat(database.getSchema().getType("VCM1").existsProperty("embedding")).isTrue();
+    assertThat(database.getSchema().getType("VCM2").existsProperty("embedding")).isFalse();
+    assertThat(constraintNames()).containsExactly("constraint_VCM1_embedding_type");
+  }
+
+  @Test
+  void aMultiLabelVectorIndexListsNoConstraintAndLeavesNoDeclarationBehind() {
+    cypher("CREATE VECTOR INDEX vml FOR (n:VCL1|VCL2) ON n.embedding" + OPTIONS);
+    assertThat(constraintNames()).isEmpty();
+
+    cypher("DROP INDEX vml");
+    assertThat(database.getSchema().getType("VCL1").existsProperty("embedding")).isFalse();
+    assertThat(database.getSchema().getType("VCL2").existsProperty("embedding")).isFalse();
+  }
+
+  @Test
+  void theDeclarationOfAVectorIndexIsStillItsOwnAfterTheDatabaseIsReopened() {
+    cypher("CREATE VECTOR INDEX vp FOR (n:VCP) ON n.embedding" + OPTIONS);
+
+    reopenDatabase();
+
+    assertThat(constraintNames()).isEmpty();
+    cypher("DROP INDEX vp");
+    assertThat(database.getSchema().getType("VCP").existsProperty("embedding")).isFalse();
+  }
+
+  @Test
+  void aDropIndexThatChangesNothingLeavesTheDeclarationAlone() {
+    cypher("CREATE VECTOR INDEX vx FOR (n:VCX) ON n.embedding" + OPTIONS);
+
+    assertThatThrownBy(() -> cypher("DROP INDEX nobodys")).rootCause().hasMessageContaining("There is no such index");
+    cypher("DROP INDEX nobodys IF EXISTS");
+
+    assertThat(database.getSchema().getType("VCX").existsProperty("embedding")).isTrue();
+    assertThat(constraintNames()).isEmpty();
+  }
+
+  @Test
+  void aVectorIndexDroppedBySqlLeavesADeclarationThatIsListedAgain() {
+    cypher("CREATE VECTOR INDEX vq FOR (n:VCQ) ON n.embedding" + OPTIONS);
+    assertThat(constraintNames()).isEmpty();
+
+    // nothing but the index made it part of the index: once the index is gone, the declaration is a plain property declaration
+    database.command("sql", "DROP INDEX vq").close();
+    assertThat(constraintNames()).containsExactly("constraint_VCQ_embedding_type");
+  }
+
+  @Test
+  void aNotNullConstraintOnTheVectorPropertyIsListedButNotTheDeclarationUnderIt() {
+    cypher("CREATE VECTOR INDEX vnn FOR (n:VCNN) ON n.embedding" + OPTIONS);
+    cypher("CREATE CONSTRAINT nn FOR (n:VCNN) REQUIRE n.embedding IS NOT NULL");
+
+    // what a clearing tool drops: nothing it lists is refused
+    assertThat(constraintNames()).containsExactly("nn");
+    cypher("DROP CONSTRAINT nn");
+    assertThat(constraintNames()).isEmpty();
+    cypher("DROP INDEX vnn");
+    assertThat(database.getSchema().getType("VCNN").existsProperty("embedding")).isFalse();
+  }
+
+  @Test
+  void aNotNullConstraintKeepsTheDeclarationWhenTheIndexIsDroppedFirst() {
+    cypher("CREATE VECTOR INDEX vnf FOR (n:VCNF) ON n.embedding" + OPTIONS);
+    cypher("CREATE CONSTRAINT nnf FOR (n:VCNF) REQUIRE n.embedding IS NOT NULL");
+
+    // the declaration carries the existence requirement, so it stays and is listed again
+    cypher("DROP INDEX vnf");
+    assertThat(database.getSchema().getType("VCNF").existsProperty("embedding")).isTrue();
+    assertThat(constraintNames()).containsExactly("constraint_VCNF_embedding_type", "nnf");
+
+    cypher("DROP CONSTRAINT nnf");
+    cypher("DROP CONSTRAINT constraint_VCNF_embedding_type");
+    assertThat(database.getSchema().getType("VCNF").existsProperty("embedding")).isFalse();
   }
 
   @Test
@@ -88,6 +205,10 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
     database.command("sql", "CREATE PROPERTY VCS.name STRING").close();
 
     assertThat(constraintNames()).containsExactly("constraint_VCS_name_type");
+  }
+
+  private void cypher(final String statement) {
+    database.command("opencypher", statement).close();
   }
 
   private List<String> constraintNames() {

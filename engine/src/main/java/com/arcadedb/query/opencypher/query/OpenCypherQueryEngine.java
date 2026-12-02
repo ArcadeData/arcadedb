@@ -2158,7 +2158,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
       throw e;
     }
 
-    // the declaration the index made for itself is marked, so that dropping the index gives it back (see releaseVectorIndexDeclarations)
+    // the declaration the index made for itself is marked with the index's name, so that SHOW CONSTRAINTS does not list it as a type
+    // constraint and dropping that index gives it back (issue #14412, see releaseVectorIndexDeclarations)
     for (final String declared : declaredHere)
       type.getProperty(declared).setCustomValue(CypherConstraintRegistry.VECTOR_INDEX_DECLARATION, created.getName());
 
@@ -2397,7 +2398,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (logical != null) {
       // the indexes the statement built go with the name; one that was there before it stays
       MultiTypeIndexes.drop(schema, logical);
-      releaseVectorIndexDeclarations(schema, logical.labels(), logical.properties());
+      releaseVectorIndexDeclarations(schema, logical.labels(), logical.properties(), logical.owned());
       stats.incIndexesRemoved();
       return;
     }
@@ -2414,21 +2415,27 @@ public class OpenCypherQueryEngine implements QueryEngine {
     MultiTypeIndexes.requireNotMember(schema, indexName);
     // the bucket index of a type index goes with the type index, never alone (#11303)
     TypeIndex.requireNotABucketIndex(schema, indexName);
-    final Index dropped = schema.getIndexByName(indexName);
-    final String droppedType = dropped instanceof TypeIndex typeIndex ? typeIndex.getTypeName() : null;
-    final List<String> droppedProperties = dropped instanceof TypeIndex typeIndex ? typeIndex.getPropertyNames() : List.of();
+    // what the index covered is read before it goes; an index that is not a type index (none a Cypher statement creates) made no declaration
+    final TypeIndex dropped = schema.getIndexByName(indexName) instanceof TypeIndex typeIndex ? typeIndex : null;
+    final String droppedType = dropped != null ? dropped.getTypeName() : null;
+    final List<String> droppedProperties = dropped != null ? dropped.getPropertyNames() : List.of();
     schema.dropIndex(indexName);
-    if (droppedType != null && schema.existsType(droppedType))
-      releaseVectorIndexDeclarations(schema, List.of(droppedType), droppedProperties);
+    if (dropped != null)
+      releaseVectorIndexDeclarations(schema, List.of(droppedType), droppedProperties, List.of(indexName));
     stats.incIndexesRemoved();
   }
 
-  /** Gives back the property declarations a dropped vector index made for itself, on every type it covered. */
-  private static void releaseVectorIndexDeclarations(final Schema schema, final List<String> typeNames, final List<String> propertyNames) {
+  /**
+   * Gives back the property declarations the dropped vector indexes made for themselves, on every type they covered. The indexes are
+   * named: a declaration is given back only by the index that made it, never by another index over the same property.
+   */
+  private static void releaseVectorIndexDeclarations(final Schema schema, final List<String> typeNames, final List<String> propertyNames,
+      final List<String> droppedIndexNames) {
     for (final String typeName : typeNames)
       if (schema.existsType(typeName))
         for (final String propertyName : propertyNames)
-          CypherConstraintRegistry.releaseVectorIndexDeclaration(schema.getType(typeName), propertyName);
+          for (final String droppedIndexName : droppedIndexNames)
+            CypherConstraintRegistry.releaseVectorIndexDeclaration(schema.getType(typeName), propertyName, droppedIndexName);
   }
 
   /**
