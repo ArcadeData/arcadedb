@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -128,7 +129,7 @@ public class MergeNode implements CypherProcedure {
     Labels.ensureCompositeType(database.getSchema(), labels);
 
     // Try to find existing node matching the criteria
-    final Vertex existingNode = findMatchingNode(database, typeName, labels, matchProps);
+    final Vertex existingNode = findMatchingNode(database, labels, matchProps);
 
     if (existingNode != null) {
       // Apply onMatchProps to the existing node, mirroring how createProps is applied on the create branch
@@ -169,7 +170,15 @@ public class MergeNode implements CypherProcedure {
   }
 
   /**
-   * Finds an existing vertex with the given type/labels that matches all the specified properties.
+   * Finds an existing vertex that carries every label and matches all the specified properties, the way the MERGE clause
+   * finds one.
+   * <p>
+   * The SQL query only narrows the candidates, so an index on the first label still answers: SQL {@code =} converts between
+   * types ({@code '1' = 1}, {@code 7 = [7]}, a text against a DATE), so every candidate is checked again with the comparison
+   * every pattern path uses, {@link InlineProperties#matchesProperty}, which keeps the declared-type conversion of issues
+   * #9693, #9695 and #9794 (issue #14797). The query is on the first label rather than the composite type, polymorphically,
+   * so a node carrying more labels than asked ({@code X~Y~Z} for {@code ['X','Y']}, whose supertypes are {@code X}, {@code Y}
+   * and {@code Z}, not {@code X~Y}) is a candidate too, then held to every label as MATCH and MERGE do (issue #14798).
    * <p>
    * The type name and every match-property key are caller-supplied - {@code merge.node(labels, matchProps, ...)}
    * takes them straight from the procedure arguments - so both are emitted through {@link Identifier#quote}
@@ -179,11 +188,9 @@ public class MergeNode implements CypherProcedure {
    * rest of the statement into the identifier. Same defect and same helper as the Postgres COPY path in #7858
    * (issue #8072).
    */
-  private Vertex findMatchingNode(final Database database, final String typeName,
-                                  final List<String> labels, final Map<String, Object> matchProps) {
-    // Build query to find matching node
+  private Vertex findMatchingNode(final Database database, final List<String> labels, final Map<String, Object> matchProps) {
     final StringBuilder query = new StringBuilder("SELECT FROM ");
-    query.append(Identifier.quote(typeName));
+    query.append(Identifier.quote(labels.get(0)));
 
     final List<Object> queryParams = new ArrayList<>();
 
@@ -191,27 +198,37 @@ public class MergeNode implements CypherProcedure {
       query.append(" WHERE ");
       boolean first = true;
       for (final Map.Entry<String, Object> entry : matchProps.entrySet()) {
-        if (!first) {
+        if (!first)
           query.append(" AND ");
-        }
         query.append(Identifier.quote(entry.getKey())).append(" = ?");
         queryParams.add(entry.getValue());
         first = false;
       }
     }
 
-    query.append(" LIMIT 1");
-
     try (final ResultSet resultSet = database.query("sql", query.toString(), queryParams.toArray())) {
-      if (resultSet.hasNext()) {
+      while (resultSet.hasNext()) {
         final Result result = resultSet.next();
         if (result.isVertex()) {
-          return result.getVertex().get();
+          final Vertex vertex = result.getVertex().get();
+          if (Labels.matches(vertex, labels, false) && matchesProperties(vertex, matchProps))
+            return vertex;
         }
       }
     }
 
     return null;
+  }
+
+  private static boolean matchesProperties(final Vertex vertex, final Map<String, Object> matchProps) {
+    if (matchProps == null)
+      return true;
+    for (final Map.Entry<String, Object> entry : matchProps.entrySet()) {
+      final Object expected = entry.getValue();
+      if (expected == null ? vertex.get(entry.getKey()) != null : !InlineProperties.matchesProperty(vertex, entry.getKey(), expected))
+        return false;
+    }
+    return true;
   }
 
   private Stream<Result> createResultStream(final Vertex node) {
