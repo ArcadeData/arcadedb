@@ -148,19 +148,41 @@ class SchemaSessionMarkerTest {
   }
 
   @Test
-  void aSchemaChangePublishedInsideATransactionIsOnDiskBeforeTheTransactionEnds() throws Exception {
-    final RaftReplicatedDatabase replicated = replicated(leader(stateMachine(), new FakeRaftTransactionBroker()));
+  void aSchemaChangePublishedInsideATransactionKeepsTheMarkerUntilTheFileIsWritten() throws Exception {
+    final ArcadeStateMachine stateMachine = stateMachine();
+    final RaftReplicatedDatabase replicated = replicated(leader(stateMachine, new FakeRaftTransactionBroker()));
 
     // The HTTP layer runs every command in a transaction, which postpones the save of schema.json to its end: after the entry is
-    // published, and a leader that dies in between keeps a file without a change the log commits
+    // published. The file is written once for the transaction, not once per DDL, so what covers a leader that dies in between is the
+    // marker, which a start quarantines the copy on
     replicated.begin();
     try {
       replicated.getSchema().createDocumentType("CreatedInATransaction", 1);
+      replicated.getSchema().createDocumentType("CreatedInATransaction2", 1);
 
-      assertThat(Files.readString(Path.of(db.getDatabasePath()).resolve("schema.json"))).contains("CreatedInATransaction");
+      assertThat(marker()).as("the schema is not on disk yet, so the session left its marker").exists();
+      assertThat(Files.readString(Path.of(db.getDatabasePath()).resolve("schema.json"))).doesNotContain("CreatedInATransaction");
     } finally {
-      replicated.rollback();
+      replicated.commit();
     }
+
+    assertThat(marker()).as("the transaction wrote the file").doesNotExist();
+    assertThat(Files.readString(Path.of(db.getDatabasePath()).resolve("schema.json"))).contains("CreatedInATransaction2");
+  }
+
+  @Test
+  void aLeaderThatEndsInsideThatTransactionIsQuarantinedAtTheNextStart() {
+    final RaftReplicatedDatabase replicated = replicated(leader(stateMachine(), new FakeRaftTransactionBroker()));
+    replicated.begin();
+    replicated.getSchema().createDocumentType("CreatedInATransaction", 1);
+    assertThat(marker()).exists();
+
+    // The process ends here: this run's state machine is the next one
+    final ArcadeStateMachine restarted = stateMachine();
+    leader(restarted, new FakeRaftTransactionBroker());
+    assertThat(restarted.quarantineDatabasesWithAnOpenSchemaSession()).containsExactly(DB);
+
+    replicated.rollback();
   }
 
   private ArcadeStateMachine stateMachine() {
