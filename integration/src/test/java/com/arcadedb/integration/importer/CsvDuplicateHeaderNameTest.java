@@ -84,7 +84,7 @@ class CsvDuplicateHeaderNameTest {
   @Test
   void aRepeatedNameOfASuppliedHeaderIsRefused() {
     assertThatThrownBy(() -> importCsv("1,2,3\n", "-documents", "file://" + FILE.getAbsolutePath(), "-documentType", "Doc",
-        "-documentsHeader", "a,b,a")).hasStackTraceContaining("supplied with the -documentsHeader setting")
+        "-documentsHeader", "a,b,a")).isInstanceOf(ImportException.class).hasStackTraceContaining("supplied with the -documentsHeader setting")
         .hasStackTraceContaining("names 'a' more than once");
   }
 
@@ -94,7 +94,7 @@ class CsvDuplicateHeaderNameTest {
     assertThatThrownBy(() -> importCsv("from,to,w,w\n1,2,5,6\n", "-vertices", "file://" + VERTICES.getAbsolutePath(), "-edges",
         "file://" + FILE.getAbsolutePath(), "-vertexType", "Node", "-edgeType", "Rel", "-verticesHeader", "id",
         "-verticesSkipEntries", "0", "-typeIdProperty", "id", "-typeIdType", "string", "-edgeFromField", "from", "-edgeToField",
-        "to")).hasStackTraceContaining("names 'w' more than once").hasStackTraceContaining("column 4 of 4");
+        "to")).isInstanceOf(ImportException.class).hasStackTraceContaining("names 'w' more than once").hasStackTraceContaining("column 4 of 4");
   }
 
   @Test
