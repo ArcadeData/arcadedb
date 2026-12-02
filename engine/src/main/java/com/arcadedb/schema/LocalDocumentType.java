@@ -885,6 +885,10 @@ public class LocalDocumentType implements DocumentType {
   public void rename(final String newName) {
     checkForSchemaMutation();
 
+    // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
+    // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
+    schema.requireReadWriteMode("rename the type '" + name + "'");
+
     // Refused rather than nested (issue #9891): this thread is already inside a rename of this type, which publishes once
     // with what it moved, so a rename() from in there would either publish a second time from inside the first one's
     // session or - had it been taken for a nested call - never publish at all. A subclass moves the document part
@@ -2798,11 +2802,18 @@ public class LocalDocumentType implements DocumentType {
 
       selectionStrategy = new PartitionedBucketSelectionStrategy(convertedParams);
     } else {
-      // GET THE VALUE AS FULL-CLASS-NAME
+      // GET THE VALUE AS FULL-CLASS-NAME. Loaded without initializing it: only a strategy is instantiated
       try {
-        selectionStrategy = (BucketSelectionStrategy) Class.forName(selectionStrategyName).getConstructor().newInstance();
-      } catch (Exception e) {
+        final Class<?> strategyClass = Class.forName(selectionStrategyName, false, LocalDocumentType.class.getClassLoader());
+        if (!BucketSelectionStrategy.class.isAssignableFrom(strategyClass))
+          throw new SchemaException("Class '" + selectionStrategyName + "' is not a bucket selection strategy");
+        selectionStrategy = (BucketSelectionStrategy) strategyClass.getConstructor().newInstance();
+      } catch (final SchemaException e) {
+        throw e;
+      } catch (final Exception e) {
         throw new SchemaException("Cannot find bucket selection strategy class '" + selectionStrategyName + "'", e);
+      } catch (final LinkageError e) {
+        throw new SchemaException("Cannot load bucket selection strategy class '" + selectionStrategyName + "'");
       }
     }
 

@@ -38,6 +38,7 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
@@ -7242,10 +7243,18 @@ public class SelectExecutionPlanner {
     return result;
   }
 
+  /**
+   * The {@code CONTAINSTEXT} search of a full-text index, or null for any other index. A Cypher TEXT index is a FULL_TEXT index over
+   * case-sensitive trigrams ({@link TextTrigramAnalyzer#isTextIndex}), and it is no full-text index here: its lookup ORs the
+   * trigrams of the pattern, so {@code 'abcd'} would answer {@code 'abcX'}, and a pattern under three characters has no trigram and
+   * would answer no row. The condition is then answered as on a property with no full-text index, by the filter (issue #13934).
+   */
   private IndexSearchDescriptor buildIndexSearchDescriptorForFulltextSafely(final CommandContext context, final TypeIndex index,
       final AndBlock block, final DocumentType clazz) {
     try {
-      return index.getType() == FULL_TEXT ? buildIndexSearchDescriptorForFulltext(context, index, block, clazz) : null;
+      return index.getType() == FULL_TEXT && !TextTrigramAnalyzer.isTextIndex(index) ?
+          buildIndexSearchDescriptorForFulltext(context, index, block, clazz) :
+          null;
     } catch (final IndexException e) {
       // Dropped or rebuilt after plannableIndexes()
       logSkippedIndex(index, e);

@@ -22,6 +22,7 @@ import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import org.antlr.v4.runtime.tree.ParseTree;
 import org.apache.commons.configuration2.Configuration;
+import org.apache.tinkerpop.gremlin.language.grammar.GraphTraversalSourceVisitor;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinAntlrToJava;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinBaseVisitor;
 import org.apache.tinkerpop.gremlin.language.grammar.GremlinParser;
@@ -67,7 +68,9 @@ import java.util.Set;
  * ({@code g.V(g.V().has('name','a').id().next())}): the source it is built from carries {@link ArgumentTraversalStrategy}, which
  * puts a constant in place of its steps, so building reads nothing. The value of an argument does not change what the traversal
  * that takes it does, unless it is a traversal itself, written as a value inside the argument: each of those is read too. An
- * argument that writes stops the building, and the script is then a write</li>
+ * argument that writes stops the building, and the script is then a write. That holds for a statement that is a traversal source on
+ * its own too ({@code g.withSideEffect('k', g.V().count().next())}), which has no traversal but is built, with its arguments, when
+ * the script is evaluated</li>
  * <li>the strategies are not applied either, so a traversal that a strategy holds in its configuration
  * ({@code g.withStrategies(SubgraphStrategy(vertices: ...))}), which only becomes steps when they are, is read from there</li>
  * </ul>
@@ -348,7 +351,13 @@ final class GremlinStatementAnalyzer {
       } else if (ctx.query() != null)
         // <query>.toString()
         visitQuery(ctx.query());
-      // A BARE TRAVERSAL SOURCE, A TRANSACTION CONTROL OR AN EMPTY STATEMENT: NOTHING THAT READS OR WRITES THE GRAPH
+      else if (ctx.traversalSource() != null)
+        // A BARE TRAVERSAL SOURCE, WITH OR WITHOUT A TRANSACTION CONTROL AFTER IT. IT HAS NO TRAVERSAL OF ITS OWN, BUT THE ARGUMENTS OF
+        // ITS CONFIGURATION METHODS ARE BUILT WITH IT, AND A TERMINATED TRAVERSAL AMONG THEM RUNS AT THAT MOMENT: THE SOURCE IS BUILT
+        // FROM THE GUARDED ONE, WHICH REPLACES THE STEPS OF A TERMINATED TRAVERSAL AND STOPS ONE THAT WRITES. A TRAVERSAL ANSWERED BY
+        // SUCH AN ARGUMENT IS A VALUE OF THE SOURCE, WHICH NOTHING RUNS
+        new GraphTraversalSourceVisitor(this).visitTraversalSource(ctx.traversalSource());
+      // A TRANSACTION CONTROL (NEVER APPLIED) OR AN EMPTY STATEMENT: NOTHING THAT READS OR WRITES THE GRAPH
       return null;
     }
 

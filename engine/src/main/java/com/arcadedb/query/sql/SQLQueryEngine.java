@@ -33,6 +33,7 @@ import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.function.sql.SQLLibraryFunctionWrites;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.literal.LiteralParameterizer.Lookup;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
@@ -52,6 +53,7 @@ import com.arcadedb.utility.MultiIterator;
 
 import com.arcadedb.query.OperationType;
 
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -202,7 +204,7 @@ public class SQLQueryEngine implements QueryEngine {
   public ResultSet query(final String query, ContextConfiguration configuration, final Map<String, Object> parameters) {
     final Lookup<Statement> lookup = parseParameterized(query);
     final Statement statement = lookup.statement();
-    if (!statement.isIdempotent())
+    if (!statement.isIdempotent() || !libraryFunctionWrites(statement).isEmpty())
       throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
 
     final Map<String, Object> bound = lookup.mergeParameters(parameters);
@@ -215,7 +217,7 @@ public class SQLQueryEngine implements QueryEngine {
   public ResultSet query(final String query, ContextConfiguration configuration, final Object... parameters) {
     final Lookup<Statement> lookup = parseParameterized(query);
     final Statement statement = lookup.statement();
-    if (!statement.isIdempotent())
+    if (!statement.isIdempotent() || !libraryFunctionWrites(statement).isEmpty())
       throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
 
     statement.checkPositionalParameterCount(parameters == null ? 0 : parameters.length);
@@ -339,19 +341,29 @@ public class SQLQueryEngine implements QueryEngine {
     return database.getWrappedDatabaseInstance();
   }
 
+  /**
+   * What the library functions the statement calls do besides reading: their bodies are not in the statement, so its own
+   * classification does not see them. Asked of the database each time, never kept with the statement, which is cached while a
+   * function can be defined again. Empty, and free, for a statement that calls none.
+   */
+  protected Set<OperationType> libraryFunctionWrites(final Statement statement) {
+    return SQLLibraryFunctionWrites.of(database, statement.getDottedFunctionNames());
+  }
+
   @Override
   public AnalyzedQuery analyze(final String query) {
     final Lookup<Statement> lookup = parseParameterized(query);
     final Statement statement = lookup.statement();
+    final Set<OperationType> libraryWrites = libraryFunctionWrites(statement);
     return new AnalyzedQuery() {
       @Override
       public boolean isIdempotent() {
-        return statement.isIdempotent();
+        return statement.isIdempotent() && libraryWrites.isEmpty();
       }
 
       @Override
       public boolean isDDL() {
-        return statement.isDDL();
+        return statement.isDDL() || libraryWrites.contains(OperationType.SCHEMA);
       }
 
       @Override
@@ -371,7 +383,13 @@ public class SQLQueryEngine implements QueryEngine {
 
       @Override
       public Set<OperationType> getOperationTypes() {
-        return statement.getOperationTypes();
+        final Set<OperationType> own = statement.getOperationTypes();
+        if (libraryWrites.isEmpty())
+          return own;
+        final EnumSet<OperationType> all = EnumSet.noneOf(OperationType.class);
+        all.addAll(own);
+        all.addAll(libraryWrites);
+        return all;
       }
 
       @Override
