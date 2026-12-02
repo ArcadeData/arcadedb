@@ -68,6 +68,11 @@ final class PropertyAttributeValues {
    * @throws CommandSemanticException when the value reads an attribute of the current record
    */
   static Object evaluateConstant(final Expression value, final CommandContext context) {
+    // A caller that asked for it already (the planner's probe, a property's default value) keeps its own ask, which may be the stricter
+    // one, and is left as it was: the flag is cleared below only when it is this call that set it
+    if (context.getCachedValue(SuffixIdentifier.RECORD_ATTRIBUTE_NEEDS_RECORD) != null)
+      return value.execute((Identifiable) null, context);
+
     context.setCachedValue(SuffixIdentifier.RECORD_ATTRIBUTE_NEEDS_RECORD, Boolean.TRUE);
     try {
       return value.execute((Identifiable) null, context);
