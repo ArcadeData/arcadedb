@@ -121,11 +121,14 @@ public class TimeSeriesShard implements AutoCloseable {
   // two of them overlapping corrupt each other's temp file or silently undo each other's result (a retention pass inside a
   // compaction's window put the retired blocks back). compactionLock is NOT this lock: compaction deliberately does not hold
   // it for the long part of its work. Lock order: compactionMutex first, then compactionLock.
-  // The HA replication session (runWithCompactionReplication) is not a lock in this order: compact(), mergeSmallBlocks() and
-  // downsample() take the mutex and then open the session, retention and delete open one session for all shards and take each
-  // shard's mutex inside it. That cannot invert into a deadlock because opening a session never waits: FileManager.startRecordingChanges()
-  // answers false when one is already active and the wrapper then returns false without running the work (a deferred pass). A
-  // thread holding a session and waiting for the mutex is waited for by nobody who holds the mutex and wants a session.
+  // The HA replication session (runWithCompactionReplication) comes AFTER the mutex, for every rewrite (issue #13344): compact(),
+  // mergeSmallBlocks() and downsample() take the mutex and then open the session, and retention and delete (one session for all
+  // shards) take the mutex of every shard, in shard order, with acquireRewriteOwnership() and only then open the session; their
+  // runSealedRewrite() finds the mutex already theirs. Opening a session never waits (FileManager.startRecordingChanges() answers
+  // false when one is already active and the wrapper then returns false without running the work, a deferred pass), so the mutex is
+  // the only lock a rewrite waits for, and it must be waited for with NO session open: on an HA leader every commit of the database
+  // waits for a session in progress, so a session parked on a mutex that a compaction or a downsample holds for its lock-free phases
+  // stalls every append of the database until that ends (up to arcadedb.ha.quorumTimeout, then the commit gives up waiting).
   // runSealedRewrite() and downsample() must not be called while holding compactionLock (a read lock cannot be upgraded); their
   // callers in TimeSeriesEngine hold none.
   private final ReentrantLock          compactionMutex = new ReentrantLock();
@@ -1275,6 +1278,10 @@ public class TimeSeriesShard implements AutoCloseable {
    * such rewrite needs (issue #9771): the {@link #compactionMutex} that keeps it off a compaction or a merge that is between
    * its snapshot and its swap, then the compaction write lock that keeps readers off the files while they are swapped.
    * <p>
+   * A caller that runs it inside a replication session has taken the mutex before the session was opened
+   * ({@link #acquireRewriteOwnership()}, issue #13344): the mutex is reentrant, so it is taken again here at no cost. A caller that
+   * took none waits for it here, which is only right when that caller has no session open.
+   * <p>
    * The shard owns the question of what a rewrite must exclude, so a caller (the engine) hands it the work and does not decide
    * which lock to take: before this, retention took the write lock alone, which compaction does not hold for Phases 3 and 4b,
    * and could run from beginning to end inside a compaction's window.
@@ -1298,6 +1305,38 @@ public class TimeSeriesShard implements AutoCloseable {
     } finally {
       compactionMutex.unlock();
     }
+  }
+
+  /**
+   * Takes the ownership of every rewrite of this shard's sealed file ({@link #compactionMutex}) and keeps it until
+   * {@link #releaseRewriteOwnership()}, without taking the compaction write lock (issue #13344). For a caller that rewrites
+   * several shards inside ONE replication session ({@code TimeSeriesEngine.deleteSamples}, retention): it takes the ownership of
+   * every shard, in shard order, BEFORE the session is opened, and then runs each shard's {@link #runSealedRewrite}, which finds the
+   * mutex already its own.
+   * <p>
+   * Opening the session first and waiting for the mutex inside it left an open session that did nothing for as long as a compaction
+   * or a downsample of a shard held that mutex. On an HA leader every commit of the database waits for a session in progress, so every
+   * append waited behind it, up to {@code arcadedb.ha.quorumTimeout}. The mutex is the lock that can be waited for and the session is
+   * the one that never is, so the order that cannot stall anybody is the one {@link #compact()}, {@link #mergeSmallBlocks} and
+   * {@link #downsample} already follow: the mutex, then the session. Taken in shard order by every caller, two such callers cannot
+   * wait for each other; and a compaction, a merge or a downsample holds the mutex of one shard and waits for no other mutex, so none
+   * of them waits for a mutex a caller holds while that caller waits for theirs.
+   * <p>
+   * Refused, like {@link #runSealedRewrite}, on a thread that holds the compaction read lock of this shard.
+   */
+  void acquireRewriteOwnership() {
+    refuseRewriteUnderCompactionReadLock();
+    compactionMutex.lock();
+  }
+
+  /** Gives back one ownership taken by {@link #acquireRewriteOwnership()}. */
+  void releaseRewriteOwnership() {
+    compactionMutex.unlock();
+  }
+
+  /** Whether the calling thread owns the rewrite of this shard's sealed file. For the tests that prove the order of the locks. */
+  boolean isRewriteOwnedByCurrentThread() {
+    return compactionMutex.isHeldByCurrentThread();
   }
 
   /**
