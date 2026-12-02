@@ -33,6 +33,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * a relationship once per pattern, MATCH honours it, and so does Neo4j 5.26 for MERGE: a path that needs two distinct edges is not
  * found through one, MERGE creates it, and a row is one assignment of distinct relationships. The answers below were taken from
  * Neo4j 5.26.34.
+ *
+ * @author lvca (l.garulli@arcadedata.com)
  */
 class CypherMergePatternRelationshipUniquenessIssue14096Test extends TestHelper {
 
@@ -125,5 +127,50 @@ class CypherMergePatternRelationshipUniquenessIssue14096Test extends TestHelper 
     run("CREATE (x:X {id: 1})-[:T {i: 1}]->(y:Y {id: 2})");
     assertThat(rows("MERGE p = (x:X)-[r0:T]-(y:Y)-[r1:T]-(x) RETURN length(p) AS len", "len")).containsExactly("2");
     assertThat(relationships()).isEqualTo(3L);
+  }
+
+  @Test
+  void aRelationshipTakenByTheFirstHopIsNotTakenByTheThirdEither() {
+    // the third hop is not next to the first one in the pattern, but it is the same pattern: two edges cannot make three hops
+    run("CREATE (x:X {id: 1})-[:T]->(y:Y {id: 2}), (y)-[:T]->(x)");
+    assertThat(rows("MATCH (x:X), (y:Y) MERGE (x)-[:T]-(y)-[:T]-(x)-[:T]-(y) RETURN count(*) AS c", "c")).containsExactly("1");
+    assertThat(relationships()).isEqualTo(5L);
+  }
+
+  @Test
+  void parallelLightweightRelationshipsAreTwoRelationshipsNotOne() {
+    // lightweight twins share their identity triple, and a pattern that needs two relationships between the nodes has two to take
+    database.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT");
+    run("CREATE (a:X {id: 1})-[:L]->(b:Y {id: 2}), (a)-[:L]->(b)");
+    assertThat(rows("MATCH (a:X), (b:Y) MERGE (a)-[:L]->(b)<-[:L]-(a) RETURN count(*) AS c", "c")).containsExactly("2");
+    assertThat(count("MATCH (:X)-[r:L]->(:Y) RETURN count(r) AS v")).isEqualTo(2L);
+  }
+
+  @Test
+  void oneLightweightRelationshipIsNotBothHopsSoThePatternIsCreated() {
+    database.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT");
+    run("CREATE (a:X {id: 1})-[:L]->(b:Y {id: 2})");
+    assertThat(rows("MATCH (a:X), (b:Y) MERGE (a)-[:L]->(b)<-[:L]-(a) RETURN count(*) AS c", "c")).containsExactly("1");
+    assertThat(count("MATCH (:X)-[r:L]->(:Y) RETURN count(r) AS v")).isEqualTo(3L);
+  }
+
+  @Test
+  void relationshipsOfDifferentTypesAreNeverTheSameRelationship() {
+    run("CREATE (a:X {id: 1})-[:T]->(b:Y {id: 2}), (a)-[:U]->(b)");
+    assertThat(rows("MATCH (a:X), (b:Y) MERGE (a)-[:T]->(b)<-[:U]-(a) RETURN count(*) AS c", "c")).containsExactly("1");
+    assertThat(relationships()).isEqualTo(1L);
+    assertThat(count("MATCH ()-[r:U]->() RETURN count(r) AS v")).isEqualTo(1L);
+  }
+
+  @Test
+  void aRelationshipOfASubTypeIsOneRelationshipWhicheverTypeNamesIt() {
+    // an edge answers to its own type and to the types above it, and it is still one edge: the child hop and the parent hop cannot both
+    // take it, so the pattern is created, as MATCH answers no row for it
+    database.command("sql", "CREATE EDGE TYPE P");
+    database.command("sql", "CREATE EDGE TYPE C EXTENDS P");
+    run("CREATE (a:X {id: 1})-[:C]->(b:Y {id: 2})");
+    assertThat(rows("MATCH (a:X), (b:Y) MATCH (a)-[r0:P]->(b)<-[r1:C]-(a) RETURN count(*) AS c", "c")).containsExactly("0");
+    assertThat(rows("MATCH (a:X), (b:Y) MERGE (a)-[:P]->(b)<-[:C]-(a) RETURN count(*) AS c", "c")).containsExactly("1");
+    assertThat(count("MATCH (:X)-[r:P]->(:Y) RETURN count(r) AS v")).isEqualTo(3L);
   }
 }
