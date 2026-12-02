@@ -81,7 +81,8 @@ class PolyglotFunctionTest extends TestHelper {
     assertThatThrownBy(() -> {
       database.getSchema().registerFunctionLibrary(//
         new JavascriptFunctionLibraryDefinition(database, "math")//
-          .registerFunction(new JavascriptFunctionDefinition("sum", "return a ++++ b;", "a", "b")));
+          // a body that parses and fails when it runs: one that does not parse is refused at definition (issue #14692)
+          .registerFunction(new JavascriptFunctionDefinition("sum", "return a.notAFunction(b);", "a", "b")));
       database.getSchema().getFunction("math", "sum").execute("invalid", 5);
     }).isInstanceOf(FunctionExecutionException.class);
   }
