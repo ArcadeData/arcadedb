@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -124,6 +125,20 @@ class LabelWriteVetoIssue14975Test extends TestHelper {
   }
 
   @Test
+  void aRefusedRewriteInsideTheCallersTransactionLeavesNothingBehindAtCommit() {
+    schema(true);
+    database.command("sql", "CREATE TRIGGER only_positive BEFORE CREATE ON TYPE B EXECUTE SQL 'SELECT ($record.x >= 0) AS ok'");
+
+    // As an HTTP session does: the statements fail, the transaction goes on and commits
+    database.begin();
+    assertVetoed(catchThrowable(() -> drain(() -> database.command("opencypher", "MATCH (a:A {x: -1}) SET a:B RETURN a"))));
+    assertVetoed(catchThrowable(() -> drain(() -> database.command("sql", "MOVE VERTEX (SELECT FROM A WHERE x = -1) TO TYPE:B"))));
+    database.commit();
+
+    assertUnchanged("A", true);
+  }
+
+  @Test
   void anAcceptedLabelWriteStillMovesTheVertex() {
     schema(true);
     database.command("sql", "CREATE TRIGGER only_positive BEFORE CREATE ON TYPE B EXECUTE SQL 'SELECT ($record.x >= 0) AS ok'");
@@ -131,8 +146,8 @@ class LabelWriteVetoIssue14975Test extends TestHelper {
     database.transaction(() -> database.command("opencypher", "MATCH (a:A {x: -1}) SET a.x = 1, a:B"));
     try (final ResultSet rs = database.query("opencypher", "MATCH (a:B)-[:E]->(b) RETURN a.x AS x, b.x AS y")) {
       final Result row = rs.next();
-      assertThat(row.<Integer>getProperty("x")).isEqualTo(1);
-      assertThat(row.<Integer>getProperty("y")).isEqualTo(5);
+      assertThat(row.<Number>getProperty("x").longValue()).isEqualTo(1L);
+      assertThat(row.<Number>getProperty("y").longValue()).isEqualTo(5L);
       assertThat(rs.hasNext()).isFalse();
     }
   }
@@ -147,13 +162,24 @@ class LabelWriteVetoIssue14975Test extends TestHelper {
     database.transaction(() -> database.command("opencypher", withEdge ? "CREATE (:A {x: -1})-[:E]->(:A {x: 5})" : "CREATE (:A {x: -1})"));
   }
 
-  private void assertVetoed(final Runnable statement) {
-    final Throwable thrown = catchThrowable(() -> database.transaction(statement::run));
+  private void assertVetoed(final Supplier<ResultSet> statement) {
+    final Throwable thrown = catchThrowable(() -> database.transaction(() -> drain(statement)));
+    assertVetoed(thrown);
+  }
+
+  private static void assertVetoed(final Throwable thrown) {
     boolean vetoed = false;
     for (Throwable t = thrown; t != null; t = t.getCause())
       if (t instanceof RecordVetoedException)
         vetoed = true;
     assertThat(vetoed).as("refused with RecordVetoedException, got %s", thrown).isTrue();
+  }
+
+  private static void drain(final Supplier<ResultSet> statement) {
+    try (final ResultSet rs = statement.get()) {
+      while (rs.hasNext())
+        rs.next();
+    }
   }
 
   /**
