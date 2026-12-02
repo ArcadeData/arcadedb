@@ -78,11 +78,12 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
       }
       ((ResultInternal) item).setMetadata("$path", path);
 
-      if (item.isElement() && !traversed.contains(item.getElement().get().getIdentity())) {
+      // A record an earlier block reached through a path of d hops is still an entry point of the block it belongs to, where it starts at depth 0: what lies
+      // within MAXDEPTH or a $depth WHILE of it, but beyond them from the first path, is reached from here (improvesDepth keeps the first emission only)
+      if (item.isElement() && improvesDepth(item.getElement().get().getIdentity(), 0)) {
         final RID rid = item.getElement().get().getIdentity();
         tryAddEntryPointAtTheEnd(item, context);
         markTraversed(rid);
-        bestDepthByRid.put(rid, 0);
       } else if (item.getProperty(RID_PROPERTY) instanceof Identifiable) {
         final RID rid = ((Identifiable) item.getProperty(RID_PROPERTY)).getIdentity();
         tryAddEntryPointAtTheEnd(item, context);
