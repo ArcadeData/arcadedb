@@ -185,7 +185,9 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
    * below zero (#9206). A strict bound at zero that the entries of the zero key can satisfy is read inclusive too (#12027): Gremlin
    * orders -0.0 below 0 and 0.0, as {@link Double#compare} does, where the index reads every zero as one key, so {@code gt(-0.0)}
    * skipped the 0 of an integral index and {@code lt(0)} the -0.0 of a floating one. See
-   * {@link #isStrictBoundReadingTheZeroKey}.
+   * {@link #isStrictBoundReadingTheZeroKey}. A strict bound the conversion rounds to the nearest float or double ({@code gt(0.1d)}
+   * on a FLOAT key reads above 0.1f, which drops the stored 0.1f that widens to a double above 0.1) is read inclusive too (#13174), see
+   * {@link #isBoundRoundedToFloatingKey}.
    */
   private IndexCursor openCursor(final TypeIndex index) {
     if (predicate == Compare.eq)
@@ -208,9 +210,48 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
       bound = bound.clone();
       bound[0] = mapped;
       inclusive = true;
-    } else if (!inclusive && bound.length > 0 && isStrictBoundReadingTheZeroKey(lowerBound, bound[0], leadingType))
+    } else if (!inclusive && bound.length > 0 && (isStrictBoundReadingTheZeroKey(lowerBound, bound[0], leadingType)
+        || isBoundRoundedToFloatingKey(leadingType, bound[0])))
       inclusive = true;
     return index.iterator(lowerBound, bound, inclusive);
+  }
+
+  /**
+   * Whether the conversion of a numeric bound to a FLOAT or DOUBLE key rounds it, so a strict cursor exclusive at the rounded key
+   * would drop a stored key the {@code HasStep} accepts (#13174). Gremlin compares a stored float with a double, a long or a
+   * decimal bound at the width of the bound (the float widens to 0.10000000149011612, which is above the double 0.1), where the
+   * index rounds the bound to the nearest float first: {@code gt(0.1d)} stopped at 0.1f and dropped it, and a bound beyond the
+   * range of a float, rounded to an infinity, dropped the stored infinity. Rounding keeps the order, so the key a bound rounds to,
+   * read inclusive, is always a superset of the keys the exact bound accepts. A bound the key holds exactly keeps the exclusive
+   * cursor, which spares a candidate that costs a record load: a float, or a double or a long that is a float (0.5d, 1, 16777216L).
+   * <ul>
+   *   <li>FLOAT key: a {@code Float}, {@code Byte}, {@code Short} or {@code Integer} bound is compared as a float, the way the key
+   *   conversion reads it, so it is exact. A {@code Double} or {@code Long} is exact when its float widens back to the same
+   *   double, anything else (a decimal) is not;</li>
+   *   <li>DOUBLE key: a {@code Double}, {@code Long}, {@code Integer}, {@code Short} or {@code Byte} bound is converted to the
+   *   double Gremlin compares it as, so it is exact. A {@code Float} is exact when {@link Type#widenFloat} reads its bits as the same
+   *   double (0.5f, not 0.1f: the conversion re-reads the decimal of a float, Gremlin widens its bits). A decimal or a big integer
+   *   is not: Gremlin compares it as a decimal, the conversion rounds it to a double.</li>
+   * </ul>
+   */
+  private static boolean isBoundRoundedToFloatingKey(final Type leadingType, final Object bound) {
+    if (!(bound instanceof Number number))
+      return false;
+    if (leadingType == Type.FLOAT) {
+      if (number instanceof Float || number instanceof Byte || number instanceof Short || number instanceof Integer)
+        return false;
+      if (number instanceof Double || number instanceof Long)
+        // Double.compare, not ==: a NaN is kept as it is
+        return Double.compare(number.floatValue(), number.doubleValue()) != 0;
+      return true;
+    }
+    if (leadingType == Type.DOUBLE) {
+      if (number instanceof Float floatBound)
+        return Double.compare(Type.widenFloat(floatBound), floatBound.doubleValue()) != 0;
+      return !(number instanceof Double || number instanceof Long || number instanceof Integer || number instanceof Short
+          || number instanceof Byte);
+    }
+    return false;
   }
 
   /**
