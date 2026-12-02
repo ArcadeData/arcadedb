@@ -43,7 +43,7 @@ import com.arcadedb.serializer.json.NonFiniteNumbers;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.MultiIterator;
-import com.arcadedb.utility.ShortestDecimal;
+import com.arcadedb.utility.NumberUtils;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
@@ -1044,7 +1044,8 @@ public enum Type {
 
       } else if (targetClass.equals(BigDecimal.class)) {
         if (value instanceof String string)
-          return new BigDecimal(string);
+          // within the width a decimal is read at: a NumberFormatException, like any other text that is no decimal (see NumberUtils)
+          return NumberUtils.parseBoundedDecimal(string);
         else if (value instanceof Number)
           return new BigDecimal(value.toString());
         else if (value instanceof Boolean)

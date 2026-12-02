@@ -28,6 +28,7 @@ import com.arcadedb.query.sql.executor.*;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.DurationArithmetic;
+import com.arcadedb.utility.NumberUtils;
 
 import com.arcadedb.query.sql.executor.ResultSet;
 
@@ -245,6 +246,7 @@ public class MathExpression extends SimpleNode {
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
         checkDivisorNotZero(this, right.signum() == 0);
+        checkScalesCanBeAligned(this, left, right);
 
         BigDecimal quotient;
         try {
@@ -305,6 +307,7 @@ public class MathExpression extends SimpleNode {
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
         checkDivisorNotZero(this, right.signum() == 0);
+        checkScalesCanBeAligned(this, left, right);
         return left.remainder(right);
       }
 
@@ -346,6 +349,7 @@ public class MathExpression extends SimpleNode {
 
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
+        checkScalesCanBeAligned(this, left, right);
         return left.add(right);
       }
 
@@ -434,6 +438,7 @@ public class MathExpression extends SimpleNode {
 
       @Override
       public Number apply(final BigDecimal left, final BigDecimal right) {
+        checkScalesCanBeAligned(this, left, right);
         return left.subtract(right);
       }
 
@@ -914,6 +919,20 @@ public class MathExpression extends SimpleNode {
     private static void checkDivisorNotZero(final Operator op, final boolean zero) {
       if (zero)
         throw new ArithmeticErrorException(op == REM ? "% by zero" : "/ by zero");
+    }
+
+    /**
+     * {@code +}, {@code -}, {@code %} and {@code /} of two decimals bring them to a common scale, so the work of the operator
+     * grows with the gap between the two scales. Decimals read from text, a JSON number or a gRPC message are held to a bound on
+     * their own scale ({@link NumberUtils#MAX_DECIMAL_SCALE}); this holds the operands that reach the operator another way (a
+     * stored value, a binary parameter, the result of a product) to the matching bound on the gap, whatever their origin.
+     * {@code *} adds the scales and is not asked.
+     */
+    private static void checkScalesCanBeAligned(final Operator op, final BigDecimal left, final BigDecimal right) {
+      if (!NumberUtils.hasAlignableScales(left, right))
+        throw new ArithmeticErrorException(
+            "Decimal operands out of range for " + (op == REM ? "%" : op == SLASH ? "/" : op == PLUS ? "+" : "-") + ": the scales "
+                + left.scale() + " and " + right.scale() + " are more than " + NumberUtils.MAX_DECIMAL_SCALE_SPREAD + " apart");
     }
 
     /**
