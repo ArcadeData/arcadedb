@@ -4997,8 +4997,9 @@ public enum GlobalConfiguration {
       if (iValue instanceof Class)
         return iValue;
       try {
-        return Class.forName(iValue.toString().trim());
-      } catch (final ClassNotFoundException e) {
+        // not initialized: naming a class in a setting must not run its static initializer
+        return Class.forName(iValue.toString().trim(), false, GlobalConfiguration.class.getClassLoader());
+      } catch (final ClassNotFoundException | LinkageError e) {
         throw new IllegalArgumentException(
             "Value '" + iValue + "' of setting '" + key + "' does not name a class that can be loaded", e);
       }
