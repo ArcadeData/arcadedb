@@ -201,11 +201,38 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
         e -> assertThat(((StatusRuntimeException) e).getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
 
     client.cancel();
-    awaitNothingRunning(baseline);
+    awaitNothingRunning(baseline, Duration.ofSeconds(10));
 
     assertThat(commit(blocking, transaction).getCommitted()).as("the read the client gave up on did not end the transaction")
         .isTrue();
     assertThat(countMarkers(blocking, null)).as("the write made before the reads is committed").isEqualTo(1);
+  }
+
+  // Regression: #14732
+  /**
+   * The same statement as {@link #aCommandWhoseDeadlineExpiresStillEndsTheTransaction()}, sent as a query: a read stopped
+   * inside the engine, where it fails with the termination rather than returning, still keeps the transaction its client gave
+   * up on.
+   */
+  @Test
+  void aQueryWhoseDeadlineExpiresInsideTheEngineKeepsTheTransaction() throws Exception {
+    final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking = blockingStub();
+    final TransactionContext transaction = beginWithMarker(blocking);
+    final int baseline = gate.getRunning();
+
+    assertThatThrownBy(() -> blocking.withDeadlineAfter(1, TimeUnit.SECONDS).executeQuery(ExecuteQueryRequest.newBuilder()
+        .setDatabase(getDatabaseName())
+        .setCredentials(credentials())
+        .setTransaction(transaction)
+        .setLanguage("opencypher")
+        .setQuery(LONG_CYPHER)
+        .build())).satisfies(
+        e -> assertThat(((StatusRuntimeException) e).getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+    awaitNothingRunning(baseline, Duration.ofSeconds(30));
+
+    assertThat(commit(blocking, transaction).getCommitted()).as("the read the client gave up on did not end the transaction")
+        .isTrue();
+    assertThat(countMarkers(blocking, null)).as("the write made before the read is committed").isEqualTo(1);
   }
 
   // Regression: #14732
@@ -227,7 +254,8 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
         .setCommand(LONG_CYPHER)
         .build())).satisfies(
         e -> assertThat(((StatusRuntimeException) e).getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
-    awaitNothingRunning(baseline);
+    // the statement stops at its next check, and only the end of the statement ends the transaction
+    awaitNothingRunning(baseline, Duration.ofSeconds(30));
 
     assertThat(commit(blocking, transaction).getCommitted()).as("the command the client gave up on ended the transaction")
         .isFalse();
@@ -352,12 +380,12 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
     assertThat(client.closed.await(30, TimeUnit.SECONDS)).as("the client saw its call end").isTrue();
     assertThat(client.terminal.getCode()).as("the call ended by the client's cancel, not by the server finishing or failing")
         .isEqualTo(Status.Code.CANCELLED);
-    awaitNothingRunning(baseline);
+    awaitNothingRunning(baseline, Duration.ofSeconds(10));
   }
 
   /** The work the client gave up on leaves the list of running statements and gives its slot of the admission gate back. */
-  private void awaitNothingRunning(final int baseline) {
-    await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+  private void awaitNothingRunning(final int baseline, final Duration atMost) {
+    await().atMost(atMost).untilAsserted(() -> {
       assertThat(getServer(0).getRunningQueries().getRunning())
           .as("the cancelled stream is still running on the server, holding its admission slot").isEmpty();
       assertThat(gate.getRunning()).as("the cancelled stream still holds its slot of the admission gate").isEqualTo(baseline);
