@@ -103,6 +103,8 @@ class Issue14949MatchTypesListTest extends TestHelper {
         .containsExactly("2", "3");
     // rooted at the list, walked backwards
     assertThat(rows("MATCH {types: [Q, R], as: b}.in(){as: a} RETURN b.k AS b, a.k AS a")).containsExactly("2,1", "3,1");
+    // the source of the hop is the cheaper root, so the hop is walked backwards to the list node: 4 is reached through J too, but is an S
+    assertThat(rows("MATCH {types: [Many, Q], as: b}.in('J'){type: P, as: a, where: (k = 1)} RETURN b.k AS b")).containsExactly("2");
   }
 
   @Test
