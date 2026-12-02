@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * Issue #8103: APOC declares {@code apoc.merge.relationship(startNode, relationshipType, identProps,
@@ -173,10 +174,14 @@ class MergeRelationshipOnMatchPropsTest {
     database.command("opencypher", MATCH_PAIR
         + "CALL merge.relationship(a, 'FOLLOWS', {}, {}, b) YIELD rel RETURN rel").close();
 
-    assertThatThrownBy(() -> database.command("opencypher", MATCH_PAIR
-        + "CALL merge.relationship(a, 'FOLLOWS', {}, {}, b, {seen: true}) YIELD rel RETURN rel").close())
-        .hasStackTraceContaining("LIGHTWEIGHT")
-        .hasStackTraceContaining("onMatchProps");
+    final Throwable thrown = catchThrowable(() -> database.command("opencypher", MATCH_PAIR
+        + "CALL merge.relationship(a, 'FOLLOWS', {}, {}, b, {seen: true}) YIELD rel RETURN rel").close());
+
+    assertThat(thrown).hasStackTraceContaining("LIGHTWEIGHT").hasStackTraceContaining("onMatchProps");
+
+    // a property the type rules out is a caller mistake, 400 over HTTP, as on the create branch (issue #12871): the HTTP layer
+    // reads the thrown exception or its direct cause
+    assertThat(thrown instanceof IllegalArgumentException ? thrown : thrown.getCause()).isInstanceOf(IllegalArgumentException.class);
   }
 
   /** The same type with an empty onMatchProps writes nothing, so it still merges. */
