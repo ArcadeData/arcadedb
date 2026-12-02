@@ -693,10 +693,17 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
       /**
        * Adds what an index entry names, unless the index is inherited and the record belongs to another type of the
-       * hierarchy, which is rejected from its bucket without being loaded (issue #8834).
+       * hierarchy, which is rejected from its bucket without being loaded (issue #8834), or a concurrent commit deleted the
+       * record since the index answered: there is nothing to match, as in the other two loops that resolve entries.
        */
       private void addIndexed(final Identifiable identifiable) {
-        final Vertex vertex = resolveIndexed(identifiable);
+        final Vertex vertex;
+        try {
+          vertex = resolveIndexed(identifiable);
+        } catch (final RecordNotFoundException e) {
+          return;
+        }
+        // OUTSIDE THE CATCH: A RECORD THE PUSHED PREDICATE READS AND FINDS GONE FAILS THE QUERY, AS IN A FILTER (ISSUE #11873)
         if (vertex != null)
           addVertex(vertex);
       }
@@ -1035,12 +1042,13 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   }
 
   /**
-   * Returns the (single-property) key {@link Type} of a range index, or {@code null} when it cannot be
-   * determined. Used to detect when a query bound has a type incompatible with the index (issue #5225).
+   * Returns the key {@link Type} a range bound is compared with, or {@code null} when it cannot be determined: the key of a
+   * single-property index, the leading key of a composite one, whose leading column is what a one-element bound ranges over
+   * (issue #13849). Used to detect when a query bound has a type incompatible with the index (issue #5225).
    */
   private static Type keyTypeOf(final TypeIndex index) {
     final Type[] keyTypes = index.getKeyTypes();
-    return keyTypes != null && keyTypes.length == 1 ? keyTypes[0] : null;
+    return keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null;
   }
 
   /**

@@ -27,6 +27,7 @@ import com.arcadedb.utility.Callable;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.IterableObject;
 import com.arcadedb.utility.IterableObjectArray;
+import com.arcadedb.utility.LongRangeList;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.ResettableIterator;
 
@@ -584,8 +585,11 @@ public class MultiValue {
         final Collection coll = (Collection) iObject;
 
         if (iToRemove instanceof Collection<?>) {
-          // COLLECTION - COLLECTION
-          for (final Object o : (Collection<Object>) iToRemove) {
+          // COLLECTION - COLLECTION. The same collection on both sides (REMOVE tags = tags) is iterated as a snapshot: removing
+          // from the collection being iterated skipped elements or failed with a ConcurrentModificationException (issue #12794)
+          final boolean aliased = iToRemove == iObject; // NOPMD: by identity, only the same instance is mutated while iterated
+          final Collection<Object> toRemove = aliased ? new ArrayList<>(coll) : (Collection<Object>) iToRemove;
+          for (final Object o : toRemove) {
             if (isMultiValue(o))
               remove(coll, o, iAllOccurrences);
             else
@@ -712,10 +716,24 @@ public class MultiValue {
     if (element == null)
       return false;
     // The commonest case, two numbers or two records of one class equal by equals(), needs no key of the element: two equal values
-    // always share their key
-    if (element.getClass() == item.getClass() && element.equals(item))
+    // always share their key. A list or a map that holds another one is left to its key, which reads a container held at several
+    // positions once
+    if (element.getClass() == item.getClass() && holdsNoContainer(item) && element.equals(item))
       return true;
     return DistinctNumericKey.needsKey(element) && key.equals(DistinctNumericKey.canonicalize(element));
+  }
+
+  /** Whether {@code item} is no list or map, or one whose items are none: its {@code equals()} reads each of them once. */
+  private static boolean holdsNoContainer(final Object item) {
+    if (item instanceof LongRangeList)
+      return true;
+    final Iterable<?> items = item instanceof Map<?, ?> map ? map.values() : item instanceof List<?> list ? list : null;
+    if (items == null)
+      return true;
+    for (final Object element : items)
+      if (element instanceof Collection || element instanceof Map || element instanceof Object[])
+        return false;
+    return true;
   }
 
   private static void batchRemove(final Collection<Object> coll, final Iterator<?> it) {
