@@ -68,6 +68,15 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     }
   }
 
+  /**
+   * The content a record had before an update that was written at once, see {@link DatabaseContextTL#getContentBeforeUpdate()}.
+   *
+   * @param record  the record the update was made on: the content answers for no other record
+   * @param content the content the record was read as, which the update replaced as its buffer
+   */
+  public record ContentBeforeUpdate(Record record, Binary content) {
+  }
+
   public DatabaseContextTL init(final DatabaseInternal database) {
     return init(database, null);
   }
@@ -503,6 +512,15 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
      * database B that happened to run on the same thread.
      */
     private      DeferredExistenceChecks  deferredExistenceChecks = null;
+    /**
+     * The content a record had before the update whose AFTER UPDATE listeners are running on this thread, or null when none are.
+     * <p>
+     * An update that is written at once (no transaction, an asynchronous update that keeps its record) hands the record the new
+     * content as its buffer before the listeners run, so a trigger could not tell what the update replaced from the record. The
+     * update keeps the content it read before the write here, for the length of the dispatch. Lives here for the same reason
+     * {@link #firingReadEvents} does: it belongs to one thread's work on one database.
+     */
+    private      ContentBeforeUpdate      contentBeforeUpdate = null;
 
     /**
      * The state that survives the attempts of the outermost retried {@code transaction()} call on this thread, or null
@@ -546,6 +564,23 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
     /** See {@link #firingReadEvents}. Callers MUST restore the previous value in a finally. */
     public void setFiringReadEvents(final boolean firingReadEvents) {
       this.firingReadEvents = firingReadEvents;
+    }
+
+    /** See {@link #contentBeforeUpdate}. */
+    public ContentBeforeUpdate getContentBeforeUpdate() {
+      return contentBeforeUpdate;
+    }
+
+    /**
+     * See {@link #contentBeforeUpdate}. A listener may update other records, which announce theirs in turn: the caller MUST put the
+     * value this returns back in a finally.
+     *
+     * @return the content that was set before
+     */
+    public ContentBeforeUpdate setContentBeforeUpdate(final ContentBeforeUpdate contentBeforeUpdate) {
+      final ContentBeforeUpdate previous = this.contentBeforeUpdate;
+      this.contentBeforeUpdate = contentBeforeUpdate;
+      return previous;
     }
 
     /** See {@link #deferredExistenceChecks}. */
