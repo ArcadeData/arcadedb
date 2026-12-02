@@ -24,6 +24,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.index.StaleIndexException;
+import com.arcadedb.query.ProfiledLimitScope;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -39,6 +40,9 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
   int next = 0;
   // Set by limitAnswer() only: the rows in result then count against both heap limits until the plan is closed
   private OperationHeapLimit answerLimit;
+  // The rows the plan answers at most, -1 for no cap: the resultSetLimit of the current user, which caps what a statement answers and
+  // never the records it writes (issue #12888). Set by capAnswerAtQuota(), by the planner of a statement that writes
+  private long answerQuota = -1L;
 
   public UpdateExecutionPlan(final CommandContext context, final int limit) {
     super(context, limit);
@@ -50,6 +54,15 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
    */
   void limitAnswer(final CommandContext context) {
     answerLimit = OperationHeapLimit.of(context, "UPDATE result");
+  }
+
+  /**
+   * Makes the plan answer at most the {@code resultSetLimit} of the current user's groups, after it has written every record its
+   * statement matches. A statement run as a part of one the quota already caps (a function an openCypher statement calls) answers
+   * all its rows, as {@link com.arcadedb.query.sql.parser.Statement#tighterProfiledLimit} does for a read.
+   */
+  void capAnswerAtQuota(final CommandContext context) {
+    answerQuota = ProfiledLimitScope.isActive() ? -1L : context.getDatabase().getResultSetLimit();
   }
 
   /** Drops the rows of a plan nothing will read again, and gives back their heap. Only a limited answer is dropped. */
@@ -112,8 +125,11 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
     try {
       while (true) {
         final ResultSet nextBlock = super.fetchNext(DEFAULT_FETCH_RECORDS_PER_PULL);
-        if (!nextBlock.hasNext())
+        if (!nextBlock.hasNext()) {
+          if (answerQuota >= 0 && result.size() > answerQuota)
+            result.subList((int) Math.min(answerQuota, Integer.MAX_VALUE), result.size()).clear();
           return;
+        }
 
         while (nextBlock.hasNext()) {
           final Result row = nextBlock.next();

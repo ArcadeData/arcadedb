@@ -66,6 +66,8 @@ public class DeleteExecutionPlanner {
 
   public DeleteExecutionPlan createExecutionPlan(final CommandContext context) {
     final DeleteExecutionPlan result = new DeleteExecutionPlan(context, 0);
+    // The quota of the user caps the rows the statement answers, not the records it deletes (issue #12888)
+    result.capAnswerAtQuota(context);
 
     if (deleteVertex)
       checkVertexTarget(context);

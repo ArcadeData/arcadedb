@@ -748,6 +748,9 @@ public class Statement extends SimpleNode {
    * @param params the parameters bound to this execution, keyed as {@link InputParameter#getValue(Map)} reads them; may be null
    */
   protected long tighterProfiledLimit(final DatabaseInternal database, final Map<String, Object> params) {
+    // A STATEMENT THAT WRITES RECORDS WRITES EVERY RECORD IT MATCHES AND ANSWERS THE QUOTA OF ROWS (SEE takesProfiledLimit)
+    if (!takesProfiledLimit())
+      return -1L;
     // A STATEMENT RUN AS A PART OF ONE ALREADY CAPPED - THE BODY OF A FUNCTION AN openCypher STATEMENT CALLS - READS EVERY ROW
     // IT MATCHES: THE OUTER STATEMENT CAPS WHAT IT ANSWERS (ISSUE #12888)
     if (ProfiledLimitScope.isActive())
@@ -757,6 +760,15 @@ public class Statement extends SimpleNode {
       return -1L;
     final Number own = ownLimit(params);
     return own == null || own.longValue() < 0 || own.longValue() > profiled ? profiled : -1L;
+  }
+
+  /**
+   * Whether the {@code resultSetLimit} of the current user's groups is written into this statement's LIMIT. A statement that reads
+   * answers the quota and nothing else, as a LIMIT does. One that writes records (UPDATE, DELETE) does not take it: the quota
+   * does not limit writes, it caps the rows the statement answers (issue #12888), which its plan does once the records are written.
+   */
+  protected boolean takesProfiledLimit() {
+    return true;
   }
 
   /** The value of this statement's LIMIT for an execution bound to {@code params}, or null when it has none or it is unknown. */
