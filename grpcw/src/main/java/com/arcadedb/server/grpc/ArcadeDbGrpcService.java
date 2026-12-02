@@ -7280,6 +7280,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // The text a list_value of the same elements gives, not the array's identity hash
           case FLOAT_ARRAY_VALUE -> Arrays.toString(GrpcPackedArrays.toFloats(v.getFloatArrayValue()));
           case DOUBLE_ARRAY_VALUE -> Arrays.toString(GrpcPackedArrays.toDoubles(v.getDoubleArrayValue()));
+          // Not String.valueOf(byte[]), which is the identity hash ("[B@1b2c3d"): the engine refuses a byte[] for a STRING property
+          // as well, on the bulk, stream and parameter paths
+          case BYTES_VALUE -> throw cannotConvert(propName, t, v);
           default -> String.valueOf(fromGrpcValue(v));
         };
 
