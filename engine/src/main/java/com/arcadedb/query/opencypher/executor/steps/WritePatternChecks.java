@@ -26,6 +26,7 @@ import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.parser.CypherSemanticValidator;
 import com.arcadedb.query.sql.executor.Result;
@@ -79,9 +80,9 @@ final class WritePatternChecks {
   }
 
   /**
-   * Refuses a null or NaN inline property of a MERGE pattern, whatever produced it: a variable, a parameter, a property that is
-   * missing, {@code 0.0/0.0}. Nothing can match a null or a NaN - neither is equal to anything - so the MERGE would create the
-   * element every time, and a second row with the same value would create a second one.
+   * Refuses a null or NaN inline property of a MERGE pattern, or a list or map holding a null, whatever produced it: a variable,
+   * a parameter, a property that is missing, {@code 0.0/0.0}. Nothing can match them - none is equal to anything - so the MERGE
+   * would create the element every time, and a second row with the same value would create a second one.
    */
   static void checkMergePropertyValue(final String key, final Object value) {
     if (value == null)
@@ -89,5 +90,8 @@ final class WritePatternChecks {
     // NaN equals nothing either, so the MERGE could never find what it creates: Neo4j refuses it the same way (issue #14825)
     if (value instanceof Double d && d.isNaN() || value instanceof Float f && f.isNaN())
       throw new InvalidArgumentException("Cannot merge the following node or relationship because of NaN property value for '" + key + "'");
+    // A list or map holding a null equals nothing under = either, so it would create on every run: Neo4j refuses it too (issue #14963)
+    if (InlineProperties.holdsNull(value, false))
+      throw new InvalidArgumentException("Cannot merge the following node or relationship because the property value for '" + key + "' holds a null");
   }
 }
