@@ -44,6 +44,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * record" migration) read each of them at more than four times its size.
  * <p>
  * Measured by the bytes the reading thread allocates, which are exact per thread, and never by time.
+ *
+ * @author lvca (l.garulli@arcadedata.com)
  */
 class ChunkChainReadAllocationTest extends TestHelper {
   private static final int RECORDS = 400;
@@ -81,7 +83,9 @@ class ChunkChainReadAllocationTest extends TestHelper {
     final long perRead = allocatedPerRead(rids);
     // One copy of the chunks into the record, the record, the Document and its property map: roughly 3.4 times the stored size. The
     // walk used to copy every chunk twice and to size its trace for eight chunks: roughly 4.9 times. The bound sits between the two.
-    assertThat(perRead).as("bytes allocated per read of a record of %d stored bytes", stored).isLessThan(stored * 3L + 1_024);
+    assertThat(perRead).as("bytes allocated per read of a record of %d stored bytes: the bound separates ONE copy of the chunks"
+        + " (about 3.4 times the stored size) from TWO (about 4.9 times), so a run above it means the walk copies a chunk twice again,"
+        + " and loosening it deletes the test (#13244)", stored).isLessThan(stored * 3L + 1_024);
   }
 
   private int storedSize(final RID rid) {

@@ -6765,11 +6765,13 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
-   * What the walk of a multi-page record keeps of a chunk until it assembles the record (issue #12370): the chunk's view as it
-   * is, or a copy of its bytes when the view holds an array more than twice the chunk's size. A view of an
-   * {@link ImmutablePage} shares the whole page array, which the walk would keep reachable until it ends, even once the page
-   * cache has evicted the page: a chain of small chunks on many pages would hold far more memory than the record itself. A
-   * chunk filling at least half of its page, the common case, is kept as a view and copied only once, into the record.
+   * What the walk of a multi-page record keeps of a chunk past the first {@link #UNCOPIED_CHUNK_VIEWS} of its chain, until it
+   * assembles the record (issue #12370): the chunk's view as it is, or a copy of its bytes when the view holds an array more than
+   * twice the chunk's size. A view of an {@link ImmutablePage} shares the whole page array, which the walk would keep reachable
+   * until it ends, even once the page cache has evicted the page: a chain of small chunks on many pages would hold far more
+   * memory than the record itself. A chunk filling at least half of its page is kept as a view and copied only once, into the
+   * record. The first chunks of a chain skip this copy (issue #13244): a chain that short pins few pages, and a small tail copied
+   * here would be copied a second time into the record.
    */
   static Binary keptChunk(final Binary view) {
     return view.getContent().length > 2L * view.size() ? view.copyOfContent() : view;
