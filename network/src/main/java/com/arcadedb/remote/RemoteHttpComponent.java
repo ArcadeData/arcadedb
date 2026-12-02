@@ -47,6 +47,7 @@ import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.schema.Property;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.serializer.json.NonFiniteNumbers;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RWLockContext;
 
@@ -927,6 +928,10 @@ public class RemoteHttpComponent extends RWLockContext {
    * {@code WHERE fecha = ?} never matched the epoch milliseconds the plain JSON form carried (issue #10908)</li>
    * <li>{@link RID}, and a record that has an identity: {@code {"$rid": "#12:0"}}, a link rather than its text</li>
    * <li>{@link BigDecimal}: {@code {"$decimal": "0.10"}}, rather than a JSON number the server parses as a double</li>
+   * <li>a non-finite {@link Double} or {@link Float} ({@code NaN}, the infinities): {@code {"$double": "NaN"}} or
+   * {@code {"$float": "PosInfinity"}}, with the {@link NonFiniteNumbers} spelling the server writes them with. JSON has no
+   * number for them, and the writer sent {@code null}: the parameter was bound as null, and the value stored was null, with no
+   * error</li>
    * <li>{@code byte[]}: {@code {"$bytes": "<base64>"}}, rather than a list of integers</li>
    * <li>{@link Date}: {@code {"$datetime": <epoch millis>}}; {@link LocalDateTime}, {@link Instant} and {@link ZonedDateTime}:
    * {@code $localDateTime}, {@code $instant} and {@code $zonedDateTime} with their ISO-8601 text, nanoseconds and zone kept,
@@ -938,7 +943,9 @@ public class RemoteHttpComponent extends RWLockContext {
    * <li>a document without an identity (an embedded document): a map of its properties, encoded the same way, with its
    * {@code @type}</li>
    * </ul>
-   * Collections and maps are encoded item by item. A server older than a marker sees a map for such a parameter.
+   * Collections, maps and arrays of objects are encoded item by item; a {@code float[]} or {@code double[]} is sent as it is
+   * unless it holds a non-finite element, which is then a marker in the list. A server older than a marker sees a map for such a
+   * parameter.
    * Returns the same map when no parameter needed a marker.
    */
   static Map<String, Object> encodeParameters(final Map<String, Object> params) {
@@ -954,6 +961,10 @@ public class RemoteHttpComponent extends RWLockContext {
   }
 
   static Object encodeParameter(final Object value) {
+    if (value instanceof Double d && !Double.isFinite(d))
+      return Map.of("$double", NonFiniteNumbers.encode(d));
+    if (value instanceof Float f && !Float.isFinite(f))
+      return Map.of("$float", NonFiniteNumbers.encode(f));
     if (value == null || value instanceof String || value instanceof Number && !(value instanceof BigDecimal) || value instanceof Boolean)
       return value;
     if (value instanceof LocalDate date)
@@ -1014,6 +1025,44 @@ public class RemoteHttpComponent extends RWLockContext {
           rewritten.put(entry.getKey(), encoded);
       }
       return rewritten != null ? rewritten : value;
+    }
+    if (value instanceof Object[] array) {
+      // The elements of an array of objects are values to encode like the items of a collection: a NaN or an infinity in it is a
+      // marker, as it is alone, and so is every other value JSON cannot carry
+      List<Object> rewritten = null;
+      for (int i = 0; i < array.length; i++) {
+        final Object encoded = encodeParameter(array[i]);
+        if (encoded != array[i] && rewritten == null) {
+          rewritten = new ArrayList<>(array.length);
+          for (int j = 0; j < i; j++)
+            rewritten.add(array[j]);
+        }
+        if (rewritten != null)
+          rewritten.add(encoded);
+      }
+      return rewritten != null ? rewritten : value;
+    }
+    // A primitive array (an embedding) is the value itself unless it holds a number JSON cannot spell: the JSON writer sent null for
+    // that element. Nothing is allocated for an array of finite numbers
+    if (value instanceof float[] floats) {
+      for (int i = 0; i < floats.length; i++)
+        if (!Float.isFinite(floats[i])) {
+          final List<Object> rewritten = new ArrayList<>(floats.length);
+          for (final float f : floats)
+            rewritten.add(Float.isFinite(f) ? (Object) f : Map.of("$float", NonFiniteNumbers.encode(f)));
+          return rewritten;
+        }
+      return value;
+    }
+    if (value instanceof double[] doubles) {
+      for (int i = 0; i < doubles.length; i++)
+        if (!Double.isFinite(doubles[i])) {
+          final List<Object> rewritten = new ArrayList<>(doubles.length);
+          for (final double d : doubles)
+            rewritten.add(Double.isFinite(d) ? (Object) d : Map.of("$double", NonFiniteNumbers.encode(d)));
+          return rewritten;
+        }
+      return value;
     }
     return value;
   }
