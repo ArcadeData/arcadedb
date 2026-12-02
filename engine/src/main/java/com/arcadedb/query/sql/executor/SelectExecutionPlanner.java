@@ -2567,15 +2567,19 @@ public class SelectExecutionPlanner {
    */
   private static List<Identifier> laterItemsReadBy(final List<LetItem> items, final int index, final QueryPlanningInfo info) {
     final LetItem item = items.get(index);
-    final List<String> names = variableNamesIn(String.valueOf(item.getExpression() != null ? item.getExpression() : item.getQuery()));
+    final String rendered = String.valueOf(item.getExpression() != null ? item.getExpression() : item.getQuery());
+    final List<String> names = variableNamesIn(rendered);
     if (names.isEmpty())
       return Collections.emptyList();
+    // A SUBQUERY CAN READ THE VARIABLE WITHOUT ITS SIGIL, AS $parent.a
+    final boolean readsParent = names.contains("parent");
 
     List<Identifier> result = null;
     for (int j = index + 1; j < items.size(); j++) {
       final Identifier later = items.get(j).getVarName();
       final String name = withoutSigil(later.getStringValue());
-      if (names.contains(name) && !declaresVariable(info.globalLetClause, later.getStringValue()) && !declaredUpTo(items, index, name)) {
+      if ((names.contains(name) || readsParent && mentionsWord(rendered, name)) && !declaresVariable(info.globalLetClause,
+          later.getStringValue()) && !declaredUpTo(items, index, name)) {
         if (result == null)
           result = new ArrayList<>(2);
         if (!result.contains(later))

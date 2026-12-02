@@ -80,7 +80,7 @@ class Issue14723LetEvaluationOrderTest extends TestHelper {
     final String query = "SELECT k, $q[0].xk AS xk FROM P LET $q = (MATCH {type: P, as: x, where: (k = 1)} RETURN x.k AS xk) ORDER BY k";
 
     for (final Result row : rows(query))
-      assertThat(row.<Integer>getProperty("xk")).isEqualTo(1);
+      assertThat(row.<Number>getProperty("xk").intValue()).isEqualTo(1);
     assertThat(explain(query)).contains("LET (once)");
   }
 
@@ -90,7 +90,7 @@ class Issue14723LetEvaluationOrderTest extends TestHelper {
   void letSubqueryReadingPerRecordLetIsPerRecord() {
     final String query = "SELECT k, $q.size() AS n FROM P LET $a = v, $q = (SELECT k FROM P WHERE v < $a) ORDER BY k";
 
-    assertThat(column(query, "n")).containsExactly(1, 2, 3, 0);
+    assertThat(ints(query, "n")).containsExactly(1, 2, 3, 0);
     assertThat(explain(query)).doesNotContain("LET (once)");
   }
 
@@ -130,7 +130,7 @@ class Issue14723LetEvaluationOrderTest extends TestHelper {
     // A NON-DETERMINISTIC VALUE: EVALUATED TWICE, THE SUBQUERY AND THE FILTER SEE TWO DIFFERENT NUMBERS
     final String query = "SELECT k FROM P LET $a = randomInt(1000000000) + k * 0 WHERE $a IN (SELECT $a AS x) ORDER BY k";
 
-    assertThat(column(query, "k")).containsExactly(1, 2, 3, 4);
+    assertThat(ints(query, "k")).containsExactly(1, 2, 3, 4);
     assertThat(occurrences(explain(query), "randomInt")).isEqualTo(1);
   }
 
@@ -164,6 +164,11 @@ class Issue14723LetEvaluationOrderTest extends TestHelper {
     // THE SAME WITH A PER-RECORD SUBQUERY IN THE LET, WHICH USED TO EVALUATE EVERY EXPRESSION A SECOND TIME
     assertThat(column("SELECT k, $b AS b FROM P LET $b = $a, $a = k, $q = (SELECT $parent.$current.k AS m) ORDER BY k", "b"))
         .containsExactly(null, null, null, null);
+    // A SUBQUERY READING THE LATER VARIABLE THROUGH $parent, WITH AND WITHOUT ITS SIGIL
+    assertThat(column("SELECT k, $q[0].x AS x FROM P LET $q = (SELECT $parent.$a AS x), $a = k ORDER BY k", "x"))
+        .containsExactly(null, null, null, null);
+    assertThat(column("SELECT k, $q[0].x AS x FROM P LET $q = (SELECT $parent.a AS x), $a = k ORDER BY k", "x"))
+        .containsExactly(null, null, null, null);
   }
 
   private List<Result> rows(final String query) {
@@ -179,6 +184,13 @@ class Issue14723LetEvaluationOrderTest extends TestHelper {
     final List<Object> values = new ArrayList<>();
     for (final Result row : rows(query))
       values.add(row.getProperty(property));
+    return values;
+  }
+
+  private List<Integer> ints(final String query, final String property) {
+    final List<Integer> values = new ArrayList<>();
+    for (final Object value : column(query, property))
+      values.add(((Number) value).intValue());
     return values;
   }
 
