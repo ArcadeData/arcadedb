@@ -28,6 +28,7 @@ import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.database.TransactionContext;
@@ -4267,6 +4268,8 @@ public class LocalSchema implements Schema {
   void requireReadWriteMode(final String statement) {
     if (database.getMode() == ComponentFile.MODE.READ_ONLY && !readingFromFile && loadInRamCompleted)
       throw new DatabaseIsReadOnlyException("Cannot " + statement + ": the database is open in read-only mode");
+    if (!readingFromFile && loadInRamCompleted)
+      ReadOnlyScope.checkWrite(statement);
   }
 
   /**
