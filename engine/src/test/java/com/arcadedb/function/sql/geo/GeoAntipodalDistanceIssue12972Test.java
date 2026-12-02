@@ -40,14 +40,16 @@ class GeoAntipodalDistanceIssue12972Test {
 
   @Test
   void antipodesOfAWholeGridOfPointsAreHalfTheEarthApart() {
-    // counted with primitives and asserted once: an AssertJ assertion per point would allocate millions of objects
+    // counted with primitives and asserted once: an AssertJ assertion per point would allocate a few objects for each of them.
+    // The steps are coprime with the 0.01 degree grid the points sit on and about 5% of the grid answered NaN before the fix,
+    // so a sweep of ~100k points still reaches thousands of them without costing more than a few milliseconds
     int measured = 0;
     int wrong = 0;
     double firstWrongX = 0;
     double firstWrongY = 0;
     double firstWrongRadians = 0;
-    for (int lon = -18_000; lon < 18_000; lon += 7) {
-      for (int lat = -9_000; lat <= 9_000; lat += 13) {
+    for (int lon = -18_000; lon < 18_000; lon += 97) {
+      for (int lat = -9_000; lat <= 9_000; lat += 61) {
         final double x = lon / 100.0;
         final double y = lat / 100.0;
         final double radians = GeoUtils.haversineRadians(x, y, x > 0 ? x - 180 : x + 180, -y);
@@ -63,9 +65,29 @@ class GeoAntipodalDistanceIssue12972Test {
         ++measured;
       }
     }
-    assertThat(measured).isGreaterThan(7_000_000);
+    assertThat(measured).as("the sweep still reaches the grid").isGreaterThan(100_000);
     assertThat(wrong).as("antipodes not pi radians apart, the first at %s,%s answered %s", firstWrongX, firstWrongY,
         firstWrongRadians).isZero();
+  }
+
+  @Test
+  void theIssuePairIsPiRadiansApart() {
+    assertThat(GeoUtils.haversineRadians(-113.09, 2.6, 66.91, -2.6)).isCloseTo(Math.PI, within(1e-9));
+    assertThat(GeoUtils.haversineDegrees(-113.09, 2.6, 66.91, -2.6)).isCloseTo(180.0, within(1e-6));
+  }
+
+  @Test
+  void aNaNCoordinateStaysNaN() {
+    // the clamp must not turn "no distance" into a number: an empty geometry has no distance (issue #12277)
+    assertThat(GeoUtils.haversineRadians(Double.NaN, 2.6, 66.91, -2.6)).isNaN();
+    assertThat(GeoUtils.haversineRadians(-113.09, 2.6, 66.91, Double.NaN)).isNaN();
+  }
+
+  @Test
+  void aLatitudePastThePoleOfARawMapIsNotNaN() {
+    // h is a sum of squares, so it is never below 0 for a latitude in [-90, 90], but a raw map reaches point.distance without
+    // the check point() makes and 90.5 / 89.5 are the same place seen from both sides of the pole: h rounds to -2e-19 there
+    assertThat(GeoUtils.haversineRadians(0, 90.5, 180, 89.5)).isZero();
   }
 
   @Test
@@ -91,6 +113,19 @@ class GeoAntipodalDistanceIssue12972Test {
         final double distance = rs.next().<Number>getProperty("d").doubleValue();
         // point.distance uses the Neo4j earth radius (6378.14 km), not the 6371 km of geo.distance
         assertThat(distance).isCloseTo(Math.PI * 6_378_140.0, within(1.0));
+      }
+    });
+  }
+
+  @Test
+  void cypherDistanceOfRawMapsPastThePoleIsNotNull() throws Exception {
+    TestHelper.executeInNewDatabase("GeoAntipodalDistanceIssue12972Test", db -> {
+      // the maps are not built by point(), so their latitude is not checked: both are the same place, seen across the pole
+      try (final ResultSet rs = db.query("opencypher",
+          "RETURN point.distance({longitude: 0.0, latitude: 90.5}, {longitude: 180.0, latitude: 89.5}) AS d")) {
+        final Number distance = rs.next().getProperty("d");
+        assertThat(distance).isNotNull();
+        assertThat(distance.doubleValue()).isZero();
       }
     });
   }
