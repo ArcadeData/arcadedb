@@ -19,9 +19,11 @@
 package com.arcadedb.schema.trigger;
 
 import com.arcadedb.database.BaseRecord;
+import com.arcadedb.database.Binary;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
-import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.event.AfterRecordCreateListener;
@@ -107,7 +109,8 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.BEFORE &&
         trigger.getEvent() == Trigger.TriggerEvent.UPDATE &&
         matchesType(record)) {
-      return executor.execute(database, record, storedImageOf(record));
+      // NOTHING IS WRITTEN YET: THE RECORD STILL HOLDS THE CONTENT IT WAS READ AS
+      return executor.execute(database, record, contentBeforeUpdateOf(record, false));
     }
     return true;
   }
@@ -146,7 +149,7 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.AFTER &&
         trigger.getEvent() == Trigger.TriggerEvent.UPDATE &&
         matchesType(record)) {
-      executor.execute(database, record, storedImageOf(record));
+      executor.execute(database, record, contentBeforeUpdateOf(record, true));
     }
   }
 
@@ -160,14 +163,33 @@ public class TriggerListenerAdapter implements
   }
 
   /**
-   * The record as it is stored, the {@code oldRecord} an UPDATE trigger is given: the document the update replaces. The update of a
-   * transaction is written at its commit, so until then the record keeps the image it was read as, whatever the statement has
-   * assigned to it. Null for a record this transaction created, which has no stored image to replace.
+   * The {@code oldRecord} an UPDATE trigger is given: the document the update replaces, as the record was read, before the update
+   * assigned anything to it. Null for a record that holds no content to compare with.
+   * <p>
+   * The update of a transaction is written at its commit, so until then the record keeps the content it was read as, whatever the
+   * statement has assigned to it: for a record updated more than once in a transaction that is the content stored before the
+   * transaction, every time. An update written at once (no transaction, an asynchronous update that keeps its record) hands the
+   * record its new content before the AFTER listeners run, and the update announces the content it replaced instead.
+   *
+   * @param afterWrite true for an AFTER trigger, which runs after the write
    */
-  private Record storedImageOf(final Record record) {
-    if (database instanceof LocalDatabase local && record instanceof BaseRecord base && base.getStoredBuffer() != null)
-      return local.getOriginalDocument(record);
-    return null;
+  private Record contentBeforeUpdateOf(final Record record, final boolean afterWrite) {
+    if (!(record instanceof BaseRecord base) || !(record instanceof Document document) || !(database instanceof DatabaseInternal internal))
+      return null;
+
+    Binary content = base.getBuffer();
+    if (afterWrite) {
+      final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+      final DatabaseContext.ContentBeforeUpdate announced = context != null ? context.getContentBeforeUpdate() : null;
+      if (announced != null && announced.record() == record)
+        content = announced.content();
+    }
+    if (content == null)
+      return null;
+
+    // A VIEW WITH ITS OWN POSITION: READING THE OLD RECORD NEVER MOVES THE POSITION THE RECORD ITSELF READS ITS BUFFER FROM
+    return internal.getRecordFactory()
+        .newImmutableRecord(database, document.getType(), record.getIdentity(), content.slice(), null);
   }
 
   /**

@@ -2120,7 +2120,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final boolean structural = isEdgeListWriteOnly(record);
     // read before addUpdatedRecord() below, which clears the flag it is told by
     final boolean headOnly = isEdgeListHeadOnlyWrite(record);
-    if (!writeNow && isTransactionActive()) {
+    final boolean deferred = !writeNow && isTransactionActive();
+    // THE ARM THAT WRITES NOW HANDS THE RECORD THE NEW CONTENT AS ITS BUFFER (LocalBucket.updateRecordInternal) BEFORE THE AFTER UPDATE
+    // LISTENERS RUN, SO WHAT THE UPDATE REPLACES IS READ NOW: A TRIGGER IS GIVEN IT AS oldRecord (issue #14378). THE DEFERRED ARM
+    // LEAVES THE BUFFER AS IT WAS READ UNTIL THE COMMIT, and a write that discards the record leaves it alone too
+    final Binary contentBeforeWrite = fireEvents && !deferred && !discardRecordAfter && record instanceof BaseRecord base
+        && record instanceof Document document && ((LocalDocumentType) document.getType()).hasAfterUpdateTriggerListeners() ?
+        base.getBuffer() : null;
+    if (deferred) {
       // MARK THE RECORD FOR UPDATE IN TX AND DEFER THE SERIALIZATION AT COMMIT TIME. THIS SPEEDS UP CASES WHEN THE
       // SAME RECORDS ARE UPDATE MULTIPLE TIME INSIDE
       // THE SAME TX. THE MOST CLASSIC EXAMPLE IS INSERTING EDGES: THE RECORD CHUNK IS UPDATED EVERYTIME A NEW EDGE
@@ -2211,11 +2218,17 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (fireEvents) {
       final int edgeAppend = suspendEdgeAppendForListeners(events.hasAfterUpdateListeners()
           || record instanceof Document listened && ((LocalDocumentType) listened.getType()).hasAfterUpdateListeners());
+      // A listener can update other records, whose own dispatch announces their content in turn: this one is put back when it is done
+      final DatabaseContext.DatabaseContextTL context = contentBeforeWrite != null ? getContext() : null;
+      final DatabaseContext.ContentBeforeUpdate outer =
+          context != null ? context.setContentBeforeUpdate(new DatabaseContext.ContentBeforeUpdate(record, contentBeforeWrite)) : null;
       try {
         events.onAfterUpdate(record);
         if (record instanceof Document document)
           ((LocalDocumentType) document.getType()).fireAfterUpdate(record);
       } finally {
+        if (context != null)
+          context.setContentBeforeUpdate(outer);
         resumeEdgeAppendAfterListeners(edgeAppend);
       }
     }

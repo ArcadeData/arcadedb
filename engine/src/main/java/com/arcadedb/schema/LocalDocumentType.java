@@ -336,6 +336,19 @@ public class LocalDocumentType implements DocumentType {
     return hasListenersInLineage(RecordEventsRegistry::hasAfterUpdateListeners);
   }
 
+  /**
+   * Whether an AFTER UPDATE listener of a trigger registry of this type's lineage could fire: the listeners that are handed the
+   * content the update replaced. Unlike {@link #hasAfterUpdateListeners()} it leaves the listeners registered from Java on the type
+   * out, which are given the record alone.
+   */
+  public boolean hasAfterUpdateTriggerListeners() {
+    if (hasTriggers())
+      for (final RecordEventsRegistry registry : getTriggerLineage())
+        if (registry.hasAfterUpdateListeners())
+          return true;
+    return false;
+  }
+
   private boolean hasListenersInLineage(final Predicate<RecordEventsRegistry> listening) {
     if (listening.test(events))
       return true;
