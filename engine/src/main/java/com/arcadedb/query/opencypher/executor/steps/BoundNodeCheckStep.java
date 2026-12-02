@@ -44,6 +44,21 @@ public class BoundNodeCheckStep extends AbstractExecutionStep {
     this.variable = variable;
   }
 
+  /**
+   * Whether the row binds the node variable to something no vertex is: null, as an OPTIONAL MATCH that found nothing leaves it
+   * (#12728), or a value that is not a node, such as a link, a string or a number a WITH projected (#13534). A node pattern over
+   * such a binding matches nothing, wherever it stands in a pattern, as this step drops the row for a bare {@code (n)}. A variable
+   * the row does not carry at all is unbound, not unmatchable. The one rule every step and expression that meets a bound node
+   * asks, so a hop, a variable-length or quantified path, a pattern predicate and a comprehension cannot drift apart.
+   *
+   * @param boundValue the row's value of the variable, which every caller has already read
+   */
+  public static boolean isUnmatchableNodeBinding(final Result row, final String variable, final Object boundValue) {
+    if (boundValue == null)
+      return row.hasProperty(variable);
+    return !(boundValue instanceof Vertex);
+  }
+
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     checkForPrevious("BoundNodeCheckStep requires a previous step");
