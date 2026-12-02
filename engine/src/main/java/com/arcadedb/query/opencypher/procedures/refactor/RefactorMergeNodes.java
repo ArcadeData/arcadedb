@@ -47,6 +47,7 @@ import com.arcadedb.schema.EdgeType;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -63,6 +64,14 @@ import java.util.stream.Stream;
  * other nodes (the absorbed nodes) is rewired onto the survivor - an edge that connected two nodes
  * both being merged becomes a self-relationship on the survivor - and the absorbed nodes are then
  * deleted.
+ * </p>
+ * <p>
+ * The survivor ends up with the labels of every node it absorbed, as APOC leaves it (issue #14167). A label is a type here, so
+ * adding one moves the survivor to the composite type of its labels, exactly as {@code SET n:Label} does: it is the last step of the
+ * merge, and the vertex and every one of its edges then have new identities (a cost proportional to its degree, under the same
+ * {@code arcadedb.opencypher.labelWriteDegreeLimit}). The vertex the procedure answers, and the aliases of the survivor in the
+ * rest of the statement, follow the move. When the survivor already answers to every label of the nodes it absorbs, nothing is
+ * moved and it keeps its identity.
  * </p>
  * <p>
  * {@code config.properties} controls how a property present on both the survivor and an absorbed node
@@ -144,11 +153,12 @@ public class RefactorMergeNodes implements CypherProcedure {
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
 
-    // A node an earlier row of the statement moved (a label write) is reached through the vertex that replaced it
-    final LabelReplacements replacements = LabelReplacements.of(context);
-    final List<Vertex> nodes = new ArrayList<>();
-    for (final Vertex node : RefactorProcedureArgs.extractVertices(getName(), args[0]))
-      nodes.add(replacements.resolve(node));
+    final List<Vertex> nodes = RefactorProcedureArgs.extractVertices(getName(), args[0]);
+    // A node an earlier row of the statement moved (a label write, this procedure's own included) is reached through the vertex that
+    // replaced it. No map exists until a node was moved, and the lists of a statement that never moved one are left alone
+    final LabelReplacements replacements = LabelReplacements.existing(context);
+    if (replacements != null && !replacements.isEmpty())
+      resolveMovedNodes(nodes, replacements);
 
     final Map<String, Object> config = optionalMapArg(args, 1, "config");
     final String globalPolicy = extractPropertiesPolicy(config);
@@ -175,9 +185,10 @@ public class RefactorMergeNodes implements CypherProcedure {
     // endpoints (issues #7174 and #7177).
     final Vertex survivor = CypherVertexReload.latest(database, nodes.get(0));
     final MutableVertex survivorMutable = survivor.modify();
-    // The labels the survivor does not have yet, taken from the nodes before they are deleted: it carries the labels of every node
-    // it absorbs, as APOC leaves it (issue #14167)
-    final List<String> labelsToAdd = labelsOfAbsorbedMissingOnSurvivor(database, survivor, nodes);
+    // The labels the survivor does not have yet, collected from each node before it is deleted: the survivor carries the labels of
+    // every node it absorbs, as APOC leaves it (issue #14167)
+    final DocumentType survivorType = survivor.getType();
+    final List<String> labelsToAdd = new ArrayList<>();
     // The loops the merge creates, recorded as rewireEdges makes them: only those merge with each other, the loops the
     // survivor already had stay as they are
     final CreatedLoops createdLoops = mergeRels ? new CreatedLoops() : null;
@@ -186,6 +197,7 @@ public class RefactorMergeNodes implements CypherProcedure {
       // Same for the absorbed node, whose edge list rewireEdges below enumerates.
       final Vertex absorbed = CypherVertexReload.latest(database, nodes.get(i));
 
+      collectMissingLabels(labelsToAdd, survivorType, absorbed);
       mergeProperties(survivorMutable, absorbed, globalPolicy);
       survivorMutable.save();
 
@@ -200,16 +212,31 @@ public class RefactorMergeNodes implements CypherProcedure {
     return createResultStream(labelsToAdd.isEmpty() ? survivorMutable : withLabels(database, survivorMutable, labelsToAdd, context));
   }
 
-  /** The labels of the absorbed nodes, their own ones, that the survivor does not answer to yet, in first-seen order. */
-  private static List<String> labelsOfAbsorbedMissingOnSurvivor(final Database database, final Vertex survivor,
-      final List<Vertex> nodes) {
-    final DocumentType survivorType = survivor.getType();
-    final List<String> missing = new ArrayList<>();
-    for (int i = 1; i < nodes.size(); i++)
-      for (final String label : Labels.getOwnLabels(CypherVertexReload.latest(database, nodes.get(i))))
-        if (!survivorType.instanceOf(label) && !missing.contains(label))
-          missing.add(label);
-    return missing;
+  /**
+   * Replaces each node of {@code nodes} by the vertex that moved it, in place, and drops the entries that then name a vertex an
+   * earlier entry names. The list was made of distinct nodes, but a survivor moved by an earlier call is held by a row as the stale
+   * vertex and as the one that replaced it, and the two are one node once resolved: merged into itself, it would be deleted with
+   * all its edges.
+   */
+  private static void resolveMovedNodes(final List<Vertex> nodes, final LabelReplacements replacements) {
+    final Set<RID> distinct = new HashSet<>(nodes.size() * 2);
+    int kept = 0;
+    for (int i = 0; i < nodes.size(); i++) {
+      final Vertex live = replacements.resolve(nodes.get(i));
+      if (distinct.add(live.getIdentity()))
+        nodes.set(kept++, live);
+    }
+    nodes.subList(kept, nodes.size()).clear();
+  }
+
+  /**
+   * Adds to {@code missing}, in first-seen order, the own labels of {@code absorbed} that the survivor of type {@code survivorType}
+   * does not answer to yet. Read from the type, which the bucket of the node's RID gives: no record is loaded for it.
+   */
+  private static void collectMissingLabels(final List<String> missing, final DocumentType survivorType, final Vertex absorbed) {
+    for (final String label : Labels.getOwnLabels(absorbed))
+      if (!survivorType.instanceOf(label) && !missing.contains(label))
+        missing.add(label);
   }
 
   /**
@@ -218,6 +245,11 @@ public class RefactorMergeNodes implements CypherProcedure {
    * {@link LabelReplacements}, as a {@code SET n:Label} records it, so the rows that still hold the old vertex follow it. It is
    * done last, once every edge of the absorbed nodes is on the survivor, as {@code SET n:Label} moves a vertex that is complete:
    * a unidirectional edge type finds its incoming edges through a lookup that a move earlier in the merge would outdate.
+   * <p>
+   * The move can be refused ({@code arcadedb.opencypher.labelWriteDegreeLimit}), and then the merge has been applied but for the
+   * labels. The transaction of the statement takes it back, as it takes back what any statement that fails halfway wrote (a
+   * before-delete listener's veto of an absorbed node included); a caller that keeps its own transaction open and carries on after
+   * the failure has to roll it back too.
    */
   private static MutableVertex withLabels(final Database database, final MutableVertex survivor, final List<String> labelsToAdd,
       final CommandContext context) {
