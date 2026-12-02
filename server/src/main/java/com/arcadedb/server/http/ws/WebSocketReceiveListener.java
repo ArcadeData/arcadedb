@@ -21,6 +21,7 @@ package com.arcadedb.server.http.ws;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ErrorConcealment;
@@ -37,12 +38,13 @@ import io.undertow.websockets.core.WebSocketChannel;
 import io.undertow.websockets.core.WebSockets;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
-import java.util.stream.Collectors;
 
 public class WebSocketReceiveListener extends AbstractReceiveListener {
   private final    HttpServer              httpServer;
@@ -197,7 +199,7 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
 
       switch (action) {
       case SUBSCRIBE:
-        final var database = message.getString("database");
+        final var database = requireString(message, "database", true);
         final ServerSecurityUser user;
         try {
           user = this.webSocketEventBus.revalidatedUser(channel);
@@ -211,15 +213,14 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
           sendError(channel, "Security error", "User does not have access to database '%s'.".formatted(database), null);
           break;
         }
-        final var jsonChangeTypes = !message.isNull("changeTypes") ? message.getJSONArray("changeTypes") : null;
-        final var changeTypes = jsonChangeTypes == null ?
-            null :
-            jsonChangeTypes.toList().stream().map(t -> ChangeEvent.TYPE.valueOf(t.toString().toUpperCase(Locale.ENGLISH))).collect(Collectors.toSet());
-        this.webSocketEventBus.subscribe(database, message.getString("type", null), changeTypes, channel);
+        // Read before anything is subscribed: a frame that is refused leaves the connection as it was
+        final var type = requireString(message, "type", false);
+        final var changeTypes = changeTypesOf(message);
+        this.webSocketEventBus.subscribe(database, type, changeTypes, channel);
         this.sendAck(channel, action);
         break;
       case UNSUBSCRIBE:
-        this.webSocketEventBus.unsubscribe(message.getString("database"), (UUID) channel.getAttribute(WebSocketEventBus.CHANNEL_ID));
+        this.webSocketEventBus.unsubscribe(requireString(message, "database", true), (UUID) channel.getAttribute(WebSocketEventBus.CHANNEL_ID));
         this.sendAck(channel, action);
         break;
       default:
@@ -232,6 +233,10 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
       }
     } catch (final JSONException e) {
       sendError(channel, "Unable to parse JSON", e.getMessage(), e);
+    } catch (final RefusedFrameException e) {
+      // A property of the frame the protocol does not accept: the client's mistake, said as such (it used to come out as an
+      // "Internal error" for a change type that is not one, and be accepted for a database or type that is not a string)
+      sendError(channel, "Message error", e.getMessage(), null);
     } catch (final DatabaseOperationException e) {
       // Engine text, which production mode conceals like every other surface does (issue #8749)
       sendError(channel, "Database error",
@@ -242,6 +247,54 @@ public class WebSocketReceiveListener extends AbstractReceiveListener {
       sendError(channel, "Internal error",
           ErrorConcealment.clientMessage(ErrorConcealment.isConcealing(httpServer.getServer()), this, "/ws", e.getMessage(), e), e);
     }
+  }
+
+  /** A frame whose content the protocol does not accept, answered with a {@code Message error} frame and no exception class. */
+  private static final class RefusedFrameException extends RuntimeException {
+    RefusedFrameException(final String message) {
+      super(message, null, false, false);
+    }
+  }
+
+  /**
+   * The string property {@code name} of a frame: a JSON string, and nothing that reads as one. {@code JSONObject.getString} unwraps a
+   * one-element array and prints a number, so {@code "database": ["t"]} subscribed to {@code t} and {@code "type": 5} to a type
+   * named {@code 5}.
+   */
+  private static String requireString(final JSONObject message, final String name, final boolean required) {
+    final Object value = message.opt(name);
+    if (value == null) {
+      if (required)
+        throw new RefusedFrameException("Property '" + name + "' is required.");
+      return null;
+    }
+    if (!(value instanceof String text))
+      throw new RefusedFrameException("Property '" + name + "' must be a string.");
+    return text;
+  }
+
+  /** The {@code changeTypes} of a subscribe frame, or {@code null} for every type of change: an array of CREATE, UPDATE, DELETE in any case. */
+  private static Set<ChangeEvent.TYPE> changeTypesOf(final JSONObject message) {
+    final Object value = message.opt("changeTypes");
+    if (value == null)
+      return null;
+    if (!(value instanceof JSONArray list))
+      throw new RefusedFrameException("Property 'changeTypes' must be an array of " + Arrays.toString(ChangeEvent.TYPE.values()) + ".");
+
+    final Set<ChangeEvent.TYPE> changeTypes = new HashSet<>();
+    for (int i = 0; i < list.length(); i++) {
+      final Object item = list.get(i);
+      ChangeEvent.TYPE changeType = null;
+      if (item instanceof String name)
+        for (final ChangeEvent.TYPE candidate : ChangeEvent.TYPE.values())
+          if (candidate.name().equalsIgnoreCase(name))
+            changeType = candidate;
+      if (changeType == null)
+        throw new RefusedFrameException("Property 'changeTypes' holds an item that is not a change type: valid values are "
+            + Arrays.toString(ChangeEvent.TYPE.values()) + " (item " + i + ").");
+      changeTypes.add(changeType);
+    }
+    return changeTypes;
   }
 
   @Override
