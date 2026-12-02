@@ -23,11 +23,11 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.query.sql.parser.BooleanExpression;
 import com.arcadedb.query.sql.parser.Expression;
 import com.arcadedb.query.sql.parser.FunctionCall;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.query.sql.parser.MethodCall;
-import com.arcadedb.query.sql.parser.OrBlock;
 import com.arcadedb.query.sql.parser.SimpleNode;
 import com.arcadedb.query.sql.parser.Statement;
 import com.arcadedb.query.sql.parser.SubQueryCollector;
@@ -41,9 +41,11 @@ import java.util.Map;
  * Remembers, for one execution of a statement, the verdict a collection filter's condition gave for each record it was
  * applied to: the {@code [deleted_at IS NULL AND status = :status]} of {@code out('OF_RECORD')[...]}. When many rows
  * reach the same few records through the traversal - 70 chunks of one document reaching that document - the
- * condition runs once per distinct record instead of once per row (issue #12344).
+ * condition runs once per distinct record instead of once per row (issue #12344). The parenthesized condition of
+ * {@code CONTAINS}, {@code CONTAINSVALUE}, {@code CONTAINSANY} and {@code CONTAINSALL} is applied to every item of a
+ * collection the same way, and remembers its verdicts here too ({@link #matches}, issue #13963).
  * <p>
- * <b>Why that is sound.</b> A verdict is reused only for a condition that {@link #isCacheable(OrBlock)} admits: one
+ * <b>Why that is sound.</b> A verdict is reused only for a condition that {@link #isCacheable(BooleanExpression)} admits: one
  * that reads nothing but the record it is applied to and the statement's parameters, with every call a built-in that
  * answers the same within one execution. Given that, the verdict is a function of the record's content, which
  * {@link DatabaseInternal#getModificationCount()} vouches for: the cache is dropped whenever the counter moves, so a
@@ -58,14 +60,14 @@ public final class FilterVerdictCache {
   /** The key the cache is stored under in its context's {@link CommandContext#getCachedValue(String) cached values}. */
   public static final String CONTEXT_KEY = "$$filterVerdictCache$$";
 
-  private final CommandContext                        owner;
-  private final int                                   maxEntries;
-  private final Map<OrBlock, Map<RID, Boolean>>       verdicts = new IdentityHashMap<>();
-  private       Map<String, Object>                   inputParameters;
-  private       long                                  modificationCount;
-  private       int                                   size;
-  private       long                                  hits;
-  private       long                                  misses;
+  private final CommandContext                            owner;
+  private final int                                       maxEntries;
+  private final Map<BooleanExpression, Map<RID, Boolean>> verdicts = new IdentityHashMap<>();
+  private       Map<String, Object>                       inputParameters;
+  private       long                                      modificationCount;
+  private       int                                       size;
+  private       long                                      hits;
+  private       long                                      misses;
 
   private FilterVerdictCache(final CommandContext owner, final int maxEntries, final long modificationCount) {
     this.owner = owner;
@@ -118,7 +120,7 @@ public final class FilterVerdictCache {
    * The verdict remembered for {@code condition} applied to the record {@code rid}, or {@code null} on a miss (the caller
    * then evaluates the condition and hands the verdict to {@link #store}).
    */
-  public Boolean lookup(final OrBlock condition, final RID rid) {
+  public Boolean lookup(final BooleanExpression condition, final RID rid) {
     validate();
     final Map<RID, Boolean> byRecord = verdicts.get(condition);
     final Boolean verdict = byRecord == null ? null : byRecord.get(rid);
@@ -133,7 +135,7 @@ public final class FilterVerdictCache {
    * Remembers {@code verdict} for {@code condition} applied to {@code rid}, unless the database changed since the
    * {@link #lookup} that missed: the verdict may then describe either state, so it is not a safe entry.
    */
-  public void store(final OrBlock condition, final RID rid, final boolean verdict) {
+  public void store(final BooleanExpression condition, final RID rid, final boolean verdict) {
     if (!isValid()) {
       validate();
       return;
@@ -142,6 +144,26 @@ public final class FilterVerdictCache {
       return;
     if (verdicts.computeIfAbsent(condition, k -> new HashMap<>()).put(rid, verdict) == null)
       ++size;
+  }
+
+  /**
+   * The verdict of {@code condition} on the record {@code item}: the one remembered in {@code verdicts} when there is one,
+   * otherwise evaluated, and remembered when the item is a stored record. A {@code null} cache evaluates every time: the
+   * caller passes one only for a condition {@link #isCacheable(BooleanExpression)} admits.
+   */
+  public static boolean matches(final BooleanExpression condition, final Identifiable item, final FilterVerdictCache verdicts,
+      final CommandContext context) {
+    final RID rid = verdicts != null ? keyOf(item) : null;
+    if (rid == null)
+      return Boolean.TRUE.equals(condition.evaluate(item, context));
+
+    final Boolean cached = verdicts.lookup(condition, rid);
+    if (cached != null)
+      return cached;
+
+    final boolean verdict = Boolean.TRUE.equals(condition.evaluate(item, context));
+    verdicts.store(condition, rid, verdict);
+    return verdict;
   }
 
   public long getHits() {
@@ -182,7 +204,7 @@ public final class FilterVerdictCache {
    * {@code $current}, the row the filter runs for, not against the record the condition is applied to.</li>
    * </ul>
    */
-  public static boolean isCacheable(final OrBlock condition) {
+  public static boolean isCacheable(final BooleanExpression condition) {
     return condition != null && SqlAstInspector.allNodesMatch(condition, FilterVerdictCache::isNodeCacheable);
   }
 

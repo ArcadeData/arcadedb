@@ -25,7 +25,10 @@ import com.arcadedb.query.sql.parser.Modifier;
 import com.arcadedb.query.sql.parser.OrBlock;
 import com.arcadedb.query.sql.parser.SimpleNode;
 import com.arcadedb.query.sql.parser.Statement;
+import com.arcadedb.query.sql.parser.ContainsCondition;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -272,6 +275,117 @@ class FilterVerdictCacheTest extends TestHelper {
     assertThat(isCacheable("partition IN (SELECT partition FROM Record)")).as("a subquery").isFalse();
     assertThat(isCacheable("x = randomInt(10)")).as("a non-repeatable function").isFalse();
     assertThat(isCacheable("x = myUserFunction(1)")).as("a user-defined function").isFalse();
+  }
+
+  /**
+   * Issue #13963: the parenthesized condition of {@code CONTAINS}, {@code CONTAINSANY} and {@code CONTAINSALL} is applied
+   * to every item of a collection, as the bracketed filter is, and remembers its verdicts the same way: one evaluation per
+   * distinct record, every row still answered right. {@code CONTAINSVALUE (condition)} does too, but the parser does not
+   * build that form yet (#14957): {@code ContainsValueConditionVerdictCacheTest} drives it on the AST.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "out('OF_RECORD') CONTAINS (%s)", "out('OF_RECORD') CONTAINSANY (%s)",
+      "out('OF_RECORD') CONTAINSALL (%s)" })
+  void aContainsConditionIsEvaluatedOncePerDistinctRecord(final String operator) {
+    database.transaction(() -> {
+      final Map<String, Object> params = issueParams();
+      params.remove("terms");
+      final ResultSet rs = database.query("sql", "SELECT external_id FROM Chunk WHERE " + operator.formatted(FILTER), params);
+      final TreeSet<String> ids = new TreeSet<>();
+      while (rs.hasNext())
+        ids.add(rs.next().getProperty("external_id"));
+
+      assertThat(ids).isEqualTo(expectedVisibleChunks());
+
+      final FilterVerdictCache cache = verdictCache(rs);
+      assertThat(cache).as("verdict cache in use").isNotNull();
+      assertThat(cache.getMisses()).as("one evaluation per distinct record").isEqualTo(RECORDS);
+      assertThat(cache.getHits()).isEqualTo(RECORDS * CHUNKS_PER_RECORD - RECORDS);
+      assertThat(cache.size()).isEqualTo(RECORDS);
+      rs.close();
+    });
+  }
+
+  /** Two CONTAINS conditions over the same records: each keeps its own verdicts. */
+  @Test
+  void twoContainsConditionsOnTheSameRecordsKeepTheirOwnVerdicts() {
+    database.transaction(() -> {
+      final ResultSet rs = database.query("sql",
+          "SELECT external_id FROM Chunk WHERE out('OF_RECORD') CONTAINS (partition = 'p0') AND NOT (out('OF_RECORD') CONTAINSANY (partition = 'p1'))");
+      final TreeSet<String> ids = new TreeSet<>();
+      while (rs.hasNext())
+        ids.add(rs.next().getProperty("external_id"));
+      assertThat(ids).isEqualTo(expectedVisibleChunks());
+
+      final FilterVerdictCache cache = verdictCache(rs);
+      assertThat(cache.getMisses()).as("one evaluation per distinct record and condition").isEqualTo(RECORDS + RECORDS / VISIBLE_EVERY);
+      rs.close();
+    });
+  }
+
+  /** A CONTAINS condition that compares the record with the row is answered per row and never remembered. */
+  @ParameterizedTest
+  @ValueSource(strings = { "out('OF_RECORD') CONTAINS (partition = $current.partition)",
+      "out('OF_RECORD') CONTAINSANY (partition = $current.partition)",
+      "out('OF_RECORD') CONTAINSALL (partition = $current.partition)" })
+  void aContainsConditionReadingTheRowIsNotCached(final String where) {
+    database.transaction(() -> {
+      database.command("sql", "UPDATE Chunk SET partition = out('OF_RECORD')[0].partition WHERE external_id LIKE '%-C0'").close();
+      database.command("sql", "UPDATE Chunk SET partition = 'p0' WHERE partition IS NULL AND out('OF_RECORD')[0].partition = 'p0'").close();
+
+      final ResultSet rs = database.query("sql", "SELECT external_id FROM Chunk WHERE " + where);
+      final TreeSet<String> ids = new TreeSet<>();
+      while (rs.hasNext())
+        ids.add(rs.next().getProperty("external_id"));
+
+      final TreeSet<String> expected = expectedVisibleChunks();
+      for (int r = 0; r < RECORDS; r++)
+        expected.add(recordId(r) + "-C0");
+      assertThat(ids).isEqualTo(expected);
+      final FilterVerdictCache cache = verdictCache(rs);
+      assertThat(cache == null || cache.size() == 0).as("nothing remembered for a row-dependent condition").isTrue();
+      rs.close();
+    });
+  }
+
+  /** A change committed while a CONTAINS query is being iterated is seen by the next row reaching the same record. */
+  @ParameterizedTest
+  @ValueSource(strings = { "out('OF_RECORD') CONTAINS (status = 'completed')", "out('OF_RECORD') CONTAINSANY (status = 'completed')", "out('OF_RECORD') CONTAINSALL (status = 'completed')" })
+  void aChangeCommittedWhileIteratingAContainsConditionIsSeenByTheNextRow(final String where) {
+    final ResultSet rs = database.query("sql", "SELECT external_id FROM Chunk WHERE " + where);
+    assertThat(rs.hasNext()).isTrue();
+    rs.next();
+    assertThat(verdictCache(rs).size()).as("the first row's record is remembered").isEqualTo(1);
+
+    database.transaction(() -> database.command("sql", "UPDATE Record SET status = 'archived'").close());
+
+    int after = 0;
+    while (rs.hasNext()) {
+      rs.next();
+      ++after;
+    }
+    assertThat(after).as("no row is answered with the verdict taken before the update").isZero();
+    rs.close();
+  }
+
+  @Test
+  void staticCheckAcceptsTheConditionOfContains() {
+    assertThat(isContainsConditionCacheable(FILTER)).isTrue();
+    assertThat(isContainsConditionCacheable("partition = $current.partition")).as("reads the row").isFalse();
+    assertThat(isContainsConditionCacheable("x = randomInt(10)")).as("a non-repeatable function").isFalse();
+  }
+
+  private boolean isContainsConditionCacheable(final String condition) {
+    final Statement statement = ((DatabaseInternal) database).getStatementCache()
+        .get("SELECT FROM Chunk WHERE out('OF_RECORD') CONTAINS (" + condition + ")");
+    final ContainsCondition[] found = new ContainsCondition[1];
+    SqlAstInspector.allNodesMatch(statement, (SimpleNode node) -> {
+      if (found[0] == null && node instanceof ContainsCondition contains && contains.condition != null)
+        found[0] = contains;
+      return true;
+    });
+    assertThat(found[0]).as("the CONTAINS condition of " + condition).isNotNull();
+    return FilterVerdictCache.isCacheable(found[0].condition);
   }
 
   private List<String> runIssueQuery() {
