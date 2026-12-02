@@ -48,7 +48,11 @@ class Issue14955ExplicitLockViolationTest extends TestHelper {
 
   @Test
   void scriptWritingATypeItDidNotLockIsAClientError() {
-    assertThatThrownBy(() -> database.command("sqlscript", "BEGIN; LOCK TYPE A14955; INSERT INTO B14955 SET x = 1; COMMIT;"))
+    assertThatThrownBy(() -> {
+      try (final ResultSet rs = database.command("sqlscript", "BEGIN; LOCK TYPE A14955; INSERT INTO B14955 SET x = 1; COMMIT;")) {
+        rs.stream().count();
+      }
+    })
         .satisfies(e -> {
           assertThat(CauseChain.find(e, ExplicitLockViolationException.class)).isInstanceOf(TransactionException.class).hasMessage(MESSAGE);
           assertThat(ErrorCategory.of(e)).isEqualTo(ErrorCategory.VALIDATION);
@@ -72,7 +76,9 @@ class Issue14955ExplicitLockViolationTest extends TestHelper {
   /** The counter-case: a lock that names every type written still commits. */
   @Test
   void scriptLockingEveryWrittenTypeStillCommits() {
-    database.command("sqlscript", "BEGIN; LOCK TYPE A14955, B14955; INSERT INTO B14955 SET x = 1; COMMIT;").close();
+    try (final ResultSet rs = database.command("sqlscript", "BEGIN; LOCK TYPE A14955, B14955; INSERT INTO B14955 SET x = 1; COMMIT;")) {
+      rs.stream().count();
+    }
     assertThat(database.countType("B14955", false)).isEqualTo(1);
   }
 
