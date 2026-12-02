@@ -40,8 +40,8 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 /**
  * Issue #12809: property-attribute values, index definitions, script statements and procedure arguments that the statement alone
  * decides are wrong are refused with a type every protocol answers as the caller's mistake (HTTP 400, a constraint the
- * stored records violate included), not as a server fault. A value that needs a record ({@code @rid}) evaluated where there is none is refused
- * with a message, not a {@code NullPointerException}.
+ * stored records violate included), not as a server fault. A value a schema statement takes that needs a record ({@code @rid}) is
+ * refused as not being a constant, where it used to clear the attribute or store nothing without a word.
  */
 class Issue12809ClientMistakesTest extends TestHelper {
 
@@ -147,23 +147,48 @@ class Issue12809ClientMistakesTest extends TestHelper {
         "Invalid retry number 0");
   }
 
+  /**
+   * A value that reads the record ({@code @rid}, {@code @type}) is evaluated where there is none, and the SQL statements that take a
+   * constant answered null there: a 500 for a flag, and for the other attributes a silent "no value", which CLEARS the attribute or
+   * stores nothing. Each is refused as the statement's mistake, with the message that says the value must be a constant.
+   */
   @Test
   void aValueThatNeedsARecordIsRefusedAsNotAConstant() {
-    final String[][] statements = {
-        { "sqlscript", "CONSOLE.log @rid; RETURN 1;" },
-        { "sql", "ALTER PROPERTY Q.k mandatory @rid" },
-        { "sql", "ALTER PROPERTY Q.k max @rid" },
-        { "sql", "ALTER PROPERTY Q.k min @rid" },
-        { "sql", "ALTER PROPERTY Q.k readonly @rid" },
-        { "sql", "ALTER PROPERTY Q.k hidden @rid" },
-        { "sql", "ALTER PROPERTY Q.k notnull @rid" },
-        { "sql", "ALTER PROPERTY Q.k regexp @rid" },
-        { "sql", "ALTER PROPERTY Q.k CUSTOM x = @rid" },
-        { "sql", "CREATE PROPERTY Q.p1 LONG (max @rid)" },
-        { "sql", "ALTER TYPE Q CUSTOM x = @rid" } };
-    for (final String[] statement : statements)
-      assertRefused(statement[0], statement[1], CommandSemanticException.class, "the value must be a constant");
+    final String[] statements = { "ALTER PROPERTY Q.k mandatory @rid", "ALTER PROPERTY Q.k max @rid", "ALTER PROPERTY Q.k min @rid",
+        "ALTER PROPERTY Q.k readonly @rid", "ALTER PROPERTY Q.k hidden @rid", "ALTER PROPERTY Q.k notnull @rid",
+        "ALTER PROPERTY Q.s regexp @rid", "ALTER PROPERTY Q.s compression @rid", "ALTER PROPERTY Q.k max @type",
+        "ALTER PROPERTY Q.k CUSTOM x = @rid", "CREATE PROPERTY Q.p1 LONG (max @rid)", "CREATE PROPERTY Q.p1 LONG (mandatory @rid)",
+        "CREATE PROPERTY Q.p1 LONG CUSTOM x = @rid", "ALTER TYPE Q CUSTOM x = @rid", "ALTER TYPE Q CUSTOM x = @type",
+        "CREATE VERTEX TYPE Q2 CUSTOM x = @rid", "ALTER DATABASE `arcadedb.txRetries` @rid" };
+    for (final String statement : statements)
+      assertRefused("sql", statement, CommandSemanticException.class, "the value must be a constant");
     assertThat(database.getSchema().getType("Q").existsProperty("p1")).isFalse();
+    assertThat(database.getSchema().existsType("Q2")).isFalse();
+  }
+
+  /** The refusal comes before the change: a value that could only read as null does not clear what the attribute holds. */
+  @Test
+  void aValueThatNeedsARecordDoesNotClearWhatTheAttributeHolds() {
+    database.command("sql", "ALTER PROPERTY Q.k MAX 10").close();
+    database.command("sql", "ALTER PROPERTY Q.k MIN 1").close();
+    database.command("sql", "ALTER PROPERTY Q.s REGEXP '[a-z]+'").close();
+    database.command("sql", "ALTER PROPERTY Q.k CUSTOM x = 'y'").close();
+    database.command("sql", "ALTER TYPE Q CUSTOM x = 'y'").close();
+
+    for (final String statement : new String[] { "ALTER PROPERTY Q.k MAX @rid", "ALTER PROPERTY Q.k MIN @rid",
+        "ALTER PROPERTY Q.s REGEXP @rid", "ALTER PROPERTY Q.k CUSTOM x = @rid", "ALTER TYPE Q CUSTOM x = @rid" })
+      assertRefused("sql", statement, CommandSemanticException.class, "the value must be a constant");
+
+    final Property k = database.getSchema().getType("Q").getProperty("k");
+    assertThat(k.getMax()).isEqualTo("10");
+    assertThat(k.getMin()).isEqualTo("1");
+    assertThat(k.getCustomValue("x")).isEqualTo("y");
+    assertThat(database.getSchema().getType("Q").getProperty("s").getRegexp()).isEqualTo("[a-z]+");
+    assertThat(database.getSchema().getType("Q").getCustomValue("x")).isEqualTo("y");
+
+    // the literal null is still how a bound is taken back: only a value that has to be read from a record is refused
+    database.command("sql", "ALTER PROPERTY Q.k MAX null").close();
+    assertThat(k.getMax()).isNull();
   }
 
   @Test
@@ -217,6 +242,9 @@ class Issue12809ClientMistakesTest extends TestHelper {
     database.command("sql", "ALTER PROPERTY Q.s REGEXP '[a-z]+'");
     database.command("sql", "CREATE PROPERTY Q.p4 BYTE (mandatory false)");
     database.command("sql", "ALTER TYPE Q CUSTOM x = 'y'");
+    // a sub-query in a value reads @rid from the records IT iterates: only a read with no record at all is refused
+    database.command("sql", "ALTER TYPE Q CUSTOM n = (SELECT count(*) AS c FROM Q WHERE @rid IS NOT NULL)").close();
+    assertThat(database.getSchema().getType("Q").getCustomValue("n")).isNotNull();
     database.command("sqlscript", "LET $x = 1; CONSOLE.log $x; BEGIN; INSERT INTO Q SET k = 4, s = 'd'; COMMIT RETRY 1; RETURN 1;").close();
     assertThat(database.getSchema().getType("Q").getProperty("k").isMandatory()).isTrue();
     assertThat(database.getSchema().getType("Q").getCustomValue("x")).isEqualTo("y");

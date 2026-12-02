@@ -23,7 +23,6 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentValidator;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
@@ -92,7 +91,7 @@ public class AlterDatabaseStatement extends DDLStatement {
     // setting the stored value may be the Class itself, and reporting it as "class java.time.LocalDate" would
     // make oldValue and newValue two different spellings of the same thing (issue #7163).
     final Object oldValue = GlobalConfiguration.externalizeValue(db.getConfiguration().getValue(cfg));
-    Object finalValue = settingValue.execute((Identifiable) null, context);
+    Object finalValue = PropertyAttributeValues.evaluateConstant(settingValue, context);
 
     boolean saveInDatabaseConfiguration = false;
 

@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -54,7 +55,25 @@ final class PropertyAttributeValues {
           "The value `" + value + "` of " + attribute.toUpperCase(Locale.ENGLISH) + " is a field reference, not a value: there is"
               + " no record to read it from, so it would be read as null. Quote it as '" + value
               + "' to use it as a text, or write null to remove the attribute");
-    return value.execute((Identifiable) null, context);
+    return evaluateConstant(value, context);
+  }
+
+  /**
+   * Evaluates a value a schema statement takes ({@code ALTER PROPERTY ... MAX <value>}, {@code CUSTOM x = <value>}, {@code ALTER
+   * DATABASE <setting> <value>}), with no current record. A record attribute in it ({@code @rid}, {@code @type}) has no record to be
+   * read from and would answer null, which these statements read as "no value": the attribute is cleared or nothing is stored,
+   * and the statement answers success. It is refused instead, with the {@link CommandSemanticException} every protocol answers as the
+   * caller's mistake (issue #12809). The one way to ask for no value is the literal {@code null}.
+   *
+   * @throws CommandSemanticException when the value reads an attribute of the current record
+   */
+  static Object evaluateConstant(final Expression value, final CommandContext context) {
+    context.setCachedValue(SuffixIdentifier.RECORD_ATTRIBUTE_NEEDS_RECORD, Boolean.TRUE);
+    try {
+      return value.execute((Identifiable) null, context);
+    } finally {
+      context.setCachedValue(SuffixIdentifier.RECORD_ATTRIBUTE_NEEDS_RECORD, null);
+    }
   }
 
   /** The text of a value, or {@code null} when there is none: the attribute is cleared instead of set to the text "null". */

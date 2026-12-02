@@ -194,17 +194,10 @@ public class SuffixIdentifier extends SimpleNode {
       // The one caller that must not read "no record" as null: the default value of a property, which is evaluated with no record
       // for every record created, so the null would be stored on each of them without a word (issue #6134)
       if (context != null && context.getCachedValue(RECORD_ATTRIBUTE_NEEDS_RECORD) != null)
-        throw new CommandExecutionException(
-            "The record attribute '" + recordAttribute.name + "' cannot be resolved because there is no current record");
+        throw needsARecord(recordAttribute);
       return null;
     }
     if (recordAttribute != null) {
-      // An attribute of the current record, read where there is none: the value of a property attribute, a custom attribute, a
-      // database setting, a CONSOLE message. Refused as the statement's mistake rather than dereferenced into a
-      // NullPointerException (issue #12809). @this keeps answering null, which it always did without a record
-      if (currentRecord == null && !THIS_PROPERTY.equalsIgnoreCase(recordAttribute.name))
-        throw new CommandSemanticException(
-            "`" + recordAttribute.name + "` is read from the current record, and there is no record here: the value must be a constant");
       if (RID_PROPERTY.equalsIgnoreCase(recordAttribute.name))
         return currentRecord.getIdentity();
       else if (THIS_PROPERTY.equalsIgnoreCase(recordAttribute.name))
@@ -274,10 +267,19 @@ public class SuffixIdentifier extends SimpleNode {
 
     // No row has always been null here. Only a caller that asks about every read is refused
     if (recordAttribute != null && context != null && context.getCachedValue(RECORD_ATTRIBUTE_NEEDS_RECORD) == IN_EVERY_READ)
-      throw new CommandExecutionException(
-          "The record attribute '" + recordAttribute.name + "' cannot be resolved because there is no current record");
+      throw needsARecord(recordAttribute);
 
     return null;
+  }
+
+  /**
+   * The refusal of a record attribute read where there is no record, for a caller that asked for it ({@link
+   * #RECORD_ATTRIBUTE_NEEDS_RECORD}). The statement or the property definition is what is wrong, and no record would change that, so
+   * it is a {@link CommandSemanticException} and every protocol answers it as the caller's mistake (issue #12809).
+   */
+  private static CommandSemanticException needsARecord(final RecordAttribute recordAttribute) {
+    return new CommandSemanticException("The record attribute '" + recordAttribute.name
+        + "' cannot be resolved because there is no current record: the value must be a constant, not read from a record");
   }
 
   public Object execute(final Map currentRecord, final CommandContext context) {

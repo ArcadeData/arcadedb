@@ -65,9 +65,9 @@ class Issue12809ClientMistakesHttpIT extends BaseGraphServerTest {
       createType(serverIndex);
       assertAnswer(serverIndex, "sql", "ALTER PROPERTY Q12809.k mandatory @rid", 400, CommandSemanticException.class,
           "the value must be a constant");
-      assertAnswer(serverIndex, "sql", "ALTER TYPE Q12809 CUSTOM x = @rid", 400, CommandSemanticException.class,
+      assertAnswer(serverIndex, "sql", "ALTER PROPERTY Q12809.k max @rid", 400, CommandSemanticException.class,
           "the value must be a constant");
-      assertAnswer(serverIndex, "sqlscript", "CONSOLE.log @rid; RETURN 1;", 400, CommandSemanticException.class,
+      assertAnswer(serverIndex, "sql", "ALTER TYPE Q12809 CUSTOM x = @rid", 400, CommandSemanticException.class,
           "the value must be a constant");
     });
   }
