@@ -294,6 +294,45 @@ class LeaderDdlAfterUnpublishedChangeTest {
     assertThat(replicated.schemaSessionsInFlight()).isZero();
   }
 
+  /**
+   * A wait that gives up while the session is still running establishes nothing about the change the statement found: a session can
+   * take several quorum timeouts to learn what became of its entry, and to quarantine. The statement is refused, retryable, and it
+   * is answered once the session has settled.
+   */
+  @Test
+  @Timeout(120)
+  void aDdlThatCannotWaitOutASessionStillPublishingIsRefusedNotAnswered() throws Exception {
+    final CountDownLatch publishing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      publishing.countDown();
+      awaitUninterruptibly(release);
+      return null;
+    });
+    // Shorter than the session lasts, so the wait of the second statement ends with the session still running
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(300L));
+
+    final ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThat(publishing.await(60, TimeUnit.SECONDS)).isTrue();
+
+      final Future<?> second = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThatThrownBy(() -> second.get(60, TimeUnit.SECONDS)).as("not answered while what became of the session is unknown")
+          .hasStackTraceContaining("still being published").hasRootCauseInstanceOf(NeedRetryException.class);
+      assertThat(first.isDone()).as("the session it could not wait out is still running").isFalse();
+
+      release.countDown();
+      first.get(60, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+    assertThat(replicated.schemaSessionsInFlight()).isZero();
+    replicated.command("sql", DDL).close();
+  }
+
   private Object runAsAClient(final RaftReplicatedDatabase replicated, final String statement) {
     // A new thread is the node's own until a listener says otherwise
     ProtocolContext.set("http");

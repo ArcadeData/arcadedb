@@ -3010,6 +3010,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * resync has landed it is judged against the schema the cluster holds. A statement that did publish while the quarantine stands is
    * refused too, which is the same cost: an error for a change that exists.
    * <p>
+   * A wait that ends without the session settling (the timeout, an interrupt) establishes nothing, and the statement is refused, retryable,
+   * as well: a session can take several quorum timeouts to learn what became of its entry and to quarantine, so answering then would be
+   * the acknowledgement this method exists to prevent. A statement that opens a session of its own meets the same wall in
+   * {@link #acquireRecordingSession}, which gives up with a timeout.
+   * <p>
    * Allocation-free and a volatile read plus a map read when no session is in flight and nothing is quarantined, which is every
    * request of a healthy leader. A statement is analyzed only while either holds, and a script is a DDL when any of its statements
    * is.
@@ -3023,44 +3028,44 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return result;
     if (!isDdlOfAClient(language, query))
       return result;
-    if (sessionInFlight)
-      awaitSchemaSessionsToSettle();
-    if (!schemaChangeIsUnpublished())
+    final boolean settled = !sessionInFlight || awaitSchemaSessionsToSettle();
+    if (settled && !schemaChangeIsUnpublished())
       return result;
     // Not answered, so not left open either
     result.close();
-    throw unpublishedSchemaChangeRefusal();
+    throw settled ? unpublishedSchemaChangeRefusal() : unsettledSchemaChangeRefusal();
   }
 
   /**
-   * Polls until no schema session of this database is in flight, up to the quorum timeout (the longest the session can take to learn
-   * what became of its entry). Giving up answers the statement, as the waits for the recording session do: a session that long
-   * (an index build) says nothing about the object this statement found, and refusing every DDL until it ends would hold the whole
-   * schema hostage to it.
+   * Polls until no schema session of this database is in flight, up to the quorum timeout.
    * <p>
    * The price is latency, and it is paid only by a DDL statement that returns while a session of the same database is running: it
-   * waits for that session as a statement that opens a session of its own already does, up to the quorum timeout when the session
-   * is a long one. The wait polls, like the other waits of the recording session, rather than being signalled from the session's
+   * waits for that session as a statement that opens a session of its own already does, and is refused, retryable, when the session
+   * is still running at the timeout (a long index build, a replication that is stuck): nothing says yet what became of what the
+   * statement found. The wait polls, like the other waits of the recording session, rather than being signalled from the session's
    * cleanup, which is the most delicate place of this class.
+   *
+   * @return {@code true} when no session is in flight any more, {@code false} when the wait gave up or was interrupted
    */
-  private void awaitSchemaSessionsToSettle() {
+  private boolean awaitSchemaSessionsToSettle() {
     final RaftHAServer raft = raftHAServer;
     final long timeout = raft != null ? raft.getQuorumTimeout() : 0L;
     final long deadline = System.currentTimeMillis() + timeout;
     while (schemaSessionsInFlight.get() > 0) {
       if (System.currentTimeMillis() >= deadline) {
         HALog.log(this, HALog.BASIC,
-            "A DDL statement on database '%s' waited %dms for a schema change still being published and gave up; answering it", getName(),
-            timeout);
-        return;
+            "A DDL statement on database '%s' waited %dms for a schema change still being published and gave up; refusing it as "
+                + "retryable, since nothing says yet whether the cluster will hold what it found", getName(), timeout);
+        return false;
       }
       try {
         Thread.sleep(2);
       } catch (final InterruptedException e) {
         Thread.currentThread().interrupt();
-        return;
+        return false;
       }
     }
+    return true;
   }
 
   /** Whether this node holds a schema change of its own that the cluster refused to publish, and is waiting to be resynced for it. */
@@ -3086,6 +3091,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     return new NeedRetryException("Database '" + getName() + "' holds a schema change on this server that the cluster refused to "
         + "publish, and this server will be resynced from the leader that takes over: a schema statement answered now would be "
         + "judged against a schema the cluster does not hold. Retry shortly, the retry goes to the leader that follows");
+  }
+
+  private NeedRetryException unsettledSchemaChangeRefusal() {
+    return new NeedRetryException("Database '" + getName() + "' has a schema change that is still being published, and what became of "
+        + "it is not known yet: a schema statement answered now could be judged against a change the cluster does not hold. Retry "
+        + "shortly");
   }
 
   /**
