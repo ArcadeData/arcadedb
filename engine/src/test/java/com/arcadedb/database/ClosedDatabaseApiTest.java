@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.exception.DatabaseIsClosedException;
+import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -72,5 +73,24 @@ class ClosedDatabaseApiTest {
   void aSchemaKeptPastTheCloseIsRefusedAsClosed() {
     assertThatThrownBy(() -> schema.getType("Note")).isInstanceOf(DatabaseIsClosedException.class);
     assertThatThrownBy(() -> type.createProperty("title", Type.STRING)).isInstanceOf(DatabaseIsClosedException.class);
+  }
+
+  @Test
+  void aSchemaKeptPastTheCloseForAReopenIsRefusedAsReopening() throws IOException {
+    final Path reopenDirectory = Files.createTempDirectory("reopening-database");
+    try {
+      final Database reopening = new DatabaseFactory(reopenDirectory.toString()).create();
+      reopening.getSchema().createDocumentType("Note");
+      final Schema keptSchema = reopening.getSchema();
+      final DocumentType keptType = keptSchema.getType("Note");
+      ((LocalDatabase) reopening).closeForReopen();
+
+      // the retryable refusal, as the rest of the API of a handle closed to be reopened answers
+      assertThatThrownBy(() -> keptSchema.getType("Note")).isInstanceOf(DatabaseIsReopeningException.class);
+      assertThatThrownBy(() -> keptType.createProperty("title", Type.STRING)).isInstanceOf(DatabaseIsReopeningException.class);
+      assertThatThrownBy(() -> reopening.countType("Note", true)).isInstanceOf(DatabaseIsReopeningException.class);
+    } finally {
+      FileUtils.deleteRecursively(reopenDirectory.toFile());
+    }
   }
 }

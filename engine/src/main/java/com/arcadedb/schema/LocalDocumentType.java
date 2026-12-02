@@ -39,7 +39,6 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.FileManager;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.AlreadyExistsException;
-import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.SchemaException;
@@ -640,7 +639,7 @@ public class LocalDocumentType implements DocumentType {
   protected void checkForSchemaMutation() {
     // A TYPE KEPT PAST THE CLOSE OF ITS DATABASE HAS NO DICTIONARY ANY MORE: REFUSED AS THE REST OF THE API DOES
     if (!schema.getDatabase().isOpen())
-      throw DatabaseIsClosedException.of(schema.getDatabase().getName());
+      throw schema.closedDatabaseException();
     ((DatabaseInternal) schema.getDatabase()).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
   }
 

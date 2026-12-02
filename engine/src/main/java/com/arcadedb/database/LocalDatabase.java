@@ -609,6 +609,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return closedForReopen;
   }
 
+  /** What an operation on this closed handle is refused with: the retryable {@link DatabaseIsReopeningException} when it was closed for a reopen, the permanent one otherwise. */
+  public DatabaseIsClosedException closedException() {
+    return closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+  }
+
   /**
    * Test only API. Simulates a forced kill of the JVM leaving the database with the .lck file on the file system.
    * <p>
@@ -792,7 +797,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   public DatabaseAsyncExecutor async() {
     final DatabaseAsyncExecutorImpl executor = getAsyncUnlessClosing();
     if (executor == null)
-      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+      throw closedException();
     return executor;
   }
 
@@ -1109,7 +1114,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   public long countBucket(final String bucketName) {
     checkDatabaseIsOpen();
     stats.countBucket.incrementAndGet();
-    return (Long) executeInReadLock((Callable<Object>) () -> schema.getBucketByName(bucketName).count());
+    return (Long) executeInReadLock((Callable<Object>) () -> {
+      // again under the lock: a close that completed since the check above has emptied the schema
+      checkDatabaseIsOpen();
+      return schema.getBucketByName(bucketName).count();
+    });
   }
 
   @Override
@@ -1118,6 +1127,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     stats.countType.incrementAndGet();
 
     final Object counted = executeInReadLock((Callable<Object>) () -> {
+      // again under the lock: a close that completed since the check above has emptied the schema
+      checkDatabaseIsOpen();
       final DocumentType type = schema.getType(typeName);
 
       // TimeSeries types store data in their own engine, not in regular buckets
@@ -5731,7 +5742,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   private void checkOpenAndNotFenced() {
     if (!open)
-      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+      throw closedException();
     if (fenceReason != null)
       // #5053: a commit failed AFTER its WAL append - the WAL holds a record whose pages were never
       // published, so the live in-memory state diverges from what recovery will reconstruct. Every further

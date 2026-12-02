@@ -98,7 +98,7 @@ public interface BasicDatabase extends AutoCloseable {
    * Executes a lambda in the transaction scope, joining the transaction of the caller when there is one: the block then runs in it, sees
    * its changes, and is not committed or rolled back here (an exception is propagated and the caller decides, issue #10135). With no
    * active transaction a new one is begun, committed when the block returns and rolled back when it throws; a {@link NeedRetryException}
-   * re-executes the block in a new transaction for the number of retries of the {@code TX_RETRIES} setting. To run the block in a
+   * re-executes the block in a new transaction for the number of retries of the {@code TX_RETRIES} setting. The retries stop early when a failure repeats (a duplicated key is retried once, a refusal that holds on this node not at all), and a block that already committed part of its work is not re-run: the conflict is then raised as not replayable. To run the block in a
    * transaction of its own, isolated from the caller's one, use {@link #transaction(TransactionScope, boolean)} with {@code false}.
    *
    * @param txBlock Transaction lambda to execute
@@ -109,7 +109,8 @@ public interface BasicDatabase extends AutoCloseable {
    * Executes a lambda in the transaction scope. If {@code joinCurrentTx} is true and there is an active transaction, the block joins it
    * (see {@link #transaction(TransactionScope)}). Otherwise the current transaction, if any, is temporarily parked and a new
    * sub-transaction is begun: it does not see the content of the parked one, is committed when the block returns and rolled back when it
-   * throws, and the parked one becomes active again afterwards.
+   * throws, and the parked one becomes active again afterwards. On a remote database a session holds one server-side transaction, so a call with a transaction active and {@code false}
+   * does not begin the sub-transaction: it throws a {@link TransactionException}, as {@link #begin()} does.
    *
    * @param txBlock       Transaction lambda to execute
    * @param joinCurrentTx if true and a transaction is active, joins it; otherwise always creates a new one. A joined transaction
@@ -124,7 +125,7 @@ public interface BasicDatabase extends AutoCloseable {
    * Executes a lambda in the transaction scope, as {@link #transaction(TransactionScope, boolean)} does: with {@code joinCurrentTx} true
    * and a transaction active the block joins it, otherwise the current transaction, if any, is parked and a new sub-transaction is begun.
    * The difference is that in case the NeedRetryException exception is thrown, the transaction this call began is re-executed for a
-   * number of retries (a joined transaction is not retried here: its owner retries the whole unit).
+   * number of retries (a joined transaction is not retried here: its owner retries the whole unit). The retries stop early when a failure repeats (a duplicated key is retried once, a refusal that holds on this node not at all), and a block that already committed part of its work is not re-run: the conflict is then raised as not replayable.
    *
    * @param txBlock       Transaction lambda to execute
    * @param joinCurrentTx if true and a transaction is active joins it, otherwise always creates a new one
@@ -137,7 +138,7 @@ public interface BasicDatabase extends AutoCloseable {
   /**
    * Executes a lambda in the transaction scope, as {@link #transaction(TransactionScope, boolean, int)} does: with {@code joinCurrentTx} true
    * and a transaction active the block joins it, otherwise the current transaction, if any, is parked and a new sub-transaction is begun.
-   * In case the NeedRetryException exception is thrown, the transaction this call began is re-executed for a number of attempts.
+   * In case the NeedRetryException exception is thrown, the transaction this call began is re-executed for a number of attempts. The retries stop early when a failure repeats (a duplicated key is retried once, a refusal that holds on this node not at all), and a block that already committed part of its work is not re-run: the conflict is then raised as not replayable.
    *
    * @param txBlock       Transaction lambda to execute
    * @param joinCurrentTx if true and a transaction is active joins it, otherwise always creates a new one
