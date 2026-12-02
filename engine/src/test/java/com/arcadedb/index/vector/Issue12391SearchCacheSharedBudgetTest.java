@@ -181,9 +181,42 @@ class Issue12391SearchCacheSharedBudgetTest extends TestHelper {
     assertThat(capacityAfterInserting(SLOTS + 1)).as("%d vector ids", SLOTS + 1).isEqualTo(2 * SLOTS);
   }
 
+  /**
+   * An index is first given the smallest cache, so an index that then fills up has to grow it (issue #13242: the cache no longer
+   * starts at the floor): a cache that covers the range of the vector ids is kept, and one id past it is replaced by the next power
+   * of two.
+   */
+  @Test
+  void theSmallestCacheGrowsAsItsIndexOutgrowsIt() {
+    final LSMVectorIndex index = createBucketIndexes(database, "Doc", 1, null)[0];
+    final long available = availableFor(100L * FLOOR * FlatVectorCache.bytesPerVector(DIMENSIONS));
+
+    final FlatVectorCache smallest = index.getSearchVectorCache(() -> available);
+    assertThat(smallest).isNotNull();
+    assertThat(smallest.capacity()).as("an empty index starts on the smallest cache").isEqualTo(SLOTS);
+
+    insertVectors(SLOTS);
+    assertThat(index.getSearchVectorCache(() -> available)).as("a cache that covers the range is kept").isSameAs(smallest);
+
+    insertVectors(1);
+    final FlatVectorCache grown = index.getSearchVectorCache(() -> available);
+    assertThat(grown).as("one id past the range replaces the cache").isNotSameAs(smallest);
+    assertThat(grown.capacity()).isEqualTo(2 * SLOTS);
+  }
+
   /** The capacity the only index of a type is given for the vector ids {@code ids} it holds, with room for far more than that. */
   private int capacityAfterInserting(final int ids) {
     final LSMVectorIndex index = createBucketIndexes(database, "Doc", 1, null)[0];
+    insertVectors(ids);
+    final long available = availableFor(100L * FLOOR * FlatVectorCache.bytesPerVector(DIMENSIONS));
+
+    final FlatVectorCache cache = index.getSearchVectorCache(() -> available);
+    assertThat(cache).isNotNull();
+    return cache.capacity();
+  }
+
+  /** Inserts {@code ids} documents of type {@code Doc}, each with a vector of its own. */
+  private void insertVectors(final int ids) {
     final float[] vector = new float[DIMENSIONS];
     database.transaction(() -> {
       for (int i = 0; i < ids; i++) {
@@ -191,11 +224,6 @@ class Issue12391SearchCacheSharedBudgetTest extends TestHelper {
         database.newDocument("Doc").set("embedding", vector.clone()).save();
       }
     });
-    final long available = availableFor(100L * FLOOR * FlatVectorCache.bytesPerVector(DIMENSIONS));
-
-    final FlatVectorCache cache = index.getSearchVectorCache(() -> available);
-    assertThat(cache).isNotNull();
-    return cache.capacity();
   }
 
   /**

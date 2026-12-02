@@ -219,8 +219,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
   public static final int OFFSET_MUTABLE      = 8;       // 1 byte
   public static final int HEADER_BASE_SIZE    = 9;     // offsetFreeContent(4) + numberOfEntries(4) + mutable(1)
 
-  // Floor for the automatically sized search cache (issue #5412). At 768 dimensions this is ~25MB, small
-  // enough to never matter and large enough that a small index is fully resident from the first query.
+  // What the shared budget of the automatically sized search caches always grants the database's first cache, and the smallest
+  // remainder it hands to a later one (issues #5412 and #12391). It is a budget figure, no longer what an index plans on (see
+  // MIN_SEARCH_CACHE_SLOTS). At 768 dimensions this is ~25MB, small enough to never matter and large enough that a small
+  // index is fully resident from the first query.
   private static final int MIN_SEARCH_CACHE_SIZE = 8_192;
   // Smallest capacity a search cache is given, whatever the budget would afford (perf, issue #13242): the cache of an
   // index plans on the vector ids that index holds, rounded up to a power of two, and never on MIN_SEARCH_CACHE_SIZE. A type
