@@ -46,6 +46,8 @@ import java.util.function.Function;
 public class ParserUtils {
   // Numbers the internal variables newLabelExpressionVariable() hands out; global, see that method.
   private static final AtomicLong LABEL_EXPRESSION_VARIABLE_COUNTER = new AtomicLong();
+  // Numbers the internal path variables newPathVariable() hands out; global for the same reason
+  private static final AtomicLong PATH_VARIABLE_COUNTER             = new AtomicLong();
 
 
   /**
@@ -208,6 +210,14 @@ public class ParserUtils {
    */
   public static String newLabelExpressionVariable() {
     return InternalVariables.PREFIX + "lblexpr" + LABEL_EXPRESSION_VARIABLE_COUNTER.getAndIncrement();
+  }
+
+  /**
+   * A fresh name for the path of a pattern the query left unnamed whose path has to be assembled anyway: an {@code ACYCLIC}
+   * pattern checked over its whole path (issue #14826). Kept out of {@code RETURN *} by the {@link InternalVariables#PREFIX}.
+   */
+  public static String newPathVariable() {
+    return InternalVariables.PREFIX + "path" + PATH_VARIABLE_COUNTER.getAndIncrement();
   }
 
   /**

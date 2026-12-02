@@ -1212,8 +1212,13 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         return new ShortestPathPattern(basePath.getNodes(), basePath.getRelationships(),
             pathVariable != null ? pathVariable : basePath.getPathVariable(), shortestBase.isAllPaths());
       }
-      return new PathPattern(basePath.getNodes(), basePath.getRelationships(),
+      final PathPattern path = new PathPattern(basePath.getNodes(), basePath.getRelationships(),
           pathVariable != null ? pathVariable : basePath.getPathVariable(), pathMode);
+      // ACYCLIC is checked over the assembled path, so an unnamed one gets a name of its own: the steps then build the path, and
+      // every shortcut planner, which passes a named path by, leaves the pattern to them (issue #14826)
+      if (!path.hasPathVariable() && path.needsAcyclicPathCheck())
+        return new PathPattern(path.getNodes(), path.getRelationships(), ParserUtils.newPathVariable(), pathMode);
+      return path;
     }
 
     return basePath;
