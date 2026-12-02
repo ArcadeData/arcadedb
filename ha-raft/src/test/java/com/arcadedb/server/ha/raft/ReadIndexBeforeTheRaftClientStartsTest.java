@@ -21,13 +21,14 @@ package com.arcadedb.server.ha.raft;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.server.TestServerHelper;
+import com.arcadedb.server.http.RetryLaterException;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A LINEARIZABLE read that arrives while the Raft client of the node is not started yet (the HTTP server answers before the HA
- * plugin has started Raft) used to die on a NullPointerException, which the HTTP layer answers 500 with a stack trace in the log.
+ * plugin has started Raft) used to die on a NullPointerException, which the HTTP layer answers 500 with a stack trace in the log. It is now refused with a RetryLaterException, which the HTTP layer answers 503 with a Retry-After.
  */
 class ReadIndexBeforeTheRaftClientStartsTest {
   private static final class DetachedServer extends RaftHAServer {
@@ -48,14 +49,14 @@ class ReadIndexBeforeTheRaftClientStartsTest {
   }
 
   @Test
-  void aFollowerReadIsRefusedWithAReplicationException() {
-    assertThatThrownBy(() -> new DetachedServer().ensureLinearizableFollowerRead("db")).isInstanceOf(ReplicationException.class)
+  void aFollowerReadIsRefusedWithARetryableException() {
+    assertThatThrownBy(() -> new DetachedServer().ensureLinearizableFollowerRead("db")).isInstanceOf(RetryLaterException.class)
         .hasMessageContaining("not started yet");
   }
 
   @Test
-  void aReadIndexWithADeadlineIsRefusedWithAReplicationException() {
-    assertThatThrownBy(() -> new DetachedServer().fetchReadIndex(false, 100L)).isInstanceOf(ReplicationException.class)
+  void aReadIndexWithADeadlineIsRefusedWithARetryableException() {
+    assertThatThrownBy(() -> new DetachedServer().fetchReadIndex(false, 100L)).isInstanceOf(RetryLaterException.class)
         .hasMessageContaining("not started yet");
   }
 }
