@@ -116,7 +116,7 @@ class CsvDuplicateHeaderNameTest {
     assertThat(report).containsEntry("createdDocuments", 1L);
     final Database database = new DatabaseFactory(DATABASE).open();
     try {
-      final Document document =database.iterateType("Doc", false).next().asDocument();
+      final Document document = database.iterateType("Doc", false).next().asDocument();
       assertThat(document.getLong("a")).isEqualTo(1L);
       assertThat(document.getLong("A")).isEqualTo(2L);
       assertThat(document.getLong("b")).isEqualTo(3L);
