@@ -99,22 +99,52 @@ public class MatchFilter extends SimpleNode {
   }
 
   public String getTypeName(final CommandContext context) {
+    for (final MatchFilterItem item : items)
+      if (item.typeName != null)
+        return typeNameOf(item.typeName, context);
+    return null;
+  }
+
+  /**
+   * The type names of the {@code types: [A, B]} item, null when the node has none (issue #14949). An element is a type name
+   * written as an identifier or as a string literal ({@code types: ['A', 'B']}); a value that is not a list is one name.
+   */
+  public List<String> getTypeNames(final CommandContext context) {
     for (final MatchFilterItem item : items) {
-      if (item.typeName != null) {
-        if (item.typeName.value instanceof String string)
-          return string;
-        else if (item.typeName.value instanceof SimpleNode node) {
-          final StringBuilder builder = new StringBuilder();
-          node.toString(context == null ? null : context.getInputParameters(), builder);
-          return builder.toString();
-        } else if (item.typeName.isBaseIdentifier()) {
-          return item.typeName.getDefaultAlias().getStringValue();
-        } else {
-          return item.typeName.toString();
-        }
-      }
+      if (item.typeNames == null)
+        continue;
+      // THE PARSER WRAPS AN ARRAY LITERAL IN A BaseExpression (SEE SQLASTBuilder.visitArrayLit)
+      MathExpression value = item.typeNames.mathExpression;
+      if (value instanceof BaseExpression base && base.expression != null && base.modifier == null)
+        value = base.expression.mathExpression;
+      if (!(value instanceof ArrayLiteralExpression array))
+        return List.of(listedTypeName(item.typeNames, context));
+      final List<String> names = new ArrayList<>(array.items.size());
+      for (final Expression element : array.items)
+        names.add(listedTypeName(element, context));
+      return names;
     }
     return null;
+  }
+
+  private static String listedTypeName(final Expression element, final CommandContext context) {
+    if (element.mathExpression instanceof BaseExpression base && base.string != null && base.modifier == null)
+      return BaseExpression.decode(base.string.substring(1, base.string.length() - 1));
+    return typeNameOf(element, context);
+  }
+
+  private static String typeNameOf(final Expression typeName, final CommandContext context) {
+    if (typeName.value instanceof String string)
+      return string;
+    else if (typeName.value instanceof SimpleNode node) {
+      final StringBuilder builder = new StringBuilder();
+      node.toString(context == null ? null : context.getInputParameters(), builder);
+      return builder.toString();
+    } else if (typeName.isBaseIdentifier()) {
+      return typeName.getDefaultAlias().getStringValue();
+    } else {
+      return typeName.toString();
+    }
   }
 
   public String getBucketName(final CommandContext context) {
