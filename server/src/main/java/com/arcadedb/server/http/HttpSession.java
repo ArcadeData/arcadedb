@@ -231,6 +231,9 @@ public class HttpSession implements QuerySession {
   private void restartTransaction() {
     try {
       transaction.begin(transaction.getIsolationLevel());
+      // THE END OF THE LAST TRANSACTION RESET THE FLAG THAT /begin SET: THE CLIENT STILL ENDS THIS ONE WITH /commit OR /rollback, AND AN
+      // HA REPLICA RUNS ITS WRITES IN IT (issue #10040)
+      transaction.setClientManaged(true);
     } catch (final Exception ex) {
       // THE SESSION CANNOT GO ON IN A TRANSACTION: IT IS REFUSED RATHER THAN RUN IN AUTOCOMMIT
       LogManager.instance().log(this, Level.WARNING, "Session %s could not start a new transaction", ex, id);
