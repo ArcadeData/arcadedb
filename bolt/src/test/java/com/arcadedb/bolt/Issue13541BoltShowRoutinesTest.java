@@ -39,7 +39,8 @@ class Issue13541BoltShowRoutinesTest {
     for (final String query : new String[] { "SHOW PROCEDURES", "show procedure", "SHOW  PROCEDURES\n YIELD name", "SHOW FUNCTIONS",
         "SHOW FUNCTION", "SHOW ALL FUNCTIONS", "SHOW BUILT IN FUNCTIONS YIELD *", "SHOW USER DEFINED FUNCTIONS WHERE name = 'x'",
         "SHOW PROCEDURES;", "// probe\nSHOW PROCEDURES", "// probe\rSHOW PROCEDURES", "// probe\r\nSHOW FUNCTIONS",
-        "/* probe */ SHOW FUNCTIONS" })
+        "/* probe */ SHOW FUNCTIONS", "SHOW /* metadata */ PROCEDURES", "SHOW/* metadata */PROCEDURES", "SHOW // metadata\nPROCEDURES",
+        "show /* a */ /* b */ all functions yield name", "/* lead */ SHOW /* metadata */ FUNCTIONS" })
       assertThat(BoltSystemProcedures.isShowRoutinesQuery(BoltSystemProcedures.normalize(query))).as(query).isTrue();
   }
 
@@ -49,7 +50,7 @@ class Issue13541BoltShowRoutinesTest {
     for (final String query : new String[] { "SHOW INDEXES WHERE name CONTAINS ' function'",
         "SHOW CONSTRAINTS WHERE name CONTAINS ' procedure'", "SHOW INDEXES YIELD name AS function", "SHOW DATABASES",
         "SHOW FUNCTIONALITY", "SHOW PROCEDURESQUE", "SHOW USER DEFINED", "MATCH (n) RETURN 'show procedures' AS s",
-        "// SHOW PROCEDURES\rSHOW INDEXES" })
+        "// SHOW PROCEDURES\rSHOW INDEXES", "SHOW /* PROCEDURES */ INDEXES", "SHOW // PROCEDURES\nINDEXES" })
       assertThat(BoltSystemProcedures.isShowRoutinesQuery(BoltSystemProcedures.normalize(query))).as(query).isFalse();
   }
 

@@ -249,6 +249,30 @@ class CypherShowRoutinesIssue13541Test {
     }
   }
 
+  /** {@code RETURN sql.abs(-1)} runs, so the SQL functions are listed under the prefix that reaches them: user defined, as the registry's are. */
+  @Test
+  void theSqlFunctionsAreListedUnderTheSqlPrefix() {
+    try (final ResultSet rows = database.query("opencypher",
+        "SHOW FUNCTIONS YIELD name, isBuiltIn, aggregating WHERE name IN ['sql.abs', 'sql.sum', 'sql.ifnull', 'abs'] "
+            + "RETURN name, isBuiltIn, aggregating ORDER BY name")) {
+      final Result abs = rows.next();
+      assertThat(abs.<String>getProperty("name")).isEqualTo("abs");
+      assertThat(abs.<Boolean>getProperty("isBuiltIn")).isTrue();
+      final Result sqlAbs = rows.next();
+      assertThat(sqlAbs.<String>getProperty("name")).isEqualTo("sql.abs");
+      assertThat(sqlAbs.<Boolean>getProperty("isBuiltIn")).isFalse();
+      assertThat(sqlAbs.<Boolean>getProperty("aggregating")).isFalse();
+      assertThat(rows.next().<String>getProperty("name")).isEqualTo("sql.ifnull");
+      assertThat(rows.next().<String>getProperty("name")).isEqualTo("sql.sum");
+      assertThat(rows.hasNext()).isFalse();
+    }
+    assertThat(names("SHOW BUILT IN FUNCTIONS YIELD name WHERE name STARTS WITH 'sql.' RETURN name")).isEmpty();
+    // listed means callable
+    try (final ResultSet rows = database.query("opencypher", "RETURN sql.abs(-1) AS v")) {
+      assertThat(rows.next().<Number>getProperty("v").intValue()).isEqualTo(1);
+    }
+  }
+
   /**
    * {@code apoc.agg.median} runs as APOC's aggregate, while {@code agg.median} is the scalar function over a list: each row describes
    * the function its name executes.
