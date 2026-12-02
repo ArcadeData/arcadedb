@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.Identifiable;
@@ -47,7 +48,18 @@ public class QueryOperatorEquals {
    *
    * @param rightConversion the memo of the right operand, or null to convert it as it is
    */
-  public static boolean equals(Object left, Object right, final ConstantOperandConversion rightConversion) {
+  public static boolean equals(final Object left, final Object right, final ConstantOperandConversion rightConversion) {
+    return equals(null, left, right, rightConversion);
+  }
+
+  /**
+   * {@link #equals(Object, Object, ConstantOperandConversion)} in {@code database}: a string converted to a DATE or a DATETIME is
+   * read in the database's {@code arcadedb.dateFormat} / {@code arcadedb.dateTimeFormat}, as the ordering operators and an index
+   * lookup read it (issue #14885).
+   *
+   * @param database the database the comparison runs in, or null to read a string with the ISO formats only
+   */
+  public static boolean equals(final Database database, Object left, Object right, final ConstantOperandConversion rightConversion) {
     if (left == null || right == null)
       return false;
 
@@ -97,7 +109,7 @@ public class QueryOperatorEquals {
       if (result.isElement()) {
         left = result.toElement();
       } else {
-        return comparesValues(right, result, true);
+        return comparesValues(database, right, result, true);
       }
     }
 
@@ -105,17 +117,17 @@ public class QueryOperatorEquals {
       if (result.isElement()) {
         right = result.toElement();
       } else {
-        return comparesValues(left, result, true);
+        return comparesValues(database, left, result, true);
       }
     }
 
     // RECORD & ORID
     if (left instanceof Identifiable identifiable)
-      return comparesValues(right, identifiable, true);
+      return comparesValues(database, right, identifiable, true);
     else if (right instanceof Identifiable identifiable)
-      return comparesValues(left, identifiable, true);
+      return comparesValues(database, left, identifiable, true);
     else if (right instanceof Result result)
-      return comparesValues(left, result, true);
+      return comparesValues(database, left, result, true);
 
     // NUMBERS
     if (left instanceof Number number && right instanceof Number number1) {
@@ -140,7 +152,7 @@ public class QueryOperatorEquals {
       // not a query to refuse, so this stays on the lenient side of the strict/lenient split issue #8090 drew.
       // A DATE against a datetime is that day at midnight, not the datetime narrowed to its day (issue #10206)
       left = DateUtils.dateAsMidnightAgainst(left, right);
-      right = ConstantOperandConversion.convertOrNull(rightConversion, null, right, left.getClass());
+      right = ConstantOperandConversion.convertOrNull(rightConversion, database, right, left.getClass());
       if (right == null)
         return false;
       if (left instanceof byte[] bytes && right instanceof byte[] bytes1) {
@@ -190,7 +202,7 @@ public class QueryOperatorEquals {
   // "=" semantics, tried both ways like the list form of IN (the other side is converted to the class of the column, or the column to
   // the class of the other side). Links keep plain equals() so a link never recurses (#9031); an Identifiable or Result on the other side
   // terminates too: a record with an identity goes straight to RID equality and a Result cannot form a cycle.
-  private static boolean valueEquals(final Object fieldValue, final Object other) {
+  private static boolean valueEquals(final Database database, final Object fieldValue, final Object other) {
     if (fieldValue.equals(other))
       return true;
     if (fieldValue instanceof Identifiable || fieldValue instanceof Result)
@@ -199,11 +211,11 @@ public class QueryOperatorEquals {
     if (other == null)
       return false;
     if (fieldValue.getClass() == other.getClass() || (fieldValue instanceof Number && other instanceof Number))
-      return equals(fieldValue, other);
-    return equals(other, fieldValue) || equals(fieldValue, other);
+      return equals(database, fieldValue, other, null);
+    return equals(database, other, fieldValue, null) || equals(database, fieldValue, other, null);
   }
 
-  protected static boolean comparesValues(Object value, final Identifiable record, final boolean iConsiderIn) {
+  protected static boolean comparesValues(final Database database, Object value, final Identifiable record, final boolean iConsiderIn) {
     // ORID && RECORD
     final RID other = record.getIdentity();
 
@@ -215,12 +227,12 @@ public class QueryOperatorEquals {
         if (fieldValue != null) {
           if (iConsiderIn && MultiValue.isMultiValue(fieldValue)) {
             for (final Object o : MultiValue.getMultiValueIterable(fieldValue, false)) {
-              if (o != null && valueEquals(o, value))
+              if (o != null && valueEquals(database, o, value))
                 return true;
             }
           }
 
-          return valueEquals(fieldValue, value);
+          return valueEquals(database, fieldValue, value);
         }
       }
       return false;
@@ -232,9 +244,9 @@ public class QueryOperatorEquals {
     return other.equals(value);
   }
 
-  protected static boolean comparesValues(final Object iValue, final Result iRecord, final boolean iConsiderIn) {
+  protected static boolean comparesValues(final Database database, final Object iValue, final Result iRecord, final boolean iConsiderIn) {
     if (iRecord.isElement()) {
-      return comparesValues(iValue, iRecord.getElement().get(), iConsiderIn);
+      return comparesValues(database, iValue, iRecord.getElement().get(), iConsiderIn);
     }
 
     if (iRecord.equals(iValue)) {
@@ -247,12 +259,12 @@ public class QueryOperatorEquals {
       if (fieldValue != null) {
         if (iConsiderIn && MultiValue.isMultiValue(fieldValue)) {
           for (final Object o : MultiValue.getMultiValueIterable(fieldValue, false)) {
-            if (o != null && valueEquals(o, iValue))
+            if (o != null && valueEquals(database, o, iValue))
               return true;
           }
         }
 
-        return valueEquals(fieldValue, iValue);
+        return valueEquals(database, fieldValue, iValue);
       }
     }
     return false;

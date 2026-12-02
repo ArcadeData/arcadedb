@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.EmbeddedDocument;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -200,7 +201,7 @@ public class InCondition extends BooleanExpression {
         context.setCachedValue(key, new RowsProbe(rightVal, null, false));
       else if (state.source == rightVal) { // NOPMD: by identity, the same list instance stands for the same rows (see RowsProbe)
         if (!state.built) {
-          state = new RowsProbe(rightVal, InListMembership.buildFromRows(rows, operandIsSearched(context)), true);
+          state = new RowsProbe(rightVal, InListMembership.buildFromRows(rows, operandIsSearched(context), context.getDatabase()), true);
           context.setCachedValue(key, state);
         }
         if (state.probe != null)
@@ -208,7 +209,7 @@ public class InCondition extends BooleanExpression {
       } else if (state != ROWS_CHANGE_PER_ROW)
         context.setCachedValue(key, ROWS_CHANGE_PER_ROW);
     }
-    return evaluateExpressionThreeValued(leftVal, rightVal, operandIsSearched(context));
+    return evaluateExpressionThreeValued(leftVal, rightVal, operandIsSearched(context), null, context.getDatabase());
   }
 
   /**
@@ -254,7 +255,7 @@ public class InCondition extends BooleanExpression {
 
     InListMembership membership = (InListMembership) context.getCachedValue(key);
     if (membership == null) {
-      membership = InListMembership.build(evaluateRight((Result) null, context), operandIsSearched(context));
+      membership = InListMembership.build(evaluateRight((Result) null, context), operandIsSearched(context), context.getDatabase());
       context.setCachedValue(key, membership);
     }
     return membership;
@@ -337,17 +338,13 @@ public class InCondition extends BooleanExpression {
   }
 
   // QueryOperatorEquals converts its 2nd argument to the class of the 1st, so try both directions
-  private static boolean equalsEitherWay(final Object left, final Object item, final boolean convertOperand) {
-    return equalsEitherWay(left, item, convertOperand, null);
-  }
-
   /** @param itemConversion the memo the item, a string the same on every record, is converted with, or null (issue #12713) */
   private static boolean equalsEitherWay(final Object left, final Object item, final boolean convertOperand,
-      final ConstantOperandConversion itemConversion) {
+      final ConstantOperandConversion itemConversion, final Database database) {
     if (!convertOperand)
-      return QueryOperatorEquals.equals(left, subQueryRowScalar(item), itemConversion);
-    return QueryOperatorEquals.equals(left, item, itemConversion)
-        || (mayMatchByConversion(left, item) && QueryOperatorEquals.equals(item, left));
+      return QueryOperatorEquals.equals(database, left, subQueryRowScalar(item), itemConversion);
+    return QueryOperatorEquals.equals(database, left, item, itemConversion)
+        || (mayMatchByConversion(left, item) && QueryOperatorEquals.equals(database, item, left, null));
   }
 
   /** The memo of the item at {@code index} of the right side, or null when it has none. */
@@ -420,9 +417,9 @@ public class InCondition extends BooleanExpression {
     return evaluateExpressionThreeValued(iLeft, iRight, true);
   }
 
-  /** @see #evaluateExpressionThreeValued(Object, Object, boolean, ConstantOperandConversion[]) */
+  /** @see #evaluateExpressionThreeValued(Object, Object, boolean, ConstantOperandConversion[], Database) */
   protected static Boolean evaluateExpressionThreeValued(final Object iLeft, final Object iRight, final boolean convertOperand) {
-    return evaluateExpressionThreeValued(iLeft, iRight, convertOperand, null);
+    return evaluateExpressionThreeValued(iLeft, iRight, convertOperand, null, null);
   }
 
   /**
@@ -436,9 +433,11 @@ public class InCondition extends BooleanExpression {
    * @param itemConversions the memo each item of the right side that is a string is converted with, by its position in the order
    *                        the list or the array iterates, at 0 for a scalar right side; null when there is none. An item met at
    *                        another position than its memo's is converted as it is (issue #12713)
+   * @param database        the database the execution runs in, which reads a string item compared with a date in its format
+   *                        (issue #14885), or null
    */
   static Boolean evaluateExpressionThreeValued(Object iLeft, final Object iRight, final boolean convertOperand,
-      final ConstantOperandConversion[] itemConversions) {
+      final ConstantOperandConversion[] itemConversions, final Database database) {
     if (iLeft instanceof Result r && !r.isElement()) {
       final Set<String> names = r.getPropertyNames();
       if (names.size() == 1)
@@ -454,7 +453,7 @@ public class InCondition extends BooleanExpression {
         // taken as homogeneous (judged by its first item), so a big same-class set stays one hash probe
         if (convertOperand && iLeft != null && mayMatchByConversion(iLeft, firstItem(set)))
           for (final Object o : set)
-            if (o != null && equalsEitherWay(iLeft, o, true))
+            if (o != null && equalsEitherWay(iLeft, o, true, null, database))
               return Boolean.TRUE;
         // No match: UNKNOWN if the search value is null or the set holds a null element, else FALSE.
         return iLeft == null || containsNullItem(set) ? null : Boolean.FALSE;
@@ -470,7 +469,7 @@ public class InCondition extends BooleanExpression {
           sawNull = true;
           continue;
         }
-        if (equalsEitherWay(iLeft, o, convertOperand, conversion))
+        if (equalsEitherWay(iLeft, o, convertOperand, conversion, database))
           return Boolean.TRUE;
         if (isNullSubQueryRow(o)) {
           sawNull = true;
@@ -481,7 +480,7 @@ public class InCondition extends BooleanExpression {
           final Object item = MultiValue.getFirstValue(iLeft);
           if (item instanceof Result result && result.getPropertyNames().size() == 1) {
             final Object propValue = result.getProperty(result.getPropertyNames().iterator().next());
-            if (QueryOperatorEquals.equals(propValue, o))
+            if (QueryOperatorEquals.equals(database, propValue, o, null))
               return Boolean.TRUE;
           }
         }
@@ -503,7 +502,7 @@ public class InCondition extends BooleanExpression {
           sawNull = true;
           continue;
         }
-        if (equalsEitherWay(iLeft, o, convertOperand, conversion))
+        if (equalsEitherWay(iLeft, o, convertOperand, conversion, database))
           return Boolean.TRUE;
         if (isNullSubQueryRow(o))
           sawNull = true;
@@ -524,7 +523,8 @@ public class InCondition extends BooleanExpression {
         }
         // A sub-query row is a Result: equals() compares its first property, converting either way inside comparesValues()/valueEquals(),
         // except for a record property on the left, which is not converted (#8913)
-        if (convertOperand ? QueryOperatorEquals.equals(iLeft, o) : QueryOperatorEquals.equals(iLeft, subQueryRowScalar(o)))
+        if (convertOperand ? QueryOperatorEquals.equals(database, iLeft, o, null)
+            : QueryOperatorEquals.equals(database, iLeft, subQueryRowScalar(o), null))
           return Boolean.TRUE;
         if (isNullSubQueryRow(o))
           sawNull = true;
@@ -538,7 +538,7 @@ public class InCondition extends BooleanExpression {
     // value), so a Long matches an Integer, two BigDecimals of different scale match, and a Date matches the stored DATETIME (#9030)
     if (iLeft == null)
       return null;
-    return equalsEitherWay(iLeft, iRight, convertOperand, itemConversion(itemConversions, 0)) ? Boolean.TRUE : Boolean.FALSE;
+    return equalsEitherWay(iLeft, iRight, convertOperand, itemConversion(itemConversions, 0), database) ? Boolean.TRUE : Boolean.FALSE;
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
