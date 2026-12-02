@@ -1264,6 +1264,19 @@ class JsonTemporalSerializationTest {
     }
 
     @Test
+    void aCustomPatternEndingInSecondsRendersAWholeSecondAsWrittenAndReadsBack() {
+      database.getSchema().setDateTimeFormat("dd/MM/yyyy HH:mm:ss");
+      final JSONObject json = render(Type.DATETIME, LocalDateTime.of(2020, 1, 2, 10, 30));
+      assertThat(json.getString("date")).isEqualTo("02/01/2020 10:30:00");
+      assertThat(json.getJSONArray("inList").getString(0)).isEqualTo("02/01/2020 10:30:00");
+
+      database.transaction(() -> database.command("sql", "INSERT INTO V1 SET city = 'copy', date = ?", json.getString("date")));
+      try (final ResultSet rs = database.query("sql", "SELECT date FROM V1 WHERE city = 'copy'")) {
+        assertThat(rs.next().<Object>getProperty("date")).isEqualTo(LocalDateTime.of(2020, 1, 2, 10, 30));
+      }
+    }
+
+    @Test
     void aPatternWithoutSecondsIsLeftAlone() {
       database.getSchema().setDateTimeFormat("dd/MM/yyyy HH:mm");
       final JSONObject json = render(Type.DATETIME, ROME);

@@ -1237,13 +1237,16 @@ public class JsonSerializer {
    * in place, wherever it is; otherwise a {@code .SSS...} fraction follows the seconds field. Appended blindly at the end of the
    * pattern it came after an era or a quoted literal ({@code "... BC.000"}, {@code "...000Z.000"}), text no pattern reads back.
    * <ul>
-   *   <li>seconds at the end of the pattern (the default {@code yyyy-MM-dd HH:mm:ss}, the ISO shape): the fraction is appended for
-   *   the column's precision, trailing zeros included, as before;</li>
-   *   <li>seconds followed by more fields or literals: the fraction is inserted only when the value has one
-   *   ({@code valueHasFraction}), so a whole second renders exactly in the pattern the user chose and reads back;</li>
+   *   <li>the default pattern: the fraction is appended for the column's precision, trailing zeros included, as before. The
+   *   built-in SQL-timestamp shape reads that text back;</li>
+   *   <li>any other pattern with a seconds field: the fraction follows the seconds only when the value has one
+   *   ({@code valueHasFraction}). No parser reads a fraction the user's pattern does not have, so a whole second renders exactly in
+   *   that pattern and reads back, as it does inside a list;</li>
    *   <li>no seconds field: the pattern is the user's and is left alone.</li>
    * </ul>
    */
+  private static final String DEFAULT_DATE_TIME_FORMAT = (String) GlobalConfiguration.DATE_TIME_FORMAT.getDefValue();
+
   private static String expandFormatToPrecision(final String baseFormat, final ChronoUnit precision, final boolean valueHasFraction) {
     final int needed;
     if (precision == ChronoUnit.MILLIS)
@@ -1280,7 +1283,7 @@ public class JsonSerializer {
         return baseFormat;
       insertAt = fractionEnd;
       insert = "S".repeat(needed - fractionLength);
-    } else if (secondsEnd == baseFormat.length() || (secondsEnd > 0 && valueHasFraction)) {
+    } else if (secondsEnd > 0 && (valueHasFraction || DEFAULT_DATE_TIME_FORMAT.equals(baseFormat))) {
       insertAt = secondsEnd;
       insert = "." + "S".repeat(needed);
     } else
