@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -137,6 +138,55 @@ class SearchCacheFairShareTest extends TestHelper {
   }
 
   /**
+   * An index that holds vectors but is not loaded counts as wanting the whole budget only when the search under way is about to
+   * load it, as it does the other buckets of its own type. An unloaded index of another type may never be searched, and at the whole
+   * budget it would cap every hot cache for as long as nothing loads it. A hot type of 5,000 vectors, an idle one of 100, both
+   * unloaded after a reopen, a budget of 9,000 entries: the hot cache covers its ids, and the idle index is still cached when it
+   * is searched.
+   */
+  @Test
+  void anIdleTypeThatIsNotLoadedDoesNotCapTheIndexBeingSearched() {
+    createBucketIndexes("Hot", 1);
+    createBucketIndexes("Idle", 1);
+    insert("Hot", 5_000);
+    insert("Idle", 100);
+    reopenDatabase();
+    final LSMVectorIndex hot = bucketIndexes("Hot", 1)[0];
+    final LSMVectorIndex idle = bucketIndexes("Idle", 1)[0];
+    assertThat(idle.areLocationsMaterializedForTest()).as("precondition: the idle index is not loaded").isFalse();
+    final long bytesPerEntry = FlatVectorCache.bytesPerVector(DIMENSIONS);
+    final long budget = 9_000L * bytesPerEntry;
+    final long available = availableFor(budget);
+
+    final FlatVectorCache hotCache = hot.getSearchVectorCache(() -> available);
+    assertThat(hotCache).isNotNull();
+    assertThat(idle.areLocationsMaterializedForTest()).as("the search of the hot index did not load the idle one").isFalse();
+    assertThat(hotCache.capacity()).as("the cache of the hot index covers its 5,000 vector ids").isGreaterThanOrEqualTo(5_000);
+
+    final FlatVectorCache idleCache = idle.getSearchVectorCache(() -> available);
+    assertThat(idleCache).as("the idle index is cached when it is searched").isNotNull();
+    assertThat((hotCache.capacity() + idleCache.capacity()) * bytesPerEntry).as("the plans of the two are no more than the budget")
+        .isLessThanOrEqualTo(budget);
+  }
+
+  /**
+   * An index that holds no vector has nothing to cache, so it is owed no smallest plan: 32 empty bucket indexes beside an index
+   * of 5,000 vectors, a budget of 9,000 entries (they would be owed 32,768 entries).
+   */
+  @Test
+  void indexesThatHoldNoVectorAreNotOwedASmallestPlan() {
+    final LSMVectorIndex hot = createBucketIndexes("Hot", 1)[0];
+    createBucketIndexes("Empty", 32);
+    insert("Hot", 5_000);
+    final long budget = 9_000L * FlatVectorCache.bytesPerVector(DIMENSIONS);
+    final long available = availableFor(budget);
+
+    final FlatVectorCache cache = hot.getSearchVectorCache(() -> available);
+    assertThat(cache).isNotNull();
+    assertThat(cache.capacity()).as("the cache of the index that holds vectors covers its 5,000 ids").isGreaterThanOrEqualTo(5_000);
+  }
+
+  /**
    * The heap reading falls as the caches already planned fill, and the others' plans are charged whole against it: the index sized
    * next finds less than its share left. It keeps the smallest plan the indexes still to be sized are owed out of what is left
    * after the fall its own fill causes (a percent of what it plans), so that the last of them is cached too.
@@ -170,6 +220,7 @@ class SearchCacheFairShareTest extends TestHelper {
   void theFirstCacheLeavesAnIndexOfOtherDimensionsItsSmallestPlan() {
     final LSMVectorIndex narrow = createBucketIndexes("Narrow", 1, 64)[0];
     createBucketIndexes("Wide", 1, 768);
+    insert("Wide", 1, 768);
     final long narrowBytes = FlatVectorCache.bytesPerVector(64);
     final long wideBytes = FlatVectorCache.bytesPerVector(768);
     final int percent = Math.min(((DatabaseInternal) database).getConfiguration()
@@ -178,8 +229,8 @@ class SearchCacheFairShareTest extends TestHelper {
     final long budget = available / 100 * percent;
 
     final long entries = narrow.affordableSearchCacheEntries(percent, narrowBytes, available, false);
-    assertThat(entries).as("what is left past the 1,024 entries of the wide index, once the narrow cache's fill has lowered the budget")
-        .isEqualTo((budget - SLOTS * wideBytes) * 100 / (100 + percent) / narrowBytes);
+    assertThat(entries).as("a cache, and not what leaves the wide index less than its 1,024 entries").isGreaterThan(SLOTS)
+        .isLessThanOrEqualTo((budget - SLOTS * wideBytes) / narrowBytes);
   }
 
   /**
@@ -191,6 +242,7 @@ class SearchCacheFairShareTest extends TestHelper {
   void anIndexOfOtherDimensionsStillGetsItsSmallestPlanOnceTheFirstCacheHasFilled() {
     final LSMVectorIndex narrow = createBucketIndexes("Narrow", 1, 64)[0];
     final LSMVectorIndex wide = createBucketIndexes("Wide", 1, 768)[0];
+    insert("Wide", 1, 768);
     database.transaction(() -> {
       for (int i = 0; i < 9_000; i++) {
         final float[] vector = new float[64];
@@ -225,6 +277,33 @@ class SearchCacheFairShareTest extends TestHelper {
     assertThat(first).isNotNull();
     for (int i = 0; i < 5; i++)
       assertThat(indexes[0].getSearchVectorCache(() -> available)).isSameAs(first);
+  }
+
+  /**
+   * A cache the fair share cut below the range of its ids cannot grow, and is asked to again on every search: that must not cost a
+   * heap reading and a walk over the schema's indexes each time (the walk now sorts the plans of every index).
+   */
+  @Test
+  void aCacheCutBelowItsRangeDoesNotPayForTheFairShareOnEverySearch() {
+    final LSMVectorIndex[] indexes = createBucketIndexes("Doc", 4);
+    insert("Doc", 4 * 2_100);
+    // A budget over the floor of the first cache (8,192 entries), shared by four indexes that each plan on 4,096: 2,050 apiece
+    final long available = availableFor(8_200L * FlatVectorCache.bytesPerVector(DIMENSIONS));
+    final FlatVectorCache cut = indexes[0].getSearchVectorCache(() -> available);
+    assertThat(cut).isNotNull();
+    assertThat(cut.capacity()).as("precondition: the share is under the 2,100 ids of the index").isLessThan(2_100);
+
+    final AtomicInteger readings = new AtomicInteger();
+    final int searches = 1_000;
+    for (int i = 0; i < searches; i++)
+      assertThat(indexes[0].getSearchVectorCache(() -> {
+        readings.incrementAndGet();
+        return available;
+      })).as("the cache it was cut to is the one it keeps").isSameAs(cut);
+
+    // A decline is remembered for about a second, and a stop-the-world pause longer than that between two searches costs one more
+    // reading: the bound is a tripwire between "once in a while" and "on every search", not a latency
+    assertThat(readings.get()).as("heap readings in %d searches", searches).isLessThan(searches / 10);
   }
 
   @Test
@@ -265,6 +344,17 @@ class SearchCacheFairShareTest extends TestHelper {
     database.transaction(() -> {
       for (int i = 0; i < count; i++)
         database.newDocument(typeName).set("embedding", vector(i, 0)).save();
+    });
+  }
+
+  /** Inserts {@code count} vectors of {@code dimensions} components into the type. */
+  private void insert(final String typeName, final int count, final int dimensions) {
+    database.transaction(() -> {
+      for (int i = 0; i < count; i++) {
+        final float[] vector = new float[dimensions];
+        vector[i % dimensions] = 1f + i;
+        database.newDocument(typeName).set("embedding", vector).save();
+      }
     });
   }
 

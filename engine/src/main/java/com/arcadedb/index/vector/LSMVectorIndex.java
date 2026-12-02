@@ -15266,16 +15266,21 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * index gets what the shared budget leaves, and none when it leaves less than {@code MIN_SEARCH_CACHE_SLOTS} entries: its
    * searches read the vectors from the pages.
    * <p>
-   * <b>The fair share (issue #13260).</b> The caches are sized one by one, in the order their indexes are first searched, so
-   * the first ones used to take their whole plan and the last ones found the budget gone: with two types of 16 bucket indexes
-   * (modelhub's Chunk and Entity) the 16 caches of the first type planned on the budget and all 16 indexes of the second
-   * type had no cache. A cache is therefore never planned past its level of the water-filling of the budget over all the
-   * caches the database's indexes would plan on ({@link #fairShareBytes}): an index that wants less than the level gets all
-   * it wants, every other gets the level, so the plans scale down together and none that holds vectors is left with none,
-   * unless the budget is under {@code MIN_SEARCH_CACHE_SLOTS} entries each. The index whose locations are not loaded yet
-   * counts as wanting the whole budget, as the loading is not worth a search, so a database that has just been opened
-   * splits the budget evenly until the indexes have been searched. The indexes that have no cache yet are also owed the smallest
-   * plan before an index takes more than that of what is left, as the heap reading falls while the caches fill.
+   * <b>The fair share (issue #13260).</b> Caches are sized one at a time, in the order their indexes are first searched, so the
+   * first ones used to take their whole plan and the last ones found the budget gone (two types of 16 bucket indexes: all 16 of
+   * the second had no cache). A cache is therefore planned at most at its level of the water-filling of the budget over the caches
+   * of every index that holds vectors ({@link #fairShareBytes}): an index that wants less than the level keeps all it wants, the
+   * others are cut to the level, so the plans scale down together. Every index that holds vectors and has no cache yet is also owed
+   * the smallest plan before an index takes more than that of what is left, as the heap reading falls while the caches fill.
+   * <p>
+   * What an index wants is the range of its vector ids rounded up to a power of two. The locations of an index that is not loaded
+   * are not read to count them: a sibling bucket of this index's own type, which the search under way is about to load, wants the
+   * whole budget, so that a reopened type is divided evenly; any other counts at the smallest plan, because nothing says it will
+   * be searched, and the whole budget would cap every other cache for as long as it stays idle.
+   * <p>
+   * Known limit: a cache is never shrunk, so what an index already holds above the level stays charged to the others, which are
+   * cut to what is left (the smallest plan owed to an index apart). The walk is paid only when a cache is sized or grown, see
+   * {@link #searchCacheCapacity(long, int, int, boolean, LongSupplier)}.
    * <p>
    * The share is the database's, and only the database's: the walk sees the caches of this schema, while the heap reading is
    * the JVM's. The caches of another database in the same JVM reach this budget only once they are filled and a collection
@@ -15294,24 +15299,33 @@ public class LSMVectorIndex implements Index, IndexInternal {
   long affordableSearchCacheEntries(final int heapPercent, final long bytesPerEntry, final long availableHeap,
       final boolean sizingCodes) {
     final Index[] indexes = getDatabase().getSchema().getIndexes();
-    // What every cache of the database would plan on if nothing limited it, the other caches' own plan at least: one item per
-    // cache, and the one this method sizes is one of them
+    // Scratch space that fairShareBytes sorts in place: the bytes every cache of the database wants, one item per cache (this
+    // method sizes one of them), its own plan at least when it has one
     final long[] wants = new long[indexes.length * 2];
     int items = 0;
     long othersPlan = 0L;
+    // The smallest plan of every index that holds vectors and has no cache yet, searched or not: it is owed before one takes more
     long pendingMinimum = 0L;
+    final TypeIndex searchedType = getTypeIndex();
     for (final Index index : indexes) {
       if (!(index instanceof LSMVectorIndex owner))
         continue;
-      final long wantEntries = owner == this ? searchCacheWantEntries(true) : owner.searchCacheWantEntries(false);
+      // An index that holds no vector and has no cache has nothing to want and is owed nothing; this one is sized whatever it holds
+      final boolean holdsVectors = owner == this || owner.hasAnyVectors();
+      long wantEntries = owner == this ? searchCacheWantEntries(true) : owner.searchCacheWantEntries(false);
+      // Not loaded: it wants the whole budget only when the search under way is about to load it (a bucket of the same type)
+      if (wantEntries < 0L && (searchedType == null || owner.typeIndex != searchedType))
+        wantEntries = MIN_SEARCH_CACHE_SLOTS;
+
       final FlatVectorCache vectors = owner.searchVectorCache;
       final long bytesPerVector = FlatVectorCache.bytesPerVector(owner.metadata.dimensions);
       final long vectorsPlan = vectors != null ? vectors.capacity() * FlatVectorCache.bytesPerVector(vectors.dimensions()) : 0L;
       if (vectorsPlan > 0L && (owner != this || sizingCodes))
         othersPlan += vectorsPlan;
-      else if (vectorsPlan == 0L && (owner != this || sizingCodes))
+      else if (vectorsPlan == 0L && holdsVectors && (owner != this || sizingCodes))
         pendingMinimum += MIN_SEARCH_CACHE_SLOTS * bytesPerVector;
-      wants[items++] = wantBytes(wantEntries, bytesPerVector, vectorsPlan);
+      if (holdsVectors || vectorsPlan > 0L)
+        wants[items++] = wantBytes(wantEntries, bytesPerVector, vectorsPlan);
 
       if (owner.metadata.quantizationType == VectorQuantizationType.BINARY) {
         final BinaryCodeCache codes = owner.searchBinaryCodes;
@@ -15319,9 +15333,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
         final long codesPlan = codes != null ? codes.capacity() * bytesPerCode : 0L;
         if (codesPlan > 0L && (owner != this || !sizingCodes))
           othersPlan += codesPlan;
-        else if (codesPlan == 0L && (owner != this || !sizingCodes))
+        else if (codesPlan == 0L && holdsVectors && (owner != this || !sizingCodes))
           pendingMinimum += MIN_SEARCH_CACHE_SLOTS * bytesPerCode;
-        wants[items++] = wantBytes(wantEntries, bytesPerCode, codesPlan);
+        if (holdsVectors || codesPlan > 0L)
+          wants[items++] = wantBytes(wantEntries, bytesPerCode, codesPlan);
       }
     }
     // The graph builds running on any index of the database, this one included: a build's cache is preloaded as soon as it
