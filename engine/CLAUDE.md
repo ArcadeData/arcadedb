@@ -107,6 +107,14 @@ So every enclosing loop of the read path must feed pages newest first, and they 
 
 Reproducing any tombstone-ordering bug requires the remove and the re-add to be in **separate transactions**: within one transaction `TransactionIndexContext` collapses a REMOVE followed by an ADD on the same (key, RID) into a single ADD, so no tombstone is ever written.
 
+## An index lookup that finds its read torn releases only the pages IT pinned (#14558)
+
+`REPEATABLE_READ` here is "a page is pinned the first time the transaction reads it", not a snapshot timestamp, so an index lookup can pair an index page and a record page of two commits (#9369, #13159). `ConsistentKeyLookup`, the point lookup of `GetValueFromIndexEntryStep` and the reconcile of its range scan detect it by sampling `PageManager.getPublicationSequence()` around the attempt, and repeat the attempt on pages read again. What they release decides whether the transaction keeps its promise:
+
+- **an overlapped attempt releases the pages the attempt pinned and nothing else** (`TransactionContext.beginPinRecording` / `releasePinsSince` / `endPinRecording`, a journal that exists only while a lookup of a `REPEATABLE_READ` transaction runs). The pages an earlier statement pinned are the snapshot of that statement. Releasing them (the old `unpinFiles` released every page of the index files and the bucket files of the entries, on ANY commit, also one of an unrelated type) made a second `SELECT n ... WHERE id = 0` answer the newest `n`, and let an `UPDATE` built on the first `n` pass the version check at commit: a lost update, 0.2% to 2% of the transactions of 4 clients. A new lookup of this shape records its attempt the same way and never releases a file wholesale;
+- **a record that is not there is the one case that releases an earlier pin**: the entry names a record the pinned page cannot hold, because the record was created after the page was pinned. Only the page of THAT record is released (`unpinPageOf`), with the pages of the index (`unpinIndexFiles`: the entries are read again against the state the record is in). The other pages of the bucket, which hold what earlier statements read, stay;
+- `unpinIndexFiles` is for index files only. A bucket is a file too, and its id passed to it would release every record the transaction read from the bucket: the defect above, back.
+
 ## `count(*)` and `count()` take different paths
 
 `count(*)` matches `SelectExecutionPlanner.isCountStar()` and routes to `CountFromTypeStep`, which sums `LocalBucket.count()`. That returns a **cached counter** (`cachedRecordCount`, persisted to `<db>/statistics.json`) plus the transaction delta, not a scan. `count()` and `count(field)` full-scan and are always accurate.
