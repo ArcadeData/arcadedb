@@ -183,6 +183,8 @@ public class CoreApiSpec implements OpenApiContributor {
       {"$rid": "#12:0"} for a link to a record rather than its text, \
       {"$decimal": "0.10"} for a DECIMAL with its scale kept rather than a double, \
       {"$datetime": 1700000000123} for a DATETIME from epoch milliseconds, \
+      {"$double": "NaN"}, {"$double": "PosInfinity"}, {"$double": "NegInfinity"} and the same under "$float" for the \
+      non-finite DOUBLE and FLOAT values JSON has no number for, \
       {"$localDateTime": "2024-02-29T13:14:15"}, {"$instant": "2023-11-14T22:13:20.123Z"} and \
       {"$zonedDateTime": "2024-01-01T10:00:00+01:00[Europe/Rome]"} for the date-time types, as ISO-8601 text. \
       A marker that does not decode, or a '$decimal' beyond the limits of a JSON number (1000 characters, an \
