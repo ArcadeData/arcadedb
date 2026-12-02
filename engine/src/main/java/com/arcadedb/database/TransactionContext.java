@@ -425,6 +425,9 @@ public class TransactionContext implements Transaction {
   // apart from commitCount because the two answer different questions: both make a block unsafe to replay, but only a local commit
   // publishes the writes buffered HERE, which the async worker's shared batch must otherwise keep tracking (see getLocalCommitCount)
   private       long                                 writesCommittedByAnotherNode = 0;
+  // Blocks of a SQL script nested above this context that committed writes (issue #14780). Apart from commitCount for the same
+  // reason as writesCommittedByAnotherNode: the commit published the nested block's writes, not the ones buffered here
+  private       long                                 nestedBlockCommits           = 0;
   // The edges of unidirectional types this context's transactions created or deleted, for the queries that read their
   // incoming side (issue #8625). Created on the first such change; outlives the transaction, like the context.
   private       UnidirectionalEdgeChanges            unidirectionalEdgeChanges;
@@ -705,10 +708,14 @@ public class TransactionContext implements Transaction {
    * It also counts the writes of the block another node committed (issue #12635, see
    * {@link #reportWriteCommittedByAnotherNode()}): those are durable too, so the block must not be replayed either.
    *
-   * @return the number of transactions committed under this context so far, plus the writes another node committed for it
+   * <p>
+   * And the blocks of a SQL script nested above it that committed writes (issue #14780, see {@link #reportCommitOfNestedBlock()}).
+   *
+   * @return the number of transactions committed under this context so far, plus the writes another node or a nested script block
+   * committed for it
    */
   public long getCommitCount() {
-    return commitCount + writesCommittedByAnotherNode;
+    return commitCount + writesCommittedByAnotherNode + nestedBlockCommits;
   }
 
   /**
@@ -729,9 +736,8 @@ public class TransactionContext implements Transaction {
 
   /**
    * Records on THIS context a {@code BATCH n} boundary that a nested transaction directly under it just published
-   * and was popped for (issue #8188). Called by {@code BatchStep}, by the openCypher {@code SubqueryStep} for each batch of a
-   * {@code CALL { ... } IN TRANSACTIONS} that wrote something (issue #13223), and by the SQL script {@code COMMIT} of a block
-   * that wrote something (issue #14780), and only by them.
+   * and was popped for (issue #8188). Called by {@code BatchStep}, and by the openCypher {@code SubqueryStep} for each batch of a
+   * {@code CALL { ... } IN TRANSACTIONS} that wrote something (issue #13223), and only by them.
    * <p>
    * The witness a retry loop needs is "part of the block I am about to replay is already durable", and for a
    * nested transaction the counter carrying it dies with the context: {@code commit()} pops it and the
@@ -747,6 +753,16 @@ public class TransactionContext implements Transaction {
    */
   public void reportBatchBoundaryOfNestedTransaction() {
     ++commitCount;
+  }
+
+  /**
+   * Records on THIS context that a {@code BEGIN ... COMMIT} block of a SQL script, nested above it, committed writes (issue #14780).
+   * Called by the script's {@code COMMIT} on every transaction still stacked under the one it closed. A retry loop around the script
+   * samples one of them, and the commit popped the context whose count moved, so the loop replayed the script and committed the
+   * block a second time. Not counted by {@link #getLocalCommitCount()}: the writes buffered in THIS context are still uncommitted.
+   */
+  public void reportCommitOfNestedBlock() {
+    ++nestedBlockCommits;
   }
 
   /**

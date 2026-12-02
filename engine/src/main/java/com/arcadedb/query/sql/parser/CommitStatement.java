@@ -76,7 +76,8 @@ public class CommitStatement extends SimpleExecStatement {
    * the context whose count moved, so none of them would see it and each replayed the script, committing the block again (issue
    * #14780). Reported to every transaction still stacked on the thread, as a write forwarded to the leader is: the closed block
    * may sit two levels above the sampled one ({@code BEGIN; BEGIN; ... COMMIT; COMMIT RETRY n}). A block that wrote nothing
-   * published nothing and stays replayable.
+   * published nothing and stays replayable. Not reported as a commit of their own: the writes they buffer are still uncommitted,
+   * which the asynchronous worker's shared batch tells apart ({@link TransactionContext#getLocalCommitCount()}).
    */
   private static void reportCommitToTheTransactionsUnder(final DatabaseInternal database, final TransactionContext committed) {
     final DatabaseContext.DatabaseContextTL threadContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
@@ -85,7 +86,7 @@ public class CommitStatement extends SimpleExecStatement {
     for (final TransactionContext tx : threadContext.transactions)
       // The outermost transaction is not popped by its commit, and its own count already moved
       if (tx != committed)
-        tx.reportBatchBoundaryOfNestedTransaction();
+        tx.reportCommitOfNestedBlock();
   }
 
   @Override
