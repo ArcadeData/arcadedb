@@ -1568,6 +1568,10 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document u = updateOf(statement.get("u"));
     final boolean multi = Utils.isTrue(statement.get("multi"));
     final boolean upsert = Utils.isTrue(statement.get("upsert"));
+    // as mongod parses it: a replacement names one document, it is not applied to every match (and it emptied them all here)
+    if (multi && isReplacement(u))
+      throw new MongoServerError(ErrorCode.FailedToParse.getValue(), ErrorCode.FailedToParse.getName(),
+          "multi update is not supported for replacement-style update");
 
     final UpdateCount updated = executeUpdate(collectionName, q, u, multi, budget, locked);
 
