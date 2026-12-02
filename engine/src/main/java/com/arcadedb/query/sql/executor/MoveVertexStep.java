@@ -18,8 +18,11 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.parser.Bucket;
 import com.arcadedb.query.sql.parser.Identifier;
@@ -53,14 +56,24 @@ public class MoveVertexStep extends AbstractExecutionStep {
     while (prevResult.hasNext()) {
       final Result item = prevResult.next();
       final Vertex v = item.getVertex().orElse(null);
-      if (v != null) {
-        final RID newIdentity = targetBucket != null ? v.moveToBucket(targetBucket) : v.moveToType(targetType);
-        final Vertex moved = ctx.getDatabase().lookupByRID(newIdentity, true).asVertex();
-        result.add(new UpdatableResult(moved.modify()));
-      } else
-        result.add(item);
+      // A record that is not a vertex is refused before the update steps chained after this one write to it: passed through
+      // unmoved, it took the statement's SET/MERGE/CONTENT/REMOVE and the statement answered success (issue #14810). The
+      // statement's transaction rolls back the vertices this step moved before it
+      if (v == null)
+        throw new TypeMismatchException(notAVertexMessage(item));
+      final RID newIdentity = targetBucket != null ? v.moveToBucket(targetBucket) : v.moveToType(targetType);
+      final Vertex moved = ctx.getDatabase().lookupByRID(newIdentity, true).asVertex();
+      result.add(new UpdatableResult(moved.modify()));
     }
     return result;
+  }
+
+  private static String notAVertexMessage(final Result item) {
+    final Document record = item.getElement().orElse(null);
+    if (record == null)
+      return "MOVE VERTEX cannot move " + item + ": it is not a vertex";
+    return "MOVE VERTEX cannot move the " + (record instanceof Edge ? "edge " : "document ") + record.getIdentity()
+        + " of type '" + record.getTypeName() + "': it is not a vertex";
   }
 
   @Override
