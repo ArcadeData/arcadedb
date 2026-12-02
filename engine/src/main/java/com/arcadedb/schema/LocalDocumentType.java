@@ -131,9 +131,17 @@ public class LocalDocumentType implements DocumentType {
    */
   private final   Map<List<String>, TypeIndex>      columnarIndexesByProperties  = new ConcurrentHashMap<>();
   /**
-   * Final review C-M3: {@link #getAllIndexes(boolean) getAllIndexes(false)} once the type has a COLUMNAR index, both maps in one
-   * unmodifiable list, so the per-commit and per-query callers allocate nothing; rebuilt by {@link #refreshOwnIndexes()} after every
-   * change of either map, null while there is no COLUMNAR index (the key map's own view is answered then, as always).
+   * The FULL_TEXT indexes a key index already holds the properties of (issue #13472): a FULL_TEXT index answers token searches
+   * and no ordered lookup, so it coexists with a key index on the same property, as a Neo4j TEXT or FULLTEXT index does with a
+   * RANGE one. A FULL_TEXT index on properties no key index holds stays in {@link #indexesByProperties}, where it always was, so
+   * every reader that finds it there still does; the second family is the latecomer of the two, see {@link #indexMapOf}.
+   */
+  private final   Map<List<String>, TypeIndex>      fullTextIndexesByProperties  = new ConcurrentHashMap<>();
+  /**
+   * Final review C-M3: {@link #getAllIndexes(boolean) getAllIndexes(false)} once the type has a COLUMNAR index (or a FULL_TEXT one
+   * next to a key index), every map in one unmodifiable list, so the per-commit and per-query callers allocate nothing; rebuilt by
+   * {@link #refreshOwnIndexes()} after every change of any map, null while there is none (the key map's own view is answered then,
+   * as always).
    */
   private volatile Collection<TypeIndex>            ownIndexesWithColumnar;
   /**
@@ -148,7 +156,7 @@ public class LocalDocumentType implements DocumentType {
   private final Map<ConstructionKey, AtomicInteger> indexesUnderConstruction     = new ConcurrentHashMap<>();
 
   /** The index a build populates: its properties and whether it is the COLUMNAR one or the key one on them. */
-  private record ConstructionKey(List<String> propertyNames, boolean columnar) {
+  private record ConstructionKey(List<String> propertyNames, Schema.INDEX_TYPE family) {
   }
 
   /**
@@ -326,6 +334,19 @@ public class LocalDocumentType implements DocumentType {
   /** See {@link #hasBeforeCreateListeners()}. */
   public boolean hasAfterUpdateListeners() {
     return hasListenersInLineage(RecordEventsRegistry::hasAfterUpdateListeners);
+  }
+
+  /**
+   * Whether an AFTER UPDATE listener of a trigger registry of this type's lineage could fire: the listeners that are handed the
+   * content the update replaced. Unlike {@link #hasAfterUpdateListeners()} it leaves the listeners registered from Java on the type
+   * out, which are given the record alone.
+   */
+  public boolean hasAfterUpdateTriggerListeners() {
+    if (hasTriggers())
+      for (final RecordEventsRegistry registry : getTriggerLineage())
+        if (registry.hasAfterUpdateListeners())
+          return true;
+    return false;
   }
 
   private boolean hasListenersInLineage(final Predicate<RecordEventsRegistry> listening) {
@@ -815,16 +836,20 @@ public class LocalDocumentType implements DocumentType {
     // issue #10421: the files of the sub-indexes to drop are probed and locked before the first of them is dropped, so a refusal
     // leaves every one of them in place (the caller puts the link back). `dropping` says the first drop has started
     final List<Integer> fileIds = new ArrayList<>();
+    final List<IndexInternal> orphanIndexes = new ArrayList<>(orphans.size());
     for (final String indexName : orphans) {
       final IndexInternal orphan = schema.lookupIndex(indexName);
-      if (orphan != null)
+      if (orphan != null) {
         fileIds.addAll(orphan.getFileIds());
+        orphanIndexes.add(orphan);
+      }
     }
-    schema.executeDroppingFiles("remove the super type '" + formerSuperType.getName() + "' from the type '" + name + "'", fileIds, () -> {
-      dropping[0] = true;
-      schema.dropIndexes(orphans);
-      return null;
-    });
+    schema.executeDroppingFiles("remove the super type '" + formerSuperType.getName() + "' from the type '" + name + "'", fileIds, fileIds,
+        orphanIndexes, () -> {
+          dropping[0] = true;
+          schema.dropIndexes(orphans);
+          return null;
+        });
 
     // A wrapper whose LAST sub-index was one of the orphans has to leave its owner's index list too, or the next
     // schema serialization asks an empty TypeIndex for its property names and fails. LocalSchema's own leaf-drop
@@ -876,6 +901,10 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
+
+    // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
+    // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
+    schema.requireReadWriteMode("rename the type '" + name + "'");
 
     // Refused rather than nested (issue #9891): this thread is already inside a rename of this type, which publishes once
     // with what it moved, so a rename() from in there would either publish a second time from inside the first one's
@@ -2201,7 +2230,10 @@ public class LocalDocumentType implements DocumentType {
    * property by the old name, and propagating the rename into every index type/file naming scheme is out of scope
    * here - drop the index, rename, then recreate it on the new name. Also refused when the property is a declared
    * TIMESERIES column, for the same reason {@link #dropProperty} refuses one: the write path resolves those by
-   * the fixed name in {@code LocalTimeSeriesType.tsColumns}, which this method does not touch.
+   * the fixed name in {@code LocalTimeSeriesType.tsColumns}, which this method does not touch. And refused when a
+   * record of the type, polymorphically, would violate the constraints that move to the new name while its values
+   * stay under the old one (issue #12930): a MANDATORY property of a type with records, or a NOTNULL, MIN, MAX,
+   * REGEXP or declared type that a value already stored under the new name breaks.
    * <p>
    * Every check above, and the mutation itself, runs inside the single {@link #recordFileChanges} callback below:
    * validating outside it and mutating inside would let two concurrent renames both validate against the
@@ -2252,6 +2284,11 @@ public class LocalDocumentType implements DocumentType {
         throw new SchemaException("Cannot rename the property '" + propertyName + "' in type '" + name
             + "' because it is used by index '" + indexOnProperty.getName()
             + "'. Drop the index first, rename the property, then recreate the index on the new name");
+
+      // The values stay under the old name (#7589) while the constraints move to the new one: refused when that would leave a stored
+      // record violating them, as declaring the same constraints over those records is (issue #12930). Asked of a copy whose name is
+      // NOT registered in the dictionary, so a refusal here leaves nothing behind
+      ExistingRecordsCheck.requireRename(schema.getDatabase(), this, propertyName, property.unregisteredCopyWithName(newPropertyName));
 
       // Every refusal is asked above: the copy registers the new name in the dictionary, a commit of its own that a refusal after it
       // would leave behind, and on a Raft leader that page change quarantined the leader (issues #12958, #13092). Nothing below refuses
@@ -2422,9 +2459,18 @@ public class LocalDocumentType implements DocumentType {
 
   @Override
   public int getBucketIndexByKeys(final List<String> propertyNames, final Object[] keys, final boolean async) {
+    // No bucket holds no record, so there is no bucket to prune to: -1 lets the caller read all of them, that is none. A refusal
+    // here failed every polymorphic lookup through a parent (an insert into the parent, its partition pruned query) as soon as
+    // one sub type had no bucket left (#14177).
     if (buckets.isEmpty())
-      throw new SchemaException(
-          "Cannot retrieve a bucket for keys '" + Arrays.toString(keys) + "' because there are no buckets associated");
+      return -1;
+    // A stale partition mapping cannot tell: some records sit outside the bucket their keys hash to now. The type's own
+    // callers check the flag first, but a SUB type reached by the polymorphic lookup of its parent (the parent's index, the
+    // planner's partition pruning) is only asked here, and pruning it to the hashed bucket missed its stale records (#14177).
+    if (needsRepartition.get()) {
+      warnIfNeedsRepartition();
+      return -1;
+    }
     return bucketSelectionStrategy.getBucketIdByKeys(propertyNames, keys, async);
   }
 
@@ -2782,11 +2828,18 @@ public class LocalDocumentType implements DocumentType {
 
       selectionStrategy = new PartitionedBucketSelectionStrategy(convertedParams);
     } else {
-      // GET THE VALUE AS FULL-CLASS-NAME
+      // GET THE VALUE AS FULL-CLASS-NAME. Loaded without initializing it: only a strategy is instantiated
       try {
-        selectionStrategy = (BucketSelectionStrategy) Class.forName(selectionStrategyName).getConstructor().newInstance();
-      } catch (Exception e) {
+        final Class<?> strategyClass = Class.forName(selectionStrategyName, false, LocalDocumentType.class.getClassLoader());
+        if (!BucketSelectionStrategy.class.isAssignableFrom(strategyClass))
+          throw new SchemaException("Class '" + selectionStrategyName + "' is not a bucket selection strategy");
+        selectionStrategy = (BucketSelectionStrategy) strategyClass.getConstructor().newInstance();
+      } catch (final SchemaException e) {
+        throw e;
+      } catch (final Exception e) {
         throw new SchemaException("Cannot find bucket selection strategy class '" + selectionStrategyName + "'", e);
+      } catch (final LinkageError e) {
+        throw new SchemaException("Cannot load bucket selection strategy class '" + selectionStrategyName + "'");
       }
     }
 
@@ -2812,7 +2865,7 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public Collection<TypeIndex> getAllIndexes(final boolean polymorphic) {
     if (!polymorphic || superTypes.isEmpty()) {
-      if (columnarIndexesByProperties.isEmpty())
+      if (columnarIndexesByProperties.isEmpty() && fullTextIndexesByProperties.isEmpty())
         return Collections.unmodifiableCollection(indexesByProperties.values());
       final Collection<TypeIndex> own = ownIndexesWithColumnar;
       return own != null ? own : combinedOwnIndexes();
@@ -2820,26 +2873,31 @@ public class LocalDocumentType implements DocumentType {
 
     final Set<TypeIndex> set = new HashSet<>(indexesByProperties.values());
     set.addAll(columnarIndexesByProperties.values());
+    set.addAll(fullTextIndexesByProperties.values());
 
     final LocalDocumentType[] lineage = getLineage();
     for (int i = 1; i < lineage.length; i++) {
       set.addAll(lineage[i].indexesByProperties.values());
       set.addAll(lineage[i].columnarIndexesByProperties.values());
+      set.addAll(lineage[i].fullTextIndexesByProperties.values());
     }
 
     return Collections.unmodifiableSet(set);
   }
 
   private Collection<TypeIndex> combinedOwnIndexes() {
-    final List<TypeIndex> own = new ArrayList<>(indexesByProperties.size() + columnarIndexesByProperties.size());
+    final List<TypeIndex> own = new ArrayList<>(
+        indexesByProperties.size() + columnarIndexesByProperties.size() + fullTextIndexesByProperties.size());
     own.addAll(indexesByProperties.values());
     own.addAll(columnarIndexesByProperties.values());
+    own.addAll(fullTextIndexesByProperties.values());
     return Collections.unmodifiableList(own);
   }
 
-  /** After a change of {@link #indexesByProperties} or {@link #columnarIndexesByProperties}; serialized, so the last change wins. */
+  /** After a change of any of the per-properties maps; serialized, so the last change wins. */
   private synchronized void refreshOwnIndexes() {
-    ownIndexesWithColumnar = columnarIndexesByProperties.isEmpty() ? null : combinedOwnIndexes();
+    ownIndexesWithColumnar =
+        columnarIndexesByProperties.isEmpty() && fullTextIndexesByProperties.isEmpty() ? null : combinedOwnIndexes();
   }
 
   @Override
@@ -2910,6 +2968,7 @@ public class LocalDocumentType implements DocumentType {
     collectIndexesByProperties(indexesByProperties, properties, result);
     // the COLUMNAR ones too: DROP PROPERTY and the other guards that ask this must see every index on the property
     collectIndexesByProperties(columnarIndexesByProperties, properties, result);
+    collectIndexesByProperties(fullTextIndexesByProperties, properties, result);
     return result;
   }
 
@@ -2926,24 +2985,42 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * The index of {@code family} on exactly {@code properties} declared by this type: the COLUMNAR slot for COLUMNAR, the key
-   * index slot for any other type (null family included).
+   * The index of {@code family} on exactly {@code properties} declared by this type: the COLUMNAR one for COLUMNAR, the
+   * FULL_TEXT one for FULL_TEXT, the key index for any other type. A null family is any index, as
+   * {@link #getIndexByProperties(List)}.
    */
   public TypeIndex getIndexByProperties(final List<String> properties, final Schema.INDEX_TYPE family) {
-    return indexMapOf(family).get(properties);
+    if (family == null)
+      return getIndexByProperties(properties);
+    if (family == Schema.INDEX_TYPE.COLUMNAR)
+      return columnarIndexesByProperties.get(properties);
+    return ownIndexOfFamily(properties, family);
   }
 
   /** As {@link #getIndexByProperties(List, Schema.INDEX_TYPE)}, walking up the super types. */
   public TypeIndex getPolymorphicIndexByProperties(final List<String> properties, final Schema.INDEX_TYPE family) {
-    if (family != Schema.INDEX_TYPE.COLUMNAR)
+    if (family == null)
       return getPolymorphicIndexByProperties(properties);
-    TypeIndex idx = columnarIndexesByProperties.get(properties);
+    TypeIndex idx = getIndexByProperties(properties, family);
     if (idx == null && !superTypes.isEmpty()) {
       final LocalDocumentType[] lineage = getLineage();
       for (int i = 1; i < lineage.length && idx == null; i++)
-        idx = lineage[i].columnarIndexesByProperties.get(properties);
+        idx = lineage[i].getIndexByProperties(properties, family);
     }
     return idx;
+  }
+
+  /**
+   * The key index or the FULL_TEXT index of this type on {@code properties}. A FULL_TEXT index is in the key map when it was there
+   * first, in its own map when a key index was (issue #13472), so both are asked, and the answer is the one of the family asked for.
+   */
+  private TypeIndex ownIndexOfFamily(final List<String> properties, final Schema.INDEX_TYPE family) {
+    final boolean fullText = family == Schema.INDEX_TYPE.FULL_TEXT;
+    final TypeIndex inKeyMap = indexesByProperties.get(properties);
+    if (inKeyMap != null && (inKeyMap.getType() == Schema.INDEX_TYPE.FULL_TEXT) == fullText)
+      return inKeyMap;
+    final TypeIndex inFullTextMap = fullTextIndexesByProperties.get(properties);
+    return inFullTextMap != null && fullText ? inFullTextMap : null;
   }
 
   @Override
@@ -2963,8 +3040,25 @@ public class LocalDocumentType implements DocumentType {
     return index;
   }
 
-  private Map<List<String>, TypeIndex> indexMapOf(final Schema.INDEX_TYPE family) {
-    return family == Schema.INDEX_TYPE.COLUMNAR ? columnarIndexesByProperties : indexesByProperties;
+  /**
+   * The map an index of {@code family} on {@code properties} is registered in: the COLUMNAR map for COLUMNAR, the key map for any
+   * other, unless it already holds an index of the other family of the two (a key index and a FULL_TEXT one, issue #13472): then a
+   * FULL_TEXT index goes in its own map, and a key index takes the key map back, moving the FULL_TEXT index there to its own map.
+   */
+  private Map<List<String>, TypeIndex> indexMapOf(final Schema.INDEX_TYPE family, final List<String> properties) {
+    if (family == Schema.INDEX_TYPE.COLUMNAR)
+      return columnarIndexesByProperties;
+    final TypeIndex inKeyMap = indexesByProperties.get(properties);
+    if (inKeyMap == null || inKeyMap.isDropped() || (inKeyMap.getType() == Schema.INDEX_TYPE.FULL_TEXT) == (family
+        == Schema.INDEX_TYPE.FULL_TEXT))
+      return indexesByProperties;
+    if (family == Schema.INDEX_TYPE.FULL_TEXT)
+      return fullTextIndexesByProperties;
+    // a key index next to a FULL_TEXT index that came first: the key index is the one every reader of the key map expects
+    indexesByProperties.remove(properties, inKeyMap);
+    fullTextIndexesByProperties.put(properties, inKeyMap);
+    refreshOwnIndexes();
+    return indexesByProperties;
   }
 
   /**
@@ -2974,6 +3068,24 @@ public class LocalDocumentType implements DocumentType {
   public static String defaultIndexName(final String typeName, final List<String> propertyNames, final Schema.INDEX_TYPE family) {
     final String base = typeName + propertyNames.toString().replace(" ", "");
     return family == Schema.INDEX_TYPE.COLUMNAR ? base + COLUMNAR_NAME_SUFFIX : base;
+  }
+
+  /**
+   * The name an unnamed index of {@code family} gets in {@code schema}: {@link #defaultIndexName(String, List, Schema.INDEX_TYPE)},
+   * unless the index of the other family on the same properties already has it, a key index next to a FULL_TEXT one or a FULL_TEXT
+   * index next to a key one (issue #13472). The latecomer is then {@code Type[p]_fulltext} or {@code Type[p]_<type>}, created as a
+   * manual name so it is the one it has after a reopen too. An index of the same family under the derived name keeps it: the
+   * request is decided over that index.
+   */
+  public static String defaultIndexName(final Schema schema, final String typeName, final List<String> propertyNames,
+      final Schema.INDEX_TYPE family) {
+    final String derived = defaultIndexName(typeName, propertyNames, family);
+    if (family == Schema.INDEX_TYPE.COLUMNAR || !schema.existsIndex(derived))
+      return derived;
+    final Schema.INDEX_TYPE takenBy = schema.getIndexByName(derived).getType();
+    if (takenBy == Schema.INDEX_TYPE.COLUMNAR || (takenBy == Schema.INDEX_TYPE.FULL_TEXT) == (family == Schema.INDEX_TYPE.FULL_TEXT))
+      return derived;
+    return derived + "_" + (family == Schema.INDEX_TYPE.FULL_TEXT ? "fulltext" : family.name().toLowerCase(Locale.ROOT));
   }
 
   /**
@@ -3122,7 +3234,8 @@ public class LocalDocumentType implements DocumentType {
     }
 
     if (indexesByProperties.size() != that.indexesByProperties.size()
-        || !columnarIndexesByProperties.keySet().equals(that.columnarIndexesByProperties.keySet()))
+        || !columnarIndexesByProperties.keySet().equals(that.columnarIndexesByProperties.keySet())
+        || !fullTextIndexesByProperties.keySet().equals(that.fullTextIndexesByProperties.keySet()))
       return false;
 
     for (final Map.Entry<List<String>, TypeIndex> entry1 : indexesByProperties.entrySet()) {
@@ -3172,7 +3285,9 @@ public class LocalDocumentType implements DocumentType {
   }
 
   private static ConstructionKey constructionKey(final List<String> propertyNames, final Schema.INDEX_TYPE family) {
-    return new ConstructionKey(propertyNames, family == Schema.INDEX_TYPE.COLUMNAR);
+    // COLUMNAR, FULL_TEXT or the key index: three indexes that can be built on the same properties at once
+    return new ConstructionKey(propertyNames,
+        family == Schema.INDEX_TYPE.COLUMNAR || family == Schema.INDEX_TYPE.FULL_TEXT ? family : Schema.INDEX_TYPE.LSM_TREE);
   }
 
   /** Leaves the uniqueness check of the index on {@code propertyNames} to the build populating it, see {@link #indexesWithDeferredUniqueCheck}. */
@@ -3231,7 +3346,7 @@ public class LocalDocumentType implements DocumentType {
   TypeIndex typeIndexFor(final IndexInternal index, final String[] propertyNames) {
     final List<String> propertyList = Arrays.asList(propertyNames);
     // Routed by the type of the BUCKET index: the TypeIndex has none until its first sub-index is added
-    final Map<List<String>, TypeIndex> indexes = indexMapOf(index.getType());
+    final Map<List<String>, TypeIndex> indexes = indexMapOf(index.getType(), propertyList);
     TypeIndex propIndex = indexes.get(propertyList);
     // A wrapper found here can be "invalidated" if a prior {@link TypeIndex#drop()} (e.g.
     // existingTypeIndex.drop() in {@link TypeIndexBuilder#create()}) ran on it but the schema's
@@ -3279,11 +3394,31 @@ public class LocalDocumentType implements DocumentType {
 
   private void removeOwnTypeIndexInternal(final TypeIndex index) {
     // by identity: TypeIndex.equals() reads the sub-indexes, which a dropped index no longer answers for
-    if (removeByIdentity(indexesByProperties, index) || removeByIdentity(columnarIndexesByProperties, index))
+    final List<String> keyOfRemoved = removeByIdentityFromKeyMap(index);
+    if (keyOfRemoved != null) {
+      // the FULL_TEXT index that sat next to the dropped key index takes the key map back, where it is found when it is alone
+      final TypeIndex fullText = fullTextIndexesByProperties.remove(keyOfRemoved);
+      if (fullText != null)
+        indexesByProperties.putIfAbsent(keyOfRemoved, fullText);
+      refreshOwnIndexes();
+    } else if (removeByIdentity(columnarIndexesByProperties, index) || removeByIdentity(fullTextIndexesByProperties, index))
       refreshOwnIndexes();
 
     for (final IndexInternal idx : index.getIndexesOnBuckets())
       removeBucketIndexInternal(idx);
+  }
+
+  /** As {@link #removeByIdentity} on the key map, answering the properties the index was registered under, or null. */
+  private List<String> removeByIdentityFromKeyMap(final TypeIndex index) {
+    // the key of the entry, not index.getPropertyNames(): a dropped index no longer answers for its sub-indexes
+    for (final Iterator<Map.Entry<List<String>, TypeIndex>> it = indexesByProperties.entrySet().iterator(); it.hasNext(); ) {
+      final Map.Entry<List<String>, TypeIndex> entry = it.next();
+      if (entry.getValue() == index) {
+        it.remove();
+        return entry.getKey();
+      }
+    }
+    return null;
   }
 
   private static boolean removeByIdentity(final Map<List<String>, TypeIndex> indexes, final TypeIndex index) {
@@ -3569,16 +3704,28 @@ public class LocalDocumentType implements DocumentType {
       if (extBucket == null || extBucket.count() == 0L)
         toDrop.add(entry.getKey());
     }
-    for (final Integer primaryBucketId : toDrop) {
-      final Integer extBucketId = externalBucketIdByPrimaryBucketId.remove(primaryBucketId);
-      if (extBucketId == null)
-        continue;
-      schema.bucketMembershipChanged();
-      final LocalBucket extBucket = schema.getBucketById(extBucketId, false);
-      if (extBucket != null)
-        schema.dropBucket(extBucket.getName());
+    if (toDrop.isEmpty()) {
+      schema.saveConfiguration();
+      return;
     }
-    schema.saveConfiguration();
+    // ONE FRAME FOR THE UNPAIRING AND THE DROPS: the unpairing changes which buckets this type involves, and outside a frame
+    // it ran without the database write lock, while the frame of another thread could be rebuilding the bucket maps from the
+    // types. That rebuild read the pair, this thread removed it and marked the maps stale, and the rebuild published the pair
+    // and reset the mark: the dropped-to-be bucket went on answering to this type, and the next refresh of the other frame
+    // found maps that differ from the types (issue #13736). Inside the frame this thread is the one that publishes the maps
+    // (issue #13696), and the frame saves the schema once when it ends
+    recordFileChanges(() -> {
+      for (final Integer primaryBucketId : toDrop) {
+        final Integer extBucketId = externalBucketIdByPrimaryBucketId.remove(primaryBucketId);
+        if (extBucketId == null)
+          continue;
+        schema.bucketMembershipChanged();
+        final LocalBucket extBucket = schema.getBucketById(extBucketId, false);
+        if (extBucket != null)
+          schema.dropBucket(extBucket.getName());
+      }
+      return null;
+    });
   }
 
   /**
@@ -3660,14 +3807,18 @@ public class LocalDocumentType implements DocumentType {
     // bucket detached with the sub-indexes before it gone and the ones after it pointing at a bucket the type no longer has.
     // Their files are probed, and their locks taken once, before anything changes; the drops below re-acquire what is held
     final List<Integer> subIndexFiles = new ArrayList<>();
+    final List<IndexInternal> subIndexes = new ArrayList<>();
     for (final TypeIndex idx : getAllIndexes(true))
       for (final IndexInternal subIndex : idx.getIndexesOnBuckets())
-        if (subIndex.getAssociatedBucketId() == bucket.getFileId())
+        if (subIndex.getAssociatedBucketId() == bucket.getFileId()) {
           subIndexFiles.addAll(subIndex.getFileIds());
-    schema.executeDroppingFiles("remove the bucket '" + bucket.getName() + "' from the type '" + name + "'", subIndexFiles, () -> {
-      detachBucketAndDropItsSubIndexes(bucket);
-      return null;
-    });
+          subIndexes.add(subIndex);
+        }
+    schema.executeDroppingFiles("remove the bucket '" + bucket.getName() + "' from the type '" + name + "'", subIndexFiles, subIndexFiles,
+        subIndexes, () -> {
+          detachBucketAndDropItsSubIndexes(bucket);
+          return null;
+        });
   }
 
   private void detachBucketAndDropItsSubIndexes(final Bucket bucket) {

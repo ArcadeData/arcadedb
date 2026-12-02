@@ -24,6 +24,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.geometric.PGpoint;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -31,6 +32,8 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
@@ -136,6 +139,50 @@ class PostgresErrorReportingIT extends PostgresWireProtocolTestBase {
         }
       });
     }
+  }
+
+  // Regression: #12312
+  /**
+   * A parameter pgjdbc binds under an OID the wire does not decode - a {@code PGpoint} is bound as {@code point}, OID 600 - is a
+   * type this server does not implement, answered {@code 0A000} feature_not_supported as PostgreSQL answers what it does not
+   * implement. It was {@code XX000} internal_error, which tells the client the server broke.
+   */
+  @Test
+  @DisplayName("[#12312] a parameter of a type the wire does not decode is refused with 0A000 through pgjdbc")
+  void anUnsupportedParameterTypeIsFeatureNotSupportedThroughPgjdbc() throws Exception {
+    try (final Connection conn = connect("extended");
+        final PreparedStatement ps = conn.prepareStatement("SELECT ? AS p")) {
+      ps.setObject(1, new PGpoint(1, 2));
+      final SQLException refused = catchThrowableOfType(SQLException.class, ps::executeQuery);
+      assertThat((Throwable) refused).as("the query must be refused").isNotNull();
+      assertThat(refused.getSQLState()).as(refused.getMessage()).isEqualTo("0A000");
+      assertThat(refused.getMessage()).contains("600");
+
+      // the connection is still usable: the refusal is an ordinary ErrorResponse, not a broken channel
+      try (final Statement st = conn.createStatement(); final ResultSet rs = st.executeQuery("SELECT 1 AS one")) {
+        assertThat(rs.next()).isTrue();
+      }
+    }
+  }
+
+  // Regression: #12312
+  /**
+   * The same refusal on the raw wire, for both an OID decoded in neither format ({@code money}, 790) and in production mode: the
+   * text is the protocol layer's own, naming only the OID the client sent, so it is not concealed - the client can act on it.
+   */
+  @Test
+  @DisplayName("[#12312] an unsupported parameter OID keeps 0A000 and its explanation in production mode")
+  void anUnsupportedParameterTypeKeepsItsExplanationInProductionMode() throws Exception {
+    final Map<Character, String> error = withMode("production", (out, in) -> {
+      sendParseWithTypes(out, "", "SELECT ? AS m", 790);
+      sendBind(out, "", "", "12.34");
+      sendExecute(out, "");
+      sendSync(out);
+      return failureOf(readUntilReadyForQuery(in));
+    });
+
+    assertThat(error.get('C')).isEqualTo("0A000");
+    assertThat(error.get('M')).contains("790").isNotEqualTo(ArcadeDBServer.CONCEALED_ERROR_MESSAGE);
   }
 
   private Connection connect(final String queryMode) throws Exception {

@@ -68,6 +68,7 @@ import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.Pair;
 
@@ -111,6 +112,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   protected       BooleanExpression                              condition;
   private       BinaryCondition additionalRangeCondition;
   private final boolean         orderAsc;
+  /**
+   * True for an {@code INDEX:} target: the rows of this step are the entries themselves and no step loads the records they
+   * name, so the read grant is asked on every bucket the index holds entries of.
+   */
+  private final boolean         entriesAreRows;
   private       long            count       = 0;
   private         boolean                                        inited      = false;
   /**
@@ -149,12 +155,24 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   public FetchFromIndexStep(final RangeIndex index, final BooleanExpression condition,
       final BinaryCondition additionalRangeCondition, final boolean orderAsc,
       final CommandContext context) {
+    this(index, condition, additionalRangeCondition, orderAsc, false, context);
+  }
+
+  private FetchFromIndexStep(final RangeIndex index, final BooleanExpression condition,
+      final BinaryCondition additionalRangeCondition, final boolean orderAsc, final boolean entriesAreRows,
+      final CommandContext context) {
     super(context);
     this.index = index;
     this.indexName = index.getName();
     this.condition = condition;
     this.additionalRangeCondition = additionalRangeCondition;
     this.orderAsc = orderAsc;
+    this.entriesAreRows = entriesAreRows;
+  }
+
+  /** The step of an {@code INDEX:} target, whose rows are the entries of the index themselves. */
+  static FetchFromIndexStep ofEntries(final RangeIndex index, final BooleanExpression condition, final CommandContext context) {
+    return new FetchFromIndexStep(index, condition, null, true, true, context);
   }
 
   @Override
@@ -164,7 +182,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     pullPrevious(context, nRecords);
 
     try {
-      init(context.getDatabase());
+      if (!inited)
+        init(context.getDatabase());
+      else if (index != null)
+        // A cursor kept open between two pulls asks for the grant again: init() asked it when the cursor was opened
+        checkReadAccess((DatabaseInternal) context.getDatabase());
     } catch (final IllegalArgumentException e) {
       throw staleIndexOr(e);
     }
@@ -610,7 +632,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     }
     // This cursor answers straight from the index, without loading each record through its bucket, so apply the
     // same per-type read check a normal record load would go through.
-    SecurityHelper.checkAccessOnIndex((DatabaseInternal) db, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    checkReadAccess((DatabaseInternal) db);
     indexUnique = index.isUnique();
     try {
       if (condition == null) {
@@ -634,6 +656,13 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         cost += System.nanoTime() - begin;
       }
     }
+  }
+
+  private void checkReadAccess(final DatabaseInternal database) {
+    if (entriesAreRows)
+      SecurityHelper.checkAccessOnIndexEntries(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    else
+      SecurityHelper.checkAccessOnIndex(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
 
   private void processInCondition() {
@@ -909,6 +938,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       // A bound no integral key equals (12.5, 1e19) is moved onto the key that bounds the same keys, or matches none (#9021).
       // First: the conversion check below refuses a bound past the range of the key type, which this maps into it
       final Object[][] seek = { convertedFrom, convertedTo, { fromKeyIncluded, toKeyIncluded } };
+      // A numeric string bound of a DATETIME key is the epoch count the scan's comparison reads it as (#12936), not a bound no key
+      // can be compared with. Checked again on every entry, as the scan would: the key holds a coarser precision than the bound can
+      if (mapNumericStringDateTimeBounds(seek, rangeKeySize))
+        verifyKeys = true;
+
       if (!mapInexactIntegralBounds(seek, rangeKeySize))
         continue;
 
@@ -1263,6 +1297,47 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         && IntegralKeyBound.isEmptyRange(seek[0][rangeSlot], seek[1][rangeSlot]))
       return false;
     return true;
+  }
+
+  /**
+   * Converts, in the copies {@code seek} holds, a numeric string bound of the range slot of a DATETIME key into the date-time
+   * {@link DateUtils#numericStringAsDateTime} reads it as, the reading of the scan's {@code <}, {@code <=}, {@code >},
+   * {@code >=} and {@code BETWEEN}. The index has no key for the string itself and answered nothing (issue #12936). Only a range
+   * slot: an equality compares such a string with no date-time on either path.
+   * <p>
+   * Only a key of a DATETIME type: a DATE key converts the string to a day, as the scan's comparison does, and the scan compares
+   * no numeric string with a ZONED_DATETIME (nor with a DATETIME held as a {@code ZonedDateTime}), so there the index declines as
+   * the scan does, rather than reading every key of the range only to drop it.
+   *
+   * @return true when a bound was converted
+   */
+  private boolean mapNumericStringDateTimeBounds(final Object[][] seek, final int rangeKeySize) {
+    if (!isRangeCondition() || !(index instanceof IndexInternal internalIndex))
+      return false;
+    final byte[] keyTypes = internalIndex.getBinaryKeyTypes();
+    final int rangeSlot = rangeKeySize - 1;
+    if (keyTypes == null || rangeSlot < 0 || rangeSlot >= keyTypes.length)
+      return false;
+    final byte keyType = keyTypes[rangeSlot];
+    if (keyType != BinaryTypes.TYPE_DATETIME && keyType != BinaryTypes.TYPE_DATETIME_SECOND
+        && keyType != BinaryTypes.TYPE_DATETIME_MICROS && keyType != BinaryTypes.TYPE_DATETIME_NANOS)
+      return false;
+    boolean mapped = false;
+    for (int side = 0; side < 2; side++) {
+      final Object[] key = seek[side];
+      if (key == null || key.length <= rangeSlot)
+        continue;
+      final Object dateTime = DateUtils.numericStringAsDateTime(context.getDatabase(), key[rangeSlot],
+          BinaryTypes.getClassFromType(keyType));
+      if (dateTime == null)
+        continue;
+      // a copy: the array can be the one the other side, or another seek, holds
+      final Object[] mappedKey = key.clone();
+      mappedKey[rangeSlot] = dateTime;
+      seek[side] = mappedKey;
+      mapped = true;
+    }
+    return mapped;
   }
 
   /** {@link #mapInexactIntegralBound} outcomes. */
@@ -1893,6 +1968,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         throw new StaleIndexException("Index '" + indexName + "' was dropped while it was being read", e);
       }
     return new FetchFromIndexStep(current, this.condition == null ? null : this.condition.copy(),
-        this.additionalRangeCondition == null ? null : this.additionalRangeCondition.copy(), this.orderAsc, context);
+        this.additionalRangeCondition == null ? null : this.additionalRangeCondition.copy(), this.orderAsc, this.entriesAreRows,
+        context);
   }
 }
