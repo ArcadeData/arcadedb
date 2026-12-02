@@ -551,10 +551,11 @@ class SqlExistingRecordsDdlTest {
     }
 
     @Test
-    void createPropertyOverBooleanAcceptsBooleanLikeValues() {
+    void createPropertyOverBooleanAcceptsBooleanValues() {
       database.command("sql", "CREATE DOCUMENT TYPE T");
       insert("T", "v = true");
-      insert("T", "v = 1");
+      insert("T", "v = false");
+      // a stored 1 is refused: an index keys it as true while a scan finds it for no boolean (#14795)
       database.command("sql", "CREATE PROPERTY T.v BOOLEAN");
       assertThat(hasProperty("T", "v")).isTrue();
     }
