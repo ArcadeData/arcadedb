@@ -1212,4 +1212,91 @@ class JsonTemporalSerializationTest {
       assertThat(read).hasSize(3).allMatch(DAY::equals);
     }
   }
+
+  /**
+   * Regression for #14883: with a custom {@code arcadedb.dateTimeFormat} a DATETIME column was rendered as the pattern with
+   * {@code .SSS} appended at its very end, whatever it ended with: {@code "0753-04-21 00:00:00 BC.000"} for the era pattern of the
+   * docs, {@code "...000Z.000"} for an ISO pattern with a literal zone, text no pattern reads back. The same value in a list had no
+   * suffix. The fraction now goes where the pattern can take it, and a whole second renders exactly in the pattern.
+   */
+  @Nested
+  class CustomDateTimeFormatFraction extends TestHelper {
+    private static final LocalDateTime ROME = LocalDateTime.of(-752, 4, 21, 0, 0);
+
+    @Test
+    void anEraPatternRendersAsWrittenAndReadsBack() {
+      database.getSchema().setDateTimeFormat("yyyy-MM-dd HH:mm:ss GG");
+      final JSONObject json = render(Type.DATETIME, ROME);
+      assertThat(json.getString("date")).isEqualTo("0753-04-21 00:00:00 BC");
+      assertThat(json.getJSONArray("inList").getString(0)).isEqualTo("0753-04-21 00:00:00 BC");
+
+      database.transaction(() -> database.command("sql", "INSERT INTO V1 SET city = 'copy', date = ?", json.getString("date")));
+      try (final ResultSet rs = database.query("sql", "SELECT date FROM V1 WHERE city = 'copy'")) {
+        assertThat(rs.next().<Object>getProperty("date")).isEqualTo(ROME);
+      }
+    }
+
+    @Test
+    void aFractionGoesAfterTheSecondsNotAfterTheEra() {
+      database.getSchema().setDateTimeFormat("yyyy-MM-dd HH:mm:ss GG");
+      final JSONObject json = render(Type.DATETIME, ROME.withNano(123_000_000));
+      assertThat(json.getString("date")).isEqualTo("0753-04-21 00:00:00.123 BC");
+      assertThat(json.getJSONArray("inList").getString(0)).isEqualTo("0753-04-21 00:00:00.123 BC");
+    }
+
+    @Test
+    void aPatternWithAFractionBeforeALiteralIsKeptAndReadsBack() {
+      database.getSchema().setDateTimeFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'");
+      final JSONObject json = render(Type.DATETIME, ROME);
+      assertThat(json.getString("date")).isEqualTo("-0752-04-21T00:00:00.000Z");
+
+      database.transaction(() -> database.command("sql", "INSERT INTO V1 SET city = 'copy', date = ?", json.getString("date")));
+      try (final ResultSet rs = database.query("sql", "SELECT date FROM V1 WHERE city = 'copy'")) {
+        assertThat(rs.next().<Object>getProperty("date")).isEqualTo(ROME);
+      }
+    }
+
+    @Test
+    void aFractionBeforeALiteralIsWidenedInPlace() {
+      database.getSchema().setDateTimeFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'");
+      final JSONObject json = render(Type.DATETIME_MICROS, LocalDateTime.of(2020, 1, 2, 10, 30, 0, 123_456_000));
+      assertThat(json.getString("date")).isEqualTo("2020-01-02T10:30:00.123456Z");
+    }
+
+    @Test
+    void aPatternWithoutSecondsIsLeftAlone() {
+      database.getSchema().setDateTimeFormat("dd/MM/yyyy HH:mm");
+      final JSONObject json = render(Type.DATETIME, ROME);
+      assertThat(json.getString("date")).isEqualTo("21/04/-0752 00:00");
+      assertThat(json.getJSONArray("inList").getString(0)).isEqualTo("21/04/-0752 00:00");
+    }
+
+    @Test
+    void theDefaultPatternStillShowsTheColumnPrecision() {
+      final JSONObject json = render(Type.DATETIME, LocalDateTime.of(2020, 1, 2, 10, 30));
+      assertThat(json.getString("date")).isEqualTo("2020-01-02 10:30:00.000");
+    }
+
+    @Test
+    void alterDatabaseReportsTheFormatItReplaces() {
+      database.command("sql", "ALTER DATABASE `arcadedb.dateFormat` 'dd/MM/yyyy'").close();
+      try (final ResultSet rs = database.command("sql", "ALTER DATABASE `arcadedb.dateFormat` 'yyyy/MM/dd'")) {
+        assertThat(rs.next().<Object>getProperty("oldValue")).isEqualTo("dd/MM/yyyy");
+      }
+      database.command("sql", "ALTER DATABASE `arcadedb.dateTimeFormat` 'dd/MM/yyyy HH:mm:ss'").close();
+      try (final ResultSet rs = database.command("sql", "ALTER DATABASE `arcadedb.dateTimeFormat` 'yyyy/MM/dd HH:mm:ss'")) {
+        assertThat(rs.next().<Object>getProperty("oldValue")).isEqualTo("dd/MM/yyyy HH:mm:ss");
+      }
+    }
+
+    private JSONObject render(final Type type, final LocalDateTime value) {
+      database.transaction(() -> {
+        database.getSchema().createDocumentType("V1").createProperty("date", type);
+        database.newDocument("V1").set("city", "Rome").set("date", value).save();
+      });
+      try (final ResultSet rs = database.query("sql", "SELECT date, [date] AS inList FROM V1 WHERE city = 'Rome'")) {
+        return new JsonSerializer(database).serializeResult(database, rs.next());
+      }
+    }
+  }
 }

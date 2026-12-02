@@ -55,6 +55,7 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.OffsetTime;
 import java.time.ZonedDateTime;
+import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.Temporal;
 import java.util.ArrayList;
@@ -1203,7 +1204,8 @@ public class JsonSerializer {
       final ChronoUnit precision = propertyType != null
           ? DateUtils.getPrecisionFromType(propertyType)
           : DateUtils.getPrecision((int) (Math.floorMod(date.getTime(), 1000L) * 1_000_000L));
-      return DateUtils.format(date, expandFormatToPrecision(baseDateTimeFormat, precision), "UTC");
+      return DateUtils.format(date, expandFormatToPrecision(baseDateTimeFormat, precision, Math.floorMod(date.getTime(), 1000L) != 0),
+          "UTC");
     }
     if (!(value instanceof Temporal))
       return value;
@@ -1218,7 +1220,9 @@ public class JsonSerializer {
         return value;
       }
     }
-    final String format = expandFormatToPrecision(baseDateTimeFormat, precision);
+    final boolean hasFraction = value instanceof Temporal temporal && temporal.isSupported(ChronoField.NANO_OF_SECOND)
+        && temporal.get(ChronoField.NANO_OF_SECOND) != 0;
+    final String format = expandFormatToPrecision(baseDateTimeFormat, precision, hasFraction);
     if (format.equals(baseDateTimeFormat) && precision == ChronoUnit.SECONDS)
       // No expansion needed and no fractional digits to render: let JSONObject's existing
       // temporal path apply the schema-wide format. Avoids unnecessary string allocation.
@@ -1227,16 +1231,22 @@ public class JsonSerializer {
   }
 
   /**
-   * Returns a format string with at least the number of fractional second digits required by
-   * {@code precision}. Existing trailing {@code S} digits in {@code baseFormat} are honored;
-   * missing digits are appended (with a {@code .} separator inserted when no fractional segment
-   * existed yet). Issue #4149.
+   * Returns a format string with at least the number of fractional second digits required by {@code precision}. Issue #4149.
+   * <p>
+   * The digits go where the pattern can take them (issue #14883): an existing fraction field ({@code S}, outside quotes) is widened
+   * in place, wherever it is; otherwise a {@code .SSS...} fraction follows the seconds field. Appended blindly at the end of the
+   * pattern it came after an era or a quoted literal ({@code "... BC.000"}, {@code "...000Z.000"}), text no pattern reads back.
+   * <ul>
+   *   <li>seconds at the end of the pattern (the default {@code yyyy-MM-dd HH:mm:ss}, the ISO shape): the fraction is appended for
+   *   the column's precision, trailing zeros included, as before;</li>
+   *   <li>seconds followed by more fields or literals: the fraction is inserted only when the value has one
+   *   ({@code valueHasFraction}), so a whole second renders exactly in the pattern the user chose and reads back;</li>
+   *   <li>no seconds field: the pattern is the user's and is left alone.</li>
+   * </ul>
    */
-  private static String expandFormatToPrecision(final String baseFormat, final ChronoUnit precision) {
+  private static String expandFormatToPrecision(final String baseFormat, final ChronoUnit precision, final boolean valueHasFraction) {
     final int needed;
-    if (precision == ChronoUnit.SECONDS)
-      needed = 0;
-    else if (precision == ChronoUnit.MILLIS)
+    if (precision == ChronoUnit.MILLIS)
       needed = 3;
     else if (precision == ChronoUnit.MICROS)
       needed = 6;
@@ -1247,22 +1257,36 @@ public class JsonSerializer {
     if (needed == 0)
       return baseFormat;
 
-    int existing = 0;
-    int i = baseFormat.length() - 1;
-    while (i >= 0 && baseFormat.charAt(i) == 'S') {
-      existing++;
-      i--;
+    // the end of the last fraction run and of the last seconds field outside quotes ('' toggles twice, so it needs no case)
+    int fractionEnd = -1;
+    int fractionLength = 0;
+    int secondsEnd = -1;
+    boolean quoted = false;
+    for (int i = 0; i < baseFormat.length(); i++) {
+      final char c = baseFormat.charAt(i);
+      if (c == '\'')
+        quoted = !quoted;
+      else if (!quoted && c == 'S') {
+        fractionLength = i == fractionEnd ? fractionLength + 1 : 1;
+        fractionEnd = i + 1;
+      } else if (!quoted && c == 's')
+        secondsEnd = i + 1;
     }
-    if (existing >= needed)
+
+    final int insertAt;
+    final String insert;
+    if (fractionEnd >= 0) {
+      if (fractionLength >= needed)
+        return baseFormat;
+      insertAt = fractionEnd;
+      insert = "S".repeat(needed - fractionLength);
+    } else if (secondsEnd == baseFormat.length() || (secondsEnd > 0 && valueHasFraction)) {
+      insertAt = secondsEnd;
+      insert = "." + "S".repeat(needed);
+    } else
       return baseFormat;
 
-    final StringBuilder b = new StringBuilder(baseFormat.length() + (needed - existing) + 1);
-    b.append(baseFormat);
-    if (existing == 0)
-      b.append('.');
-    for (int j = existing; j < needed; j++)
-      b.append('S');
-    return b.toString();
+    return baseFormat.substring(0, insertAt) + insert + baseFormat.substring(insertAt);
   }
 
 }
