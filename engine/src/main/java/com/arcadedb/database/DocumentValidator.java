@@ -28,6 +28,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.BinarySerializer;
 import com.arcadedb.utility.RegexOverAlphabet;
 import com.arcadedb.utility.TimeBoundRegex;
@@ -1177,6 +1178,11 @@ public class DocumentValidator {
 
     if (a instanceof EmbeddedDocument ad && b instanceof EmbeddedDocument bd)
       return Objects.equals(ad.getTypeName(), bd.getTypeName()) && sameReadonlyMap(ad.toMap(false), bd.toMap(false));
+
+    // the same number in another class (an Integer from SQL, a Long from Cypher) or a DECIMAL with another scale (1.5, 1.50) is no
+    // change (issue #14640). Two numbers of one other class keep equals(): -0.0 and 0.0 stay distinct
+    if (a instanceof Number an && b instanceof Number bn && (a.getClass() != b.getClass() || a instanceof BigDecimal))
+      return BinaryComparator.compareNumbers(an, bn) == 0;
 
     return a.equals(b);
   }
