@@ -20,6 +20,7 @@ package com.arcadedb.integration.importer;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.Document;
 import com.arcadedb.integration.TestHelper;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -115,7 +116,7 @@ class CsvDuplicateHeaderNameTest {
     assertThat(report).containsEntry("createdDocuments", 1L);
     final Database database = new DatabaseFactory(DATABASE).open();
     try {
-      final var document = database.iterateType("Doc", false).next().asDocument();
+      final Document document =database.iterateType("Doc", false).next().asDocument();
       assertThat(document.getLong("a")).isEqualTo(1L);
       assertThat(document.getLong("A")).isEqualTo(2L);
       assertThat(document.getLong("b")).isEqualTo(3L);
