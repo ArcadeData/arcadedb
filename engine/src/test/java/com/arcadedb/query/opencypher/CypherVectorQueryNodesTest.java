@@ -28,14 +28,20 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.utility.Pair;
 
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -410,6 +416,170 @@ class CypherVectorQueryNodesTest {
         }
       }
       return tenants;
+    }
+  }
+
+  /**
+   * Issue #11829: {@code db.index.vector.queryNodes} refused {@code efSearch} and {@code rerank}, the options
+   * {@code vector.neighbors} takes for the same index, so an openCypher caller could not ask for the search breadth a SQL
+   * caller can: its recall stayed at the default beam's. The fourth argument now takes both, and the procedure answers the
+   * same nodes {@code vector.neighbors} answers with the same options. The {@code rerank} side is covered with the PRODUCT
+   * and BINARY fixtures of {@code VectorRerankTest}.
+   */
+  @Nested
+  @Tag("vector")
+  class Issue11829VectorQueryNodesSearchOptions extends TestHelper {
+    private static final int DIMENSIONS = 32;
+    private static final int VECTORS    = 5000;
+    private static final int QUERIES    = 10;
+    private static final int K          = 50;
+    private static final int EF_SEARCH  = 400;
+
+    private static final String CYPHER         = "CALL db.index.vector.queryNodes('Doc[embedding]', $k, $q) YIELD node "
+        + "RETURN node.vid AS vid";
+    private static final String CYPHER_OPTIONS = "CALL db.index.vector.queryNodes('Doc[embedding]', $k, $q, $options) YIELD node "
+        + "RETURN node.vid AS vid";
+    private static final String SQL_OPTIONS    =
+        "SELECT vid FROM (SELECT expand(`vector.neighbors`('Doc[embedding]', :q, :k, :options)))";
+
+    private float[][] base;
+
+    /**
+     * A sparse graph (4 connections, a build beam of 20) over unclustered vectors: the default beam of k misses part of the
+     * exact top k, which a wider beam recovers, as on the 20,000 128-dimension vectors of the issue.
+     */
+    @Override
+    public void beginTest() {
+      final Random random = new Random(11829L);
+      base = randomVectors(random, VECTORS);
+      database.command("sql", "CREATE DOCUMENT TYPE Doc");
+      database.command("sql", "CREATE PROPERTY Doc.vid INTEGER");
+      database.command("sql", "CREATE PROPERTY Doc.embedding ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE INDEX ON Doc (embedding) LSM_VECTOR METADATA { dimensions: " + DIMENSIONS
+          + ", similarity: 'EUCLIDEAN', maxConnections: 4, beamWidth: 20, addHierarchy: false }");
+      database.transaction(() -> {
+        for (int i = 0; i < base.length; i++)
+          database.newDocument("Doc").set("vid", i, "embedding", base[i]).save();
+      });
+      indexOf().buildVectorGraphNow();
+    }
+
+    @Test
+    void efSearchAnswersWhatVectorNeighborsAnswersWithTheSameBeam() {
+      final LSMVectorIndex index = indexOf();
+      final float[][] queries = randomVectors(new Random(118290L), QUERIES);
+      for (final float[] query : queries) {
+        final Map<String, Object> options = Map.of("efSearch", EF_SEARCH);
+        final List<Integer> cypher = vids("opencypher", CYPHER_OPTIONS, query, options);
+        assertThat(cypher).as("queryNodes {efSearch: %d}", EF_SEARCH)
+            .containsExactlyElementsOf(vids("sql", SQL_OPTIONS, query, options));
+        // and both are the index's own search with that beam
+        final List<Integer> direct = new ArrayList<>();
+        for (final Pair<RID, Float> neighbor : index.findNeighborsFromVector(query, K, EF_SEARCH, null))
+          direct.add(database.lookupByRID(neighbor.getFirst(), true).asDocument().getInteger("vid"));
+        assertThat(cypher).containsExactlyElementsOf(direct);
+      }
+    }
+
+    @Test
+    void efSearchRaisesTheRecallOfTheProcedure() {
+      final float[][] queries = randomVectors(new Random(118291L), QUERIES);
+      double recallDefault = 0;
+      double recallWide = 0;
+      for (final float[] query : queries) {
+        final Set<Integer> truth = exactNearest(query);
+        recallDefault += recall(truth, vids("opencypher", CYPHER, query, null));
+        recallWide += recall(truth, vids("opencypher", CYPHER_OPTIONS, query, Map.of("efSearch", EF_SEARCH)));
+      }
+      recallDefault /= QUERIES;
+      recallWide /= QUERIES;
+      // The scenario must leave room for the beam to matter, or the comparison below proves nothing
+      assertThat(recallDefault).as("recall of queryNodes at the default beam").isLessThan(0.99);
+      assertThat(recallWide).as("recall of queryNodes {efSearch: %d}, against %.3f at the default beam", EF_SEARCH, recallDefault)
+          .isGreaterThan(recallDefault);
+    }
+
+    @Test
+    void efSearchCombinesWithThePreFilter() {
+      final float[] query = randomVectors(new Random(118292L), 1)[0];
+      final Map<String, Object> options = Map.of("efSearch", EF_SEARCH, "where", "vid < 2500");
+      final List<Integer> cypher = vids("opencypher", CYPHER_OPTIONS, query, options);
+      assertThat(cypher).hasSize(K).allMatch(vid -> vid < 2500);
+      assertThat(cypher).containsExactlyElementsOf(vids("sql", SQL_OPTIONS, query, options));
+    }
+
+    @Test
+    void aNonIntegerEfSearchIsRejectedByName() {
+      assertThatThrownBy(() -> vids("opencypher", CYPHER_OPTIONS, base[0], Map.of("efSearch", "wide")))
+          .isInstanceOf(CommandSQLParsingException.class)
+          .hasMessageContaining("Option 'efSearch'").hasMessageContaining("must be an integer");
+    }
+
+    @Test
+    void aNegativeRerankIsRejectedByName() {
+      assertThatThrownBy(() -> vids("opencypher", CYPHER_OPTIONS, base[0], Map.of("rerank", -1)))
+          .isInstanceOf(CommandSQLParsingException.class)
+          .hasMessageContaining("rerank must be >= 0, got -1");
+    }
+
+    @Test
+    void rerankOnAnUnquantizedIndexKeepsTheExactWalk() {
+      final float[] query = base[7];
+      assertThat(vids("opencypher", CYPHER_OPTIONS, query, Map.of("efSearch", EF_SEARCH, "rerank", 25)))
+          .containsExactlyElementsOf(vids("opencypher", CYPHER_OPTIONS, query, Map.of("efSearch", EF_SEARCH)));
+    }
+
+    private List<Integer> vids(final String language, final String query, final float[] vector, final Map<String, Object> options) {
+      final Map<String, Object> params = new LinkedHashMap<>();
+      params.put("q", vector);
+      params.put("k", K);
+      if (options != null)
+        params.put("options", options);
+      final List<Integer> vids = new ArrayList<>();
+      try (final ResultSet rs = database.query(language, query, params)) {
+        while (rs.hasNext())
+          vids.add(rs.next().<Integer>getProperty("vid"));
+      }
+      return vids;
+    }
+
+    private Set<Integer> exactNearest(final float[] query) {
+      final Integer[] order = new Integer[base.length];
+      final float[] distances = new float[base.length];
+      for (int i = 0; i < base.length; i++) {
+        order[i] = i;
+        float sum = 0;
+        for (int j = 0; j < DIMENSIONS; j++) {
+          final float d = base[i][j] - query[j];
+          sum += d * d;
+        }
+        distances[i] = sum;
+      }
+      Arrays.sort(order, (a, b) -> Float.compare(distances[a], distances[b]));
+      final Set<Integer> truth = new HashSet<>();
+      for (int i = 0; i < K; i++)
+        truth.add(order[i]);
+      return truth;
+    }
+
+    private static double recall(final Set<Integer> truth, final List<Integer> answer) {
+      int hits = 0;
+      for (final int vid : answer)
+        if (truth.contains(vid))
+          hits++;
+      return (double) hits / K;
+    }
+
+    private LSMVectorIndex indexOf() {
+      return (LSMVectorIndex) ((TypeIndex) database.getSchema().getIndexByName("Doc[embedding]")).getIndexesOnBuckets()[0];
+    }
+
+    private static float[][] randomVectors(final Random random, final int count) {
+      final float[][] vectors = new float[count][DIMENSIONS];
+      for (int i = 0; i < count; i++)
+        for (int j = 0; j < DIMENSIONS; j++)
+          vectors[i][j] = (float) random.nextGaussian();
+      return vectors;
     }
   }
 }

@@ -21,9 +21,11 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.CorrelatedSubQueryCache;
+import com.arcadedb.query.sql.executor.FilterVerdictCache;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -41,6 +43,8 @@ public class Modifier extends SimpleNode {
   public SuffixIdentifier          suffix;
   public NestedProjection          nestedProjection;
   public Modifier                  next;
+  // DERIVED FROM condition ON FIRST USE; TRANSIENT SO THE AST INSPECTOR DOES NOT WALK IT AND copy() DOES NOT CARRY IT
+  private transient volatile Boolean conditionCacheable;
 
   public Modifier() {
   }
@@ -139,11 +143,12 @@ public class Modifier extends SimpleNode {
     if (iResult == null)
       return null;
 
+    final FilterVerdictCache verdicts = isConditionCacheable() ? FilterVerdictCache.of(context) : null;
     final List<Object> result = new ArrayList<Object>();
     if (iResult.getClass().isArray()) {
       for (int i = 0; i < Array.getLength(iResult); i++) {
         final Object item = Array.get(iResult, i);
-        if (Boolean.TRUE.equals(condition.evaluate(item, context)))
+        if (matchesCondition(item, verdicts, context))
           result.add(item);
       }
       return result;
@@ -157,11 +162,40 @@ public class Modifier extends SimpleNode {
     if (iResult instanceof Iterator iterator) {
       while (iterator.hasNext()) {
         final Object item = iterator.next();
-        if (Boolean.TRUE.equals(condition.evaluate(item, context)))
+        if (matchesCondition(item, verdicts, context))
           result.add(item);
       }
     }
     return result;
+  }
+
+  /**
+   * The condition's verdict on {@code item}, remembered per record for the rest of the execution when the condition reads
+   * nothing but the record and the statement's parameters: many rows reaching the same few records through a traversal
+   * then pay for the condition once per record (issue #12344).
+   */
+  private boolean matchesCondition(final Object item, final FilterVerdictCache verdicts, final CommandContext context) {
+    final RID rid = verdicts != null ? FilterVerdictCache.keyOf(item) : null;
+    if (rid == null)
+      return Boolean.TRUE.equals(condition.evaluate(item, context));
+
+    final Boolean cached = verdicts.lookup(condition, rid);
+    if (cached != null)
+      return cached;
+
+    final boolean verdict = Boolean.TRUE.equals(condition.evaluate(item, context));
+    verdicts.store(condition, rid, verdict);
+    return verdict;
+  }
+
+  /** Computed once per node: whether {@link FilterVerdictCache#isCacheable(OrBlock)} admits the condition. */
+  private boolean isConditionCacheable() {
+    Boolean cacheable = conditionCacheable;
+    if (cacheable == null) {
+      cacheable = FilterVerdictCache.isCacheable(condition);
+      conditionCacheable = cacheable;
+    }
+    return cacheable;
   }
 
   /**

@@ -19,6 +19,7 @@
 package com.arcadedb.index.sparsevector;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
@@ -201,7 +202,7 @@ class SparseIdfMultiBucketTest extends TestHelper {
       final List<Callable<Thread>> tasks = new ArrayList<>();
       for (int i = 0; i < BUCKETS; i++)
         tasks.add(Thread::currentThread);
-      final List<Thread> threads = new ArrayList<>(SparseVectorScoringPool.runAll(tasks, false));
+      final List<Thread> threads = new ArrayList<>(SparseVectorScoringPool.runAll((DatabaseInternal) database, tasks, false));
       threads.add(Thread.currentThread());
       return threads;
     }).get(30, TimeUnit.SECONDS);

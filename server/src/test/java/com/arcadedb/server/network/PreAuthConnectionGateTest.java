@@ -20,11 +20,14 @@ package com.arcadedb.server.network;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.index.columnar.LogCapture;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import org.junit.jupiter.api.Test;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Unit tests for the pre-authentication connection cap of issue #6412.
@@ -97,6 +101,19 @@ class PreAuthConnectionGateTest {
       assertThat(ticket.isReleased()).isTrue();
       assertThat(gate.getPending()).isZero();
       assertThat(gate.accept()).as("the permit is back").isNotNull();
+    }
+  }
+
+  @Test
+  void aTlsSocketIsNotTakenByTheGate() throws Exception {
+    // the gate takes the plain socket a TLS layer is added on, never the TLS socket itself
+    final PreAuthConnectionGate gate = new PreAuthConnectionGate("TEST", 1, 500);
+
+    try (final SSLSocket socket = (SSLSocket) SSLContext.getDefault().getSocketFactory().createSocket()) {
+      assertThatThrownBy(() -> gate.accept(socket)).isInstanceOf(IllegalArgumentException.class);
+
+      assertThat(gate.getPending()).as("no permit is held for a socket the gate refused").isZero();
+      assertThat(socket.isClosed()).as("the caller owns the socket it was refused").isFalse();
     }
   }
 
@@ -226,6 +243,26 @@ class PreAuthConnectionGateTest {
       // process-wide: put the default back, or every later log-asserting test in this fork captures nothing
       LogManager.instance().setLogger(new DefaultLogger());
     }
+  }
+
+  @Test
+  void theTextsOfAProtocolErrorAreRecordedOnOneLine() {
+    final PreAuthConnectionGate gate = new PreAuthConnectionGate("TEST", 0);
+    final Object source = new Object();
+    final List<String> records = new ArrayList<>();
+    try (final LogCapture capture = new LogCapture()) {
+      gate.accept().logProtocolError(source, "junk '%s' at %d", "first\r\nsecond", 7);
+
+      final PreAuthConnectionGate.Ticket authenticated = gate.accept();
+      authenticated.release();
+      authenticated.logProtocolError(source, "junk '%s' at %d", "third\nfourth", 8);
+
+      records.addAll(capture.messages(Level.WARNING, "junk"));
+    }
+
+    assertThat(records).hasSize(2);
+    assertThat(records.get(0)).startsWith("junk 'first  second' at 7 (connection not authenticated");
+    assertThat(records.get(1)).isEqualTo("junk 'third fourth' at 8");
   }
 
   private static Logger countingLogger(final Object source, final AtomicInteger records) {
