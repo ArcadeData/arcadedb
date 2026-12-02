@@ -112,8 +112,6 @@ public class OrientDBImporter {
   private              long                       totalAttributesParsed           = 0L;
   private              long                       errors                          = 0L;
   private              long                       warnings                        = 0L;
-  // The links inside lists and maps convertRIDs() has rewritten so far: tells the LINK update pass that a container changed
-  private              long                       containerLinksRewritten         = 0L;
   private              DatabaseFactory            factory;
   private              Database                   database;
   private              int                        batchSize                       = 10_000;
@@ -629,62 +627,22 @@ public class OrientDBImporter {
           // The links are rewritten from this very record's reloaded content: no stale-read refusal (#8610)
           record.clearBasedOnStaleRead();
           final DocumentType type = record.getType();
-          // The READONLY properties this pass rewrites, and the NOT NULL ones it leaves out: both are taken apart from the loop over
-          // the names, which a removal would change under it
+          // The READONLY properties this pass rewrites, created only for a record that has one
           Set<String> rewrittenReadonly = null;
-          List<String> removed = null;
+          // getPropertyNames() answers a copy, so a property left out below does not change the loop
           for (String pName : record.getPropertyNames()) {
             final Object pValue = record.get(pName);
-            final long containerLinksBefore = containerLinksRewritten;
-            final RID converted = convertRIDs(pValue);
-            final boolean rewritten;
-            if (converted != null) {
-              record.set(pName, converted);
-              rewritten = true;
-            } else if (pValue instanceof RID) {
-              // A LINK TO A RECORD THAT IS NOT IN THE EXPORT (DELETED WITHOUT CLEANING THE LINK, OR OF AN EXCLUDED CLASS SUCH AS OUser)
-              // KEPT THE RID OF THE SOURCE DATABASE, WHICH IN THIS ONE NAMES A BUCKET THAT DOES NOT EXIST OR AN UNRELATED RECORD
-              // (#14236). THE ELEMENTS OF A LINK LIST OR MAP ALREADY BECOME null IN THAT CASE (convertRIDs), SO A SINGLE LINK DOES TOO
-              final Property property = type.getPolymorphicPropertyIfExists(pName);
-              if (property != null && property.isNotNull()) {
-                if (property.isMandatory()) {
-                  // NEITHER A null NOR AN ABSENT VALUE IS ALLOWED: THE RECORD CANNOT BE SAVED WITHOUT A LINK, SO THE SOURCE RID STAYS AND
-                  // THE IMPORT SAYS WHERE, RATHER THAN FAILING THE VALIDATION AND WITH IT THE WHOLE LINK UPDATE PASS
-                  logger.errorLine("- WARNING: record %s: the LINK '%s' points to %s, a record that is not in the export, and the "
-                      + "property is MANDATORY and NOT NULL: the RID of the source database is kept, fix it after the import", rid, pName,
-                      pValue);
-                  ++warnings;
-                  rewritten = false;
-                } else {
-                  context.danglingLinks.incrementAndGet();
-                  logDanglingLink(rid, pName, pValue);
-                  if (removed == null)
-                    removed = new ArrayList<>();
-                  removed.add(pName);
-                  rewritten = true;
-                }
-              } else {
-                context.danglingLinks.incrementAndGet();
-                logDanglingLink(rid, pName, pValue);
-                record.set(pName, null);
-                rewritten = true;
-              }
-            } else
-              rewritten = containerLinksRewritten != containerLinksBefore;
+            final Property property = type.getPolymorphicPropertyIfExists(pName);
+            final boolean rewritten = RID.is(pValue) ?
+                rewriteSingleLink(rid, record, pName, pValue, property) :
+                convertLinksInContainer(pValue);
 
-            if (rewritten) {
-              final Property property = type.getPolymorphicPropertyIfExists(pName);
-              if (property != null && property.isReadonly()) {
-                if (rewrittenReadonly == null)
-                  rewrittenReadonly = new HashSet<>();
-                rewrittenReadonly.add(pName);
-              }
+            if (rewritten && property != null && property.isReadonly()) {
+              if (rewrittenReadonly == null)
+                rewrittenReadonly = new HashSet<>();
+              rewrittenReadonly.add(pName);
             }
           }
-
-          if (removed != null)
-            for (final String pName : removed)
-              record.remove(pName);
 
           if (rewrittenReadonly != null) {
             // Rewriting a READONLY link to the RID the import gave its target is the second half of creating the record, not an
@@ -760,54 +718,81 @@ public class OrientDBImporter {
     return compressedRecordsRidMap.get(rid);
   }
 
-  private void logDanglingLink(final RID record, final String property, final Object link) {
-    logger.logLine(2, "- Record %s: the LINK '%s' points to %s, a record that is not in the export", record, property, link);
+  /**
+   * Rewrites a property that holds one link to the RID the import gave its target. A link to a record that is not in the export
+   * (deleted without cleaning the link, or of an excluded class such as OUser) used to keep the RID of the source database, which in
+   * this one names a bucket that does not exist or an unrelated record (#14236). It now becomes null, as the elements of a LINKLIST
+   * or a LINKMAP already did, and is left out of a NOT NULL property, which refuses the null. A string that only looks like a RID is
+   * text and stays as it is.
+   *
+   * @return whether the property changed
+   */
+  private boolean rewriteSingleLink(final RID record, final MutableDocument document, final String name, final Object link,
+      final Property property) {
+    final RID converted = convertRID(link);
+    if (converted != null) {
+      document.set(name, converted);
+      return true;
+    }
+
+    if (!(link instanceof RID))
+      return false;
+
+    if (property != null && property.isNotNull() && property.isMandatory()) {
+      // Neither a null nor an absent value is valid, so no value can replace the link. Failing the validation would roll back the
+      // whole LINK update pass: the source RID stays, and the import reports it as an error that names the record to fix
+      logger.errorLine("- ERROR: record %s: the LINK '%s' points to %s, a record that is not in the export, and the property is "
+          + "MANDATORY and NOT NULL: the RID of the source database is kept and has to be fixed after the import", record, name, link);
+      ++errors;
+      return false;
+    }
+
+    context.danglingLinks.incrementAndGet();
+    logger.logLine(2, "- Record %s: the LINK '%s' points to %s, a record that is not in the export", record, name, link);
+    if (property != null && property.isNotNull())
+      document.remove(name);
+    else
+      document.set(name, null);
+    return true;
   }
 
   /**
-   * The RID the import gave the record a link of the export names, null when it is not in the export: a link then becomes null.
+   * Converts in place the links inside a list or a map, at any depth. A link to a record that is not in the export becomes null and
+   * is counted in the dangling links.
+   *
+   * @return whether any link was rewritten
    */
-  private RID convertContainerLink(final Object item) {
-    final RID converted = convertRID(item);
-    ++containerLinksRewritten;
-    if (converted == null)
-      context.danglingLinks.incrementAndGet();
-    return converted;
-  }
-
-  /**
-   * Returns the converted RID of a single link, null when there is none. The links inside a list or a map are converted in place,
-   * each counted in {@link #containerLinksRewritten}, and a link to a record that is not in the export becomes null and is counted in
-   * the dangling links.
-   */
-  private RID convertRIDs(final Object pValue) {
-    if (RID.is(pValue))
-      return convertRID(pValue);
-    else if (pValue instanceof List list) {
+  private boolean convertLinksInContainer(final Object container) {
+    boolean changed = false;
+    if (container instanceof List list) {
       for (int i = 0; i < list.size(); i++) {
         final Object item = list.get(i);
-        if (RID.is(item))
+        if (RID.is(item)) {
           list.set(i, convertContainerLink(item));
-        else if (item instanceof List)
-          convertRIDs(item);
-        else if (item instanceof Map)
-          convertRIDs(item);
-
+          changed = true;
+        } else if (item instanceof List || item instanceof Map)
+          changed |= convertLinksInContainer(item);
       }
-    } else if (pValue instanceof Map map) {
+    } else if (container instanceof Map map) {
       final List keys = new ArrayList(map.keySet());
       for (int i = 0; i < keys.size(); i++) {
         final Object key = keys.get(i);
         final Object value = map.get(key);
-        if (RID.is(value))
+        if (RID.is(value)) {
           map.put(key, convertContainerLink(value));
-        else if (value instanceof List)
-          convertRIDs(value);
-        else if (value instanceof Map)
-          convertRIDs(value);
+          changed = true;
+        } else if (value instanceof List || value instanceof Map)
+          changed |= convertLinksInContainer(value);
       }
     }
-    return null;
+    return changed;
+  }
+
+  private RID convertContainerLink(final Object link) {
+    final RID converted = convertRID(link);
+    if (converted == null)
+      context.danglingLinks.incrementAndGet();
+    return converted;
   }
 
   private void createEdges(final AtomicLong processedItems, final Map<String, Object> attributes,

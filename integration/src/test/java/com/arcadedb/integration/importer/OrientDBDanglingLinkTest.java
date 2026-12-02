@@ -107,7 +107,9 @@ class OrientDBDanglingLinkTest {
    */
   @Test
   void aLinkWhoseSourceRidIsALiveRecordOfTheNewDatabaseDoesNotLandOnIt() throws Exception {
-    // A first import tells where B lands in the new database: the import is deterministic, so the second one puts it there too
+    // A first import tells where B lands in the new database: the import is deterministic, so the second one, with the same schema
+    // and the same records in the same order, puts it there too. A change to how the importer picks buckets or orders the records
+    // would break that, and the assertion on B's RID below then fails, rather than letting the test pass without the collision
     final RID whereBLands;
     final File probe = tempDir.resolve("probe-export.gz").toFile();
     OrientDBExportFixture.write(probe, "dangling", PERSON_CLASSES, "",
@@ -197,8 +199,8 @@ class OrientDBDanglingLinkTest {
         assertThat(note.get("lostAuthor")).isNull();
         // NOT NULL refuses the null, so the link is left out, which the property allows (it is not MANDATORY)
         assertThat(note.has("lostOwner")).isFalse();
-        // MANDATORY and NOT NULL leave no value the record can be saved with: the source RID stays, reported as a warning, rather
-        // than failing the whole LINK update pass
+        // MANDATORY and NOT NULL leave no value the record can be saved with: the source RID stays, reported as an error of the import
+        // that names the record, rather than failing the validation and rolling back the whole LINK update pass
         assertThat(note.get("requiredOwner")).isEqualTo(new RID("#10:80"));
       } finally {
         database.drop();
