@@ -75,8 +75,8 @@ public class PatternPredicateExpression implements BooleanExpression {
     this.patternText = patternText;
     this.parenthesizedVariable = computeParenthesizedVariable(pathPattern);
     this.oneHop = OneHopPattern.of(pathPattern);
-    this.namedNodeVariables = namedVariablesOf(pathPattern, true);
-    this.namedRelationshipVariables = namedVariablesOf(pathPattern, false);
+    this.namedNodeVariables = namedNodeVariablesOf(pathPattern);
+    this.namedRelationshipVariables = namedRelationshipVariablesOf(pathPattern);
   }
 
   @Override
@@ -115,16 +115,21 @@ public class PatternPredicateExpression implements BooleanExpression {
     return node.getVariable() != null && !node.hasLabels() && !node.hasProperties();
   }
 
-  private static String[] namedVariablesOf(final PathPattern pathPattern, final boolean nodes) {
+  private static String[] namedNodeVariablesOf(final PathPattern pathPattern) {
     if (pathPattern == null)
       return new String[0];
     final List<String> names = new ArrayList<>();
-    if (nodes)
-      for (int i = 0; i < pathPattern.getNodeCount(); i++)
-        addNamed(names, pathPattern.getNode(i).getVariable());
-    else
-      for (int i = 0; i < pathPattern.getRelationshipCount(); i++)
-        addNamed(names, pathPattern.getRelationship(i).getVariable());
+    for (int i = 0; i < pathPattern.getNodeCount(); i++)
+      addNamed(names, pathPattern.getNode(i).getVariable());
+    return names.toArray(new String[0]);
+  }
+
+  private static String[] namedRelationshipVariablesOf(final PathPattern pathPattern) {
+    if (pathPattern == null)
+      return new String[0];
+    final List<String> names = new ArrayList<>();
+    for (int i = 0; i < pathPattern.getRelationshipCount(); i++)
+      addNamed(names, pathPattern.getRelationship(i).getVariable());
     return names.toArray(new String[0]);
   }
 

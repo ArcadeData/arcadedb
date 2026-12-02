@@ -49,6 +49,7 @@ class CypherNonNodeBoundHopTargetIssue13534Test {
 
   private Database database;
   private RID      ada;
+  private RID      bo;
 
   @BeforeEach
   void setup() {
@@ -61,7 +62,7 @@ class CypherNonNodeBoundHopTargetIssue13534Test {
     database.getSchema().createEdgeType("knows");
     database.transaction(() -> {
       ada = database.newVertex("person").set("name", "Ada").save().getIdentity();
-      final RID bo = database.newVertex("person").set("name", "Bo").set("mentor", ada).set("age", 42).save().getIdentity();
+      bo = database.newVertex("person").set("name", "Bo").set("mentor", ada).set("age", 42).save().getIdentity();
       database.newVertex("person").set("name", "Cy").save();
       database.newVertex("person").set("name", "Dee").set("friend", bo).save();
       database.command("opencypher",
@@ -115,6 +116,31 @@ class CypherNonNodeBoundHopTargetIssue13534Test {
     assertThat(rows(linkToBo + "MATCH (m)<-[:knows]-(c) RETURN m.name AS name")).isEmpty();
     assertThat(rows("MATCH (d:person {name: 'Dee'}) WITH d.friend AS m MATCH (c:person {name: 'Cy'})-[:knows]->(m) RETURN m.name AS name"))
         .isEmpty();
+  }
+
+  @Test
+  void aLinkToAVertexTheHopWouldReachIsStillNoNode() {
+    // Cy knows Bo: a link to Bo would answer these if anything resolved a link to the vertex it names, which a link to Ada (Cy
+    // does not know her) cannot tell apart from no match
+    final String linkToBo = "MATCH (d:person {name: 'Dee'}), (c:person {name: 'Cy'}) WITH c, d.friend AS m ";
+    assertThat(rows(linkToBo + "MATCH (c)-[:knows*1..2]->(m) RETURN m.name AS name")).isEmpty();
+    assertThat(rows(linkToBo + "MATCH (c) ((p)-[:knows]->(q)){1,2} (m) RETURN m.name AS name")).isEmpty();
+    assertThat(rows(linkToBo + "MATCH p = shortestPath((c)-[:knows*]->(m)) RETURN p")).isEmpty();
+    assertThat(rows(linkToBo + "WHERE (c)-[:knows]->(m) RETURN c.name AS name")).isEmpty();
+    assertThat(rows(linkToBo + "WHERE (m)<-[:knows]-(c) RETURN c.name AS name")).isEmpty();
+    assertThat(single(linkToBo + "RETURN EXISTS { (c)-[:knows]->(m) } AS v")).isEqualTo(false);
+    assertThat(single(linkToBo + "RETURN EXISTS { MATCH (c)-[:knows]->(m) } AS v")).isEqualTo(false);
+    assertThat(((Number) single(linkToBo + "RETURN COUNT { (c)-[:knows]->(m) } AS v")).longValue()).isZero();
+    assertThat(((Number) single(linkToBo + "RETURN size([(c)-[:knows]->(m) | 1]) AS v")).longValue()).isZero();
+    // a leading node bound to the link
+    assertThat((List<?>) single(linkToBo + "RETURN [(m)<-[:knows]-(x) | x.name] AS v")).isEmpty();
+    assertThat(single(linkToBo + "RETURN EXISTS { (m)<-[:knows]-() } AS v")).isEqualTo(false);
+
+    // the optional form keeps the row and the link as it was
+    final List<Result> optional = rows(linkToBo + "OPTIONAL MATCH (c)-[:knows]->(m) RETURN c.name AS c, m AS m");
+    assertThat(optional).hasSize(1);
+    assertThat((Object) optional.getFirst().getProperty("c")).isEqualTo("Cy");
+    assertThat((Object) optional.getFirst().getProperty("m")).isEqualTo(bo);
   }
 
   @Test
