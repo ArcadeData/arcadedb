@@ -19,14 +19,17 @@
 package com.arcadedb.query.opencypher.procedures.control;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * {@code apoc.do.when(condition, ifQuery, elseQuery, params)} binds every key of {@code params} as a variable of the branch it runs, next
@@ -97,5 +100,39 @@ class DoWhenParamsAsVariablesTest extends TestHelper {
   @Test
   void aBranchWithoutParamsIsRunAsWritten() {
     assertThat(single("CALL apoc.do.when(true, 'RETURN 1 AS x', '') YIELD value RETURN value.x AS x", "x")).isEqualTo(1L);
+  }
+
+  @Test
+  void aReadOnlyBranchThatUsesTheKeysOfParamsRunsInAQuery() {
+    // database.query() refuses a call that may write: the branches only read, so the call is read-only whatever variables they use
+    assertThat(single("CALL apoc.do.when(true, 'RETURN a AS x', 'RETURN 0 AS x', {a: 1}) YIELD value RETURN value.x AS x", "x")).isEqualTo(1L);
+    assertThat(single("CALL apoc.do.when(true, 'RETURN a + b AS s', '', {a: 1, b: 2}) YIELD value RETURN value.s AS s", "s")).isEqualTo(3L);
+  }
+
+  @Test
+  void aBranchThatWritesIsStillNotReadOnlyWhateverParamsHolds() {
+    assertThatThrownBy(() -> rows("CALL apoc.do.when(true, 'CREATE (n:W {v: a}) RETURN n.v AS x', '', {a: 1}) YIELD value RETURN value.x AS x"))
+        .isInstanceOf(QueryNotIdempotentException.class);
+  }
+
+  @Test
+  void aBranchWithParamsThatIsNotAMapWrittenOutIsStillClassifiedConservatively() {
+    assertThatThrownBy(() -> rows("WITH {a: 1} AS p CALL apoc.do.when(true, 'RETURN a AS x', '', p) YIELD value RETURN value.x AS x"))
+        .isInstanceOf(QueryNotIdempotentException.class);
+  }
+
+  @Test
+  void aPlanningPrefixAfterALeadingCommentKeepsTheBindingBehindIt() {
+    assertThat(DoWhen.withParamMapping("/* c */ EXPLAIN RETURN $a AS x", Map.of("a", 1)))
+        .isEqualTo("/* c */ EXPLAIN WITH $`a` AS `a`  RETURN $a AS x");
+    assertThat(DoWhen.withParamMapping("// c\nPROFILE RETURN a AS x", Map.of("a", 1))).startsWith("// c\nPROFILE WITH ");
+    // an EXPLAIN is not a plain read, so the call runs as a command; what matters is that it parses and runs
+    assertThat(call("CALL apoc.do.when(true, '/* c */ EXPLAIN RETURN $a AS x', '', {a: 1}) YIELD value RETURN count(value) AS c", "c")).isNotNull();
+  }
+
+  @Test
+  void aStandaloneCommandBranchRunsWithParams() {
+    assertThat(DoWhen.withParamMapping("SHOW TRANSACTIONS", Map.of("a", 1))).isEqualTo("SHOW TRANSACTIONS");
+    assertThat(DoWhen.withParamMapping("RETURN 1 AS x", Map.of("a", 1))).startsWith("WITH $`a` AS `a`");
   }
 }

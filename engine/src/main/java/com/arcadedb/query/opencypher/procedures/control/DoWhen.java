@@ -146,6 +146,7 @@ public class DoWhen implements CypherProcedure {
    * this classification exists to prevent (issue #6094).
    */
   @Override
+  @SuppressWarnings("unchecked")
   public boolean isWriteProcedure(final Object[] literalArguments) {
     // Rejected by validateArgs() at execution before a branch can run; let that error surface.
     if (literalArguments.length < getMinArgs() || literalArguments.length > getMaxArgs())
@@ -154,7 +155,12 @@ public class DoWhen implements CypherProcedure {
     // optional (issue #8102). Both branch slots are still inside it: the guard above has established a length of at
     // least getMinArgs(), and elseQuery at index 2 is the last argument getMinArgs() covers. A further lowering of
     // that bound would have to bound these two reads with it.
-    return branchMayWrite(literalArguments[1]) || branchMayWrite(literalArguments[2]);
+    // The names the params map binds as variables of the branches (see withParamMapping): known when it is written out as a map, none when it
+    // is not given, and unknown (null) when it is an expression
+    final Map<String, Object> params = literalArguments.length > 3 && literalArguments[3] instanceof Map<?, ?> map
+        ? (Map<String, Object>) map : null;
+    final boolean paramsUnknown = literalArguments.length > 3 && params == null;
+    return branchMayWrite(literalArguments[1], params, paramsUnknown) || branchMayWrite(literalArguments[2], params, paramsUnknown);
   }
 
   /**
@@ -171,7 +177,7 @@ public class DoWhen implements CypherProcedure {
    * escape the quoting of the level around it, so the text grows exponentially in the depth. The parser used is
    * a fresh instance and holds no state shared with the parse in progress around it.
    */
-  private static boolean branchMayWrite(final Object branchQuery) {
+  private static boolean branchMayWrite(final Object branchQuery, final Map<String, Object> params, final boolean paramsUnknown) {
     if (branchQuery == null)
       // Dynamic, or a literal null - the two are indistinguishable here, so assume the worst.
       return true;
@@ -179,7 +185,9 @@ public class DoWhen implements CypherProcedure {
       return false;
     if (query.isBlank())
       return false;
-    final CypherStatement statement = parseBranch(query);
+    // The branch as it runs: with the variables of params bound when the map is written out. When it is not (an expression), the branch is
+    // read as written, and one that does not parse then stays "may write", as it did
+    final CypherStatement statement = parseBranch(paramsUnknown ? query : withParamMapping(query, params));
     // Unparseable as written. Not proof that nothing runs (see the EXPLAIN/PROFILE note above), so assume it writes.
     if (statement == null || !statement.isReadOnly())
       return true;
@@ -299,11 +307,20 @@ public class DoWhen implements CypherProcedure {
   static String withParamMapping(final String query, final Map<String, Object> params) {
     if (params == null || params.isEmpty())
       return query;
-    final String trimmed = query.stripLeading();
-    final int firstWordEnd = firstWordEnd(trimmed);
-    final String firstWord = trimmed.substring(0, firstWordEnd);
+    final String mapped = mapParams(query, params);
+    // A standalone command (SHOW TRANSACTIONS) is no query and cannot begin with WITH: it keeps its parameters as $k references
+    if (parseBranch(mapped) == null && parseBranch(query) != null)
+      return query;
+    return mapped;
+  }
+
+  private static String mapParams(final String query, final Map<String, Object> params) {
+    // The words EXPLAIN and PROFILE come first, after any comment the branch starts with
+    final int start = skipWhitespaceAndComments(query);
+    final int firstWordEnd = firstWordEnd(query, start);
+    final String firstWord = query.substring(start, firstWordEnd);
     if (firstWord.equalsIgnoreCase("EXPLAIN") || firstWord.equalsIgnoreCase("PROFILE"))
-      return firstWord + " " + withParamMapping(trimmed.substring(firstWordEnd), params);
+      return query.substring(0, firstWordEnd) + " " + mapParams(query.substring(firstWordEnd), params);
 
     final StringBuilder binding = new StringBuilder("WITH ");
     boolean first = true;
@@ -317,8 +334,26 @@ public class DoWhen implements CypherProcedure {
     return binding.append(' ').append(query).toString();
   }
 
-  private static int firstWordEnd(final String text) {
+  /** The index of the first character of {@code text} that is neither white space nor part of a leading comment. */
+  private static int skipWhitespaceAndComments(final String text) {
     int i = 0;
+    while (i < text.length()) {
+      if (Character.isWhitespace(text.charAt(i)))
+        i++;
+      else if (text.startsWith("//", i)) {
+        final int end = text.indexOf('\n', i);
+        i = end < 0 ? text.length() : end + 1;
+      } else if (text.startsWith("/*", i)) {
+        final int end = text.indexOf("*/", i + 2);
+        i = end < 0 ? text.length() : end + 2;
+      } else
+        break;
+    }
+    return i;
+  }
+
+  private static int firstWordEnd(final String text, final int start) {
+    int i = start;
     while (i < text.length() && Character.isLetter(text.charAt(i)))
       i++;
     return i;
