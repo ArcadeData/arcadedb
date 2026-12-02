@@ -655,13 +655,18 @@ public class CypherFunctionFactory {
       case "duration.inmonths" -> new DurationInMonthsFunction();
       case "duration.indays" -> new DurationInDaysFunction();
       case "duration.inseconds" -> new DurationInSecondsFunction();
-      // Temporal clock functions (aliases for no-arg constructors)
-      case "date.realtime", "date.statement", "date.transaction" -> new DateConstructorFunction();
-      case "localtime.realtime", "localtime.statement", "localtime.transaction" -> new LocalTimeConstructorFunction();
-      case "time.realtime", "time.statement", "time.transaction" -> new TimeConstructorFunction();
-      case "localdatetime.realtime", "localdatetime.statement", "localdatetime.transaction" ->
-          new LocalDateTimeConstructorFunction();
-      case "datetime.realtime", "datetime.statement", "datetime.transaction" -> new DateTimeConstructorFunction();
+      // Temporal clock functions (aliases for no-arg constructors). X.statement and X.transaction answer the statement's pinned
+      // instant; X.realtime reads the wall clock at each evaluation (issue #13853)
+      case "date.statement", "date.transaction" -> new DateConstructorFunction();
+      case "date.realtime" -> new DateConstructorFunction(true);
+      case "localtime.statement", "localtime.transaction" -> new LocalTimeConstructorFunction();
+      case "localtime.realtime" -> new LocalTimeConstructorFunction(true);
+      case "time.statement", "time.transaction" -> new TimeConstructorFunction();
+      case "time.realtime" -> new TimeConstructorFunction(true);
+      case "localdatetime.statement", "localdatetime.transaction" -> new LocalDateTimeConstructorFunction();
+      case "localdatetime.realtime" -> new LocalDateTimeConstructorFunction(true);
+      case "datetime.statement", "datetime.transaction" -> new DateTimeConstructorFunction();
+      case "datetime.realtime" -> new DateTimeConstructorFunction(true);
       default -> throw new CommandExecutionException("Cypher function not implemented: " + functionName);
     };
   }

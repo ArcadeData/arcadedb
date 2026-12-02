@@ -1119,18 +1119,54 @@ public final class CypherFunctionHelper {
     private Map<String, Object> values() {
       if (values == null) {
         // One clock reading, every entry derived from it.
-        final ZonedDateTime now = ZonedDateTime.now();
+        final ZonedDateTime now = readWallClock();
         final Map<String, Object> frozen = new HashMap<>();
         frozen.put(TIMESTAMP, now.toInstant().toEpochMilli());
-        frozen.put("date", new CypherDate(now.toLocalDate()));
-        frozen.put("localtime", new CypherLocalTime(now.toLocalTime()));
-        frozen.put("time", new CypherTime(now.toInstant().atOffset(ZoneOffset.UTC).toOffsetTime()));
-        frozen.put("localdatetime", new CypherLocalDateTime(now.toLocalDateTime()));
-        frozen.put("datetime", new CypherDateTime(now));
+        for (final String type : CLOCK_TYPES)
+          frozen.put(type, clockValue(now, type));
         values = frozen;
       }
       return values;
     }
+  }
+
+  /** The temporal types with a clock: the no-argument constructors and their {@code .statement/.transaction/.realtime} forms. */
+  private static final String[] CLOCK_TYPES = { "date", "localtime", "time", "localdatetime", "datetime" };
+
+  /**
+   * The single wall-clock reading every Cypher clock is taken from: the statement clock once per statement, and
+   * {@code X.realtime()} at each evaluation. One source keeps the two clocks in the same zone, so
+   * {@code localdatetime.realtime()} and {@code localdatetime()} never differ by a zone offset, and {@code datetime.realtime()}
+   * carries the zone {@code datetime()} carries (issue #13853).
+   */
+  private static ZonedDateTime readWallClock() {
+    return ZonedDateTime.now();
+  }
+
+  /**
+   * The value the no-argument constructor of the temporal {@code type} answers for the instant {@code now}. Shared by the
+   * statement clock and the realtime clock, so both derive each type the same way: {@code time} has always reported the
+   * time of day at UTC.
+   */
+  private static Object clockValue(final ZonedDateTime now, final String type) {
+    return switch (type) {
+      case "date" -> new CypherDate(now.toLocalDate());
+      case "localtime" -> new CypherLocalTime(now.toLocalTime());
+      case "time" -> new CypherTime(now.toInstant().atOffset(ZoneOffset.UTC).toOffsetTime());
+      case "localdatetime" -> new CypherLocalDateTime(now.toLocalDateTime());
+      case "datetime" -> new CypherDateTime(now);
+      default -> throw new IllegalArgumentException("Not a clock type: " + type);
+    };
+  }
+
+  /**
+   * What {@code X.realtime()} answers with no argument: the wall clock read at this very evaluation, derived exactly as the
+   * statement clock derives {@code X()} (issue #13853).
+   *
+   * @param type one of {@code date}, {@code localtime}, {@code time}, {@code localdatetime}, {@code datetime}
+   */
+  public static Object getRealtimeValue(final String type) {
+    return clockValue(readWallClock(), type);
   }
 
   /**
@@ -1160,6 +1196,17 @@ public final class CypherFunctionHelper {
    */
   public static ZonedDateTime getStatementTime(final CommandContext context, final ZoneId zone) {
     return ((CypherDateTime) getStatementTime(context).get("datetime")).getValue().withZoneSameInstant(zone);
+  }
+
+  /**
+   * The instant a clock function given a timezone answers, seen from {@code zone}: the statement's pinned instant
+   * ({@link #getStatementTime(CommandContext, ZoneId)}) for {@code X()}, {@code X.statement()} and {@code X.transaction()},
+   * and the wall clock at this very evaluation for {@code X.realtime()}, which exists to move inside a statement
+   * (issue #13853).
+   */
+  public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final boolean realtime) {
+    // An explicit zone fixes the zone, so only the instant comes from the clock: the same instant readWallClock() reads.
+    return realtime ? ZonedDateTime.now(zone) : getStatementTime(context, zone);
   }
 
   /**
