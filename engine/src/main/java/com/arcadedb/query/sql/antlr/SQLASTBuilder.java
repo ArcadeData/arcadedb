@@ -5792,6 +5792,10 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       stmt.batch = batch;
     }
 
+    // TIMEOUT clause (issue #14812: documented, but the grammar never had it)
+    if (deleteCtx.timeout() != null)
+      stmt.timeout = (Timeout) visit(deleteCtx.timeout());
+
     // UNSAFE flag
     stmt.unsafe = deleteCtx.UNSAFE() != null;
   }

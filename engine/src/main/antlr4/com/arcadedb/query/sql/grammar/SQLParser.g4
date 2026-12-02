@@ -442,6 +442,7 @@ deleteStatement
       (WHERE whereClause)?
       limit?
       (BATCH expression)?
+      timeout?
       UNSAFE?
       returningClause?
     ;

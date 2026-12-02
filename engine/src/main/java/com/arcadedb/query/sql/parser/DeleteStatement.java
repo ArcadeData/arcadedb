@@ -68,6 +68,8 @@ public class DeleteStatement extends Statement {
     if (batch != null) {
       batch.toString(params, builder);
     }
+    if (timeout != null)
+      timeout.toString(params, builder);
     if (unsafe) {
       builder.append(" UNSAFE");
     }
@@ -99,6 +101,7 @@ public class DeleteStatement extends Statement {
     result.returnProjection = returnProjection == null ? null : returnProjection.copy();
     result.limit = limit == null ? null : limit.copy();
     result.batch = batch == null ? null : batch.copy();
+    result.timeout = timeout == null ? null : timeout.copy();
     result.unsafe = unsafe;
     result.deleteVertex = deleteVertex;
     // the copy holds the same literals (issue #12605)
@@ -108,7 +111,7 @@ public class DeleteStatement extends Statement {
 
   @Override
   protected Object[] getIdentityElements() {
-    return new Object[] { fromClause, whereClause, returnBefore, returnProjection, limit, batch, unsafe, deleteVertex };
+    return new Object[] { fromClause, whereClause, returnBefore, returnProjection, limit, batch, timeout, unsafe, deleteVertex };
   }
 
   @Override
