@@ -216,4 +216,47 @@ class NumberUtilsTest {
       assertThatThrownBy(() -> NumberUtils.toIntWhole(refused)).as("%s (%s)", refused, refused.getClass().getSimpleName())
           .isInstanceOf(ArithmeticException.class);
   }
+
+  @Test
+  void parseBoundedDecimalReadsTheDecimalsOrdinaryDataHolds() {
+    assertThat(NumberUtils.parseBoundedDecimal("42")).isEqualTo(new BigDecimal("42"));
+    assertThat(NumberUtils.parseBoundedDecimal("-0.000123")).isEqualTo(new BigDecimal("-0.000123"));
+    assertThat(NumberUtils.parseBoundedDecimal("99999999999999999999.5")).isEqualTo(new BigDecimal("99999999999999999999.5"));
+    // the scale is kept as written
+    assertThat(NumberUtils.parseBoundedDecimal("1.50").scale()).isEqualTo(2);
+    // the edge of the accepted scale, in both directions
+    assertThat(NumberUtils.parseBoundedDecimal("1e" + NumberUtils.MAX_DECIMAL_SCALE).scale()).isEqualTo(-NumberUtils.MAX_DECIMAL_SCALE);
+    assertThat(NumberUtils.parseBoundedDecimal("1e-" + NumberUtils.MAX_DECIMAL_SCALE).scale()).isEqualTo(NumberUtils.MAX_DECIMAL_SCALE);
+  }
+
+  @Test
+  void parseBoundedDecimalRefusesAScaleBeyondTheBound() {
+    final int beyond = NumberUtils.MAX_DECIMAL_SCALE + 1;
+    for (final String text : new String[] { "1e999999999", "1E+999999999", "-1e-999999999", "1e" + beyond, "1e-" + beyond,
+        "0.5e-" + NumberUtils.MAX_DECIMAL_SCALE, "1e00000000000000000000999999999" })
+      assertThatThrownBy(() -> NumberUtils.parseBoundedDecimal(text)).as(text).isInstanceOf(NumberFormatException.class);
+  }
+
+  @Test
+  void parseBoundedDecimalReadsTheExponentDigitsOfEveryScriptTheSameWay() {
+    // BigDecimal reads the digits of other scripts: the exponent must be measured on the number it parsed, not on its ASCII digits
+    final String arabicIndicNines = "٩٩٩٩٩٩٩٩٩";
+    assertThatThrownBy(() -> NumberUtils.parseBoundedDecimal("1e" + arabicIndicNines)).isInstanceOf(NumberFormatException.class);
+    assertThatThrownBy(() -> NumberUtils.parseBoundedDecimal("1e-" + arabicIndicNines)).isInstanceOf(NumberFormatException.class);
+    assertThat(NumberUtils.parseBoundedDecimal("١٢.٣")).isEqualTo(new BigDecimal("12.3"));
+  }
+
+  @Test
+  void parseBoundedDecimalRefusesTextBeyondTheLengthBoundBeforeParsingIt() {
+    assertThat(NumberUtils.parseBoundedDecimal("1".repeat(NumberUtils.MAX_DECIMAL_TEXT_LENGTH)).precision())
+        .isEqualTo(NumberUtils.MAX_DECIMAL_TEXT_LENGTH);
+    assertThatThrownBy(() -> NumberUtils.parseBoundedDecimal("1".repeat(NumberUtils.MAX_DECIMAL_TEXT_LENGTH + 1)))
+        .isInstanceOf(NumberFormatException.class);
+  }
+
+  @Test
+  void parseBoundedDecimalKeepsRefusingWhatIsNotANumber() {
+    for (final String text : new String[] { "", "abc", "12abc", "1e", "--1", "0x10", "1.5.5", "NaN" })
+      assertThatThrownBy(() -> NumberUtils.parseBoundedDecimal(text)).as(text).isInstanceOf(NumberFormatException.class);
+  }
 }
