@@ -96,6 +96,8 @@ public final class HeapEstimator {
   // A record read from storage: the document or graph element, its RID, the Binary and the ByteBuffer that wrap its bytes
   private static final int RECORD_BYTES     = 176;
   private static final int LIST_BYTES       = 40;
+  // A TraverseHops (HEADER, HEAD, ARRAY, FLAG) AND THE Hop IT ADDS (HEADER, PREVIOUS, IDENTITY, SIZE)
+  static final         int TRAVERSE_HOPS_BYTES = 24 + 24;
   private static final int MAP_BYTES        = 64;
   private static final int ARRAY_BYTES      = 16;
 
@@ -534,7 +536,9 @@ public final class HeapEstimator {
    * The estimated heap an entry of a TRAVERSE frontier takes (issue #10115): the row, its record, and the {@code $path} and
    * {@code $stack} lists of its metadata, which are counted by their slots only. The identities those lists hold are the
    * records' own, shared by the record they identify and by every other entry whose path runs through them: counting them in
-   * full would charge a path of n hops n times over, once per entry it is the prefix of.
+   * full would charge a path of n hops n times over, once per entry it is the prefix of. A {@link TraverseHops} list shares every
+   * hop but its last with the row it was reached from (#14292), so it is charged that list and that hop, plus the array it keeps
+   * once a caller read it by position.
    */
   static long estimateTraverseEntry(final ResultInternal entry) {
     long bytes = estimateResultWithoutMetadata(entry, 0, null);
@@ -543,7 +547,13 @@ public final class HeapEstimator {
     bytes += MAP_BYTES + (long) HASH_ENTRY_BYTES * entry.metadata.size();
     for (final Map.Entry<String, Object> metadata : entry.metadata.entrySet()) {
       final String key = metadata.getKey();
-      if (metadata.getValue() instanceof List<?> identities && ("$path".equals(key) || "$stack".equals(key)))
+      if (metadata.getValue() instanceof TraverseHops hops && ("$path".equals(key) || "$stack".equals(key))) {
+        // THE HOPS BEFORE THE LAST ONE ARE THE PARENT ROW'S, SHARED: THE ROW ADDS ITS LIST AND ONE HOP (#14292)
+        bytes += TRAVERSE_HOPS_BYTES;
+        final int cached = hops.cachedSlots();
+        if (cached > 0)
+          bytes += ARRAY_BYTES + (long) REFERENCE_BYTES * cached;
+      } else if (metadata.getValue() instanceof List<?> identities && ("$path".equals(key) || "$stack".equals(key)))
         bytes += LIST_BYTES + (long) REFERENCE_BYTES * identities.size();
       else
         bytes += estimate(metadata.getValue(), 1, null);
