@@ -57,6 +57,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityHelper;
+import com.arcadedb.utility.ScanPressureReporter;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -374,6 +375,9 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
 
       @Override
       public void close() {
+        // A scan of the type a LIMIT stops early gives its read-ahead back to the pool now, as MatchNodeStep does
+        if (source instanceof ScanPressureReporter reporter)
+          reporter.releaseReadAhead();
         MatchEdgeByIndexStep.this.close();
       }
     };

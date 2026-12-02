@@ -1303,6 +1303,53 @@ class CypherInListRegressionTest {
       assertThat(count(hashed)).isEqualTo(50L);
     }
 
+    // Regression: #13966
+    /**
+     * A DOUBLE property can hold a number from 2^53 up, which the IN filter answers by walking the range: a range over such a property
+     * is still sought, on the cost-based and on the legacy path, where the same range over a LONG property reads the label.
+     */
+    @Test
+    void aRangeOverAFractionalPropertyIsStillSought() {
+      database.getSchema().createVertexType("D");
+      database.getSchema().createVertexType("DPlain");
+      database.command("sql", "CREATE PROPERTY D.id DOUBLE");
+      database.command("sql", "CREATE INDEX ON D (id) UNIQUE");
+      database.transaction(() -> {
+        for (int i = 0; i < NODES; i++) {
+          database.newVertex("D").set("id", (double) i).save();
+          database.newVertex("DPlain").set("id", (double) i).save();
+        }
+      });
+
+      final String costBased = "MATCH (d:D) WHERE d.id IN range(-10, 1000000) RETURN d.id AS c";
+      assertThat(plan(costBased)).contains("NodeIndexSeek(d:D)").doesNotContain("read by NodeByLabelScan");
+      // The same range over a LONG property reads the label
+      assertThat(plan(costBased.replace("(d:D)", "(d:P)"))).contains("read by NodeByLabelScan");
+
+      final String costBasedCount = "MATCH (d:D) WHERE d.id IN range(-10, 1000000) RETURN count(d) AS c";
+      assertThat(count(costBasedCount)).isEqualTo((long) NODES).isEqualTo(count(costBasedCount.replace("(d:D)", "(d:DPlain)")));
+
+      final String legacy = "OPTIONAL MATCH (d:D) WHERE d.id IN range(-10, 1000000) RETURN count(d) AS c";
+      assertThat(plan(legacy)).contains("[index: D[id]]");
+      assertThat(count(legacy)).isEqualTo((long) NODES).isEqualTo(count(legacy.replace("(d:D)", "(d:DPlain)")));
+    }
+
+    // Regression: #13966
+    /**
+     * An OR of two IN lists on the property merges them into one seek. A list the filter walks for every vertex keeps the seek even
+     * when the long range that would trade it for a scan of the label comes first, where two ranges read the label.
+     */
+    @Test
+    void aWalkedListAnOrMergesAfterALongRangeIsStillSought() {
+      final String walked = "MATCH (p:P) WHERE p.id IN range(0, 999) OR p.id IN (range(1000, 1999) + [null]) RETURN p.id AS c";
+      assertThat(plan(walked)).contains("NodeIndexSeek(p:P)").doesNotContain("read by NodeByLabelScan");
+      final String walkedCount = "MATCH (p:P) WHERE p.id IN range(0, 999) OR p.id IN (range(1000, 1999) + [null]) RETURN count(p) AS c";
+      assertThat(count(walkedCount)).isEqualTo((long) NODES).isEqualTo(count(walkedCount.replace("(p:P)", "(p:Plain)")));
+
+      final String hashed = "MATCH (p:P) WHERE p.id IN range(0, 999) OR p.id IN range(1000, 1999) RETURN p.id AS c";
+      assertThat(plan(hashed)).contains("read by NodeByLabelScan");
+    }
+
     private long iteratedTypes() {
       return ((Number) database.getStats().get("iterateType")).longValue();
     }

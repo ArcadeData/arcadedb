@@ -52,7 +52,8 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
   /**
    * Whether the last execution read a type in place of its seek, shown by {@link #explain} (issue #13966). A flag rather than the
    * step: the operator lives as long as the cached plan, and must not keep the context and the parameters of a finished execution
-   * reachable.
+   * reachable. Two executions of the cached plan running at once share it, so the last one to write it decides what
+   * {@link #explain} shows: it informs, and no row depends on it.
    */
   private volatile boolean                          answeredByTypeScan;
 

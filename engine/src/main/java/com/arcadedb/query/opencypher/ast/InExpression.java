@@ -585,6 +585,8 @@ public class InExpression implements BooleanExpression {
    * <li>a right side the filter does not build again for every record: a pure one it evaluates once per execution
    * ({@link #isConstantList}), or a variable or a parameter, whose list is the same object on every record. A comprehension that reads the row
    * ({@code [x IN range(0, 9) | x + n.offset]}) is built anew for every record;</li>
+   * <li>a range for any property but a {@code DOUBLE}, {@code FLOAT} or {@code DECIMAL} one, whose values from {@code 2^53} up
+   * {@link #rangeMembership} leaves to the walk;</li>
    * <li>a list of texts only for a {@code STRING} property, or of booleans and numbers {@link #hashKey} keys only for an integral
    * or boolean one. A list holding a null, a NaN, a fraction, a temporal, a list or a map, mixing texts with other values, or of
    * another kind than the values of the property (a text meeting a number is compared as the declared property stores it), is
@@ -598,7 +600,8 @@ public class InExpression implements BooleanExpression {
    */
   public static boolean isAnsweredInConstantTime(final Expression rightSide, final Object listValue, final Type keyType) {
     if (listValue instanceof LongRangeList)
-      return true;
+      // A fractional property can hold a number from 2^53 up, which rangeMembership leaves to the walk of the range
+      return keyType != Type.DOUBLE && keyType != Type.FLOAT && keyType != Type.DECIMAL;
     if (keyType == null || !(rightSide instanceof VariableExpression) && !(rightSide instanceof ParameterExpression) && !isConstantList(
         rightSide))
       return false;
