@@ -23,8 +23,16 @@ import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
+import io.grpc.ClientInterceptors;
+import io.grpc.ForwardingClientCall;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
+import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.AfterEach;
@@ -48,6 +56,10 @@ public class Issue14638GrpcDateNumberTest extends BaseGrpcServerTest {
   private static final String SUB_TYPE = "SubDated14638";
   private static final long   DAYS     = 19753L; // 2024-01-31
 
+  private static final Metadata.Key<String> USER_HEADER     = Metadata.Key.of("x-arcade-user", Metadata.ASCII_STRING_MARSHALLER);
+  private static final Metadata.Key<String> PASSWORD_HEADER = Metadata.Key.of("x-arcade-password", Metadata.ASCII_STRING_MARSHALLER);
+  private static final Metadata.Key<String> DATABASE_HEADER = Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER);
+
   private ManagedChannel                                  channel;
   private ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub stub;
 
@@ -60,7 +72,21 @@ public class Issue14638GrpcDateNumberTest extends BaseGrpcServerTest {
   @BeforeEach
   void setupGrpcClient() {
     channel = ManagedChannelBuilder.forAddress("localhost", getServerGrpcPort()).usePlaintext().build();
-    stub = ArcadeDbServiceGrpc.newBlockingStub(channel);
+    stub = ArcadeDbServiceGrpc.newBlockingStub(ClientInterceptors.intercept(channel, new ClientInterceptor() {
+      @Override
+      public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(final MethodDescriptor<ReqT, RespT> method, final CallOptions callOptions,
+          final Channel next) {
+        return new ForwardingClientCall.SimpleForwardingClientCall<>(next.newCall(method, callOptions)) {
+          @Override
+          public void start(final Listener<RespT> responseListener, final Metadata headers) {
+            headers.put(USER_HEADER, "root");
+            headers.put(PASSWORD_HEADER, DEFAULT_PASSWORD_FOR_TESTS);
+            headers.put(DATABASE_HEADER, getDatabaseName());
+            super.start(responseListener, headers);
+          }
+        };
+      }
+    }));
 
     final Database database = getServerDatabase(0, getDatabaseName());
     final DocumentType type = database.getSchema().createDocumentType(TYPE);
@@ -125,8 +151,11 @@ public class Issue14638GrpcDateNumberTest extends BaseGrpcServerTest {
   }
 
   @Test
-  void anInt32ForADatetimeIsStillRefused() {
+  void anInt32ForADatetimeIsStillRefusedAlsoOnASubType() {
+    // the sub type used to skip the schema arms and store it: the lookup now finds the inherited property
     assertThatThrownBy(() -> create(TYPE, "int32 datetime", "t", GrpcValue.newBuilder().setInt32Value(1).build()))
+        .satisfies(t -> assertThat(((StatusRuntimeException) t).getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT));
+    assertThatThrownBy(() -> create(SUB_TYPE, "int32 datetime sub", "t", GrpcValue.newBuilder().setInt32Value(1).build()))
         .satisfies(t -> assertThat(((StatusRuntimeException) t).getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT));
   }
 
