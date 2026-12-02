@@ -5276,14 +5276,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               case COMMIT -> {
                 final InsertContext ctx = require(ref.get(), "session not started");
                 try {
-                  // A user dropped or given other credentials since the last chunk commits nothing
+                  final Commit commitMsg = reqMsg.getCommit();
+                  // Both flags ask for opposite outcomes: neither is guessed at, and nothing the session holds open is committed
+                  if (commitMsg.getCommit() && commitMsg.getRollback())
+                    throw new IllegalArgumentException("insertBidirectional: COMMIT sets both commit and rollback, set one of them");
+                  // A user dropped or given other credentials since the last chunk commits nothing. Asked before a rollback too: a
+                  // session writing into a client transaction rolls back nothing itself, and that transaction goes with the refusal
                   try {
                     ctx.refreshUser();
                   } catch (final GrpcCallUser.NoLongerValid invalid) {
                     endTransactionOfInvalidUserFrom(extTxCtxRef.get());
                     throw invalid;
                   }
-                  ctx.flushCommit(true); // commit unless validate_only in your InsertContext logic
+                  if (commitMsg.getRollback())
+                    ctx.rollbackSession(ctx.totals);
+                  else
+                    ctx.flushCommit(true); // commit unless validate_only in your InsertContext logic
                   final InsertSummary sum = ctx.summary(ctx.totals, ctx.startedAt);
                   out.onNext(InsertResponse.newBuilder().setCommitted(Committed.newBuilder().setSummary(sum).build()).build());
                   out.onCompleted();
@@ -6419,6 +6427,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       abortTransaction();
       db.begin();
       captureTransaction();
+    }
+
+    /**
+     * The client's rollback of the session ({@code Commit.rollback}): what the transaction this context holds open has written is
+     * undone and counted as failed, the way a commit that failed is ({@link #recordTransactionFailure}), so the summary says what
+     * is stored. What was committed already stands: the earlier batches under {@code PER_BATCH}, the rows under {@code PER_ROW} and
+     * {@code NONE}. A client transaction is the client's to end, and {@code validate_only} holds nothing: neither is touched. Must
+     * run on the thread the transaction is bound to.
+     */
+    void rollbackSession(final Counts counts) {
+      if (!ownsTransaction)
+        return;
+      final long lostInserted = openInserted;
+      final long lostUpdated = openUpdated;
+      abortTransaction();
+      // a session that had written nothing since its last commit loses nothing to report. Counted before the rows are
+      // forgotten, because recordTransactionFailure reads them off the context
+      if (lostInserted + lostUpdated > 0)
+        recordTransactionFailure(counts, this, 0, InsertError.newBuilder().setRowIndex(-1).setCode("ROLLED_BACK").setField("")
+            .setMessage("The session was rolled back at the client's request: " + lostInserted + " inserted and " + lostUpdated
+                + " updated rows were not committed").build());
+      forgetOpenRows();
     }
 
     /** The open transaction is over, committed or lost, and the next one starts empty. */
