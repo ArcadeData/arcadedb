@@ -1443,6 +1443,29 @@ class VectorNeighborsPrefilterTest {
       assertThat(first.get("pid")).isNull();
     }
 
+    /**
+     * The check of issue #14881 does not mistake a compaction for a replacement: it renumbers every vector id (issue #5870), so the ids
+     * the row was made with are not the ones its record has afterwards.
+     */
+    @Test
+    void aRowReadsItsRecordAfterACompactionRenumberedTheIds() throws Exception {
+      createDocs(30, "", 0);
+      // the records holding the lowest ids go, so the compaction gives every other record a lower one
+      database.transaction(() -> database.command("sql", "DELETE FROM Doc WHERE pid < 5"));
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+      final int[] idsBefore = indexOf().liveVectorIdsOf(ranked);
+
+      indexOf().scheduleCompaction();
+      assertThat(indexOf().compact()).isTrue();
+      // self-check: the compaction renumbered the record's vector
+      assertThat(indexOf().liveVectorIdsOf(ranked)).isNotEqualTo(idsBefore);
+
+      assertThat(first.get("pid")).isEqualTo(29);
+    }
+
     /** The check of issue #14881 does not mistake an update of the record that kept its vector for a replacement. */
     @Test
     void aRowReadsAnUpdateOfItsRecordThatKeptTheVector() {

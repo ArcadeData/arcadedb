@@ -12224,8 +12224,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * The ids of the live vectors of {@code rid} in the committed index, empty when it holds none, under the same rules as
    * {@link #hasLiveVector(RID)}. They tell a record from one that took its RID later (issue #14881): a delete takes the ids of its
    * record out of the index in the commit that deletes it, and an insert is given ids of its own, so a caller that hands a search
-   * result on without reading its record keeps them, reads the record, and compares them again. A renumbering compaction gives
-   * every vector a new id, and the record then compares as replaced.
+   * result on without reading its record keeps them, reads the record, and compares them again. A compaction renumbers every id
+   * (issue #5870) and writes a new data file, so the caller keeps {@link #getFileId()} as well, taken before the ids.
    */
   public int[] liveVectorIdsOf(final RID rid) {
     final int[] ids = vectorIndex().getVectorIdsForRid(rid);

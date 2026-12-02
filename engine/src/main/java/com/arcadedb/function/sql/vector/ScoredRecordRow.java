@@ -78,10 +78,12 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
   // the ids of the vectors the index held for the RID when the row was made, compared once after the first read; null when the
   // record was read when the row was made, or once compared (issue #14881)
   private       int[]                         rankedVectorIds;
+  // the data file of deferredBy when the row was made: a compaction writes a new one, and renumbers every id (issue #5870)
+  private final int                           rankedFileId;
   private       boolean                       recordReplaced;
 
   ScoredRecordRow(final Document record, final String scoreKey, final float score) {
-    this(record, scoreKey, score, null, null);
+    this(record, scoreKey, score, null, null, -1);
   }
 
   /**
@@ -89,14 +91,16 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
    *                        holds the vector when the record turns out to be gone; null for a row whose record was read when it was made
    * @param rankedVectorIds the ids {@code deferredBy} held for the RID when the row was made ({@link LSMVectorIndex#liveVectorIdsOf}),
    *                        compared after the first read of a record that is not read yet; null when there is nothing to compare
+   * @param rankedFileId    the file id of {@code deferredBy}, taken before {@code rankedVectorIds}
    */
   ScoredRecordRow(final Document record, final String scoreKey, final float score, final LSMVectorIndex deferredBy,
-      final int[] rankedVectorIds) {
+      final int[] rankedVectorIds, final int rankedFileId) {
     this.record = record;
     this.scoreKey = scoreKey;
     this.score = score;
     this.deferredBy = deferredBy;
     this.rankedVectorIds = deferredBy != null ? rankedVectorIds : null;
+    this.rankedFileId = rankedFileId;
   }
 
   /**
@@ -229,14 +233,16 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
   /**
    * Whether the record just read is the one the search ranked (issue #14881). Asked once, after the first read: the read pins the
    * content, and a delete takes the ids of its record out of the index in its own commit, so ids still live after the read prove the
-   * read found the record ranked. A record that took the RID since has ids of its own.
+   * read found the record ranked. A record that took the RID since has ids of its own. A compaction since the row was made renumbered
+   * every id, so they tell nothing: the row keeps what it read, as before the check. The ids are read before the file id, the
+   * compaction swaps the file before it publishes the new ids.
    */
   private boolean isTheRankedRecord() {
     final int[] ranked = rankedVectorIds;
     if (ranked == null)
       return true;
     rankedVectorIds = null;
-    if (Arrays.equals(deferredBy.liveVectorIdsOf(record.getIdentity()), ranked))
+    if (Arrays.equals(deferredBy.liveVectorIdsOf(record.getIdentity()), ranked) || deferredBy.getFileId() != rankedFileId)
       return true;
     recordGone = true;
     recordReplaced = true;

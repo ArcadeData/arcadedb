@@ -496,7 +496,7 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
    * read then loads the inserted record (issue #14881). The row keeps the ids of the vectors the index held for the RID when it was
    * made ({@link LSMVectorIndex#liveVectorIdsOf}) and compares them once after its first read: a record that took the RID has ids of
    * its own, and the row answers no property, as for a delete, rather than the properties of another record next to the distance
-   * of the one ranked.
+   * of the one ranked. A compaction in between renumbers every id, and the row then answers what it read.
    * <p>
    * The record is read as before where reading it does more than load it: a read listener or trigger on the database or on the
    * type sees (and can veto) every record the search hands out, and an index the calling transaction wrote to answers its own
@@ -559,14 +559,17 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       // row of the answer (it costs a candidate, as a committed delete does). Asked first: once the commit concludes the mark goes, after
       // the pages are published or the vector is taken back, so the vector of an unmarked record is live only when the record is there
       if (deferredBy.isPutByCommitInFlight(rid))
-        return new ScoredRecordRow((Document) db.lookupByRID(rid, true), DISTANCE, distance, deferredBy, null);
+        return new ScoredRecordRow((Document) db.lookupByRID(rid, true), DISTANCE, distance, deferredBy, null, -1);
+      // before the ids, see ScoredRecordRow.isTheRankedRecord
+      final int fileId = deferredBy.getFileId();
       final int[] vectorIds = deferredBy.liveVectorIdsOf(rid);
       if (vectorIds.length == 0)
         return null;
       // Under REPEATABLE_READ the lookup reads the record all the same, and a record that is gone throws as it always did. A record read
       // now has nothing to compare later (issue #14881)
       final Document record = (Document) db.lookupByRID(rid, false);
-      return new ScoredRecordRow(record, DISTANCE, distance, deferredBy, ((BaseRecord) record).getBuffer() == null ? vectorIds : null);
+      return new ScoredRecordRow(record, DISTANCE, distance, deferredBy, ((BaseRecord) record).getBuffer() == null ? vectorIds : null,
+          fileId);
     } catch (final RecordNotFoundException e) {
       return null;
     }
