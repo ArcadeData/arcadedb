@@ -568,7 +568,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
   protected ResultSet executeCommand(final Database database, final String language, final String command,
       final Map<String, Object> paramMap) {
-    final Object params = mapParams(paramMap);
+    final Object params = mapParams(language, paramMap);
     if (params instanceof Object[] objects)
       return database.command(language, command, httpServer.getServer().getConfiguration(), objects);
     return database.command(language, command, httpServer.getServer().getConfiguration(), (Map<String, Object>) params);
@@ -576,7 +576,7 @@ public class PostCommandHandler extends AbstractQueryHandler {
 
   protected void executeCommandAsync(final Database database, final String language, final String command,
       final Map<String, Object> paramMap) {
-    final Object params = mapParams(paramMap);
+    final Object params = mapParams(language, paramMap);
 
     final AsyncResultsetCallback callback = new AsyncResultsetCallback() {
       @Override
