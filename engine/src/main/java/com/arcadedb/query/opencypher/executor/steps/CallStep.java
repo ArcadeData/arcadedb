@@ -33,6 +33,7 @@ import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
@@ -423,6 +424,13 @@ public class CallStep extends AbstractExecutionStep {
         merged.setProperty(prop, callResult.getProperty(prop));
       }
     }
+
+    // A write procedure can move a node to another type (a label write: apoc.refactor.mergeNodes does when the labels differ), which
+    // deletes the record the input row still names. The call has run for every input row by now, so the row follows every move,
+    // as a row does after SET n:Label: the clauses after the CALL read the live node under the alias they were matched by
+    final LabelReplacements replacements = LabelReplacements.existing(context);
+    if (replacements != null)
+      replacements.redirect(merged);
 
     return merged;
   }
