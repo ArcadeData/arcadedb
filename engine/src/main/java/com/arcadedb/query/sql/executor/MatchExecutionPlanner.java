@@ -629,7 +629,8 @@ public class MatchExecutionPlanner {
             // If a previous traversal already visited this alias, remove it from further consideration.
             startsToRemove.add(currentAlias);
           } else if ((remainingDependencies.get(currentAlias) == null || remainingDependencies.get(currentAlias).isEmpty())
-              && (pass > 0 || !waitsForAForwardOnlySource(currentNode, visitedNodes, rootCandidates))) {
+              && (pass > 0 || (!waitsForAForwardOnlySource(currentNode, visitedNodes, rootCandidates)
+              && (!visitedNodes.isEmpty() || reachesEveryNodeKeepingForwardOnlyEdgesForward(currentNode, pattern))))) {
             // If it hasn't been visited, and has all dependencies satisfied, visit it.
             startsToRemove.add(currentAlias);
             startingNode = currentNode;
@@ -895,6 +896,29 @@ public class MatchExecutionPlanner {
     if (filter.getWhileCondition() != null && !readsOnlyDepth(filter.getWhileCondition()))
       return true;
     return (filter.getWhileCondition() != null || filter.getMaxDepth() != null) && readsDepth(aliasFilters.get(edge.in.alias));
+  }
+
+  /**
+   * Whether a depth-first pass started at {@code start} reaches every node of {@code pattern} without walking an edge that is walked only
+   * forward from its target. Only the first edge of the schedule gets a root step: a node that no walk from the start reaches would
+   * be left to a later pass, which starts at an alias nothing has bound, so its edge would be walked from nothing and the pattern would answer
+   * no rows. A start that cannot reach every node that way is skipped while another start can.
+   */
+  private boolean reachesEveryNodeKeepingForwardOnlyEdgesForward(final PatternNode start, final Pattern pattern) {
+    final Set<PatternNode> reached = new HashSet<>();
+    final ArrayDeque<PatternNode> queue = new ArrayDeque<>();
+    reached.add(start);
+    queue.add(start);
+    while (!queue.isEmpty()) {
+      final PatternNode current = queue.poll();
+      for (final PatternEdge edge : current.out)
+        if (reached.add(edge.in))
+          queue.add(edge.in);
+      for (final PatternEdge edge : current.in)
+        if (!walksOnlyForward(edge) && reached.add(edge.out))
+          queue.add(edge.out);
+    }
+    return reached.size() == pattern.aliasToNode.size();
   }
 
   /**
