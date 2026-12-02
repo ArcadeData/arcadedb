@@ -52,6 +52,7 @@ import com.arcadedb.event.*;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
+import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -215,6 +216,10 @@ public class LocalSchema implements Schema {
       LSMTreeIndexCompacted.UNIQUE_INDEX_EXT, //
       LSMTreeIndexCompacted.NOTUNIQUE_INDEX_EXT, //
       LSMTreeIndexBloomFilter.FILE_EXT);
+
+  // The statuses an index is taken out of service from, and given back from, by the statements that drop indexes (executeDroppingFiles)
+  private static final IndexInternal.INDEX_STATUS[]          AVAILABLE_ONLY                = { IndexInternal.INDEX_STATUS.AVAILABLE };
+  private static final IndexInternal.INDEX_STATUS[]          UNAVAILABLE_ONLY              = { IndexInternal.INDEX_STATUS.UNAVAILABLE };
 
   final               IndexFactory                           indexFactory                  = new IndexFactory();
   /**
@@ -4193,6 +4198,10 @@ public class LocalSchema implements Schema {
    */
   public <RET> RET executeDroppingFiles(final String statement, final Collection<Integer> filesToProbe,
       final Collection<Integer> filesToLock, final Collection<? extends IndexInternal> indexesToDrop, final Callable<RET> mutation) {
+    // BEFORE THE FIRST STATE CHANGE OF THE MUTATION, WHICH CAN BE ONE OF AN OBJECT IT DOES NOT RESTORE WHEN THE SCHEMA FRAME REFUSES IT
+    // LATER: A TypeIndex TAKES ITS SUB-INDEXES OUT OF SERVICE BEFORE IT ASKS THE SCHEMA TO DROP THEM (issue #14360), and so does the
+    // taking of the indexes below
+    requireReadWriteMode(statement);
     requireFilesCanBeDeleted(statement, filesToProbe);
     final List<IndexInternal> taken = takeIndexesOutOfServiceForDrop(statement, indexesToDrop);
     try {
@@ -4233,8 +4242,21 @@ public class LocalSchema implements Schema {
         index.setStatus(UNAVAILABLE_ONLY, IndexInternal.INDEX_STATUS.AVAILABLE);
   }
 
-  private static final IndexInternal.INDEX_STATUS[] AVAILABLE_ONLY   = { IndexInternal.INDEX_STATUS.AVAILABLE };
-  private static final IndexInternal.INDEX_STATUS[] UNAVAILABLE_ONLY = { IndexInternal.INDEX_STATUS.UNAVAILABLE };
+  /**
+   * Refuses, before anything changes, a statement that creates, moves or deletes files of a database open in read-only mode: that
+   * handle owns nothing of its directory, and the schema it would then write is never saved (issue #14360). The one test of the mode
+   * for every door a schema change takes: {@link #recordFileChanges}, {@link #executeDroppingFiles} and the rename of a type, which
+   * moves its files before it opens a frame. Never refuses while the schema is being loaded: that is no change of it, and
+   * {@link #recordFileChanges} does not frame it either.
+   *
+   * @param statement what the statement does, for the message: "drop the index 'T[p]'"
+   *
+   * @throws DatabaseIsReadOnlyException when the database is open in read-only mode
+   */
+  void requireReadWriteMode(final String statement) {
+    if (database.getMode() == ComponentFile.MODE.READ_ONLY && !readingFromFile && loadInRamCompleted)
+      throw new DatabaseIsReadOnlyException("Cannot " + statement + ": the database is open in read-only mode");
+  }
 
   /**
    * Reports every file the drop of a type probed as its own and did not delete (issue #10866). The probe names "the files this
@@ -5364,6 +5386,7 @@ public class LocalSchema implements Schema {
                       // the full ancestor chain: reading it as anything else would make put/remove miss them.
                       index = new LSMTreeGeoIndex((LSMTreeIndex) index, precision, GeoIndexMetadata.readTokenization(indexJSON),
                           GeoIndexMetadata.readPlanar(indexJSON));
+                      ((LSMTreeGeoIndex) index).setBoundedDetail(GeoIndexMetadata.readBoundedDetail(indexJSON));
                       publishIndexDuringLoad(registeredName, index);
                     } else if (configuredIndexType.equalsIgnoreCase(Schema.INDEX_TYPE.LSM_SPARSE_VECTOR.toString())) {
                       final LSMSparseVectorIndexMetadata sparseMeta = new LSMSparseVectorIndexMetadata(typeName, properties, -1);
@@ -7173,6 +7196,10 @@ public class LocalSchema implements Schema {
         throw new DatabaseOperationException("Error on updating the schema", e);
       }
     }
+
+    // A DATABASE OPEN IN READ-ONLY MODE OWNS NOTHING OF ITS DIRECTORY: A SCHEMA CHANGE THROUGH THE JAVA API USED TO CREATE FILES THERE AND, FOR A
+    // DROP, DELETE THE FILES OF THE TYPE OR THE INDEX (THE SQL STATEMENTS AND THE RECORD WRITES WERE REFUSED, THIS WAS NOT)
+    requireReadWriteMode("change the schema");
 
     // READ AND MARKED UNDER THE WRITE LOCK, INSIDE THE CALLBACK BELOW (issue #11040): read before the lock, it is stale by
     // the time a caller that waited for the lock decides whether to restore it

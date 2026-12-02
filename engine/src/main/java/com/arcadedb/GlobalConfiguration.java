@@ -1040,8 +1040,9 @@ public enum GlobalConfiguration {
       """
       Comma-separated list of CIDR ranges that LOAD CSV remote http(s) fetches are NOT allowed to reach. Enforced against the \
       resolved IP address of the target host and re-checked on every redirect hop to prevent Server-Side Request Forgery (SSRF). \
-      Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), carrier-grade \
-      NAT, multicast and reserved ranges. Set to an empty string to disable IP filtering (not recommended).""",
+      Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), the cloud \
+      host endpoint 168.63.129.16, IPv6 site-local, carrier-grade NAT, multicast and reserved ranges. Set to an empty string \
+      to disable IP filtering (not recommended).""",
       String.class, IPAddressBlocklist.DEFAULT_RESERVED_RANGES),
 
   OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH("arcadedb.opencypher.loadCsv.maxRecordLength", SCOPE.DATABASE,
@@ -4997,8 +4998,9 @@ public enum GlobalConfiguration {
       if (iValue instanceof Class)
         return iValue;
       try {
-        return Class.forName(iValue.toString().trim());
-      } catch (final ClassNotFoundException e) {
+        // not initialized: naming a class in a setting must not run its static initializer
+        return Class.forName(iValue.toString().trim(), false, GlobalConfiguration.class.getClassLoader());
+      } catch (final ClassNotFoundException | LinkageError e) {
         throw new IllegalArgumentException(
             "Value '" + iValue + "' of setting '" + key + "' does not name a class that can be loaded", e);
       }
