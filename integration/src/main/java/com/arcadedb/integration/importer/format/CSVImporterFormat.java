@@ -124,6 +124,22 @@ public class CSVImporterFormat extends AbstractImporterFormat {
   }
 
   /**
+   * Switches off univocity's comment handling. Its default comment character is '#', so every row whose first value is
+   * not quoted and starts with '#' (a hex colour, a "#1" ticket id, a hashtag) was dropped without a word, anywhere
+   * below the header, in the analysis and in the load alike (issue #14238). The only comment block the importer
+   * supports is the leading one, which {@code Parser} removes before any format reads the source.
+   * <p>
+   * Both switches on purpose. {@code setCommentProcessingEnabled(false)} is the one the row loop obeys: it lives on the
+   * settings rather than on the format, so a later {@code setFormat()} cannot undo it, and it does not depend on a NUL
+   * never opening a row. The comment character is cleared too because the format detector reads it straight from the
+   * format and would otherwise still leave '#' rows out of its sample.
+   */
+  private static void disableComments(final CommonParserSettings<?> parserSettings) {
+    parserSettings.setCommentProcessingEnabled(false);
+    parserSettings.getFormat().setComment('\0');
+  }
+
+  /**
    * Configures {@code parserSettings} with the delimiter in force, the ONE way, so the schema analysis and the row
    * load cannot split the same file into different columns.
    * <p>
@@ -1323,6 +1339,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
     parserSettings.setReadInputOnSeparateThread(false);
 
+    disableComments(parserSettings);
+
     final int maxProperties = settings.getIntValue("maxProperties", 0);
     if (maxProperties > 0)
       parserSettings.setMaxColumns(maxProperties);
@@ -1463,6 +1481,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       final TsvParserSettings tsvParserSettings = new TsvParserSettings();
       tsvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", tsvParserSettings.getMaxColumns()));
       tsvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", tsvParserSettings.getMaxCharsPerColumn()));
+      disableComments(tsvParserSettings);
       return new TsvParser(tsvParserSettings);
     } else {
       final CsvParserSettings csvParserSettings = new CsvParserSettings();
@@ -1479,6 +1498,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         applyDelimiter(csvParserSettings, delimiter);
       csvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", csvParserSettings.getMaxColumns()));
       csvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", csvParserSettings.getMaxCharsPerColumn()));
+      // After setFormat() above, which brings the comment character of the detected format along.
+      disableComments(csvParserSettings);
       return new CsvParser(csvParserSettings);
     }
 
