@@ -60,7 +60,7 @@ public class SQLFunctionDate extends SQLFunctionAbstract {
       date = LocalDateTime.now(ZoneOffset.UTC);
     else if (params[0] instanceof Number number)
       // issue #10850: a whole number of milliseconds - longValue() read 1.9 as 1
-      date = DateUtils.millisToLocalDateTime(requireWholeLongArgument(NAME, number, "millis"), null);
+      date = DateUtils.millisToLocalDateTime(requireWholeLongArgument(NAME, number, "millis"), "UTC");
     else if (params[0] instanceof String dateAsString) {
       try {
         // params[1] can be a format string (positional) or a full options map { format, timezone }.
