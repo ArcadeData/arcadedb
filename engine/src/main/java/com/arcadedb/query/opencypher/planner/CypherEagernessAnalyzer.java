@@ -823,6 +823,7 @@ public final class CypherEagernessAnalyzer {
         if (unwound != null)
           own.add(unwound);
       }
+      case CALL -> bindYielded((CallClause) clause.getClause(), bound, own);
       case WITH -> projectBodyScope(((WithClause) clause.getClause()).getItems(), bound, own);
       default -> {
       }
@@ -867,6 +868,26 @@ public final class CypherEagernessAnalyzer {
     }
   }
 
+  /**
+   * The names a procedure yields hold values of its own, a name it yields over one the body already holds ({@code YIELD node AS n}
+   * over an imported {@code n}) replaces that one. {@code YIELD *} names outputs the analysis does not know, so every name in scope
+   * is taken to be replaced.
+   */
+  private static void bindYielded(final CallClause call, final Set<String> bound, final Set<String> own) {
+    if (call.isYieldAll()) {
+      own.addAll(bound);
+      return;
+    }
+    if (!call.hasYield())
+      return;
+    for (final CallClause.YieldItem item : call.getYieldItems()) {
+      final String name = item.getOutputName();
+      bindName(name, bound, own);
+      if (name != null)
+        own.add(name);
+    }
+  }
+
   /** A name a clause of the body binds that the body had not bound yet is a new variable of its own, not a reference. */
   private static void bindName(final String name, final Set<String> bound, final Set<String> own) {
     if (name != null && bound.add(name))
@@ -879,8 +900,9 @@ public final class CypherEagernessAnalyzer {
    * as a conflict.
    */
   public boolean needsBarrierForWriteProcedure() {
-    // it can also write any property a clause ahead of it read (issue #11005)
-    return anyRead || !pendingPropertyReads.isEmpty();
+    // it can also write any property a clause ahead of it read (issue #11005), and any label a clause ahead of it read for another
+    // row, as a label write through a variable the planner cannot name does (issue #13655)
+    return anyRead || !pendingPropertyReads.isEmpty() || !pendingLabelReads.isEmpty();
   }
 
   /**

@@ -162,9 +162,32 @@ class CypherCallBodyWritesReadByOuterMatchTest extends TestHelper {
         .doesNotContain("EAGER");
     assertThat(explain(prefix + "CALL { WITH n MERGE (m:A {p: 1500}) ON MATCH SET m:C } RETURN before")).as("a variable of the MERGE")
         .contains("EAGER");
-    // an UNWIND replaces the value of a name the body already holds
+    // an UNWIND replaces the value of a name the body already holds, and so does a procedure that yields over it
     assertThat(explain(prefix + "CALL (n) { MATCH (m:A) UNWIND [m] AS n SET n:C } RETURN before")).as("a name an UNWIND rebinds")
         .contains("EAGER");
+    assertThat(explain(prefix + "CALL (n) { CALL db.labels() YIELD label AS n SET n:C } RETURN before")).as("a name a YIELD rebinds")
+        .contains("EAGER");
+    assertThat(explain(prefix + "CALL (n) { CALL db.labels() YIELD * SET n:C } RETURN before")).as("a YIELD * may rebind any name")
+        .contains("EAGER");
+    assertThat(explain(prefix + "CALL (n) { CALL db.labels() YIELD label SET n:C } RETURN before")).as("a YIELD of another name")
+        .doesNotContain("EAGER");
+  }
+
+  /**
+   * A write procedure writes what the planner cannot name, a label of any node among them, so the labels a clause ahead of it read
+   * for the rows (after an aggregation closed the enumeration) are weighed as a label write through an unknown variable would be.
+   */
+  @Test
+  void aWriteProcedureIsWeighedForTheLabelsReadForTheRowsAhead() {
+    seedLabelA();
+    final String prefix = "MATCH (n:A) WITH n, count(n) AS c WITH n, labels(n) AS before ";
+    final String relabel = "apoc.do.when(true, 'MATCH (m:A) SET m:C RETURN 1 AS x', 'RETURN 0 AS x') YIELD value";
+    assertThat(explain(prefix + "CALL " + relabel + " RETURN before")).as("a write procedure of the statement").contains("EAGER");
+    assertThat(explain(prefix + "CALL { CALL " + relabel + " RETURN value } RETURN before")).as("in the body of a subquery")
+        .contains("EAGER");
+    assertThat(explain(prefix + "CALL db.labels() YIELD label RETURN before")).as("a procedure that reads").doesNotContain("EAGER");
+    assertThat(explain("MATCH (n:A) WITH n, count(n) AS c CALL " + relabel + " RETURN c")).as("no label of a row is read")
+        .doesNotContain("EAGER");
   }
 
   @Test
