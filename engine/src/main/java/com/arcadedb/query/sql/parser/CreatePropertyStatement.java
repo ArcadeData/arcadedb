@@ -23,7 +23,6 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.ExistingRecordsCheck;
-import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.SchemaException;
@@ -110,13 +109,11 @@ public class CreatePropertyStatement extends DDLStatement {
           "Property '" + typeName + "." + propertyName.getStringValue() + "' already exists");
 
     final Type type = Type.valueOf(propertyType.getStringValue().toUpperCase(Locale.ENGLISH));
-    final String ofTypeAsString = ofType != null ? ofType.getStringValue() : null;
 
-    // The CUSTOM values are computed BEFORE anything is created, as CREATE TYPE computes its own: a value that cannot be computed refuses
-    // the statement before it has changed the schema, and a user expression never runs under the write lock the frame below holds
-    final Map<String, Object> customValues = new LinkedHashMap<>();
-    for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet())
-      customValues.put(entry.getKey().getStringValue(), entry.getValue().execute((Identifiable) null, context));
+    // The CUSTOM values are read before the property exists: a value the statement refuses (one that needs a record, issue #12809)
+    // must not leave the property it was declared on behind, and a user expression never runs under the write lock the frame below holds
+    final Map<String, Object> customValues = evaluateCustomProperties(context);
+    final String ofTypeAsString = ofType != null ? ofType.getStringValue() : null;
 
     // ONE SCHEMA PUBLICATION FOR THE WHOLE STATEMENT, as for CREATE TYPE (issue #10147): the property, each attribute, the check of the
     // stored records and the CUSTOM values used to be a publication of schema.json of their own, so a process that died between them left
@@ -164,6 +161,16 @@ public class CreatePropertyStatement extends DDLStatement {
         result.setProperty("custom", new LinkedHashMap<>(customValues));
       }
     });
+  }
+
+  /** The {@code CUSTOM} values of the statement, computed, in the order they were declared. */
+  private Map<String, Object> evaluateCustomProperties(final CommandContext context) {
+    if (customProperties.isEmpty())
+      return Map.of();
+    final Map<String, Object> evaluated = new LinkedHashMap<>();
+    for (final Map.Entry<Identifier, Expression> entry : customProperties.entrySet())
+      evaluated.put(entry.getKey().getStringValue(), PropertyAttributeValues.evaluateConstant(entry.getValue(), context));
+    return evaluated;
   }
 
   @Override
