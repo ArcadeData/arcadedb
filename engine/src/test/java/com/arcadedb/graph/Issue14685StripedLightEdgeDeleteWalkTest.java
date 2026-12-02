@@ -35,7 +35,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class Issue14685StripedLightEdgeDeleteWalkTest extends TestHelper {
   // Large enough that the generation 0 chain has more than one segment, which is when the walk misses a twin
   private static final int THRESHOLD = 64;
-  private static final int GENERATIONS = 3;
+  private static final int TWINS = 3;
 
   private RID hub;
   private RID x;
@@ -74,9 +74,9 @@ class Issue14685StripedLightEdgeDeleteWalkTest extends TestHelper {
     assertDeletes("DELETE FROM L WHERE @out = " + x + " AND @in = " + hub, x, hub);
   }
 
-  /** One twin from -> to in each generation of the striped list of the hub, with enough other edges in between. */
+  /** TWINS twins from -> to, each followed by 4 x THRESHOLD other edges of the hub, so the hub list is striped with more than one generation. */
   private void createTwins(final RID from, final RID to, final Vertex.DIRECTION stripedDirection) {
-    for (int g = 0; g < GENERATIONS; g++)
+    for (int g = 0; g < TWINS; g++)
       database.transaction(() -> {
         from.asVertex().newEdge("L", to.asVertex());
         for (int i = 0; i < THRESHOLD * 4; i++)
@@ -89,20 +89,20 @@ class Issue14685StripedLightEdgeDeleteWalkTest extends TestHelper {
     final VertexInternal vertex = (VertexInternal) hub.asVertex();
     final RID head = stripedDirection == Vertex.DIRECTION.IN ? vertex.getInEdgesHeadChunk() : vertex.getOutEdgesHeadChunk();
     assertThat(((StripeDirectory) database.lookupByRID(head, true)).getGenerationCount() > 1).isTrue();
-    assertThat(countTwins(from, to)).isEqualTo(GENERATIONS);
+    assertThat(countTwins(from, to)).isEqualTo(TWINS);
   }
 
   private void assertDeletes(final String delete, final RID from, final RID to) {
     database.transaction(() -> {
       try (final ResultSet rs = database.command("sql", delete)) {
-        assertThat(rs.next().<Number>getProperty("count").longValue()).isEqualTo(GENERATIONS);
+        assertThat(rs.next().<Number>getProperty("count").longValue()).isEqualTo(TWINS);
       }
     });
 
     assertThat(countTwins(from, to)).isZero();
     // only the twins are gone: the other edges of the super-node stay
     assertThat(from.asVertex().countEdges(Vertex.DIRECTION.OUT, "L") + to.asVertex().countEdges(Vertex.DIRECTION.IN, "L"))
-        .isEqualTo((long) GENERATIONS * THRESHOLD * 4);
+        .isEqualTo((long) TWINS * THRESHOLD * 4);
   }
 
   private long countTwins(final RID from, final RID to) {
