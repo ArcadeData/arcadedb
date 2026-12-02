@@ -107,12 +107,14 @@ class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
 
   /**
    * A cluster configured with {@code arcadedb.ha.readConsistency=linearizable} reads LINEARIZABLE with no header at all: the gate
-   * has to resolve the level the way the HA branch does, not from the headers alone.
+   * has to resolve the level the way the HA branch does, not from the headers alone. The setting is SCOPE.SERVER, so an operator
+   * puts it in the server configuration (the file, or {@code SET SERVER SETTING}); {@code ALTER DATABASE} refuses it. The
+   * database's own configuration never holds it.
    */
   @Test
-  void aLinearizableDefaultIsRefusedWithNoHeader() throws Exception {
+  void aLinearizableServerDefaultIsRefusedWithNoHeader() throws Exception {
     final ArcadeDBServer server = getServer(0);
-    GlobalConfiguration.HA_READ_CONSISTENCY.setValue("linearizable");
+    server.getConfiguration().setValue(GlobalConfiguration.HA_READ_CONSISTENCY, "linearizable");
     server.setDatabaseWrapper(db -> db);
     try {
       assertThat(query()).as("no header, the configured default is LINEARIZABLE").isEqualTo(503);
@@ -121,6 +123,20 @@ class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
       server.rewrapDatabases();
 
       assertThat(query()).isEqualTo(200);
+    } finally {
+      server.setDatabaseWrapper(null);
+    }
+  }
+
+  /** The same default given as a system property or an environment variable, which reaches the process-wide setting. */
+  @Test
+  void aLinearizableProcessDefaultIsRefusedWithNoHeader() throws Exception {
+    final ArcadeDBServer server = getServer(0);
+    GlobalConfiguration.HA_READ_CONSISTENCY.setValue("linearizable");
+    server.setDatabaseWrapper(db -> db);
+    try {
+      assertThat(query()).as("no header, the process-wide default is LINEARIZABLE").isEqualTo(503);
+      assertThat(query(CONSISTENCY, "eventual")).as("an explicit EVENTUAL overrides the default").isEqualTo(200);
     } finally {
       server.setDatabaseWrapper(null);
     }
