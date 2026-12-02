@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentCallback;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -1278,6 +1279,27 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   @Override
   public void onError(final ErrorCallback callback) {
     onErrorCallback = callback;
+  }
+
+  /**
+   * What an index's after-commit hook calls to schedule its compaction (issue #14191): creates the executor of the database like
+   * {@code database.async()} does, but SKIPS the compaction instead of creating it - or throwing - when the database is closing
+   * or closed. The hook runs inside a commit, after the WAL point of no return, where an exception fences the database (#6505),
+   * and an executor created once the close has decided it has none to stop is one the close can only stop by joining workers
+   * that wait for the lock it holds. Nothing is lost by the skip: the close flushes the index, and a compaction still due is
+   * scheduled by the first commit past the threshold after the reopen.
+   *
+   * @param database the database the index belongs to, whichever wrapper it is served through
+   * @param index    the index that crossed its compaction threshold
+   */
+  public static void compactUnlessClosing(final DatabaseInternal database, final IndexInternal index) {
+    // The embedded instance, as Profiler does: scheduling background work of the engine is not a client request, so the
+    // client gates of the wrappers do not apply to it
+    if (database.getEmbedded() instanceof final LocalDatabase local) {
+      final DatabaseAsyncExecutorImpl executor = local.getAsyncUnlessClosing();
+      if (executor != null)
+        executor.compact(index);
+    }
   }
 
   public void compact(final IndexInternal index) {

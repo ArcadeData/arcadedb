@@ -81,9 +81,11 @@ class Issue12880FormatTotalOutputTest extends TestHelper {
   @Test
   void aDecimalSpelledOutAgainAndAgainIsRefused() {
     final String pattern = "%.0f" + "%<.0f".repeat(FIELDS);
-    assertThatThrownBy(() -> run("SELECT format('" + pattern + "', '1e999999'.asDecimal()) AS v")).isInstanceOf(
+    // the decimal arrives as a parameter: a text of that exponent is no decimal asDecimal() reads
+    final BigDecimal huge = new BigDecimal("1E+999999");
+    assertThatThrownBy(() -> run("SELECT format('" + pattern + "', :decimal) AS v", huge)).isInstanceOf(
         IllegalArgumentException.class).hasMessageContaining("more than " + StringUtils.MAX_FORMAT_OUTPUT);
-    assertThatThrownBy(() -> run("SELECT '1e999999'.asDecimal().format('" + pattern + "') AS v")).isInstanceOf(
+    assertThatThrownBy(() -> run("SELECT :decimal.format('" + pattern + "') AS v", huge)).isInstanceOf(
         IllegalArgumentException.class);
     assertThatThrownBy(() -> StringUtils.format("format", "%1$.0f".repeat(FIELDS + 1), new BigDecimal("1E+999999"))).isInstanceOf(
         IllegalArgumentException.class);
@@ -372,6 +374,12 @@ class Issue12880FormatTotalOutputTest extends TestHelper {
 
   private Object run(final String sql, final String text) {
     try (final ResultSet rs = database.query("sql", sql, Map.of("text", text))) {
+      return rs.next().getProperty("v");
+    }
+  }
+
+  private Object run(final String sql, final BigDecimal decimal) {
+    try (final ResultSet rs = database.query("sql", sql, Map.of("decimal", decimal))) {
       return rs.next().getProperty("v");
     }
   }
