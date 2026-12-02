@@ -1395,6 +1395,70 @@ class VectorNeighborsPrefilterTest {
       assertThat(first.get("pid")).isInstanceOf(Integer.class);
     }
 
+    /**
+     * Issue #14881: a commit deleted a ranked record after the search made its row, and an insert took its RID before the row was read.
+     * The read loaded the inserted record, and the row answered its properties next to the distance of the record ranked. It answers no
+     * property now, as for a delete, and the {@code record} key does not hand the other record on.
+     */
+    @Test
+    void aRecordThatTookTheRidOfARankedOneIsNotAnsweredForIt() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      // the vector of the record created last, so the nearest row is of the last slot of the page, the one the next insert takes
+      final List<Result> rows = rows("SELECT expand(vectorNeighbors('Doc[vector]', ?, 10))", vectorOfPid(29));
+      assertThat(rows).hasSize(10);
+      final Result replacedRow = rows.getFirst();
+      final RID ranked = replacedRow.getProperty("@rid");
+      assertThat(replacedRow.<Float>getProperty("distance")).isEqualTo(0.0f);
+
+      database.transaction(() -> ranked.asDocument().delete());
+      final RID[] taken = new RID[1];
+      database.transaction(() -> taken[0] = database.newDocument("Doc").set("pid", 1_000, "vector", vectorOfPid(0)).save().getIdentity());
+      // self-check: the insert took the RID of the record the search ranked
+      assertThat(taken[0]).isEqualTo(ranked);
+
+      assertThat(replacedRow.<Object>getProperty("pid")).isNull();
+      assertThat(replacedRow.<Object>getProperty("vector")).isNull();
+      assertThat(replacedRow.<Object>getProperty(ScoredRecordRow.RECORD)).isNull();
+      assertThat(replacedRow.<RID>getProperty("@rid")).isEqualTo(ranked);
+      // the other rows read their own records
+      assertThat(rows.subList(1, 10)).allSatisfy(r -> assertThat(r.<Integer>getProperty("pid")).isNotNull().isNotEqualTo(1_000));
+    }
+
+    /** Issue #14881: the same, read through the eager copy that {@code SELECT *} and the JSON of a row take. */
+    @Test
+    void aRecordThatTookTheRidOfARankedOneIsNotCopiedIntoTheRow() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+
+      database.transaction(() -> ranked.asDocument().delete());
+      final RID[] taken = new RID[1];
+      database.transaction(() -> taken[0] = database.newDocument("Doc").set("pid", 1_000, "vector", vectorOfPid(0)).save().getIdentity());
+      assertThat(taken[0]).isEqualTo(ranked);
+
+      assertThat(first.keySet()).containsExactlyInAnyOrder("@rid", "@type", "distance");
+      assertThat(first.get("pid")).isNull();
+    }
+
+    /** The check of issue #14881 does not mistake an update of the record that kept its vector for a replacement. */
+    @Test
+    void aRowReadsAnUpdateOfItsRecordThatKeptTheVector() {
+      createDocs(30, "", 0);
+      indexOf().buildVectorGraphNow();
+      final ScoredRecordRow first = neighbours(vectorOfPid(29)).getFirst();
+      final RID ranked = first.getRecord().getIdentity();
+      assertThat(isUnread(first)).isTrue();
+
+      database.transaction(() -> ranked.asDocument().modify().set("payload", "updated").save());
+
+      assertThat(first.get("payload")).isEqualTo("updated");
+      assertThat(first.get("pid")).isEqualTo(29);
+      assertThat(first.get(ScoredRecordRow.RECORD)).isNotNull();
+    }
+
     /** A delete through the API takes the vector out of the index in its own commit: the deferred row never sees it. */
     @Test
     void aCommittedDeleteCostsNoAnswerRow() {
@@ -1483,6 +1547,15 @@ class VectorNeighborsPrefilterTest {
       final float[] v = new float[DIMENSIONS];
       for (int i = 0; i < DIMENSIONS; i++)
         v[i] = random.nextFloat();
+      return v;
+    }
+
+    /** The vector {@link #createDocs} gives the record of {@code pid}. */
+    private static float[] vectorOfPid(final int pid) {
+      final Random random = new Random(42);
+      float[] v = null;
+      for (int i = 0; i <= pid; i++)
+        v = query(random);
       return v;
     }
   }

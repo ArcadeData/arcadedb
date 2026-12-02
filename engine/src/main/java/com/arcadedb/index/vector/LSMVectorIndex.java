@@ -12217,11 +12217,23 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * that is in the index before and after the commit would be dropped from a search result as stale.
    */
   public boolean hasLiveVector(final RID rid) {
-    if (vectorIndex().getVectorIdsForRid(rid).length > 0)
-      return true;
+    return liveVectorIdsOf(rid).length > 0;
+  }
+
+  /**
+   * The ids of the live vectors of {@code rid} in the committed index, empty when it holds none, under the same rules as
+   * {@link #hasLiveVector(RID)}. They tell a record from one that took its RID later (issue #14881): a delete takes the ids of its
+   * record out of the index in the commit that deletes it, and an insert is given ids of its own, so a caller that hands a search
+   * result on without reading its record keeps them, reads the record, and compares them again. A renumbering compaction gives
+   * every vector a new id, and the record then compares as replaced.
+   */
+  public int[] liveVectorIdsOf(final RID rid) {
+    final int[] ids = vectorIndex().getVectorIdsForRid(rid);
+    if (ids.length > 0)
+      return ids;
     lock.readLock().lock();
     try {
-      return vectorIndex().getVectorIdsForRid(rid).length > 0;
+      return vectorIndex().getVectorIdsForRid(rid);
     } finally {
       lock.readLock().unlock();
     }

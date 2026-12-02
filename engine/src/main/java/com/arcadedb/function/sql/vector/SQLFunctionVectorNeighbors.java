@@ -18,6 +18,7 @@
  */
 package com.arcadedb.function.sql.vector;
 
+import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
@@ -66,7 +67,8 @@ import java.util.Set;
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
 public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
-  public static final String NAME = "vector.neighbors";
+  public static final  String NAME     = "vector.neighbors";
+  private static final String DISTANCE = "distance";
 
   private static final Set<String> OPTIONS = Set.of("efSearch", "filter", "where", "groupBy", "groupSize", "maxDistance",
       "rerank");
@@ -438,9 +440,8 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       if (!emitted.add(rid))
         continue;
 
-      final LSMVectorIndex deferredBy = deferringIndexOf(rid, deferring);
-      final Document record = neighbourRecord(db, rid, deferredBy);
-      if (record == null) {
+      final ScoredRecordRow row = neighbourRow(db, rid, deferringIndexOf(rid, deferring), neighbor.getSecond());
+      if (row == null) {
         // Skip records that no longer exist in the bucket (issue #3717).
         // This can happen when the vector index has stale entries pointing to deleted records,
         // e.g., after crash recovery, backup restore, or index/storage inconsistencies. A deferred row only lands here when the
@@ -452,7 +453,7 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       }
 
       if (groupBy != null) {
-        final Object groupKey = readNestedField(record, groupBy);
+        final Object groupKey = readNestedField(row.getRecord(), groupBy);
         // A commit since the search ranked it updated the field, or gave the RID to a record it inserted (issue
         // #10002): the row would open a group the searches never filled, so it costs a candidate, as a deleted one does
         if (!groupKeyResolver.rankedUnder(rid, groupKey)) {
@@ -465,11 +466,9 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
           continue;
       }
 
-      final float distance = neighbor.getSecond();
-
       // The row exposes the record's properties so they are accessible in outer queries after expand() (e.g., SELECT
       // name, distance FROM (SELECT expand(...))), reading them off the record on demand (issue #10129)
-      result.add(new ScoredRecordRow(record, "distance", distance, deferredBy));
+      result.add(row);
     }
 
     return result;
@@ -492,6 +491,12 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
    * index is repaired instead of probed, as a ghost edge is (#10463). The first property read that finds the record gone
    * reports it ({@link StaleVectorEntryReporter}), naming the repair, when the index still holds the vector: a delete committed
    * between the search and the read takes the vector out of the index too, and is no damage.
+   * <p>
+   * A delete committed between the search and the read can also free the RID for an insert that commits before the read, and the
+   * read then loads the inserted record (issue #14881). The row keeps the ids of the vectors the index held for the RID when it was
+   * made ({@link LSMVectorIndex#liveVectorIdsOf}) and compares them once after its first read: a record that took the RID has ids of
+   * its own, and the row answers no property, as for a delete, rather than the properties of another record next to the distance
+   * of the one ranked.
    * <p>
    * The record is read as before where reading it does more than load it: a read listener or trigger on the database or on the
    * type sees (and can veto) every record the search hands out, and an index the calling transaction wrote to answers its own
@@ -541,22 +546,27 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
   }
 
   /**
-   * The record of a neighbour, read now unless {@code deferredBy} defers the read (see {@link #deferredRecordReads}), or null when
-   * the record is gone.
+   * The row of a neighbour, its record read now unless {@code deferredBy} defers the read (see {@link #deferredRecordReads}), or null
+   * when the record is gone.
    */
-  private static Document neighbourRecord(final BasicDatabase db, final RID rid, final LSMVectorIndex deferredBy) {
+  private static ScoredRecordRow neighbourRow(final BasicDatabase db, final RID rid, final LSMVectorIndex deferredBy, final float distance) {
     try {
       if (deferredBy == null)
-        return (Document) db.lookupByRID(rid, true);
+        return new ScoredRecordRow((Document) db.lookupByRID(rid, true), DISTANCE, distance);
       // The check the read makes (LocalBucket.getRecord), for a row that is made without it
       ((DatabaseInternal) db).checkPermissionsOnFile(rid.getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
       // A record whose vector a commit in flight put may not be published yet (issue #13323): read now, one that cannot be read is no
       // row of the answer (it costs a candidate, as a committed delete does). Asked first: once the commit concludes the mark goes, after
       // the pages are published or the vector is taken back, so the vector of an unmarked record is live only when the record is there
       if (deferredBy.isPutByCommitInFlight(rid))
-        return (Document) db.lookupByRID(rid, true);
-      // Under REPEATABLE_READ the lookup reads the record all the same, and a record that is gone throws as it always did
-      return deferredBy.hasLiveVector(rid) ? (Document) db.lookupByRID(rid, false) : null;
+        return new ScoredRecordRow((Document) db.lookupByRID(rid, true), DISTANCE, distance, deferredBy, null);
+      final int[] vectorIds = deferredBy.liveVectorIdsOf(rid);
+      if (vectorIds.length == 0)
+        return null;
+      // Under REPEATABLE_READ the lookup reads the record all the same, and a record that is gone throws as it always did. A record read
+      // now has nothing to compare later (issue #14881)
+      final Document record = (Document) db.lookupByRID(rid, false);
+      return new ScoredRecordRow(record, DISTANCE, distance, deferredBy, ((BaseRecord) record).getBuffer() == null ? vectorIds : null);
     } catch (final RecordNotFoundException e) {
       return null;
     }
