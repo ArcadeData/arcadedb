@@ -27,6 +27,8 @@ import com.arcadedb.integration.restore.RestoreException;
 import com.arcadedb.integration.restore.RestoreSettings;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SafeHttpFetcher;
@@ -49,7 +51,9 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.spec.KeySpec;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.logging.Level;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -314,15 +318,66 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    * will not restore, years after #7464 stops meaning anything to anyone. The reference lives here instead.
    */
   private void checkRestoredDirectoryIsADatabase(final File databaseDirectory) {
-    if (isUsable(new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME))
-        || isUsable(new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME)))
+    final File schemaFile = isUsable(new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME)) ?
+        new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME) :
+        isUsable(new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME)) ?
+            new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME) :
+            null;
+    if (schemaFile != null) {
+      checkEveryDeclaredBucketHasItsFile(databaseDirectory, schemaFile);
       return;
+    }
 
     throw new RestoreException(
         ("Restore of '%s' aborted: the archive carries no usable '%s' (nor the '%s' ArcadeDB falls back to), so "
             + "the restored directory would not be recognised as a database. It was produced by a backup that "
             + "skipped the file and reported success").formatted(settings.inputFileURL,
             LocalSchema.SCHEMA_FILE_NAME, LocalSchema.SCHEMA_PREV_FILE_NAME));
+  }
+
+  /**
+   * Refuses a restore whose archive lacks the page file of a bucket the schema declares. A database opened on such a directory does
+   * not fail: it logs "Cannot find bucket ... removing it from type configuration", drops the bucket from the type, and the next
+   * schema save makes the loss permanent, after a restore that reported success. The backup archives every registered page file, so
+   * a bucket without its file means the archive was cut down, assembled by hand or damaged.
+   * <p>
+   * A bucket file is named {@code <bucket>.<fileId>.<pageSize>.v<version>.bucket}.
+   */
+  private void checkEveryDeclaredBucketHasItsFile(final File databaseDirectory, final File schemaFile) {
+    final JSONObject types;
+    try {
+      types = new JSONObject(FileUtils.readFileAsString(schemaFile)).getJSONObject("types", null);
+    } catch (final IOException | RuntimeException e) {
+      // A SCHEMA THE OPEN WILL REFUSE OR REPAIR ITSELF IS NOT THIS CHECK'S TO JUDGE
+      return;
+    }
+    if (types == null)
+      return;
+
+    final String[] names = databaseDirectory.list();
+    final List<String> missing = new ArrayList<>();
+    for (final String typeName : types.keySet()) {
+      final JSONObject type = types.getJSONObject(typeName);
+      if (!type.has("buckets"))
+        continue;
+      final JSONArray buckets = type.getJSONArray("buckets");
+      for (int i = 0; i < buckets.length(); i++) {
+        final String bucket = buckets.getString(i);
+        boolean found = false;
+        if (names != null)
+          for (final String name : names)
+            if (name.startsWith(bucket + ".") && name.endsWith(".bucket") && name.substring(bucket.length() + 1).matches("\\d+\\.\\d+\\.v\\d+\\.bucket")) {
+              found = true;
+              break;
+            }
+        if (!found)
+          missing.add(bucket);
+      }
+    }
+
+    if (!missing.isEmpty())
+      throw new RestoreException(("Restore of '%s' aborted: the archive carries no page file for the bucket(s) %s that its schema "
+          + "declares, so the restored database would lose their records").formatted(settings.inputFileURL, missing));
   }
 
   private static boolean isUsable(final File file) {

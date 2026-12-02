@@ -1,0 +1,116 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.integration.restore;
+
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.integration.TestHelper;
+import com.arcadedb.integration.backup.Backup;
+import com.arcadedb.utility.FileUtils;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.Collections;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * An archive that lacks the page file of a bucket its schema declares restored without an error: the database opened, logged
+ * "Cannot find bucket ... removing it from type configuration", and lost the bucket's records for good at the next schema save. The
+ * restore now refuses it, on the sequential walk and on the parallel path, and leaves the destination as it found it.
+ */
+class RestoreDeclaredBucketFilesTest {
+  private static final String DATABASE_PATH = "target/databases/restore-declared-buckets";
+  private static final String RESTORED_PATH = "target/databases/restore-declared-buckets-restored";
+  private static final String ARCHIVE       = "target/restore-declared-buckets.zip";
+  private static final String CUT           = "target/restore-declared-buckets-cut.zip";
+  private static final int    RECORDS       = 400;
+
+  @BeforeEach
+  void buildTheArchive() {
+    clean();
+    try (final Database database = new DatabaseFactory(DATABASE_PATH).create()) {
+      database.getSchema().buildDocumentType().withName("Doc").withTotalBuckets(3).create();
+      database.getSchema().createVertexType("V");
+      database.getSchema().createEdgeType("E");
+      database.transaction(() -> {
+        for (int i = 0; i < RECORDS; i++)
+          database.newDocument("Doc").set("id", i).save();
+        database.newVertex("V").save().newEdge("E", database.newVertex("V").save());
+      });
+      new Backup(database, ARCHIVE).setVerboseLevel(0).backupDatabase();
+    }
+    TestHelper.checkActiveDatabases();
+  }
+
+  @AfterEach
+  void clean() {
+    FileUtils.deleteRecursively(new File(DATABASE_PATH));
+    FileUtils.deleteRecursively(new File(RESTORED_PATH));
+    new File(ARCHIVE).delete();
+    new File(CUT).delete();
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = { 0, 3 })
+  void anArchiveWithoutTheFileOfADeclaredBucketIsRefused(final int threads) throws IOException {
+    copyArchiveWithout("Doc_1.");
+
+    assertThatThrownBy(() -> restore(CUT, threads)).as("restoreThreads=%d", threads).rootCause()
+        .isInstanceOf(RestoreException.class).hasMessageContaining("no page file for the bucket").hasMessageContaining("Doc_1");
+    assertThat(new File(RESTORED_PATH)).as("nothing is restored").doesNotExist();
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = { 0, 3 })
+  void theCompleteArchiveRestores(final int threads) {
+    restore(ARCHIVE, threads);
+
+    try (final Database restored = new DatabaseFactory(RESTORED_PATH).open()) {
+      assertThat(restored.countType("Doc", true)).isEqualTo(RECORDS);
+      assertThat(restored.countType("E", true)).isEqualTo(1);
+    }
+  }
+
+  private static void restore(final String archive, final int threads) {
+    new Restore(archive, RESTORED_PATH).setRestoreThreads(threads).setVerboseLevel(0).restoreDatabase();
+  }
+
+  /** The archive with every entry whose name starts with {@code prefix} left out. */
+  private static void copyArchiveWithout(final String prefix) throws IOException {
+    try (final ZipFile in = new ZipFile(ARCHIVE); final ZipOutputStream out = new ZipOutputStream(new FileOutputStream(CUT))) {
+      for (final ZipEntry entry : Collections.list(in.entries())) {
+        if (entry.getName().startsWith(prefix))
+          continue;
+        out.putNextEntry(new ZipEntry(entry.getName()));
+        in.getInputStream(entry).transferTo(out);
+        out.closeEntry();
+      }
+    }
+  }
+}
