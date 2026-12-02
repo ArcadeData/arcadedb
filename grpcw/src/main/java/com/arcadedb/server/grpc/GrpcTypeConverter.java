@@ -301,19 +301,19 @@ class GrpcTypeConverter {
       budget.descend(GrpcEncodingBudget.LIST_LEVELS);
       try {
         if (o instanceof float[] floats) {
-          budget.charge((long) floats.length * GrpcEncodingBudget.VALUE_COST);
+          chargeElements(budget, floats.length);
           for (final float v : floats)
             lb.addValues(scalar.setFloatValue(v).build());
         } else if (o instanceof double[] doubles) {
-          budget.charge((long) doubles.length * GrpcEncodingBudget.VALUE_COST);
+          chargeElements(budget, doubles.length);
           for (final double v : doubles)
             lb.addValues(scalar.setDoubleValue(v).build());
         } else if (o instanceof int[] ints) {
-          budget.charge((long) ints.length * GrpcEncodingBudget.VALUE_COST);
+          chargeElements(budget, ints.length);
           for (final int v : ints)
             lb.addValues(scalar.setInt32Value(v).build());
         } else if (o instanceof long[] longs) {
-          budget.charge((long) longs.length * GrpcEncodingBudget.VALUE_COST);
+          chargeElements(budget, longs.length);
           for (final long v : longs)
             lb.addValues(scalar.setInt64Value(v).build());
         } else {
@@ -333,6 +333,18 @@ class GrpcTypeConverter {
     }
 
     return null;
+  }
+
+  /**
+   * What the elements of a numeric array cost: one value each, and the first one meets the depth limit as every value an encoder
+   * writes does ({@link GrpcEncodingBudget#chargeValue()}), because these arms never call {@code element}, where that happens for
+   * every other element. An empty array at the last level is still sent.
+   */
+  private static void chargeElements(final GrpcEncodingBudget budget, final int length) {
+    if (length == 0)
+      return;
+    budget.chargeValue();
+    budget.charge((long) (length - 1) * GrpcEncodingBudget.VALUE_COST);
   }
 
   private static GrpcValue toGrpcList(final Iterator<?> iterator, final Function<Object, GrpcValue> element,
