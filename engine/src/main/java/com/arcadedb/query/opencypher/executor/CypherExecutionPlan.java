@@ -746,19 +746,33 @@ public class CypherExecutionPlan {
    * and not a batch of a hundred (issue #11082).
    */
   public ResultSet executeWithSeedRow(final Result seedRow, final CommandContext outerContext, final int batchSize) {
+    return executeWithSeedRows(seedRow, null, outerContext, batchSize);
+  }
+
+  /**
+   * {@link #executeWithSeedRow(Result, CommandContext, int)} for a UNION body whose branches each see their own outer
+   * variables: branch {@code i} runs seeded with {@code branchSeedRows[i]}. A {@code CALL { }} with implicit scope imports
+   * into a branch only what that branch's own importing {@code WITH} names (issue #14991).
+   */
+  public ResultSet executeWithBranchSeedRows(final Result[] branchSeedRows, final CommandContext outerContext, final int batchSize) {
+    return executeWithSeedRows(branchSeedRows[0], branchSeedRows, outerContext, batchSize);
+  }
+
+  private ResultSet executeWithSeedRows(final Result seedRow, final Result[] branchSeedRows, final CommandContext outerContext,
+      final int batchSize) {
     // Handle UNION inside CALL subqueries: execute each branch with the seed row
     if (statement instanceof UnionStatement unionStmt) {
-      List<CypherExecutionPlan> branchPlans = seededBranchPlans;
-      if (branchPlans == null) {
-        branchPlans = new ArrayList<>();
+      if (seededBranchPlans == null) {
+        final List<CypherExecutionPlan> plans = new ArrayList<>();
         for (final CypherStatement branch : unionStmt.getQueries()) {
           final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branch, parameters, configuration, null,
               expressionEvaluator);
           branchPlan.setEnclosingSelection(enclosingSelection);
-          branchPlans.add(branchPlan);
+          plans.add(branchPlan);
         }
-        seededBranchPlans = branchPlans;
+        seededBranchPlans = plans;
       }
+      final List<CypherExecutionPlan> branchPlans = seededBranchPlans;
 
       final boolean removeDuplicates = !unionStmt.isAllUnionAll();
       final BasicCommandContext ctx = new BasicCommandContext();
@@ -782,7 +796,8 @@ public class CypherExecutionPlan {
         HeldCollectionRefresher.inherit(ctx, outerContext);
       }
       final UnionStep unionStep = new UnionStep(branchPlans, removeDuplicates,
-          branchPlan -> branchPlan.executeWithSeedRow(seedRow, outerContext, batchSize), ctx);
+          branchPlan -> branchPlan.executeWithSeedRow(branchSeedRows == null ? seedRow : branchSeedRows[branchPlans.indexOf(branchPlan)],
+              outerContext, batchSize), ctx);
       return unionStep.syncPull(ctx, batchSize);
     }
 
