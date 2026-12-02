@@ -2439,14 +2439,6 @@ public class ArcadeDBServer {
     if (databaseWrapper == null)
       return;
 
-    try {
-      rewrapDatabasesUnderLock();
-    } finally {
-      rewrapPending = false;
-    }
-  }
-
-  private void rewrapDatabasesUnderLock() {
     synchronized (databasesLock) {
       for (final var entry : databases.entrySet()) {
         final ServerDatabase serverDb = entry.getValue();
@@ -2475,6 +2467,9 @@ public class ArcadeDBServer {
         LogManager.instance().log(this, Level.INFO, "Re-wrapped database '%s' with HA wrapper", entry.getKey());
       }
     }
+    // Only once every database is wrapped: a rewrap that fails part way leaves plain instances behind, and a read that needs the Raft
+    // log to be answered correctly must go on being refused for them rather than be served from a copy it was never replayed over
+    rewrapPending = false;
   }
 
   public ServerSecurity getSecurity() {
