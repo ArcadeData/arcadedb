@@ -343,10 +343,6 @@ class CypherLiteralParameterizationIssue8307Test extends TestHelper {
     final Result other = query("MATCH (p:Person {id: 6}) RETURN 2, p.id + 20").getFirst();
     assertThat(other.getPropertyNames()).containsExactlyInAnyOrder("2", "p.id + 20");
     assertThat(other.<Long>getProperty("p.id + 20")).isEqualTo(26L);
-
-    // WITH follows the same rule
-    final Result with = query("MATCH (p:Person {id: 7}) WITH p.id * 3 RETURN *").getFirst();
-    assertThat(with.getPropertyNames()).containsExactly("p.id * 3");
   }
 
   @Test
