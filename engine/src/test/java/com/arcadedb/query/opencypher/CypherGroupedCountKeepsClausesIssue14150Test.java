@@ -32,6 +32,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Regression tests for #14150: the grouped one-hop count shortcut ({@code MATCH (a)-[:T]->(b) RETURN a.k, count(*)}) replaced
  * the whole step chain, so a SET, REMOVE, CREATE, MERGE, FOREACH or CALL between the MATCH and the RETURN was never run, and a
  * CALL that changed the number of rows did not change the count. The answers are those of Neo4j 5.26.
+ *
+ * @author lvca (l.garulli@arcadedata.com)
  */
 class CypherGroupedCountKeepsClausesIssue14150Test extends TestHelper {
 
@@ -39,7 +41,10 @@ class CypherGroupedCountKeepsClausesIssue14150Test extends TestHelper {
   protected void beginTest() {
     database.getSchema().createVertexType("P");
     database.getSchema().createVertexType("Z");
+    database.getSchema().createVertexType("H");
+    database.getSchema().createVertexType("L");
     database.getSchema().createEdgeType("KNOWS");
+    database.getSchema().createEdgeType("HAS");
     database.transaction(() -> database.command("opencypher",
         "CREATE (a:P {id: 1, v: 0}), (b:P {id: 2, v: 0}), (c:P {id: 3, v: 0}), (a)-[:KNOWS]->(b), (b)-[:KNOWS]->(c), (c)-[:KNOWS]->(a)"));
   }
@@ -120,6 +125,29 @@ class CypherGroupedCountKeepsClausesIssue14150Test extends TestHelper {
     assertEveryNodeCountedOnce(
         rows("MATCH (n:P)-[:KNOWS]->(m) FOREACH (x IN [1] | CREATE (:Z)) RETURN n.id AS i, count(*) AS c"), 1L);
     assertThat(count("MATCH (z:Z) RETURN count(*) AS c")).isEqualTo(3L);
+  }
+
+  @Test
+  void detachDeleteIsApplied() {
+    // a hub with three leaves: the leaves are deleted by the clause between the MATCH and the RETURN, and the hub is still counted per leaf
+    database.transaction(
+        () -> database.command("opencypher", "CREATE (h:H {id: 1}), (h)-[:HAS]->(:L), (h)-[:HAS]->(:L), (h)-[:HAS]->(:L)"));
+
+    final List<Result> rows = rows("MATCH (h:H)-[:HAS]->(l) DETACH DELETE l RETURN h.id AS i, count(*) AS c");
+    assertThat(rows).hasSize(1);
+    assertThat(((Number) rows.getFirst().getProperty("c")).longValue()).isEqualTo(3L);
+    assertThat(count("MATCH (l:L) RETURN count(l) AS c")).isEqualTo(0L);
+  }
+
+  @Test
+  void reversedPatternKeepsTheClause() {
+    // the anchor is the target of the relationship here (the source has no variable): the shortcut counts the other side, and
+    // declines for the clause all the same
+    try (final ResultSet plan = database.query("opencypher", "EXPLAIN MATCH (:P)<-[:KNOWS]-(n:P) RETURN n.id AS i, count(*) AS c")) {
+      assertThat(plan.getExecutionPlan().get().prettyPrint(0, 2)).contains("COUNT EDGES RETURN");
+    }
+    assertEveryNodeCountedOnce(rows("MATCH (:P)<-[:KNOWS]-(n:P) SET n.v = 5 RETURN n.id AS i, count(*) AS c"), 1L);
+    assertThat(count("MATCH (n:P) WHERE n.v = 5 RETURN count(*) AS c")).isEqualTo(3L);
   }
 
   @Test
