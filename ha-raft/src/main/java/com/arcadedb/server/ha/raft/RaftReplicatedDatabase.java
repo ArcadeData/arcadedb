@@ -1917,6 +1917,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       final Object... args) {
     refuseClientWhileDirectoryIsReplaced();
     refuseDdlWhileASchemaChangeIsUnpublished(language, query);
+    settleSchemaSessionsBeforeAScript(language, query);
     if (!isLeader()) {
       final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
       final QueryEngine.AnalyzedQuery analyzed = queryEngine.analyze(query);
@@ -1948,7 +1949,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // analyze when a non-EVENTUAL read-consistency header is actually present, so the common write
     // path pays no extra parsing.
     applyReadConsistencyForReadOnlyCommandIfRequested(language, query);
-    return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args));
+    return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args),
+        "sqlscript".equalsIgnoreCase(language));
   }
 
   /**
@@ -2181,6 +2183,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       final Map<String, Object> args) {
     refuseClientWhileDirectoryIsReplaced();
     refuseDdlWhileASchemaChangeIsUnpublished(language, query);
+    settleSchemaSessionsBeforeAScript(language, query);
     if (!isLeader()) {
       final QueryEngine queryEngine = proxied.getQueryEngineManager().getEngine(language, this);
       final QueryEngine.AnalyzedQuery analyzed = queryEngine.analyze(query);
@@ -2200,7 +2203,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
 
     applyReadConsistencyForReadOnlyCommandIfRequested(language, query);
-    return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args));
+    return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args),
+        "sqlscript".equalsIgnoreCase(language));
   }
 
   @Override
@@ -3021,7 +3025,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    *
    * @return {@code result}, when it may be answered
    */
-  private ResultSet refuseDdlAnsweredFromAnUnpublishedSchema(final String language, final String query, final ResultSet result) {
+  private ResultSet refuseDdlAnsweredFromAnUnpublishedSchema(final String language, final String query, final ResultSet result,
+      final boolean script) {
     // A session of this very thread (a command a schema callback issues) is not waited for: it ends after this call returns
     final boolean sessionInFlight = schemaSessionsInFlight.get() > 0 && !proxied.getFileManager().isRecordingChangesOnCurrentThread();
     if (!sessionInFlight && !schemaChangeIsUnpublished())
@@ -3033,7 +3038,24 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return result;
     // Not answered, so not left open either
     result.close();
+    // A script has run by now, the statements before its DDL included, and a retry would run them again: not retryable
+    if (script)
+      throw new CommandExecutionException("Database '" + getName() + "' held a schema change the cluster does not hold while this script ran: "
+          + "its statements were executed and are not repeated automatically, check what it did before running it again");
     throw settled ? unpublishedSchemaChangeRefusal() : unsettledSchemaChangeRefusal();
+  }
+
+  /**
+   * A script that holds DDL waits for the schema sessions in flight BEFORE it runs, and is refused, retryable, when they outlast the wait:
+   * refused after it ran, its statements ahead of the DDL (a record insert) would have committed and a client that retries the refusal
+   * would run them again.
+   */
+  private void settleSchemaSessionsBeforeAScript(final String language, final String script) {
+    if (!"sqlscript".equalsIgnoreCase(language) || schemaSessionsInFlight.get() == 0
+        || proxied.getFileManager().isRecordingChangesOnCurrentThread() || !isDdlOfAClient(language, script))
+      return;
+    if (!awaitSchemaSessionsToSettle())
+      throw unsettledSchemaChangeRefusal();
   }
 
   /**
@@ -3115,7 +3137,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     if (!isSqlScriptLanguage(language))
       return execution.get();
     refuseDdlWhileASchemaChangeIsUnpublished("sqlscript", script);
-    return refuseDdlAnsweredFromAnUnpublishedSchema("sqlscript", script, execution.get());
+    settleSchemaSessionsBeforeAScript("sqlscript", script);
+    return refuseDdlAnsweredFromAnUnpublishedSchema("sqlscript", script, execution.get(), true);
   }
 
   /** The schema sessions of this database that have begun and whose outcome is not settled yet (a gauge for the tests). */

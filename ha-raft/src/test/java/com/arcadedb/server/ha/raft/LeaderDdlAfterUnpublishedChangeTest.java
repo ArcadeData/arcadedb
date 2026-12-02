@@ -333,6 +333,46 @@ class LeaderDdlAfterUnpublishedChangeTest {
     replicated.command("sql", DDL).close();
   }
 
+  /** A script with DDL that meets a session still publishing is refused before it runs, so the insert ahead of its DDL is not committed and replayed by the retry. */
+  @Test
+  @Timeout(120)
+  void aScriptWithDdlThatCannotWaitOutASessionIsRefusedBeforeAnyStatementRuns() throws Exception {
+    final CountDownLatch publishing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      publishing.countDown();
+      awaitUninterruptibly(release);
+      return null;
+    });
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(300L));
+
+    final ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThat(publishing.await(60, TimeUnit.SECONDS)).isTrue();
+
+      final Future<?> script = pool.submit(() -> {
+        ProtocolContext.set("http");
+        try {
+          replicated.command("sqlscript", "INSERT INTO Doc SET marker = 'ran'; CREATE PROPERTY Doc.other IF NOT EXISTS STRING;").close();
+          return null;
+        } finally {
+          ProtocolContext.clear();
+        }
+      });
+      assertThatThrownBy(() -> script.get(60, TimeUnit.SECONDS)).hasRootCauseInstanceOf(NeedRetryException.class);
+
+      release.countDown();
+      first.get(60, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+      pool.shutdownNow();
+    }
+    try (final ResultSet rs = db.query("sql", "SELECT count(*) AS c FROM Doc WHERE marker = 'ran'")) {
+      assertThat(((Number) rs.next().getProperty("c")).longValue()).as("no statement of the refused script ran").isZero();
+    }
+  }
+
   private Object runAsAClient(final RaftReplicatedDatabase replicated, final String statement) {
     // A new thread is the node's own until a listener says otherwise
     ProtocolContext.set("http");
