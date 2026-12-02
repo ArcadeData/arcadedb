@@ -166,6 +166,16 @@ public final class CypherExpressionWalker {
     }
 
     /**
+     * Called instead of {@link #forNestedStatement} when the statement is the body of an {@code EXISTS}, {@code COUNT} or
+     * {@code COLLECT} subquery expression. Unlike a {@code CALL { ... }} body, which imports nothing it does not name, such a
+     * body sees every variable of the clause it is written in, so a check that needs to tell the two apart re-binds itself
+     * differently here. The default is the same as for any nested statement.
+     */
+    default Visitor forSubqueryExpression(final CypherStatement statement) {
+      return forNestedStatement(statement);
+    }
+
+    /**
      * Called once per clause of the ordered clause list, immediately before that clause's own expressions are
      * visited, with the chance to advance to a scope that includes what THIS clause itself declares - a
      * {@code MATCH}'s pattern variables, a {@code WITH}'s post-projection bindings, an {@code UNWIND}'s loop
@@ -396,6 +406,19 @@ public final class CypherExpressionWalker {
   }
 
   /**
+   * The same descent for the body of an {@code EXISTS}/{@code COUNT}/{@code COLLECT} subquery expression, which sees the outer
+   * row's variables.
+   */
+  private static void walkSubqueryExpression(final CypherStatement statement, final Visitor visitor) {
+    if (statement == null)
+      return;
+
+    final Visitor nested = visitor.forSubqueryExpression(statement);
+    if (nested != null)
+      walk(statement, nested);
+  }
+
+  /**
    * A {@code WITH}'s own projection items are evaluated against {@code before} - the scope from before this
    * {@code WITH}, matching real Cypher: {@code WITH r.name AS x} reads {@code r} as whatever it was up to this
    * point, not as whatever the projection turns it into. Everything the projection's result governs -
@@ -526,9 +549,9 @@ public final class CypherExpressionWalker {
       walk(comprehension.getMapExpression(), visitor);
     }
     case ShortestPathExpression shortestPath -> walk(shortestPath.getPathPattern(), visitor);
-    case ExistsExpression exists -> walkNested(exists.getParsedSubquery(), visitor);
-    case CountExpression count -> walkNested(count.getParsedSubquery(), visitor);
-    case CollectExpression collect -> walkNested(collect.getParsedSubquery(), visitor);
+    case ExistsExpression exists -> walkSubqueryExpression(exists.getParsedSubquery(), visitor);
+    case CountExpression count -> walkSubqueryExpression(count.getParsedSubquery(), visitor);
+    case CollectExpression collect -> walkSubqueryExpression(collect.getParsedSubquery(), visitor);
     default -> {
       // A leaf: literal, variable, parameter or property access.
     }
