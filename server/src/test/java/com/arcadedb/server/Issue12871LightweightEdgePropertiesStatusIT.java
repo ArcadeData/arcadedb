@@ -48,7 +48,7 @@ class Issue12871LightweightEdgePropertiesStatusIT extends BaseGraphServerTest {
       post(serverIndex, "sql", "create edge K12871" + FROM_TO + " content {}", null, 200);
       post(serverIndex, "sql", "create edge K12871" + FROM_TO + " content :props",
           new JSONObject().put("props", new JSONObject()), 200);
-      assertThat(post(serverIndex, "sql", "select count(*) as c from K12871", null, 200).getJSONArray("result").getJSONObject(0)
+      assertThat(post(serverIndex, "sql", "select count() as c from K12871", null, 200).getJSONArray("result").getJSONObject(0)
           .getLong("c")).isEqualTo(2L);
     });
   }

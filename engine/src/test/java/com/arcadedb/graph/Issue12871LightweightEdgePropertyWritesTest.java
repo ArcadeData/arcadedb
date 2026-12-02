@@ -195,7 +195,8 @@ class Issue12871LightweightEdgePropertyWritesTest extends TestHelper {
   }
 
   private long edgeCount() {
-    try (final ResultSet rs = database.query("sql", "select count(*) as c from K")) {
+    // count(), not count(*): the latter answers from the cached bucket counter, and this is the ground truth of the assertions
+    try (final ResultSet rs = database.query("sql", "select count() as c from K")) {
       return ((Number) rs.next().getProperty("c")).longValue();
     }
   }
