@@ -701,7 +701,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         try {
           // The owner as it stands now, for every statement: the thread was bound once, when the transaction began
           bindOwnerToCurrentThread(txCtx);
-          return GrpcPackedArraysInterceptor.callWith(packedArrays, task);
+          final T result = GrpcPackedArraysInterceptor.callWith(packedArrays, task);
+          restartEndedTransaction(txCtx);
+          return result;
         } catch (final Throwable t) {
           failure = t;
           throw t;
@@ -735,6 +737,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     } catch (final RejectedExecutionException ree) {
       throw unknownTransactionStatus(txCtx.txId).asRuntimeException();
     }
+  }
+
+  /**
+   * Begins a new transaction on the thread of the client transaction when the statement that just ran ended it there (issue
+   * #14671): a COMMIT or ROLLBACK statement. The client transaction goes on in the new one, at the same isolation level, as an
+   * HTTP session does. Without it every later statement committed on its own, and RollbackTransaction undid nothing.
+   */
+  private static void restartEndedTransaction(final TransactionContext txCtx) {
+    final com.arcadedb.database.TransactionContext engineTx = txCtx.engineTransaction;
+    if (engineTx == null || txCtx.db.isTransactionActive())
+      return;
+    txCtx.db.begin(engineTx.getIsolationLevel());
+    final DatabaseInternal database = (DatabaseInternal) txCtx.db;
+    database.getTransaction().setClientManaged(true);
+    // LocalDatabase.begin() reuses the inactive transaction object, so the commit counter of #8134 is the same one
+    txCtx.engineTransaction = database.getTransactionIfExists();
   }
 
   /**
@@ -2485,16 +2503,21 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
            thread)""", txId, txCtx.db.getName());
 
       // Execute rollback ON THE SAME THREAD that began the transaction
-      Future<?> rollbackFuture = txCtx.executor.submit(() -> {
+      final Future<Boolean> rollbackFuture = txCtx.executor.submit(() -> {
         // A failed statement already rolled it back (issue #11961): this call only ends it, and answers rolledBack=true
         // so a client's rollback in its error handling does not fail on top of the statement
-        if (!txCtx.failed)
-          txCtx.db.rollback();
+        if (txCtx.failed)
+          return true;
+        // Only a transaction that is active is rolled back: the answer does not claim a rollback that did not occur (issue
+        // #14671). Every level, also one a BEGIN statement nested in it
+        final boolean active = txCtx.db.isTransactionActive();
+        txCtx.db.rollbackAllNested();
+        return active;
       });
-      rollbackFuture.get(); // Wait for rollback to complete
+      final boolean rolledBack = rollbackFuture.get(); // Wait for rollback to complete
 
-      LogManager.instance().log(this, Level.FINE, "rollbackTransaction(): rollback OK txId=%s", txId);
-      rsp.onNext(RollbackTransactionResponse.newBuilder().setSuccess(true).setRolledBack(true).build());
+      LogManager.instance().log(this, Level.FINE, "rollbackTransaction(): rollback OK txId=%s rolledBack=%s", txId, rolledBack);
+      rsp.onNext(RollbackTransactionResponse.newBuilder().setSuccess(true).setRolledBack(rolledBack).build());
       responded = true;
       rsp.onCompleted();
     } catch (Throwable t) {
