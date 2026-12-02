@@ -43,12 +43,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class CsvHashPrefixedRowTest {
   private static final String DATABASE = "target/databases/test-import-csv-hash-row";
-  private static final File   FILE     = new File("target/importer-csv-hash-row.csv");
 
   @BeforeEach
   @AfterEach
   void cleanUp() {
-    FILE.delete();
     final DatabaseFactory factory = new DatabaseFactory(DATABASE);
     if (factory.exists())
       factory.open().drop();
