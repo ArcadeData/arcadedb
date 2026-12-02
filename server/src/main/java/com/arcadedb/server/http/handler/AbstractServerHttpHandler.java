@@ -1618,8 +1618,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // A value a declared constraint refuses - NOT NULL, a MAX, a REGEXP - or that a listener vetoed (RecordVetoedException):
     // the request is refused, the server is fine. It answered 500 "Internal error" with a stack trace in the log, since no arm
     // named the type (issue #11314). The constraint goes in exceptionArgs, so the Java client rebuilds the kind, and in the
-    // label, which survives production mode where 'detail' is concealed
-    final ValidationException invalid = firstOf(e, cause, ValidationException.class);
+    // label, which survives production mode where 'detail' is concealed. Searched down the whole chain when the classifier finds one
+    // there, as the duplicated key above is: a CREATE INDEX over a stored value too big for an index page fails with it under the
+    // index builder's IndexException and the commit wrapper, and answered 500 while gRPC answered INVALID_ARGUMENT (issue #14927)
+    ValidationException invalid = firstOf(e, cause, ValidationException.class);
+    if (invalid == null && ErrorCategory.of(e) == ErrorCategory.VALIDATION)
+      invalid = CauseChain.find(e, ValidationException.class);
     if (invalid != null) {
       final ValidationException.Kind kind = invalid.getKind();
       return new ErrorClassification(400, kind != null ? "Constraint violated (" + kind.name() + ")" : "Validation error", invalid,
