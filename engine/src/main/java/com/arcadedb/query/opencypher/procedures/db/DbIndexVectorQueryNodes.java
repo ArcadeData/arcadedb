@@ -438,33 +438,18 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
   }
 
   /**
-   * Extracts a float[] query vector from the key parameter.
+   * Extracts a float[] query vector from the key parameter: any array (a list arrives here as an {@code Object[]}) is the
+   * vector itself, read as the vector functions read it, so an INT8 / INT16 / INT32 {@code VECTOR} is one too (issue #14792).
+   * Anything else is the key of the record whose vector to search with.
    */
   private static float[] extractQueryVector(final Object key, final LSMVectorIndex lsmIndex, final CommandContext context) {
-    if (key instanceof float[] floatArray)
-      return floatArray;
-
-    if (key instanceof long[] src) {
-      // Issue #4148: integer-only JSON arrays now arrive as long[] from the HTTP path.
-      final float[] queryVector = new float[src.length];
-      for (int i = 0; i < src.length; i++)
-        queryVector[i] = src[i];
-      return queryVector;
-    }
-
-    if (key instanceof double[] src) {
-      final float[] queryVector = new float[src.length];
-      for (int i = 0; i < src.length; i++)
-        queryVector[i] = (float) src[i];
-      return queryVector;
-    }
-
-    if (key instanceof Object[] objArray && objArray.length > 0 && objArray[0] instanceof Number) {
-      final float[] queryVector = new float[objArray.length];
-      for (int i = 0; i < objArray.length; i++)
-        queryVector[i] = ((Number) objArray[i]).floatValue();
-      return queryVector;
-    }
+    if (key.getClass().isArray())
+      try {
+        return VectorUtils.toFloatArrayOfCoordinates(key);
+      } catch (final IllegalArgumentException e) {
+        // A client error under OPTIONAL CALL too, and without the identity string of the array
+        throw new CommandSQLParsingException("Invalid query vector: " + e.getMessage(), e);
+      }
 
     // Key is a vertex identifier - fetch the vertex and get its vector
     final String keyStr = key.toString();
