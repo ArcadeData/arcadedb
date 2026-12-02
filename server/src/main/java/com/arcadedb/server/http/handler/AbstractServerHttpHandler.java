@@ -782,9 +782,21 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         if (isForwardedQueryId(forwardedQuery))
           exchange.putAttachment(FORWARDED_QUERY_ID, forwardedQuery.strip());
 
-        final HeaderValues forwardedUserValues = exchange.getRequestHeaders().get(PeerRequest.FORWARDED_USER_HEADER);
-        if (forwardedUserValues != null && !forwardedUserValues.isEmpty()) {
-          user = resolveForwardedUser(exchange, forwardedUserValues.getFirst());
+        // The principal travels in one of two headers: as it is written when it is printable ASCII, encoded otherwise
+        // (issue #13941, see PeerRequest). Which one was used is the relaying node's choice and changes nothing here.
+        final String forwardedUserPlain = exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_HEADER);
+        final String forwardedUserEncoded = exchange.getRequestHeaders().getFirst(PeerRequest.FORWARDED_USER_ENCODED_HEADER);
+        if (forwardedUserPlain != null || forwardedUserEncoded != null) {
+          final String forwardedUserName;
+          try {
+            forwardedUserName = PeerRequest.forwardedUserOf(forwardedUserPlain, forwardedUserEncoded);
+          } catch (final IllegalArgumentException e) {
+            // Refused like a principal this node does not know: a name that cannot be read is never guessed at
+            exchange.setStatusCode(401);
+            sendErrorResponse(exchange, 401, "Malformed forwarded user", null, null);
+            return;
+          }
+          user = resolveForwardedUser(exchange, forwardedUserName);
           if (user == null)
             return; // 401 already sent
         } else if (authorization == null || authorization.isEmpty()) {
@@ -2382,7 +2394,7 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   }
 
   /**
-   * Resolves the principal a peer named in {@code X-ArcadeDB-Forwarded-User}, answering 401 and returning
+   * Resolves the principal a peer named in {@code X-ArcadeDB-Forwarded-User} or its encoded form, answering 401 and returning
    * null when this node does not know that user. Only ever called after {@link #isValidClusterToken} has
    * accepted the request's cluster token.
    */
