@@ -294,7 +294,9 @@ public class GetServerHandler extends AbstractServerHttpHandler {
     for (int i = 0; i < events.length(); i++) {
       final JSONObject event = events.getJSONObject(i);
       switch (event.getString("type")) {
-      case "ERROR" -> serverEventsSummaryErrors++;
+      // The names of ServerEventLog.EVENT_TYPE: the most serious one is CRITICAL, there is no ERROR (the card that shows this
+      // count never moved for a failed automatic backup)
+      case "CRITICAL" -> serverEventsSummaryErrors++;
       case "WARNING" -> serverEventsSummaryWarnings++;
       case "INFO" -> serverEventsSummaryInfo++;
       case "HINT" -> serverEventsSummaryHints++;
