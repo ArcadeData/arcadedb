@@ -80,8 +80,12 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
   private final static int                TIMESERIES_CHUNK_SIZE = 1_000;
   private              OutputStreamWriter writer;
   protected final      JSONObject         sharedJson = new JSONObject();
-  /** The positions of the vertices written, per bucket, or null when no vertex type is exported (an export of the edges alone). */
-  private              Map<Integer, BitSet> exportedVertices;
+  /** The positions of the vertices written, per bucket, up to {@link Integer#MAX_VALUE}; the others are in {@link #exportedFarVertices}. */
+  private final        Map<Integer, BitSet>   exportedVertices    = new HashMap<>();
+  /** The positions above {@link Integer#MAX_VALUE} of the vertices written, per bucket: a bucket large enough to have them is rare. */
+  private final        Map<Integer, Set<Long>> exportedFarVertices = new HashMap<>();
+  /** Whether a vertex line was written: the edges of an export without any (a filter of the edges alone) have no endpoint to check. */
+  private              boolean                vertexWritten;
 
   public JsonlExporterFormat(final DatabaseInternal database, final ExporterSettings settings, final ExporterContext context,
       final ConsoleLogger logger) {
@@ -171,7 +175,6 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           .setIncludeVertexEdgeMetadata(false)
           .setPrecisionAwareTemporals(true);
 
-      exportedVertices = vertexTypes.isEmpty() ? null : new HashMap<>();
       exportVertices(vertexTypes, graphSerializer);
       exportDocuments(documentTypes, graphSerializer);
       exportEdges(edgeTypes, graphSerializer);
@@ -295,18 +298,21 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
   }
 
   private void markExported(final RID vertex) {
-    if (exportedVertices != null && vertex.getPosition() <= Integer.MAX_VALUE)
+    vertexWritten = true;
+    if (vertex.getPosition() <= Integer.MAX_VALUE)
       exportedVertices.computeIfAbsent(vertex.getBucketId(), bucket -> new BitSet()).set((int) vertex.getPosition());
+    else
+      exportedFarVertices.computeIfAbsent(vertex.getBucketId(), bucket -> new HashSet<>()).add(vertex.getPosition());
   }
 
   /**
    * Whether an edge has an endpoint that is not among the vertices written. The export reads the vertices, then the edges, with no
    * snapshot: a vertex (and the edge to it) created by a writer after the vertices were read is an edge whose endpoint the file does not
    * hold, and the importer refuses such a line ("In vertex not found"), so the whole export is unusable although it reported OK. Such an
-   * edge is left out and counted in {@code skippedEdges} of the export report. Not applied when no vertex is exported (edges alone).
+   * edge is left out and counted in {@code skippedEdges} of the export report. Not applied when no vertex line was written (edges alone).
    */
   private boolean hasEndpointOutsideTheExport(final RID out, final RID in) {
-    if (exportedVertices == null || (isExported(out) && isExported(in)))
+    if (!vertexWritten || (isExported(out) && isExported(in)))
       return false;
 
     context.skippedEdges.incrementAndGet();
@@ -314,8 +320,10 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
   }
 
   private boolean isExported(final RID vertex) {
-    if (vertex.getPosition() > Integer.MAX_VALUE)
-      return true;
+    if (vertex.getPosition() > Integer.MAX_VALUE) {
+      final Set<Long> far = exportedFarVertices.get(vertex.getBucketId());
+      return far != null && far.contains(vertex.getPosition());
+    }
     final BitSet positions = exportedVertices.get(vertex.getBucketId());
     return positions != null && positions.get((int) vertex.getPosition());
   }

@@ -104,4 +104,15 @@ class ExportEdgeEndpointsInTheFileTest {
     assertThat(report.<Long>getProperty("edges")).isEqualTo(1L);
     assertThat(report.<Object>getProperty("skippedEdges")).isNull();
   }
+
+  /** No vertex line is written when the filter selects the edge alone: the edge is exported as it was, there is no endpoint to check. */
+  @Test
+  void anEdgeSelectedAloneIsExported() {
+    createGraph();
+
+    final Result report = exportRecords(edge);
+
+    assertThat(report.<Long>getProperty("edges")).isEqualTo(1L);
+    assertThat(report.<Object>getProperty("skippedEdges")).isNull();
+  }
 }
