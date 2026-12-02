@@ -868,7 +868,9 @@ public class SelectExecutionPlanner {
     }
     // THE PROJECTION MUST BE THE AGGREGATE ITSELF: count(*) + 1 SPLITS INTO count(*) PLUS A "+ 1" PROJECTED AFTER IT (ISSUE #8976),
     // AND A CASE, A FUNCTION CALL OR A LIST OVER count(*) INTO count(*) PLUS THAT EXPRESSION READING ITS ALIAS (ISSUE #14846)
-    if (!info.projection.getItems().getFirst().getExpression().isBaseIdentifier())
+    final MathExpression projectionMath = info.projection.getItems().getFirst().getExpression().getMathExpression();
+    if (!(projectionMath instanceof BaseExpression projectionBase) || projectionBase.getModifier() != null ||//
+        !(projectionBase.isBaseIdentifier() || projectionBase.expression != null && projectionBase.expression.isBaseIdentifier()))
       return false;
     final ProjectionItem item = info.aggregateProjection.getItems().getFirst();
     return "count(*)".equalsIgnoreCase(item.getExpression().toString());

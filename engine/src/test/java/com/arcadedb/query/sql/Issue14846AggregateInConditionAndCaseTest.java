@@ -90,6 +90,11 @@ class Issue14846AggregateInConditionAndCaseTest extends TestHelper {
     // a function call or a CASE over count(*) is not the bare count(*) the type's record count answers
     assertThat(column("SELECT if(true, count(*) + 100, 0) AS r FROM T")).containsExactly(104);
     assertThat(column("SELECT [count(*), 1].size() AS r FROM T")).containsExactly(2);
+    // while the bare count(*) still takes it
+    try (final ResultSet rs = database.query("sql", "SELECT count(*) AS r FROM T")) {
+      assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("CALCULATE USERTYPE SIZE");
+      assertThat(rs.next().<Long>getProperty("r")).isEqualTo(4L);
+    }
   }
 
   @Test
