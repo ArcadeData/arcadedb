@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.utility.PatternConst;
 import com.arcadedb.utility.TimeBoundRegex;
 
@@ -50,7 +51,7 @@ public class SQLMethodNormalize extends AbstractSQLMethod {
               Normalizer.Form.valueOf(params[0].toString()) :
               Normalizer.Form.NFD;
 
-      final String normalized = Normalizer.normalize(value.toString(), form);
+      final String normalized = Normalizer.normalize(SQLMethodAsString.toText(value), form);
       if (params != null && params.length > 1 && params[1] != null) {
         // The 2nd argument is a caller-supplied regex, not a literal (issue #5886) - bounded the same way as
         // every other user-controlled regex entry point, and sharing one deadline across every row this method

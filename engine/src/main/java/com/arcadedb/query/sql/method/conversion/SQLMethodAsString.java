@@ -23,6 +23,7 @@ import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
@@ -49,33 +50,47 @@ public class SQLMethodAsString extends AbstractSQLMethod {
   @Override
   public Object execute(final Object value, final Identifiable currentRecord, final CommandContext context,
       final Object[] params) {
-    if (value == null)
-      return null;
-    if (value instanceof byte[] bytes)
-      return new String(bytes);
-
     // Render vectors using the shared vector formatter, which holds floats: only a float[] or a caller that asked for a vector
     // format get there. A list of integers, longs or doubles has no float form that is the same numbers, and 1234567890123456
-    // must not come back as 1.234568E15 (issue #12834). Without a format, the natural form below of a list or array of Floats
-    // is byte-identical to the COMPACT layout, so it needs no special case; a float[] keeps the formatter, which renders it
-    // without boxing every element.
-    if (value instanceof float[] || (asksForVectorFormat(params) && isArrayOrList(value))) {
+    // must not come back as 1.234568E15 (issue #12834). Without a format, the natural form of a list or array of Floats is
+    // byte-identical to the COMPACT layout, so it needs no special case; toText() renders a float[] with the formatter.
+    if (asksForVectorFormat(params) && (value instanceof float[] || isArrayOrList(value))) {
       try {
-        final float[] vector = VectorUtils.toFloatArray(value);
-        final VectorUtils.StringFormat format = parseFormat(params);
-        return VectorUtils.formatVector(vector, format);
+        return VectorUtils.formatVector(VectorUtils.toFloatArray(value), parseFormat(params));
       } catch (final IllegalArgumentException e) {
         // Not a numeric vector (e.g. a list of strings/documents): fall back to the natural string form.
       }
     }
+    return toText(value);
+  }
 
+  /**
+   * Reads a value as text, the way {@code asString()} without a format does: a {@code byte[]} (BINARY) is its bytes decoded as
+   * UTF-8, any other array is the list of its elements, everything else its {@code toString()}. Every SQL method, operator and
+   * function that reads a value as text goes through here: an array's own {@code toString()} is the JVM identity
+   * ({@code "[B@2c23e407"}), which is not the data and changes with every statement, so {@code b.toUpperCase()},
+   * {@code b.length()}, {@code b.hash()}, {@code b + ''} and {@code concat(b)} answered garbage (issue #14950).
+   *
+   * @param value the value to read, may be null
+   *
+   * @return the value as text, or null for a null value
+   */
+  public static String toText(final Object value) {
+    // THE COMMON CASE FIRST: A STRING COSTS ONE instanceof
+    if (value instanceof String string)
+      return string;
+    if (value == null)
+      return null;
+    if (value instanceof byte[] bytes)
+      return new String(bytes, StandardCharsets.UTF_8);
+    if (value instanceof float[] vector)
+      return VectorUtils.formatVector(vector, VectorUtils.StringFormat.COMPACT);
     if (value.getClass().isArray())
       // A NON-NUMERIC ARRAY HAS NO NATURAL STRING FORM OF ITS OWN: Object.toString() IS THE JVM IDENTITY
       // ("[Ljava.lang.String;@7a8fa663"), WHICH USED TO REACH THE CLIENT AS DATA (ISSUE #7027). RENDER IT AS THE
       // LIST OF ITS ELEMENTS, EXACTLY AS THE SAME VALUES IN A List WOULD BE. NEVER NULL FOR AN ARRAY: EVERY ARRAY IS
       // A MultiValue, SO THE HELPER ALWAYS ANSWERS A LIST HERE.
       return listReceiverOrNull(value).toString();
-
     return value.toString();
   }
 

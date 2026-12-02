@@ -22,6 +22,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * Replaces all the occurrences.
@@ -51,6 +52,6 @@ public class SQLMethodReplace extends AbstractSQLMethod {
       return null;
 
     // The one replace of the engine (issue #10485): an empty search puts the replacement between characters, never inside a pair
-    return CypherFunctionHelper.replaceLiteral(value.toString(), params[0].toString(), params[1].toString());
+    return CypherFunctionHelper.replaceLiteral(SQLMethodAsString.toText(value), params[0].toString(), params[1].toString());
   }
 }

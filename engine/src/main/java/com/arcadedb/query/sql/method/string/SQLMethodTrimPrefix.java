@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.method.string;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * @author Johann Sorel (Geomatys)
@@ -39,7 +40,7 @@ public class SQLMethodTrimPrefix extends AbstractSQLMethod {
     if (value == null || null == params || null == params[0])
       return value;
 
-    final String strval = value.toString();
+    final String strval = SQLMethodAsString.toText(value);
     final String prefix = params[0].toString();
 
     if (strval.startsWith(prefix))

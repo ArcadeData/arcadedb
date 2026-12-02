@@ -24,6 +24,7 @@ import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.StringUtils;
 
@@ -71,7 +72,11 @@ public class SQLMethodFormat extends AbstractSQLMethod {
     } else if (DateUtils.isDate(value)) {
       return formatDate(value, format, timeZone);
     }
-    return value != null ? StringUtils.format(NAME, format, value) : null;
+    if (value == null)
+      return null;
+    // An array has no text of its own to format: its toString() is the JVM identity, so it is read as asString() reads it
+    // (issue #14950). Any other value stays typed, so %d and %f still see the number.
+    return StringUtils.format(NAME, format, value.getClass().isArray() ? SQLMethodAsString.toText(value) : value);
   }
 
   /**
