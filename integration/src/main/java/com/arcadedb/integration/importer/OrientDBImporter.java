@@ -23,6 +23,8 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.DocumentValidator.ReadonlyDeferral;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
@@ -110,6 +112,8 @@ public class OrientDBImporter {
   private              long                       totalAttributesParsed           = 0L;
   private              long                       errors                          = 0L;
   private              long                       warnings                        = 0L;
+  // The links inside lists and maps convertRIDs() has rewritten so far: tells the LINK update pass that a container changed
+  private              long                       containerLinksRewritten         = 0L;
   private              DatabaseFactory            factory;
   private              Database                   database;
   private              int                        batchSize                       = 10_000;
@@ -617,23 +621,79 @@ public class OrientDBImporter {
       // durable still has to come back off the counter.
       boolean completed = false;
 
+      final long danglingBefore = context.danglingLinks.get();
+
       try {
         for (RID rid : documentsWithLinksToUpdate) {
           final MutableDocument record = database.lookupByRID(rid, true).asDocument().modify();
           // The links are rewritten from this very record's reloaded content: no stale-read refusal (#8610)
           record.clearBasedOnStaleRead();
+          final DocumentType type = record.getType();
+          // The READONLY properties this pass rewrites, and the NOT NULL ones it leaves out: both are taken apart from the loop over
+          // the names, which a removal would change under it
+          Set<String> rewrittenReadonly = null;
+          List<String> removed = null;
           for (String pName : record.getPropertyNames()) {
             final Object pValue = record.get(pName);
+            final long containerLinksBefore = containerLinksRewritten;
             final RID converted = convertRIDs(pValue);
-            if (converted != null)
+            final boolean rewritten;
+            if (converted != null) {
               record.set(pName, converted);
-            else if (pValue instanceof RID)
+              rewritten = true;
+            } else if (pValue instanceof RID) {
               // A LINK TO A RECORD THAT IS NOT IN THE EXPORT (DELETED WITHOUT CLEANING THE LINK, OR OF AN EXCLUDED CLASS SUCH AS OUser)
-              // KEPT THE RID OF THE SOURCE DATABASE, WHICH IN THIS ONE NAMES A BUCKET THAT DOES NOT EXIST OR AN UNRELATED RECORD. THE
-              // ELEMENTS OF A LINK LIST OR MAP ALREADY BECOME null IN THAT CASE (convertRIDs), SO A SINGLE LINK DOES TOO
-              record.set(pName, null);
+              // KEPT THE RID OF THE SOURCE DATABASE, WHICH IN THIS ONE NAMES A BUCKET THAT DOES NOT EXIST OR AN UNRELATED RECORD
+              // (#14236). THE ELEMENTS OF A LINK LIST OR MAP ALREADY BECOME null IN THAT CASE (convertRIDs), SO A SINGLE LINK DOES TOO
+              final Property property = type.getPolymorphicPropertyIfExists(pName);
+              if (property != null && property.isNotNull()) {
+                if (property.isMandatory()) {
+                  // NEITHER A null NOR AN ABSENT VALUE IS ALLOWED: THE RECORD CANNOT BE SAVED WITHOUT A LINK, SO THE SOURCE RID STAYS AND
+                  // THE IMPORT SAYS WHERE, RATHER THAN FAILING THE VALIDATION AND WITH IT THE WHOLE LINK UPDATE PASS
+                  logger.errorLine("- WARNING: record %s: the LINK '%s' points to %s, a record that is not in the export, and the "
+                      + "property is MANDATORY and NOT NULL: the RID of the source database is kept, fix it after the import", rid, pName,
+                      pValue);
+                  ++warnings;
+                  rewritten = false;
+                } else {
+                  context.danglingLinks.incrementAndGet();
+                  logDanglingLink(rid, pName, pValue);
+                  if (removed == null)
+                    removed = new ArrayList<>();
+                  removed.add(pName);
+                  rewritten = true;
+                }
+              } else {
+                context.danglingLinks.incrementAndGet();
+                logDanglingLink(rid, pName, pValue);
+                record.set(pName, null);
+                rewritten = true;
+              }
+            } else
+              rewritten = containerLinksRewritten != containerLinksBefore;
+
+            if (rewritten) {
+              final Property property = type.getPolymorphicPropertyIfExists(pName);
+              if (property != null && property.isReadonly()) {
+                if (rewrittenReadonly == null)
+                  rewrittenReadonly = new HashSet<>();
+                rewrittenReadonly.add(pName);
+              }
+            }
           }
-          record.save();
+
+          if (removed != null)
+            for (final String pName : removed)
+              record.remove(pName);
+
+          if (rewrittenReadonly != null) {
+            // Rewriting a READONLY link to the RID the import gave its target is the second half of creating the record, not an
+            // alteration of it, as for the JSONL restore (#12722): the refusal is suspended for this one save, for these properties only
+            try (final ReadonlyDeferral ignored = DocumentValidator.deferReadonlyChecks(record, rewrittenReadonly)) {
+              record.save();
+            }
+          } else
+            record.save();
 
           context.updatedDocuments.incrementAndGet();
 
@@ -653,6 +713,13 @@ public class OrientDBImporter {
           ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
         completed = true;
         logger.logLine(1, "- Updated LINKs in %,d records", context.updatedDocuments.get());
+
+        final long dangling = context.danglingLinks.get() - danglingBefore;
+        if (dangling > 0) {
+          ++warnings;
+          logger.logLine(1, "- %,d LINK(s) point to records that are not in the export (deleted before it was taken, or of an excluded "
+              + "class): they are imported as null, or left out of a NOT NULL property", dangling);
+        }
       } finally {
         // In the finally rather than in a catch so that an Error - an OutOfMemoryError is the one a large import
         // can realistically raise - resolves the transaction too.
@@ -693,6 +760,26 @@ public class OrientDBImporter {
     return compressedRecordsRidMap.get(rid);
   }
 
+  private void logDanglingLink(final RID record, final String property, final Object link) {
+    logger.logLine(2, "- Record %s: the LINK '%s' points to %s, a record that is not in the export", record, property, link);
+  }
+
+  /**
+   * The RID the import gave the record a link of the export names, null when it is not in the export: a link then becomes null.
+   */
+  private RID convertContainerLink(final Object item) {
+    final RID converted = convertRID(item);
+    ++containerLinksRewritten;
+    if (converted == null)
+      context.danglingLinks.incrementAndGet();
+    return converted;
+  }
+
+  /**
+   * Returns the converted RID of a single link, null when there is none. The links inside a list or a map are converted in place,
+   * each counted in {@link #containerLinksRewritten}, and a link to a record that is not in the export becomes null and is counted in
+   * the dangling links.
+   */
   private RID convertRIDs(final Object pValue) {
     if (RID.is(pValue))
       return convertRID(pValue);
@@ -700,7 +787,7 @@ public class OrientDBImporter {
       for (int i = 0; i < list.size(); i++) {
         final Object item = list.get(i);
         if (RID.is(item))
-          list.set(i, convertRID(item));
+          list.set(i, convertContainerLink(item));
         else if (item instanceof List)
           convertRIDs(item);
         else if (item instanceof Map)
@@ -713,7 +800,7 @@ public class OrientDBImporter {
         final Object key = keys.get(i);
         final Object value = map.get(key);
         if (RID.is(value))
-          map.put(key, convertRID(value));
+          map.put(key, convertContainerLink(value));
         else if (value instanceof List)
           convertRIDs(value);
         else if (value instanceof Map)
