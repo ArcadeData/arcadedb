@@ -1473,6 +1473,9 @@ public class MergeStep extends AbstractExecutionStep {
    * Whether the walk already bound {@code edge} to another relationship of the pattern: a relationship is bound once per pattern, so
    * the pattern is not found through one edge used for two of its relationships, and MERGE creates what is missing (issue #14096).
    * Edges are told apart as {@link LightEdgeRID#isSameEdge} does: parallel lightweight twins are two edges.
+   * <p>
+   * Relies on the slot layout of {@link #newPathTrace}: the relationships are the odd slots (the nodes are the even ones), and an
+   * odd slot not filled yet is null. A change to that layout has to change this scan too.
    */
   private static boolean tookEdge(final Object[] trace, final Edge edge) {
     if (trace == null)

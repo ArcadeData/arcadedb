@@ -31,8 +31,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Regression tests for #14096: a MERGE whose pattern has several relationships matched ONE relationship for two of them. Cypher binds
  * a relationship once per pattern, MATCH honours it, and so does Neo4j 5.26 for MERGE: a path that needs two distinct edges is not
- * found through one, MERGE creates it, and a row is one assignment of distinct relationships. The answers below were taken from
- * Neo4j 5.26.34.
+ * found through one, MERGE creates it, and a row is one assignment of distinct relationships. The answers of the first eight tests
+ * were taken from Neo4j 5.26.34. The others apply the same rule to a third hop, to lightweight edges and to relationships of different
+ * types or of a sub type: they were not run against Neo4j, which has no edge type hierarchy.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
