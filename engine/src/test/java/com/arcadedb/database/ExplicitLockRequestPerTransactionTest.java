@@ -87,4 +87,32 @@ class ExplicitLockRequestPerTransactionTest extends TestHelper {
     assertThat(refused).isInstanceOf(TransactionException.class).hasMessageContaining("not all the modified resources were locked");
     assertThat(database.countType("B", false)).isEqualTo(1);
   }
+
+  @Test
+  void aRequestCollectsOnlyTheFilesOfTheTypesItNames() {
+    database.begin();
+    final LocalTransactionExplicitLock first = (LocalTransactionExplicitLock) database.acquireLock().type("B");
+    final LocalTransactionExplicitLock second = (LocalTransactionExplicitLock) database.acquireLock().type("A");
+    database.rollback();
+
+    assertThat(second).isNotSameAs(first);
+    for (final int fileId : database.getSchema().getType("A").getBucketIds(false))
+      assertThat(second.collectsFile(fileId)).isTrue();
+    for (final int fileId : database.getSchema().getType("B").getBucketIds(false))
+      assertThat(second.collectsFile(fileId)).isFalse();
+  }
+
+  @Test
+  void aRequestThatWasNeverLockedDoesNotLeakIntoTheNextTransaction() {
+    database.begin();
+    database.acquireLock().type("B");
+    database.rollback();
+
+    database.begin();
+    final LocalTransactionExplicitLock next = (LocalTransactionExplicitLock) database.acquireLock();
+    database.rollback();
+
+    for (final int fileId : database.getSchema().getType("B").getBucketIds(false))
+      assertThat(next.collectsFile(fileId)).isFalse();
+  }
 }
