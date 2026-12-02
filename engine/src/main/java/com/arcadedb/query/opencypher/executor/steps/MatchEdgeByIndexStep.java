@@ -35,10 +35,12 @@ import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.InExpression;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.RidTextKeys;
+import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
@@ -60,6 +62,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -122,9 +125,18 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   // full-key lookup (which returns an already-drained collection) it can hold LSM resources across pulls.
   private IndexCursor cursor;
 
+  /**
+   * Whether the last execution read a relationship type in place of its seek, see {@link #resolveSeekKeys}: shown by the plan, so
+   * that a PROFILE does not report a seek where the type was scanned (issue #13966).
+   */
+  private volatile boolean answeredByTypeScan;
+
   // Read-only empty row used to evaluate the (row-independent) key value expressions - literals,
   // parameters and functions such as date('...'). Mirrors MatchNodeStep.EMPTY_RESULT.
   private static final Result EMPTY_RESULT = new ResultInternal(Collections.emptyMap());
+
+  /** What the plan says of a seek that read its relationship type instead (issue #13966). */
+  public static final String TYPE_SCAN_NOTE = " [read by a scan of the type: the computed IN list is longer than the type]";
 
   /**
    * @param seeks                  one per relationship type, see {@link EdgeIndexSeedPlanner#planSeeks}
@@ -169,6 +181,10 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       private boolean        wholeKey;
       private List<Object[]> seekKeys  = Collections.emptyList();
       private int            seekIndex = 0;
+      /** The edges of the type, read in place of the seek when its keys would outnumber them (issue #13966). */
+      private Iterator<? extends Identifiable> scan;
+      /** What the current seek reads from: the cursor of its current key, or the scan of its type. */
+      private Iterator<? extends Identifiable> source;
       /** RIDs already emitted, kept only when more than one seek key could yield the same edge. */
       private Set<RID>       seen;
 
@@ -201,8 +217,18 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
                 "Index '" + seek.indexName() + "' on type '" + seek.edgeType() + "' is no longer available: re-plan the query");
 
           seekKeys = resolveSeekKeys(seek.keyValues(),
-              ridTextKeyTypes(seek, index instanceof IndexInternal internal ? internal.getKeyTypes() : null));
+              ridTextKeyTypes(seek, index instanceof IndexInternal internal ? internal.getKeyTypes() : null), seek.edgeType());
           seekIndex = 0;
+          if (seekKeys == null) {
+            // More keys than the type holds edges: read the type, which the checks below and the WHERE above decide on as they decide
+            // on what the seek finds. An edge has one type, so a scan returns each edge once
+            seekKeys = Collections.emptyList();
+            seen = null;
+            scan = context.getDatabase().iterateType(seek.edgeType(), true);
+            answeredByTypeScan = true;
+            return true;
+          }
+          scan = null;
           wholeKey = !seekKeys.isEmpty() && seekKeys.getFirst().length == index.getPropertyNames().size();
           // An edge has one type, so the seeks of two types never return the same one: the set spans one type's keys
           seen = seekKeys.size() > 1 ? new HashSet<>() : null;
@@ -215,14 +241,21 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       /** Opens the cursor for the next seek key, or returns false when every key of every type has been walked. */
       private boolean openNextCursor() {
         releaseCursor();
+        // A scan is read to its end, then the next type's seek
         if (seekIndex >= seekKeys.size() && !nextTypeSeek())
           return false;
+        if (scan != null) {
+          source = scan;
+          scan = null;
+          return true;
+        }
 
         if (wholeKey && seekIndex == 0) {
           // every key of the seek is read with its records against ONE committed state (#9397)
           cursor = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
           if (cursor != null) {
             seekIndex = seekKeys.size();
+            source = cursor;
             return true;
           }
         }
@@ -230,6 +263,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         // A key covering every index column identifies at most one entry per RID; a shorter one matches a
         // contiguous range of the ordered index, which only the range cursor can walk.
         cursor = wholeKey ? index.get(key) : ((RangeIndex) index).range(true, key, true, key, true);
+        source = cursor;
         return true;
       }
 
@@ -240,6 +274,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         if (!initialized) {
           initialized = true;
           requireReadable();
+          answeredByTypeScan = false;
           if (!openNextCursor()) {
             finished = true;
             return;
@@ -249,7 +284,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         while (buffer.size() < n) {
           guard.check();
 
-          if (!cursor.hasNext()) {
+          if (!source.hasNext()) {
             if (!openNextCursor()) {
               finished = true;
               return;
@@ -262,7 +297,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             if (context.isProfiling())
               rowCount++;
 
-            final Identifiable identifiable = cursor.next();
+            final Identifiable identifiable = source.next();
 
             // Set semantics over several seek keys: an edge reached through two of them is one answer.
             if (seen != null && !seen.add(identifiable.getIdentity()))
@@ -388,17 +423,36 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
    * unbound parameter, an empty list - truncates the key there, degrading the seek to the shorter prefix the
    * {@code WHERE} filter above re-validates; a leading column with no value yields no seek at all, as no edge
    * can equal {@code null}. A RID spelled as text is sought as the id it stands for in a numeric column (issue #11933).
+   * <p>
+   * Null when a list the statement computes ({@code t.k IN range(0, $max)}) makes more keys than the type holds edges: the scan of
+   * the type, with the IN answered by the filter above in constant time per edge (a range from its bounds, a list of texts or of
+   * numbers and booleans from a hash built once, see {@link InExpression#isAnsweredInConstantTime}), costs less than building every key and looking each up, and the keys are then not built (issue #13966, as
+   * {@code NodeIndexSeek} does since #11890). A list the caller passed is already in memory, and seeks as it always did.
    */
-  private List<Object[]> resolveSeekKeys(final Object[] keyValues, final Type[] keyTypes) {
+  private List<Object[]> resolveSeekKeys(final Object[] keyValues, final Type[] keyTypes, final String edgeType) {
+    final TypeCount typeCount = new TypeCount(edgeType);
     final List<List<Object>> columns = new ArrayList<>(keyValues.length);
     for (int i = 0; i < keyValues.length; i++) {
-      final List<Object> values = resolveColumnValues(keyValues[i], keyTypes, i);
+      final List<Object> values = resolveColumnValues(keyValues[i], keyTypes, i, typeCount);
+      if (values == null)
+        return null;
       if (values.isEmpty())
         break;
       columns.add(values);
     }
     if (columns.isEmpty())
       return Collections.emptyList();
+
+    // The keys are the product of the columns: with a computed list among them, read the type rather than build more keys than it
+    // holds edges
+    if (typeCount.computedList) {
+      long product = 1L;
+      for (final List<Object> values : columns) {
+        product *= values.size();
+        if (product > typeCount.get())
+          return null;
+      }
+    }
 
     List<Object[]> keys = new ArrayList<>();
     keys.add(new Object[0]);
@@ -438,13 +492,19 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     return result;
   }
 
-  private List<Object> resolveColumnValues(final Object keyValue, final Type[] keyTypes, final int column) {
+  /** The values of one key column, or null when a computed list of it holds more items than the type edges, see {@link #resolveSeekKeys}. */
+  private List<Object> resolveColumnValues(final Object keyValue, final Type[] keyTypes, final int column, final TypeCount typeCount) {
     final Set<Object> values = new LinkedHashSet<>();
     if (keyValue instanceof InListValues inList) {
       for (final Expression element : inList.getValues()) {
         final Object resolved = coerceForIndexKey(evaluator.evaluate(element, EMPTY_RESULT, context));
         // A single parameter may stand for the whole list (t.k IN $ids), so a multi-value element expands.
         if (resolved instanceof Collection<?> collection) {
+          if (RowIndependentValues.isComputedList(element) && InExpression.isAnsweredInConstantTime(collection)) {
+            typeCount.computedList = true;
+            if (values.size() + (long) collection.size() > typeCount.get())
+              return null;
+          }
           for (final Object v : collection)
             addValue(values, RidTextKeys.keyFor(coerceForIndexKey(v), keyTypes, column));
         } else if (resolved != null && resolved.getClass().isArray()) {
@@ -457,6 +517,29 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       addValue(values, RidTextKeys.keyFor(coerceForIndexKey(evaluator.evaluate((Expression) keyValue, EMPTY_RESULT, context)), keyTypes,
           column));
     return new ArrayList<>(values);
+  }
+
+  /** The edges of a relationship type, its subtypes included, counted once a computed list asks. */
+  private final class TypeCount {
+    private final String  edgeType;
+    private       long    count = -1L;
+    /** Whether a key column holds a list the statement computed, which the product of the columns is weighed against the count for */
+    private       boolean computedList;
+
+    private TypeCount(final String edgeType) {
+      this.edgeType = edgeType;
+    }
+
+    private long get() {
+      if (count < 0L)
+        count = context.getDatabase().countType(edgeType, true);
+      return count;
+    }
+  }
+
+  /** Whether the last execution read a relationship type in place of its seek, as its plan reports. */
+  public boolean isAnsweredByTypeScan() {
+    return answeredByTypeScan;
   }
 
   private static void addValue(final Set<Object> values, final Object value) {
@@ -543,6 +626,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     final StringBuilder builder = new StringBuilder();
     builder.append("  ".repeat(Math.max(0, depth * indent)));
     builder.append("+ ").append(describe(context.getDatabase().getSchema()));
+    if (answeredByTypeScan)
+      builder.append(TYPE_SCAN_NOTE);
     if (context.isProfiling()) {
       builder.append(" (").append(getCostFormatted());
       if (rowCount > 0)

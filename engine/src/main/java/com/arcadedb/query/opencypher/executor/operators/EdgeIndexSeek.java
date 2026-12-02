@@ -49,6 +49,8 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
   private final EdgeIndexSeedPlanner.EndpointFilter sourceFilter;
   private final EdgeIndexSeedPlanner.EndpointFilter targetFilter;
   private final Schema                              schema;
+  /** The step the last execution ran, asked by {@link #explain} whether it read the type in place of the seek (issue #13966). */
+  private volatile MatchEdgeByIndexStep             lastStep;
 
   public EdgeIndexSeek(final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final Direction direction, final String sourceVariable,
       final String relationshipVariable, final String targetVariable, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
@@ -74,8 +76,10 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
   }
 
   private MatchEdgeByIndexStep newStep(final CommandContext context) {
-    return new MatchEdgeByIndexStep(seeks, direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
-        targetFilter, null, context);
+    final MatchEdgeByIndexStep step = new MatchEdgeByIndexStep(seeks, direction, sourceVariable, relationshipVariable, targetVariable,
+        sourceFilter, targetFilter, null, context);
+    lastStep = step;
+    return step;
   }
 
   @Override
@@ -111,6 +115,9 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
     sb.append(getIndent(depth)).append("+ ").append(getOperatorType()).append(' ');
     sb.append(MatchEdgeByIndexStep.describe(schema, seeks, direction, sourceVariable, relationshipVariable, targetVariable,
         sourceFilter, targetFilter));
+    final MatchEdgeByIndexStep step = lastStep;
+    if (step != null && step.isAnsweredByTypeScan())
+      sb.append(MatchEdgeByIndexStep.TYPE_SCAN_NOTE);
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("]\n");

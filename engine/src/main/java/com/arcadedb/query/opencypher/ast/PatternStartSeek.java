@@ -32,6 +32,7 @@ import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -39,6 +40,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.LongSupplier;
 
 /**
  * The candidates of the start node of a pattern whose start no outer variable binds - the uncorrelated start of a pattern
@@ -122,11 +124,16 @@ final class PatternStartSeek {
     final List<TypeIndex> indexes = TypeIndex.filterReadyForQueries(type.getAllIndexes(true));
     TypeIndex bestIndex = null;
     List<Object[]> bestKeys = null;
+    final long[] labelCount = { -1L };
     for (final Map.Entry<String, List<Source>> entry : pinned.entrySet()) {
       final TypeIndex index = singlePropertyIndex(indexes, entry.getKey());
       if (index == null)
         continue;
-      final List<Object> values = evaluate(entry.getValue(), row, context);
+      final List<Object> values = evaluate(entry.getValue(), row, context, () -> {
+        if (labelCount[0] < 0L)
+          labelCount[0] = context.getDatabase().countType(label, true);
+        return labelCount[0];
+      });
       if (values == null)
         continue;
       final List<Object[]> keys = DistinctKeySeek.keysOf(values, index.getKeyTypes());
@@ -165,9 +172,17 @@ final class PatternStartSeek {
 
   /**
    * The values the sources pin the property to for this row, null elements included (they equal nothing and are dropped
-   * later), or null when one of them cannot be evaluated here: the scan then evaluates the predicate itself, error included.
+   * later), or null when the label is scanned instead: a source that cannot be evaluated here (the scan then evaluates the
+   * predicate itself, error included), or a list the statement computes ({@code p.id IN range(0, $max)}) holding more items than
+   * the label holds vertices, which the filter of the scan answers in constant time per vertex ({@link
+   * InExpression#isAnsweredInConstantTime}) where the seek would build and look up one key per item (issue #13966, as
+   * {@code NodeIndexSeek} since #11890). A computed list the filter would walk for every vertex is still sought, and a list the
+   * caller passed is already in memory, and seeks as it always did.
+   *
+   * @param labelCount the vertices of the label, asked only for such a list
    */
-  private static List<Object> evaluate(final List<Source> sources, final Result row, final CommandContext context) {
+  private static List<Object> evaluate(final List<Source> sources, final Result row, final CommandContext context,
+      final LongSupplier labelCount) {
     final List<Object> values = new ArrayList<>(sources.size());
     try {
       for (final Source source : sources) {
@@ -176,6 +191,9 @@ final class PatternStartSeek {
             OpenCypherQueryEngine.getExpressionEvaluator().evaluate((Expression) source.declared(), row, context);
         if (!source.list())
           values.add(value);
+        else if (value instanceof Collection<?> collection && RowIndependentValues.isComputedList((Expression) source.declared())
+            && values.size() + (long) collection.size() > labelCount.getAsLong() && InExpression.isAnsweredInConstantTime(collection))
+          return null;
         else if (value != null)
           // x IN null is null: no element. A value that is no list is refused by the predicate, so the scan answers it
           for (final Object element : InExpression.listOperand(value))

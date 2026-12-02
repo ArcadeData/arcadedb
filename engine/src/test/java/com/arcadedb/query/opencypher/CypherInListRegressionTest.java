@@ -26,6 +26,8 @@ import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.Function;
 import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
@@ -1067,6 +1069,194 @@ class CypherInListRegressionTest {
       assertThat(rs.hasNext()).isTrue();
       assertThat((String) rs.next().getProperty("name")).isEqualTo("c");
       assertThat(rs.hasNext()).isFalse();
+    }
+  }
+
+  /**
+   * Issue #13966: the legacy node seek ({@code MatchNodeStep}, which every OPTIONAL MATCH takes) and the relationship seek
+   * ({@code MatchEdgeByIndexStep}) built one key per item of a list the statement computes, whatever its length, so
+   * {@code p.id IN range(0, $max)} over a label of a few hundred vertices built and sought every value of the range. A computed list
+   * longer than the label or relationship type now reads the type with the IN filter instead, as {@code NodeIndexSeek} does since
+   * #11890, and gives the same answer.
+   */
+  @Nested
+  class InLongComputedListReadsTheType extends TestHelper {
+    private static final int NODES = 300;
+
+    @BeforeEach
+    void createGraph() {
+      for (final String label : new String[] { "P", "Q", "Plain" })
+        database.getSchema().createVertexType(label);
+      for (final String type : new String[] { "T", "TPlain" })
+        database.getSchema().createEdgeType(type);
+      database.command("sql", "CREATE PROPERTY P.id LONG");
+      database.command("sql", "CREATE INDEX ON P (id) UNIQUE");
+      database.command("sql", "CREATE PROPERTY Q.id LONG");
+      database.command("sql", "CREATE INDEX ON Q (id) UNIQUE");
+      database.command("sql", "CREATE PROPERTY T.k LONG");
+      database.command("sql", "CREATE INDEX ON T (k) NOTUNIQUE");
+      database.transaction(() -> {
+        Vertex previous = null;
+        Vertex previousPlain = null;
+        for (int i = 0; i < NODES; i++) {
+          final MutableVertex p = database.newVertex("P").set("id", (long) i).save();
+          database.newVertex("Q").set("id", (long) (i + NODES)).save();
+          final MutableVertex plain = database.newVertex("Plain").set("id", (long) i).save();
+          if (previous != null) {
+            previous.newEdge("T", p).set("k", (long) i).save();
+            previousPlain.newEdge("TPlain", plain).set("k", (long) i).save();
+          }
+          previous = p;
+          previousPlain = plain;
+        }
+      });
+    }
+
+    // Regression: #13966
+    @Test
+    void theLegacyNodeSeekReadsTheLabelForAComputedListLongerThanIt() {
+      for (final String query : new String[] { "OPTIONAL MATCH (p:P) WHERE p.id IN range(-10, 1000000) RETURN count(p) AS c",
+          "WITH range(-10, 1000000) AS ids OPTIONAL MATCH (p:P) WHERE p.id IN ids RETURN count(p) AS c",
+          "OPTIONAL MATCH (p:P) WHERE p.id IN range(1000000, 290, -1) RETURN count(p) AS c" }) {
+        final String plan = plan(query);
+        assertThat(plan).as(query).contains("MATCH NODE").doesNotContain("[index: P[id]]");
+        assertThat(count(query)).as(query).isEqualTo(count(query.replace("(p:P)", "(p:Plain)")));
+      }
+      assertThat(count("OPTIONAL MATCH (p:P) WHERE p.id IN range(-10, 1000000) RETURN count(p) AS c")).isEqualTo(NODES);
+      assertThat(count("OPTIONAL MATCH (p:P) WHERE p.id IN range(1000000, 290, -1) RETURN count(p) AS c")).isEqualTo(10L);
+
+      // A short computed list, and a list the caller passed, are still sought on the index
+      final String shortList = "OPTIONAL MATCH (p:P) WHERE p.id IN range(5, 7) RETURN count(p) AS c";
+      assertThat(plan(shortList)).contains("[index: P[id]]");
+      assertThat(count(shortList)).isEqualTo(3L);
+      final List<Long> longParameter = new ArrayList<>();
+      for (long i = 0; i < NODES * 2; i++)
+        longParameter.add(i);
+      final String parameter = "OPTIONAL MATCH (p:P) WHERE p.id IN $ids RETURN count(p) AS c";
+      assertThat(plan(parameter, Map.of("ids", longParameter))).contains("[index: P[id]]");
+      assertThat(count(parameter, Map.of("ids", longParameter))).isEqualTo(NODES);
+    }
+
+    // Regression: #13966
+    @Test
+    void theLegacySeekAcrossTypesReadsTheTypesForAComputedListLongerThanThem() {
+      final String query = "OPTIONAL MATCH (p:P|Q) WHERE p.id IN range(-10, 1000000) RETURN count(p) AS c";
+      assertThat(plan(query)).contains("MATCH NODE").doesNotContain("[index:");
+      assertThat(count(query)).isEqualTo(2L * NODES);
+
+      final String shortList = "OPTIONAL MATCH (p:P|Q) WHERE p.id IN range(" + (NODES - 2) + ", " + (NODES + 1) + ") RETURN count(p) AS c";
+      assertThat(plan(shortList)).contains("[index:");
+      assertThat(count(shortList)).isEqualTo(4L);
+    }
+
+    // Regression: #13966
+    @Test
+    void theRelationshipSeekReadsTheTypeForAComputedListLongerThanIt() {
+      for (final String query : new String[] { "MATCH ()-[r:T]->() WHERE r.k IN range(-10, 1000000) RETURN count(r) AS c",
+          "MATCH ()-[r:T]->() WHERE r.k IN range(1000000, 290, -1) RETURN count(r) AS c",
+          "MATCH (a)-[r:T]->(b) WHERE r.k IN range(0, 1000000) AND b.id >= 100 RETURN count(r) AS c" }) {
+        final String plan = plan(query);
+        assertThat(plan).as(query).contains("MATCH EDGE BY INDEX").contains("read by a scan of the type");
+        assertThat(count(query)).as(query).isEqualTo(count(query.replace(":T]", ":TPlain]")));
+      }
+      assertThat(count("MATCH ()-[r:T]->() WHERE r.k IN range(-10, 1000000) RETURN count(r) AS c")).isEqualTo(NODES - 1L);
+      assertThat(count("MATCH ()-[r:T]->() WHERE r.k IN range(1000000, 290, -1) RETURN count(r) AS c")).isEqualTo(10L);
+
+      // The cost-based plan runs the same step under its EdgeIndexSeek, which names the scan too, with the IN filter above it
+      final String labelled = "MATCH (a:P)-[r:T]->(b:P) WHERE r.k IN range(250, 1000000) RETURN count(r) AS c";
+      assertThat(plan(labelled)).contains("EdgeIndexSeek").contains("read by a scan of the type");
+      assertThat(count(labelled)).isEqualTo(NODES - 250L);
+
+      // A short computed list, and a list the caller passed, are still sought on the index
+      final String shortList = "MATCH ()-[r:T]->() WHERE r.k IN range(5, 7) RETURN count(r) AS c";
+      assertThat(plan(shortList)).contains("MATCH EDGE BY INDEX").doesNotContain("read by a scan of the type");
+      assertThat(count(shortList)).isEqualTo(3L);
+      final List<Long> longParameter = new ArrayList<>();
+      for (long i = 0; i < NODES * 2; i++)
+        longParameter.add(i);
+      final String parameter = "MATCH ()-[r:T]->() WHERE r.k IN $ks RETURN count(r) AS c";
+      assertThat(plan(parameter, Map.of("ks", longParameter))).contains("MATCH EDGE BY INDEX").doesNotContain("read by a scan of the type");
+      assertThat(count(parameter, Map.of("ks", longParameter))).isEqualTo(NODES - 1L);
+    }
+
+    // Regression: #13966
+    /**
+     * The start of a pattern comprehension is sought on the index too (#13622), with one key per item of the list: a computed list
+     * longer than the label reads the label instead, which the database counts as the iteration of the type.
+     */
+    @Test
+    void thePatternComprehensionStartReadsTheLabelForAComputedListLongerThanIt() {
+      final String longList = "RETURN size([(p:P)-[:T]->() WHERE p.id IN range(-10, 1000000) | p.id]) AS c";
+      long before = iteratedTypes();
+      assertThat(count(longList)).isEqualTo(NODES - 1L);
+      assertThat(iteratedTypes()).isGreaterThan(before);
+      assertThat(count(longList.replace("(p:P)-[:T]", "(p:Plain)-[:TPlain]"))).isEqualTo(NODES - 1L);
+      assertThat(count("RETURN size([(p:P)-[:T]->() WHERE p.id IN range(1000000, 290, -1) | p.id]) AS c")).isEqualTo(9L);
+
+      // A short computed list, and a list the caller passed, are still sought on the index: the label is not iterated
+      final List<Long> longParameter = new ArrayList<>();
+      for (long i = 0; i < NODES * 2; i++)
+        longParameter.add(i);
+      before = iteratedTypes();
+      assertThat(count("RETURN size([(p:P)-[:T]->() WHERE p.id IN range(5, 7) | p.id]) AS c")).isEqualTo(3L);
+      assertThat(count("RETURN size([(p:P)-[:T]->() WHERE p.id IN $ids | p.id]) AS c", Map.of("ids", longParameter)))
+          .isEqualTo(NODES - 1L);
+      assertThat(iteratedTypes()).isEqualTo(before);
+    }
+
+    // Regression: #13966
+    /**
+     * A computed list the IN filter cannot hash (one holding a null) is walked by the filter for every record a scan reads, so
+     * trading its seek for a scan would cost label x list: it is still sought, on each of the three paths, however long it is.
+     */
+    @Test
+    void aComputedListTheFilterCannotHashIsStillSought() {
+      final String nullable = "[x IN range(0, 999) | CASE WHEN x % 100 = 0 THEN null ELSE x END]";
+
+      final String node = "OPTIONAL MATCH (p:P) WHERE p.id IN " + nullable + " RETURN count(p) AS c";
+      assertThat(plan(node)).contains("[index: P[id]]");
+      assertThat(count(node)).isEqualTo(NODES - 3L).isEqualTo(count(node.replace("(p:P)", "(p:Plain)")));
+
+      // The cost-based NodeIndexSeek (#11890) keeps its seek for such a list too
+      final String costBased = "MATCH (p:P) WHERE p.id IN range(0, 999) + [null] RETURN p.id AS c";
+      assertThat(plan(costBased)).contains("NodeIndexSeek(p:P)").doesNotContain("read by NodeByLabelScan");
+      final String costBasedCount = "MATCH (p:P) WHERE p.id IN range(0, 999) + [null] RETURN count(p) AS c";
+      assertThat(count(costBasedCount)).isEqualTo((long) NODES).isEqualTo(count(costBasedCount.replace("(p:P)", "(p:Plain)")));
+
+      // The relationship seek plans only a list it can evaluate without a row: a function of literals
+      final String edge = "MATCH ()-[r:T]->() WHERE r.k IN range(0, 999) + [null] RETURN count(r) AS c";
+      assertThat(plan(edge)).contains("MATCH EDGE BY INDEX").doesNotContain("read by a scan of the type");
+      assertThat(count(edge)).isEqualTo(NODES - 1L).isEqualTo(count(edge.replace(":T]", ":TPlain]")));
+
+      final long before = iteratedTypes();
+      assertThat(count("RETURN size([(p:P)-[:T]->() WHERE p.id IN " + nullable + " | p.id]) AS c")).isEqualTo(NODES - 4L);
+      assertThat(iteratedTypes()).isEqualTo(before);
+    }
+
+    private long iteratedTypes() {
+      return ((Number) database.getStats().get("iterateType")).longValue();
+    }
+
+    private long count(final String query) {
+      return count(query, Map.of());
+    }
+
+    private long count(final String query, final Map<String, Object> parameters) {
+      try (final ResultSet rs = database.query("opencypher", query, new HashMap<>(parameters))) {
+        return ((Number) rs.next().getProperty("c")).longValue();
+      }
+    }
+
+    private String plan(final String query) {
+      return plan(query, Map.of());
+    }
+
+    private String plan(final String query, final Map<String, Object> parameters) {
+      try (final ResultSet rs = database.query("opencypher", "PROFILE " + query, new HashMap<>(parameters))) {
+        while (rs.hasNext())
+          rs.next();
+        return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      }
     }
   }
 }

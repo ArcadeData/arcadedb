@@ -406,7 +406,8 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
           if (items instanceof Collection<?> collection && !RowIndependentValues.isParameterDerived(element)) {
             if (labelCount < 0L)
               labelCount = context.getDatabase().countType(label, true);
-            if (keys.size() + (long) collection.size() > labelCount)
+            // Only a list the filter answers in constant time: one it walks would cost the label times the list (issue #13966)
+            if (keys.size() + (long) collection.size() > labelCount && InExpression.isAnsweredInConstantTime(collection))
               return Seek.ofScan(index, inherited, trailing.size());
           }
           for (final Object v : items)

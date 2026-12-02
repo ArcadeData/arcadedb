@@ -577,6 +577,36 @@ public class InExpression implements BooleanExpression {
   }
 
   /**
+   * Whether {@code x IN listValue} is answered in constant time per value once the list has been met twice: a range from its
+   * bounds, any other list from the hash {@link ListLookup} builds of it. That takes a list of texts only, or of booleans and
+   * numbers {@link #hashKey} keys only. A list holding a null, a NaN, a fraction, a temporal, a list or a map, or mixing texts
+   * with other values, is walked for every value instead, at a cost of its length. A seek that trades a long computed list for a
+   * scan asks this first, as the scan then pays the walk for every record it reads (issue #13966). Walks the list once and
+   * allocates nothing for a collection.
+   *
+   * @param listValue the list, not null
+   */
+  public static boolean isAnsweredInConstantTime(final Object listValue) {
+    if (listValue instanceof LongRangeList)
+      return true;
+    boolean hasText = false;
+    boolean hasNonText = false;
+    for (final Object element : listOperand(listValue)) {
+      if (element instanceof String text) {
+        if (ListLookup.hasIsolatedSurrogate(text))
+          return false;
+        hasText = true;
+      } else if (hashKey(element) == null)
+        return false;
+      else
+        hasNonText = true;
+      if (hasText && hasNonText)
+        return false;
+    }
+    return true;
+  }
+
+  /**
    * A list as met by {@link #lookupFor}, its lookup (null until the list is met a second time), and the contexts that met it
    * with the content the lookup was built from.
    */
