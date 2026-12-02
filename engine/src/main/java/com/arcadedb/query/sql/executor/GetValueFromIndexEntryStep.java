@@ -677,12 +677,18 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     keyLostEntries = true;
     ++lostEntries;
     ++pendingLosses;
-    // its page is released under REPEATABLE_READ before the key is read again
-    markStale(database, rid);
-    // Remembered up to the bound the served records are: past it the key is not read again (see startReread), which is the one
-    // answer to a key too large to track, and the pages of the entries lost are not remembered
-    if (staleRids != null && staleRids.size() >= trackedRidsPerKey)
-      servedOverflow = true;
+    // Its page is released under REPEATABLE_READ before the key is read again, which is never once the key is too large to track
+    // (see startReread): up to the bound the served records are, then no more are remembered and the key is flagged the same way
+    if (!servedOverflow) {
+      markStale(database, rid);
+      if (staleRids != null && staleRids.size() >= trackedRidsPerKey)
+        servedOverflow = true;
+    }
+  }
+
+  /** Records of the lost entries of the key whose page a REPEATABLE_READ transaction releases when the key is read again. Surfaced for tests. */
+  int getTrackedStaleRids() {
+    return staleRids == null ? 0 : staleRids.size();
   }
 
   /** Notes the record whose page a REPEATABLE_READ transaction releases before the lookup is read again. Nothing at any other level. */
