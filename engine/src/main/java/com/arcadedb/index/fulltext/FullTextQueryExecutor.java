@@ -687,7 +687,8 @@ public class FullTextQueryExecutor {
     } else if (query instanceof final RegexpClause rc) {
       collectRegexpMatches(rc, scoreMap);
     }
-    // Other Lucene query types (e.g., TermRangeQuery) are intentionally ignored.
+    // A range and the match-all clause never get here: FullTextQueryParsers.checkTree refuses them when the query is parsed, as they
+    // cannot be answered and a clause that is dropped changes the answer (issue #14147). Other Lucene query types are ignored.
   }
 
   /**
