@@ -177,11 +177,11 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
 
   @Override
   public Object execute(final Object... parameters) {
-    UserCodeNesting.enter(library.database, "JavaScript function '" + functionName + "'");
+    final int outerNesting = UserCodeNesting.enter(library.database, "JavaScript function", functionName);
     try {
       return executeNested(parameters);
     } finally {
-      UserCodeNesting.exit();
+      UserCodeNesting.exit(outerNesting);
     }
   }
 

@@ -22,8 +22,8 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
-import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.log.LogManager;
@@ -71,11 +71,11 @@ public class SQLTriggerExecutor implements TriggerExecutor {
 
   @Override
   public boolean execute(final Database database, final Record record, final Record oldRecord) {
-    UserCodeNesting.enter(database, "SQL trigger '" + triggerName + "'");
+    final int outerNesting = UserCodeNesting.enter(database, "SQL trigger", triggerName);
     try {
       return executeNested(database, record, oldRecord);
     } finally {
-      UserCodeNesting.exit();
+      UserCodeNesting.exit(outerNesting);
     }
   }
 
@@ -110,11 +110,11 @@ public class SQLTriggerExecutor implements TriggerExecutor {
    */
   @Override
   public boolean executeBeforeRead(final Database database, final RID rid) {
-    UserCodeNesting.enter(database, "SQL trigger '" + triggerName + "'");
+    final int outerNesting = UserCodeNesting.enter(database, "SQL trigger", triggerName);
     try {
       return executeBeforeReadNested(database, rid);
     } finally {
-      UserCodeNesting.exit();
+      UserCodeNesting.exit(outerNesting);
     }
   }
 

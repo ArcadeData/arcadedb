@@ -70,7 +70,7 @@ public class CypherFunctionDefinition implements FunctionDefinition {
     }
 
     // Execute Cypher query with parameters
-    UserCodeNesting.enter(database, "OpenCypher function '" + functionName + "'");
+    final int outerNesting = UserCodeNesting.enter(database, "OpenCypher function", functionName);
     try (final ResultSet rs = database.query("opencypher", implementation, paramMap)) {
       if (rs.hasNext()) {
         final Result result = rs.next();
@@ -85,7 +85,7 @@ public class CypherFunctionDefinition implements FunctionDefinition {
       }
       return null;  // No results
     } finally {
-      UserCodeNesting.exit();
+      UserCodeNesting.exit(outerNesting);
     }
   }
 

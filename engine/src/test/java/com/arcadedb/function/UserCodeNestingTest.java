@@ -19,9 +19,16 @@
 package com.arcadedb.function;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.trigger.JavaTrigger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -31,8 +38,28 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  * function answered a raw {@code StackOverflowError} (HTTP 500 naming the Error), the trigger a failure whose message repeated the
  * failure of every level. The depth of user functions and triggers running inside one another is bounded now, and past the bound
  * the statement is refused with a client error.
+ * <p>
+ * The bound is lowered to 20 here to keep the recursions short; {@link UserCodeNestingDefaultLimitTest} runs the default on a small
+ * thread stack.
  */
 class UserCodeNestingTest extends TestHelper {
+  /** Writes a record of the type it is a trigger of, which fires it again. */
+  public static class SelfWritingJavaTrigger implements JavaTrigger {
+    @Override
+    public boolean execute(final Database database, final Record record, final Record oldRecord) {
+      database.newDocument("Jv").set("x", 1).save();
+      return true;
+    }
+  }
+
+  /** Does nothing, for the BEFORE READ hook, which a trigger that is not nested lets through. */
+  public static class AllowingJavaTrigger implements JavaTrigger {
+    @Override
+    public boolean execute(final Database database, final Record record, final Record oldRecord) {
+      return true;
+    }
+  }
+
   @Override
   protected void beginTest() {
     database.getConfiguration().setValue("arcadedb.userCodeMaxNesting", 20);
@@ -52,20 +79,54 @@ class UserCodeNestingTest extends TestHelper {
         .hasMessageContaining("nested 20 deep").hasMessageContaining("SQL function 'rec'");
   }
 
+  /**
+   * The body of an OpenCypher function runs as a query, which refuses a call to a user function (it is not idempotent), so an
+   * OpenCypher function cannot call itself: it is the leaf of a chain. It still counts as a level of the chain it is called from.
+   */
+  @Test
+  void anOpenCypherFunctionCalledFromAFunctionIsALevel() {
+    database.command("sql", "DEFINE FUNCTION cy.leaf \"RETURN $x + 1 AS r\" PARAMETERS [x] LANGUAGE opencypher").close();
+    database.command("sql", "DEFINE FUNCTION f.outer \"SELECT `cy.leaf`(:n) AS result\" PARAMETERS [n] LANGUAGE sql").close();
+
+    // two levels: the SQL function, then the OpenCypher one
+    database.getConfiguration().setValue("arcadedb.userCodeMaxNesting", 2);
+    try (final ResultSet rs = database.query("sql", "SELECT `f.outer`(5) AS r")) {
+      assertThat(rs.next().<Number>getProperty("r").longValue()).isEqualTo(6L);
+    }
+
+    database.getConfiguration().setValue("arcadedb.userCodeMaxNesting", 1);
+    final Throwable refused = catchThrowable(() -> {
+      try (final ResultSet rs = database.query("sql", "SELECT `f.outer`(5) AS r")) {
+        rs.next();
+      }
+    });
+
+    assertThat(refused).isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("OpenCypher function 'leaf'").hasMessageContaining("nested 1 deep");
+  }
+
   @Test
   void aFunctionNestedWithinTheBoundStillRuns() {
     database.command("sql",
         "DEFINE FUNCTION f.fact \"SELECT (CASE WHEN :n <= 1 THEN 1 ELSE :n * `f.fact`(:n - 1) END) AS result\" PARAMETERS [n] LANGUAGE sql").close();
 
-    try (final ResultSet rs = database.query("sql", "SELECT `f.fact`(10) AS r")) {
-      assertThat(rs.next().<Number>getProperty("r").longValue()).isEqualTo(3628800L);
-    }
+    assertThat(factorialOf(10)).isEqualTo(3628800L);
 
     // the depth is released when a call ends or fails: the same call works again after a refused one
-    final Throwable refused = catchThrowable(() -> database.query("sql", "SELECT `f.fact`(100) AS r").next());
+    final Throwable refused = catchThrowable(() -> factorialOf(100));
     assertThat(refused).isInstanceOf(CommandSemanticException.class);
-    try (final ResultSet rs = database.query("sql", "SELECT `f.fact`(10) AS r")) {
-      assertThat(rs.next().<Number>getProperty("r").longValue()).isEqualTo(3628800L);
+    assertThat(factorialOf(10)).isEqualTo(3628800L);
+  }
+
+  @Test
+  void aBoundOfZeroMeansNoLimit() {
+    database.getConfiguration().setValue("arcadedb.userCodeMaxNesting", 0);
+    database.command("sql",
+        "DEFINE FUNCTION f.sum \"SELECT (CASE WHEN :n <= 0 THEN 0 ELSE :n + `f.sum`(:n - 1) END) AS result\" PARAMETERS [n] LANGUAGE sql").close();
+
+    // 30 levels, past the bound of 20 of the other tests
+    try (final ResultSet rs = database.query("sql", "SELECT `f.sum`(30) AS r")) {
+      assertThat(rs.next().<Number>getProperty("r").longValue()).isEqualTo(465L);
     }
   }
 
@@ -79,6 +140,7 @@ class UserCodeNestingTest extends TestHelper {
     database.rollback();
 
     assertThat(refused).isInstanceOf(CommandSemanticException.class).hasMessageContaining("rec1");
+    assertThat(refused.getMessage()).doesNotContain("failed:");
     assertThat(database.countType("Rec", false)).isZero();
   }
 
@@ -109,8 +171,27 @@ class UserCodeNestingTest extends TestHelper {
     final Throwable refused = catchThrowable(() -> database.command("sql", "INSERT INTO Jr SET x = 1").close());
     database.rollback();
 
-    assertThat(refused).isInstanceOf(CommandSemanticException.class);
+    // the refusal comes back out of the polyglot context as itself, not wrapped in a trigger failure once per level
+    assertThat(refused).isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("JavaScript trigger 'jr1'").hasMessageContaining("nested 20 deep");
+    assertThat(refused.getMessage()).doesNotContain("failed:");
     assertThat(database.countType("Jr", false)).isZero();
+  }
+
+  @Test
+  void aJavaTriggerThatWritesARecordOfItsOwnTypeIsRefused() {
+    database.command("sql", "CREATE DOCUMENT TYPE Jv").close();
+    database.command("sql", "CREATE TRIGGER jv1 AFTER CREATE ON TYPE Jv EXECUTE JAVA '" + SelfWritingJavaTrigger.class.getName() + "'")
+        .close();
+
+    database.begin();
+    final Throwable refused = catchThrowable(() -> database.newDocument("Jv").set("x", 1).save());
+    database.rollback();
+
+    assertThat(refused).isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("Java trigger 'jv1'").hasMessageContaining("nested 20 deep");
+    assertThat(refused.getMessage()).doesNotContain("failed:");
+    assertThat(database.countType("Jv", false)).isZero();
   }
 
   @Test
@@ -125,7 +206,39 @@ class UserCodeNestingTest extends TestHelper {
       }
     });
 
-    assertThat(refused).isInstanceOf(CommandSemanticException.class).hasMessageContaining("JavaScript function 'rec'");
+    // the refusal comes back out of the polyglot context as itself, not wrapped in a function failure once per level
+    assertThat(refused).isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("JavaScript function 'rec'").hasMessageContaining("nested 20 deep");
+    assertThat(refused.getMessage()).doesNotContain("Error on execution");
+  }
+
+  /**
+   * The BEFORE READ hook of a trigger is a way into user code of its own ({@code executeBeforeRead}): a trigger body that reads
+   * a record of a type with a BEFORE READ trigger runs it one level deeper. A read made by that trigger itself fires nothing, so
+   * the level is reached from a write trigger here, with the bound at 1. The body projects a property, because a
+   * {@code SELECT FROM #rid} alone hands out the record without loading it, which fires no read event.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "SQL 'SELECT 1'", "JAVASCRIPT 'true'", "JAVA 'com.arcadedb.function.UserCodeNestingTest$AllowingJavaTrigger'" })
+  void aBeforeReadTriggerRunInsideAnotherTriggerIsRefused(final String executor) {
+    database.getConfiguration().setValue("arcadedb.userCodeMaxNesting", 1);
+    database.command("sql", "CREATE DOCUMENT TYPE Src").close();
+    database.command("sql", "CREATE DOCUMENT TYPE Tgt").close();
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("Tgt").set("x", 1).save().getIdentity());
+    database.command("sql", "CREATE TRIGGER reader BEFORE READ ON TYPE Tgt EXECUTE " + executor).close();
+    database.command("sql", "CREATE TRIGGER writer AFTER CREATE ON TYPE Src EXECUTE SQL 'SELECT x FROM " + rid[0] + "'").close();
+
+    database.begin();
+    final Throwable refused = catchThrowable(() -> database.command("sql", "INSERT INTO Src SET x = 1").close());
+    database.rollback();
+
+    assertThat(refused).isInstanceOf(CommandSemanticException.class).hasMessageContaining("trigger 'reader'")
+        .hasMessageContaining("nested 1 deep");
+    assertThat(refused.getMessage()).doesNotContain("failed:");
+
+    // the same read outside of any trigger is the outermost level, which is never refused
+    database.transaction(() -> assertThat(database.lookupByRID(rid[0], true).asDocument().getInteger("x")).isEqualTo(1));
   }
 
   @Test
@@ -140,5 +253,34 @@ class UserCodeNestingTest extends TestHelper {
     assertThat(database.countType("C1", false)).isEqualTo(1);
     assertThat(database.countType("C2", false)).isEqualTo(1);
     assertThat(database.countType("C3", false)).isEqualTo(1);
+  }
+
+  /**
+   * An {@code Error} raised in the {@code finally} of a thread at the end of its stack can skip the {@code exit} of a level. The
+   * thread is a pooled worker that serves the next request: the level around the skipped one gives the depth back as it found
+   * it, so the bound is not eaten away one skipped exit at a time.
+   */
+  @Test
+  void aLevelWhoseExitNeverRanIsCorrectedByTheLevelAroundIt() {
+    final int outer = UserCodeNesting.enter(database, "SQL function", "outer");
+    try {
+      // the exit of this one never runs
+      assertThat(UserCodeNesting.enter(database, "SQL function", "skipped")).isEqualTo(outer + 1);
+    } finally {
+      UserCodeNesting.exit(outer);
+    }
+
+    final int next = UserCodeNesting.enter(database, "SQL function", "next");
+    try {
+      assertThat(next).as("the thread runs no level again").isEqualTo(outer);
+    } finally {
+      UserCodeNesting.exit(next);
+    }
+  }
+
+  private long factorialOf(final int n) {
+    try (final ResultSet rs = database.query("sql", "SELECT `f.fact`(" + n + ") AS r")) {
+      return rs.next().<Number>getProperty("r").longValue();
+    }
   }
 }

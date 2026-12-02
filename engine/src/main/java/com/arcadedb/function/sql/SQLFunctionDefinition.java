@@ -144,12 +144,12 @@ public class SQLFunctionDefinition implements FunctionDefinition {
 
     // The rows of the body are held in a list, so they are under the element cap like any other sub-plan materialised (issue #10080)
     final List<Result> rows;
-    UserCodeNesting.enter(database, "SQL function '" + functionName + "'");
+    final int outerNesting = UserCodeNesting.enter(database, "SQL function", functionName);
     try {
       rows = OperationHeapLimit.of(database, "SQL function '" + functionName + "'")
           .materialize(database.command("sqlscript", implementation, paramMap));
     } finally {
-      UserCodeNesting.exit();
+      UserCodeNesting.exit(outerNesting);
     }
 
     if (rows.isEmpty())

@@ -20,8 +20,8 @@ package com.arcadedb.schema.trigger;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
-import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.log.LogManager;
 
 import java.util.logging.Level;
@@ -80,7 +80,7 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
 
   @Override
   public boolean execute(final Database database, final Record record, final Record oldRecord) {
-    UserCodeNesting.enter(database, "Java trigger '" + triggerName + "'");
+    final int outerNesting = UserCodeNesting.enter(database, "Java trigger", triggerName);
     try {
       return instance.execute(database, record, oldRecord);
     } catch (final UserCodeNesting.UserCodeNestingException e) {
@@ -91,7 +91,7 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
       throw new TriggerExecutionException(
           "Java trigger '" + triggerName + "' (class: " + className + ") failed: " + e.getMessage(), e);
     } finally {
-      UserCodeNesting.exit();
+      UserCodeNesting.exit(outerNesting);
     }
   }
 
@@ -101,7 +101,7 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
    */
   @Override
   public boolean executeBeforeRead(final Database database, final RID rid) {
-    UserCodeNesting.enter(database, "Java trigger '" + triggerName + "'");
+    final int outerNesting = UserCodeNesting.enter(database, "Java trigger", triggerName);
     try {
       return instance.executeBeforeRead(database, rid);
     } catch (final UserCodeNesting.UserCodeNestingException e) {
@@ -112,7 +112,7 @@ public class JavaClassTriggerExecutor implements TriggerExecutor {
       throw new TriggerExecutionException(
           "Java trigger '" + triggerName + "' (class: " + className + ") failed: " + e.getMessage(), e);
     } finally {
-      UserCodeNesting.exit();
+      UserCodeNesting.exit(outerNesting);
     }
   }
 
