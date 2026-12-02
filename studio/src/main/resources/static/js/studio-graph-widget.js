@@ -664,7 +664,7 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
 
   const expansion = neighborExpansionCommand(direction, rid, edgeTypes, limit);
   if (expansion === null) {
-    globalNotify("Error", "Cannot expand '" + escapeHtml(String(rid)) + "': not a record id", "danger");
+    globalNotify("Error", "Cannot expand '" + String(rid) + "': not a record id", "danger");
     return;
   }
 
@@ -765,7 +765,7 @@ function loadNodeNeighbors(direction, rid, edgeTypes, limit) {
       updateGraphStatus(warning);
     })
     .fail(function (jqXHR, textStatus, errorThrown) {
-      globalNotify("Error", escapeHtml(jqXHR.responseText), "danger");
+      globalNotifyError(jqXHR.responseText);
     })
     .always(function (data) {
       $("#executeSpinner").hide();
@@ -829,7 +829,7 @@ function groupSelectedEdgeTypes(selected) {
 function expandNodePrompt(rid) {
   const safeRid = sqlRid(rid);
   if (safeRid === null) {
-    globalNotify("Error", "Cannot expand '" + escapeHtml(String(rid)) + "': not a record id", "danger");
+    globalNotify("Error", "Cannot expand '" + String(rid) + "': not a record id", "danger");
     return;
   }
 
@@ -874,13 +874,10 @@ function expandNodePrompt(rid) {
         // still a usable answer.
         counts[direction] = [];
         failed[direction] = true;
-        globalNotify(
-          "Error",
-          textStatus === "timeout"
-            ? "Counting the " + directionLabel(direction) + " relationships timed out"
-            : escapeHtml(jqXHR.responseText),
-          "danger"
-        );
+        if (textStatus === "timeout")
+          globalNotify("Error", "Counting the " + directionLabel(direction) + " relationships timed out", "danger");
+        else
+          globalNotifyError(jqXHR.responseText);
       })
       .always(function () {
         if (counts.out === null || counts.in === null) return;
