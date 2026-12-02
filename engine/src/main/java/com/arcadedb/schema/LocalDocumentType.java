@@ -183,6 +183,9 @@ public class LocalDocumentType implements DocumentType {
   private volatile TriggerLineage                   triggerLineage;
   // This type and every type above it, each once, stamped with the schema's types serial it was computed at: see getLineage()
   private volatile Lineage                          lineage;
+  // The declarations the records of this type are validated against, stamped with the schema's types serial: see
+  // getPolymorphicProperties()
+  private volatile PolymorphicProperties            polymorphicProperties;
   // changed by ALTER TYPE ... CUSTOM and read by toJSON() after the schema lock is released: copy-on-write, an unmodifiable
   // map replaced as a whole, so neither a reader nor a schema reload ever sees it half changed (#9989)
   protected volatile Map<String, Object>            custom                       = Collections.emptyMap();
@@ -1501,7 +1504,12 @@ public class LocalDocumentType implements DocumentType {
   }
 
   /**
-   * Returns all the properties defined in the type and subtypes.
+   * Returns the declarations the records of this type are validated against: its own, and every declaration of a super type that a
+   * walk up the super types reaches before any other declaration of the same name (#14766). A declaration that a type below it
+   * redeclares on every path up from this type stays shadowed by that redeclaration (#12030, #13177). Two super types on separate
+   * branches that both declare a name each hold the records of this type to their own declaration, because a record of this type is a
+   * record of both: until #14766 the two were one entry of a set by {@code equals()} (same name and kind), and only the first one in the
+   * lineage was enforced. Listed in lineage order, each declaration once by identity, so one name can appear more than once.
    *
    * @see {@link #getPolymorphicPropertyNames()}, {@link #getProperties()}
    */
@@ -1509,12 +1517,72 @@ public class LocalDocumentType implements DocumentType {
   public Collection<? extends Property> getPolymorphicProperties() {
     if (superTypes.isEmpty())
       return getProperties();
+    if (schema == null)
+      return collectPolymorphicProperties();
 
-    final Set<Property> allProperties = new HashSet<>(getProperties());
+    // Asked on every write by the validator: computed once per change of the types, as the lineage is
+    final long serial = schema.getTypesChangeSerial();
+    final PolymorphicProperties cached = polymorphicProperties;
+    if (cached != null && cached.serial() == serial)
+      return cached.properties();
+    final List<Property> computed = collectPolymorphicProperties();
+    polymorphicProperties = new PolymorphicProperties(serial, computed);
+    return computed;
+  }
+
+  private record PolymorphicProperties(long serial, List<Property> properties) {
+  }
+
+  private List<Property> collectPolymorphicProperties() {
     final LocalDocumentType[] lineage = getLineage();
-    for (int i = 1; i < lineage.length; i++)
-      allProperties.addAll(lineage[i].getProperties());
-    return allProperties;
+    // the names more than one type of the lineage declares: only those can be shadowed
+    final Set<String> declared = new HashSet<>();
+    Set<String> redeclared = null;
+    for (final LocalDocumentType type : lineage)
+      for (final String propertyName : type.properties.keySet())
+        if (!declared.add(propertyName)) {
+          if (redeclared == null)
+            redeclared = new HashSet<>();
+          redeclared.add(propertyName);
+        }
+
+    final List<Property> result = new ArrayList<>();
+    Map<String, Set<LocalDocumentType>> governing = null;
+    for (final LocalDocumentType type : lineage)
+      for (final Property property : type.properties.values()) {
+        if (redeclared != null && redeclared.contains(property.getName())) {
+          if (governing == null)
+            governing = new HashMap<>();
+          if (!governing.computeIfAbsent(property.getName(), this::typesDeclaringFirst).contains(type))
+            continue;
+        }
+        result.add(property);
+      }
+    return Collections.unmodifiableList(result);
+  }
+
+  /**
+   * The types whose declaration of {@code propertyName} a walk up from this type reaches before any other declaration of it: the walk
+   * does not go past a type that declares the name. Iterative and each type visited once, like {@link #collectLineage}, so a deep
+   * lattice costs its size.
+   */
+  private Set<LocalDocumentType> typesDeclaringFirst(final String propertyName) {
+    final Set<LocalDocumentType> result = Collections.newSetFromMap(new IdentityHashMap<>());
+    final Set<LocalDocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    final ArrayDeque<LocalDocumentType> pending = new ArrayDeque<>();
+    pending.push(this);
+    visited.add(this);
+    while (!pending.isEmpty()) {
+      final LocalDocumentType type = pending.pop();
+      if (type.properties.containsKey(propertyName)) {
+        result.add(type);
+        continue;
+      }
+      for (final LocalDocumentType superType : type.superTypes)
+        if (visited.add(superType))
+          pending.push(superType);
+    }
+    return result;
   }
 
   /**
@@ -4251,15 +4319,19 @@ public class LocalDocumentType implements DocumentType {
 
   /**
    * Holds the stored records of this type, and of its sub types, against the properties {@code superType} would add to what they see
-   * (issue #12030). A property this type already sees, declared here or inherited from another super type, is not new to its records:
-   * the write path validates the polymorphic properties as a set, where equal ones (same name, declared type and element type) are one.
-   * A same-name property of another declared type is NOT the same one, both are validated, so it is not skipped.
+   * (issue #12030). A declaration this type already sees is not new to its records, and one whose name this type declares itself stays
+   * shadowed by that declaration. Any other declaration is new, also when it is equal to one inherited from another super type (same
+   * name and kind): the write path holds the records to both (#14766). A sub type that redeclares the name is passed over by
+   * {@link ExistingRecordsCheck#requireInheritedDeclarations}.
    */
   private void checkStoredRecordsMeetInheritedProperties(final LocalDocumentType superType) {
-    final Collection<? extends Property> seen = getPolymorphicProperties();
+    // By identity: a declaration of a sibling super type equal() to one this type already sees is a constraint of its own (#14766)
+    final Set<Property> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    seen.addAll(getPolymorphicProperties());
     final List<Property> inherited = new ArrayList<>();
     for (final Property property : superType.getPolymorphicProperties())
-      if (!seen.contains(property))
+      // a name this type declares itself stays governed by its own declaration
+      if (!seen.contains(property) && !properties.containsKey(property.getName()))
         inherited.add(property);
     if (!inherited.isEmpty())
       ExistingRecordsCheck.requireInheritedDeclarations(schema.getDatabase(), this, superType.getName(), inherited);

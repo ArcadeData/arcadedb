@@ -318,10 +318,13 @@ public class DocumentValidator {
       throws ValidationException {
     if (type == null || propertyName == null)
       return;
-    final Property p = type.getPolymorphicPropertyIfExists(propertyName);
-    if (p != null && p.isNotNull())
-      throwValidationException(type, p, ValidationException.Kind.NOT_NULL,
-          record != null ? "cannot be null, record: " + record : "cannot be null");
+    if (type.getPolymorphicPropertyIfExists(propertyName) == null)
+      return;
+    // every declaration the record is held to, not only the first one: two super types can both declare the name (#14766)
+    for (final Property p : type.getPolymorphicProperties())
+      if (p.isNotNull() && propertyName.equals(p.getName()))
+        throwValidationException(type, p, ValidationException.Kind.NOT_NULL,
+            record != null ? "cannot be null, record: " + record : "cannot be null");
   }
 
   /**
