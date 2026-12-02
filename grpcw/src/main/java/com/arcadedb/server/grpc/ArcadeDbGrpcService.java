@@ -55,7 +55,6 @@ import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
-import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
@@ -7161,12 +7160,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (grpcValue.getKindCase() == GrpcValue.KindCase.KIND_NOT_SET)
       return null;
 
-    // Try schema
-    Property prop = null;
-    try {
-      prop = dtype != null ? dtype.getProperty(propName) : null;
-    } catch (SchemaException ignore) {
-    }
+    // Issue #14638: polymorphic, so an inherited property is converted as a declared one is, not by the generic path below
+    final Property prop = dtype != null ? dtype.getPolymorphicPropertyIfExists(propName) : null;
 
     if (prop != null)
       return convertWithSchemaType(db, parent, prop, propName, grpcValue);
@@ -7227,10 +7222,17 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       case DATE:
       case DATETIME:
-        // Prefer timestamp_value; else accept epoch ms in int64; else parse string (epoch ms or ISO 8601)
+        // Prefer timestamp_value; else accept a number in int64; else parse string (a number or ISO 8601). Issue #14638: a number
+        // for a DATE goes to the engine as it came, which reads it as a count of days (or the milliseconds of a UTC midnight) as
+        // every other write path does (#10910, #11025); for a DATETIME it is epoch milliseconds
         return switch (v.getKindCase()) {
           case TIMESTAMP_VALUE -> new Date(GrpcTypeConverter.tsToMillis(v.getTimestampValue()));
-          case INT64_VALUE -> new Date(v.getInt64Value());
+          case INT64_VALUE -> t == Type.DATE ? v.getInt64Value() : new Date(v.getInt64Value());
+          case INT32_VALUE -> {
+            if (t != Type.DATE)
+              throw cannotConvert(propName, t, v);
+            yield v.getInt32Value();
+          }
           case STRING_VALUE -> {
             final String s = v.getStringValue();
             // Issue #9969: a ZonedDateTime travels as zoned text; its instant is exact, so it must not be re-read through the
@@ -7239,7 +7241,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 && GrpcTemporalCodec.decodeString(s, v.getLogicalType()) instanceof ZonedDateTime zdt)
               yield Date.from(zdt.toInstant());
             try {
-              yield new Date(Long.parseLong(s));
+              final long number = Long.parseLong(s);
+              yield t == Type.DATE ? number : new Date(number);
             } catch (NumberFormatException ignored) {
               final Long millis = DateUtils.dateTimeToTimestamp(db, s, ChronoUnit.MILLIS);
               if (millis == null)
