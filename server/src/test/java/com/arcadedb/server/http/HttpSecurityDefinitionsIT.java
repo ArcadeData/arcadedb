@@ -101,10 +101,14 @@ class HttpSecurityDefinitionsIT extends BaseGraphServerTest {
 
     // The user keeps what it had
     final JSONArray users = new JSONObject(get("/api/v1/server/users").body()).getJSONArray("result");
+    boolean found = false;
     for (int i = 0; i < users.length(); i++)
-      if ("toUpdate".equals(users.getJSONObject(i).getString("name")))
+      if ("toUpdate".equals(users.getJSONObject(i).getString("name"))) {
+        found = true;
         assertThat(users.getJSONObject(i).getJSONObject("databases").getJSONArray(getDatabaseName()).getString(0))
             .isEqualTo("admin");
+      }
+    assertThat(found).as("the rejected update did not delete the user").isTrue();
   }
 
   @Test
