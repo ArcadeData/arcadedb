@@ -68,6 +68,8 @@ import java.util.Set;
 class GrpcAdmissionInterceptor implements ServerInterceptor {
   /** The peer of a client-streaming load, for the entry its handler opens ({@link StreamingLoadEntry}, issue #9962). */
   static final Context.Key<RunningQuery.Client> CLIENT_KEY = Context.key("arcadedb-client");
+  /** Who terminated a statement whose client gave up on the call: a read stopped this way keeps its transaction (issue #14732). */
+  static final String CLIENT_GAVE_UP = "client (call cancelled)";
   private static final Metadata.Key<String> DATABASE_HEADER = Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER);
   private static final Set<String>          NOT_GATED       = Set.of(//
       ArcadeDbServiceGrpc.getBeginTransactionMethod().getFullMethodName(),//
@@ -126,7 +128,7 @@ class GrpcAdmissionInterceptor implements ServerInterceptor {
           if (runningQuery != null) {
             // A cancelled call cancels its Context at once, on a thread of its own, while the handler still runs here
             final RunningQuery listed = runningQuery;
-            onCancel = cancelled -> listed.terminate("client (call cancelled)");
+            onCancel = cancelled -> listed.terminate(CLIENT_GAVE_UP);
             context.addListener(onCancel, Runnable::run);
           }
           super.onHalfClose();
