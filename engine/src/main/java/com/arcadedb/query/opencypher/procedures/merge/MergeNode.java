@@ -111,9 +111,9 @@ public class MergeNode implements CypherProcedure {
 
     // Extract arguments
     final List<String> labels = extractLabels(args[0]);
-    final Map<String, Object> matchProps = extractMap(args[1], "matchProps");
-    final Map<String, Object> createProps = optionalMapArg(args, 2, "createProps");
-    final Map<String, Object> onMatchProps = optionalMapArg(args, 3, "onMatchProps");
+    final Map<String, Object> matchProps = MergeProperties.identifying(extractMap(args[1], "matchProps"), getName(), "node");
+    final Map<String, Object> createProps = MergeProperties.toCreate(optionalMapArg(args, 2, "createProps"));
+    final Map<String, Object> onMatchProps = MergeProperties.toMatch(optionalMapArg(args, 3, "onMatchProps"));
 
     if (labels.isEmpty()) {
       throw new IllegalArgumentException(getName() + "(): at least one label is required");
@@ -137,7 +137,11 @@ public class MergeNode implements CypherProcedure {
         // onMatchProps are constants, not computed from the node read above: nothing for the stale-read refusal (#8610)
         mutableNode.clearBasedOnStaleRead();
         for (final Map.Entry<String, Object> entry : onMatchProps.entrySet()) {
-          mutableNode.set(entry.getKey(), entry.getValue());
+          // SET n += {k: null} removes the property
+          if (entry.getValue() == null)
+            mutableNode.remove(entry.getKey());
+          else
+            mutableNode.set(entry.getKey(), entry.getValue());
         }
         mutableNode.save();
         return createResultStream(mutableNode);
