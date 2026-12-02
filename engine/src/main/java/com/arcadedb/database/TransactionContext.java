@@ -729,8 +729,9 @@ public class TransactionContext implements Transaction {
 
   /**
    * Records on THIS context a {@code BATCH n} boundary that a nested transaction directly under it just published
-   * and was popped for (issue #8188). Called by {@code BatchStep}, and by the openCypher {@code SubqueryStep} for each batch of a
-   * {@code CALL { ... } IN TRANSACTIONS} that wrote something (issue #13223), and only by them.
+   * and was popped for (issue #8188). Called by {@code BatchStep}, by the openCypher {@code SubqueryStep} for each batch of a
+   * {@code CALL { ... } IN TRANSACTIONS} that wrote something (issue #13223), and by the SQL script {@code COMMIT} of a block
+   * that wrote something (issue #14780), and only by them.
    * <p>
    * The witness a retry loop needs is "part of the block I am about to replay is already durable", and for a
    * nested transaction the counter carrying it dies with the context: {@code commit()} pops it and the
