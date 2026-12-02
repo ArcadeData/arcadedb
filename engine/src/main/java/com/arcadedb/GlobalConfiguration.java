@@ -1587,6 +1587,7 @@ public enum GlobalConfiguration {
       on the RAM the automatically sized search caches of a database may use TOGETHER (see \
       arcadedb.vectorIndex.searchCacheSize): a type has one vector index per bucket, and past the share the plans of \
       all the indexes are scaled down together, so that every index that holds vectors keeps a cache (issues #12391 and #13260). \
+      A cache is never shrunk once it is built: an index that asks later gets what the earlier ones left. \
       Ignored when the cache size is set explicitly. Values above 90 are clamped to 90: no cache is allowed to \
       plan on the whole heap.""",
       Integer.class, 25),

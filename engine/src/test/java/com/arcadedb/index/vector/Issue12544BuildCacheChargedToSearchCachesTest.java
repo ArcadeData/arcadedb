@@ -68,6 +68,8 @@ class Issue12544BuildCacheChargedToSearchCachesTest extends TestHelper {
     assertThat(searched.graphBuildCachesPlannedBytes(true)).as("no build runs yet").isZero();
     final long withNoBuild = searched.affordableSearchCacheEntries(1, bytesPerEntry, available, false);
     final long percentEntries = available / 100 / bytesPerEntry;
+    // The 10% of slack in the lower bounds is the room for the share of the heap reading's fall that the first cache keeps back for the
+    // plans owed (1% of the budget here): the bound says "most of what is left", not the reserve formula
     assertThat(withNoBuild).as("with no build running, the percent is the first cache's, less the smallest plan the building index is owed")
         .isLessThanOrEqualTo(percentEntries - SLOTS).isGreaterThan((percentEntries - SLOTS) * 9 / 10);
     assertThat(searched.affordableSearchCacheEntries(1, bytesPerEntry, tight, false))
