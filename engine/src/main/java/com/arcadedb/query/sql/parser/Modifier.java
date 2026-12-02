@@ -21,6 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.ImmutableEmbeddedDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -341,8 +342,12 @@ public class Modifier extends SimpleNode {
     return null;
   }
 
-  public void applyRemove(final Object currentValue, final ResultInternal originalRecord, final CommandContext context) {
+  public void applyRemove(Object currentValue, final ResultInternal originalRecord, final CommandContext context) {
     if (next != null) {
+      // a stored embedded document builds a new list or map on every read: the removal must reach the one of its mutable copy,
+      // the one the owner saves, not a copy nobody keeps (issue #14848)
+      if (currentValue instanceof ImmutableEmbeddedDocument embedded)
+        currentValue = embedded.modify();
       final Object val = calculateLocal(originalRecord, currentValue, context);
       // an array cannot lose items in place: the list of its items loses them and, when it lost any, is stored where the array was
       // held. After the removal and not before, a declared ARRAY_OF_* property turns the list it is given into a new array
