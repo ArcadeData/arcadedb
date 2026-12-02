@@ -527,8 +527,12 @@ final class MongoQueryMatcher {
 
   /** A pattern matches a string it is found in, and a stored regular expression with the same pattern and options, as in mongod. */
   private static boolean regexMatches(final Object value, final BsonRegularExpression regex) {
-    if (value instanceof String string)
+    if (value instanceof String string) {
+      // java's ^ does not match in the empty input once MULTILINE is on, PCRE's does: {$regex: '^$', $options: 'm'} selects ''
+      if (string.isEmpty() && regex.getOptions() != null && regex.getOptions().indexOf('m') >= 0)
+        return new BsonRegularExpression(regex.getPattern(), regex.getOptions().replace("m", "")).matcher(string).find();
       return regex.matcher(string).find();
+    }
     return value instanceof BsonRegularExpression stored && sameRegex(stored, regex);
   }
 
@@ -562,6 +566,9 @@ final class MongoQueryMatcher {
       return value instanceof Number;
     final BsonType bsonType = bsonTypeOf(type);
     if (bsonType == BsonType.DATE && value instanceof Date)
+      return true;
+    // the library's type matches a java Pattern, and a regular expression is stored as a BsonRegularExpression
+    if (bsonType == BsonType.REGEX && value instanceof BsonRegularExpression)
       return true;
     return bsonType.matches(value);
   }
@@ -733,6 +740,11 @@ final class MongoQueryMatcher {
       return 0;
     if (bracketA == 9)
       return ((Instant) instantOf(a)).compareTo((Instant) instantOf(b));
+    // the library's comparator does not compare two regular expressions ("can't compare"): by pattern, then by options, as mongod does
+    if (a instanceof BsonRegularExpression ra && b instanceof BsonRegularExpression rb) {
+      final int byPattern = compareStrings(ra.getPattern(), rb.getPattern());
+      return byPattern != 0 ? byPattern : compareStrings(sortedOptions(ra.getOptions()), sortedOptions(rb.getOptions()));
+    }
     return ValueComparator.ascWithoutListHandling().compare(a, b);
   }
 
