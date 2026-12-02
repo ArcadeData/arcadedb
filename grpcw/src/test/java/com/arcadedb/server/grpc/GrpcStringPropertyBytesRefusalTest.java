@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.grpc;
 
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.google.protobuf.ByteString;
@@ -29,12 +30,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
 
 /**
  * CreateRecord and UpdateRecord stored {@code String.valueOf(byte[])}, the identity hash ({@code "[B@1b2c3d"}), when a
@@ -64,67 +62,108 @@ class GrpcStringPropertyBytesRefusalTest extends BaseGraphServerTest {
   }
 
   private void exec(final String sql) {
-    @SuppressWarnings("unchecked")
-    final StreamObserver<ExecuteCommandResponse> resp = mock(StreamObserver.class);
+    final Outcome<ExecuteCommandResponse> resp = new Outcome<>();
     service.executeCommand(ExecuteCommandRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).setCommand(sql).build(), resp);
+    assertThat(resp.error).as(sql).isNull();
   }
 
   private static GrpcValue bytes(final String content) {
     return GrpcValue.newBuilder().setBytesValue(ByteString.copyFromUtf8(content)).build();
   }
 
-  private String create(final GrpcRecord.Builder record, final boolean expectOk) {
-    @SuppressWarnings("unchecked")
-    final StreamObserver<CreateRecordResponse> resp = mock(StreamObserver.class);
+  private static GrpcValue text(final String content) {
+    return GrpcValue.newBuilder().setStringValue(content).build();
+  }
+
+  private Outcome<CreateRecordResponse> create(final GrpcRecord.Builder record) {
+    final Outcome<CreateRecordResponse> resp = new Outcome<>();
     service.createRecord(CreateRecordRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).setType("StringBytes").setRecord(record).build(), resp);
-    if (expectOk) {
-      final org.mockito.ArgumentCaptor<CreateRecordResponse> created = org.mockito.ArgumentCaptor.forClass(CreateRecordResponse.class);
-      verify(resp).onNext(created.capture());
-      return created.getValue().getRid();
+    return resp;
+  }
+
+  private String created(final GrpcRecord.Builder record) {
+    final Outcome<CreateRecordResponse> resp = create(record);
+    assertThat(resp.error).as("the record is created").isNull();
+    assertThat(resp.value).isNotNull();
+    return resp.value.getRid();
+  }
+
+  private Outcome<UpdateRecordResponse> update(final UpdateRecordRequest.Builder request) {
+    final Outcome<UpdateRecordResponse> resp = new Outcome<>();
+    service.updateRecord(request.setDatabase(getDatabaseName()).setCredentials(credentials()).build(), resp);
+    return resp;
+  }
+
+  private String storedText(final String rid) {
+    try (final ResultSet rs = getServerDatabase(0, getDatabaseName()).query("sql", "select s from StringBytes where @rid = " + rid)) {
+      return rs.next().getProperty("s");
     }
-    verify(resp, never()).onNext(any());
-    final org.mockito.ArgumentCaptor<Throwable> error = org.mockito.ArgumentCaptor.forClass(Throwable.class);
-    verify(resp).onError(error.capture());
-    assertThat(((StatusRuntimeException) error.getValue()).getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
-    return null;
+  }
+
+  private static void assertRefused(final Outcome<?> resp) {
+    assertThat(resp.value).as("no answer besides the refusal").isNull();
+    assertThat(resp.error).as("the write is refused").isInstanceOf(StatusRuntimeException.class);
+    final Status status = ((StatusRuntimeException) resp.error).getStatus();
+    assertThat(status.getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    assertThat(status.getDescription()).as("the refusal names the property and its type").contains("'s'").contains("STRING");
   }
 
   @Test
   void bytesForAStringPropertyAreRefusedByCreateRecord() {
-    create(GrpcRecord.newBuilder().putProperties("s", bytes("hello")), false);
+    assertRefused(create(GrpcRecord.newBuilder().putProperties("s", bytes("hello"))));
 
-    try (final ResultSet rs = getServerDatabase(0, getDatabaseName()).query("sql", "select count(*) as c from StringBytes where s is not null")) {
-      assertThat(rs.next().<Long>getProperty("c")).as("nothing was stored").isZero();
+    try (final ResultSet rs = getServerDatabase(0, getDatabaseName()).query("sql", "select count() as c from StringBytes")) {
+      assertThat(rs.next().<Long>getProperty("c")).as("nothing was stored").isEqualTo(0L);
     }
   }
 
   @Test
-  void bytesForAStringPropertyAreRefusedByUpdateRecord() {
-    final String rid = create(GrpcRecord.newBuilder().putProperties("s", GrpcValue.newBuilder().setStringValue("before").build()), true);
+  void bytesForAStringPropertyAreRefusedByAPartialUpdateRecord() {
+    final String rid = created(GrpcRecord.newBuilder().putProperties("s", text("before")));
 
-    @SuppressWarnings("unchecked")
-    final StreamObserver<UpdateRecordResponse> resp = mock(StreamObserver.class);
-    service.updateRecord(UpdateRecordRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).setRid(rid)
-        .setPartial(PropertiesUpdate.newBuilder().putProperties("s", bytes("hello"))).build(), resp);
+    assertRefused(update(UpdateRecordRequest.newBuilder().setRid(rid).setPartial(PropertiesUpdate.newBuilder().putProperties("s", bytes("hello")))));
 
-    verify(resp, never()).onNext(any());
-    final org.mockito.ArgumentCaptor<Throwable> error = org.mockito.ArgumentCaptor.forClass(Throwable.class);
-    verify(resp).onError(error.capture());
-    assertThat(((StatusRuntimeException) error.getValue()).getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
-    try (final ResultSet rs = getServerDatabase(0, getDatabaseName()).query("sql", "select s from StringBytes where @rid = " + rid)) {
-      assertThat(rs.next().<String>getProperty("s")).as("the value is unchanged").isEqualTo("before");
-    }
+    assertThat(storedText(rid)).as("the value is unchanged").isEqualTo("before");
+  }
+
+  @Test
+  void bytesForAStringPropertyAreRefusedByAFullUpdateRecord() {
+    final String rid = created(GrpcRecord.newBuilder().putProperties("s", text("before")));
+
+    assertRefused(update(UpdateRecordRequest.newBuilder().setRid(rid).setRecord(GrpcRecord.newBuilder().putProperties("s", bytes("hello")))));
+
+    assertThat(storedText(rid)).as("the value is unchanged").isEqualTo("before");
   }
 
   @Test
   void textForAStringPropertyAndBytesForABinaryPropertyStillWork() {
-    final String rid = create(GrpcRecord.newBuilder().putProperties("s", GrpcValue.newBuilder().setStringValue("hello").build())
-        .putProperties("b", bytes("hello")), true);
+    final String rid = created(GrpcRecord.newBuilder().putProperties("s", text("hello")).putProperties("b", bytes("hello")));
 
     try (final ResultSet rs = getServerDatabase(0, getDatabaseName()).query("sql", "select s, b from StringBytes where @rid = " + rid)) {
-      final var row = rs.next();
+      final Result row = rs.next();
       assertThat(row.<String>getProperty("s")).isEqualTo("hello");
-      assertThat(row.<byte[]>getProperty("b")).isEqualTo("hello".getBytes());
+      assertThat(row.<byte[]>getProperty("b")).isEqualTo("hello".getBytes(StandardCharsets.UTF_8));
+    }
+  }
+
+  /** What a unary call answered: the response, or the error it ended with. */
+  private static final class Outcome<T> implements StreamObserver<T> {
+    private T         value;
+    private Throwable error;
+
+    @Override
+    public void onNext(final T next) {
+      value = next;
+    }
+
+    @Override
+    public void onError(final Throwable t) {
+      error = t;
+    }
+
+    @Override
+    public void onCompleted() {
+      // the response and the error say everything these tests ask
     }
   }
 }
