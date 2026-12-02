@@ -222,10 +222,24 @@ public class AlterTypeStatement extends DDLStatement {
    */
   @Override
   public boolean isBulkSchemaScopeSafe(final DatabaseInternal database) {
+    return !hasRepartitionSetting();
+  }
+
+  /**
+   * With a {@code repartition} setting the chained rebuild clears {@code needsRepartition} only when it owns its transaction
+   * (#14703), so the auto-commit wrapper of {@code POST /api/v1/command} must not be opened around it: inside the wrapper the flag
+   * would stay set. Run as the embedded API runs it, with no transaction of the caller.
+   */
+  @Override
+  public boolean managesItsOwnTransactions() {
+    return hasRepartitionSetting();
+  }
+
+  private boolean hasRepartitionSetting() {
     for (final Identifier key : settings.keySet())
       if ("repartition".equalsIgnoreCase(key.getStringValue()))
-        return false;
-    return true;
+        return true;
+    return false;
   }
 
   @Override
@@ -333,6 +347,9 @@ public class AlterTypeStatement extends DDLStatement {
             result.setProperty("repartitionVisited", rebuildRow.<Long>getProperty("recordsRebuilt"));
           if (rebuildRow.getProperty("recordsMoved") != null)
             result.setProperty("repartitionMoved", rebuildRow.<Long>getProperty("recordsMoved"));
+          // In a caller's transaction the rebuild keeps needsRepartition set and says why (#14703)
+          if (rebuildRow.getProperty("warning") != null)
+            result.setProperty("warning", rebuildRow.<String>getProperty("warning"));
         }
       }
     }
