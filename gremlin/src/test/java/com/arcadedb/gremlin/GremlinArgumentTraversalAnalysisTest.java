@@ -25,6 +25,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -32,6 +33,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -173,6 +176,43 @@ class GremlinArgumentTraversalAnalysisTest {
     assertThat(analyzed.getOperationTypes()).contains(OperationType.CREATE).doesNotContain(OperationType.READ);
     assertThat(database.countType("Probe", true)).isEqualTo(1L);
     assertThat(recordsRead).hasValue(0);
+  }
+
+  @Test
+  void aScriptWithManyArgumentsOfTheSameClassIsAnalysed() {
+    // EVERY ARGUMENT NEEDS A COLLECTION: THE ONES AFTER THE FIRST START FROM THE VALUE THE FIRST ONE TOOK
+    final String statement = "g.withStrategies(PartitionStrategy(partitionKey: 'name', readPartitions: g.inject(['stored']).next())).V()";
+    final String script = String.join("; ", Collections.nCopies(40, statement));
+
+    assertIsAReadThatReadsNothing(script);
+
+    // AND THE STATEMENT RUNS
+    database.query("gremlin", script).close();
+  }
+
+  @Test
+  void aTraversalBoundAsAParameterIsReadWhenAnArgumentTakesIt() {
+    final ArcadeGremlin gremlin = graph.gremlin("g.inject([1]).combine(g.V().has('name', p0).values('name').next())");
+    gremlin.setParameters(Map.of("p0", __.addV("Probe").constant(List.of(2))));
+
+    final QueryEngine.AnalyzedQuery analyzed = gremlin.parse();
+
+    assertThat(analyzed.isIdempotent()).isFalse();
+    assertThat(analyzed.getOperationTypes()).contains(OperationType.CREATE).doesNotContain(OperationType.READ);
+    assertThat(database.countType("Probe", true)).isEqualTo(1L);
+  }
+
+  @Test
+  void aTraversalBoundAsAParameterThatOnlyReadsIsARead() {
+    final ArcadeGremlin gremlin = graph.gremlin("g.inject([1]).combine(g.V().has('name', p0).values('name').next())");
+    gremlin.setParameters(Map.of("p0", __.V().hasLabel("Probe").count()));
+
+    final QueryEngine.AnalyzedQuery analyzed = gremlin.parse();
+
+    assertThat(analyzed.isIdempotent()).isTrue();
+    assertThat(analyzed.getOperationTypes()).containsExactly(OperationType.READ);
+    assertThat(recordsRead).hasValue(0);
+    assertThat(database.isTransactionActive()).isFalse();
   }
 
   @Test
