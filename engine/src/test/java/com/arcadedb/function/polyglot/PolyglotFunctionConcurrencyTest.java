@@ -19,8 +19,8 @@
 package com.arcadedb.function.polyglot;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.function.FunctionDefinition;
-import com.arcadedb.function.FunctionExecutionException;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -322,7 +322,7 @@ class PolyglotFunctionConcurrencyTest {
           .registerFunctionLibrary(library.registerFunction(new JavascriptFunctionDefinition("sum", "return a + b;", "a", "b")));
 
       assertThatThrownBy(() -> library.registerFunction(new JavascriptFunctionDefinition("broken", "return (;", "a")))
-          .isInstanceOf(FunctionExecutionException.class);
+          .isInstanceOf(CommandParsingException.class);
 
       assertThat(library.hasFunction("broken")).isFalse();
       assertThat(library.getFunction("sum").execute(40, 2)).isEqualTo(42);

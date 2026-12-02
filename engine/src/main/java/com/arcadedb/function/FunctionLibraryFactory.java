@@ -19,6 +19,8 @@
 package com.arcadedb.function;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.function.cypher.CypherFunctionDefinition;
 import com.arcadedb.function.cypher.CypherFunctionLibraryDefinition;
 import com.arcadedb.function.polyglot.JavascriptFunctionDefinition;
@@ -89,6 +91,28 @@ public class FunctionLibraryFactory {
       case CypherFunctionDefinition ignored -> "opencypher";
       case null, default -> null;
     };
+  }
+
+  /**
+   * Refuses an SQL or Cypher body that does not parse, where the function is defined (issue #14692): accepted, it failed every
+   * call. Parsed by the engine that runs the body, through its statement cache where it has one. A JavaScript body is compiled
+   * when the library declares it. Not asked when a schema is loaded, so a function stored before the check still loads.
+   *
+   * @throws CommandParsingException when the body does not parse
+   */
+  public static void checkSyntax(final Database database, final FunctionDefinition function) {
+    try {
+      switch (function) {
+        case SQLFunctionDefinition sql -> database.getQueryEngine("sqlscript").analyze(sql.getImplementation());
+        case CypherFunctionDefinition cypher -> database.getQueryEngine("opencypher").analyze(cypher.getImplementation());
+        case null, default -> {
+        }
+      }
+    } catch (final CommandSQLParsingException e) {
+      throw new CommandSQLParsingException("SQL function '" + function.getName() + "' does not parse: " + e.getMessage(), e);
+    } catch (final CommandParsingException e) {
+      throw new CommandParsingException("Cypher function '" + function.getName() + "' does not parse: " + e.getMessage(), e);
+    }
   }
 
   private static String languageOrFail(final String language) {

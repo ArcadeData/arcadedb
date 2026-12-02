@@ -20,6 +20,7 @@ package com.arcadedb.function.polyglot;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionExecutionException;
@@ -94,7 +95,7 @@ class PolyglotFunctionTest extends TestHelper {
         new JavascriptFunctionLibraryDefinition(database, "badJs")//
             // missing closing brace: guaranteed JS parse error, not a runtime one
             .registerFunction(new JavascriptFunctionDefinition("broken", "if (a > b) { return a;", "a", "b"))))
-        .isInstanceOf(FunctionExecutionException.class)
+        .isInstanceOf(CommandParsingException.class)
         .hasMessageContaining("broken")
         // Assert the forwarded parser diagnostic itself, not just the wrapper text naming the function - the
         // message would still contain "broken" even if e.getMessage() were dropped from JavascriptFunctionDefinition.
