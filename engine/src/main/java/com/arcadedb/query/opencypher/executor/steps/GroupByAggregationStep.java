@@ -25,6 +25,7 @@ import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -240,6 +241,8 @@ public class GroupByAggregationStep extends AbstractExecutionStep {
     // The whole input is consumed inside this one pull: see AggregationStep (issue #9680)
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     int consumed = 0;
+    // Pulled after the input: a write step upstream creates it when first pulled (issue #14747)
+    final LabelReplacements replacements = LabelReplacements.existing(context);
     // THE GROUP OF THE ROW BEFORE AND THE KEY OBJECT IT HELD: A ROW HOLDING THE VERY SAME OBJECT IS IN THAT GROUP, WITHOUT
     // CANONICALIZING AND HASHING IT AGAIN, WHICH FOR A LIST CARRIED ON EVERY ROW COST ITS LENGTH PER ROW (ISSUE #10254)
     Object lastKey = null;
@@ -261,7 +264,9 @@ public class GroupByAggregationStep extends AbstractExecutionStep {
         if (lastGroup != null && keyValue == lastKey)
           group = lastGroup;
         else {
-          final Object canonicalKey = DistinctNumericKey.canonicalize(keyValue);
+          // A node a label write replaced is one group with its original: a write after the grouping streams the rows of the
+          // write before it, so a row handed out before a later row's label write holds the original (issue #14747)
+          final Object canonicalKey = DistinctNumericKey.canonicalize(replacements == null ? keyValue : replacements.distinctKey(keyValue));
 
           // Get or create aggregators for this group using array (not HashMap)
           group = groups.get(canonicalKey);
@@ -298,7 +303,8 @@ public class GroupByAggregationStep extends AbstractExecutionStep {
     try {
       for (final SingleKeyGroupState group : groups.values()) {
         final ResultInternal groupResult = new ResultInternal();
-        groupResult.setProperty(groupingKey.outputName, group.representativeKey);
+        groupResult.setProperty(groupingKey.outputName,
+            replacements == null ? group.representativeKey : replacements.resolveValue(group.representativeKey));
 
         for (int i = 0; i < aggCount; i++)
           groupResult.setProperty(aggOutputNames[i], group.aggregators[i].getAggregatedResult());
@@ -347,6 +353,8 @@ public class GroupByAggregationStep extends AbstractExecutionStep {
     // OBJECTS IN EVERY KEY IS IN THE GROUP OF THE ROW BEFORE (ISSUE #10254)
     final GroupKeyValues.Builder keyBuilder = new GroupKeyValues.Builder(groupingKeys.size());
     GroupAggregators lastGroup = null;
+    // Pulled after the input: a write step upstream creates it when first pulled (issue #14747)
+    final LabelReplacements replacements = LabelReplacements.existing(context);
 
     while (prevResults.hasNext()) {
       guard.checkPeriodically(++consumed);
@@ -358,15 +366,18 @@ public class GroupByAggregationStep extends AbstractExecutionStep {
           rowCount++;
 
         final Object[] values = evaluateGroupingKey(groupingKeys, inputRow, context);
+        // A node a label write replaced is keyed by its original, as in the single-key path (issue #14747)
+        final Object[] keys = replacements == null ? values : distinctKeys(replacements, values);
 
         GroupAggregators groupAgg;
-        if (lastGroup != null && keyBuilder.sameAsLast(values))
+        if (lastGroup != null && keyBuilder.sameAsLast(keys))
           groupAgg = lastGroup;
         else {
-          final GroupKeyValues keyValues = keyBuilder.build(values);
+          final GroupKeyValues keyValues = keyBuilder.build(keys);
           groupAgg = groups.get(keyValues);
           if (groupAgg == null) {
             groupAgg = createGroupAggregators(aggregationItems, complexAggregationItems);
+            groupAgg.keyValues = values;
             groups.put(keyValues, groupAgg);
             if (complexAggregationItems.isEmpty())
               heapLimit.add(groups.size(), keyValues.values, groupOverhead);
@@ -420,14 +431,13 @@ public class GroupByAggregationStep extends AbstractExecutionStep {
         WrittenCopy.resolveRows(context, representatives);
       }
 
-      for (final Map.Entry<GroupKeyValues, GroupAggregators> groupEntry : groups.entrySet()) {
-        final GroupKeyValues keyValues = groupEntry.getKey();
-        final GroupAggregators groupAgg = groupEntry.getValue();
+      for (final GroupAggregators groupAgg : groups.values()) {
         final ResultInternal groupResult = new ResultInternal();
 
         for (int i = 0; i < groupingKeys.size(); i++)
           if (groupingKeys.get(i).outputName != null)
-            groupResult.setProperty(groupingKeys.get(i).outputName, keyValues.values[i]);
+            groupResult.setProperty(groupingKeys.get(i).outputName,
+                replacements == null ? groupAgg.keyValues[i] : replacements.resolveValue(groupAgg.keyValues[i]));
 
         for (int i = 0; i < aggCount; i++)
           groupResult.setProperty(aggOutputNames[i], groupAgg.aggregatorArray[i].getAggregatedResult());
@@ -463,6 +473,23 @@ public class GroupByAggregationStep extends AbstractExecutionStep {
       if (key.expression instanceof VariableExpression bare && bare.getVariableName().equals(variable))
         return true;
     return false;
+  }
+
+  /**
+   * The values a group is keyed by: {@code values} itself, or a copy where a value holding a record a label write replaced
+   * stands for the original record (see {@link LabelReplacements#distinctKey}).
+   */
+  private static Object[] distinctKeys(final LabelReplacements replacements, final Object[] values) {
+    Object[] keys = values;
+    for (int i = 0; i < values.length; i++) {
+      final Object key = replacements.distinctKey(values[i]);
+      if (key != values[i]) {
+        if (keys == values)
+          keys = values.clone();
+        keys[i] = key;
+      }
+    }
+    return keys;
   }
 
   /**
@@ -532,6 +559,8 @@ public class GroupByAggregationStep extends AbstractExecutionStep {
   private static class GroupAggregators {
     final StatelessFunction[] aggregatorArray;
     final Map<String, Map<String, StatelessFunction>> complexAggregators;
+    // THE RAW, FIRST-SEEN GROUPING VALUES THE OUTPUT ROW REPORTS: THE MAP KEY MAY HOLD THE ORIGINAL OF A REPLACED RECORD
+    Object[] keyValues;
     Result representativeRow;
 
     GroupAggregators(final StatelessFunction[] aggregatorArray,
