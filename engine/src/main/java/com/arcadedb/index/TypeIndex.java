@@ -39,6 +39,7 @@ import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -1026,11 +1027,32 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       List<IndexInternal> polymorphicIndexesOnKeys = type.getPolymorphicBucketIndexByBucketId(
           type.getBuckets(false).get(bucketIndex).getFileId(), propNames);
 
-      final List<DocumentType> subTypes = type.getSubTypes();
+      // EVERY TYPE BELOW, AT ANY DEPTH, ONCE: the records of a grandchild sit in the grandchild's own buckets, so stopping at the direct
+      // children made a lookup of a key held by a grandchild record answer nothing and the UNIQUE index of the root accept a duplicate
+      // of it. A type with two super types is below this one through two paths, and the walk meets it once, so its sub-indexes are
+      // listed once (the planner adds up the indexes of a key, and the unique check visits each of them)
+      final List<DocumentType> subTypes = TypeHierarchy.allSubTypes(type);
       if (!subTypes.isEmpty()) {
         // MODIFIABLE COPY
         polymorphicIndexesOnKeys = new ArrayList<>(polymorphicIndexesOnKeys);
-        addSubTypeIndexesByKeys(subTypes, propNames, keys, async, polymorphicIndexesOnKeys);
+
+        for (final DocumentType s : subTypes) {
+          // `bucketIndex` is only meaningful modulo the bucket count it was computed against (the
+          // parent's). A subtype is free to declare a different bucket count, so reusing it here can
+          // index past the end of the subtype's own bucket list (issue #5645). Each subtype has to
+          // re-derive its own placement through its own strategy and its own modulus instead.
+          final int subBucketIndex = s.getBucketIndexByKeys(propNames, keys, async);
+          if (subBucketIndex > -1) {
+            final List<IndexInternal> subIndexes = s.getPolymorphicBucketIndexByBucketId(
+                s.getBuckets(false).get(subBucketIndex).getFileId(), propNames);
+            polymorphicIndexesOnKeys.addAll(subIndexes);
+          } else {
+            // This subtype cannot prune (not partitioned, or its strategy declines): fall back to
+            // its own full bucket list rather than skip it or guess with the parent's bucket index.
+            for (final Bucket subBucket : s.getBuckets(false))
+              polymorphicIndexesOnKeys.addAll(s.getPolymorphicBucketIndexByBucketId(subBucket.getFileId(), propNames));
+          }
+        }
       }
 
       // The bucket lists are pruned by property names only, and a COLUMNAR index can sit on the same properties as this one
@@ -1039,34 +1061,6 @@ public class TypeIndex implements RangeIndex, IndexInternal {
 
     // SEARCH ON ALL THE UNDERLYING INDEXES
     return indexesOnBuckets;
-  }
-
-  /**
-   * The sub-indexes of {@code subTypes} that can hold {@code keys}, and of THEIR sub types at any depth: the records of a grandchild
-   * sit in the grandchild's own buckets, so stopping at the type's direct children made a lookup of a key held by a grandchild record
-   * answer nothing, and a UNIQUE index of the root accept a duplicate of it.
-   */
-  private void addSubTypeIndexesByKeys(final List<DocumentType> subTypes, final List<String> propNames, final Object[] keys,
-      final boolean async, final List<IndexInternal> result) {
-    for (final DocumentType s : subTypes) {
-      // `bucketIndex` is only meaningful modulo the bucket count it was computed against (the
-      // parent's). A subtype is free to declare a different bucket count, so reusing it here can
-      // index past the end of the subtype's own bucket list (issue #5645). Each subtype has to
-      // re-derive its own placement through its own strategy and its own modulus instead.
-      final int subBucketIndex = s.getBucketIndexByKeys(propNames, keys, async);
-      if (subBucketIndex > -1) {
-        final List<IndexInternal> subIndexes = s.getPolymorphicBucketIndexByBucketId(
-            s.getBuckets(false).get(subBucketIndex).getFileId(), propNames);
-        result.addAll(subIndexes);
-      } else {
-        // This subtype cannot prune (not partitioned, or its strategy declines): fall back to
-        // its own full bucket list rather than skip it or guess with the parent's bucket index.
-        for (final Bucket subBucket : s.getBuckets(false))
-          result.addAll(s.getPolymorphicBucketIndexByBucketId(subBucket.getFileId(), propNames));
-      }
-
-      addSubTypeIndexesByKeys(s.getSubTypes(), propNames, keys, async, result);
-    }
   }
 
   /**
