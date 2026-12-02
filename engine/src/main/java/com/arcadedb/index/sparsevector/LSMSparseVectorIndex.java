@@ -25,11 +25,13 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionIndexContext;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexFactoryHandler;
@@ -104,6 +106,8 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
    * on bulk-load profiles (issue #5411).
    */
   private final String                       afterCommitFlushKey;
+  /** What {@link #put} does with each posting of a record: queues it onto the transaction, or applies it when there is none. */
+  private final PaginatedSparseVectorEngine.PostingSink queuePosting = (dim, rid, weight) -> queueOrApply(true, dim, rid, weight);
 
   /**
    * Ceiling on the rows a search may materialise BEYOND what the caller asked for: the ungrouped path's over-fetch
@@ -223,6 +227,16 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       return;
     }
 
+    forEachPosting(keys, rids, queuePosting);
+  }
+
+  /**
+   * Hands every posting the record(s) {@code rids} have for the key {@code keys} (the indexed properties, as
+   * {@code DocumentIndexer} derives them) to {@code sink}, after the checks a write of them makes. Shared by {@link #put}, which
+   * queues the postings onto the transaction, and the in-place rebuild, which writes them into the segments it builds, so a
+   * rebuild accepts and refuses exactly what a write does.
+   */
+  private void forEachPosting(final Object[] keys, final RID[] rids, final PaginatedSparseVectorEngine.PostingSink sink) {
     final int[]   indices = dimensionsToIndex(keys[0], rids);
     final float[] values  = toFloatArray(keys[1]);
     if (indices == null || values == null)
@@ -253,7 +267,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
             "Sparse vector weight must be a non-negative finite number, found: " + w + " at dimension " + dim);
 
       for (final RID rid : rids)
-        queueOrApply(true, dim, rid, w);
+        sink.put(dim, rid, w);
     }
   }
 
@@ -1736,6 +1750,7 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       db.scanBucket(bucketName, record -> {
         final Document source = IndexInternal.buildSourceRecord(db, record, sharesCallerTransaction);
         db.getIndexer().addToIndex(LSMSparseVectorIndex.this, record.getIdentity(), source);
+        IndexBuildTestHooks.recordIndexed(LSMSparseVectorIndex.this, record.getIdentity());
         final long indexed = total.incrementAndGet();
 
         IndexInternal.commitBuildBatch(db, indexed, buildIndexBatchSize, sharesCallerTransaction);
@@ -1755,6 +1770,40 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       setStatus(new INDEX_STATUS[] { INDEX_STATUS.UNAVAILABLE }, INDEX_STATUS.AVAILABLE);
     }
 
+    return total.get();
+  }
+
+  /**
+   * Rebuilds the index from the records of {@code bucket}, its own, without dropping it: the new postings are written into new
+   * segments beside the current ones, and one swap retires the current segments, the memtables and the posting logs in their
+   * favour (see {@link PaginatedSparseVectorEngine#rebuildFrom}). Until the swap the index answers from its previous content,
+   * and a process death before it leaves that content (the segments written so far are the postings of the records as they are
+   * now, so they only repeat it); a death after it reopens on the new one. Dropping the index first, as the build of a new one
+   * does, left a process killed in between with no index at all.
+   * <p>
+   * The caller (see {@code InPlaceIndexRebuild}) holds the database read lock and the commit locks of the bucket and of this
+   * index's files, so nothing is written to the bucket or to the index while this runs.
+   *
+   * @return the number of records scanned
+   */
+  public long rebuildInPlace(final Bucket bucket, final BuildIndexCallback callback) {
+    checkIsValid();
+    final DatabaseInternal db = underlyingIndex.getMutableIndex().getDatabase();
+    final AtomicLong total = new AtomicLong();
+    engine.rebuildFrom(sink -> db.transaction(() -> db.scanBucket(bucket.getName(), record -> {
+      final Document document = (Document) record;
+      final RID[] rids = { document.getIdentity() };
+      db.getIndexer().forEachIndexKey(LSMSparseVectorIndex.this, document, keys -> forEachPosting(keys, rids, sink));
+      IndexBuildTestHooks.recordIndexed(LSMSparseVectorIndex.this, document.getIdentity());
+      final long indexed = total.incrementAndGet();
+      if (callback != null)
+        callback.onDocumentIndexed(document, indexed);
+      return true;
+    }, (rid, exception) -> {
+      if (exception instanceof RuntimeException re)
+        throw re;
+      throw new IndexException("Error on rebuilding index '" + getName() + "' at record " + rid, exception);
+    }), false, 1, null, null));
     return total.get();
   }
 

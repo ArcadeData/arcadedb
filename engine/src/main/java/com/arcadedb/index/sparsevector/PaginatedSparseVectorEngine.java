@@ -53,6 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.logging.Level;
 
@@ -1776,6 +1777,107 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     }
   }
 
+  /** Receives the postings of a rebuild, in scan order: each {@code (dim, rid)} once, a later one replacing an earlier one. */
+  @FunctionalInterface
+  public interface PostingSink {
+    void put(int dim, RID rid, float weight);
+  }
+
+  /**
+   * Replaces everything the engine holds - segments, memtables, posting logs - with the postings {@code fill} produces: the
+   * {@code REBUILD INDEX} of the index, without dropping it.
+   * <p>
+   * What the memtables and the logs hold is sealed first, so from here on every committed posting is in a segment. The new
+   * postings are then written into new segments - in chunks of the flush threshold, so a rebuild holds one chunk in memory, not
+   * the corpus - and published together, in one swap that retires every previous segment. A reader sees the previous content or
+   * the new one, never a mix. A process death before the swap leaves the previous segments and the new ones written so far:
+   * those hold the postings of the records as they are, so the answers do not change (a posting a segment of the previous
+   * content carries for a record that no longer has it stays in it, as before). A death while the previous segments are
+   * dropped leaves the rest of them next to the new ones, the same state. A rebuild that fails drops the new segments and
+   * leaves the previous content.
+   * <p>
+   * The caller holds the commit locks of the index's files and of the records' bucket: no commit adds to the index while this
+   * runs, which is what makes the postings of {@code fill} the whole content. The new postings are quantized as the metadata
+   * says now, which is how a rebuild re-encodes the weights of an index whose quantization was changed.
+   *
+   * @param fill scans the records and hands each posting to the sink it is given; it runs under the lock of the engine's
+   *             mutations, and what it throws aborts the rebuild
+   *
+   * @return the number of postings the rebuilt index holds
+   */
+  public long rebuildFrom(final Consumer<PostingSink> fill) {
+    ensureOpen();
+    ensurePostingLogReplayed();
+    localMutations.incrementAndGet();
+    mutatorLock.lock();
+    try {
+      flush();
+      if (!memtable.get().isEmpty() || sealedMemtable.get() != null)
+        throw new NeedRetryException(
+            "Cannot rebuild the sparse vector index '" + indexName + "': it still holds postings that are not in a segment");
+
+      final List<PaginatedSegmentReader> rebuilt = new ArrayList<>();
+      final long[] postings = { 0L };
+      final boolean ranOnLeader;
+      try {
+        ranOnLeader = database.getWrappedDatabaseInstance().runWithCompactionReplication(() -> {
+          runMutationHookForTest();
+          final Memtable[] chunk = { new Memtable() };
+          try {
+            fill.accept((dim, rid, weight) -> {
+              chunk[0].put(dim, rid, weight);
+              ++postings[0];
+              if (chunk[0].totalPostings() >= memtableFlushThreshold) {
+                rebuilt.add(sealRebuildChunk(chunk[0]));
+                chunk[0] = new Memtable();
+              }
+            });
+            if (!chunk[0].isEmpty())
+              rebuilt.add(sealRebuildChunk(chunk[0]));
+          } catch (final RuntimeException failure) {
+            // Nothing was published: the segments written so far are not part of the index, and would be taken for it at the next open
+            for (final PaginatedSegmentReader reader : rebuilt)
+              try {
+                dropComponent(reader.component());
+              } catch (final RuntimeException dropFailure) {
+                failure.addSuppressed(dropFailure);
+              }
+            throw failure;
+          }
+          // The swap: one publication of the new segments with the retirement of every previous one
+          replaceSegmentsWith(segments.get(), rebuilt);
+          return Boolean.TRUE;
+        });
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IndexException("Failed to rebuild sparse vector engine '" + indexName + "'", e);
+      } catch (final IOException e) {
+        throw new IndexException("Failed to rebuild sparse vector engine '" + indexName + "'", e);
+      }
+      if (!ranOnLeader)
+        return -1L;
+      // The chunks are sized by the flush threshold, as flushes are: the same merge keeps the shape of the index healthy
+      while (compactSizeTiered() != -1L)
+        ;
+      return postings[0];
+    } finally {
+      mutatorLock.unlock();
+      localMutations.decrementAndGet();
+    }
+  }
+
+  /** Writes {@code chunk}, a part of what a rebuild produces, as a segment of its own and opens it; not published yet. */
+  private PaginatedSegmentReader sealRebuildChunk(final Memtable chunk) {
+    final long segmentId = nextSegmentId.getAndIncrement();
+    final SparseSegmentComponent component = buildSegmentComponent(segmentId, chunk);
+    try {
+      return new PaginatedSegmentReader(component);
+    } catch (final IOException e) {
+      dropComponent(component);
+      throw new IndexException("Failed to open freshly-built sparse segment '" + indexName + "_seg" + segmentId + "'", e);
+    }
+  }
+
   // --- introspection --------------------------------------------------------
 
   public long memtablePostings() {
@@ -3030,18 +3132,22 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
    * (issue #6379) - hence the sort rather than an append.
    */
   private void replaceSegments(final PaginatedSegmentReader[] toRemove, final PaginatedSegmentReader maybeNew) {
+    replaceSegmentsWith(toRemove, maybeNew == null ? List.of() : List.of(maybeNew));
+  }
+
+  /** {@link #replaceSegments} for the several segments a rebuild publishes at once. */
+  private void replaceSegmentsWith(final PaginatedSegmentReader[] toRemove, final List<PaginatedSegmentReader> added) {
     final LongHashSet removeIds = new LongHashSet(Math.max(8, toRemove.length * 2));
     for (final PaginatedSegmentReader r : toRemove)
       removeIds.add(r.segmentId());
 
     final PaginatedSegmentReader[] curr = segments.get();
-    final List<PaginatedSegmentReader> next = new ArrayList<>(curr.length);
+    final List<PaginatedSegmentReader> next = new ArrayList<>(curr.length + added.size());
     for (final PaginatedSegmentReader r : curr) {
       if (!removeIds.contains(r.segmentId()))
         next.add(r);
     }
-    if (maybeNew != null)
-      next.add(maybeNew);
+    next.addAll(added);
     next.sort(RECENCY_ORDER);
     segments.set(next.toArray(new PaginatedSegmentReader[0]));
 
