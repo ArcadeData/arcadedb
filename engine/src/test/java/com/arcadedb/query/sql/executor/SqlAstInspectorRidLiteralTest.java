@@ -41,7 +41,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * afresh by every execution and then walked twice (its placeholders, the statements it nests), fifteen thousand nodes a walk. A RID
  * given as an expression ({@code {"@rid": ...}}) is not a literal and is walked like any other node.
  *
- * @author Luca Garulli (l.garulli@arcadedata.com)
+ * @author lvca (l.garulli@arcadedata.com)
  */
 class SqlAstInspectorRidLiteralTest extends TestHelper {
   private static final int RIDS = 5000;
@@ -57,25 +57,41 @@ class SqlAstInspectorRidLiteralTest extends TestHelper {
     return list.append("]").toString();
   }
 
-  @Test
-  void aRidListIsOneNodeADeepWalkVisitsOncePerRidAndNotItsTwoNumbers() {
-    final Statement statement = parse("SELECT FROM " + ridList(RIDS) + " WHERE a = 1");
-    final AtomicInteger rids = new AtomicInteger();
-    final AtomicInteger numbers = new AtomicInteger();
-    final AtomicInteger all = new AtomicInteger();
+  /** What a deep walk tests: {all nodes, Rid nodes, PInteger nodes}. */
+  private static int[] walk(final Statement statement) {
+    final int[] counts = new int[3];
     assertThat(SqlAstInspector.allNodesMatch(statement, node -> {
-      all.incrementAndGet();
+      ++counts[0];
       if (node instanceof Rid)
-        rids.incrementAndGet();
+        ++counts[1];
       if (node instanceof PInteger)
-        numbers.incrementAndGet();
+        ++counts[2];
       return true;
     })).isTrue();
+    return counts;
+  }
 
-    assertThat(rids.get()).isEqualTo(RIDS);
-    // The numbers of the statement's own condition, never the ten thousand of the RIDs
-    assertThat(numbers.get()).isLessThan(10);
-    assertThat(all.get()).isLessThan(RIDS + 100);
+  private static int countRidExpressions(final Statement statement) {
+    final AtomicInteger count = new AtomicInteger();
+    SqlAstInspector.allNodesMatch(statement, node -> {
+      if (node instanceof Rid rid && rid.expression != null)
+        count.incrementAndGet();
+      return true;
+    });
+    return count.get();
+  }
+
+  @Test
+  void aRidListIsOneNodeADeepWalkVisitsOncePerRidAndNotItsTwoNumbers() {
+    final int[] one = walk(parse("SELECT FROM " + ridList(1) + " WHERE a = 1"));
+    final int[] many = walk(parse("SELECT FROM " + ridList(RIDS) + " WHERE a = 1"));
+
+    assertThat(one[1]).isEqualTo(1);
+    assertThat(many[1]).isEqualTo(RIDS);
+    // Each further RID costs exactly one tested node, itself: not its bucket and its position, which were two more of them
+    assertThat(many[0] - one[0]).isEqualTo(RIDS - 1);
+    // The numbers left are those of the statement's own condition, the same whatever the list in front of it
+    assertThat(many[2]).isEqualTo(one[2]);
   }
 
   @Test
@@ -105,7 +121,9 @@ class SqlAstInspectorRidLiteralTest extends TestHelper {
 
   @Test
   void aRidGivenAsAnExpressionIsNotALeaf() {
-    final Statement withParameter = parse("SELECT FROM " + ridList(3) + " WHERE x = 1 AND y IN [{\"@rid\": ?}]");
+    final Statement withParameter = parse("SELECT FROM [#1:0, #1:1, {\"@rid\": ?}]");
+    // The statement does hold a RID built from an expression, and the placeholder is reachable only through it
+    assertThat(countRidExpressions(withParameter)).isEqualTo(1);
     final AtomicInteger parameters = new AtomicInteger();
     SqlAstInspector.allNodesMatch(withParameter, node -> {
       if (node instanceof PositionalParameter)
@@ -115,12 +133,15 @@ class SqlAstInspectorRidLiteralTest extends TestHelper {
     assertThat(parameters.get()).isEqualTo(1);
 
     final Statement withStatement = parse("SELECT FROM [#1:0, {\"@rid\": (SELECT @rid FROM V LIMIT 1)}]");
+    assertThat(countRidExpressions(withStatement)).isEqualTo(1);
     final List<Statement> nested = new ArrayList<>();
-    SqlAstInspector.forEachNestedStatement(withStatement, (inner, enclosing) -> {
+    assertThat(SqlAstInspector.forEachNestedStatement(withStatement, (inner, enclosing) -> {
       nested.add(inner);
       return true;
-    });
+    })).isTrue();
     assertThat(nested).hasSize(1);
+    // A write nested in the expression of a RID is still seen by the read-only classification
+    assertThat(parse("SELECT FROM [#1:0, {\"@rid\": (DELETE FROM V)}]").isIdempotent()).isFalse();
   }
 
   @Test
