@@ -88,7 +88,6 @@ public class FileServerEventLog implements ServerEventLog {
         }
       }
 
-      retainNewest(logDirectory, existentFiles);
     }
 
     // ASSIGN THE NEXT NUMBER
@@ -102,6 +101,11 @@ public class FileServerEventLog implements ServerEventLog {
     } catch (IOException e) {
       throw new ServerException("Error on creating new server event log file " + newFileName, e);
     }
+
+    // The current file is one of the files, and counts in the ones kept: the list is what a client picks a file from, and the
+    // retention is of the files on disk, this one included
+    existentFiles.add(newFileName.getName());
+    retainNewest(logDirectory, existentFiles);
   }
 
   @Override
