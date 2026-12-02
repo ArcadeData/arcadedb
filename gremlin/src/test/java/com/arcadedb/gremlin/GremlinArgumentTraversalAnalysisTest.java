@@ -25,7 +25,12 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
 import com.arcadedb.query.sql.executor.ResultSet;
+import org.apache.commons.configuration2.Configuration;
+import org.apache.commons.configuration2.MapConfiguration;
+import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
+import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
+import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -269,6 +274,36 @@ class GremlinArgumentTraversalAnalysisTest {
   }
 
   @Test
+  void theConfigurationOfAStrategyBoundAsAParameterIsReadOnceAndNeverIterated() {
+    final AtomicInteger iterated = new AtomicInteger();
+    final Iterable<Object> lazy = () -> {
+      iterated.incrementAndGet();
+      return List.of().iterator();
+    };
+    final List<Object> cycle = new ArrayList<>();
+    for (int i = 0; i < 40; i++)
+      cycle.add(cycle);
+
+    final ArcadeGremlin gremlin = graph.gremlin("g.V().hasLabel('Probe').count()");
+    gremlin.setParameters(Map.of("p0", new ConfiguredStrategy(lazy), "p1", new ConfiguredStrategy(cycle)));
+
+    assertThat(gremlin.parse().getOperationTypes()).containsExactly(OperationType.READ);
+    assertThat(iterated).hasValue(0);
+  }
+
+  @Test
+  void aQueryHeldByTheConfigurationOfAStrategyBoundAsAParameterIsRead() {
+    final ArcadeGremlin gremlin = graph.gremlin("g.V().hasLabel('Probe').count()");
+    gremlin.setParameters(Map.of("p0", new ConfiguredStrategy(List.of(__.addV("Probe")))));
+
+    final QueryEngine.AnalyzedQuery analyzed = gremlin.parse();
+
+    assertThat(analyzed.isIdempotent()).isFalse();
+    assertThat(analyzed.getOperationTypes()).contains(OperationType.CREATE).doesNotContain(OperationType.READ);
+    assertThat(database.countType("Probe", true)).isEqualTo(1L);
+  }
+
+  @Test
   void aScriptThatFailsForAnotherReasonStillFailsAmongManyArguments() {
     final String script = "g.V(" + NAMES + ".next(), " + NAMES + ".next(), " + NAMES + ".next(), " + NAMES + ".next(), " + NAMES
         + ".next(), " + NAMES + ".next(), " + NAMES + ".next(), " + NAMES + ".next()).has('name', " + NAMES + ".iterate())";
@@ -400,6 +435,27 @@ class GremlinArgumentTraversalAnalysisTest {
     assertIsAReadThatReadsNothing(script);
     assertThatThrownBy(() -> database.query("gremlin", script).close()).isInstanceOf(CommandExecutionException.class);
     assertThat(database.isTransactionActive()).isFalse();
+  }
+
+  /**
+   * A strategy that does nothing and holds {@code value} in its configuration.
+   */
+  private static final class ConfiguredStrategy extends AbstractTraversalStrategy<TraversalStrategy.DecorationStrategy>
+      implements TraversalStrategy.DecorationStrategy {
+    private final Configuration configuration;
+
+    private ConfiguredStrategy(final Object value) {
+      this.configuration = new MapConfiguration(Map.of("option", value));
+    }
+
+    @Override
+    public void apply(final Traversal.Admin<?, ?> traversal) {
+    }
+
+    @Override
+    public Configuration getConfiguration() {
+      return configuration;
+    }
   }
 
   private void assertIsAReadThatReadsNothing(final String script) {

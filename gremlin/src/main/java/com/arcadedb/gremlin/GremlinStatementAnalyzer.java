@@ -47,7 +47,6 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.IoStep;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -270,119 +269,87 @@ final class GremlinStatementAnalyzer {
    * @return whether the configuration of a strategy writes
    */
   static boolean collectStrategyWrites(final Traversal.Admin<?, ?> traversal, final EnumSet<OperationType> writes, final int depth) {
+    return collectStrategyWrites(traversal, writes, depth, new Visited());
+  }
+
+  private static boolean collectStrategyWrites(final Traversal.Admin<?, ?> traversal, final EnumSet<OperationType> writes,
+      final int depth, final Visited visited) {
     boolean writing = false;
     for (final TraversalStrategy<?> strategy : traversal.getStrategies().toList())
-      if (collectStrategyWrites(strategy, writes, depth))
+      if (collectStrategyWrites(strategy, writes, depth, visited))
         writing = true;
     return writing;
   }
 
-  private static boolean collectStrategyWrites(final TraversalStrategy<?> strategy, final EnumSet<OperationType> writes, final int depth) {
+  private static boolean collectStrategyWrites(final TraversalStrategy<?> strategy, final EnumSet<OperationType> writes, final int depth,
+      final Visited visited) {
     final Configuration configuration = strategy.getConfiguration();
     if (configuration == null)
       return false;
 
     boolean writing = false;
     for (final Iterator<String> keys = configuration.getKeys(); keys.hasNext(); )
-      if (collectConfigurationWrites(configuration.getProperty(keys.next()), writes, depth))
+      if (collectConfigurationWrites(configuration.getProperty(keys.next()), writes, depth, visited))
         writing = true;
     return writing;
   }
 
   /**
-   * What a value of the configuration of a strategy writes: a traversal, itself or inside a collection, a map, an array or a
-   * parameter. Nothing else holds a step. A structure nested deeper than {@value #MAX_CONFIGURATION_DEPTH} levels is not read, and
-   * is taken for any write.
+   * What a value of the configuration of a strategy, or a parameter of a script, writes: a traversal, itself or inside a collection,
+   * a map, an array or a parameter. Nothing else holds a step, and nothing is iterated but what holds its elements (a collection, a
+   * map, an array): a lazy {@link Iterable} is not, reading it would consume it. A structure that holds itself, or the same one
+   * twice, is read once. A structure nested deeper than {@value #MAX_CONFIGURATION_DEPTH} levels is not read, and is taken for any
+   * write.
    */
-  private static boolean collectConfigurationWrites(final Object value, final EnumSet<OperationType> writes, final int depth) {
+  private static boolean collectConfigurationWrites(final Object value, final EnumSet<OperationType> writes, final int depth,
+      final Visited visited) {
     if (value == null || value instanceof String || value instanceof Number || value instanceof Boolean)
       return false;
     if (depth > MAX_CONFIGURATION_DEPTH) {
       writes.addAll(ANY_WRITE);
       return true;
     }
+    if (!visited.first(value))
+      return false;
 
     final int next = depth + 1;
     boolean writing = false;
     if (value instanceof Traversal<?, ?> traversal) {
       final Traversal.Admin<?, ?> admin = traversal.asAdmin();
       writing = collectWrites(admin, writes);
-      if (collectStrategyWrites(admin, writes, next))
+      if (collectStrategyWrites(admin, writes, next, visited))
         writing = true;
     } else if (value instanceof GValue<?> parameter)
-      writing = collectConfigurationWrites(parameter.get(), writes, next);
+      writing = collectConfigurationWrites(parameter.get(), writes, next, visited);
     else if (value instanceof TraversalStrategy<?> strategy)
-      writing = collectStrategyWrites(strategy, writes, next);
-    else if (value instanceof Iterable<?> iterable) {
-      for (final Object element : iterable)
-        if (collectConfigurationWrites(element, writes, next))
+      writing = collectStrategyWrites(strategy, writes, next, visited);
+    else if (value instanceof Collection<?> collection) {
+      for (final Object element : collection)
+        if (collectConfigurationWrites(element, writes, next, visited))
           writing = true;
     } else if (value instanceof Map<?, ?> map) {
       for (final Map.Entry<?, ?> entry : map.entrySet()) {
-        if (collectConfigurationWrites(entry.getKey(), writes, next))
+        if (collectConfigurationWrites(entry.getKey(), writes, next, visited))
           writing = true;
-        if (collectConfigurationWrites(entry.getValue(), writes, next))
+        if (collectConfigurationWrites(entry.getValue(), writes, next, visited))
           writing = true;
       }
     } else if (value instanceof Object[] array) {
       for (final Object element : array)
-        if (collectConfigurationWrites(element, writes, next))
+        if (collectConfigurationWrites(element, writes, next, visited))
           writing = true;
     }
     return writing;
   }
 
   /**
-   * Adds to {@code writes} what the traversals bound as parameters write, itself or inside a collection, a map, an array or a
-   * parameter. Nothing is iterated but what holds its elements: a collection, a map or an array, never a lazy {@link Iterable}, which
-   * running it would consume. A structure that holds itself, or the same one twice, is read once.
+   * Adds to {@code writes} what the queries bound as parameters write, itself or inside a collection, a map, an array or a
+   * parameter, read as the configuration of a strategy is.
    */
   private static void collectParameterWrites(final Map<String, Object> parameters, final EnumSet<OperationType> writes) {
-    ArrayDeque<Object> pending = null;
+    final Visited visited = new Visited();
     for (final Object parameter : parameters.values())
-      if (!isScalar(parameter)) {
-        if (pending == null)
-          pending = new ArrayDeque<>();
-        pending.add(parameter);
-      }
-    if (pending == null)
-      return;
-
-    final Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-    while (!pending.isEmpty()) {
-      final Object value = pending.poll();
-      if (!visited.add(value))
-        continue;
-
-      if (value instanceof Traversal<?, ?> traversal) {
-        final Traversal.Admin<?, ?> admin = traversal.asAdmin();
-        collectWrites(admin, writes);
-        collectStrategyWrites(admin, writes, 0);
-      } else if (value instanceof TraversalStrategy<?> strategy)
-        collectStrategyWrites(strategy, writes, 0);
-      else if (value instanceof GValue<?> parameter) {
-        if (!isScalar(parameter.get()))
-          pending.add(parameter.get());
-      } else if (value instanceof Collection<?> collection) {
-        for (final Object element : collection)
-          if (!isScalar(element))
-            pending.add(element);
-      } else if (value instanceof Map<?, ?> map) {
-        for (final Map.Entry<?, ?> entry : map.entrySet()) {
-          if (!isScalar(entry.getKey()))
-            pending.add(entry.getKey());
-          if (!isScalar(entry.getValue()))
-            pending.add(entry.getValue());
-        }
-      } else if (value instanceof Object[] array)
-        for (final Object element : array)
-          if (!isScalar(element))
-            pending.add(element);
-    }
-  }
-
-  private static boolean isScalar(final Object value) {
-    return value == null || value instanceof String || value instanceof Number || value instanceof Boolean;
+      collectConfigurationWrites(parameter, writes, 0, visited);
   }
 
   /**
@@ -519,6 +486,20 @@ final class GremlinStatementAnalyzer {
           return Arrays.copyOf(next, i + 1);
         }
       return null;
+    }
+  }
+
+  /**
+   * The structures read so far, by identity, so that one that holds itself, or the same one twice, is read once. Allocated at the
+   * first structure: most configurations hold none.
+   */
+  private static final class Visited {
+    private Set<Object> identities;
+
+    private boolean first(final Object value) {
+      if (identities == null)
+        identities = Collections.newSetFromMap(new IdentityHashMap<>());
+      return identities.add(value);
     }
   }
 
