@@ -295,14 +295,14 @@ class Issue12391SearchCacheSharedBudgetTest extends TestHelper {
   @Test
   void twoDatabasesDoNotChargeEachOther() {
     final LSMVectorIndex[] mine = createBucketIndexes(database, "Doc", 2, null);
-    assertThat(mine[0].getSearchVectorCache(() -> 0L)).as("the first cache of this database is the floor").isNotNull();
+    assertThat(mine[0].getSearchVectorCache(() -> 0L)).as("the first cache of this database is granted").isNotNull();
     assertThat(mine[1].getSearchVectorCache(() -> 0L)).as("nothing is left for the second").isNull();
 
     final Database other = createDatabase("target/databases/Issue12391SearchCacheSharedBudgetTestOther");
     try {
       final LSMVectorIndex first = createBucketIndexes(other, "Doc", 1, null)[0];
       final FlatVectorCache cache = first.getSearchVectorCache(() -> 0L);
-      assertThat(cache).as("the first cache of the other database is the floor too, whatever this one holds").isNotNull();
+      assertThat(cache).as("the first cache of the other database is granted too, whatever this one holds").isNotNull();
       assertThat(cache.capacity()).as("an empty index plans on the smallest cache").isEqualTo(SLOTS);
     } finally {
       other.drop();

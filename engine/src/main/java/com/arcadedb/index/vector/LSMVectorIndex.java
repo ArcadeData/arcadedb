@@ -229,6 +229,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
   // has one vector index per bucket (16 in the deployments that pick the hot types' bucket count), so a floor of 8,192 slots
   // planned 33 MB per bucket index at 1024 dimensions for indexes holding a few hundred vectors, and the shared budget was gone
   // before the last indexes were asked: their searches then read every vector from the graph file, one float[] each.
+  // The price is that a growing index passes through 1,024, 2,048, 4,096 and 8,192 slots instead of starting at 8,192, and every
+  // growth starts the cache empty: O(log n) times over the index's life, and at most that many page reads once per step.
   private static final int MIN_SEARCH_CACHE_SLOTS = 1_024;
   // Taken by every search cache that grows, in every index (issue #12391): the budget its size is read from is shared by the
   // caches of all the database's vector indexes, so it is read and taken in one step. Sizing is rare - a cache grows
