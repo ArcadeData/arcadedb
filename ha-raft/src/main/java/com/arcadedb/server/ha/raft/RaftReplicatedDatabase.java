@@ -3258,6 +3258,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     boolean callbackReturned = false;
     // Set once the session registered itself as a commit in flight (issue #10881), so the finally below ends it exactly once
     final boolean[] sessionInFlight = { false };
+    // Set once the marker of an open schema session is on disk, so the finally below removes it exactly once
+    boolean sessionMarked = false;
 
     try {
       // Before the callback allocates a single file id (issue #9547): see bindSchemaSessionToTerm. The wait for
@@ -3272,6 +3274,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             + "every entry committed before its term yet (waited up to " + quorumTimeoutOrZero()
             + " ms), so a schema change cannot allocate file ids safely right now. Please retry");
       }
+      // Before the callback changes a file: a process that ends inside the session leaves a copy no entry accounts for, and the
+      // next start quarantines it on the strength of this marker (see AppliedIndexFile#openSchemaSession)
+      sessionMarked = openSchemaSessionMarker();
 
       // Issue #12098: the commits that passed the gate before this session opened end first, while no writer is queued ahead
       // of the shared lock they re-enter to conclude. Their entries then apply ahead of the exclusive window below, too.
@@ -3296,6 +3301,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // cannot apply. The session is failed instead, which sends the finally block into the quarantine.
       if (instalmentState.refusal != null)
         throw instalmentState.refusal;
+
+      // A DDL run inside a transaction (every HTTP command is one) postpones the save of schema.json to the end of that
+      // transaction (issue #8635), which here is AFTER the entry below is published: a leader that dies in between keeps a
+      // schema.json that lacks a change the log commits, and the replay after its restart takes the entry for one this copy
+      // already applied and keeps the file as it is. Written now, so the file is never behind an entry it published.
+      proxied.getSchema().getEmbedded().saveConfigurationBeforeCommit();
 
       // Capture file changes
       final List<FileManager.FileChange> fileChanges = proxied.getFileManager().getRecordedChanges();
@@ -3463,7 +3474,13 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           // ending this binding after it would end that one (issue #9547).
           unbindSchemaSession(sessionTerm);
         } finally {
-          proxied.getFileManager().stopRecordingChanges();
+          try {
+            // After the quarantine above: a session that left an unpublished change has put it on disk by now
+            if (sessionMarked)
+              closeSchemaSessionMarker();
+          } finally {
+            proxied.getFileManager().stopRecordingChanges();
+          }
         }
       } finally {
         try {
@@ -3476,6 +3493,18 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         }
       }
     }
+  }
+
+  /** Writes the marker of an open schema session (see {@link AppliedIndexFile#openSchemaSession}); {@code false} when it could not be. */
+  private boolean openSchemaSessionMarker() {
+    final ArcadeStateMachine stateMachine = stateMachineOrNull();
+    return stateMachine != null && stateMachine.appliedIndexes.openSchemaSession(getName());
+  }
+
+  private void closeSchemaSessionMarker() {
+    final ArcadeStateMachine stateMachine = stateMachineOrNull();
+    if (stateMachine != null)
+      stateMachine.appliedIndexes.closeSchemaSession(getName());
   }
 
   /**

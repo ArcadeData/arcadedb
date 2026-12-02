@@ -23,11 +23,16 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -583,6 +588,75 @@ final class AppliedIndexFile {
   Path getAppliedIndexFile() {
     final Path raftDir = getRaftDir();
     return raftDir != null ? raftDir.resolve("applied-index") : null;
+  }
+
+  /** Prefix of the file, under {@code .raft}, that says a schema session of a database was running (see {@link #openSchemaSession}). */
+  static final String SCHEMA_SESSION_MARKER_PREFIX = "open-schema-session-";
+
+  private Path getSchemaSessionMarker(final String dbName) {
+    final Path raftDir = getRaftDir();
+    return raftDir != null ? raftDir.resolve(SCHEMA_SESSION_MARKER_PREFIX + dbName) : null;
+  }
+
+  /**
+   * Records that a schema session of {@code dbName} starts on this node as the proposer. The session changes the local copy
+   * (files, schema document) BEFORE its entry is published, so a process that ends inside it leaves a copy no log entry
+   * accounts for, and nothing in the copy says so: the replay after the restart takes the entry for one the previous session applied
+   * and keeps whatever the copy holds (issue #11946). The marker is what lets the next start tell. It lives under {@code .raft}, which
+   * no snapshot ships, so it is node-local by construction. It is written without a sync: a schema session is a small, frequent unit
+   * (every setter of a property or an index statistic opens one) and the marker has to survive the death of the process, which the page
+   * cache does; a power loss is the territory of the crash recovery check (issue #11250). {@link #closeSchemaSession} removes it when the session ends, however it
+   * ends in this process; {@link DatabaseQuarantine#quarantineDatabasesWithAnOpenSchemaSession} reads what a crash left.
+   *
+   * @return {@code false} when the marker could not be written (or there is no {@code .raft} directory): the session then runs
+   * without the protection, which the caller reports
+   */
+  boolean openSchemaSession(final String dbName) {
+    final Path marker = getSchemaSessionMarker(dbName);
+    if (marker == null)
+      return false;
+    try {
+      Files.createDirectories(marker.getParent());
+      try (final FileChannel channel = FileChannel.open(marker, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+          StandardOpenOption.TRUNCATE_EXISTING)) {
+        channel.write(ByteBuffer.wrap(new byte[] { 1 }));
+      }
+      return true;
+    } catch (final IOException e) {
+      LogManager.instance().log(sm, Level.WARNING,
+          "Could not write the schema-session marker of database '%s' (%s): a crash during this schema change would leave the copy "
+              + "without a record that it may hold an unpublished change", dbName, e.getMessage());
+      return false;
+    }
+  }
+
+  /** Removes the marker {@link #openSchemaSession} wrote; a missing one is fine. */
+  void closeSchemaSession(final String dbName) {
+    final Path marker = getSchemaSessionMarker(dbName);
+    if (marker == null)
+      return;
+    try {
+      Files.deleteIfExists(marker);
+    } catch (final IOException e) {
+      LogManager.instance().log(sm, Level.WARNING,
+          "Could not remove the schema-session marker of database '%s' (%s): the next start will quarantine the copy and resync it",
+          dbName, e.getMessage());
+    }
+  }
+
+  /** The databases whose schema session was still open when the previous run of this node ended. */
+  List<String> databasesWithOpenSchemaSession() {
+    final Path raftDir = getRaftDir();
+    final List<String> names = new ArrayList<>();
+    if (raftDir == null || !Files.isDirectory(raftDir))
+      return names;
+    try (final DirectoryStream<Path> files = Files.newDirectoryStream(raftDir, SCHEMA_SESSION_MARKER_PREFIX + "*")) {
+      for (final Path file : files)
+        names.add(file.getFileName().toString().substring(SCHEMA_SESSION_MARKER_PREFIX.length()));
+    } catch (final IOException | DirectoryIteratorException e) {
+      LogManager.instance().log(sm, Level.WARNING, "Could not list the schema-session markers under %s: %s", raftDir, e.getMessage());
+    }
+    return names;
   }
 
   private Path getCreatedIndexFile() {

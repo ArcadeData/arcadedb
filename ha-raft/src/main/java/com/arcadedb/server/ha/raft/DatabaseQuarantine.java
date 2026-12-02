@@ -24,6 +24,8 @@ import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ha.raft.ArcadeStateMachine.DivergedAcceptance;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -173,6 +175,34 @@ final class DatabaseQuarantine {
       return false;
     lastDivergedResyncLogByDb.put(dbName, now);
     return true;
+  }
+
+  /**
+   * Quarantines every database whose schema session was open when the previous run of this node ended (see
+   * {@link AppliedIndexFile#openSchemaSession}): the session changed the local copy before its entry was published, and the process
+   * ended before it said whether it was. The copy may hold a change the cluster does not (a type or an index that is only here), or
+   * lack one the cluster committed (files deleted, schema document not yet rewritten), and the replay that follows the restart cannot
+   * tell either from a copy it already applied (issue #11946), so the divergence would stay for good. The database is re-installed
+   * from the cluster, like any copy that holds an unpublished schema change.
+   * <p>
+   * A sole voter is left alone, as {@link #quarantineUnpublishedSchemaChange} does: there is no copy to resync from. The marker is
+   * removed once the quarantine is on disk, or when there is nothing left to quarantine (a dropped database, a database already
+   * quarantined).
+   *
+   * @return the databases quarantined by this call
+   */
+  List<String> quarantineDatabasesWithAnOpenSchemaSession() {
+    final List<String> quarantined = new ArrayList<>();
+    final Path raftDir = sm.appliedIndexes.getRaftDir();
+    for (final String dbName : sm.appliedIndexes.databasesWithOpenSchemaSession()) {
+      // The directory, not the registry: a database this node has not opened yet is as much a copy that may be ahead of the log
+      if (raftDir != null && Files.isDirectory(raftDir.resolveSibling(dbName))
+          && quarantineUnpublishedSchemaChange(dbName, "schema change", new IllegalStateException(
+          "this server stopped while the change was being applied, so nothing says whether it was published")))
+        quarantined.add(dbName);
+      sm.appliedIndexes.closeSchemaSession(dbName);
+    }
+    return quarantined;
   }
 
   boolean quarantineUnpublishedSchemaChange(final String dbName, final String session, final Throwable refusal) {
