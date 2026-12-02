@@ -269,11 +269,12 @@ public class DoWhen implements CypherProcedure {
 
     final Database database = context.getDatabase();
     final QueryEngine queryEngine = database.getQueryEngine("opencypher");
-    final boolean idempotent = queryEngine.analyze(query).isIdempotent();
+    final String statement = withParamMapping(query, params);
+    final boolean idempotent = queryEngine.analyze(statement).isIdempotent();
 
     final ResultSet resultSet = idempotent ?
-        database.query("opencypher", query, params) :
-        database.command("opencypher", query, params);
+        database.query("opencypher", statement, params) :
+        database.command("opencypher", statement, params);
     // Drained under the per-operation element cap and the query heap budget, as a subquery is (issue #10160), and closed whatever
     // happens. Unlike an expression's list, these rows outlive the call: CallStep holds the stream of every input row of a batch
     // before it reads them, so the charge stays until the stream is closed, which CallStep does once its rows are read, when
@@ -287,6 +288,40 @@ public class DoWhen implements CypherProcedure {
       return wrapped;
     });
     return rows.stream().onClose(limit::release);
+  }
+
+  /**
+   * The branch with every key of {@code params} also bound as a variable of that name, as APOC does ({@code Cypher.withParamMapping}):
+   * {@code {n: n}} makes {@code SET n.old = true} work next to {@code SET $n.old = true}. The binding is a leading
+   * {@code WITH $k AS k, ...}; a branch that begins with {@code EXPLAIN} or {@code PROFILE} keeps those first words first, which a
+   * {@code WITH} in front of them would turn into a syntax error.
+   */
+  static String withParamMapping(final String query, final Map<String, Object> params) {
+    if (params == null || params.isEmpty())
+      return query;
+    final String trimmed = query.stripLeading();
+    final int firstWordEnd = firstWordEnd(trimmed);
+    final String firstWord = trimmed.substring(0, firstWordEnd);
+    if (firstWord.equalsIgnoreCase("EXPLAIN") || firstWord.equalsIgnoreCase("PROFILE"))
+      return firstWord + " " + withParamMapping(trimmed.substring(firstWordEnd), params);
+
+    final StringBuilder binding = new StringBuilder("WITH ");
+    boolean first = true;
+    for (final String key : params.keySet()) {
+      if (!first)
+        binding.append(", ");
+      first = false;
+      final String quoted = "`" + key.replace("`", "``") + "`";
+      binding.append('$').append(quoted).append(" AS ").append(quoted);
+    }
+    return binding.append(' ').append(query).toString();
+  }
+
+  private static int firstWordEnd(final String text) {
+    int i = 0;
+    while (i < text.length() && Character.isLetter(text.charAt(i)))
+      i++;
+    return i;
   }
 
   private boolean extractBoolean(final Object arg) {
