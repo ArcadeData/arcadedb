@@ -143,19 +143,23 @@ public class DepthFirstTraverser extends GraphTraverser {
    * completion and collecting every matching path into a list up front. A path is emitted the
    * moment it is discovered (pre-order), and only the current root-to-frontier chain - at most
    * {@code maxHops} frames - is ever on the stack, regardless of how many distinct paths the
-   * pattern has in total. (Each frame's {@link TraversalPath} still copies its parent's vertex/edge
-   * arrays, so per-frame size grows with depth: active memory is bounded by {@code maxHops} frames
-   * of up to {@code maxHops} elements each - {@code O(maxHops^2)} in the worst case, not a flat
-   * {@code O(maxHops)} - but that is no longer combinatorial in the branching factor, which is what
-   * made eager enumeration unbounded.) Recursive eager enumeration used to hold every matching path
+   * pattern has in total. Recursive eager enumeration used to hold every matching path
    * simultaneously, which grows combinatorially with the branching factor (see #6097).
+   * <p>
+   * The frames share ONE working path that is extended when a frame is pushed and retracted when it is popped, and a path is
+   * copied only when it is emitted. Every frame used to own a copy of its parent's vertex and edge lists, so the stack of a
+   * walk {@code d} hops deep held {@code d * (d + 1) / 2} elements at once: a chain of 16,000 vertices exhausted a 1 GB heap
+   * for {@code MATCH (a {id: 0})-[:E*]->(b) RETURN count(b)} (issue #14149). The live memory is now {@code O(d)}, plus the
+   * copies the consumer keeps.
    */
   private class DFSPathIterator implements Iterator<TraversalPath> {
     private final Deque<Frame> stack = new ArrayDeque<>();
+    private final TraversalPath working;
     private TraversalPath nextResult;
 
     DFSPathIterator(final Vertex startVertex) {
-      stack.push(new Frame(new TraversalPath(startVertex), 0));
+      working = new TraversalPath(startVertex);
+      stack.push(new Frame(0));
       advance();
     }
 
@@ -170,9 +174,10 @@ public class DepthFirstTraverser extends GraphTraverser {
         final Frame frame = stack.peek();
 
         if (frame.edges == null) {
-          frame.edges = frame.depth < maxHops ? getEdges(frame.path.getEndVertex()).iterator() : Collections.emptyIterator();
+          frame.edges = frame.depth < maxHops ? getEdges(working.getEndVertex()).iterator() : Collections.emptyIterator();
           if (frame.depth >= minHops && frame.depth <= maxHops) {
-            nextResult = frame.path;
+            // the working path moves on as soon as the iterator is advanced again: what is emitted is a copy of it
+            nextResult = working.copy();
             return;
           }
         }
@@ -190,21 +195,25 @@ public class DepthFirstTraverser extends GraphTraverser {
               continue;
 
             // Path mode: TRAIL/ACYCLIC = edge uniqueness, WALK = no restriction
-            if (pathMode != PathMode.WALK && frame.path.containsEdge(edge))
+            if (pathMode != PathMode.WALK && working.containsEdge(edge))
               continue;
 
-            final Vertex nextVertex = getOtherVertex(edge, frame.path.getEndVertex());
+            final Vertex nextVertex = getOtherVertex(edge, working.getEndVertex());
 
             // ACYCLIC: also enforce vertex uniqueness
-            if (pathMode == PathMode.ACYCLIC && frame.path.containsVertex(nextVertex))
+            if (pathMode == PathMode.ACYCLIC && working.containsVertex(nextVertex))
               continue;
 
-            stack.push(new Frame(new TraversalPath(frame.path, edge, nextVertex), frame.depth + 1));
+            working.addStep(edge, nextVertex);
+            stack.push(new Frame(frame.depth + 1));
           } catch (final RecordNotFoundException e) {
             GhostEdgeReporter.reportSkipped(e);
           }
         } else {
           stack.pop();
+          // the frame of depth d > 0 was entered by one step of the working path: take it back
+          if (frame.depth > 0)
+            working.removeLastStep();
         }
       }
     }
@@ -226,16 +235,14 @@ public class DepthFirstTraverser extends GraphTraverser {
   }
 
   /**
-   * One in-progress node in the DFS stack: the path reaching it, its depth, and a lazily-created
-   * iterator over its outgoing edges that resumes exactly where the last visit left off.
+   * One in-progress node in the DFS stack: its depth, and a lazily-created iterator over its outgoing edges that resumes exactly
+   * where the last visit left off. The path reaching it is the shared working path of the iterator, not a field of the frame.
    */
   private static final class Frame {
-    final TraversalPath path;
-    final int           depth;
-    Iterator<Edge>       edges;
+    final int      depth;
+    Iterator<Edge> edges;
 
-    Frame(final TraversalPath path, final int depth) {
-      this.path = path;
+    Frame(final int depth) {
       this.depth = depth;
     }
   }
