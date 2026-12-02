@@ -2150,7 +2150,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final boolean structural = isEdgeListWriteOnly(record);
     // read before addUpdatedRecord() below, which clears the flag it is told by
     final boolean headOnly = isEdgeListHeadOnlyWrite(record);
-    if (!writeNow && isTransactionActive()) {
+    final boolean deferred = !writeNow && isTransactionActive();
+    // An update that writes now hands the record the new content before the AFTER UPDATE listeners run: what it replaces is read here
+    final boolean announceContent = announcesContentToAfterUpdateTriggers(record, fireEvents && !deferred && !discardRecordAfter);
+    final Binary contentBeforeWrite = announceContent ? ((BaseRecord) record).getBuffer() : null;
+    if (deferred) {
       // MARK THE RECORD FOR UPDATE IN TX AND DEFER THE SERIALIZATION AT COMMIT TIME. THIS SPEEDS UP CASES WHEN THE
       // SAME RECORDS ARE UPDATE MULTIPLE TIME INSIDE
       // THE SAME TX. THE MOST CLASSIC EXAMPLE IS INSERTING EDGES: THE RECORD CHUNK IS UPDATED EVERYTIME A NEW EDGE
@@ -2241,16 +2245,39 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (fireEvents) {
       final int edgeAppend = suspendEdgeAppendForListeners(events.hasAfterUpdateListeners()
           || record instanceof Document listened && ((LocalDocumentType) listened.getType()).hasAfterUpdateListeners());
+      // A listener can update other records, which announce their own content in turn: this one is put back when the dispatch is done
+      final DatabaseContext.DatabaseContextTL context = announceContent ? getContext() : null;
+      final DatabaseContext.ContentBeforeUpdate outer =
+          context != null ? context.setContentBeforeUpdate(new DatabaseContext.ContentBeforeUpdate(record, contentBeforeWrite)) : null;
       try {
         events.onAfterUpdate(record);
         if (record instanceof Document document)
           ((LocalDocumentType) document.getType()).fireAfterUpdate(record);
       } finally {
+        if (context != null)
+          context.setContentBeforeUpdate(outer);
         resumeEdgeAppendAfterListeners(edgeAppend);
       }
     }
 
     return true;
+  }
+
+  /**
+   * Whether an update that is written at once has to keep the content it replaces, for the AFTER UPDATE triggers to be given as
+   * {@code oldRecord} (issue #14378). The write hands the record its new content as its buffer before those triggers run, so the
+   * content is read before it, and announced even when there is none: a trigger must not take the new content for the old one.
+   * The record's {@link BaseRecord#getBuffer() buffer} is read, not the stored image: {@code oldRecord} is the record as it was read,
+   * the way {@code record} is, which differs from the stored image only for content an after-read listener rewrote.
+   * <p>
+   * The deferred write of a transaction leaves the buffer as it was read until the commit, and a write that discards the record
+   * leaves it alone too: both pass {@code false} and nothing is kept.
+   *
+   * @param writtenNow whether the update writes now, keeps the record and fires events
+   */
+  private static boolean announcesContentToAfterUpdateTriggers(final Record record, final boolean writtenNow) {
+    return writtenNow && record instanceof BaseRecord && record instanceof Document document
+        && ((LocalDocumentType) document.getType()).hasAfterUpdateTriggerListeners();
   }
 
   /**
