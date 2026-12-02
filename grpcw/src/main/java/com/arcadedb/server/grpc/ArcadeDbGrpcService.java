@@ -129,6 +129,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -5881,6 +5882,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return dbgDec("fromGrpcValue", v, null, null);
   }
 
+  /**
+   * The collection {@link #fromGrpcValue} built, with every nested float_array_value (a {@code float[]}) replaced by the list of its
+   * elements: a STRING property then writes it as its content, as it writes the top-level one and a nested double_array_value,
+   * where the engine refuses a nested {@code float[]} (issue #14919). The list and maps are the mutable ones fromGrpcValue made.
+   */
+  @SuppressWarnings("unchecked")
+  private static Object nestedFloatArraysAsLists(final Object value) {
+    if (value instanceof float[] floats) {
+      final List<Float> list = new ArrayList<>(floats.length);
+      for (final float f : floats)
+        list.add(f);
+      return list;
+    }
+    if (value instanceof List<?> list) {
+      final ListIterator<Object> it = ((List<Object>) list).listIterator();
+      while (it.hasNext())
+        it.set(nestedFloatArraysAsLists(it.next()));
+    } else if (value instanceof Map<?, ?> map)
+      ((Map<Object, Object>) map).replaceAll((k, e) -> nestedFloatArraysAsLists(e));
+    return value;
+  }
+
   /** A budget for one outgoing message, sized by the server's {@code arcadedb.grpc.maxMessageSize}. */
   private GrpcEncodingBudget newEncodingBudget() {
     return GrpcEncodingBudget.of(serverConfiguration());
@@ -7365,6 +7388,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // Not String.valueOf(byte[]), which is the identity hash ("[B@1b2c3d"): the engine refuses a byte[] for a STRING property
           // as well, on the bulk, stream and parameter paths
           case BYTES_VALUE -> throw cannotConvert(propName, t, v);
+          // Handed to the engine as the collection it is, not as its text: String.valueOf embedded a nested bytes_value as its
+          // identity hash ("[[B@7885776b]"), where the engine refuses it as it refuses the top-level one (issue #14919)
+          case LIST_VALUE, MAP_VALUE, EMBEDDED_VALUE -> nestedFloatArraysAsLists(fromGrpcValue(v));
           default -> String.valueOf(fromGrpcValue(v));
         };
 
