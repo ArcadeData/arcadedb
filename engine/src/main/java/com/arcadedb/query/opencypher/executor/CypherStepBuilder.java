@@ -1062,7 +1062,9 @@ final class CypherStepBuilder {
             && EagerBarriers.relationshipsWalked(currentSegmentMatchClauses, relationshipsWalkedBefore))
             || eagerness.needsBarrierForPropertyWrites(subqueryBody)
             // a body that writes what a MERGE before it matches on runs after the MERGE of every row (issue #12520)
-            || eagerness.needsBarrierAfterMerge(subqueryBody)))
+            || eagerness.needsBarrierAfterMerge(subqueryBody)
+            // a body that adds what a read ahead of it matches, or writes a label, runs after that read of every row
+            || eagerness.needsBarrier(subqueryClause)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         final SubqueryStep subqueryStep =
             new SubqueryStep(subqueryClause, context, database, parameters, expressionEvaluator);

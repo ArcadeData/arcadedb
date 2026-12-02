@@ -34,6 +34,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
@@ -1016,6 +1017,8 @@ public class MergeStep extends AbstractExecutionStep {
       final boolean skipSelfLoops, final ResultInternal current, final Object[] trace, final List<TracedResult> rightResults) {
     for (final Edge edge : edgesOf(currentVertex, edgeDir, relType, nextPattern, current)) {
       matchStep();
+      if (tookEdge(trace, edge))
+        continue;
       if (skipSelfLoops && isSelfLoop(edge))
         continue;
       if (relProps != null && !matchesProperties(edge, relProps))
@@ -1084,6 +1087,8 @@ public class MergeStep extends AbstractExecutionStep {
       final boolean skipSelfLoops, final ResultInternal current, final Object[] trace, final List<Result> results) {
     for (final Edge edge : edgesOf(currentVertex, edgeDir, relType, prevPattern, current)) {
       matchStep();
+      if (tookEdge(trace, edge))
+        continue;
       if (skipSelfLoops && isSelfLoop(edge))
         continue;
       if (relProps != null && !matchesProperties(edge, relProps))
@@ -1276,6 +1281,8 @@ public class MergeStep extends AbstractExecutionStep {
     final NodePattern nextPattern = pathPattern.getNode(nodeIndex + 1);
     for (final Edge edge : edgesOf(vertex, edgeDir, relType, nextPattern, currentResult)) {
       matchStep();
+      if (tookEdge(trace, edge))
+        continue;
       try {
         if (relProps != null && !matchesProperties(edge, relProps))
           continue;
@@ -1300,6 +1307,8 @@ public class MergeStep extends AbstractExecutionStep {
     if (relPattern.getDirection() == Direction.BOTH) {
       for (final Edge edge : edgesOf(vertex, Vertex.DIRECTION.IN, relType, nextPattern, currentResult)) {
         matchStep();
+        if (tookEdge(trace, edge))
+          continue;
         try {
           if (isSelfLoop(edge) || (relProps != null && !matchesProperties(edge, relProps)))
             continue;
@@ -1453,9 +1462,31 @@ public class MergeStep extends AbstractExecutionStep {
    * from the row's variable bindings alone (issue #7169).
    */
   private static Object[] newPathTrace(final PathPattern pathPattern) {
-    // No path variable, nothing to reconstruct: the walk carries a null trace and every step below is a no-op,
-    // so an ordinary MERGE - the overwhelmingly common one, and a bulk-load hot path - allocates nothing extra.
-    return pathPattern.hasPathVariable() ? new Object[2 * pathPattern.getRelationshipCount() + 1] : null;
+    // The walk carries the elements it took when the pattern names a path to rebuild, and when it has several relationships, which
+    // must be told apart from the ones already taken (issue #14096). An ordinary single-hop MERGE - the overwhelmingly common one, and
+    // a bulk-load hot path - carries a null trace, and every step below is a no-op, so it allocates nothing extra.
+    return pathPattern.hasPathVariable() || pathPattern.getRelationshipCount() > 1 ? new Object[2 * pathPattern.getRelationshipCount() + 1]
+        : null;
+  }
+
+  /**
+   * Whether the walk already bound {@code edge} to another relationship of the pattern: a relationship is bound once per pattern, so
+   * the pattern is not found through one edge used for two of its relationships, and MERGE creates what is missing (issue #14096).
+   * Edges are told apart as {@link LightEdgeRID#isSameEdge} does: parallel lightweight twins are two edges.
+   * <p>
+   * Relies on the slot layout of {@link #newPathTrace}: the relationships are the odd slots (the nodes are the even ones), and an
+   * odd slot not filled yet is null. A change to that layout has to change this scan too.
+   */
+  private static boolean tookEdge(final Object[] trace, final Edge edge) {
+    if (trace == null)
+      return false;
+    final RID rid = edge.getIdentity();
+    if (rid == null)
+      return false;
+    for (int slot = 1; slot < trace.length; slot += 2)
+      if (trace[slot] instanceof Edge taken && taken.getIdentity() != null && LightEdgeRID.isSameEdge(taken.getIdentity(), rid))
+        return true;
+    return false;
   }
 
   /** Branches the trace so a sibling walk of the same prefix cannot see this branch's later steps. */
