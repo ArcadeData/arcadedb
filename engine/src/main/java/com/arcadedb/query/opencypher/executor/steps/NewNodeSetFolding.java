@@ -112,6 +112,9 @@ final class NewNodeSetFolding {
       return counted;
     }
     vertex.save();
+    // a vertex a listener vetoed was not created: saving it again would ask the listeners a second time (issue #14698)
+    if (vertex.getIdentity() == null)
+      return 0;
     final int counted = apply(items, vertex, result, evaluator, context);
     vertex.save();
     return counted;
