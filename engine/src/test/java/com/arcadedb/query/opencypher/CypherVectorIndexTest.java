@@ -752,4 +752,58 @@ class CypherVectorIndexTest {
       database.transaction(() -> database.command("opencypher", cypher).close());
     }
   }
+
+  /**
+   * Issue #14997: {@code vector()} refuses NaN and infinite coordinates, a FLOAT32 coordinate past the float range (which the
+   * narrowing turned into an infinity) and a dimension below 1, like the integer types refuse a coordinate past their range.
+   */
+  @Nested
+  class Issue14997VectorFloatCoordinates extends TestHelper {
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {//
+        "vector([0.0 / 0.0, 1.0], 2, FLOAT32)|FLOAT32", "vector([1.0 / 0.0, 1.0], 2, FLOAT32)|FLOAT32",
+        "vector([1e39, 1.0], 2, FLOAT32)|1.0E39", "vector([-1e39], 1, FLOAT32)|-1.0E39",
+        "vector('[NaN, 1]', 2, FLOAT32)|FLOAT32", "vector('[Infinity]', 1, FLOAT32)|FLOAT32",
+        "vector([0.0 / 0.0, 1.0], 2, FLOAT)|FLOAT", "vector([1e300 * 1e300, 1.0], 2, FLOAT64)|FLOAT",
+        "vector([-1.0 / 0.0], 1, FLOAT)|FLOAT", "vector('[Infinity]', 1, FLOAT64)|FLOAT" })
+    void aNonFiniteCoordinateIsRefused(final String call, final String message) {
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN " + call + " AS v").next())
+          .hasMessageContaining("not a finite number").hasMessageContaining(message);
+    }
+
+    @Test
+    void aNonFiniteParameterCoordinateIsRefused() {
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN vector($v, 2, FLOAT32) AS v",
+          Map.of("v", new float[] { 1.0f, Float.NaN })).next()).hasMessageContaining("FLOAT32");
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN vector($v, 2, FLOAT32) AS v",
+          Map.of("v", new double[] { 1.0, 1e39 })).next()).hasMessageContaining("1.0E39");
+    }
+
+    @Test
+    void theFloatBoundariesAreKept() {
+      try (final ResultSet rs = database.query("opencypher",
+          "RETURN vector([3.4028234663852886E38, -3.4028234663852886E38, 1.4E-45], 3, FLOAT32) AS f, "
+              + "vector([1.7976931348623157E308, 4.9E-324], 2, FLOAT) AS d")) {
+        final Result r = rs.next();
+        assertThat((float[]) r.getProperty("f")).containsExactly(Float.MAX_VALUE, -Float.MAX_VALUE, Float.MIN_VALUE);
+        assertThat((double[]) r.getProperty("d")).containsExactly(Double.MAX_VALUE, Double.MIN_VALUE);
+      }
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = { "vector([], 0, FLOAT32)", "vector([], 0, INT8)", "vector([1], -1, FLOAT)" })
+    void aDimensionBelowOneIsRefused(final String call) {
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN " + call + " AS v").next())
+          .hasMessageContaining("dimension must be greater than 0");
+    }
+
+    @Test
+    void aDimensionPastTheNeo4jCapIsKept() {
+      // ArcadeDB vector indexes take up to arcadedb.vectorIndex.maxDimensions (16384 by default), so vector() does not cap at 4096
+      try (final ResultSet rs = database.query("opencypher", "RETURN size(vector(range(1, 5000), 5000, FLOAT32)) AS s")) {
+        assertThat(rs.next().<Number>getProperty("s").intValue()).isEqualTo(5000);
+      }
+    }
+  }
 }
