@@ -158,7 +158,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/backup/BackupTask#initializeReflection", DEPLOYMENT),
       Map.entry("server/backup/BackupTask#performBackup", DEPLOYMENT),
       Map.entry("server/http/handler/AbstractServerHttpHandler#static", DEPLOYMENT),
-      Map.entry("function/polyglot/JavascriptFunctionDefinition#execute",
+      Map.entry("function/polyglot/JavascriptFunctionDefinition#executeNested",
           "the body of a stored JavaScript function does not define the function it is named after: a broken definition"),
       Map.entry("server/http/handler/DatabaseAbstractHandler#setTransactionInThreadLocal", SESSION),
       Map.entry("server/http/handler/PostBatchHandler#resolveSession", SESSION),
