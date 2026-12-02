@@ -5178,6 +5178,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   throw invalid;
                 }
 
+                // The chunks are numbered 1, 2, 3, ... (arcadedb-server.proto): an unset chunk_seq (the proto3 default 0) or a
+                // negative one read as a replay below the watermark, and its rows were dropped with status OK (issue #14529)
+                if (c.getChunkSeq() < 1)
+                  throw Status.INVALID_ARGUMENT.withDescription(
+                      "insertBidirectional: chunk_seq must be 1 or more (1, 2, 3, ...), got " + c.getChunkSeq()).asRuntimeException();
+
                 // idempotent replay guard
                 final long hi = sessionWatermark.getOrDefault(ctx.sessionId, 0L);
 
@@ -5352,6 +5358,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               ctx.closeQuietly();
             }
             entry.close();
+            // The call ends here too, or a client without a deadline waited forever (issue #14529). A session still open is
+            // answered with what the half-close did, which the client has to know (it commits nothing; a client transaction is
+            // left to its owner, and nothing is said of its outcome, which the owner may have changed since); a COMMIT or a
+            // failure already ended the call and SynchronizedStreamObserver drops a second terminal
+            if (ctx != null)
+              out.onError(Status.FAILED_PRECONDITION.withDescription(extTxCtxRef.get() != null ?
+                  "insertBidirectional: the stream was half-closed without COMMIT, the half-close neither commits nor rolls back "
+                      + "the client transaction it wrote into, its owner ends it" :
+                  "insertBidirectional: the stream was half-closed without COMMIT, so what it had not committed yet was rolled back")
+                  .asRuntimeException());
+            else
+              out.onCompleted();
           }));
         } catch (RejectedExecutionException ignore) {
           // Executor already shut down
