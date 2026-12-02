@@ -433,10 +433,18 @@ public class StripedEdgeList extends EdgeLinkedList {
       }
   }
 
+  /**
+   * Only the stripe of each generation that can hold {@code neighbor}, newest generation first as {@link #allChains}
+   * orders them, and best-effort like every read walk here (see {@link #addChain}): the other stripes hold no entry
+   * for it, and loading their heads cost a page each on every probe of a bound pair (issue #14851).
+   */
   @Override
   public Iterator<Edge> edgeIteratorConnectedTo(final RID neighbor, final String... edgeTypes) {
+    final List<EdgeLinkedList> chains = new ArrayList<>(directory.getGenerationCount());
+    for (int g = directory.getGenerationCount() - 1; g >= 0; g--)
+      addChain(chains, directory.getHead(g, StripeDirectory.stripeOf(neighbor, directory.getStripes(g))), false);
     final MultiIterator<Edge> iterator = new MultiIterator<>();
-    for (final EdgeLinkedList chain : allChains(false))
+    for (final EdgeLinkedList chain : chains)
       iterator.addIterator(chain.edgeIteratorConnectedTo(neighbor, edgeTypes));
     return iterator;
   }

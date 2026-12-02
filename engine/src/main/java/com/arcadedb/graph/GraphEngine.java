@@ -3075,7 +3075,7 @@ public class GraphEngine {
     // resolution belongs here.
     final VertexInternal source = getMostUpdatedVertex(vertex);
 
-    final VertexInternal farEnd = shorterFarEnd(source, direction, targetRID, edgeTypes, false);
+    final VertexInternal farEnd = shorterFarEnd(source, direction, targetRID, edgeTypes);
     if (farEnd != null)
       return edgesConnectedTo(farEnd, mirror(direction), source.getIdentity(), edgeTypes, true);
     return edgesConnectedTo(source, direction, targetRID, edgeTypes, false);
@@ -3131,19 +3131,18 @@ public class GraphEngine {
    * commit not yet fully published, see {@link #getEdgeHeadChunkForWrite}): read as empty or as short, it would win the
    * race and hide the edges the unreadable part holds.
    * <p>
-   * With {@code neighbourKeyed} each end counts only the entries a neighbour-keyed probe of its list reads
-   * ({@link EdgeLinkedList#containsVertex}, used by {@link #isVertexConnectedTo}): on a striped super-node list that is one
-   * stripe per generation, not the whole list, so two striped hubs race over what each probe would cost rather than over
-   * their whole lists (issue #14851).
+   * Each end counts only the entries a neighbour-keyed walk of its list reads ({@link EdgeLinkedList#containsVertex},
+   * {@link EdgeLinkedList#edgeIteratorConnectedTo}): on a striped super-node list that is one stripe per generation, not
+   * the whole list, so a probe loads neither every stripe head of a hub nor walks two striped hubs whole (issue #14851).
    */
   private VertexInternal shorterFarEnd(final VertexInternal source, final Vertex.DIRECTION direction, final RID targetRID,
-      final String[] edgeTypes, final boolean neighbourKeyed) {
+      final String[] edgeTypes) {
     // A SELF-LOOP HAS ONE VERTEX TO READ IT OFF, AND A UNIDIRECTIONAL TYPE IS STORED ON ITS SOURCE ONLY (#8625)
     if (targetRID == null || targetRID.equals(source.getIdentity())
         || IncomingEdgeLookup.isAnyUnidirectional(database.getSchema(), edgeTypes))
       return null;
 
-    final Iterator<RID> nearEntries = neighbourKeyed ? probedEntriesOf(source, direction, targetRID) : entriesOf(source, direction);
+    final Iterator<RID> nearEntries = probedEntriesOf(source, direction, targetRID);
     if (nearEntries == null)
       return null;
     for (int i = 0; i < BOUND_PAIR_HEAD_START; i++) {
@@ -3161,9 +3160,7 @@ public class GraphEngine {
       return null;
     }
 
-    final Iterator<RID> farEntries = neighbourKeyed ?
-        probedEntriesOf(far, mirror(direction), source.getIdentity()) :
-        entriesOf(far, mirror(direction));
+    final Iterator<RID> farEntries = probedEntriesOf(far, mirror(direction), source.getIdentity());
     if (farEntries == null)
       return null;
     while (true) {
@@ -3590,7 +3587,7 @@ public class GraphEngine {
       final Vertex.DIRECTION direction, final String[] edgeTypes, final int[] bucketFilter) {
     final VertexInternal source = getMostUpdatedVertex(vertex);
     final RID targetRID = toVertex.getIdentity();
-    final VertexInternal far = shorterFarEnd(source, direction, targetRID, edgeTypes, true);
+    final VertexInternal far = shorterFarEnd(source, direction, targetRID, edgeTypes);
     if (far != null)
       return listsContainVertex(far, mirror(direction), source.getIdentity(), bucketFilter);
     return listsContainVertex(source, direction, targetRID, bucketFilter);
