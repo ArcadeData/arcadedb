@@ -20,9 +20,11 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.query.sql.antlr.SubqueryExpression;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -46,6 +48,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>
  * The value is shared by the rows of the execution, which only compare it: a {@code java.util.Date} or a {@code Calendar} is read,
  * never mutated, as the converted operand of {@link ConstantOperandConversion} is.
+ * <p>
+ * An operand that is a bare sub-query, {@code n = (SELECT max(n) FROM D)}, is compared as the value it answers when it answers one
+ * row: the value of its one column, or the record it selects ({@link #scalarOf(Object)}). Arithmetic already read it so, which made
+ * {@code n = (SELECT max(n) FROM D) + 0} match while the same comparison without {@code + 0} matched nothing (issue #14903).
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
@@ -58,11 +64,14 @@ final class ConstantCallOperand {
   private final FunctionCall call;
   /** A key of its own into the context's cached values: a sequence, as the memo of {@link InCondition}. */
   private final String       key;
+  /** Whether the operand is a sub-query with no modifier, whose one-row answer is compared as its value (issue #14903). */
+  private final boolean      subquery;
 
   private ConstantCallOperand(final Expression operand) {
     this.operand = operand;
     this.call = callOverConstants(operand);
     this.key = call != null ? "$CALL$" + KEY_SEQUENCE.incrementAndGet() : null;
+    this.subquery = isBareSubquery(operand);
   }
 
   /**
@@ -74,6 +83,8 @@ final class ConstantCallOperand {
   }
 
   Object execute(final Identifiable record, final CommandContext context) {
+    if (subquery)
+      return scalarOf(operand.execute(record, context));
     if (call == null || context == null)
       return operand.execute(record, context);
     final Memo memo = memo(context);
@@ -84,6 +95,8 @@ final class ConstantCallOperand {
   }
 
   Object execute(final Result record, final CommandContext context) {
+    if (subquery)
+      return scalarOf(operand.execute(record, context));
     if (call == null || context == null)
       return operand.execute(record, context);
     final Memo memo = memo(context);
@@ -106,6 +119,27 @@ final class ConstantCallOperand {
       context.setCachedValue(key, memo);
     }
     return memo;
+  }
+
+  /**
+   * The value a comparison reads from the rows of a sub-query operand: the record of a one-row answer that selects a record, the
+   * value of the one column of a one-row answer, as arithmetic reads it ({@link MathExpression#extractScalarFromResultSet(Object)}),
+   * or else the rows as they are. A sub-query of no row, of several rows or of several columns is still a list.
+   */
+  static Object scalarOf(final Object rows) {
+    if (rows instanceof List<?> list && list.size() == 1 && list.getFirst() instanceof Result row && row.isElement())
+      return row.toElement();
+    return MathExpression.extractScalarFromResultSet(rows);
+  }
+
+  /** A sub-query with no modifier, also inside parentheses of its own: {@code (SELECT ...)}, {@code ((SELECT ...))}. */
+  private static boolean isBareSubquery(Expression expression) {
+    while (expression != null && expression.mathExpression instanceof BaseExpression base && base.modifier == null) {
+      if (base instanceof SubqueryExpression)
+        return true;
+      expression = base.expression;
+    }
+    return false;
   }
 
   private static FunctionCall callOverConstants(final Expression expression) {

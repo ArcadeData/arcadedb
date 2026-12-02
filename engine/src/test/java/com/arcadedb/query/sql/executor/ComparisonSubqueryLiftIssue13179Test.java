@@ -103,9 +103,9 @@ class ComparisonSubqueryLiftIssue13179Test extends TestHelper {
   }
 
   @Test
-  void equalsAgainstTheWholeListRunsOnceAndStillMatchesNothing() {
-    // The value is the list of result rows, lifted or not: an integer never equals it
-    assertThat(years("SELECT FROM P WHERE year = (SELECT issue13179Counted(year) AS year FROM L)")).isEmpty();
+  void equalsAgainstTheWholeSubqueryRunsOnce() {
+    // One row of one column compares as its value, as arithmetic reads it (issue #14903)
+    assertThat(years("SELECT FROM P WHERE year = (SELECT issue13179Counted(year) AS year FROM L)")).containsExactly(5);
     assertThat(calls.get()).as("the subquery ran once, not once per row").isEqualTo(1);
   }
 
