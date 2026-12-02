@@ -30,6 +30,7 @@ import com.arcadedb.function.agg.CollectFunction;
 import com.arcadedb.function.agg.CypherAvgFunction;
 import com.arcadedb.function.agg.CypherMaxFunction;
 import com.arcadedb.function.agg.CypherMinFunction;
+import com.arcadedb.function.agg.CypherSumFunction;
 import com.arcadedb.function.agg.DistinctAggregationWrapper;
 import com.arcadedb.function.agg.PercentileContFunction;
 import com.arcadedb.function.agg.PercentileDiscFunction;
@@ -190,7 +191,7 @@ public class CypherFunctionFactory {
 
     // Aggregation functions
     mapping.put("count", "count");
-    mapping.put("sum", "sum");
+    // sum is handled as Cypher-specific: an INTEGER total past the long range is a long overflow, not a DECIMAL (issue #12993)
     // avg is handled as Cypher-specific (always returns Double, matching Neo4j)
     // min/max handled as Cypher-specific to support mixed-type comparison
     mapping.put("stdev", "stddev");
@@ -500,6 +501,17 @@ public class CypherFunctionFactory {
   }
 
   /**
+   * The openCypher {@code sum()}: an integral total past the {@code long} range is a {@code long overflow} (issue #12993), and a
+   * LIST or MAP operand is a type error, as for the other numeric aggregations (issue #13516), so it goes through the same bridge
+   * with the domain of {@link #NUMERIC_AGGREGATE_DOMAINS}.
+   */
+  private static StatelessFunction createCypherSum(final boolean distinct) {
+    final StatelessFunction sum = new CypherNumericAggregateBridge(new CypherSumFunction(), "sum",
+        NUMERIC_AGGREGATE_DOMAINS.get("sum"));
+    return distinct ? new DistinctAggregationWrapper(sum) : sum;
+  }
+
+  /**
    * Create executor for Cypher-specific functions.
    *
    * @param functionName the function name (lowercase)
@@ -601,6 +613,7 @@ public class CypherFunctionFactory {
       case "valuetype" -> new ValueTypeFunction();
       // Aggregation functions
       case "avg" -> distinct ? new DistinctAggregationWrapper(new CypherAvgFunction()) : new CypherAvgFunction();
+      case "sum" -> createCypherSum(distinct);
       case "collect", "collect_list" -> distinct ? new CollectDistinctFunction() : new CollectFunction();
       case "min" -> distinct ? new DistinctAggregationWrapper(new CypherMinFunction()) : new CypherMinFunction();
       case "max" -> distinct ? new DistinctAggregationWrapper(new CypherMaxFunction()) : new CypherMaxFunction();
@@ -655,13 +668,18 @@ public class CypherFunctionFactory {
       case "duration.inmonths" -> new DurationInMonthsFunction();
       case "duration.indays" -> new DurationInDaysFunction();
       case "duration.inseconds" -> new DurationInSecondsFunction();
-      // Temporal clock functions (aliases for no-arg constructors)
-      case "date.realtime", "date.statement", "date.transaction" -> new DateConstructorFunction();
-      case "localtime.realtime", "localtime.statement", "localtime.transaction" -> new LocalTimeConstructorFunction();
-      case "time.realtime", "time.statement", "time.transaction" -> new TimeConstructorFunction();
-      case "localdatetime.realtime", "localdatetime.statement", "localdatetime.transaction" ->
-          new LocalDateTimeConstructorFunction();
-      case "datetime.realtime", "datetime.statement", "datetime.transaction" -> new DateTimeConstructorFunction();
+      // Temporal clock functions (aliases for no-arg constructors). X.statement and X.transaction answer the statement's pinned
+      // instant; X.realtime reads the wall clock at each evaluation (issue #13853)
+      case "date.statement", "date.transaction" -> new DateConstructorFunction();
+      case "date.realtime" -> new DateConstructorFunction(true);
+      case "localtime.statement", "localtime.transaction" -> new LocalTimeConstructorFunction();
+      case "localtime.realtime" -> new LocalTimeConstructorFunction(true);
+      case "time.statement", "time.transaction" -> new TimeConstructorFunction();
+      case "time.realtime" -> new TimeConstructorFunction(true);
+      case "localdatetime.statement", "localdatetime.transaction" -> new LocalDateTimeConstructorFunction();
+      case "localdatetime.realtime" -> new LocalDateTimeConstructorFunction(true);
+      case "datetime.statement", "datetime.transaction" -> new DateTimeConstructorFunction();
+      case "datetime.realtime" -> new DateTimeConstructorFunction(true);
       default -> throw new CommandExecutionException("Cypher function not implemented: " + functionName);
     };
   }

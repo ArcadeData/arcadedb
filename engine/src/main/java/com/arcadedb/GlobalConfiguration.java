@@ -1040,8 +1040,9 @@ public enum GlobalConfiguration {
       """
       Comma-separated list of CIDR ranges that LOAD CSV remote http(s) fetches are NOT allowed to reach. Enforced against the \
       resolved IP address of the target host and re-checked on every redirect hop to prevent Server-Side Request Forgery (SSRF). \
-      Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), carrier-grade \
-      NAT, multicast and reserved ranges. Set to an empty string to disable IP filtering (not recommended).""",
+      Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), the cloud \
+      host endpoint 168.63.129.16, IPv6 site-local, carrier-grade NAT, multicast and reserved ranges. Set to an empty string \
+      to disable IP filtering (not recommended).""",
       String.class, IPAddressBlocklist.DEFAULT_RESERVED_RANGES),
 
   OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH("arcadedb.opencypher.loadCsv.maxRecordLength", SCOPE.DATABASE,
@@ -1146,6 +1147,14 @@ public enum GlobalConfiguration {
       Long.class, 30_000),
 
   // USER CODE
+  USER_CODE_MAX_NESTING("arcadedb.userCodeMaxNesting", SCOPE.DATABASE, """
+      Maximum number of user functions (SQL, OpenCypher, JavaScript) and triggers running inside one another on a thread: a function \
+      that calls itself, a trigger whose body writes a record of its own type, two triggers that write to each other's types. Past it the \
+      statement fails with a CommandSemanticException instead of overflowing the thread stack. Each level takes a large part of the \
+      stack (a JavaScript function the most), so raise it only together with the thread stack size (-Xss). 0 or a negative number \
+      means no limit.""",
+      Integer.class, 32),
+
   POLYGLOT_COMMAND_TIMEOUT("arcadedb.polyglotCommand.timeout", SCOPE.DATABASE, "Default timeout for polyglot commands (in ms)",
       Long.class, 10_000),
 
@@ -4997,8 +5006,9 @@ public enum GlobalConfiguration {
       if (iValue instanceof Class)
         return iValue;
       try {
-        return Class.forName(iValue.toString().trim());
-      } catch (final ClassNotFoundException e) {
+        // not initialized: naming a class in a setting must not run its static initializer
+        return Class.forName(iValue.toString().trim(), false, GlobalConfiguration.class.getClassLoader());
+      } catch (final ClassNotFoundException | LinkageError e) {
         throw new IllegalArgumentException(
             "Value '" + iValue + "' of setting '" + key + "' does not name a class that can be loaded", e);
       }
@@ -5052,8 +5062,8 @@ public enum GlobalConfiguration {
    * fractional one rather than truncating it.
    * <p>
    * Issue #6875: the {@code Integer.parseInt}/{@code Long.parseLong} this replaced threw on {@code "6.7"}, and
-   * both routes into here can carry a fraction - {@code FileUtils.getSizeAsNumber} reads a decimal mantissa as a
-   * {@code float} and keeps only the integral part of the result, and {@code ALTER DATABASE ... SETTING} hands
+   * both routes into here can carry a fraction - {@code FileUtils.getSizeAsNumber} scales a decimal mantissa
+   * exactly and keeps only the integral part of the product, and {@code ALTER DATABASE ... SETTING} hands
    * over whatever an arbitrary SQL expression evaluated to, so an unquoted {@code 6.7} arrives already boxed as a
    * {@code Double}.
    * <p>

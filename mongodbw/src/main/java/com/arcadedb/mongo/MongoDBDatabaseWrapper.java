@@ -127,6 +127,17 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
   private static final Set<String>  MONGO_UPDATE_OPERATORS          = Set.of("$currentDate", "$min", "$max", "$mul", "$rename",
       "$setOnInsert", "$addToSet", "$pop", "$pull", "$push", "$pullAll", "$bit");
   /**
+   * The stages the bundled library offers and this database cannot run soundly, refused as not implemented:
+   * <ul>
+   *   <li>{@code $out} and {@code $merge} write a collection through {@code createCollectionOrThrowIfExists} and
+   *   {@code moveCollection}, which this wrapper does not implement;</li>
+   *   <li>{@code $graphLookup} walks the field it follows from the document and not the {@code startWith} the pipeline gives, and
+   *   remembers no document it has visited: a document that names itself, or any cycle, recurses until the stack of the server runs
+   *   out, and a document reached by two paths is answered twice.</li>
+   * </ul>
+   */
+  private static final Set<String>  UNSUPPORTED_STAGES                = Set.of("$out", "$merge", "$graphLookup");
+  /**
    * The codes of a refusal mongod reports as an entry of {@code writeErrors} of an {@code insert} or {@code update}, going on with the
    * other statements (issue #11444): the statement's own documents or values are refused (BadValue, FailedToParse, TypeMismatch,
    * PathNotViable, ImmutableField, DocumentValidationFailure, NotImplemented, DuplicateKey, a malformed {@code $and}/{@code $or},
@@ -493,10 +504,16 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
 
   private Document aggregateCollection(final Document document, final Oplog oplog, final long quota) throws MongoServerException {
     final String collectionName = document.get("aggregate").toString();
-    // like MongoDB, a pipeline over a collection that does not exist is answered with no documents (countDocuments is one). A
-    // pipeline that writes ($out, $merge) is not read-only: it keeps failing on the missing collection, as it always did
+    // a stage this database cannot run is refused before the collection or any document is looked at, so the answer is the same whether
+    // the collection exists or not, and a stage nested in a $facet or in the pipeline of a $lookup is refused as one at the top is
+    final String unsupported = unsupportedStage(document.get("pipeline"));
+    if (unsupported != null)
+      throw new MongoServerError(NOT_IMPLEMENTED, "NotImplemented", "The " + unsupported + " stage is not supported by ArcadeDB");
+
+    // like MongoDB, a pipeline over a collection that does not exist is answered with no documents (countDocuments is one). A change
+    // stream is not a read of what is there: it keeps failing on the missing collection, as it always did
     if (!database.getSchema().existsType(collectionName)) {
-      if (writesTo(document.get("pipeline")) || startsWithChangeStream(document.get("pipeline")))
+      if (startsWithChangeStream(document.get("pipeline")))
         throw new MongoServerError(26, "NamespaceNotFound", "ns does not exist: " + getFullCollectionNamespace(collectionName));
       // accepted deviation: a stage that needs no input collection ($documents, $collStats) answers empty here
       // the pipeline is still validated: a malformed stage is an error whether or not the collection exists
@@ -520,7 +537,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Aggregation aggregation = Aggregation.fromPipeline(pipeline, plugin, this, collection, oplog);
     aggregation.validate(document);
 
-    // THE PIPELINE RUNS OVER EVERY DOCUMENT, A STAGE THAT WRITES ($out, $merge) INCLUDED: THE QUOTA CAPS THE DOCUMENTS IT ANSWERS
+    // THE PIPELINE RUNS OVER EVERY DOCUMENT: THE QUOTA CAPS THE DOCUMENTS IT ANSWERS
     return firstBatchCursorResponse(collectionName, "firstBatch", computeResult(aggregation, pipeline, collection, oplog, quota), 0);
   }
 
@@ -533,8 +550,8 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * <p>
    * The collection is read as the stages consume it, so a pipeline that keeps little (a count, a group, a limit) never holds the
    * collection. What is held is counted against the heap limits, as the buffers of the SQL operations are: the documents a
-   * {@code $sort} takes in, which it all holds, and the documents of the answer. The pipeline runs over every document, a stage that
-   * writes ({@code $out}, {@code $merge}) included: only the answer is cut at the quota.
+   * {@code $sort} takes in, which it all holds, and the documents of the answer. The pipeline runs over every document: only the
+   * answer is cut at the quota.
    */
   private List<Document> computeResult(final Aggregation aggregation, final List<Document> pipeline, final MongoCollection<?> collection,
       final Oplog oplog, final long quota) {
@@ -619,12 +636,39 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         && first.containsKey("$changeStream");
   }
 
-  private static boolean writesTo(final Object pipeline) {
-    if (pipeline instanceof List<?> stages)
-      for (final Object stage : stages)
-        if (stage instanceof Document document && (document.containsKey("$out") || document.containsKey("$merge")))
-          return true;
-    return false;
+  /**
+   * The first stage of {@code pipeline} that is in {@link #UNSUPPORTED_STAGES}, looked for in the sub-pipelines of the stages that hold
+   * one ({@code $facet}, {@code $lookup}, {@code $unionWith}) as well; {@code null} when there is none. A pipeline that is not a list of
+   * documents is none either: it is refused for what it is when it is parsed.
+   */
+  private static String unsupportedStage(final Object pipeline) {
+    if (!(pipeline instanceof List<?> stages))
+      return null;
+
+    for (final Object stage : stages) {
+      if (!(stage instanceof Document document))
+        continue;
+      for (final Map.Entry<String, Object> entry : document.entrySet()) {
+        final String name = entry.getKey();
+        if (UNSUPPORTED_STAGES.contains(name))
+          return name;
+
+        String nested = null;
+        if (entry.getValue() instanceof Document options) {
+          if ("$facet".equals(name)) {
+            for (final Object branch : options.values()) {
+              nested = unsupportedStage(branch);
+              if (nested != null)
+                break;
+            }
+          } else if ("$lookup".equals(name) || "$unionWith".equals(name))
+            nested = unsupportedStage(options.get("pipeline"));
+        }
+        if (nested != null)
+          return nested;
+      }
+    }
+    return null;
   }
 
   private Document firstBatchCursorResponse(final String ns, final String key, final List<Document> documents,
@@ -654,9 +698,22 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return null;
   }
 
+  /**
+   * The collection a stage of a pipeline names ({@code $lookup}, {@code $graphLookup}): the library resolves its {@code from} through
+   * this method, and answering {@code null} would make every join an empty one. The documents are read through the collection like
+   * those of a {@code find}, so the engine refuses them to a user who may not read the collection.
+   *
+   * @return the collection, or {@code null} when there is none and {@code throwExceptionIfNotFound} is not set
+   */
   @Override
   public MongoCollection<?> resolveCollection(final String collectionName, final boolean throwExceptionIfNotFound) {
-    return null;
+    final MongoCollection<Long> collection = getCollection(collectionName);
+    if (collection == null) {
+      if (throwExceptionIfNotFound)
+        throw new MongoServerError(26, "NamespaceNotFound", "ns does not exist: " + getFullCollectionNamespace(collectionName));
+      return null;
+    }
+    return collection;
   }
 
   @Override
