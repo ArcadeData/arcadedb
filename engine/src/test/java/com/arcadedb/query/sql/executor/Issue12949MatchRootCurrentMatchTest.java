@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -140,24 +141,45 @@ class Issue12949MatchRootCurrentMatchTest {
     }
 
     @Test
+    void currentMatchComparedWithAParameterOnACachedPlan() {
+      // THE SAME STATEMENT TEXT, SO THE SECOND RUN IS SERVED FROM THE CACHED PLAN: THE STEP MUST READ THE PARAMETER OF ITS OWN RUN
+      final String match = "MATCH {type:V, as:a, where:($currentMatch.c = :c)} RETURN a.id AS a";
+      for (int run = 0; run < 3; run++) {
+        assertThat(rowsWith(match, 2)).containsExactly("1");
+        assertThat(rowsWith(match, 1)).containsExactly("0");
+        assertThat(rowsWith(match, 7)).isEmpty();
+      }
+    }
+
+    @Test
     void currentMatchIsRestoredAfterTheRootIsFetched() {
       // THE VARIABLE IS UNBOUND OUTSIDE OF A NODE: THE RETURN DOES NOT SEE THE LAST CANDIDATE OF THE ROOT
       assertThat(rows("MATCH {type:V, as:a, where:($currentMatch.c = 2)} RETURN a.id AS a, $currentMatch AS cm")).containsExactly("1,null");
     }
 
     List<String> rows(final String match) {
-      final List<String> out = new ArrayList<>();
       try (final ResultSet rs = database.query("sql", match)) {
-        while (rs.hasNext()) {
-          final Result row = rs.next();
-          final StringBuilder sb = new StringBuilder();
-          for (final String name : row.getPropertyNames()) {
-            if (!sb.isEmpty())
-              sb.append(',');
-            sb.append((Object) row.getProperty(name));
-          }
-          out.add(sb.toString());
+        return rows(rs);
+      }
+    }
+
+    List<String> rowsWith(final String match, final Object c) {
+      try (final ResultSet rs = database.query("sql", match, Map.of("c", c))) {
+        return rows(rs);
+      }
+    }
+
+    private List<String> rows(final ResultSet rs) {
+      final List<String> out = new ArrayList<>();
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        final StringBuilder sb = new StringBuilder();
+        for (final String name : row.getPropertyNames()) {
+          if (!sb.isEmpty())
+            sb.append(',');
+          sb.append((Object) row.getProperty(name));
         }
+        out.add(sb.toString());
       }
       return out;
     }

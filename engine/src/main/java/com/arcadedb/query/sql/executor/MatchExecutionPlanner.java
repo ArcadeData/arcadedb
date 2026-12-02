@@ -1287,7 +1287,7 @@ public class MatchExecutionPlanner {
     else if (expression instanceof AndBlock and)
       for (final BooleanExpression sub : and.getSubBlocks())
         collectConjuncts(sub, conjuncts);
-    else if (expression instanceof NotBlock not && !not.isNegate())
+    else if (expression instanceof NotBlock not && !not.isNegate() && not.getSub() != null)
       collectConjuncts(not.getSub(), conjuncts);
     else if (expression instanceof ParenthesisBlock parenthesis)
       collectConjuncts(parenthesis.getSubElement(), conjuncts);
