@@ -25,6 +25,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
 import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -33,7 +34,7 @@ import java.util.Map;
 public class ContainsValueCondition extends BooleanExpression {
   public Expression            left;
   protected ContainsValueOperator operator;
-  protected OrBlock               condition;
+  public BooleanExpression     condition;
   public Expression            expression;
 
   public ContainsValueCondition() {
@@ -45,7 +46,7 @@ public class ContainsValueCondition extends BooleanExpression {
     if (leftValue instanceof Map map) {
       if (condition != null) {
         for (final Object o : map.values()) {
-          if (isTrue(condition.evaluate(o, context))) {
+          if (matches(o, context)) {
             return true;
           }
         }
@@ -65,7 +66,7 @@ public class ContainsValueCondition extends BooleanExpression {
     if (leftValue instanceof Map map) {
       if (condition != null) {
         for (final Object o : map.values()) {
-          if (isTrue(condition.evaluate(o, context))) {
+          if (matches(o, context)) {
             return true;
           }
         }
@@ -77,6 +78,20 @@ public class ContainsValueCondition extends BooleanExpression {
 
     }
     return false;
+  }
+
+  /**
+   * Evaluates the condition on one map value the way {@code CONTAINS (condition)} reads a list item: a record or a map is the
+   * current record, any other value is {@code @this}.
+   */
+  private boolean matches(final Object value, final CommandContext context) {
+    if (value instanceof Identifiable identifiable)
+      return isTrue(condition.evaluate(identifiable, context));
+    if (value instanceof Result result)
+      return isTrue(condition.evaluate(result, context));
+    if (value instanceof Map map)
+      return isTrue(condition.evaluate(new ResultInternal((Map<String, Object>) map), context));
+    return isTrue(condition.evaluate(new ResultInternal(value), context));
   }
 
   /**

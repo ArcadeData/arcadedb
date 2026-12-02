@@ -2938,7 +2938,11 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       final ContainsValueCondition condition = new ContainsValueCondition();
       condition.left = left;
 
-      condition.expression = right;
+      // A parenthesized where clause, (@this = 'x') or (name = 'x'), is the condition every map value is checked against
+      if (right.whereCondition != null)
+        condition.condition = right.whereCondition.baseExpression;
+      else
+        condition.expression = right;
 
       return condition;
     } catch (final Exception e) {
