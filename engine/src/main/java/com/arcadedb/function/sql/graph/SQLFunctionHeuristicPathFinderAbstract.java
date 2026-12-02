@@ -25,6 +25,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.SQLFunction;
+import com.arcadedb.function.sql.SQLLibraryFunctionWrites;
 import com.arcadedb.function.sql.math.SQLFunctionMathAbstract;
 
 import java.util.Arrays;
@@ -113,6 +114,12 @@ public abstract class SQLFunctionHeuristicPathFinderAbstract extends SQLFunction
     if (trimmed.isEmpty())
       throw new CommandSQLParsingException(
           "Option '" + PARAM_CUSTOM_HEURISTIC_FORMULA + "' for function '" + getName() + "' must name a function");
+
+    // The function is named by a text of the query, which the classification of the query does not read as a call: the estimate of
+    // a search is a value, so a function that writes cannot be one
+    if (!SQLLibraryFunctionWrites.of(ctx.getDatabase(), new String[] { trimmed }).isEmpty())
+      throw new CommandSQLParsingException(
+          "Option '" + PARAM_CUSTOM_HEURISTIC_FORMULA + "' for function '" + getName() + "' cannot name a function that writes");
 
     try {
       customHeuristicFunction = ((SQLQueryEngine) ctx.getDatabase().getQueryEngine("sql")).getFunction(trimmed);
