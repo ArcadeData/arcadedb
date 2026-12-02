@@ -3127,7 +3127,7 @@ public class GraphEngine {
    * The far vertex is read again through the database rather than taken from the caller's handle: a handle loaded before
    * another transaction appended to its list would hide the newest edges, and a MERGE deciding on that would create a
    * second one (issues #6461, #7174). A far vertex that cannot be read leaves the walk on {@code source}, and so does a
-   * list of either end whose head, or the head of one of whose stripes, is present but cannot be loaded (a concurrent
+   * list of either end whose head, or the head of a stripe the probe reads, is present but cannot be loaded (a concurrent
    * commit not yet fully published, see {@link #getEdgeHeadChunkForWrite}): read as empty or as short, it would win the
    * race and hide the edges the unreadable part holds.
    * <p>
