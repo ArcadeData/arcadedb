@@ -154,7 +154,8 @@ final class AggregationValidator {
           checkNonConstantInAggregation(arg);
         for (final Expression arg : func.getArguments()) {
           checkNestedAggregation(arg, true);
-          // whatever position the walk does not descend into: {a: count(x)}.a, x IN [count(x)], ... (issue #13019)
+          // whatever position the walk does not descend into: {a: count(x)}.a, x IN [count(x)], ... (issue #13019). It runs after
+          // the walk of the argument, so a shape the walk knows is refused with its own, more precise, message first
           if (arg != null && arg.containsAggregation())
             throw new CommandParsingException("NestedAggregation: Nested aggregation functions are not allowed");
         }

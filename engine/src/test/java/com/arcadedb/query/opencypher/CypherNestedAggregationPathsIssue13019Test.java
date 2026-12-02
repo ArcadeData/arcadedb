@@ -43,6 +43,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * of a list comprehension, of all/any/none/single) and for an aggregate under IN, IS NULL and the other boolean operators.
  * The shapes that are legal stay legal: an aggregate in the initial value or in the list of a reduce is evaluated once per group,
  * a map literal or a map projection holding an aggregate is a projection, and two aggregates next to each other are not nested.
+ *
+ * @author lvca (l.garulli@arcadedata.com)
  */
 class CypherNestedAggregationPathsIssue13019Test extends TestHelper {
   private static final String NESTED      = "NestedAggregation: Nested aggregation functions are not allowed";
@@ -115,6 +117,19 @@ class CypherNestedAggregationPathsIssue13019Test extends TestHelper {
     assertRefused("MATCH (n:P) RETURN {a: [x IN [1, 2] | count(n.x)]}.a AS l", IN_LIST_OPS);
     assertRefused("MATCH (n:P) RETURN [reduce(acc = 0, x IN [1] | acc + count(n.x))][0] AS l", IN_REDUCE);
     assertRefused("MATCH (n:P) RETURN 1 IN [x IN [1, 2] | count(n.x)] AS b", IN_LIST_OPS);
+  }
+
+  @Test
+  void aPerElementScopeIsRefusedInAWithAndNextToAGroupingKey() {
+    // the per-element scopes are refused in a projection of its own, not only inside another aggregate, in a WITH as in a RETURN
+    assertRefused("MATCH (n:P) WITH [y IN [1, 2, 3, 4] WHERE y <= count(n) | y * 10] AS r RETURN r", IN_LIST_OPS);
+    assertRefused("MATCH (n:P) WITH any(y IN [3] WHERE y = count(*)) AS r RETURN r", IN_LIST_PREDICATES);
+    assertRefused("MATCH (n:P) RETURN n.x % 2 AS k, [y IN [1, 2, 3, 4] WHERE y <= count(*)] AS r", IN_LIST_OPS);
+    assertRefused("MATCH (n:P) RETURN single(y IN [3] WHERE y = count(*)) AS r", IN_LIST_PREDICATES);
+    assertRefused("MATCH (n:P) RETURN all(y IN [1, 2] WHERE y < sum(n.x)) AS r", IN_LIST_PREDICATES);
+
+    // a comprehension over the list an aggregation produced, in the next clause, is evaluated once per group: legal
+    assertThat(values("MATCH (n:P) WITH collect(n.x) AS xs RETURN size([y IN xs WHERE y > 1]) AS r", "r")).containsExactly(2L);
   }
 
   @Test
