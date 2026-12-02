@@ -18,8 +18,10 @@
  */
 package com.arcadedb.server.grpc;
 
+import com.arcadedb.server.FakeArcadeDBServer;
 import com.arcadedb.server.FakeServerSecurity;
 import com.arcadedb.server.TestServerHelper;
+import com.arcadedb.server.http.ClusterAuthSessionResolver;
 import com.arcadedb.server.http.HttpAuthSession;
 import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.security.ServerSecurity;
@@ -43,6 +45,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -60,6 +63,7 @@ class GrpcAuthInterceptorTest {
 
   private FakeServerSecurity mockSecurity;
   private HttpAuthSessionManager sessionManager;
+  private ClusterAuthSessionResolver sessionResolver;
   private GrpcAuthInterceptor interceptor;
   private ServerCall<Object, Object> mockCall;
   private ServerCallHandler<Object, Object> mockHandler;
@@ -77,6 +81,8 @@ class GrpcAuthInterceptorTest {
     mockSecurity = FakeServerSecurity.create();
     // A real session manager: sessions are minted for real users and looked up by the token it issued
     sessionManager = new HttpAuthSessionManager(60_000L);
+    // The resolver of a server that is not part of a cluster
+    sessionResolver = new ClusterAuthSessionResolver(FakeArcadeDBServer.create(), sessionManager);
     interceptor = new GrpcAuthInterceptor(mockSecurity);
     mockCall = mock(ServerCall.class);
     mockHandler = mock(ServerCallHandler.class);
@@ -120,7 +126,7 @@ class GrpcAuthInterceptorTest {
   @Test
   void constructorAcceptsSessionManager() {
     // Create interceptor with both security and session manager
-    GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager);
+    GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager, sessionResolver);
 
     assertThat(interceptorWithSession).isNotNull();
   }
@@ -128,7 +134,7 @@ class GrpcAuthInterceptorTest {
   @Test
   void constructorAcceptsNullSessionManager() {
     // Create interceptor with security but null session manager
-    GrpcAuthInterceptor interceptorWithNullSession = new GrpcAuthInterceptor(mockSecurity, null);
+    GrpcAuthInterceptor interceptorWithNullSession = new GrpcAuthInterceptor(mockSecurity, null, null);
 
     assertThat(interceptorWithNullSession).isNotNull();
   }
@@ -144,7 +150,7 @@ class GrpcAuthInterceptorTest {
     // session alone is not enough to be accepted: the principal has to still exist (see #6808).
     mockSecurity.on("getUser", args -> "testuser".equals(args[0]) ? mockUser : null);
 
-    GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager);
+    GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager, sessionResolver);
 
     Metadata headers = new Metadata();
     Metadata.Key<String> authKey = Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
@@ -173,7 +179,7 @@ class GrpcAuthInterceptorTest {
     mockSecurity.returns("getUsers", Collections.singleton("testuser"));
     // A real security holding no "droppeduser": the live lookup answers null on its own.
 
-    final GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager);
+    final GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager, sessionResolver);
 
     final Metadata headers = new Metadata();
     headers.put(Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER), "Bearer " + orphanToken);
@@ -195,7 +201,7 @@ class GrpcAuthInterceptorTest {
     // getUsers() returns Set<String> - need at least one user for security to be enabled
     mockSecurity.returns("getUsers", Collections.singleton("testuser"));
 
-    GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager);
+    GrpcAuthInterceptor interceptorWithSession = new GrpcAuthInterceptor(mockSecurity, sessionManager, sessionResolver);
 
     Metadata headers = new Metadata();
     Metadata.Key<String> authKey = Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
@@ -216,7 +222,7 @@ class GrpcAuthInterceptorTest {
     // getUsers() returns Set<String> - need at least one user for security to be enabled
     mockSecurity.returns("getUsers", Collections.singleton("testuser"));
 
-    GrpcAuthInterceptor interceptorWithoutSession = new GrpcAuthInterceptor(mockSecurity, null);
+    GrpcAuthInterceptor interceptorWithoutSession = new GrpcAuthInterceptor(mockSecurity, null, null);
 
     Metadata headers = new Metadata();
     Metadata.Key<String> authKey = Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
@@ -297,6 +303,20 @@ class GrpcAuthInterceptorTest {
       return headers;
     }
 
+    /** The call carries the object its credential was verified as, which a long lived stream compares with later. */
+    @Test
+    void theCallCarriesTheUserItsCredentialWasVerifiedAs() {
+      final AtomicReference<ServerSecurityUser> carried = new AtomicReference<>();
+      when(handler.startCall(any(), any())).thenAnswer(invocation -> {
+        carried.set(GrpcAuthInterceptor.AUTHENTICATED_USER_KEY.get());
+        return null;
+      });
+
+      interceptor.interceptCall(call, basicAuthHeaders(null), handler);
+
+      assertThat(carried.get()).isSameAs(scopedUser);
+    }
+
     /**
      * The mock authenticates only at server level, exactly like a principal granted {@code graph7320}
      * and nothing else: any grant check against another name throws. Before the fix the interceptor
@@ -373,6 +393,21 @@ class GrpcAuthInterceptorTest {
       assertThat(status.getValue().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
       assertThat(status.getValue().getDescription()).contains("User/Password not valid");
     }
+
+    /** A credential that security answers with no user is refused: there is nobody the call could run as. */
+    @Test
+    void aCredentialAnsweredWithNoUserIsRefused() {
+      security.returns("authenticate", null);
+
+      interceptor.interceptCall(call, basicAuthHeaders(null), handler);
+
+      final ArgumentCaptor<Status> status = ArgumentCaptor.forClass(Status.class);
+      verify(call).close(status.capture(), any());
+      verify(handler, never()).startCall(any(), any());
+
+      assertThat(status.getValue().getCode()).isEqualTo(Status.Code.UNAUTHENTICATED);
+      assertThat(status.getValue().getDescription()).isEqualTo("Invalid credentials");
+    }
   }
 
   // Regression: #10142
@@ -420,7 +455,7 @@ class GrpcAuthInterceptorTest {
       security = FakeServerSecurity.create();
       security.returns("getUsers", Collections.singleton("root"));
       registry = new SimpleMeterRegistry();
-      interceptor = new GrpcAuthInterceptor(security, null, registry);
+      interceptor = new GrpcAuthInterceptor(security, null, null, registry);
 
       call = mock(ServerCall.class);
       handler = mock(ServerCallHandler.class);

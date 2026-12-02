@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.engine.BasePage;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
@@ -189,7 +190,12 @@ public class LSMTreeIndexCursor implements IndexCursor {
               currentPageBuffer, serializedFromKeys, ascendingOrder ? 2 : 3);
 
           if (!lookupResult.outside) {
-            pageCursors[cursorIdx] = index.newPageIterator(pageId, lookupResult.keyIndex, ascendingOrder);
+            final Runnable afterSeek = index.getAfterRangeSeekForTest();
+            if (afterSeek != null)
+              afterSeek.run();
+            // the walk starts where the seek landed, so it reads the same image of the page: a fresh read can hold an entry a
+            // commit added since, and the position would then point at another key (issue #13925)
+            pageCursors[cursorIdx] = index.newPageIterator(currentPage, lookupResult.keyIndex, ascendingOrder);
             cursorKeys[cursorIdx] = pageCursors[cursorIdx].getKeys();
 
             // #5932: cursorKeys[] comes from a full page-entry deserialization (PageIterator.getKeys()), so it is
@@ -217,7 +223,7 @@ public class LSMTreeIndexCursor implements IndexCursor {
         } else {
           final BasePage currentPage = database.getTransaction()
               .getPageForAbsoluteReads(new PageId(database, index.getFileId(), pageId), index.getPageSize());
-          pageCursors[cursorIdx] = index.newPageIterator(pageId, index.getCount(currentPage), false);
+          pageCursors[cursorIdx] = index.newPageIterator(currentPage, index.getCount(currentPage), false);
         }
 
         if (pageCursors[cursorIdx].hasNext()) {
@@ -437,6 +443,19 @@ public class LSMTreeIndexCursor implements IndexCursor {
    * count-based heuristic here misfires on delete-heavy workloads and fails healthy queries.
    */
   private void fetchNext() {
+    try {
+      mergeToNextValue();
+    } catch (final IllegalArgumentException | ConcurrentModificationException e) {
+      // The pages are loaded lazily, so a scan can outlive the files it was created on: on an HA replica a replicated
+      // compaction retires them as soon as the generation that no longer reads them is published (issue #12358). A page of a
+      // file met in the middle of its drop is a ConcurrentModificationException rather than an IllegalArgumentException
+      // (issues #12139, #13728)
+      final LSMTreeIndex mainIndex = index.getMainIndex();
+      throw LSMTreeIndex.replacedOrSelf(index, mainIndex != null ? mainIndex.getName() : index.getName(), e);
+    }
+  }
+
+  private void mergeToNextValue() {
     while (true) {
       if (currentValues != null && currentValueIndex < currentValues.length) {
         final RID value = currentValues[currentValueIndex++];

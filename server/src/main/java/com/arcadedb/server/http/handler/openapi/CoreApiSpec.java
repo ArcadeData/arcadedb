@@ -621,7 +621,7 @@ public class CoreApiSpec implements OpenApiContributor {
     post.addParametersItem(SpecBuilders.headerParam(SESSION_HEADER, BATCH_SESSION_REQUEST_DESCRIPTION, false));
     post.addParametersItem(SpecBuilders.queryTagHeaderParam());
     post.addParametersItem(SpecBuilders.queryParam("batchSize",
-        "Records buffered per GraphBatch flush. Default 100000.", false, "integer"));
+        "Records buffered per GraphBatch flush. Default 100000, at most 5000000.", false, "integer"));
     post.addParametersItem(SpecBuilders.queryParam("lightEdges",
         "Create edges without their own record. Default false.", false, "boolean"));
     post.addParametersItem(SpecBuilders.queryParam("wal",
@@ -651,7 +651,7 @@ public class CoreApiSpec implements OpenApiContributor {
     post.addParametersItem(SpecBuilders.queryParam("vertexBatchSize",
         """
             Vertices accumulated before they are created and committed in one transaction. On a \
-            replicated database that transaction becomes one Raft entry. Default 10000.""",
+            replicated database that transaction becomes one Raft entry. Default 10000, at most 1000000.""",
         false, "integer"));
     post.addParametersItem(SpecBuilders.queryParam("expectedVertexCount",
         """

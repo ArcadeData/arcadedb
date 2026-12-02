@@ -112,11 +112,11 @@ public class GremlinServerPlugin implements ServerPlugin {
     // Use ArcadeDB's custom GraphManager for dynamic database registration
     settings.graphManager = ArcadeGraphManager.class.getName();
 
-    // Disable Gremlin sessions: SessionOpProcessor runs on a per-session executor that the principal
-    // binding does not cover, so the engine's per-database/per-type ACLs cannot be enforced for it
-    // (GHSA-c287-v325-j5jx). ArcadeDB does not use sessions and the processor is deprecated in TinkerPop.
+    // A session processor named in the settings is dropped. The one TinkerPop loads by itself stays in its processor table,
+    // and install() makes it serve the server administrator only (SessionRestrictingOpProcessor)
     if (settings.processors != null)
       settings.processors.removeIf(p -> p.className != null && p.className.toLowerCase(Locale.ENGLISH).contains("session"));
+    SessionRestrictingOpProcessor.install();
 
     // OVERWRITE AUTHENTICATION USING THE SERVER SECURITY
     settings.authentication = new Settings.AuthenticationSettings();
@@ -154,6 +154,9 @@ public class GremlinServerPlugin implements ServerPlugin {
     // GUARANTEE THAT ARCADEDB TYPES (VERTICES, EDGES AND RAW RIDs) CAN BE SERIALIZED REGARDLESS OF THE (POSSIBLY
     // ABSENT OR CUSTOM) gremlin-server.yaml, BY ENSURING ArcadeIoRegistry IS REGISTERED ON EVERY SERIALIZER (#5309).
     ensureArcadeIoRegistry(settings);
+
+    // THE VARIABLES OF A gremlin-lang SCRIPT RESOLVE TO THE VALUES OF THE REQUEST: THE GRAPHS AND TRAVERSAL SOURCES REGISTERED UNDER A DATABASE NAME ARE NOT VALUES
+    GremlinLangVariableResolverPlugin.registerIn(settings);
 
     // Supply the Gremlin execution pool ourselves so we can bind the authenticated principal into the
     // engine on the worker thread that actually runs each traversal (both bytecode and script paths use

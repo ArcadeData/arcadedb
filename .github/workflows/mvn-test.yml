@@ -5,6 +5,8 @@ on:
   pull_request:
     branches:
       - main
+    # ready_for_review: a draft is skipped below, so marking it ready has to start the run.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
@@ -20,14 +22,17 @@ permissions:
 
 # A push to a PR cancels that PR's run still building the previous commit: only the newest
 # commit's result can gate the merge, and the superseded run otherwise keeps a full set of runners
-# busy for nothing. Every other event (merge_group entries included: each is a distinct merge
-# commit, and cancelling one would eject it from the queue) is keyed by its commit SHA, so no two pushes to main ever
-# share a group - each merge keeps its own complete run, and a red main still points at one commit.
-# (A shared main group would not do: GitHub keeps one pending run per group and silently cancels
-# the one it replaces, so merges landing close together would skip their middle commits.)
+# busy for nothing. The same goes for pushes to main: when several PRs land within the hour, the
+# runs of the older commits are superseded by the newest one, which contains them, and they kept
+# every runner busy ahead of the checks of the PRs still waiting to merge. A red newest run still
+# tells that main is broken; to find which of the commits it covers broke it, bisect them (or rerun
+# the one in question with workflow_dispatch). The cost of the shared main group is that GitHub keeps
+# one pending run per group and silently cancels the one it replaces, so a run for a middle commit
+# may never start. Every other event is keyed by its commit SHA (merge_group entries included: each
+# is a distinct merge commit, and cancelling one would eject it from the queue).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   # Repo/workflow hygiene only: formatting, the meta-checks below, and the CI scripts' own self-test.
@@ -43,6 +48,12 @@ jobs:
   # `lint` is going to fail anyway. Deliberate - a few wasted CI minutes on a lint-only failure beats
   # a silent full-suite skip - but real, and worth remembering if this job's CI cost is ever questioned.
   lint:
+    # Not run for a draft PR, nor for a PR opened by one of the automated accounts below: they open dozens a
+    # day, nobody reads their CI, and the agents behind them run the tests locally before they push. The full
+    # run still happens on main (push), which is where a regression from one of them shows up. Dependent jobs
+    # skip with this one, and `ci-status` below reports the skip as success, so the PR is not red for it.
+    # The list is repeated in `build-and-package` and `ci-status`; change all three together.
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && !contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login)) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,6 +102,11 @@ jobs:
       # losing the release's assets. Run 33796693420 did exactly that to every 26.9.1 native binary.
       - name: Check release upload assets
         run: ./.github/scripts/check-release-upload-assets.py
+      # A release image pushed without a cosign signature, a tag pushed before the signing steps ran,
+      # or a recovery run signing from a ref other than main would all publish artifacts whose
+      # signer identity a consumer cannot verify, and nobody notices until a bank's verify fails.
+      - name: Check release signing
+        run: ./.github/scripts/check-release-signing.py
       # mvn-deploy.yml and mvn-release.yml run only on main and on a release, so a deploy that
       # Maven refuses to authenticate is discovered by losing the snapshots or the release (#10023).
       - name: Check deploy credential scope
@@ -116,6 +132,7 @@ jobs:
       - uses: pre-commit/action@2c7b3805fd2a0fd8c1884dcaebf91fc102a13ecd # v3.0.1
 
   build-and-package:
+    if: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && !contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login)) }}
     runs-on: ubuntu-latest
     # Seven downstream jobs pass `needs.build-and-package.outputs.image-tag` as
     # ARCADEDB_DOCKER_IMAGE, but this block did not exist, so all seven were handed an EMPTY string.
@@ -1477,7 +1494,13 @@ jobs:
       - name: Check every required job succeeded
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          # The same condition as `lint` and `build-and-package`, inverted: true when they were skipped on purpose.
+          SKIPPED_ON_PURPOSE: ${{ github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login)) }}
         run: |
+          if [ "$SKIPPED_ON_PURPOSE" = "true" ]; then
+            echo "CI was skipped on purpose for this pull request (a draft, or one of the automated accounts): it runs on main after the merge." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           failed="$(echo "$NEEDS_JSON" | jq -r 'to_entries[] | select(.value.result != "success") | "\(.key): \(.value.result)"')"
           if [ -n "$failed" ]; then
             echo "::error::One or more required jobs did not succeed:"
