@@ -176,7 +176,8 @@ class SparseScanCommandBoundTest extends TestHelper {
       throw new QueryTerminatedException("the statement was terminated");
     });
 
-    assertThatThrownBy(() -> SparseVectorScoringPool.runAll(tasks, false, WorkGuard.forCommandDeadline(null)))
+    assertThatThrownBy(() -> SparseVectorScoringPool.runAll((DatabaseInternal) database, tasks, false,
+        WorkGuard.forCommandDeadline(null)))
         .isInstanceOf(QueryTerminatedException.class)
         .satisfies(e -> assertThat(e.getSuppressed()).anyMatch(s -> s instanceof IndexException));
   }
@@ -197,7 +198,7 @@ class SparseScanCommandBoundTest extends TestHelper {
 
     try {
       final StallAwareStopwatch watch = StallAwareStopwatch.start();
-      assertThatThrownBy(() -> SparseVectorScoringPool.runAll(tasks, false,
+      assertThatThrownBy(() -> SparseVectorScoringPool.runAll((DatabaseInternal) database, tasks, false,
           WorkGuard.forDeadline("the wait", System.currentTimeMillis() + 300))).isInstanceOf(TimeoutException.class);
       watch.assertGaveUpWithin(30_000, "a wait honouring the deadline of the command against one that waits for the held tasks");
       assertThat(finished.get()).as("the wait ended while the tasks were still held").isZero();
@@ -225,8 +226,8 @@ class SparseScanCommandBoundTest extends TestHelper {
       }
 
       try {
-        assertThatThrownBy(() -> SparseVectorScoringPool.runAll(tasks, false, WorkGuard.forCommandDeadline(null)))
-            .isInstanceOf(QueryTerminatedException.class);
+        assertThatThrownBy(() -> SparseVectorScoringPool.runAll((DatabaseInternal) database, tasks, false,
+            WorkGuard.forCommandDeadline(null))).isInstanceOf(QueryTerminatedException.class);
         assertThat(finished.get()).as("the wait ended while the tasks were still held").isZero();
       } finally {
         release.countDown();
@@ -297,7 +298,8 @@ class SparseScanCommandBoundTest extends TestHelper {
       final List<Callable<List<RidScore>>> searches = new ArrayList<>();
       for (final LSMSparseVectorIndex bucket : buckets)
         searches.add(() -> bucket.topKWeighted(indices, values, K, null, null, guard.withoutInterrupt()));
-      assertThatThrownBy(() -> SparseVectorScoringPool.runAll(searches, false)).isInstanceOf(QueryTerminatedException.class);
+      assertThatThrownBy(() -> SparseVectorScoringPool.runAll((DatabaseInternal) database, searches, false))
+          .isInstanceOf(QueryTerminatedException.class);
     }
   }
 

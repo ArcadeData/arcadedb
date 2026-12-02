@@ -1,4 +1,4 @@
-# Merges a Dependabot pull request once someone has approved it.
+# Merges a Dependabot pull request once a user with write access has approved it.
 #
 # This replaces the single rule .mergify.yml used to carry. The reason it is a workflow rather
 # than Mergify config: that rule stamped `[skip ci]` on the merge commit through the merge
@@ -28,17 +28,24 @@ permissions:
 jobs:
   auto-merge:
     # The Mergify conditions this reproduces: `author=dependabot[bot]` and
-    # `#approved-reviews-by>=1`. There is deliberately no green-CI condition, as there was none
-    # before. Note the actor here is the human who approved, not dependabot[bot], so this run gets
-    # a writable GITHUB_TOKEN rather than the read-only one Dependabot-triggered workflows get.
+    # `#approved-reviews-by>=1`, the approval coming from a user who has write access. The
+    # reviewer is checked twice: here, by author_association, so the job does not start for any
+    # other kind of reviewer, and in the guard step, by the role the reviewer holds on this
+    # repository, because COLLABORATOR also covers read and triage grants and MEMBER any
+    # organization member. There is deliberately no green-CI condition, as there was none
+    # before. Note the actor here is the human who approved, not dependabot[bot], so this run
+    # gets a writable GITHUB_TOKEN rather than the read-only one Dependabot-triggered workflows
+    # get.
     if: >-
       github.event.review.state == 'approved' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.review.author_association) &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.base.ref == 'main'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       PR: ${{ github.event.pull_request.number }}
+      REVIEWER: ${{ github.event.review.user.login }}
     steps:
       # native/pom.xml's native.graalvm.version MUST equal the builder JDK that native-image.yml
       # installs, or the image build dies in TruffleBaseFeature with NoSuchMethodError
@@ -58,7 +65,14 @@ jobs:
           # between this read and the merge. Pinning makes a head that moved fail the run instead
           # of merging a commit the guard below never saw.
           echo "head=$(jq -r '.headRefOid' pr.json)" >> "$GITHUB_OUTPUT"
-          if jq -r '.files[].path' pr.json | grep -qx 'native/pom\.xml'; then
+          # The role the reviewer holds on this repository: admin, maintain, write, triage, read or
+          # a custom role. A lookup that fails counts as no role, so the PR stays open.
+          role="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$REVIEWER/permission" --jq '.role_name')" || role=unknown
+          if [ "$role" != admin ] && [ "$role" != maintain ] && [ "$role" != write ]; then
+            echo "The approval is from $REVIEWER, whose role on this repository is '$role'." \
+                 "Only an approval from a user with write access merges a PR. Leaving it open."
+            echo "merge=false" >> "$GITHUB_OUTPUT"
+          elif jq -r '.files[].path' pr.json | grep -qx 'native/pom\.xml'; then
             echo "native/pom.xml is in this PR: the GraalVM pin moves by hand, together with" \
                  "native-image.yml's builder. Leaving it open."
             echo "merge=false" >> "$GITHUB_OUTPUT"

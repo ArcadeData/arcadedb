@@ -208,6 +208,11 @@ public class ReturnClause {
       // SHOW command has columns called `default` and `access`).
       if (expression instanceof VariableExpression variable)
         return variable.getVariableName();
+      // An unaliased map projection, n {.a, b: 1}, is named after the variable it projects, "n", as Neo4j names it, not
+      // after the text that wrote it (issue #13562). Decided here rather than in the parser so RETURN, WITH, ORDER BY
+      // and the duplicate-column check all see the same name
+      if (expression instanceof MapProjectionExpression projection)
+        return projection.getVariableName();
       if (originalText != null)
         return originalText;
       return expression.getText();

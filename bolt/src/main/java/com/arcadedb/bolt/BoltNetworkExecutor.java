@@ -19,6 +19,7 @@
 package com.arcadedb.bolt;
 
 import com.arcadedb.Constants;
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.bolt.message.BeginMessage;
 import com.arcadedb.bolt.message.BoltMessage;
@@ -36,15 +37,24 @@ import com.arcadedb.bolt.packstream.PackStreamReader;
 import com.arcadedb.bolt.packstream.PackStreamWriter;
 import com.arcadedb.bolt.structure.BoltStructureMapper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.index.Index;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.TransactionRetryPolicy;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.ConstraintDropFailedException;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DatabaseNotFoundException;
@@ -52,8 +62,10 @@ import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.ExternalResourceException;
 import com.arcadedb.exception.ImplicitTransactionRequiredException;
+import com.arcadedb.exception.IndexDropFailedException;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.exception.ObjectInUseException;
+import com.arcadedb.exception.ProcedureCallFailedException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryAdmissionException;
@@ -64,8 +76,10 @@ import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
+import com.arcadedb.query.opencypher.ast.ConditionalStatement;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.query.CypherRoutineCommands;
 import com.arcadedb.query.opencypher.query.CypherSchemaCommands;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.query.ShowCommandTail;
@@ -86,6 +100,7 @@ import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.security.ServerSecurityException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import com.arcadedb.utility.CollectionUtils;
+import com.arcadedb.utility.RetryBackoff;
 
 import java.util.Locale;
 import javax.net.ssl.SSLSocket;
@@ -95,6 +110,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.SequenceInputStream;
+import java.lang.reflect.Array;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.net.SocketException;
@@ -176,6 +192,9 @@ public class BoltNetworkExecutor extends Thread {
   // The access mode and the timeout BEGIN declared for the explicit transaction (issue #11392). Set by every BEGIN and read
   // only while explicitTransaction holds, so a value left from an earlier transaction is never consulted
   private boolean transactionReadOnly;
+  // Whether BEGIN declared the explicit transaction of tx_type IMPLICIT, the auto-commit transaction of a driver (issue #13913).
+  // Set by every BEGIN and read only while explicitTransaction holds, as transactionReadOnly
+  private boolean transactionOfImplicitType;
   // System.nanoTime() past which the explicit transaction has timed out, or 0 for no timeout
   private long    transactionDeadlineNanos;
 
@@ -218,6 +237,12 @@ public class BoltNetworkExecutor extends Thread {
   private static final String STACK_EXHAUSTED_MESSAGE =
       "The statement is too deeply nested to be evaluated (stack exhausted): simplify the query";
   private static final AtomicLong LAST_CONNECTION_ID = new AtomicLong();
+  /** How many bytes of encoded rows a PULL gathers under one query admission slot before it gives it back to write them. */
+  private static final int PULL_BATCH_BYTES = 64 * 1024;
+  /** What every bookmark this server issues starts with; a bookmark that does not is refused (issue #13680). */
+  private static final String BOOKMARK_PREFIX = "arcade:tx:";
+  /** The last bookmark handed out by any connection of this server: the next one is above it (see {@link #generateBookmark()}). */
+  private static final AtomicLong LAST_BOOKMARK = new AtomicLong();
   /** How {@code SHOW TRANSACTIONS} and {@code list queries} name this connection (issue #9689). */
   private final String connectionId = "bolt-" + LAST_CONNECTION_ID.incrementAndGet();
 
@@ -738,6 +763,8 @@ public class BoltNetworkExecutor extends Thread {
     rollbackExplicitTransaction();
 
     user = null;
+    // The GQL session parameters belong to the identity that set them: the next one starts with an empty session
+    session.reset();
     markUnauthenticated();
     sendSuccess(Map.of());
     state = State.AUTHENTICATION;
@@ -895,6 +922,11 @@ public class BoltNetworkExecutor extends Thread {
       return;
     }
 
+    // The bookmarks an auto-commit RUN waits for must be ones this server issued (issue #13680). Inside an explicit transaction the
+    // BEGIN carried them already
+    if (!explicitTransaction && !acceptsBookmarks(message.getExtra()))
+      return;
+
     // Get database from message extra if specified
     final String db = message.getDatabase();
 
@@ -912,7 +944,9 @@ public class BoltNetworkExecutor extends Thread {
 
     resolveRequestDatabase(db);
 
-    final String query = message.getQuery();
+    // Neo4j's `CYPHER 5` preparser prefix selects nothing here: dropped before the query is analyzed, so it is classified as a read
+    // or a write like the statement it prefixes
+    final String query = OpenCypherQueryEngine.stripCypherPreparser(message.getQuery());
 
     final BoltQueryStream stream = new BoltQueryStream(nextQid);
 
@@ -987,6 +1021,8 @@ public class BoltNetworkExecutor extends Thread {
     }
 
     RunningQuery.Binding binding = null;
+    // The slot of this RUN (issue #9518): given back before anything is written to the client, on every way out
+    QueryAdmissionGate.Ticket admission = null;
     // Set once the stream is registered with the connection: from then on its release is the job of the teardown paths (PULL,
     // DISCARD, RESET, ROLLBACK, connection close). Until then this method owns it, on every way out of it
     boolean streamRegistered = false;
@@ -1001,32 +1037,39 @@ public class BoltNetworkExecutor extends Thread {
       // in PULL SUCCESS metadata (consumed by Neo4j drivers as ResultSummary#plan / #profile).
       // The OpenCypher engine itself also strips the prefix, but we need to know which one
       // was present here to choose between record-streaming (PROFILE) and plan-only (EXPLAIN)
-      // and to pick the correct metadata key.
-      final String trimmedQuery = query == null ? "" : query.trim();
+      // and to pick the correct metadata key. Read as the engine reads it, past the comments that precede the keyword: a commented
+      // EXPLAIN is run as an EXPLAIN by the engine, so it has to answer its plan here too
+      final String trimmedQuery = query == null ? "" : OpenCypherQueryEngine.stripLeadingComments(query);
       final boolean explainMode = trimmedQuery.regionMatches(true, 0, PLAN_PREFIX_EXPLAIN, 0, PLAN_PREFIX_LENGTH);
       final boolean profileMode = !explainMode && trimmedQuery.regionMatches(true, 0, PLAN_PREFIX_PROFILE, 0, PLAN_PREFIX_LENGTH);
 
       // The summary's query type is the one of the statement an EXPLAIN or a PROFILE wraps, as Neo4j reports it (issue #11972).
       // The grammar does not parse the prefix, so the analysis above fails for them and reads as a write: what to run, and in
       // which access mode, stays decided by it, but a PROFILE of a read must not report a write
-      final CypherStatement typedStatement =
-          explainMode || profileMode ? analyzeStatement(trimmedQuery.substring(PLAN_PREFIX_LENGTH).trim()) : statement;
+      final CypherStatement typedStatement = explainMode || profileMode ?
+          analyzeStatement(OpenCypherQueryEngine.stripCypherPreparser(trimmedQuery.substring(PLAN_PREFIX_LENGTH)).trim()) :
+          statement;
       stream.writeOperation = typedStatement == null || !typedStatement.isReadOnly();
       stream.schemaOperation = typedStatement instanceof CypherDDLStatement;
 
       // A write in READ access mode is refused before it runs, as Neo4j refuses it (issue #11392): session.executeRead used
       // to write. An EXPLAIN executes nothing, so it is not a write whatever it explains
       if (readAccessMode && Boolean.TRUE.equals(writeQuery) && !explainMode) {
+        // A namespaced function or a procedure nothing answers counts as a possible write, since it can be a user-defined
+        // function (issue #6418), but it is no write: it is reported as the unknown name it is, a SyntaxError or a
+        // ProcedureNotFound as outside READ mode and as Neo4j answers it, by the failure handling below (issue #13564). Only
+        // on this way out, and from the cached parse: a statement whose names all resolve is refused as before
+        OpenCypherQueryEngine.checkCalledNamesResolve(
+            ((DatabaseInternal) database).getCypherStatementCache().getParameterized(query).statement(), database);
         stream.close(this, "RUN failure");
         sendFailure(BoltErrorCodes.ACCESS_MODE_ERROR, "Writing in read access mode not allowed");
         state = State.FAILED;
         return;
       }
 
-      // Waits for the query admission gate (issue #9518). The slot belongs to the stream and goes back when the stream is closed -
-      // drained by PULL, discarded, reset or dropped with the connection - so the rows still to send keep it, as they keep the
-      // heap their buffers reserved. A second stream of the same transaction runs on this connection's thread and shares it
-      stream.admission = QueryAdmissionGate.getInstance().admit();
+      // Waits for the query admission gate (issue #9518). The slot covers the work of this message only: the stream RUN leaves
+      // open holds none, and each PULL or DISCARD that reads it on is admitted on its own
+      admission = QueryAdmissionGate.getInstance().admit();
 
       // Listed and terminable from now until the stream is closed, after the last PULL (issue #9689). Bound to this
       // thread only while RUN, PULL or DISCARD do its work: between messages the thread serves the other streams of the
@@ -1050,10 +1093,20 @@ public class BoltNetworkExecutor extends Thread {
       // In READ access mode a statement the analyzer could not classify runs as a read: query() reports what is wrong with it,
       // and refuses it if it does write (QueryNotIdempotentException, answered as the access-mode refusal below)
       if (runAsWrite && !(readAccessMode && writeQuery == null)) {
-        stream.resultSet = database.command("opencypher", query, params);
+        if (explicitTransaction && transactionOfImplicitType)
+          endImplicitOnceItHoldsEarlierWrites();
+        // A CALL { ... } IN TRANSACTIONS commits its batches on their own: run again, it would apply them twice. A statement the
+        // analysis could not read counts as one
+        stream.resultSet = runWrite(query, params, typedStatement == null || typedStatement.hasSubqueryInTransactions());
       } else {
         stream.resultSet = database.query("opencypher", query, params);
       }
+
+      // The engine runs a write to its end inside RUN and holds the rows it answers. A conditional statement counts as a write
+      // when any branch writes: whether the branch it picked did write is told by the statistics of its result, which the
+      // engine attaches to a write that ran and to no read
+      stream.materialized = typedStatement != null && !typedStatement.isReadOnly()
+          && (!(typedStatement instanceof ConditionalStatement) || stream.resultSet.getStatistics().isPresent());
 
       // Capture the plan from the engine. EXPLAIN returns ExplainResultSet (one synthetic row
       // exposing getExecutionPlan()); PROFILE returns InternalResultSet with setPlan() set.
@@ -1096,26 +1149,26 @@ public class BoltNetworkExecutor extends Thread {
       }
       addQidMetadata(metadata, stream);
 
+      admission.close();
       sendSuccess(metadata);
       state = explicitTransaction ? State.TX_STREAMING : State.STREAMING;
 
     } catch (final CommandParsingException e) {
-      stream.close(this, "RUN failure");
+      closeFailedRun(stream, admission);
       final String parseMsg = failureText(e, "Query parsing error");
       // Through the category, as the system-query catch does (issue #10553)
       sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), clientMessage(parseMsg, e), e);
       state = State.FAILED;
     } catch (final Exception e) {
+      closeFailedRun(stream, admission);
       if (readAccessMode && CauseChain.contains(e, QueryNotIdempotentException.class)) {
         // A write the analyzer could not see in advance, refused by query() in READ access mode (issue #11392)
-        stream.close(this, "RUN failure");
         sendFailure(BoltErrorCodes.ACCESS_MODE_ERROR, "Writing in read access mode not allowed");
         state = State.FAILED;
         return;
       }
       // MVCC conflicts (NeedRetryException) are expected under contention and auto-retried by the driver,
       // so log them at FINE to avoid flooding WARNING with normal, recoverable flow; genuine errors stay WARNING.
-      stream.close(this, "RUN failure");
       LogManager.instance().log(this, isRetryableConflict(e) ? Level.FINE : Level.WARNING, "BOLT query error", e);
       final String errorMsg = failureText(e, "Database error");
       sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), loggedClientMessage(errorMsg), e);
@@ -1123,7 +1176,7 @@ public class BoltNetworkExecutor extends Thread {
     } catch (final StackOverflowError e) {
       // A statement whose evaluation needs more stack than the thread has is a failed statement like any other: released first,
       // answered, and the connection goes on serving
-      stream.close(this, "RUN failure");
+      closeFailedRun(stream, admission);
       answerStackExhausted("RUN");
     } finally {
       try {
@@ -1132,10 +1185,26 @@ public class BoltNetworkExecutor extends Thread {
           binding.close();
       } finally {
         // Any other way out of the try block that did not register the stream (an Error that ends the connection among them): the
-        // admission slot, the entry of the list of running statements and the result set go back before the exception travels on
+        // entry of the list of running statements, the result set and the admission slot go back before the exception travels on.
+        // A registered stream stays with the connection, but the slot of this RUN never outlives it: closing it again is harmless
         if (!streamRegistered)
-          stream.close(this, "RUN failure");
+          closeFailedRun(stream, admission);
+        else if (admission != null)
+          admission.close();
       }
+    }
+  }
+
+  /**
+   * Releases what a failed RUN holds, before its FAILURE is written: the stream, then the admission slot, so the next query
+   * starts once this one has given back the heap its buffers reserved. Harmless when run twice.
+   */
+  private void closeFailedRun(final BoltQueryStream stream, final QueryAdmissionGate.Ticket admission) {
+    try {
+      stream.close(this, "RUN failure");
+    } finally {
+      if (admission != null)
+        admission.close();
     }
   }
 
@@ -1148,6 +1217,154 @@ public class BoltNetworkExecutor extends Thread {
     LogManager.instance().log(this, Level.WARNING, "BOLT %s error: %s", phase, STACK_EXHAUSTED_MESSAGE);
     sendFailure(BoltErrorCodes.DATABASE_ERROR, STACK_EXHAUSTED_MESSAGE);
     state = State.FAILED;
+  }
+
+  /**
+   * Checks the {@code bookmarks} of a BEGIN or an auto-commit RUN: each must be one this server issued ({@link #generateBookmark()}).
+   * Answers FAILURE {@code InvalidBookmark} for the first that is not, as Neo4j does for one it cannot parse (issue #13680), and
+   * leaves the connection FAILED for the client's RESET; the transaction or statement is not started. Empty bookmarks are ignored.
+   *
+   * @return true when the request may go on
+   */
+  private boolean acceptsBookmarks(final Map<String, Object> extra) throws IOException {
+    final Object bookmarks = extra.get("bookmarks");
+    if (bookmarks == null)
+      return true;
+    // Anything but a list is no bookmark list at all: refused like a bookmark that is not ours, rather than read as "none"
+    if (!(bookmarks instanceof Collection<?> list))
+      return refuseBookmark(bookmarks);
+    for (final Object bookmark : list)
+      if (!(bookmark instanceof String text) || !text.isEmpty() && !isIssuedBookmark(text))
+        return refuseBookmark(bookmark);
+    return true;
+  }
+
+  /**
+   * Answers FAILURE {@code InvalidBookmark} and leaves the connection FAILED. The text shows the start of a string bookmark and only
+   * the type of anything else, so a nested value the size of the whole message is never rendered just to be cut.
+   *
+   * @return false, what {@link #acceptsBookmarks} answers for a refused request
+   */
+  private boolean refuseBookmark(final Object bookmark) throws IOException {
+    final String shown;
+    if (bookmark instanceof String text)
+      shown = text.length() > 64 ? text.substring(0, 64) + "..." : text;
+    else
+      shown = bookmark == null ? "null" : "a " + bookmark.getClass().getSimpleName();
+    sendFailure(BoltErrorCodes.INVALID_BOOKMARK_ERROR,
+        "Parsing of supplied bookmarks failed with message: not a bookmark issued by this server: " + shown);
+    state = State.FAILED;
+    return false;
+  }
+
+  /** Whether {@code text} has the shape {@link #generateBookmark()} gives: the prefix and the decimal digits of a positive long. */
+  private static boolean isIssuedBookmark(final String text) {
+    if (!text.startsWith(BOOKMARK_PREFIX) || text.length() == BOOKMARK_PREFIX.length() || text.length() > BOOKMARK_PREFIX.length() + 18)
+      return false;
+    for (int i = BOOKMARK_PREFIX.length(); i < text.length(); i++)
+      if (text.charAt(i) < '0' || text.charAt(i) > '9')
+        return false;
+    return true;
+  }
+
+  /**
+   * Runs the write statement of a RUN (issue #12662). In an explicit transaction that has written nothing yet - under
+   * READ_COMMITTED, with no other stream open - a statement refused by a concurrent transaction ({@link NeedRetryException}) runs
+   * again in a fresh transaction, up to {@code arcadedb.txRetries} attempts with the engine's backoff, as the engine re-runs an
+   * auto-commit statement (#10190). Nothing the client received from the transaction depends on what the refused attempt read,
+   * so the fresh transaction is indistinguishable from it to the client; a driver's managed transaction would otherwise re-send
+   * the whole transaction after a backoff of a second or more. A statement after the transaction's first write keeps its single
+   * attempt: the refusal goes to the client, whose transaction it is. So does a statement that may commit batches on its own
+   * ({@code CALL { ... } IN TRANSACTIONS}, which only a BEGIN of tx_type IMPLICIT runs, issue #13913): the batches committed
+   * before the refusal would be applied a second time, so it has one attempt, as the engine gives it in auto-commit.
+   *
+   * @param commitsInBatches whether the statement may hold a {@code CALL { ... } IN TRANSACTIONS}
+   */
+  private ResultSet runWrite(final String query, final Map<String, Object> params, final boolean commitsInBatches) {
+    if (!explicitTransaction || !openStreams.isEmpty())
+      return database.command("opencypher", query, params);
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx == null || tx.hasChanges() || tx.getIsolationLevel() != Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED)
+      return database.command("opencypher", query, params);
+    if (commitsInBatches && tx.isImplicit())
+      return database.command("opencypher", query, params);
+
+    final ContextConfiguration configuration = database.getConfiguration();
+    final int attempts = configuration.getValueAsInteger(GlobalConfiguration.TX_RETRIES);
+    final TransactionRetryPolicy retryPolicy = TransactionRetryPolicy.onThisNode();
+    for (int attempt = 0; ; ++attempt) {
+      try {
+        return database.command("opencypher", query, params);
+      } catch (final RuntimeException e) {
+        final NeedRetryException conflict = CauseChain.find(e, NeedRetryException.class);
+        if (conflict == null || attempt >= attempts - 1 || !retryPolicy.mayRetry(conflict))
+          throw e;
+        database.rollback();
+        RetryBackoff.sleep(attempt, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY_BASE),
+            configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY));
+        database.begin();
+        // As BEGIN opened it (issues #10040 and #13913)
+        declareBegunTransaction();
+        // The deadline BEGIN's tx_timeout set is the transaction's, not the attempt's: no attempt starts past it, and one that starts
+        // before it has what is left, not the budget the RUN began with. The transaction has run out, so the client is told so
+        // (TransactionTimedOut, as for a RUN that finds the deadline past), not that the statement lost a conflict it should run again:
+        // the conflict is attached as suppressed, not as the cause, which would make it a transient error a driver retries
+        if (transactionTimedOut()) {
+          final TimeoutException timedOut = new TimeoutException(TRANSACTION_TIMED_OUT_MESSAGE);
+          timedOut.addSuppressed(e);
+          throw timedOut;
+        }
+        if (transactionDeadlineNanos != 0L) {
+          CommandTimeoutOverride.clear();
+          publishStatementTimeout(remainingTransactionMillis());
+        }
+      }
+    }
+  }
+
+  /**
+   * Declares the transaction just begun for the explicit transaction of this connection what its BEGIN said it is, at BEGIN and
+   * again when a refused first write is run in a fresh one ({@link #runWrite}).
+   * <p>
+   * A BEGIN of tx_type IMPLICIT opens an unconstrained transaction, what a driver sends for one auto-commit statement (the neo4j
+   * JDBC driver does for every statement of a connection in auto-commit mode): it is the auto-commit transaction of that
+   * statement, so a {@code CALL { ... } IN TRANSACTIONS} runs in it, as in Neo4j (issue #13913). The client still ends it with its
+   * own COMMIT/ROLLBACK, which an HA replica has to know (issue #10040) without the transaction ceasing to be implicit: that is
+   * what "ended as one block" says. Any other BEGIN opens the client's own transaction.
+   */
+  private void declareBegunTransaction() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    if (transactionOfImplicitType) {
+      tx.setImplicit(true);
+      tx.setEndedAsOneBlock(true);
+    } else
+      tx.setClientManaged(true);
+  }
+
+  /**
+   * Stops the transaction of a BEGIN of tx_type IMPLICIT from being implicit once it holds the writes of an earlier RUN, before the
+   * next write statement runs. The type promises one auto-commit statement, but nothing stops a client from sending several RUNs:
+   * a {@code CALL { ... } IN TRANSACTIONS} commits the implicit transaction before its first batch, which would make the writes of
+   * the earlier RUNs durable where the client's ROLLBACK can no longer undo them. It is refused instead, as in any transaction
+   * holding earlier writes: what the Postgres executor does for the implicit block of a pipeline (issue #13222). A transaction
+   * nothing has written into yet stays implicit: a lone CALL, or one following reads, or an earlier CALL whose batches committed
+   * on their own.
+   * <p>
+   * A CALL that committed the writes its own statement made before it left a fresh transaction behind, declared implicit only:
+   * that it ends as one block is said again here, for the HA replica (issue #10040).
+   */
+  private void endImplicitOnceItHoldsEarlierWrites() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx == null || !tx.isActive())
+      return;
+    tx.setEndedAsOneBlock(true);
+    if (tx.isImplicit() && !tx.hasChangedNothing())
+      tx.setImplicit(false);
+  }
+
+  /** True for a BEGIN whose extra map carries {@code tx_type: "IMPLICIT"}. */
+  private static boolean isImplicitTransactionType(final Map<String, Object> extra) {
+    return extra != null && extra.get("tx_type") instanceof String type && "IMPLICIT".equalsIgnoreCase(type);
   }
 
   /** Whether the Bolt {@code mode} of a BEGIN or an auto-commit RUN asks for READ access ({@code "r"}; the default is write). */
@@ -1198,6 +1415,10 @@ public class BoltNetworkExecutor extends Thread {
    * Handle PULL message - fetch records from result stream.
    */
   private void handlePull(final PullMessage message) throws IOException {
+    // The rows are produced as they are pulled: the user has to still be the one the server knows, with the database still granted
+    if (!authorizeOpenStreams())
+      return;
+
     final BoltQueryStream stream = resolveStream(message.getQid());
     if (stream == null)
       return;
@@ -1205,32 +1426,23 @@ public class BoltNetworkExecutor extends Thread {
     // The statement's work goes on while its rows are pulled: its entry is this thread's meanwhile (issue #9689)
     try (final RunningQuery.Binding ignored = stream.bind()) {
       final long n = message.getN();
-      long count = 0;
+      final Map<String, Object> metadata;
 
       // Handle synthetic results (from system queries)
       if (stream.syntheticResults != null) {
+        long count = 0;
         while (!stream.syntheticResults.isEmpty() && (n < 0 || count < n)) {
           sendRecord(stream.syntheticResults.remove(0));
           count++;
         }
-      } else {
-        // First, return the buffered first result if present
-        if (stream.firstResult != null && (n < 0 || count < n)) {
-          sendRecord(extractRecordValues(stream.firstResult, stream.fields));
-          count++;
-          stream.firstResult = null;
-        }
-
-        // Then continue with the rest of the result set
-        while (stream.resultSet.hasNext() && (n < 0 || count < n)) {
-          sendRecord(extractRecordValues(stream.resultSet.next(), stream.fields));
-          count++;
-        }
-      }
-
-      final boolean hasMore = stream.hasMore();
-      final Map<String, Object> metadata = hasMore ? new LinkedHashMap<>() : completeStream(stream, "PULL completion");
-      metadata.put("has_more", hasMore);
+        metadata = pullSummary(stream);
+      } else if (stream.materialized) {
+        // RUN holds every row already: handing them out is no work for the admission gate
+        for (long count = 0; (n < 0 || count < n) && stream.hasMore(); count++)
+          sendRecord(nextRecordValues(stream));
+        metadata = pullSummary(stream);
+      } else
+        metadata = pullAdmitted(stream, n);
 
       sendSuccess(metadata);
 
@@ -1240,8 +1452,8 @@ public class BoltNetworkExecutor extends Thread {
       LogManager.instance().log(this, isRetryableConflict(e) ? Level.FINE : Level.WARNING, "BOLT PULL error", e);
       final String errorMsg = failureText(e, "Error fetching records");
       sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), loggedClientMessage(errorMsg), e);
-      // The failed stream can neither be pulled nor discarded any more: released now, with its admission slot (issue #9518),
-      // rather than held until the client RESETs or disconnects
+      // The failed stream can neither be pulled nor discarded any more: released now rather than held until the client RESETs
+      // or disconnects. A PULL the admission gate does not start (issue #9518) ends here too, with the transient code
       closeStream(stream, "PULL failure");
       state = State.FAILED;
     } catch (final StackOverflowError e) {
@@ -1253,6 +1465,53 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
+   * Sends up to {@code n} rows (all of them when negative) of a stream whose rows the engine produces as they are read, and
+   * answers the summary of the PULL. The rows are read and encoded a batch at a time under a slot of the query admission gate
+   * (issue #9518), and written once the slot is back: the slot covers the engine's work, not the writes to the connection.
+   * The rows read before a failure are written ahead of it.
+   */
+  private Map<String, Object> pullAdmitted(final BoltQueryStream stream, final long n) throws IOException {
+    final List<byte[]> batch = new ArrayList<>();
+    long count = 0;
+    while (true) {
+      try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit()) {
+        for (int bytes = 0; bytes < PULL_BATCH_BYTES && (n < 0 || count < n) && stream.hasMore(); count++) {
+          final byte[] record = encode(new RecordMessage(nextRecordValues(stream)));
+          batch.add(record);
+          bytes += record.length;
+        }
+        // Under the slot: asking whether a row is left reads on, and the last batch releases the stream's engine resources
+        if (count == n || !stream.hasMore())
+          return pullSummary(stream);
+      } finally {
+        // The ticket is closed by the time this runs
+        for (final byte[] record : batch)
+          output.writeMessage(record, false);
+        batch.clear();
+      }
+    }
+  }
+
+  /** The values of the next row of an engine-backed stream: the row RUN peeked first, then those of the result set. */
+  private static List<Object> nextRecordValues(final BoltQueryStream stream) {
+    final Result row;
+    if (stream.firstResult != null) {
+      row = stream.firstResult;
+      stream.firstResult = null;
+    } else
+      row = stream.resultSet.next();
+    return extractRecordValues(row, stream.fields);
+  }
+
+  /** The summary of a PULL: {@code has_more}, after the completion of the stream when it has no row left. */
+  private Map<String, Object> pullSummary(final BoltQueryStream stream) {
+    final boolean hasMore = stream.hasMore();
+    final Map<String, Object> metadata = hasMore ? new LinkedHashMap<>() : completeStream(stream, "PULL completion");
+    metadata.put("has_more", hasMore);
+    return metadata;
+  }
+
+  /**
    * Handle DISCARD message - discard the next {@code n} records of the stream, or all of them with {@code n = -1}.
    * <p>
    * Bolt 4.0+ defines DISCARD n as the twin of PULL n (issue #11392): the stream stays open, and the answer says
@@ -1261,6 +1520,10 @@ public class BoltNetworkExecutor extends Thread {
    * failed the connection. The Java driver always sends {@code n = -1}, which is why its tests never saw it.
    */
   private void handleDiscard(final DiscardMessage discardMessage) throws IOException {
+    // The rows skipped are evaluated as they are skipped: checked as a PULL is
+    if (!authorizeOpenStreams())
+      return;
+
     final BoltQueryStream stream = resolveStream(discardMessage.getQid());
     if (stream == null)
       return;
@@ -1271,22 +1534,26 @@ public class BoltNetworkExecutor extends Thread {
       if (stream.syntheticResults != null) {
         final int size = stream.syntheticResults.size();
         stream.syntheticResults.subList(0, n < 0 ? size : (int) Math.min(n, size)).clear();
+        hasMore = stream.hasMore();
       } else {
-        long count = 0;
-        if (stream.firstResult != null && (n < 0 || count < n)) {
-          stream.firstResult = null;
-          count++;
-        }
-        if (stream.resultSet != null)
-          while ((n < 0 || count < n) && stream.resultSet.hasNext()) {
-            stream.resultSet.next();
+        // Skipping rows is the statement's work too, admitted as a PULL is (issue #9518), unless RUN holds the rows already
+        try (final QueryAdmissionGate.Ticket ignoredSlot = stream.materialized ? null : QueryAdmissionGate.getInstance().admit()) {
+          long count = 0;
+          if (stream.firstResult != null && (n < 0 || count < n)) {
+            stream.firstResult = null;
             count++;
           }
+          if (stream.resultSet != null)
+            while ((n < 0 || count < n) && stream.resultSet.hasNext()) {
+              stream.resultSet.next();
+              count++;
+            }
+          hasMore = stream.hasMore();
+        }
       }
-      hasMore = stream.hasMore();
     } catch (final RuntimeException e) {
-      // ANSWERED AS A FAILED PULL IS (issue #11392): A TIMEOUT OR A RETRYABLE CONFLICT MET WHILE SKIPPING ROWS KEEPS ITS CODE, AND THE
-      // STREAM AND ITS ADMISSION SLOT (ISSUE #9518) GO NOW, NOT AT THE CLIENT'S RESET
+      // ANSWERED AS A FAILED PULL IS (issue #11392): A TIMEOUT, A RETRYABLE CONFLICT MET WHILE SKIPPING ROWS OR A DISCARD THE ADMISSION
+      // GATE DOES NOT START (ISSUE #9518) KEEPS ITS CODE, AND THE STREAM GOES NOW, NOT AT THE CLIENT'S RESET
       LogManager.instance().log(this, isRetryableConflict(e) ? Level.FINE : Level.WARNING, "BOLT DISCARD error", e);
       final String errorMsg = failureText(e, "Error discarding records");
       sendExecutionFailure(classifyExecutionError(e, BoltErrorCodes.DATABASE_ERROR), loggedClientMessage(errorMsg), e);
@@ -1316,6 +1583,9 @@ public class BoltNetworkExecutor extends Thread {
     final Map<String, Object> metadata = new LinkedHashMap<>();
     metadata.put("type", queryType(stream));
     metadata.put("t_last", (System.nanoTime() - stream.queryStartTime) / 1_000_000);
+    // The database the statement ran on, which a driver exposes as ResultSummary.database() (issue #13681)
+    if (database != null)
+      metadata.put("db", database.getName());
     if (stream.planMetadata != null && stream.planMetadataKey != null)
       metadata.put(stream.planMetadataKey, stream.planMetadata);
     if (stream.resultSet != null) {
@@ -1324,6 +1594,10 @@ public class BoltNetworkExecutor extends Thread {
       if (stats.isPresent() && stats.get().containsUpdates())
         metadata.put("stats", BoltResultStats.toStatsMap(stats.get()));
     }
+    // The summary that ends an auto-commit transaction carries its bookmark, as Neo4j's does (issue #11511); inside an explicit
+    // transaction the COMMIT answers it
+    if (!explicitTransaction)
+      metadata.put("bookmark", generateBookmark());
     closeStream(stream, phase);
     return metadata;
   }
@@ -1332,6 +1606,9 @@ public class BoltNetworkExecutor extends Thread {
    * Handle BEGIN message - start explicit transaction.
    */
   private void handleBegin(final BeginMessage beginMessage) throws IOException {
+    if (!acceptsBookmarks(beginMessage.getExtra()))
+      return;
+
     // Get database from message if specified
     final String db = beginMessage.getDatabase();
     resolveRequestDatabase(db);
@@ -1342,8 +1619,8 @@ public class BoltNetworkExecutor extends Thread {
 
     try {
       database.begin();
-      // The client ends this transaction with its own COMMIT/ROLLBACK: an HA replica runs its writes in it (issue #10040)
-      ((DatabaseInternal) database).getTransaction().setClientManaged(true);
+      transactionOfImplicitType = isImplicitTransactionType(beginMessage.getExtra());
+      declareBegunTransaction();
       explicitTransaction = true;
       nextQid = 0; // qids are numbered per explicit transaction
       // What session.executeRead and TransactionConfig.withTimeout send (issue #11392): enforced by RUN and COMMIT
@@ -1575,15 +1852,7 @@ public class BoltNetworkExecutor extends Thread {
         // one that has to be granted it. Past this check a user is always bound.
         if (!authorizeDatabase(database.getName()))
           return false;
-        // Update current user on the existing context to handle LOGOFF/LOGON re-authentication
-        // on the same connection without disrupting any open transactions.
-        final DatabaseContext.DatabaseContextTL ctx =
-            DatabaseContext.INSTANCE.getContextIfExists(((DatabaseInternal) database).getDatabasePath());
-        if (ctx != null) {
-          ctx.setCurrentUser(user.getDatabaseUser(database));
-          // Attach this connection's GQL session so SESSION statements and param merging can reach it.
-          ctx.setQuerySession(session);
-        }
+        bindContextUser();
         return true;
       }
     }
@@ -1673,6 +1942,9 @@ public class BoltNetworkExecutor extends Thread {
    * the HTTP, gRPC, PostgreSQL, Redis and MongoDB listeners do: the deny-all user bound to an ungranted database
    * only rejects the operations routed through the engine's ACL, while this listener answers database and schema
    * listings itself. Fails closed on a connection with no authenticated user.
+   * <p>
+   * A refusal releases what the connection holds open - its result streams and its explicit transaction - so none of
+   * it can be read from or committed afterwards.
    */
   private boolean authorizeDatabase(final String databaseName) throws IOException {
     if (user != null) {
@@ -1681,8 +1953,8 @@ public class BoltNetworkExecutor extends Thread {
         // grant since then must not keep the access it had when it authenticated.
         user = server.getSecurity().revalidate(user);
       } catch (final ServerSecurityException e) {
-        // Released before the handle is dropped: an explicit transaction of the revoked user must not outlive it.
-        rollbackExplicitTransaction();
+        // Released before the handle is dropped: the streams and the explicit transaction of the revoked user must not outlive it.
+        releaseOpenWork("revalidation");
         user = null;
         database = null;
         sendFailure(BoltErrorCodes.AUTHENTICATION_ERROR, "The credentials of this connection are no longer valid");
@@ -1692,9 +1964,61 @@ public class BoltNetworkExecutor extends Thread {
     }
     if (user != null && user.canAccessToDatabase(databaseName))
       return true;
-    sendFailure(BoltErrorCodes.FORBIDDEN_ERROR, "Access to database '" + databaseName + "' is not allowed");
+    return refuseDatabase("Access to database '" + databaseName + "' is not allowed");
+  }
+
+  /**
+   * Answers a {@code Forbidden} failure for a connection that may not read the database it has bound, after releasing its
+   * streams and its explicit transaction (see {@link #authorizeDatabase}).
+   */
+  private boolean refuseDatabase(final String message) throws IOException {
+    releaseOpenWork("revalidation");
+    sendFailure(BoltErrorCodes.FORBIDDEN_ERROR, message);
     state = State.FAILED;
     return false;
+  }
+
+  /**
+   * Releases every result stream of this connection, then rolls back its explicit transaction: the streams first, as ROLLBACK
+   * does, since they read from the transaction. The rollback runs whatever the release of a stream raised.
+   */
+  private void releaseOpenWork(final String phase) {
+    try {
+      closeAllStreams(phase);
+    } finally {
+      rollbackExplicitTransaction();
+    }
+  }
+
+  /**
+   * The check a RUN makes through {@link #ensureDatabase}, made again before a PULL or a DISCARD reads the rows of an open
+   * stream: they are produced as they are pulled, long after the statement started, so the user bound to the connection
+   * has to still be the one the server knows and still be granted the database. Refused, the streams and the explicit
+   * transaction are released and the connection answers FAILURE. When it holds, the context of the database is rebound to the
+   * current principal, so the checks made per record see its current groups.
+   */
+  private boolean authorizeOpenStreams() throws IOException {
+    if (database == null)
+      return refuseDatabase("No database is selected for this connection");
+    if (!authorizeDatabase(database.getName()))
+      return false;
+    bindContextUser();
+    return true;
+  }
+
+  /**
+   * Binds the current user and the GQL session of this connection to the context of its open database. Updating the user on
+   * the existing context is what makes a LOGOFF/LOGON re-authentication on the same connection, or a change of the user's
+   * groups, reach the open transactions without disrupting them.
+   */
+  private void bindContextUser() {
+    final DatabaseContext.DatabaseContextTL ctx =
+        DatabaseContext.INSTANCE.getContextIfExists(((DatabaseInternal) database).getDatabasePath());
+    if (ctx != null) {
+      ctx.setCurrentUser(user.getDatabaseUser(database));
+      // Attach this connection's GQL session so SESSION statements and param merging can reach it.
+      ctx.setQuerySession(session);
+    }
   }
 
   /**
@@ -1856,18 +2180,15 @@ public class BoltNetworkExecutor extends Thread {
       stream.syntheticResults = new ArrayList<>();
       return true;
 
-    } else if (normalized.startsWith("show procedure")) {
-      // SHOW PROCEDURES YIELD * - return empty list
-      stream.fields = List.of("name", "description", "mode", "worksOnSystem", "argumentDescription",
-          "returnDescription", "admin", "option");
-      stream.syntheticResults = new ArrayList<>();
-      return true;
-
-    } else if (normalized.startsWith("show function")) {
-      // SHOW FUNCTIONS YIELD * - return empty list
-      stream.fields = List.of("name", "category", "description", "isBuiltIn", "argumentDescription",
-          "returnDescription", "aggregating");
-      stream.syntheticResults = new ArrayList<>();
+    } else if (BoltSystemProcedures.isShowRoutinesQuery(normalized)) {
+      // SHOW PROCEDURES / SHOW [ALL | BUILT IN | USER DEFINED] FUNCTIONS: the rows are the engine's, from its registries (#13541), plus
+      // the dbms.* and db.ping calls this layer answers itself. Served here rather than run as a query so the columns are reported
+      // when no row comes back, as Neo4j drivers expect; the tail is applied below like on every other SHOW
+      final ShowCommandTail.Table table = CypherRoutineCommands.untailedTable((DatabaseInternal) database, query);
+      if (table == null)
+        return false;
+      stream.fields = table.fields();
+      stream.syntheticResults = BoltSystemProcedures.withBoltProcedures(table.fields(), table.rows());
       return true;
 
     } else if (BoltSystemProcedures.isSchemaProcedureQuery(normalized)) {
@@ -2048,10 +2369,12 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
-   * Generate a bookmark for the current transaction.
+   * Generate a bookmark for the current transaction. Strictly increasing across the server, so two transactions that finish in the
+   * same millisecond (an auto-commit pair, which a client chains through {@code Session.lastBookmarks()}) never share one.
    */
-  private String generateBookmark() {
-    return "arcade:tx:" + System.currentTimeMillis();
+  private static String generateBookmark() {
+    // A lambda that captures nothing is one shared instance: no allocation per call, on the path of every completed statement
+    return BOOKMARK_PREFIX + LAST_BOOKMARK.accumulateAndGet(System.currentTimeMillis(), (last, now) -> Math.max(last + 1, now));
   }
 
   /**
@@ -2151,6 +2474,8 @@ public class BoltNetworkExecutor extends Thread {
       // The transaction of the connection ends before the principal changes
       rollbackExplicitTransaction();
     user = null;
+    // Same for the GQL session parameters: an attempt to change identity, successful or not, starts from an empty session
+    session.reset();
 
     ServerSecurityUser authenticated = null;
     if (principal != null && credentials != null)
@@ -2295,8 +2620,106 @@ public class BoltNetworkExecutor extends Thread {
    */
   private void sendExecutionFailure(final String code, final String failureText, final Throwable error) throws IOException {
     // A concealing server sends no engine text, the refusal's own sentence included
-    final String text = ErrorConcealment.isConcealing(server) ? failureText : withUnavailableReason(failureText, error);
+    final String text = ErrorConcealment.isConcealing(server) ?
+        failureText :
+        procedureCallFailedText(code, withUnavailableReason(uniquenessViolationText(code, failureText, error, database), error), error);
     sendFailure(code, withLeaderRedirect(text, error));
+  }
+
+  /**
+   * {@code text}, or the text Neo4j with APOC puts on a failed call when {@code code} is ProcedureCallFailed, which clients decode
+   * (issue #13560; the message of the guard stays the engine's on every other protocol). Decided by the code
+   * {@link #classifyExecutionError} picked and not by the cause chain alone, so the title and the text cannot disagree: a chain
+   * that carries a fired guard under a failure classified as something else - a conflict to retry, a follower's refusal, a
+   * database that is not available - keeps the text of that failure, with its leader redirect or its reason.
+   */
+  static String procedureCallFailedText(final String code, final String text, final Throwable error) {
+    if (!BoltErrorCodes.PROCEDURE_CALL_FAILED_ERROR.equals(code))
+      return text;
+    final ProcedureCallFailedException failedCall = CauseChain.find(error, ProcedureCallFailedException.class);
+    return failedCall != null ? failedCall.getNeo4jMessage() : text;
+  }
+
+  /**
+   * {@code text} preceded by the sentence Neo4j words a uniqueness violation with, when {@code code} is the one a duplicated key
+   * is classified as (issue #13664): {@code Node(4) already exists with label `Person` and property `name` = 'Tim'}. Clients
+   * classify a violation by that sentence - neomodel raises its UniqueProperty on "already exists with label" - since over Bolt the
+   * message is the only thing telling a duplicate from the violation of another constraint. The engine's text follows in
+   * parentheses, as it was. {@code text} alone when the index or the record holding the key can no longer be read: a constraint
+   * whose build found duplicates has no index left to name.
+   */
+  static String uniquenessViolationText(final String code, final String text, final Throwable error, final Database database) {
+    if (database == null || !BoltErrorCodes.CONSTRAINT_VIOLATION_ERROR.equals(code))
+      return text;
+    final DuplicatedKeyException duplicate = CauseChain.find(error, DuplicatedKeyException.class);
+    final String sentence = duplicate != null ? alreadyExistsSentence(database, duplicate) : null;
+    if (sentence == null)
+      return text;
+    return text == null || text.isEmpty() ? sentence : sentence + " (" + text + ")";
+  }
+
+  /** Neo4j's sentence for the duplicated key, or null when the index or the record holding the key cannot be read. */
+  private static String alreadyExistsSentence(final Database database, final DuplicatedKeyException duplicate) {
+    try {
+      final Schema schema = database.getSchema();
+      if (duplicate.getIndexName() == null || !schema.existsIndex(duplicate.getIndexName()))
+        return null;
+      final Index index = schema.getIndexByName(duplicate.getIndexName());
+      final List<String> properties = index.getPropertyNames();
+      final String typeName = index.getTypeName();
+      if (properties == null || properties.isEmpty() || typeName == null)
+        return null;
+      final boolean relationship = schema.existsType(typeName) && schema.getType(typeName) instanceof EdgeType;
+
+      final RID holder = duplicate.getCurrentIndexedRID();
+      final Document holding = holder != null && holder.asDocument(true) instanceof Document document ? document : null;
+      if (holding == null)
+        return null;
+
+      final StringBuilder sentence = new StringBuilder(64).append(relationship ? "Relationship(" : "Node(")
+          .append(BoltStructureMapper.ridToId(holder)).append(") already exists with ").append(relationship ? "type" : "label")
+          .append(" `").append(typeName).append("` and ").append(properties.size() == 1 ? "property" : "properties").append(' ');
+      for (int i = 0; i < properties.size(); i++) {
+        if (i > 0)
+          sentence.append(", ");
+        sentence.append('`').append(properties.get(i)).append("` = ");
+        appendCypherValue(sentence, holding.get(properties.get(i)));
+      }
+      return sentence.toString();
+    } catch (final RuntimeException e) {
+      // the record is gone, or not readable by this user: the engine's text says what there is to say
+      return null;
+    }
+  }
+
+  /**
+   * A value as Neo4j writes it in a message: a string in single quotes, a list in brackets, anything else as it prints. An array,
+   * which is how a record can hold an indexed list, is written as the list it is.
+   */
+  static void appendCypherValue(final StringBuilder out, final Object value) {
+    if (value instanceof String string)
+      out.append('\'').append(string).append('\'');
+    else if (value instanceof Collection<?> collection) {
+      out.append('[');
+      boolean first = true;
+      for (final Object item : collection) {
+        if (!first)
+          out.append(", ");
+        appendCypherValue(out, item);
+        first = false;
+      }
+      out.append(']');
+    } else if (value != null && value.getClass().isArray()) {
+      out.append('[');
+      final int length = Array.getLength(value);
+      for (int i = 0; i < length; i++) {
+        if (i > 0)
+          out.append(", ");
+        appendCypherValue(out, Array.get(value, i));
+      }
+      out.append(']');
+    } else
+      out.append(value);
   }
 
   /**
@@ -2400,6 +2823,11 @@ public class BoltNetworkExecutor extends Thread {
     if (category == ErrorCategory.VALIDATION && CauseChain.contains(error, ObjectInUseException.class))
       return BoltErrorCodes.CONSTRAINT_VIOLATION_ERROR;
 
+    // A guard of apoc.util.validate that fired: Neo4j's ProcedureCallFailed, where the category alone says ArgumentError
+    // (issue #13560). Its text is procedureCallFailedText's, which keys on this code
+    if (category == ErrorCategory.VALIDATION && CauseChain.contains(error, ProcedureCallFailedException.class))
+      return BoltErrorCodes.PROCEDURE_CALL_FAILED_ERROR;
+
     // A LOAD CSV URL that cannot be opened or read: Neo4j's ExternalResourceFailed (issue #11974)
     if (category == ErrorCategory.VALIDATION && CauseChain.contains(error, ExternalResourceException.class))
       return BoltErrorCodes.EXTERNAL_RESOURCE_FAILED_ERROR;
@@ -2428,7 +2856,8 @@ public class BoltNetworkExecutor extends Thread {
       case NOT_FOUND -> BoltErrorCodes.ENTITY_NOT_FOUND_ERROR;
       // The caller named a type, bucket or property the schema does not define: a statement that parsed but means
       // nothing against this database, which is what Neo4j's SemanticError says.
-      case SCHEMA -> BoltErrorCodes.SEMANTIC_ERROR;
+      // A failed DROP INDEX or DROP CONSTRAINT is Neo4j's DatabaseError.Schema.*DropFailed instead (issue #13686).
+      case SCHEMA -> schemaCode(error);
       case SECURITY -> BoltErrorCodes.FORBIDDEN_ERROR;
       case VALIDATION -> BoltErrorCodes.ARGUMENT_ERROR;
       // the innermost parsing failure of the chain: an analyzer that wraps the one it hit must not relabel it (issue #11785)
@@ -2449,13 +2878,38 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
-   * Neo4j's title for a name held by an index, by a constraint, or by anything else (issue #10153), and for an index or a
-   * constraint that exists already under another name, which is no name conflict but an equivalent schema rule (issue #11392).
+   * The code of a {@code SCHEMA} failure: a failed drop of an index or of a constraint is the DatabaseError Neo4j answers it with
+   * (issue #13686), anything else the SemanticError of a statement that means nothing against the schema.
+   */
+  private static String schemaCode(final Throwable error) {
+    if (CauseChain.contains(error, IndexDropFailedException.class))
+      return BoltErrorCodes.INDEX_DROP_FAILED_ERROR;
+    if (CauseChain.contains(error, ConstraintDropFailedException.class))
+      return BoltErrorCodes.CONSTRAINT_DROP_FAILED_ERROR;
+    return BoltErrorCodes.SEMANTIC_ERROR;
+  }
+
+  /**
+   * Neo4j's title for a rule that exists already (issue #10153, #11392), decided as Neo4j 5 decides it (issue #13664):
+   * <ul>
+   *   <li>the name asked for holds the rule asked for: EquivalentSchemaRuleAlreadyExists;</li>
+   *   <li>the name asked for holds another rule: IndexWithNameAlreadyExists / ConstraintWithNameAlreadyExists, by what holds it;</li>
+   *   <li>the rule asked for holds another name: IndexAlreadyExists / ConstraintAlreadyExists, by what was asked for.</li>
+   * </ul>
+   * A name held by anything else - a type, a property - has no title of its own in Neo4j, which words it as an equivalent rule.
    */
   private static String alreadyExistsCode(final Throwable error) {
-    if (CauseChain.contains(error, EquivalentIndexException.class))
-      return BoltErrorCodes.SCHEMA_RULE_ALREADY_EXISTS_ERROR;
+    final EquivalentIndexException equivalent = CauseChain.find(error, EquivalentIndexException.class);
+    if (equivalent != null) {
+      if (!equivalent.isUnderAnotherName())
+        return BoltErrorCodes.SCHEMA_RULE_ALREADY_EXISTS_ERROR;
+      return equivalent.getKind() == AlreadyExistsException.Kind.CONSTRAINT ?
+          BoltErrorCodes.CONSTRAINT_DEFINITION_ALREADY_EXISTS_ERROR :
+          BoltErrorCodes.INDEX_DEFINITION_ALREADY_EXISTS_ERROR;
+    }
     final AlreadyExistsException taken = CauseChain.find(error, AlreadyExistsException.class);
+    if (taken != null && taken.isEquivalent())
+      return BoltErrorCodes.SCHEMA_RULE_ALREADY_EXISTS_ERROR;
     final AlreadyExistsException.Kind kind = taken != null ? taken.getKind() : null;
     if (kind == AlreadyExistsException.Kind.INDEX)
       return BoltErrorCodes.INDEX_ALREADY_EXISTS_ERROR;
@@ -2529,13 +2983,18 @@ public class BoltNetworkExecutor extends Thread {
    * Send a message to the client. RECORDs are sent unflushed: the SUCCESS/FAILURE that ends the PULL flushes them all.
    */
   private void sendMessage(final BoltMessage message, final boolean flush) throws IOException {
+    output.writeMessage(encode(message), flush);
+  }
+
+  /** The bytes of a message, before the chunked framing. */
+  private byte[] encode(final BoltMessage message) throws IOException {
     if (debug) {
       LogManager.instance().log(this, Level.FINE, "BOLT >> %s", message);
     }
 
     final PackStreamWriter writer = new PackStreamWriter().boltMajorVersion(getMajorVersion(protocolVersion));
     message.writeTo(writer);
-    output.writeMessage(writer.toByteArray(), flush);
+    return writer.toByteArray();
   }
 
   /**

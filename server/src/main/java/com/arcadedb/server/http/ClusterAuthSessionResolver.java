@@ -65,6 +65,25 @@ public class ClusterAuthSessionResolver {
   }
 
   /**
+   * The session {@code token} stands for on this node, or {@code null} when it is not honoured: the one place where
+   * every transport that serves session tokens (HTTP and gRPC) decides what to do with a token, so a copy of a peer's
+   * session gets the same lease rules on all of them. A session this node holds is served only while it is still
+   * valid ({@link #renew(HttpAuthSession, boolean)}: a copy whose issuer no longer holds the session is dropped).
+   *
+   * @param mayResolve {@code true} to ask the issuer about a token this node holds no session for
+   *                   ({@link #resolve(String, boolean)}); {@code false} for a transport that serves only the sessions
+   *                   already present
+   * @param mayDial    {@code false} when the calling thread must not block on the network, see
+   *                   {@link #renew(HttpAuthSession, boolean)}
+   */
+  public HttpAuthSession sessionFor(final String token, final boolean mayResolve, final boolean mayDial) {
+    HttpAuthSession session = sessions.getSessionByToken(token);
+    if (session == null && mayResolve)
+      session = resolve(token, mayDial);
+    return session != null && renew(session, mayDial) ? session : null;
+  }
+
+  /**
    * Called on a token this node does not hold. Asks the issuer the token names and, when it vouches for the
    * session, installs a local copy. A copy is installed only if no session of the principal, and not the token itself,
    * was removed on this node while the issuer was being asked: the answer was given before that removal. The issuer is
@@ -219,14 +238,15 @@ public class ClusterAuthSessionResolver {
    * <p>
    * It never dials and never counts: a hash-map read under the session manager's read lock, and nothing at all on
    * a server that is not clustered. It is built from the very guards {@code resolve} and {@code renew} open with,
-   * so the two cannot drift apart. It errs towards {@code true} in one case it cannot see: with
-   * {@link #MAX_CONCURRENT_LOOKUPS} lookups already in flight the call would be skipped, which only costs the
-   * hand-off.
+   * so the two cannot drift apart. It is a question and not a use of the session: the session is read without being
+   * touched, so asking does not extend it, and one past its idle limit counts as not held. It errs towards
+   * {@code true} in one case it cannot see: with {@link #MAX_CONCURRENT_LOOKUPS} lookups already in flight the call
+   * would be skipped, which only costs the hand-off.
    */
   public boolean wouldDial(final String token) {
     if (server.getHA() == null)
       return false;
-    final HttpAuthSession session = sessions.getSessionByToken(token);
+    final HttpAuthSession session = sessions.peekSessionByToken(token);
     return session != null ? isRenewalDue(session) : peerIssuerOf(token) != null && !isRefusalCached(token);
   }
 
