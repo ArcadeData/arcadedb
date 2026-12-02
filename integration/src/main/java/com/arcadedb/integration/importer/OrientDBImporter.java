@@ -726,13 +726,24 @@ public class OrientDBImporter {
 
     if (value instanceof EmbeddedDocument embedded) {
       final Map<String, Object> properties = embedded.propertiesAsMap();
-      final Map<?, ?> converted = convertMapRIDs(owner, propertyName, properties);
-      if (converted == properties)
+      Map<String, Object> converted = null;
+      for (final Map.Entry<String, Object> entry : properties.entrySet()) {
+        final Object item = entry.getValue();
+        final Object convertedItem = convertRIDs(owner, propertyName, item);
+        // A STRING THAT ONLY LOOKS LIKE A RID AND MATCHES NO RECORD OF THE EXPORT STAYS A STRING. A LINK TO A RECORD THAT IS NOT
+        // IN THE EXPORT BECOMES null, AS IN A LINK LIST
+        if (convertedItem != item && (convertedItem != null || item instanceof RID)) {
+          if (converted == null)
+            converted = new LinkedHashMap<>(properties);
+          converted.put(entry.getKey(), convertedItem);
+        }
+      }
+      if (converted == null)
         return embedded;
 
       final MutableEmbeddedDocument copy = ((DatabaseInternal) database).newEmbeddedDocument(
           new EmbeddedModifierProperty(owner, propertyName), embedded.getTypeName());
-      copy.set((Map<String, Object>) converted);
+      copy.set(converted);
       return copy;
     }
 
@@ -908,10 +919,12 @@ public class OrientDBImporter {
     boolean found = false;
     for (final Map.Entry<String, Object> entry : attributes.entrySet()) {
       final String name = entry.getKey();
-      if (name.startsWith("@") || vertex && (name.startsWith("out_") || name.startsWith("in_")) || edge && ("out".equals(name)
-          || "in".equals(name)))
+      final Object value = entry.getValue();
+      // WHAT createRecord() AND createEdges() DO NOT STORE AS A PROPERTY
+      if (name.startsWith("@") || vertex && value instanceof List && (name.startsWith("out_") || name.startsWith("in_"))
+          || edge && ("out".equals(name) || "in".equals(name)))
         continue;
-      if (containsLinks(entry.getValue()))
+      if (containsLinks(value))
         found = true;
     }
     return found;

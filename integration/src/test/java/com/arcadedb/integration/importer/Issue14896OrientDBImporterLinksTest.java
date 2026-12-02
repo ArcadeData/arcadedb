@@ -83,7 +83,7 @@ class Issue14896OrientDBImporterLinksTest {
       "c":{"@type":"d","@version":0,"ref":"#9:1","@fieldTypes":"ref=x"}}""",
       """
       {"@type":"d","@rid":"#13:6","@version":1,"@class":"Doc","k":"dangling",\
-      "e":{"@type":"d","@version":0,"@class":"Emb","ref":"#9:77","@fieldTypes":"ref=x"}}""",
+      "e":{"@type":"d","@version":0,"@class":"Emb","ref":"#9:77","s":"#9:88","@fieldTypes":"ref=x"}}""",
       """
       {"@type":"d","@rid":"#13:7","@version":1,"@class":"Doc","k":"linklist","ll":["#9:1"],"@fieldTypes":"ll=z"}""");
 
@@ -167,6 +167,8 @@ class Issue14896OrientDBImporterLinksTest {
     final Object embedded = doc("dangling").get("e");
     assertThat(embedded).isInstanceOf(EmbeddedDocument.class);
     assertThat(((EmbeddedDocument) embedded).get("ref")).isNull();
+    // A STRING THAT ONLY LOOKS LIKE A RID STAYS AS IT IS
+    assertThat(((EmbeddedDocument) embedded).get("s")).isEqualTo("#9:88");
   }
 
   @Test
