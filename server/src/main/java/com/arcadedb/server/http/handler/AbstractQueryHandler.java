@@ -711,9 +711,6 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         if (value == null)
           continue;
 
-        if (limit > 0 && vertices.length() + edges.length() >= limit)
-          return true;
-
         if (RID_PROPERTY.equals(prop) && RID.is(value)) {
           if (analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
               database.newRID(value.toString()), limit))
@@ -746,14 +743,22 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       }
 
       if (type instanceof LocalVertexType) {
+        final RID rid = identifiable.getIdentity();
+        if (!includedVertices.contains(rid)) {
+          if (elementCapReached(vertices, edges, limit))
+            return true;
+          includedVertices.add(rid);
+          vertices.put(serializerImpl.serializeGraphElement(identifiable.asVertex(true)));
+        }
         // A vertex the query surfaced through a property is a result vertex, so the studio edge-completion
         // pass may connect it to the other result vertices (ops #738).
-        resultVertices.add(((Identifiable) value).getIdentity());
-        if (includedVertices.add(((Identifiable) value).getIdentity()))
-          vertices.put(serializerImpl.serializeGraphElement(((Identifiable) value).asVertex(true)));
+        resultVertices.add(rid);
       } else if (type instanceof LocalEdgeType) {
-        final Edge edge = ((Identifiable) value).asEdge(true);
-        if (includedEdges.add(edge.getIdentity())) {
+        if (!includedEdges.contains(identifiable.getIdentity())) {
+          if (elementCapReached(vertices, edges, limit))
+            return true;
+          final Edge edge = identifiable.asEdge(true);
+          includedEdges.add(edge.getIdentity());
           edges.put(serializerImpl.serializeGraphElement(edge));
           try {
             if (includedVertices.add(edge.getIn())) {
@@ -779,14 +784,11 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       return analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
           path.toAlternatingList(), limit);
     } else if (value instanceof Collection<?> collection) {
+      // The cap is tested for each element of the collection (in the branches above), not only between rows. One row
+      // can refer to arbitrarily many graph elements through a single property - `SELECT collect(...)` returns exactly
+      // one row whose value is the whole set - and a check that runs only between rows lets that one row expand whole,
+      // past the cap, with nothing left in the result set to make the overshoot detectable (issue #5719).
       for (final Iterator<?> it = collection.iterator(); it.hasNext(); ) {
-        // The cap is tested INSIDE the collection, not only between rows and between properties. One row can
-        // refer to arbitrarily many graph elements through a single property - `SELECT collect(...)` returns
-        // exactly one row whose value is the whole set - and a check that runs only outside this loop lets that
-        // one row expand whole, past the cap, with nothing left in the result set to make the overshoot
-        // detectable (issue #5719).
-        if (limit > 0 && vertices.length() + edges.length() >= limit)
-          return true;
         try {
           if (analyzePropertyValue(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices, edges,
               it.next(), limit))
@@ -797,6 +799,14 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       }
     }
     return false;
+  }
+
+  /**
+   * Whether the response already holds {@code limit} graph elements, so a NEW element does not fit. Asked only before an element
+   * that is not in the response yet: an element already in it adds nothing, so meeting it again cuts nothing (issue #14682).
+   */
+  private static boolean elementCapReached(final JSONArray vertices, final JSONArray edges, final int limit) {
+    return limit > 0 && vertices.length() + edges.length() >= limit;
   }
 
   protected Object mapParams(Map<String, Object> paramMap) {
