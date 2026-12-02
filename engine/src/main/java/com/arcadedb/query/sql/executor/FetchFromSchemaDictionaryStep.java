@@ -18,9 +18,13 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Dictionary;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 
+import java.util.HashMap;
 import java.util.Map;
 
 /**
@@ -45,10 +49,19 @@ public class FetchFromSchemaDictionaryStep extends AbstractExecutionStep {
 
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     try {
-      final Dictionary dictionary = context.getDatabase().getSchema().getDictionary();
-      final Map<String, Integer> map = dictionary.getDictionaryMap();
+      final DatabaseInternal database = context.getDatabase();
+      final Dictionary dictionary = database.getSchema().getDictionary();
+      Map<String, Integer> map = dictionary.getDictionaryMap();
 
-      final ResultInternal r = new ResultInternal(context.getDatabase());
+      // The dictionary names every type and property of the database: a user who may not read every type is given the names of
+      // what the user may read
+      final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+      if (!SecurityHelper.canReadEveryType(database, user)) {
+        map = new HashMap<>(map);
+        map.keySet().retainAll(SecurityHelper.readableNames(database, user));
+      }
+
+      final ResultInternal r = new ResultInternal(database);
       r.setProperty("totalEntries", map.size());
       r.setProperty("totalPages", dictionary.getTotalPages());
       r.setProperty("entries", map);
