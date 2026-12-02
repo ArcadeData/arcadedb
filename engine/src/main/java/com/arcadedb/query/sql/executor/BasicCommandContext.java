@@ -92,6 +92,8 @@ public class BasicCommandContext implements CommandContext {
   private volatile   IncomingEdgeLookup   incomingEdgeLookup;
   /** Set by the statement that opens a scope. See {@link #getGraphViewPins()}. */
   private volatile   GraphViewPins        graphViewPins;
+  /** Set on the root context of a SQL script. See {@link #getScriptCallerTransactionLevels()}. */
+  private            int                  scriptCallerTransactionLevels = -1;
   /**
    * The registry entry of the statement, captured from the thread that builds the context (issue #9680). Captured at
    * construction rather than resolved on first use: a root context can be read first by a parallel worker, on a thread
@@ -519,6 +521,19 @@ public class BasicCommandContext implements CommandContext {
     this.graphViewPins = pins;
   }
 
+  /** Makes this context the root of a SQL script run under {@code levels} transaction levels of its caller (issue #14961). */
+  public void setScriptCallerTransactionLevels(final int levels) {
+    this.scriptCallerTransactionLevels = levels;
+  }
+
+  /** This context's own when it is the root of a script, otherwise the one of the context it derives from. */
+  @Override
+  public int getScriptCallerTransactionLevels() {
+    if (scriptCallerTransactionLevels >= 0)
+      return scriptCallerTransactionLevels;
+    return parent != null ? parent.getScriptCallerTransactionLevels() : -1;
+  }
+
   /** This context's scope, or the one of the context it derives from; null when no statement opened one. */
   @Override
   public GraphViewPins getGraphViewPins() {
@@ -709,6 +724,8 @@ public class BasicCommandContext implements CommandContext {
     copy.incomingEdgeLookup = getIncomingEdgeLookup();
     // And for the graph views, so the workers read the snapshots the statement pinned (issue #10415)
     copy.graphViewPins = getGraphViewPins();
+    // And for the script's caller levels, so a COMMIT run on a copy still knows which transactions are not the script's (#14961)
+    copy.scriptCallerTransactionLevels = getScriptCallerTransactionLevels();
     // And for the termination switch, so a worker stops with the statement it works for (issue #9680)
     copy.runningQuery = getRunningQuery();
     return copy;

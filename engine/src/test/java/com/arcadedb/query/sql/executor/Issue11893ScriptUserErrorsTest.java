@@ -120,13 +120,8 @@ class Issue11893ScriptUserErrorsTest extends TestHelper {
 
   @Test
   void lockAfterTheScriptEndedItsTransactionIsASemanticError() {
-    // the COMMIT inside the IF ends the caller's transaction, so the LOCK finds none: the script's order, as for a second LOCK
-    database.begin();
-    try {
-      assertClientError("IF (1 = 1) { COMMIT; } LOCK TYPE S;", CommandSemanticException.class, "Transaction not begun");
-    } finally {
-      rollbackAll();
-    }
+    // the script's own BEGIN ... COMMIT block ends its transaction, so the LOCK finds none: the script's order, as for a second LOCK
+    assertClientError("BEGIN; COMMIT; LOCK TYPE S;", CommandSemanticException.class, "Transaction not begun");
   }
 
   @Test
@@ -178,12 +173,13 @@ class Issue11893ScriptUserErrorsTest extends TestHelper {
   }
 
   @Test
-  void commitInALoopWithoutABeginIsRefusedOnceNoTransactionIsLeft() {
-    // the first COMMIT ends the caller's transaction, as it did before; the second has none left to end
+  void commitInALoopWithoutABeginIsRefusedInsideTheCallersTransaction() {
+    // the caller's transaction is not the script's to end: the first COMMIT is refused and leaves it open (issue #14961)
     database.begin();
     try {
       assertClientError("LET $i = 0; WHILE ($i < 2) { LET $i = $i + 1; COMMIT; }", CommandSQLParsingException.class,
           "Found COMMIT statement without a BEGIN");
+      assertThat(database.isTransactionActive()).isTrue();
     } finally {
       rollbackAll();
     }
