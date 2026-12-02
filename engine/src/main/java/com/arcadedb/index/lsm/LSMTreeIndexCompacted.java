@@ -434,6 +434,20 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   public List<LSMTreeIndexUnderlyingCompactedSeriesCursor> newIterators(final boolean ascendingOrder, final Object[] fromKeys,
       final Object[] toKeys)
       throws IOException {
+    return newIterators(ascendingOrder, fromKeys, toKeys, false);
+  }
+
+  /**
+   * The cursors of every series of the file, ascending, for a full compaction: one that meets a page of a series that reads as
+   * blank fails instead of skipping it as an empty page, because the compaction rewrites what the cursors return and drops the
+   * series, so the entries of that page would be lost for good (issue #14428).
+   */
+  List<LSMTreeIndexUnderlyingCompactedSeriesCursor> newIteratorsForCompaction() throws IOException {
+    return newIterators(true, null, null, true);
+  }
+
+  private List<LSMTreeIndexUnderlyingCompactedSeriesCursor> newIterators(final boolean ascendingOrder, final Object[] fromKeys,
+      final Object[] toKeys, final boolean requireWrittenPages) throws IOException {
     final BasePage mainPage = getHeaderPage();
     final int mainPageCount = getCompactedPageNumberOfSeries(mainPage);
 
@@ -518,7 +532,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
             fromPurpose);
         if (!resultInRootPage.outside)
           iterator = searchInCurrentPage(ascendingOrder, fromKeys, rootPageNumber, rootPageCount, rootPage, lastPageNumber,
-              resultInRootPage, fromPurpose);
+              resultInRootPage, fromPurpose, requireWrittenPages);
         else if (ascendingOrder == (resultInRootPage.keyIndex == 0))
           // fromKeys is OUTSIDE this series' key range and the series sits on the scanned side of fromKeys, so the whole
           // series belongs to the result: emit a full-series cursor. keyIndex==0 means fromKeys is below the series
@@ -527,10 +541,10 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
           // LSMTreeIndexCursor's toKeys termination. Without this, a series lying wholly inside [fromKeys, toKeys] -
           // containing neither endpoint - produced no cursor and every interior series was silently dropped (#5214).
           iterator = new LSMTreeIndexUnderlyingCompactedSeriesCursor(this, startingPageNumber, lastPageNumber, storageKeyTypes,
-              ascendingOrder, -1);
+              ascendingOrder, -1, requireWrittenPages);
       } else
         iterator = new LSMTreeIndexUnderlyingCompactedSeriesCursor(this, startingPageNumber, lastPageNumber, storageKeyTypes,
-            ascendingOrder, -1);
+            ascendingOrder, -1, requireWrittenPages);
 
       if (iterator != null)
         iterators.add(iterator);
@@ -552,8 +566,8 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
    */
   private LSMTreeIndexUnderlyingCompactedSeriesCursor searchInCurrentPage(boolean ascendingOrder, Object[] convertedFromKeys,
       int rootPageNumber,
-      int rootPageCount, BasePage rootPage, int lastPageNumber, LookupResult resultInRootPage, final int rootPurpose)
-      throws IOException {
+      int rootPageCount, BasePage rootPage, int lastPageNumber, LookupResult resultInRootPage, final int rootPurpose,
+      final boolean requireWrittenPages) throws IOException {
     LSMTreeIndexUnderlyingCompactedSeriesCursor iterator = null;
     if (!resultInRootPage.outside) {
       // IT'S IN THE PAGE RANGE
@@ -646,7 +660,7 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
       }
 
       iterator = new LSMTreeIndexUnderlyingCompactedSeriesCursor(this, startingPageNumber, lastPageNumber, storageKeyTypes,
-          ascendingOrder, posInPage);
+          ascendingOrder, posInPage, requireWrittenPages);
     }
     return iterator;
   }
