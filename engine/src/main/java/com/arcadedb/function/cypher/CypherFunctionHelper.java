@@ -18,7 +18,10 @@
  */
 package com.arcadedb.function.cypher;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
@@ -42,6 +45,8 @@ import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.NumberUtils;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -177,6 +182,11 @@ public final class CypherFunctionHelper {
    * NODE, RELATIONSHIP, PATH, DATE, LOCAL DATETIME, ZONED DATETIME, LOCAL TIME, ZONED TIME, DURATION, POINT or NULL. Used to
    * phrase type errors (and by valueType()) with the vocabulary of the language instead of Java class names. A map is
    * a POINT when it has the shape point() gives it: three key lookups, so classifying a map stays cheap.
+   * <p>
+   * The values ArcadeDB holds natively are named by what the language does with them (issue #15011): a DECIMAL or a big
+   * number is a FLOAT, as every operator computes it as a double; a document that is neither a vertex nor an edge (an
+   * EMBEDDED property) is a MAP, as {@code keys()} and {@code .x} read it; a LINK is the NODE or RELATIONSHIP it points to,
+   * as property access and equality read it. Any other class is ANY: a Java class name is never a Cypher type.
    */
   public static String cypherTypeName(final Object value) {
     return switch (value) {
@@ -191,6 +201,10 @@ public final class CypherFunctionHelper {
       case Boolean ignored -> "BOOLEAN";
       case Vertex ignored -> "NODE";
       case Edge ignored -> "RELATIONSHIP";
+      case Document ignored -> "MAP";
+      case RID rid -> linkedTypeName(rid);
+      case BigDecimal ignored -> "FLOAT";
+      case BigInteger ignored -> "FLOAT";
       case TraversalPath ignored -> "PATH";
       case List ignored -> "LIST<ANY>";
       // the temporal values by Neo4j's names, whether Cypher built them or the Java API stored them (#9709)
@@ -210,8 +224,20 @@ public final class CypherFunctionHelper {
       case Period ignored -> "DURATION";
       // a point is a map at runtime: point() builds one, and the storage returns one
       case Map<?, ?> map -> CypherValues.isPointShaped(map) ? "POINT" : "MAP";
-      default -> value.getClass().isArray() ? "LIST<ANY>" : value.getClass().getSimpleName().toUpperCase(Locale.ROOT);
+      default -> value.getClass().isArray() ? "LIST<ANY>" : "ANY";
     };
+  }
+
+  /**
+   * The type of the record a link points to. This names the operands of type errors too, so it never throws: a link whose
+   * record is gone or cannot be read is ANY.
+   */
+  private static String linkedTypeName(final RID rid) {
+    try {
+      return cypherTypeName(rid.getRecord());
+    } catch (final ArcadeDBException e) {
+      return "ANY";
+    }
   }
 
   /**
