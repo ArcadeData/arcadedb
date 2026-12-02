@@ -1011,8 +1011,9 @@ final class AggregationShortcutPlanner {
       return null;
 
     // Find the single non-optional MATCH clause.
-    // Bail out if any OPTIONAL MATCH, WITH, or UNWIND exists — the optimization only
-    // works for simple MATCH...RETURN patterns without intermediate transformations.
+    // Bail out if the statement holds anything but that MATCH and the RETURN (OPTIONAL MATCH, WITH, UNWIND, a write, a CALL,
+    // FOREACH...): the step this builds replaces the whole chain, so the step of such a clause would be dropped, its writes
+    // never made and its rows never counted (issue #14150).
     MatchClause matchClause = null;
     int matchCount = 0;
     for (final ClauseEntry entry : clausesInOrder) {
@@ -1022,9 +1023,8 @@ final class AggregationShortcutPlanner {
           return null;
         matchClause = mc;
         matchCount++;
-      } else if (entry.getType() == ClauseEntry.ClauseType.WITH
-          || entry.getType() == ClauseEntry.ClauseType.UNWIND)
-        return null; // Intermediate WITH/UNWIND changes the result set shape
+      } else if (entry.getType() != ClauseEntry.ClauseType.RETURN)
+        return null;
     }
     if (matchCount != 1 || matchClause == null)
       return null;
