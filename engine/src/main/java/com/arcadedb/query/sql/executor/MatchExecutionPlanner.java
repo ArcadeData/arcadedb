@@ -1313,7 +1313,7 @@ public class MatchExecutionPlanner {
     if (this.pattern != null) {
       return;
     }
-    assignDefaultAliases(this.matchExpressions);
+    assignDefaultAliases(this.matchExpressions, this.notMatchExpressions);
     pattern = new Pattern();
     for (final MatchExpression expr : this.matchExpressions) {
       // NOT A COPY: rebindFilters() below gives every occurrence of an alias the where: of the others, and it has to reach the items
@@ -1478,8 +1478,13 @@ public class MatchExecutionPlanner {
    *
    * @param matchExpressions
    */
-  private void assignDefaultAliases(final List<MatchExpression> matchExpressions) {
-    int counter = 0;
+  private void assignDefaultAliases(final List<MatchExpression> matchExpressions, final List<MatchExpression> notMatchExpressions) {
+    // ONE COUNTER FOR BOTH: A NOT EXPRESSION IS MATCHED AGAINST THE ROWS OF THE POSITIVE PATTERN, WHERE AN ALIAS THAT BOTH USED WOULD COUNT AS BOUND
+    int counter = assignDefaultAliases(matchExpressions, 0);
+    assignDefaultAliases(notMatchExpressions, counter);
+  }
+
+  private static int assignDefaultAliases(final List<MatchExpression> matchExpressions, int counter) {
     for (final MatchExpression expression : matchExpressions) {
       if (expression.getOrigin().getAlias() == null) {
         expression.getOrigin().setAlias(DEFAULT_ALIAS_PREFIX + (counter++));
@@ -1494,6 +1499,7 @@ public class MatchExecutionPlanner {
         }
       }
     }
+    return counter;
   }
 
   private Map<String, Long> estimateRootEntries(final Map<String, String> aliasUserTypes, final Map<String, String> aliasClusters,
