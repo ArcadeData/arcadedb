@@ -259,7 +259,7 @@ public class LSMTreeIndexMutable extends LSMTreeIndexAbstract {
       LogManager.instance()
           .log(this, Level.FINE, "Scheduled compaction of index '%s' (currentMutablePages=%d totalPages=%d)", null, componentName,
               currentMutablePages, getTotalPages());
-      ((DatabaseAsyncExecutorImpl) database.async()).compact(mainIndex);
+      DatabaseAsyncExecutorImpl.compactUnlessClosing(database, mainIndex);
     }
   }
 
