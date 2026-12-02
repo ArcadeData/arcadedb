@@ -574,12 +574,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           final MongoQueryMatcher matcher = new MongoQueryMatcher();
           stream = stream.filter(candidate -> matcher.matches(candidate, query));
         } else {
-          if (stage.size() == 1 && stage.containsKey("$sort")) {
-            // the documents that reach the sort are all held until it has seen the last one
+          if (stage.size() == 1 && stage.get("$sort") instanceof Document sort && !sort.isEmpty()) {
+            // the documents that reach the sort are all held until it has seen the last one. They are ordered as find().sort() orders
+            // them, which is as mongod does: the library's own sort stage compares an array, a missing value or mixed types differently
             stream = runSegment(segment, stream, collection, oplog);
             segment = new ArrayList<>();
             split = true;
-            stream = heldBy(stream, heap);
+            stream = sortedBy(heldBy(stream, heap), new MongoSortOrder(sort));
+            continue;
           }
           segment.add(stage);
         }
@@ -613,6 +615,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * answer are counted against the same limit by their own count: the cap on elements applies to each of the two, the budget of bytes to
    * both.
    */
+  /** The documents in the order of {@code sortOrder}; equal keys keep the order the documents arrive in. */
+  private static Stream<Document> sortedBy(final Stream<Document> stream, final MongoSortOrder sortOrder) {
+    final List<MongoSortOrder.Entry<Document>> entries = new ArrayList<>();
+    stream.forEachOrdered(document -> entries.add(new MongoSortOrder.Entry<>(sortOrder.keyOf(document), entries.size(), document)));
+    entries.sort((a, b) -> sortOrder.compare(a.keys, b.keys));
+    return entries.stream().map(entry -> entry.value);
+  }
+
   private static Stream<Document> heldBy(final Stream<Document> stream, final OperationHeapLimit heap) {
     final long[] held = { 0L };
     return stream.peek(document -> MongoResultHeap.add(heap, ++held[0], document));
