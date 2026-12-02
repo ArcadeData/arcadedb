@@ -2807,7 +2807,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private static QueryResult.Builder withFacets(final QueryResult.Builder terminalBatch, final FacetResults facets) {
     if (facets != null)
       // the values encoded as the rows' scalars are
-      terminalBatch.setFacets(FacetProtocol.toProto(facets, GrpcTypeConverter::toGrpcValue));
+      terminalBatch.setFacets(FacetProtocol.toProto(facets, GrpcTypeConverter::toGrpcFacetValue));
     return terminalBatch;
   }
 
@@ -5892,9 +5892,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return newEncodingBudget().valuesAt(GrpcEncodingBudget.RECORD_VALUE_DEPTH);
   }
 
-  /** A value that is a message of its own (a facet value): it gets a budget of its own. */
+  /** A facet value: it gets a budget of its own, counting its nesting from where a facet bucket places it. */
   private GrpcValue toGrpcValue(final Object o) {
-    return toGrpcValue(o, null, newEncodingBudget());
+    return toGrpcValue(o, null, newEncodingBudget().valuesAt(GrpcEncodingBudget.FACET_VALUE_DEPTH));
   }
 
   /**

@@ -71,7 +71,7 @@ class GrpcNestingDepthTest extends BaseGraphServerTest {
     db.getSchema().createDocumentType(TYPE);
     db.getSchema().createDocumentType("NestingEmbedded");
     db.transaction(() -> {
-      for (final int depth : new int[] { 10, 32, 33, 100 })
+      for (final int depth : new int[] { 10, 31, 32, 33, 100 })
         store(db, "map", depth, maps(1, depth));
       for (final int depth : new int[] { 48, 49 })
         store(db, "list", depth, lists(1, depth));
@@ -228,6 +228,69 @@ class GrpcNestingDepthTest extends BaseGraphServerTest {
         .isEqualTo(1);
     try (final ResultSet rows = database().query("sql", "select from " + TYPE + " where touched = true")) {
       assertThat(rows.stream().count()).isEqualTo(1);
+    }
+  }
+
+  /**
+   * The value of a facet bucket sits one message deeper than the value of a row's property (GrpcFacets, the entry of the facet,
+   * GrpcFacetResult, GrpcFacetBucket, GrpcValue), so a value a row may still carry is one level too deep for a bucket: counted
+   * from the depth of a row, it went out in facets no client could read.
+   */
+  @Test
+  void aFacetValueIsRefusedWhenAClientCannotParseItAndSentWhenItCan() throws Exception {
+    // a terms facet counts a map as one value and a list by its items, so the list of 49 levels gives a value of 48
+    for (final String facetOf : new String[] { where("map", 32), where("list", 49) }) {
+      final String query = "select shape from " + TYPE + facetOf + " FACETS p TERMS";
+
+      final Outcome<ExecuteQueryResponse> queried = new Outcome<>();
+      service.executeQuery(ExecuteQueryRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).setQuery(query)
+          .build(), queried);
+      queried.assertRefusedAsTooDeep();
+
+      executeCommand(query).assertRefusedAsTooDeep();
+
+      for (final StreamQueryRequest.RetrievalMode mode : StreamQueryRequest.RetrievalMode.values()) {
+        if (mode == StreamQueryRequest.RetrievalMode.UNRECOGNIZED)
+          continue;
+        final Outcome<QueryResult> streamed = new Outcome<>();
+        service.streamQuery(StreamQueryRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials())
+            .setRetrievalMode(mode).setQuery(query).build(), streamed);
+        assertThat(streamed.error).as("%s, %s", mode, facetOf).isInstanceOf(StatusRuntimeException.class);
+        final Status status = ((StatusRuntimeException) streamed.error).getStatus();
+        assertThat(status.getCode()).as("%s, %s", mode, facetOf).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
+        assertThat(status.getDescription()).contains("nested too deeply");
+        // the facets go out on the terminal batch: whatever went out ahead of the refusal is a batch a client reads
+        for (final QueryResult batch : streamed.messages)
+          assertThat(QueryResult.parseFrom(batch.toByteArray()).hasFacets()).as("%s, %s", mode, facetOf).isFalse();
+      }
+    }
+
+    // one level less is a value a client reads, and it is sent: the limit is the decoder's, not one level short of it
+    for (final String facetOf : new String[] { where("map", 31), where("list", 48) }) {
+      final String query = "select shape from " + TYPE + facetOf + " FACETS p TERMS";
+
+      final Outcome<ExecuteQueryResponse> queried = new Outcome<>();
+      service.executeQuery(ExecuteQueryRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).setQuery(query)
+          .build(), queried);
+      assertThat(ExecuteQueryResponse.parseFrom(queried.answer().toByteArray()).getFacets().getResultsOrThrow("p").getBucketsCount())
+          .as(facetOf).isEqualTo(1);
+
+      assertThat(ExecuteCommandResponse.parseFrom(executeCommand(query).answer().toByteArray()).getFacets().getResultsOrThrow("p")
+          .getBucketsCount()).as(facetOf).isEqualTo(1);
+
+      for (final StreamQueryRequest.RetrievalMode mode : StreamQueryRequest.RetrievalMode.values()) {
+        if (mode == StreamQueryRequest.RetrievalMode.UNRECOGNIZED)
+          continue;
+        final Outcome<QueryResult> streamed = new Outcome<>();
+        service.streamQuery(StreamQueryRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials())
+            .setRetrievalMode(mode).setQuery(query).build(), streamed);
+        assertThat(streamed.error).as("%s, %s", mode, facetOf).isNull();
+        int buckets = 0;
+        for (final QueryResult batch : streamed.messages)
+          buckets += QueryResult.parseFrom(batch.toByteArray()).getFacets().getResultsMap().values().stream()
+              .mapToInt(GrpcFacetResult::getBucketsCount).sum();
+        assertThat(buckets).as("%s, %s", mode, facetOf).isEqualTo(1);
+      }
     }
   }
 

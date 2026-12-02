@@ -173,6 +173,18 @@ class GrpcTypeConverter {
   }
 
   /**
+   * As {@link #toGrpcValue(Object)} for the value of a facet bucket, which sits one message deeper in its response than the value
+   * of a row or of a hit does ({@link GrpcEncodingBudget#FACET_VALUE_DEPTH}): its nesting is counted from there (issue #14141).
+   */
+  static GrpcValue toGrpcFacetValue(final Object o) {
+    // a scalar is a message of its own, and the deepest one (a decimal, a timestamp) is far from the limit at this depth
+    final GrpcValue scalar = toGrpcScalar(o);
+    if (scalar != null)
+      return scalar;
+    return toGrpcValue(o, GrpcEncodingBudget.ofDefault().valuesAt(GrpcEncodingBudget.FACET_VALUE_DEPTH));
+  }
+
+  /**
    * As {@link #toGrpcValue(Object)}, charging every value it encodes to {@code budget}, which the caller shares between the
    * values of one outgoing message.
    */

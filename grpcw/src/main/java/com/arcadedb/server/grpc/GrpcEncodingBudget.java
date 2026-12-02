@@ -32,8 +32,12 @@ import io.grpc.StatusRuntimeException;
  * bytes, which is cheaper to take and within a small factor of it.
  * <p>
  * One budget covers one outgoing message (a unary response, a streamed batch, a materialized result), created where the message
- * starts and handed down the recursion. It is single-threaded and keeps no state besides its counter, so charging a value is a
- * subtraction and a comparison.
+ * starts and handed down the recursion. Besides its counter it keeps how deep the value being encoded sits in that message, so
+ * that a value nested deeper than a client reads is refused as well (issue #14141). Charging a value is a subtraction and a
+ * comparison, opening a container an addition and a comparison.
+ * <p>
+ * A budget belongs to one message and to the one thread that encodes it: the counter and the depth are plain fields, and the depth
+ * is only right while every {@link #descend} is undone by its {@link #ascend}. Never share one between messages or threads.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -43,16 +47,25 @@ final class GrpcEncodingBudget {
 
   /**
    * How many messages a protobuf decoder lets one open inside another: {@code CodedInputStream} refuses a message nested deeper with
-   * "Protocol message had too many levels of nesting", and the gRPC marshaller of every client (Java, Go, Python) reads with that
-   * limit. A value encoded deeper is a response nobody can read, which the client reports as a failure to read the message
-   * ({@code CANCELLED: Failed to read message}) with nothing about the value that caused it (issue #14141).
+   * "Protocol message had too many levels of nesting", and the gRPC marshaller of the Java client reads with that limit, as the
+   * Python and C++ ones do. It is the lowest default among the protobuf runtimes (Go reads deeper), so it is the one a response
+   * has to fit. A value encoded deeper is a response those clients cannot read, which they report as a failure to read the
+   * message ({@code CANCELLED: Failed to read message}) with nothing about the value that caused it (issue #14141).
    */
   static final int MAX_MESSAGE_DEPTH          = 100;
   /**
    * How deep the value of a record's property sits in an {@code ExecuteQueryResponse}: QueryResult, GrpcRecord, the entry of the
-   * property, its GrpcValue. The deepest any response places one (a search hit sits as deep), so it is where a budget starts.
+   * property, its GrpcValue. The deepest any response places the value of a record (a search hit sits as deep), so it is where a
+   * budget starts.
    */
   static final int EXECUTE_QUERY_VALUE_DEPTH  = 4;
+  /**
+   * How deep the value of a facet bucket sits in the response or the batch that carries the facets: GrpcFacets, the entry of the
+   * facet, GrpcFacetResult, GrpcFacetBucket, its GrpcValue. One deeper than the value of a row, so a facet value counted from
+   * {@link #EXECUTE_QUERY_VALUE_DEPTH} went out one level past what a client reads. The values a GrpcFacetResult holds itself
+   * (min, max, sum, avg, after) sit one level less deep and are counted from here too: refused one level early, never unreadable.
+   */
+  static final int FACET_VALUE_DEPTH          = 5;
   /**
    * How deep the value of a record's property sits in a response that holds its records itself (the QueryResult of StreamQuery,
    * ExecuteCommandResponse, LookupByRidResponse): GrpcRecord, the entry of the property, its GrpcValue.
@@ -172,7 +185,7 @@ final class GrpcEncodingBudget {
   private static StatusRuntimeException tooDeep() {
     return Status.RESOURCE_EXHAUSTED.withDescription("A value is nested too deeply to encode: a gRPC message carries at most " + MAX_MESSAGE_DEPTH
         + " levels of nested messages (about " + (MAX_MESSAGE_DEPTH - EXECUTE_QUERY_VALUE_DEPTH) / MAP_LEVELS
-        + " levels of maps, embedded documents or rows) and no client could read it; select a part of the value, or read it over HTTP").asRuntimeException();
+        + " levels of maps, embedded documents or rows) and a client could not read it; select a part of the value, or read it over HTTP").asRuntimeException();
   }
 
   private StatusRuntimeException exceeded() {
