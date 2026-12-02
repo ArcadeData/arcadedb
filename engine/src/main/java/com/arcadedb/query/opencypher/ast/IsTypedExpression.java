@@ -26,7 +26,6 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.lang.reflect.Array;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Map;
 
@@ -153,15 +152,20 @@ public class IsTypedExpression implements BooleanExpression {
       return false;
     if (elementName == null)
       return true;
-    final Iterable<?> elements;
-    if (value instanceof Collection<?> coll)
-      elements = coll;
-    else if (value instanceof Object[] arr)
-      elements = Arrays.asList(arr);
-    else
-      return false;
-    for (final Object e : elements)
-      if (!conforms(e, elementName, elementNonNull, null, false))
+    if (value instanceof Collection<?> coll) {
+      for (final Object e : coll)
+        if (!conforms(e, elementName, elementNonNull, null, false))
+          return false;
+      return true;
+    }
+    // an array of any component type, primitive ones included: a numeric list nested in an HTTP parameter and an ARRAY_OF_*
+    // property read back as a long[] / double[] / float[], which valueType() already reports as a LIST (issue #15009)
+    final int length = Array.getLength(value);
+    // the elements of a primitive array all have its component type and none is null: one of them answers for all of them
+    if (value.getClass().getComponentType().isPrimitive())
+      return length == 0 || conforms(Array.get(value, 0), elementName, elementNonNull, null, false);
+    for (int i = 0; i < length; i++)
+      if (!conforms(Array.get(value, i), elementName, elementNonNull, null, false))
         return false;
     return true;
   }
