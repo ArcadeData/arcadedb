@@ -73,8 +73,11 @@ public class MatchEdgeTraverser {
     final ResultInternal result = new ResultInternal(context.getDatabase());
     for (final String prop : sourceRecord.getPropertyNames())
       result.setProperty(prop, sourceRecord.getProperty(prop));
+    MatchBindMatchedStep.copyScore(sourceRecord, result);
 
     result.setProperty(endPointAlias, toResult(nextElement));
+    if (endpointBindsScore())
+      MatchBindMatchedStep.copyScore(nextR, result);
     if (edge.edge.item.getFilter().getDepthAlias() != null)
       result.setProperty(edge.edge.item.getFilter().getDepthAlias(), nextR.getMetadata("$depth"));
 
@@ -115,6 +118,11 @@ public class MatchEdgeTraverser {
 
   protected Object toResult(final Document nextElement) {
     return new ResultInternal(nextElement);
+  }
+
+  /** Whether the rows keep the {@code $score} the node this hop reaches is matched with (issue #14935). */
+  protected boolean endpointBindsScore() {
+    return edge != null && edge.edge.in.bindsScore;
   }
 
   protected String getStartingPointAlias() {
@@ -236,6 +244,8 @@ public class MatchEdgeTraverser {
     }
 
     final Iterable<ResultInternal> result;
+    // the node a sub-item of a .(...) item reaches is an intermediate one, not the endpoint
+    final boolean bindsScore = item == this.item && endpointBindsScore();
 
     if (whileCondition == null && maxDepth == null) { // in this case starting point is not returned and only one level depth is
       // evaluated
@@ -285,6 +295,9 @@ public class MatchEdgeTraverser {
                 iCommandContext.setVariable("currentMatch", elem);
                 if (matchesFilters(iCommandContext, theFilter, elem) && matchesClass(theClassName, elem) && matchesCluster(
                     theClusterId, elem) && matchesRid(iCommandContext, theTargetRid, elem)) {
+                  // THE NEXT CANDIDATE IS EVALUATED BEFORE THIS ROW IS PROJECTED: IT KEEPS ITS OWN $score (ISSUE #14935)
+                  if (bindsScore)
+                    MatchBindMatchedStep.keepScore(next, iCommandContext);
                   nextElement = next;
                   break;
                 }
@@ -316,7 +329,7 @@ public class MatchEdgeTraverser {
       final Integer theClusterId = clusterId;
       final Rid theTargetRid = targetRid;
       result = () -> new DepthFirstPaths(iCommandContext, startingPoint, depth, pathToHere, theFilter, theWhileCondition,
-          theMaxDepth, theClassName, theClusterId, theTargetRid);
+          theMaxDepth, theClassName, theClusterId, theTargetRid, bindsScore);
     }
     return result;
   }
@@ -350,6 +363,7 @@ public class MatchEdgeTraverser {
     private final Integer              clusterId;
     private final Rid                  targetRid;
     private final boolean              againstThePattern;
+    private final boolean              bindsScore;
     private final WorkGuard            guard;
     private       OperationHeapLimit   heapLimit;
     /** The vertex of each frame: frame {@code i} is at depth {@code startDepth + i}. */
@@ -364,7 +378,7 @@ public class MatchEdgeTraverser {
 
     private DepthFirstPaths(final CommandContext context, final Identifiable start, final int startDepth,
         final List<Identifiable> pathToHere, final WhereClause filter, final WhereClause whileCondition, final Integer maxDepth,
-        final String className, final Integer clusterId, final Rid targetRid) {
+        final String className, final Integer clusterId, final Rid targetRid, final boolean bindsScore) {
       this.context = context;
       this.start = start;
       this.startDepth = startDepth;
@@ -376,6 +390,7 @@ public class MatchEdgeTraverser {
       this.clusterId = clusterId;
       this.targetRid = targetRid;
       this.againstThePattern = walksAgainstThePattern();
+      this.bindsScore = bindsScore;
       this.guard = WorkGuard.forCommandDeadline(context);
     }
 
@@ -444,6 +459,8 @@ public class MatchEdgeTraverser {
           path = new ResultInternal(vertex.getRecord());
           path.setMetadata("$depth", depth);
           path.setMetadata("$matchPath", pathTo(vertex));
+          if (bindsScore)
+            MatchBindMatchedStep.keepScore(path, context);
         }
 
         Iterator<ResultInternal> pending = null;
