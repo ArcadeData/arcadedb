@@ -65,6 +65,13 @@ class MatchTypeLiteralParameterTest extends TestHelper {
   }
 
   @Test
+  void sameTextWithAnotherBoundTypeInsideSelect() {
+    final String text = "SELECT k FROM (MATCH {type: :t, as: x} RETURN x.k AS k)";
+    assertThat(keys(database.query("sql", text, Map.of("t", "P")))).containsExactly(1);
+    assertThat(keys(database.query("sql", text, Map.of("t", "Q")))).containsExactly(2);
+  }
+
+  @Test
   void positionalParameter() {
     assertThat(keys(database.query("sql", "MATCH {type: ?, as: x} RETURN x.k AS k", "Q"))).containsExactly(2);
   }
@@ -85,7 +92,7 @@ class MatchTypeLiteralParameterTest extends TestHelper {
 
   @Test
   void parameterThatIsNotATypeNameIsRefused() {
-    assertThatThrownBy(() -> database.query("sql", "MATCH {type: :t, as: x} RETURN x.k AS k", Map.of("t", 12)))
+    assertThatThrownBy(() -> keys(database.query("sql", "MATCH {type: :t, as: x} RETURN x.k AS k", Map.of("t", 12))))
         .isInstanceOf(TypeMismatchException.class).hasMessageContaining(":t").hasMessageContaining("type name");
   }
 
