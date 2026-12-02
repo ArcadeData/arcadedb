@@ -53,6 +53,8 @@ class SchemaStatementRefusedByCompactionTest extends TestHelper {
     database.command("sql", "CREATE INDEX ON Base (b) NOTUNIQUE");
     database.command("sql", "CREATE INDEX ON Mid (c) NOTUNIQUE");
     database.command("sql", "CREATE INDEX ON Mid (d) NOTUNIQUE");
+    // a second index on the properties Mid.c and Mid.d: DROP PROPERTY ... FORCE drops two indexes together
+    database.command("sql", "CREATE INDEX ON Mid (c, d) NOTUNIQUE");
     database.transaction(() -> {
       for (int i = 0; i < 20; i++)
         database.command("sql", "INSERT INTO Mid SET a = " + i + ", b = " + i + ", c = " + i + ", d = 'x" + i + "'");
@@ -70,7 +72,7 @@ class SchemaStatementRefusedByCompactionTest extends TestHelper {
     return count;
   }
 
-  /** The hierarchy, the indexes with the buckets they cover and the record count of every type, as a list of lines. */
+  /** The hierarchy, the properties, the indexes with the buckets they cover and the record count of every type, as a list of lines. */
   private List<String> shape() {
     final List<String> lines = new ArrayList<>();
     for (final DocumentType type : database.getSchema().getTypes()) {
@@ -82,7 +84,9 @@ class SchemaStatementRefusedByCompactionTest extends TestHelper {
       for (final var bucket : type.getBuckets(false))
         buckets.add(bucket.getName());
       buckets.sort(null);
-      lines.add("type " + type.getName() + " supers=" + superTypes + " buckets=" + buckets + " records="
+      final List<String> properties = new ArrayList<>(type.getPropertyNames());
+      properties.sort(null);
+      lines.add("type " + type.getName() + " supers=" + superTypes + " buckets=" + buckets + " properties=" + properties + " records="
           + scanCount(type.getName()));
       for (final TypeIndex index : type.getAllIndexes(false))
         lines.add("  index " + index.getName() + " subIndexes=" + index.getIndexesOnBuckets().length);
@@ -201,6 +205,35 @@ class SchemaStatementRefusedByCompactionTest extends TestHelper {
   }
 
   @Test
+  void dropPropertyForceRefusedByTheCompactionOfTheFirstIndexKeepsThePropertyAndEveryIndex() {
+    assertRefusedWhileCompactingThenRuns("DROP PROPERTY Mid.c FORCE", "Mid[c]");
+  }
+
+  @Test
+  void dropPropertyForceRefusedByTheCompactionOfTheSecondIndexKeepsThePropertyAndEveryIndex() {
+    assertRefusedWhileCompactingThenRuns("DROP PROPERTY Mid.c FORCE", "Mid[c,d]");
+  }
+
+  @Test
+  void aCompactionThatIsOnlyScheduledRefusesTheStatementToo() {
+    createHierarchy();
+    final List<String> before = shape();
+    final IndexInternal busy = subIndexOf("Mid[d]");
+
+    assertThat(busy.scheduleCompaction()).isTrue();
+    try {
+      assertThatThrownBy(() -> database.command("sql", "DROP TYPE Mid UNSAFE")).isInstanceOf(NeedRetryException.class);
+      assertThat(shape()).as("the schema after the refused statement").isEqualTo(before);
+    } finally {
+      assertThat(busy.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
+          IndexInternal.INDEX_STATUS.AVAILABLE)).isTrue();
+    }
+
+    database.command("sql", "DROP TYPE Mid UNSAFE");
+    assertThat(database.getSchema().existsType("Mid")).isFalse();
+  }
+
+  @Test
   void aCompactionThatEndsLeavesTheIndexesAvailableForTheNextCompaction() {
     createHierarchy();
     final IndexInternal busy = subIndexOf("Mid[d]");
@@ -213,6 +246,49 @@ class SchemaStatementRefusedByCompactionTest extends TestHelper {
       assertThat(other.scheduleCompaction()).isTrue();
     } finally {
       endCompaction(busy);
+      assertThat(other.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
+          IndexInternal.INDEX_STATUS.AVAILABLE)).isTrue();
+    }
+  }
+
+  @Test
+  void aStatementThatFailsAfterTheIndexesWereTakenGivesThemBack() {
+    createHierarchy();
+    final List<IndexInternal> subIndexes = new ArrayList<>(List.of(((TypeIndex) database.getSchema().getIndexByName("Mid[d]")).getIndexesOnBuckets()));
+    assertThat(subIndexes).isNotEmpty();
+    final List<IndexInternal> compactableInside = new ArrayList<>();
+
+    assertThatThrownBy(() -> database.getSchema().getEmbedded().executeDroppingFiles("do something", List.of(), List.of(), subIndexes, () -> {
+      // out of service for the whole mutation: no compaction can take them
+      for (final IndexInternal subIndex : subIndexes)
+        if (subIndex.scheduleCompaction())
+          compactableInside.add(subIndex);
+      throw new IllegalStateException("the mutation failed");
+    })).isInstanceOf(IllegalStateException.class).hasMessage("the mutation failed");
+
+    assertThat(compactableInside).as("the indexes a compaction could take while the statement ran").isEmpty();
+    for (final IndexInternal subIndex : subIndexes) {
+      assertThat(subIndex.scheduleCompaction()).as("%s given back after the failure", subIndex.getName()).isTrue();
+      assertThat(subIndex.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
+          IndexInternal.INDEX_STATUS.AVAILABLE)).isTrue();
+    }
+  }
+
+  @Test
+  void anIndexTheStatementDroppedStaysDroppedAndTheOthersStayInService() {
+    createHierarchy();
+    final List<IndexInternal> dropped = new ArrayList<>(List.of(((TypeIndex) database.getSchema().getIndexByName("Mid[d]")).getIndexesOnBuckets()));
+    final List<IndexInternal> kept = new ArrayList<>(List.of(((TypeIndex) database.getSchema().getIndexByName("Mid[c]")).getIndexesOnBuckets()));
+
+    database.command("sql", "DROP INDEX `Mid[d]`");
+
+    assertThat(database.getSchema().existsIndex("Mid[d]")).isFalse();
+    for (final IndexInternal subIndex : dropped)
+      assertThat(database.getSchema().existsIndex(subIndex.getName())).as("%s after the drop", subIndex.getName()).isFalse();
+    for (final IndexInternal subIndex : kept) {
+      assertThat(subIndex.scheduleCompaction()).as("%s was not touched by the drop", subIndex.getName()).isTrue();
+      assertThat(subIndex.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
+          IndexInternal.INDEX_STATUS.AVAILABLE)).isTrue();
     }
   }
 

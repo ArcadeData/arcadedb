@@ -2813,6 +2813,7 @@ public class LocalSchema implements Schema {
         final IndexInternal index = lookupIndex(indexName);
         if (index != null) {
           fileIds.addAll(index.getFileIds());
+          // a type index is dropped through its sub-indexes, which are the ones a compaction holds: getIndexesOnBuckets() lists every one
           if (index instanceof TypeIndex typeIndex)
             subIndexes.addAll(Arrays.asList(typeIndex.getIndexesOnBuckets()));
           else
@@ -4235,11 +4236,21 @@ public class LocalSchema implements Schema {
     return taken;
   }
 
-  /** Gives back the indexes {@link #takeIndexesOutOfServiceForDrop} took and the statement did not drop. */
+  /**
+   * Gives back the indexes {@link #takeIndexesOutOfServiceForDrop} took and the statement did not drop. Not the sub-indexes of a type
+   * index whose drop has started ({@link TypeIndex#isDropping()}): a drop that fails past its first sub-index leaves the survivors out
+   * of service on purpose, the wrapper answers no query until the drop is run again, and a survivor given back could be taken by a
+   * compaction that refuses that run.
+   */
   private void giveBackIndexes(final List<IndexInternal> taken) {
-    for (final IndexInternal index : taken)
+    for (final IndexInternal index : taken) {
+      final TypeIndex typeIndex = index.getTypeIndex();
+      if (typeIndex != null && typeIndex.isDropping())
+        continue;
+
       if (lookupIndex(index.getName()) == index)
         index.setStatus(UNAVAILABLE_ONLY, IndexInternal.INDEX_STATUS.AVAILABLE);
+    }
   }
 
   /**
