@@ -363,8 +363,8 @@ public class Issue12130InsertStreamBatchesAcrossChunksIT extends BaseGrpcServerT
   }
 
   /**
-   * {@code validate_only} stores nothing and holds no transaction, so a session that goes on after a failed chunk does not
-   * begin one: the chunks after it are validated as before and nothing is stored.
+   * {@code validate_only} stores nothing: a session that goes on after a failed chunk starts its dry run over in a new
+   * transaction (issue #14734), the chunks after it are validated as before and nothing is stored.
    */
   @Test
   void insertBidirectionalValidateOnlyGoesOnAfterAFailedChunk() throws Exception {
