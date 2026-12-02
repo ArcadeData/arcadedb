@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
@@ -43,12 +44,13 @@ public class ContainsAllCondition extends BooleanExpression {
   }
 
   public boolean execute(final Object left, final Object right) {
-    return execute(left, right, null, null);
+    return execute(left, right, null, null, null);
   }
 
-  private boolean execute(Object left, final Object right, final ContainsLookup leftLookup, final ContainsLookup rightLookup) {
+  private boolean execute(Object left, final Object right, final ContainsLookup leftLookup, final ContainsLookup rightLookup,
+      final Database database) {
     if (left instanceof Collection<?> leftCollection)
-      return containsAll(leftCollection, right, leftLookup, rightLookup);
+      return containsAll(leftCollection, right, leftLookup, rightLookup, database);
 
     if (left instanceof Iterable<?> iterable)
       left = iterable.iterator();
@@ -60,16 +62,16 @@ public class ContainsAllCondition extends BooleanExpression {
       final List<Object> leftItems = new ArrayList<>();
       while (leftIterator.hasNext())
         leftItems.add(leftIterator.next());
-      return containsAll(leftItems, right, leftLookup, rightLookup);
+      return containsAll(leftItems, right, leftLookup, rightLookup, database);
     }
 
     // A scalar left operand is the one-element collection it stands for (issue #8436, see ContainsAnyCondition): it
     // contains all of the right-hand items only when every one of them equals it. A missing value stays false.
-    return left != null && containsAll(Collections.singletonList(left), right, null, rightLookup);
+    return left != null && containsAll(Collections.singletonList(left), right, null, rightLookup, database);
   }
 
   private static boolean containsAll(final Collection<?> leftCollection, final Object right, final ContainsLookup leftLookup,
-      final ContainsLookup rightLookup) {
+      final ContainsLookup rightLookup, final Database database) {
     // An operand that is the same on every row is hashed once (issue #11703). A hashed left operand answers each right item
     // directly; a hashed right operand is contained when the row's items reach every one of its distinct keys
     if (leftLookup == null && rightLookup != null) {
@@ -80,9 +82,9 @@ public class ContainsAllCondition extends BooleanExpression {
 
     final Iterator<?> items = searchedItems(right);
     if (items == null)
-      return containsItem(leftCollection, right, leftLookup);
+      return containsItem(leftCollection, right, leftLookup, database);
     while (items.hasNext())
-      if (!containsItem(leftCollection, items.next(), leftLookup))
+      if (!containsItem(leftCollection, items.next(), leftLookup, database))
         return false;
     return true;
   }
@@ -105,9 +107,9 @@ public class ContainsAllCondition extends BooleanExpression {
     return false;
   }
 
-  private static boolean containsItem(final Collection<?> collection, final Object item, final ContainsLookup lookup) {
+  private static boolean containsItem(final Collection<?> collection, final Object item, final ContainsLookup lookup, final Database database) {
     final Boolean found = lookup != null ? lookup.contains(item) : null;
-    return found != null ? found : containsItem(collection, item);
+    return found != null ? found : containsItem(collection, item, database);
   }
 
   /**
@@ -147,12 +149,12 @@ public class ContainsAllCondition extends BooleanExpression {
     return null;
   }
 
-  private static boolean containsItem(final Collection<?> collection, final Object item) {
+  private static boolean containsItem(final Collection<?> collection, final Object item, final Database database) {
     for (final Object o : collection) {
       if (o == null) {
         if (item == null)
           return true;
-      } else if (QueryOperatorEquals.equals(o, item))
+      } else if (QueryOperatorEquals.equals(database, o, item, null))
         return true;
     }
     return false;
@@ -166,7 +168,7 @@ public class ContainsAllCondition extends BooleanExpression {
       final Object leftValue = leftConstant != null ? leftConstant.value() : left.execute(currentRecord, context);
       final Object rightValue = rightConstant != null ? rightConstant.value() : right.execute(currentRecord, context);
       return execute(leftValue, rightValue, leftLookup(leftConstant, leftValue, context),
-          rightLookup(rightConstant, rightValue, context));
+          rightLookup(rightConstant, rightValue, context), context.getDatabase());
     }
     return evaluateBlock(left.execute(currentRecord, context), context);
   }
@@ -179,7 +181,7 @@ public class ContainsAllCondition extends BooleanExpression {
       final Object leftValue = leftConstant != null ? leftConstant.value() : left.execute(currentRecord, context);
       final Object rightValue = rightConstant != null ? rightConstant.value() : right.execute(currentRecord, context);
       return execute(leftValue, rightValue, leftLookup(leftConstant, leftValue, context),
-          rightLookup(rightConstant, rightValue, context));
+          rightLookup(rightConstant, rightValue, context), context.getDatabase());
     }
     return evaluateBlock(left.execute(currentRecord, context), context);
   }

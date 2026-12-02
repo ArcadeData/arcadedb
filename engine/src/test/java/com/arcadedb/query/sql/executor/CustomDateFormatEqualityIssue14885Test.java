@@ -40,12 +40,14 @@ class CustomDateFormatEqualityIssue14885Test extends TestHelper {
     database.command("sql", "CREATE PROPERTY E.t DATETIME");
     database.command("sql", "CREATE PROPERTY E.s STRING");
     database.command("sql", "CREATE PROPERTY E.ts STRING");
+    database.command("sql", "CREATE PROPERTY E.ds LIST OF DATE");
+    database.command("sql", "CREATE PROPERTY E.m MAP OF DATE");
     database.command("sql", "ALTER DATABASE `arcadedb.dateFormat` 'dd/MM/yyyy'");
     database.command("sql", "ALTER DATABASE `arcadedb.dateTimeFormat` 'dd/MM/yyyy HH:mm:ss'");
     database.transaction(() -> {
       // 2020-06-05: read as 6 May by an ISO or a month-first reading, so only the database format matches
-      database.command("sql", "INSERT INTO E SET d = '05/06/2020', t = '05/06/2020 13:45:00', s = '05/06/2020', ts = '05/06/2020 13:45:00'");
-      database.command("sql", "INSERT INTO E SET d = '07/06/2020', t = '07/06/2020 08:00:00', s = 'x', ts = 'x'");
+      database.command("sql", "INSERT INTO E SET d = '05/06/2020', t = '05/06/2020 13:45:00', s = '05/06/2020', ts = '05/06/2020 13:45:00', ds = ['05/06/2020'], m = {'k': '05/06/2020'}");
+      database.command("sql", "INSERT INTO E SET d = '07/06/2020', t = '07/06/2020 08:00:00', s = 'x', ts = 'x', ds = ['07/06/2020'], m = {'k': '07/06/2020'}");
     });
   }
 
@@ -60,6 +62,7 @@ class CustomDateFormatEqualityIssue14885Test extends TestHelper {
     assertThat(projection("d IN ['01/01/2001', '05/06/2020']")).isTrue();
     assertThat(projection("d NOT IN ['05/06/2020']")).isFalse();
     assertThat(projection("d = s")).isTrue();
+    assertThat(projection("'05/06/2020' = d")).isTrue();
     assertThat(projection("d IN [s]")).isTrue();
     assertThat(projection("d IN (SELECT s FROM E WHERE s <> 'x')")).isTrue();
     // ISO text still matches
@@ -74,6 +77,16 @@ class CustomDateFormatEqualityIssue14885Test extends TestHelper {
     assertThat(projection("t NOT IN ['05/06/2020 13:45:00']")).isFalse();
     assertThat(projection("t = ts")).isTrue();
     assertThat(projection("t = '2020-06-05 13:45:00'")).isTrue();
+  }
+
+  @Test
+  void containsReadsTheDatabaseFormat() {
+    assertThat(projection("ds CONTAINS '05/06/2020'")).isTrue();
+    assertThat(projection("ds CONTAINSANY ['05/06/2020']")).isTrue();
+    assertThat(projection("ds CONTAINSALL ['05/06/2020']")).isTrue();
+    assertThat(projection("ds CONTAINS '07/06/2020'")).isFalse();
+    assertThat(projection("m CONTAINSVALUE '05/06/2020'")).isTrue();
+    assertThat(count("SELECT count(*) AS c FROM E WHERE ds CONTAINS '05/06/2020'")).isEqualTo(1L);
   }
 
   @Test
