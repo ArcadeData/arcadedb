@@ -1725,11 +1725,13 @@ json
 /**
  * Record ID: #bucket:position or {rid: expression}
  * Supports negative cluster IDs: #-1:-1
+ * <p>
+ * The two numbers of a RID are tokens of the rule itself, not a rule each: a list of thousands of RIDs is the FROM target of a
+ * statement that is parsed on every execution (issue #13239), and a rule context per number is more than the number costs.
  */
 rid
     : LBRACE (RID_ATTR | RID_STRING) COLON expression RBRACE
-    | integer COLON integer
-    | HASH integer COLON integer
+    | HASH? bucketSign=MINUS? bucket=INTEGER_LITERAL COLON positionSign=MINUS? position=INTEGER_LITERAL
     ;
 
 /**
@@ -1737,13 +1739,6 @@ rid
  */
 pInteger
     : INTEGER_LITERAL
-    ;
-
-/**
- * Integer (positive or negative)
- */
-integer
-    : MINUS? INTEGER_LITERAL
     ;
 
 /**
