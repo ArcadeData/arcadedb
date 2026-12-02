@@ -220,56 +220,146 @@ public class GrpcGraphBatchLoadIT extends BaseGrpcServerTest {
   // Regression: #14527
   /**
    * A temporary id names one vertex, as HTTP /batch refuses it since #11801. A second vertex declaring it took the id over, and
-   * the edges that named it attached to the later vertex only. Refused whether the first declaration is still buffered or
-   * already flushed (a vertex buffer of 1 flushes every vertex on its own).
+   * the edges that named it attached to the later vertex only. It is refused on the vertex that repeats it, before that vertex is
+   * buffered, wherever the first declaration is: still in the vertex buffer, already flushed because the buffer was full (a
+   * buffer of 1 flushes every vertex on its own), or already flushed because the next vertex has another type.
+   * <p>
+   * What the load flushed before the refusal stays committed and the trailer reports it, like for any other failure of the
+   * stream; the repeated declaration is never created, and no edge is written.
    */
   @Test
   void aTempIdDeclaredTwiceIsRefused() throws Exception {
     createBatchTypes();
-    final long edgesBefore = getServerDatabase(0, getDatabaseName()).countType("GuardLink", false);
 
-    for (final int vertexBatchSize : new int[] { 0, 1 }) {
-      final AtomicReference<Throwable> failure = new AtomicReference<>();
-      final CountDownLatch done = new CountDownLatch(1);
-      final StreamObserver<GraphBatchChunk> load = asyncAuthenticatedStub.graphBatchLoad(new StreamObserver<>() {
-        @Override
-        public void onNext(final GraphBatchResult result) {
-        }
+    // Still buffered when the second declaration arrives: nothing of the load was flushed, so nothing of it is stored
+    assertSecondDeclarationRefused(0, "GuardNode", 0);
+    // Flushed by the vertex buffer: the first declaration is stored, the second never is
+    assertSecondDeclarationRefused(1, "GuardNode", 1);
+    // Flushed by the change of type, which comes before the check on the second declaration
+    assertSecondDeclarationRefused(0, "GuardOtherNode", 1);
+  }
 
-        @Override
-        public void onError(final Throwable t) {
-          failure.set(t);
-          done.countDown();
-        }
+  /**
+   * The check must not refuse what is valid: every temp_id of a load that spans several vertex buffers and a change of type is
+   * declared once, and the edges that name them are connected.
+   */
+  @Test
+  void distinctTempIdsAcrossVertexBuffersAreAccepted() throws Exception {
+    createBatchTypes();
+    final Database db = getServerDatabase(0, getDatabaseName());
+    final long edgesBefore = db.countType("GuardLink", false);
 
-        @Override
-        public void onCompleted() {
-          done.countDown();
-        }
-      });
+    final AtomicReference<GraphBatchResult> result = new AtomicReference<>();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final CountDownLatch done = new CountDownLatch(1);
+    final StreamObserver<GraphBatchChunk> load = asyncAuthenticatedStub.graphBatchLoad(new StreamObserver<>() {
+      @Override
+      public void onNext(final GraphBatchResult r) {
+        result.set(r);
+      }
 
-      final GraphBatchChunk.Builder chunk = GraphBatchChunk.newBuilder().setDatabase(getDatabaseName());
-      if (vertexBatchSize > 0)
-        chunk.setOptions(GraphBatchOptions.newBuilder().setVertexBatchSize(vertexBatchSize).build());
-      for (final String tempId : new String[] { "dup", "dup", "other" })
-        chunk.addRecords(GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.VERTEX).setTypeName("GuardNode").setTempId(tempId)
-            .putProperties("name", stringValue(tempId)));
-      chunk.addRecords(GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.EDGE).setTypeName("GuardLink").setFromRef("dup")
-          .setToRef("other"));
-      load.onNext(chunk.build());
-      load.onCompleted();
+      @Override
+      public void onError(final Throwable t) {
+        failure.set(t);
+        done.countDown();
+      }
 
-      assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
-      assertThat(failure.get()).as("vertex buffer %d", vertexBatchSize).isInstanceOf(StatusRuntimeException.class);
-      final Status status = ((StatusRuntimeException) failure.get()).getStatus();
-      assertThat(status.getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
-      assertThat(status.getDescription()).contains("temp_id 'dup'").contains("already declared");
-    }
+      @Override
+      public void onCompleted() {
+        done.countDown();
+      }
+    });
 
-    assertThat(getServerDatabase(0, getDatabaseName()).countType("GuardLink", false)).isEqualTo(edgesBefore);
+    final GraphBatchChunk.Builder chunk = GraphBatchChunk.newBuilder().setDatabase(getDatabaseName())
+        .setOptions(GraphBatchOptions.newBuilder().setVertexBatchSize(2).build());
+    for (int i = 0; i < 5; i++)
+      chunk.addRecords(graphBatchVertex("GuardNode", "a" + i));
+    for (int i = 0; i < 3; i++)
+      chunk.addRecords(graphBatchVertex("GuardOtherNode", "b" + i));
+    // Vertices without a temp_id are not declarations: any number of them is accepted
+    chunk.addRecords(GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.VERTEX).setTypeName("GuardOtherNode"));
+    chunk.addRecords(GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.VERTEX).setTypeName("GuardOtherNode"));
+    chunk.addRecords(GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.EDGE).setTypeName("GuardLink").setFromRef("a0")
+        .setToRef("b2"));
+    load.onNext(chunk.build());
+    load.onCompleted();
+
+    assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
+    assertThat(failure.get()).as("a load whose temp_ids are all distinct must not fail").isNull();
+    assertThat(result.get().getVerticesCreated()).isEqualTo(10);
+    assertThat(result.get().getEdgesCreated()).isEqualTo(1);
+    assertThat(result.get().getIdMappingSize()).as("only the vertices that declared a temp_id are mapped").isEqualTo(8);
+    assertThat(db.countType("GuardLink", false)).isEqualTo(edgesBefore + 1);
+  }
+
+  /**
+   * Streams {@code dup, dup, other} and an edge between them, the second {@code dup} being of {@code secondType}, and asserts the
+   * load fails with {@code INVALID_ARGUMENT} naming the id, that exactly {@code committed} vertices are in the database and on
+   * the partial-commit trailer, and that no edge was written.
+   */
+  private void assertSecondDeclarationRefused(final int vertexBatchSize, final String secondType, final long committed)
+      throws Exception {
+    final Database db = getServerDatabase(0, getDatabaseName());
+    final long verticesBefore = db.countType("GuardNode", false) + db.countType("GuardOtherNode", false);
+    final long edgesBefore = db.countType("GuardLink", false);
+
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final CountDownLatch done = new CountDownLatch(1);
+    final StreamObserver<GraphBatchChunk> load = asyncAuthenticatedStub.graphBatchLoad(new StreamObserver<>() {
+      @Override
+      public void onNext(final GraphBatchResult result) {
+      }
+
+      @Override
+      public void onError(final Throwable t) {
+        failure.set(t);
+        done.countDown();
+      }
+
+      @Override
+      public void onCompleted() {
+        done.countDown();
+      }
+    });
+
+    final GraphBatchChunk.Builder chunk = GraphBatchChunk.newBuilder().setDatabase(getDatabaseName());
+    if (vertexBatchSize > 0)
+      chunk.setOptions(GraphBatchOptions.newBuilder().setVertexBatchSize(vertexBatchSize).build());
+    chunk.addRecords(graphBatchVertex("GuardNode", "dup"));
+    chunk.addRecords(graphBatchVertex(secondType, "dup"));
+    chunk.addRecords(graphBatchVertex(secondType, "other"));
+    chunk.addRecords(GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.EDGE).setTypeName("GuardLink").setFromRef("dup")
+        .setToRef("other"));
+    load.onNext(chunk.build());
+    load.onCompleted();
+
+    final String scenario = "vertex buffer " + vertexBatchSize + ", second type " + secondType;
+    assertThat(done.await(30, TimeUnit.SECONDS)).as(scenario).isTrue();
+    assertThat(failure.get()).as(scenario).isInstanceOf(StatusRuntimeException.class);
+    final StatusRuntimeException refusal = (StatusRuntimeException) failure.get();
+    assertThat(refusal.getStatus().getCode()).as(scenario).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    assertThat(refusal.getStatus().getDescription()).as(scenario).contains("temp_id 'dup'").contains("already declared");
+
+    final GraphBatchResult partial = refusal.getTrailers().get(GraphBatchProtocol.RESULT_TRAILER);
+    assertThat(partial).as("the trailer of a failed load: " + scenario).isNotNull();
+    assertThat(partial.getVerticesCreated()).as("committed before the refusal: " + scenario).isEqualTo(committed);
+    assertThat(partial.getPartialCommit()).as(scenario).isEqualTo(committed > 0);
+
+    assertThat(db.countType("GuardNode", false) + db.countType("GuardOtherNode", false))
+        .as("the repeated declaration is never created: " + scenario).isEqualTo(verticesBefore + committed);
+    assertThat(db.countType("GuardLink", false)).as("no edge is written: " + scenario).isEqualTo(edgesBefore);
+  }
+
+  private GraphBatchRecord.Builder graphBatchVertex(final String typeName, final String tempId) {
+    return GraphBatchRecord.newBuilder().setKind(GraphBatchRecord.Kind.VERTEX).setTypeName(typeName).setTempId(tempId)
+        .putProperties("name", stringValue(tempId));
   }
 
   private void createBatchTypes() {
+    authenticatedStub.executeCommand(ExecuteCommandRequest.newBuilder()
+        .setDatabase(getDatabaseName())
+        .setCommand("CREATE VERTEX TYPE GuardOtherNode IF NOT EXISTS")
+        .build());
     authenticatedStub.executeCommand(ExecuteCommandRequest.newBuilder()
         .setDatabase(getDatabaseName())
         .setCommand("CREATE VERTEX TYPE GuardNode IF NOT EXISTS")

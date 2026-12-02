@@ -3523,8 +3523,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // Vertex accumulation state
     final ArrayList<Object[]> vertexPropsBatch = new ArrayList<>();
     final ArrayList<String> vertexTempIds = new ArrayList<>();
-    // Every temp_id the load declared, flushed or still buffered: a second declaration is refused (issue #14527)
-    final Set<String> declaredTempIds = new HashSet<>();
+    // The temp_ids of the buffered vertices. Those of the flushed ones are in tempIdMap, so between the two a temp_id that was
+    // already declared is known (issue #14527) without a second structure that grows with the whole load: this one is emptied
+    // at every flush, so it never outgrows the vertex buffer
+    final Set<String> bufferedTempIds = new HashSet<>();
     final String[] currentType = { null };
     final long[] counts = new long[2]; // [0]=vertices, [1]=edges
     final boolean[] inEdgePhase = { false };
@@ -3656,7 +3658,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // Flush remaining vertices on transition to edge phase
               if (!inEdgePhase[0]) {
                 if (!vertexPropsBatch.isEmpty())
-                  counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+                  counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
                 inEdgePhase[0] = true;
               }
               processEdge(batch, rec, dbRef.get(), tempIdMap);
@@ -3668,13 +3670,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // Type change -> flush
               final String prevType = currentType[0];
               if (prevType != null && !prevType.equals(rec.getTypeName()))
-                counts[0] += flushVertexBatch(batch, prevType, vertexPropsBatch, vertexTempIds, tempIdMap);
+                counts[0] += flushVertexBatch(batch, prevType, vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
               currentType[0] = rec.getTypeName();
 
               final String tempId = rec.getTempId().isEmpty() ? null : rec.getTempId();
               // A temporary id names one vertex, as HTTP /batch refuses it (#11801): a second one took the id over, and the
-              // edges that named it attached to the later vertex only (issue #14527)
-              if (tempId != null && !declaredTempIds.add(tempId))
+              // edges that named it attached to the later vertex only (issue #14527). Refused before the vertex is buffered, so
+              // it is never created: the flushed vertices are in tempIdMap, the buffered ones in bufferedTempIds
+              if (tempId != null && (tempIdMap.containsKey(tempId) || !bufferedTempIds.add(tempId)))
                 throw new IllegalArgumentException("Vertex record declares temp_id '" + tempId
                     + "', which an earlier vertex record of the load already declared. A temporary id names one vertex: give every"
                     + " vertex its own temp_id, or none if no edge references it");
@@ -3683,7 +3686,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               vertexTempIds.add(tempId);
 
               if (vertexPropsBatch.size() >= vertexBatchSize[0])
-                counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+                counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
             }
           }
         } catch (final Exception e) {
@@ -3749,7 +3752,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
           // Flush remaining vertices
           if (!vertexPropsBatch.isEmpty())
-            counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+            counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
 
           // Close batch -> flushes edges, connects incoming edges
           batch.close();
@@ -4708,8 +4711,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return rid;
   }
 
+  /**
+   * Creates the buffered vertices and moves their temporary ids from {@code bufferedTempIds} to {@code tempIdMap}: from then on
+   * an id is known by the map, which {@code graphBatchLoad} reads together with the buffered ids to refuse a temporary id that
+   * a second vertex declares (issue #14527).
+   */
   private int flushVertexBatch(final GraphBatch batch, final String typeName,
-      final List<Object[]> propsBatch, final List<String> tempIds, final Map<String, RID> tempIdMap) {
+      final List<Object[]> propsBatch, final List<String> tempIds, final Set<String> bufferedTempIds,
+      final Map<String, RID> tempIdMap) {
     final int count = propsBatch.size();
     final Object[][] propsArray = propsBatch.toArray(new Object[count][]);
     final RID[] rids = batch.createVertices(typeName, propsArray);
@@ -4720,6 +4729,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     }
     propsBatch.clear();
     tempIds.clear();
+    bufferedTempIds.clear();
     return count;
   }
 
