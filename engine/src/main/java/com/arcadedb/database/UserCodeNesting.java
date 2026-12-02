@@ -38,14 +38,14 @@ import com.arcadedb.exception.CommandSemanticException;
  * avoids on those paths (no string is built until an entry is refused).
  */
 public final class UserCodeNesting {
+  private static final ThreadLocal<int[]> DEPTH = ThreadLocal.withInitial(() -> new int[1]);
+
   /** Raised when user code nests deeper than {@link GlobalConfiguration#USER_CODE_MAX_NESTING}. */
   public static class UserCodeNestingException extends CommandSemanticException {
     public UserCodeNestingException(final String message) {
       super(message);
     }
   }
-
-  private static final ThreadLocal<int[]> DEPTH = ThreadLocal.withInitial(() -> new int[1]);
 
   private UserCodeNesting() {
   }
