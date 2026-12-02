@@ -91,6 +91,15 @@ class CypherPatternExpressionOtherClausesIssue12657Test extends TestHelper {
           "MATCH (p:P) SET head([(p)-->()])['v'] = 1",//
           "MATCH (p:P) REMOVE head([(p)-->()]).v",//
           "MATCH (p:P) REMOVE head([(p)-->()])['v']",//
+          // a chained target (two or more accessors) reads its base through another path (issue #13048)
+          "MATCH (p:P) SET head([(p)-->()]).a.v = 1",//
+          "MATCH (p:P) SET head([(p)-->()]).a.b.v = 1",//
+          "MATCH (p:P) SET ((p)-->()).a.v = 1",//
+          "MATCH (p:P) REMOVE head([(p)-->()]).a.v",//
+          "MATCH (p:P) REMOVE head([(p)-->()]).a.b.v",//
+          "MATCH (p:P) REMOVE ((p)-->()).a.v",//
+          // the query vector of a SEARCH is refused before the index is looked up
+          "MATCH (p:P) SEARCH p IN (VECTOR INDEX noSuchIndex FOR toString((p)-->()) LIMIT 3) RETURN p.n AS n",//
           "MATCH (p:P) CALL (p) { SET p.v = 1 } IN TRANSACTIONS OF toInteger((p)-->()) ROWS"))
         softly.assertThatThrownBy(() -> rows(statement)).as(statement).isInstanceOf(CommandParsingException.class)
             .hasMessageContaining("contexts that evaluate to a boolean");

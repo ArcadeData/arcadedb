@@ -635,9 +635,9 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     if (baseExpr1.variable() != null)
       target = new VariableExpression(stripBackticks(baseExpr1.variable().getText()));
     else if (baseExpr1.parenthesizedExpression() != null)
-      target = expressionBuilder.parseExpression(baseExpr1.parenthesizedExpression().expression());
+      target = parseClauseExpression(baseExpr1.parenthesizedExpression().expression());
     else
-      target = expressionBuilder.parseExpressionFromText(baseExpr1);
+      target = parseTargetExpression(baseExpr1);
     for (int i = 0; i < accessors.size() - 1; i++) {
       final String name = stripBackticks(accessors.get(i).propertyKeyName().getText());
       target = i == 0 && target instanceof VariableExpression variable ?
