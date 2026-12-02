@@ -118,7 +118,7 @@ public final class FilterVerdictCache {
 
   /**
    * The verdict remembered for {@code condition} applied to the record {@code rid}, or {@code null} on a miss (the caller
-   * then evaluates the condition and hands the verdict to {@link #store}).
+   * then evaluates the condition and hands the verdict to {@code store}, as {@link #matches} does).
    */
   public Boolean lookup(final BooleanExpression condition, final RID rid) {
     validate();
@@ -133,13 +133,17 @@ public final class FilterVerdictCache {
 
   /**
    * Remembers {@code verdict} for {@code condition} applied to {@code rid}, unless the database changed since the
-   * {@link #lookup} that missed: the verdict may then describe either state, so it is not a safe entry.
+   * {@link #lookup} that missed, which left the cache at {@code modificationCountAtLookup}: the verdict may then describe
+   * either state, so it is not a safe entry. Comparing against the counter of that lookup, not only the cache's current
+   * one, matters when conditions nest: a nested lookup that ran after the change has already revalidated the cache.
    */
-  public void store(final BooleanExpression condition, final RID rid, final boolean verdict) {
+  private void store(final BooleanExpression condition, final RID rid, final boolean verdict, final long modificationCountAtLookup) {
     if (!isValid()) {
       validate();
       return;
     }
+    if (modificationCount != modificationCountAtLookup)
+      return;
     if (size >= maxEntries)
       return;
     if (verdicts.computeIfAbsent(condition, k -> new HashMap<>()).put(rid, verdict) == null)
@@ -161,8 +165,10 @@ public final class FilterVerdictCache {
     if (cached != null)
       return cached;
 
+    // THE LOOKUP LEFT THE CACHE VALID AT THIS COUNTER: A NESTED LOOKUP CAN MOVE IT DURING THE EVALUATION
+    final long modificationCountAtLookup = verdicts.modificationCount;
     final boolean verdict = Boolean.TRUE.equals(condition.evaluate(item, context));
-    verdicts.store(condition, rid, verdict);
+    verdicts.store(condition, rid, verdict, modificationCountAtLookup);
     return verdict;
   }
 

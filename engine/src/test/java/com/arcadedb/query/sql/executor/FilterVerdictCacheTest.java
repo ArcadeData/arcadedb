@@ -21,11 +21,15 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
+import com.arcadedb.query.sql.parser.BooleanExpression;
+import com.arcadedb.query.sql.parser.ContainsCondition;
 import com.arcadedb.query.sql.parser.Modifier;
 import com.arcadedb.query.sql.parser.OrBlock;
 import com.arcadedb.query.sql.parser.SimpleNode;
 import com.arcadedb.query.sql.parser.Statement;
-import com.arcadedb.query.sql.parser.ContainsCondition;
+import com.arcadedb.query.sql.parser.SubQueryCollector;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -35,6 +39,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.function.BiPredicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -366,6 +371,80 @@ class FilterVerdictCacheTest extends TestHelper {
     }
     assertThat(after).as("no row is answered with the verdict taken before the update").isZero();
     rs.close();
+  }
+
+  /**
+   * Conditions nest - a {@code CONTAINS (...)} inside another, a filter inside a {@code CONTAINS} condition - and they all
+   * share the one cache of the execution. When the database changes while the outer condition is being evaluated, the
+   * nested lookup that follows the change revalidates the cache. The outer verdict then describes a mix of both states
+   * and must not be remembered: the next row reaching the same record has to evaluate the condition again.
+   */
+  @Test
+  void aVerdictTakenAcrossAChangeIsNotRememberedEvenAfterANestedLookupRevalidatedTheCache() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final FilterVerdictCache verdicts = FilterVerdictCache.of(context);
+    assertThat(verdicts).isNotNull();
+
+    final Identifiable record = database.iterateType("Record", false).next();
+    final RID rid = record.getIdentity();
+    final BooleanExpression inner = new StubCondition((item, ctx) -> true);
+    final BooleanExpression outer = new StubCondition((item, ctx) -> {
+      database.transaction(() -> database.command("sql", "UPDATE " + rid + " SET status = 'archived'").close());
+      return FilterVerdictCache.matches(inner, item, verdicts, ctx);
+    });
+
+    assertThat(FilterVerdictCache.matches(outer, record, verdicts, context)).isTrue();
+    assertThat(verdicts.lookup(outer, rid)).as("the verdict taken across the change is not remembered").isNull();
+    assertThat(verdicts.lookup(inner, rid)).as("the nested verdict, taken after the change, is").isTrue();
+  }
+
+  @Test
+  void aVerdictTakenWithNoChangeIsRememberedAlongsideTheNestedOne() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    final FilterVerdictCache verdicts = FilterVerdictCache.of(context);
+
+    final Identifiable record = database.iterateType("Record", false).next();
+    final BooleanExpression inner = new StubCondition((item, ctx) -> true);
+    final BooleanExpression outer = new StubCondition((item, ctx) -> !FilterVerdictCache.matches(inner, item, verdicts, ctx));
+
+    assertThat(FilterVerdictCache.matches(outer, record, verdicts, context)).isFalse();
+    assertThat(verdicts.lookup(outer, record.getIdentity())).isFalse();
+    assertThat(verdicts.lookup(inner, record.getIdentity())).isTrue();
+  }
+
+  /** A condition whose verdict is computed by a callback, to drive the cache through a nested evaluation. */
+  private static final class StubCondition extends BooleanExpression {
+    private final BiPredicate<Identifiable, CommandContext> verdict;
+
+    private StubCondition(final BiPredicate<Identifiable, CommandContext> verdict) {
+      this.verdict = verdict;
+    }
+
+    @Override
+    public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
+      return verdict.test(currentRecord, context);
+    }
+
+    @Override
+    public Boolean evaluate(final Result currentRecord, final CommandContext context) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public BooleanExpression copy() {
+      return this;
+    }
+
+    @Override
+    public void extractSubQueries(final SubQueryCollector collector) {
+    }
+
+    @Override
+    public List<String> getMatchPatternInvolvedAliases() {
+      return null;
+    }
   }
 
   @Test
