@@ -98,6 +98,14 @@ class CypherPatternExpressionOtherClausesIssue12657Test extends TestHelper {
           "MATCH (p:P) REMOVE head([(p)-->()]).a.v",//
           "MATCH (p:P) REMOVE head([(p)-->()]).a.b.v",//
           "MATCH (p:P) REMOVE ((p)-->()).a.v",//
+          // the dynamic labels and relationship types of a pattern
+          "MATCH (p:P) MATCH (n:$(toString((p)-->()))) RETURN n.n AS n",//
+          "MATCH (p:P) MATCH (n:P|$(toString((p)-->()))) RETURN n.n AS n",//
+          "MATCH (p:P) MATCH (n:!$(toString((p)-->()))) RETURN n.n AS n",//
+          "MATCH (p:P) CREATE (:$(toString((p)-->())))",//
+          "MATCH (p:P) MERGE (:$(toString((p)-->())))",//
+          "MATCH (p:P)-[r:$(toString((p)-->()))]->(q) RETURN p.n AS n",//
+          "MATCH (p:P)-[r:!$(toString((p)-->()))]->(q) RETURN p.n AS n",//
           // the query vector of a SEARCH is refused before the index is looked up
           "MATCH (p:P) SEARCH p IN (VECTOR INDEX noSuchIndex FOR toString((p)-->()) LIMIT 3) RETURN p.n AS n",//
           "MATCH (p:P) CALL (p) { SET p.v = 1 } IN TRANSACTIONS OF toInteger((p)-->()) ROWS"))
