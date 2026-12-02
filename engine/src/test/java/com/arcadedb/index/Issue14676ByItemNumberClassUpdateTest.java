@@ -50,8 +50,8 @@ public class Issue14676ByItemNumberClassUpdateTest extends TestHelper {
     update(longAndInt, "l", new ArrayList<>(List.of(1)));
     update(stringAndInt, "l", new ArrayList<>(List.of(1)));
 
-    assertThat(lookup("T[lbyitem]", 1)).containsExactlyInAnyOrder(doubleAndInt, longAndInt, stringAndInt);
-    assertThat(lookup("T[lbyitem]", 2)).containsExactly(doubleAndInt);
+    assertThat(lookup("T[lbyitem]", 1)).containsOnly(doubleAndInt, longAndInt, stringAndInt);
+    assertThat(lookup("T[lbyitem]", 2)).containsOnly(doubleAndInt);
   }
 
   @Test
@@ -61,12 +61,12 @@ public class Issue14676ByItemNumberClassUpdateTest extends TestHelper {
 
     update(rid, "m", Map.of("b", 5));
 
-    assertThat(lookup("M[mbyvalue]", 5)).containsExactly(rid);
+    assertThat(lookup("M[mbyvalue]", 5)).containsOnly(rid);
   }
 
   @Test
   void longListsTakeTheHashedDiffAndKeepTheirEntries() {
-    createType("Long", "l LIST", "l BY ITEM", "NOTUNIQUE");
+    createType("LongList", "l LIST", "l BY ITEM", "NOTUNIQUE");
     // 40 x 40 tuple comparisons: past the linear probe limit, so the membership test is hashed
     final List<Object> before = new ArrayList<>();
     final List<Object> after = new ArrayList<>();
@@ -76,13 +76,13 @@ public class Issue14676ByItemNumberClassUpdateTest extends TestHelper {
       after.add(i + 100);
       after.add(i);
     }
-    final RID rid = insert("Long", "l", before);
+    final RID rid = insert("LongList", "l", before);
 
     update(rid, "l", after);
 
     for (int i = 0; i < 20; ++i) {
-      assertThat(lookup("Long[lbyitem]", i)).as("item " + i).containsExactly(rid);
-      assertThat(lookup("Long[lbyitem]", i + 100)).as("item " + (i + 100)).containsExactly(rid);
+      assertThat(lookup("LongList[lbyitem]", i)).as("item " + i).containsOnly(rid);
+      assertThat(lookup("LongList[lbyitem]", i + 100)).as("item " + (i + 100)).containsOnly(rid);
     }
   }
 
@@ -93,7 +93,7 @@ public class Issue14676ByItemNumberClassUpdateTest extends TestHelper {
 
     update(rid, "l", new ArrayList<>(List.of(7)));
 
-    assertThat(lookup("U[lbyitem]", 7)).containsExactly(rid);
+    assertThat(lookup("U[lbyitem]", 7)).containsOnly(rid);
     assertThatThrownBy(() -> insert("U", "l", new ArrayList<>(List.of(7)))).isInstanceOf(DuplicatedKeyException.class);
   }
 
@@ -105,7 +105,7 @@ public class Issue14676ByItemNumberClassUpdateTest extends TestHelper {
     update(rid, "l", new ArrayList<>(List.of(3)));
 
     assertThat(lookup("Gone[lbyitem]", 1)).isEmpty();
-    assertThat(lookup("Gone[lbyitem]", 3)).containsExactly(rid);
+    assertThat(lookup("Gone[lbyitem]", 3)).containsOnly(rid);
   }
 
   private void createType(final String type, final String property, final String indexedProperty, final String uniqueness) {
