@@ -144,4 +144,39 @@ class MergeProcedurePropertyValuesTest extends TestHelper {
     run("MATCH (a:A), (b:B) CALL apoc.merge.relationship(a, 'R', {}, {}, b, {a: null}) YIELD rel RETURN rel");
     assertThat(value("MATCH (:A)-[r:R]->(:B) RETURN r.a AS v")).isNull();
   }
+
+  @Test
+  void aNumberIsNotMatchedByATemporalIdentifyingValue() {
+    run("CREATE (:Tn {k: 0})");
+
+    run("CALL apoc.merge.node(['Tn'], {k: datetime('1970-01-01T00:00:00Z')}, {}, {seen: true}) YIELD node RETURN node");
+    run("CALL apoc.merge.node(['Tn'], {k: datetime('1970-01-01T00:00:00Z')}, {}, {seen: true}) YIELD node RETURN node");
+
+    assertThat(count("MATCH (n:Tn) RETURN count(*) AS c")).as("the temporal node was created once, next to the numeric one").isEqualTo(2);
+    assertThat(count("MATCH (n:Tn) WHERE n.k = 0 AND n.seen IS NOT NULL RETURN count(*) AS c")).as("the numeric node is untouched").isZero();
+    assertThat(count("MATCH (n:Tn) WHERE n.k = datetime('1970-01-01T00:00:00Z') AND n.seen = true RETURN count(*) AS c")).isEqualTo(1);
+  }
+
+  @Test
+  void aMapIsOnlyConvertedOnTheBranchThatUsesIt() {
+    run("CALL apoc.merge.node(['Br'], {id: 1}) YIELD node RETURN node");
+
+    // an invalid map of the other branch does not matter: the node exists (create map unused), and is created (match map unused)
+    run("CALL apoc.merge.node(['Br'], {id: 1}, {bad: {a: 1}}, {}) YIELD node RETURN node");
+    run("CALL apoc.merge.node(['Br'], {id: 2}, {}, {bad: {a: 1}}) YIELD node RETURN node");
+
+    assertThat(count("MATCH (n:Br) RETURN count(*) AS c")).isEqualTo(2);
+    assertThatThrownBy(() -> run("CALL apoc.merge.node(['Br'], {id: 1}, {}, {bad: {a: 1}}) YIELD node RETURN node")).isNotNull();
+    assertThatThrownBy(() -> run("CALL apoc.merge.node(['Br'], {id: 3}, {bad: {a: 1}}, {}) YIELD node RETURN node")).isNotNull();
+  }
+
+  @Test
+  void aRelationshipMapIsOnlyConvertedOnTheBranchThatUsesIt() {
+    run("CREATE (:Ra {id: 1})-[:KNOWS {w: 1}]->(:Rb {id: 1}), (:Ra {id: 2}), (:Rb {id: 2})");
+
+    run("MATCH (a:Ra {id: 1}), (b:Rb {id: 1}) CALL apoc.merge.relationship(a, 'KNOWS', {w: 1}, {bad: {x: 1}}, b, {}) YIELD rel RETURN rel");
+    run("MATCH (a:Ra {id: 2}), (b:Rb {id: 2}) CALL apoc.merge.relationship(a, 'KNOWS', {w: 2}, {}, b, {bad: {x: 1}}) YIELD rel RETURN rel");
+
+    assertThat(count("MATCH ()-[r:KNOWS]->() RETURN count(r) AS c")).isEqualTo(2);
+  }
 }

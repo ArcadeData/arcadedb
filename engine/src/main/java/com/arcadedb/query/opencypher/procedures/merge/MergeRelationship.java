@@ -115,10 +115,10 @@ public class MergeRelationship implements CypherProcedure {
     final String relType = extractString(args[1], "relType");
     final Map<String, Object> matchProps = extractMap(args[2], "matchProps");
     final Map<String, Object> storedMatchProps = MergeProperties.identifying(matchProps, getName(), "relationship");
-    final Map<String, Object> createProps = MergeProperties.toCreate(extractMap(args[3], "createProps"));
+    final Map<String, Object> rawCreateProps = extractMap(args[3], "createProps");
     final Vertex endNode = extractVertex(args[4], "endNode");
     // Empty whenever the caller used the five-argument form, which getMinArgs() still allows.
-    final Map<String, Object> onMatchProps = MergeProperties.toMatch(optionalMapArg(args, 5, "onMatchProps"));
+    final Map<String, Object> rawOnMatchProps = optionalMapArg(args, 5, "onMatchProps");
 
     final Database database = context.getDatabase();
 
@@ -144,9 +144,11 @@ public class MergeRelationship implements CypherProcedure {
     if (existingEdge != null)
       // Return the existing relationship, after applying onMatchProps to it - the match branch's counterpart of the
       // createProps applied below.
-      return createResultStream(applyOnMatchProps(existingEdge, onMatchProps));
+      // Each map is brought to stored values on the branch that uses it only, as ON CREATE SET and ON MATCH SET are
+      return createResultStream(applyOnMatchProps(existingEdge, MergeProperties.toMatch(rawOnMatchProps)));
 
-    // Create new relationship with both matchProps and createProps
+    // Create new relationship with both matchProps and createProps. A map the create branch cannot store refuses the call before the edge is made
+    final Map<String, Object> createProps = MergeProperties.toCreate(rawCreateProps);
     // Note: using bidirectional=true so the edge can be traversed from both ends
     final MutableEdge newEdge = latestStartNode.newEdge(relType, latestEndNode);
 
