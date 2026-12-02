@@ -6028,7 +6028,8 @@ public class TransactionContext implements Transaction {
    * again. The pages this transaction modified are kept. For a caller that has caught an index that disagrees with the records read
    * through it, or with itself (a RID list that changed hands): the index is read again against the state the records are in. Index
    * files only: the pages of a bucket hold the records the transaction read earlier, which a caller must never release wholesale
-   * (#14558), see {@link #unpinPageOf(int, long)} and {@link #releasePinsSince(int)}.
+   * (#14558), see {@link #unpinPageOf(int, long)} and {@link #releasePinsSince(int)}. {@code immutableRecordsCache} is not touched: it
+   * holds the immutable records this transaction wrote, never one read through a pinned page, and a page of an index has no record.
    */
   public void unpinIndexFiles(final Collection<Integer> fileIds) {
     LogManager.instance().log(this, Level.FINE, "Releasing the pinned pages of index files %s: a read of this transaction found them torn", null, fileIds);

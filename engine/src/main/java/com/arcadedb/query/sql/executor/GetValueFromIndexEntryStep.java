@@ -645,7 +645,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       // Under REPEATABLE_READ the page the record was looked for in may be one this transaction pinned before the record existed
     } else if (row != null && holdsKey(indexStep, row, streamKey))
       return served(row, rid);
-    loseEntry(rid);
+    loseEntry(database, rid);
     return null;
   }
 
@@ -673,15 +673,22 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
     return row.getElement().map(record -> indexStep.isStillInRange(record, entryKey)).orElse(true);
   }
 
-  private void loseEntry(final RID rid) {
+  private void loseEntry(final DatabaseInternal database, final RID rid) {
     keyLostEntries = true;
     ++lostEntries;
     ++pendingLosses;
     // its page is released under REPEATABLE_READ before the key is read again
-    markStale(rid);
+    markStale(database, rid);
+    // Remembered up to the bound the served records are: past it the key is not read again (see startReread), which is the one
+    // answer to a key too large to track, and the pages of the entries lost are not remembered
+    if (staleRids != null && staleRids.size() >= trackedRidsPerKey)
+      servedOverflow = true;
   }
 
-  private void markStale(final RID rid) {
+  /** Notes the record whose page a REPEATABLE_READ transaction releases before the lookup is read again. Nothing at any other level. */
+  private void markStale(final DatabaseInternal database, final RID rid) {
+    if (!isRepeatableRead(database))
+      return;
     if (staleRids == null)
       staleRids = new RidHashSet(16);
     staleRids.add(rid);
@@ -776,7 +783,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
       } else if (row != null && holdsKey(indexStep, row, streamKey))
         return served(row, rid);
       else
-        loseEntry(rid);
+        loseEntry(database, rid);
     }
     return null;
   }
@@ -1057,6 +1064,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
           if (rows == null)
             return null;
           final long baseline = indexStep.entriesSequence();
+          final boolean stale;
           if ((baseline & 1) == 0 && pageManager.getPublicationSequence() == baseline) {
             // an entry without a record, in a REPEATABLE_READ transaction, may be a bucket page this transaction pinned before the
             // record was created: that page is released and the lookup read once more on the committed state, as the streaming path
@@ -1064,9 +1072,15 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
             if (!pointLookupDangling || unpinnedForDangling || !isRepeatableRead(database))
               return rows;
             unpinnedForDangling = true;
-            unpinStale(database, indexStep);
-          } else if (tx != null)
+            stale = true;
+          } else
+            stale = false;
+          // the attempt is discarded either way: the pages it pinned are not the state the next one reads against, or a record read
+          // before the stale page was refreshed would be served with one that was read after it
+          if (tx != null)
             tx.releasePinsSince(mark);
+          if (stale)
+            unpinStale(database, indexStep);
           restartLookup(indexStep);
         } finally {
           if (tx != null)
@@ -1104,6 +1118,8 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         if (rows != null && pointLookupDangling && !unpinned[0] && isRepeatableRead(database)) {
           // a record created after this transaction pinned the page that should hold it (#13159)
           unpinned[0] = true;
+          if (tx != null)
+            tx.releasePinsSince(mark);
           unpinStale(database, indexStep);
           restartLookup(indexStep);
           warnDangling = true;
@@ -1111,6 +1127,11 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         }
         return rows;
       }, "Point lookup on index '" + indexStep.indexName + "'");
+    } catch (final RuntimeException e) {
+      // a read refused as torn (a replicated apply kept publishing) leaves no page it pinned behind for the transaction to go on with
+      if (tx != null)
+        tx.releasePinsSince(mark);
+      throw e;
     } finally {
       if (tx != null)
         tx.endPinRecording(mark);
@@ -1146,7 +1167,7 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
         rows.add(row);
       else if (value instanceof RID rid) {
         pointLookupDangling = true;
-        markStale(rid);
+        markStale((DatabaseInternal) context.getDatabase(), rid);
         if (warnDangling)
           LogManager.instance()
               .log(GetValueFromIndexEntryStep.class, Level.WARNING, "Record %s not found. Skip it from the result set", null, rid);
@@ -1230,6 +1251,11 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
           tx.releasePinsSince(mark);
         return loadEntryAgain(database, indexStep, key, missing, context, guard);
       }, "Index entry " + missing + " of index '" + indexStep.indexName + "'");
+    } catch (final RuntimeException e) {
+      // a read refused as torn (a replicated apply kept publishing) leaves no page it pinned behind for the transaction to go on with
+      if (tx != null)
+        tx.releasePinsSince(mark);
+      throw e;
     } finally {
       if (tx != null)
         tx.endPinRecording(mark);
@@ -1239,14 +1265,20 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep implements
   private List<Result> loadEntryAgain(final DatabaseInternal database, final FetchFromIndexStep indexStep, final Object key,
       final RID missing, final CommandContext context, final WorkGuard guard) {
     // The record of the entry is not there: the page it was looked for in is released with the index (see unpinStale)
-    markStale(missing);
+    markStale(database, missing);
     unpinStale(database, indexStep);
     final List<Result> found = new ArrayList<>(1);
     final List<RID> fresh = indexStep.isIndexUnique() ? indexStep.lookupKeyAgain(key, guard) : null;
     for (final RID rid : fresh != null ? fresh : List.of(missing)) {
       if (!passesFilters(rid))
         continue;
-      final Result row = toResult(rid, context, false);
+      Result row = toResult(rid, context, false);
+      if (row == null && fresh != null && !rid.equals(missing) && isRepeatableRead(database)) {
+        // The key now names another record than the one that was missing, created after this transaction pinned the page it is on
+        // (#13159): that page is read again as the page of the missing one was, and no other
+        database.getTransaction().unpinPageOf(rid.getBucketId(), rid.getPosition());
+        row = toResult(rid, context, false);
+      }
       if (row != null)
         found.add(row);
     }

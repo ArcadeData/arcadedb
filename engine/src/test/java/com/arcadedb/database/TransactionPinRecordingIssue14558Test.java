@@ -211,7 +211,7 @@ class TransactionPinRecordingIssue14558Test extends TestHelper {
   void aRecordingEndedByTheTransactionDoesNotLeakIntoTheNextOne() {
     final RID[] r = threePages();
     database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
-    final int abandoned = tx().beginPinRecording();
+    tx().beginPinRecording();
     read(r[0]);
     // a lookup that never reached its finally: the transaction ends with the recording open
     database.rollback();
@@ -219,14 +219,25 @@ class TransactionPinRecordingIssue14558Test extends TestHelper {
     database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
     try {
       read(r[1]);
-      tx().endPinRecording(abandoned);
+      // the journal and the count of recordings of the previous transaction are gone: the first recording of this one starts at zero
       final int mark = tx().beginPinRecording();
+      assertThat(mark).isZero();
       try {
-        // the journal of the previous transaction is gone: nothing of it is released, and what was pinned before the mark stays
+        read(r[2]);
         tx().releasePinsSince(mark);
-        assertThat(pinned(r[1])).isTrue();
+        assertThat(pinned(r[1])).as("pinned before the recording").isTrue();
+        assertThat(pinned(r[2])).isFalse();
       } finally {
         tx().endPinRecording(mark);
+      }
+
+      // and that one was the only recording: the journal is dropped with it, so a page pinned now is not in the next one
+      read(r[2]);
+      final int next = tx().beginPinRecording();
+      try {
+        assertThat(next).isZero();
+      } finally {
+        tx().endPinRecording(next);
       }
     } finally {
       database.rollback();

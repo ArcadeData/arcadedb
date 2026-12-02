@@ -140,11 +140,14 @@ public final class ConsistentKeyLookup {
         final boolean stalePins = !overlapped && read.dangling != null && !unpinnedForDangling && isRepeatableRead(tx);
         if (!overlapped && !stalePins)
           return read.entries;
+        // the attempt is discarded either way: the pages it pinned are not the state the next one reads against, or a record read
+        // before the stale page was refreshed would be served with one that was read after it
+        if (tx != null)
+          tx.releasePinsSince(mark);
         if (stalePins) {
           unpinnedForDangling = true;
           unpinStale(tx, index, read.dangling);
-        } else if (tx != null)
-          tx.releasePinsSince(mark);
+        }
       } finally {
         endPinRecording(tx, mark);
       }
@@ -163,12 +166,19 @@ public final class ConsistentKeyLookup {
         Read held = readAndLoad(database, index, keys, forQuery, prefix);
         if (held != null && held.dangling != null && !unpinned[0] && isRepeatableRead(tx)) {
           unpinned[0] = true;
+          if (tx != null)
+            tx.releasePinsSince(mark);
           unpinStale(tx, index, held.dangling);
           held = readAndLoad(database, index, keys, forQuery, prefix);
         }
         return held;
       }, "Lookup on index '" + index.getName() + "'");
       return read == null ? null : read.entries;
+    } catch (final RuntimeException e) {
+      // a read refused as torn (a replicated apply kept publishing) leaves no page it pinned behind for the transaction to go on with
+      if (tx != null)
+        tx.releasePinsSince(mark);
+      throw e;
     } finally {
       endPinRecording(tx, mark);
     }

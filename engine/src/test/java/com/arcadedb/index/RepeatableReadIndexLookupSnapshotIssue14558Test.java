@@ -236,6 +236,94 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
     }
   }
 
+  /** Same through a range scan of the index: the entry of the record committed on a pinned page is reconciled, and found. */
+  @Test
+  @Timeout(120)
+  void aRecordCommittedOnAPinnedPageIsFoundByARangeScan() throws Exception {
+    final int newId = 1_000;
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      final AtomicInteger lastPage = new AtomicInteger(-1);
+      database.scanType("Wide", false, record -> {
+        lastPage.accumulateAndGet((int) pageOf(record.getIdentity()), Math::max);
+        return true;
+      });
+
+      final RID created = createWideInAnotherThread(newId);
+      assertThat(pageOf(created)).as("the new record is on a page of the bucket the transaction pinned").isLessThanOrEqualTo(lastPage.get());
+
+      try (final ResultSet rs = database.query("sql", "SELECT id FROM Wide WHERE id >= " + (newId - 1) + " ORDER BY id")) {
+        assertThat(rs.hasNext()).isTrue();
+        assertThat((int) rs.next().getProperty("id")).isEqualTo(newId);
+        assertThat(rs.hasNext()).isFalse();
+      }
+    } finally {
+      database.rollback();
+    }
+  }
+
+  /**
+   * The reconcile of a range scan when the key moves twice: the entry it read names a record a commit deleted, and the key now names a
+   * replacement created on a page the transaction pinned before it existed. The page of the deleted record is read again, and so must
+   * the page of the replacement be, or the row is dropped.
+   */
+  @Test
+  @Timeout(120)
+  void aReplacementOnAPinnedPageIsFoundByARangeScan() throws Exception {
+    // where a small record of the bucket lands now: a probe is created and taken away again, so its page is known and its slot free
+    final RID probe = createWideInAnotherThread(-1);
+    final long targetPage = pageOf(probe);
+    inAnotherThread(() -> database.deleteRecord(database.lookupByRID(probe, true)));
+
+    // one record of that page, which the transaction reads, and one of another page, which it never does, to be replaced
+    final List<RID> rids = new ArrayList<>();
+    final List<Integer> ids = new ArrayList<>();
+    database.transaction(() -> database.scanType("Wide", false, record -> {
+      rids.add(record.getIdentity());
+      ids.add(record.asDocument().getInteger("id"));
+      return true;
+    }));
+    int pinnedAt = -1;
+    int replacedAt = -1;
+    for (int i = 0; i < rids.size(); i++)
+      if (pageOf(rids.get(i)) == targetPage)
+        pinnedAt = i;
+      else
+        replacedAt = i;
+    assertThat(pinnedAt).as("a record on the page the next record lands on").isGreaterThanOrEqualTo(0);
+    assertThat(replacedAt).as("a record on another page").isGreaterThanOrEqualTo(0);
+    final RID pinnedRid = rids.get(pinnedAt);
+    final RID replacedRid = rids.get(replacedAt);
+    final int replaced = ids.get(replacedAt);
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      // pins the page of the record that stays, and the index pages as they are now: the entry of the replaced key is read from them
+      assertThat(nBySql("Wide", ids.get(pinnedAt))).isEqualTo(0);
+      assertThat(nOfRid(pinnedRid)).isEqualTo(0);
+
+      // the record of the page nothing pinned is replaced by one that lands on the page the transaction pinned
+      final AtomicReference<RID> replacement = new AtomicReference<>();
+      inAnotherThread(() -> {
+        database.deleteRecord(database.lookupByRID(replacedRid, true));
+        replacement.set(database.newDocument("Wide").set("id", replaced).set("n", 0).set("pad", "").save().getIdentity());
+      });
+      assertThat(pageOf(replacement.get())).as("the replacement is on the page the transaction pinned").isEqualTo(targetPage);
+
+      try (final ResultSet rs = database.query("sql", "SELECT id FROM Wide WHERE id >= " + replaced + " AND id < " + (replaced + 1) + " ORDER BY id")) {
+        assertThat(rs.hasNext()).isTrue();
+        assertThat((int) rs.next().getProperty("id")).isEqualTo(replaced);
+        assertThat(rs.hasNext()).isFalse();
+      }
+    } finally {
+      database.rollback();
+    }
+  }
+
+  private long pageOf(final RID rid) {
+    return rid.getPosition() / ((LocalBucket) database.getSchema().getBucketById(rid.getBucketId())).getMaxRecordsInPage();
+  }
+
   /**
    * The shape of the report: one writer commits to the counter and to an unrelated type without pause, and REPEATABLE_READ readers read
    * the counter by RID, by index, by index and by RID again. Every read of one transaction must answer the same value.
@@ -288,11 +376,18 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
     }
 
     writer.start();
-    threads.forEach(Thread::start);
-    for (final Thread thread : threads)
-      thread.join();
-    stop.set(true);
-    writer.join();
+    try {
+      threads.forEach(Thread::start);
+      for (final Thread thread : threads)
+        thread.join();
+    } finally {
+      // an interrupted join must not leave the writer committing into a database the teardown drops
+      stop.set(true);
+      writer.join(30_000);
+      for (final Thread thread : threads)
+        thread.join(30_000);
+      assertThat(writer.isAlive()).as("the writer ended").isFalse();
+    }
 
     assertThat(error.get()).isNull();
     assertThat(violations.get()).as("transactions that read two values of one record").isZero();
@@ -354,7 +449,15 @@ class RepeatableReadIndexLookupSnapshotIssue14558Test extends TestHelper {
       }
     });
     writer.start();
-    writer.join(30_000);
+    try {
+      writer.join(30_000);
+    } finally {
+      if (writer.isAlive()) {
+        // a worker left running would write into a database the teardown drops
+        writer.interrupt();
+        writer.join(10_000);
+      }
+    }
     assertThat(writer.isAlive()).isFalse();
     assertThat(error.get()).isNull();
   }
