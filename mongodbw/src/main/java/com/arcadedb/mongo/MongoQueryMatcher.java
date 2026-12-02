@@ -50,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Tests a document against a MongoDB query filter with the rules of {@code mongod} (issue #12074). The plugin used the
@@ -530,10 +531,29 @@ final class MongoQueryMatcher {
     if (value instanceof String string) {
       // java's ^ does not match in the empty input once MULTILINE is on, PCRE's does: {$regex: '^$', $options: 'm'} selects ''
       if (string.isEmpty() && regex.getOptions() != null && regex.getOptions().indexOf('m') >= 0)
-        return new BsonRegularExpression(regex.getPattern(), regex.getOptions().replace("m", "")).matcher(string).find();
+        return matchesEmptyInputWithoutMultiline(regex);
       return regex.matcher(string).find();
     }
     return value instanceof BsonRegularExpression stored && sameRegex(stored, regex);
+  }
+
+  /** The most multiline expressions whose answer on the empty input is remembered: a client's queries must not grow it without end. */
+  private static final int                      EMPTY_INPUT_ANSWERS_MAX = 1024;
+  private static final Map<String, Boolean>     EMPTY_INPUT_ANSWERS     = new ConcurrentHashMap<>();
+
+  /**
+   * What the empty input answers to {@code regex} without its multiline option, which is the answer of mongod. Compiling the pattern
+   * again for every empty string of every document is what this remembers, for the expressions of the latest queries.
+   */
+  private static boolean matchesEmptyInputWithoutMultiline(final BsonRegularExpression regex) {
+    final String key = regex.getOptions() + '/' + regex.getPattern();
+    final Boolean known = EMPTY_INPUT_ANSWERS.get(key);
+    if (known != null)
+      return known;
+    final boolean matches = new BsonRegularExpression(regex.getPattern(), regex.getOptions().replace("m", "")).matcher("").find();
+    if (EMPTY_INPUT_ANSWERS.size() < EMPTY_INPUT_ANSWERS_MAX)
+      EMPTY_INPUT_ANSWERS.put(key, matches);
+    return matches;
   }
 
   /** A range predicate: NaN is neither greater nor less than anything, and is greater or less than or equal to NaN only. */
