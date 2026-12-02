@@ -124,6 +124,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -3642,6 +3643,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // Vertex accumulation state
     final ArrayList<Object[]> vertexPropsBatch = new ArrayList<>();
     final ArrayList<String> vertexTempIds = new ArrayList<>();
+    // The temp_ids of the buffered vertices. Those of the flushed ones are in tempIdMap, so between the two a temp_id that was
+    // already declared is known (issue #14527) without a second structure that grows with the whole load: this one is emptied
+    // at every flush, so it never outgrows the vertex buffer
+    final Set<String> bufferedTempIds = new HashSet<>();
     final String[] currentType = { null };
     final long[] counts = new long[2]; // [0]=vertices, [1]=edges
     final boolean[] inEdgePhase = { false };
@@ -3782,7 +3787,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // Flush remaining vertices on transition to edge phase
               if (!inEdgePhase[0]) {
                 if (!vertexPropsBatch.isEmpty())
-                  counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+                  counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
                 inEdgePhase[0] = true;
               }
               processEdge(batch, rec, dbRef.get(), tempIdMap);
@@ -3794,15 +3799,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // Type change -> flush
               final String prevType = currentType[0];
               if (prevType != null && !prevType.equals(rec.getTypeName()))
-                counts[0] += flushVertexBatch(batch, prevType, vertexPropsBatch, vertexTempIds, tempIdMap);
+                counts[0] += flushVertexBatch(batch, prevType, vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
               currentType[0] = rec.getTypeName();
 
+              final String tempId = rec.getTempId().isEmpty() ? null : rec.getTempId();
+              // A temporary id names one vertex, as HTTP /batch refuses it (#11801): a second one took the id over, and the
+              // edges that named it attached to the later vertex only (issue #14527). Refused before the vertex is buffered, so
+              // it is never created: the flushed vertices are in tempIdMap, the buffered ones in bufferedTempIds
+              if (tempId != null && (tempIdMap.containsKey(tempId) || !bufferedTempIds.add(tempId)))
+                throw new IllegalArgumentException("Vertex record declares temp_id '" + tempId
+                    + "', which an earlier vertex record of the load already declared. A temporary id names one vertex: give every"
+                    + " vertex its own temp_id, or none if no edge references it");
               final Object[] props = rec.getPropertiesMap().isEmpty() ? new Object[0] : toPropertyArray(rec.getPropertiesMap());
               vertexPropsBatch.add(props);
-              vertexTempIds.add(rec.getTempId().isEmpty() ? null : rec.getTempId());
+              vertexTempIds.add(tempId);
 
               if (vertexPropsBatch.size() >= vertexBatchSize[0])
-                counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+                counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
             }
           }
         } catch (final Exception e) {
@@ -3869,7 +3882,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
           // Flush remaining vertices
           if (!vertexPropsBatch.isEmpty())
-            counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+            counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
 
           // Close batch -> flushes edges, connects incoming edges
           batch.close();
@@ -4836,8 +4849,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return rid;
   }
 
+  /**
+   * Creates the buffered vertices and moves their temporary ids from {@code bufferedTempIds} to {@code tempIdMap}: from then on
+   * an id is known by the map, which {@code graphBatchLoad} reads together with the buffered ids to refuse a temporary id that
+   * a second vertex declares (issue #14527).
+   */
   private int flushVertexBatch(final GraphBatch batch, final String typeName,
-      final List<Object[]> propsBatch, final List<String> tempIds, final Map<String, RID> tempIdMap) {
+      final List<Object[]> propsBatch, final List<String> tempIds, final Set<String> bufferedTempIds,
+      final Map<String, RID> tempIdMap) {
     final int count = propsBatch.size();
     final Object[][] propsArray = propsBatch.toArray(new Object[count][]);
     final RID[] rids = batch.createVertices(typeName, propsArray);
@@ -4848,6 +4867,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     }
     propsBatch.clear();
     tempIds.clear();
+    bufferedTempIds.clear();
     return count;
   }
 
@@ -5158,6 +5178,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   throw invalid;
                 }
 
+                // The chunks are numbered 1, 2, 3, ... (arcadedb-server.proto): an unset chunk_seq (the proto3 default 0) or a
+                // negative one read as a replay below the watermark, and its rows were dropped with status OK (issue #14529)
+                if (c.getChunkSeq() < 1)
+                  throw Status.INVALID_ARGUMENT.withDescription(
+                      "insertBidirectional: chunk_seq must be 1 or more (1, 2, 3, ...), got " + c.getChunkSeq()).asRuntimeException();
+
                 // idempotent replay guard
                 final long hi = sessionWatermark.getOrDefault(ctx.sessionId, 0L);
 
@@ -5250,14 +5276,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               case COMMIT -> {
                 final InsertContext ctx = require(ref.get(), "session not started");
                 try {
-                  // A user dropped or given other credentials since the last chunk commits nothing
+                  final Commit commitMsg = reqMsg.getCommit();
+                  // Both flags ask for opposite outcomes: neither is guessed at, and nothing the session holds open is committed
+                  if (commitMsg.getCommit() && commitMsg.getRollback())
+                    throw new IllegalArgumentException("insertBidirectional: COMMIT sets both commit and rollback, set one of them");
+                  // A user dropped or given other credentials since the last chunk commits nothing. Asked before a rollback too: a
+                  // session writing into a client transaction rolls back nothing itself, and that transaction goes with the refusal
                   try {
                     ctx.refreshUser();
                   } catch (final GrpcCallUser.NoLongerValid invalid) {
                     endTransactionOfInvalidUserFrom(extTxCtxRef.get());
                     throw invalid;
                   }
-                  ctx.flushCommit(true); // commit unless validate_only in your InsertContext logic
+                  if (commitMsg.getRollback())
+                    ctx.rollbackSession(ctx.totals);
+                  else
+                    ctx.flushCommit(true); // commit unless validate_only in your InsertContext logic
                   final InsertSummary sum = ctx.summary(ctx.totals, ctx.startedAt);
                   out.onNext(InsertResponse.newBuilder().setCommitted(Committed.newBuilder().setSummary(sum).build()).build());
                   out.onCompleted();
@@ -5332,6 +5366,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               ctx.closeQuietly();
             }
             entry.close();
+            // The call ends here too, or a client without a deadline waited forever (issue #14529). A session still open is
+            // answered with what the half-close did, which the client has to know (it commits nothing; a client transaction is
+            // left to its owner, and nothing is said of its outcome, which the owner may have changed since); a COMMIT or a
+            // failure already ended the call and SynchronizedStreamObserver drops a second terminal
+            if (ctx != null)
+              out.onError(Status.FAILED_PRECONDITION.withDescription(extTxCtxRef.get() != null ?
+                  "insertBidirectional: the stream was half-closed without COMMIT, the half-close neither commits nor rolls back "
+                      + "the client transaction it wrote into, its owner ends it" :
+                  "insertBidirectional: the stream was half-closed without COMMIT, so what it had not committed yet was rolled back")
+                  .asRuntimeException());
+            else
+              out.onCompleted();
           }));
         } catch (RejectedExecutionException ignore) {
           // Executor already shut down
@@ -5384,14 +5430,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   // MutableVertex and MutableEdge both extend MutableDocument, so asDocument().modify() returns the
   // record's real mutable subtype; saveReportingVeto() therefore persists a vertex/edge through its own path.
   private UpsertOutcome tryUpsertByRecord(final InsertContext ctx, final GrpcRecord r, final boolean isEdge) {
-    final List<String> keys = ctx.keyCols;
-    if (keys.isEmpty())
+    if (ctx.keyCols.isEmpty())
       return UpsertOutcome.NO_MATCH;
 
-    final String where = String.join(" AND ", keys.stream().map(k -> quoteName(k) + " = ?").toList());
-    final Object[] params = keys.stream().map(k -> recordValue(r, k)).toArray();
-
-    try (final ResultSet rs = ctx.db.query("sql", "SELECT FROM " + quoteName(ctx.opts.getTargetClass()) + " WHERE " + where, params)) {
+    try (final ResultSet rs = ctx.db.query("sql", ctx.keyLookupSql(), keyValues(ctx, r))) {
       if (!rs.hasNext())
         return UpsertOutcome.NO_MATCH;
 
@@ -5422,10 +5464,39 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private boolean keyExistsByRecord(final InsertContext ctx, final GrpcRecord r) {
     if (ctx.keyCols.isEmpty())
       return false;
-    final String where = String.join(" AND ", ctx.keyCols.stream().map(k -> quoteName(k) + " = ?").toList());
-    final Object[] params = ctx.keyCols.stream().map(k -> recordValue(r, k)).toArray();
-    try (final ResultSet rs = ctx.db.query("sql", "SELECT FROM " + quoteName(ctx.opts.getTargetClass()) + " WHERE " + where, params)) {
+    try (final ResultSet rs = ctx.db.query("sql", ctx.keyLookupSql(), keyValues(ctx, r))) {
       return rs.hasNext();
+    }
+  }
+
+  /**
+   * The values of the key columns of a row as the columns STORE them, which is what a key lookup has to compare. The insert applies the
+   * declared type of each column to the value it writes: a DATETIME keeps milliseconds, a DATETIME_SECOND seconds, a DATETIME_MICROS
+   * microseconds. A key looked up as the row sent it, an {@link java.time.Instant} with nanoseconds, equals no stored value, so an
+   * upsert (CONFLICT_UPDATE) or an ignore (CONFLICT_IGNORE) of a row it has stored already did not find it and inserted it again on every
+   * send.
+   * <p>
+   * The type and its properties are read from the schema for every row, as the insert reads them: a stream outlives the schema
+   * it started with, and a property resolved once would convert the key by a declaration the column no longer has.
+   */
+  private Object[] keyValues(final InsertContext ctx, final GrpcRecord r) {
+    final DocumentType type = ctx.db.getSchema().getType(ctx.opts.getTargetClass());
+    final Object[] values = new Object[ctx.keyCols.size()];
+    for (int i = 0; i < values.length; i++) {
+      final String column = ctx.keyCols.get(i);
+      final Object value = recordValue(r, column);
+      final Property property = value == null ? null : type.getPolymorphicPropertyIfExists(column);
+      values[i] = property == null ? value : storedValue(ctx.db, value, property);
+    }
+    return values;
+  }
+
+  private static Object storedValue(final Database db, final Object value, final Property property) {
+    try {
+      return Type.convert(db, value, property.getType().getJavaImplementation(db), property);
+    } catch (final RuntimeException e) {
+      // A value the column cannot hold matches nothing, and the insert that follows refuses it with the engine's own message
+      return value;
     }
   }
 
@@ -6174,6 +6245,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // it stood on the first chunk. Null when the server authenticates nobody
     private final GrpcCallUser user;
 
+    // The statement of the key lookup of CONFLICT_UPDATE / CONFLICT_IGNORE. It depends on the options alone, so it is built
+    // for the first row and bound again for every other one, instead of being assembled row by row
+    private String keyLookupSql;
+
+    String keyLookupSql() {
+      if (keyLookupSql == null) {
+        final StringBuilder sql = new StringBuilder("SELECT FROM ").append(quoteName(opts.getTargetClass())).append(" WHERE ");
+        for (int i = 0; i < keyCols.size(); i++) {
+          if (i > 0)
+            sql.append(" AND ");
+          sql.append(quoteName(keyCols.get(i))).append(" = ?");
+        }
+        keyLookupSql = sql.toString();
+      }
+      return keyLookupSql;
+    }
+
     InsertContext(InsertOptions opts) {
 
       this.opts = opts;
@@ -6381,6 +6469,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       abortTransaction();
       db.begin();
       captureTransaction();
+    }
+
+    /**
+     * The client's rollback of the session ({@code Commit.rollback}): what the transaction this context holds open has written is
+     * undone and counted as failed, the way a commit that failed is ({@link #recordTransactionFailure}), so the summary says what
+     * is stored. What was committed already stands: the earlier batches under {@code PER_BATCH}, the rows under {@code PER_ROW} and
+     * {@code NONE}. A client transaction is the client's to end, and {@code validate_only} holds nothing: neither is touched. Must
+     * run on the thread the transaction is bound to.
+     */
+    void rollbackSession(final Counts counts) {
+      if (!ownsTransaction)
+        return;
+      final long lostInserted = openInserted;
+      final long lostUpdated = openUpdated;
+      abortTransaction();
+      // a session that had written nothing since its last commit loses nothing to report. Counted before the rows are
+      // forgotten, because recordTransactionFailure reads them off the context
+      if (lostInserted + lostUpdated > 0)
+        recordTransactionFailure(counts, this, 0, InsertError.newBuilder().setRowIndex(-1).setCode("ROLLED_BACK").setField("")
+            .setMessage("The session was rolled back at the client's request: " + lostInserted + " inserted and " + lostUpdated
+                + " updated rows were not committed").build());
+      forgetOpenRows();
     }
 
     /** The open transaction is over, committed or lost, and the next one starts empty. */
@@ -7212,6 +7322,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // The text a list_value of the same elements gives, not the array's identity hash
           case FLOAT_ARRAY_VALUE -> Arrays.toString(GrpcPackedArrays.toFloats(v.getFloatArrayValue()));
           case DOUBLE_ARRAY_VALUE -> Arrays.toString(GrpcPackedArrays.toDoubles(v.getDoubleArrayValue()));
+          // Not String.valueOf(byte[]), which is the identity hash ("[B@1b2c3d"): the engine refuses a byte[] for a STRING property
+          // as well, on the bulk, stream and parameter paths
+          case BYTES_VALUE -> throw cannotConvert(propName, t, v);
           default -> String.valueOf(fromGrpcValue(v));
         };
 

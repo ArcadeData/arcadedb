@@ -55,7 +55,6 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -249,16 +248,12 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       // (issue #7782).
       final List<AnalyzedProperty> properties = new ArrayList<>();
       if (entity != null) {
-        if (!"*".equalsIgnoreCase(settings.documentPropertiesInclude)) {
-          final String[] includes = settings.documentPropertiesInclude.split(",");
-
-          final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
-
-          for (final AnalyzedProperty p : entity.getProperties()) {
-            if (propertiesSet.contains(p.getName())) {
+        // PARSED BY THE SAME HELPER AS THE JSON AND XML IMPORTERS, SO " a, b" KEEPS b HERE TOO (ISSUE #14277)
+        final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.documentPropertiesInclude);
+        if (propertiesSet != null) {
+          for (final AnalyzedProperty p : entity.getProperties())
+            if (propertiesSet.contains(p.getName()))
               properties.add(p);
-            }
-          }
         } else {
           // INCLUDE ALL THE PROPERTIES
           properties.addAll(entity.getProperties());
@@ -730,9 +725,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       }
 
       final List<AnalyzedProperty> properties = new ArrayList<>();
-      if (!settings.vertexPropertiesInclude.isEmpty() && !"*".equalsIgnoreCase(settings.vertexPropertiesInclude)) {
-        final String[] includes = settings.vertexPropertiesInclude.split(",");
-        final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
+      final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.vertexPropertiesInclude);
+      if (propertiesSet != null) {
         for (final AnalyzedProperty p : entity.getProperties())
           if (propertiesSet.contains(p.getName()))
             properties.add(p);
@@ -923,16 +917,11 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       csvParser.beginParsing(inputFileReader);
 
       final List<AnalyzedProperty> properties = new ArrayList<>();
-      if (!settings.edgePropertiesInclude.isEmpty() && !"*".equalsIgnoreCase(settings.edgePropertiesInclude)) {
-        final String[] includes = settings.edgePropertiesInclude.split(",");
-
-        final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
-
-        for (final AnalyzedProperty p : entity.getProperties()) {
-          if (propertiesSet.contains(p.getName())) {
+      final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.edgePropertiesInclude);
+      if (propertiesSet != null) {
+        for (final AnalyzedProperty p : entity.getProperties())
+          if (propertiesSet.contains(p.getName()))
             properties.add(p);
-          }
-        }
       } else {
         // INCLUDE ALL THE PROPERTIES
         properties.addAll(entity.getProperties());
