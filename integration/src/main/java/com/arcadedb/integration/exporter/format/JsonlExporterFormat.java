@@ -22,6 +22,7 @@ import com.arcadedb.Constants;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
@@ -53,9 +54,12 @@ import java.io.OutputStreamWriter;
 import java.io.UncheckedIOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.logging.Level;
 
@@ -76,6 +80,8 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
   private final static int                TIMESERIES_CHUNK_SIZE = 1_000;
   private              OutputStreamWriter writer;
   protected final      JSONObject         sharedJson = new JSONObject();
+  /** The positions of the vertices written, per bucket, or null when no vertex type is exported (an export of the edges alone). */
+  private              Map<Integer, BitSet> exportedVertices;
 
   public JsonlExporterFormat(final DatabaseInternal database, final ExporterSettings settings, final ExporterContext context,
       final ConsoleLogger logger) {
@@ -165,6 +171,7 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           .setIncludeVertexEdgeMetadata(false)
           .setPrecisionAwareTemporals(true);
 
+      exportedVertices = vertexTypes.isEmpty() ? null : new HashMap<>();
       exportVertices(vertexTypes, graphSerializer);
       exportDocuments(documentTypes, graphSerializer);
       exportEdges(edgeTypes, graphSerializer);
@@ -198,6 +205,7 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
             continue;
 
           writeJsonLine("v", typed(record, graphSerializer));
+          markExported(record.getIdentity());
           context.vertices.incrementAndGet();
         } catch (Exception e) {
           context.skippedRecords.incrementAndGet();
@@ -216,6 +224,9 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           record = cursor.next().asEdge(true);
 
           if (settings.includeRecords != null && !settings.includeRecords.contains(record.getIdentity().toString()))
+            continue;
+
+          if (hasEndpointOutsideTheExport(record.getOut(), record.getIn()))
             continue;
 
           writeJsonLine("e", typed(record, graphSerializer));
@@ -268,6 +279,9 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
             continue;
 
           try {
+            if (hasEndpointOutsideTheExport(edge.getOut(), edge.getIn()))
+              continue;
+
             writeJsonLine("e", graphSerializer.serializeGraphElement(edge));
             context.edges.incrementAndGet();
           } catch (Exception e) {
@@ -278,6 +292,32 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
         }
       }
     }
+  }
+
+  private void markExported(final RID vertex) {
+    if (exportedVertices != null && vertex.getPosition() <= Integer.MAX_VALUE)
+      exportedVertices.computeIfAbsent(vertex.getBucketId(), bucket -> new BitSet()).set((int) vertex.getPosition());
+  }
+
+  /**
+   * Whether an edge has an endpoint that is not among the vertices written. The export reads the vertices, then the edges, with no
+   * snapshot: a vertex (and the edge to it) created by a writer after the vertices were read is an edge whose endpoint the file does not
+   * hold, and the importer refuses such a line ("In vertex not found"), so the whole export is unusable although it reported OK. Such an
+   * edge is left out and counted in {@code skippedEdges} of the export report. Not applied when no vertex is exported (edges alone).
+   */
+  private boolean hasEndpointOutsideTheExport(final RID out, final RID in) {
+    if (exportedVertices == null || (isExported(out) && isExported(in)))
+      return false;
+
+    context.skippedEdges.incrementAndGet();
+    return true;
+  }
+
+  private boolean isExported(final RID vertex) {
+    if (vertex.getPosition() > Integer.MAX_VALUE)
+      return true;
+    final BitSet positions = exportedVertices.get(vertex.getBucketId());
+    return positions != null && positions.get((int) vertex.getPosition());
   }
 
   private void exportDocuments(final List<String> documentTypes, final JsonGraphSerializer graphSerializer) throws IOException {
