@@ -25,6 +25,7 @@ import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.proxy.ProxyArray;
+import org.graalvm.polyglot.proxy.ProxyExecutable;
 import org.graalvm.polyglot.proxy.ProxyObject;
 
 import java.util.ArrayList;
@@ -58,6 +59,14 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
    * function named {@code Function} replaces that global, and the next declaration must not be built by it.
    */
   private static final String FUNCTION_CONSTRUCTOR_SOURCE = "(function() {}).constructor";
+
+  /**
+   * Wraps a declared function for the calls the script makes to it by name: each activation is a level of the nesting bound, entered
+   * and left by the two host functions it is given. A call from Java is counted by {@link #execute} and goes to the function itself,
+   * which is kept under {@link #unguardedName} so that it is not counted twice.
+   */
+  private static final String NESTING_GUARD_SOURCE =
+      "(function(raw, enter, exit) { return function() { const outer = enter(); try { return raw.apply(this, arguments); } finally { exit(outer); } }; })";
 
   private final String                            functionName;
   private final String                            implementation;
@@ -149,14 +158,28 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
         System.arraycopy(parameters, 0, constructorArguments, 0, parameters.length);
         constructorArguments[parameters.length] = implementation;
 
-        // DECLARE THE FUNCTION
-        polyglotEngine.context.getBindings("js").putMember(functionName, functionConstructor.newInstance(constructorArguments));
+        // DECLARE THE FUNCTION: itself for the calls of Java, and behind the nesting guard under its name for the calls of the scripts, so
+        // that a function that calls itself, or another one, by name counts a level per activation as one called through the database does
+        final Value declared = functionConstructor.newInstance(constructorArguments);
+        final Value guard = polyglotEngine.eval(NESTING_GUARD_SOURCE);
+        final ProxyExecutable enter = arguments -> UserCodeNesting.enter(library.database, "JavaScript function", functionName);
+        final ProxyExecutable exit = arguments -> {
+          UserCodeNesting.exit(arguments[0].asInt());
+          return null;
+        };
+        polyglotEngine.context.getBindings("js").putMember(unguardedName(), declared);
+        polyglotEngine.context.getBindings("js").putMember(functionName, guard.execute(declared, enter, exit));
         return null;
       } catch (final Exception e) {
         final String detail = e.getMessage() != null ? e.getMessage() : e.toString();
         throw new FunctionExecutionException("Error on definition of function '" + functionName + "': " + detail, e);
       }
     });
+  }
+
+  /** The name the function is bound under for the calls of Java, which a script does not call by accident. */
+  private String unguardedName() {
+    return "__arcadedb_unguarded_" + functionName;
   }
 
   @Override
@@ -188,7 +211,7 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
   private Object executeNested(final Object... parameters) {
     return library.execute(polyglotEngine -> {
       try {
-        final Value fn = polyglotEngine.context.getBindings("js").getMember(functionName);
+        final Value fn = polyglotEngine.context.getBindings("js").getMember(unguardedName());
         if (fn == null)
           throw new FunctionExecutionException("Function '" + functionName + "' is not defined");
         final ArgumentCopy argumentCopy = new ArgumentCopy();
