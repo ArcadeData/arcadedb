@@ -189,6 +189,8 @@ public enum ErrorCategory {
       new Rule(ObjectInUseException.class, VALIDATION),
       // a CommandExecutionException too: CALL { ... } IN TRANSACTIONS inside the caller's own transaction (issue #12161)
       new Rule(ImplicitTransactionRequiredException.class, VALIDATION),
+      // a TransactionException: a write to a resource the transaction's explicit lock did not name (issue #14955)
+      new Rule(ExplicitLockViolationException.class, VALIDATION),
       new Rule(QueryNotIdempotentException.class, VALIDATION),
       // every runtime type error, InvalidPropertyTypeException among them (issue #11211)
       new Rule(TypeMismatchException.class, VALIDATION),
