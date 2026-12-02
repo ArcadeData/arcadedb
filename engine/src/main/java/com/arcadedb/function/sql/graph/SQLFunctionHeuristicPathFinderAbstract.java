@@ -21,11 +21,11 @@ package com.arcadedb.function.sql.graph;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.function.sql.SQLLibraryFunctionWrites;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.SQLFunction;
-import com.arcadedb.function.sql.SQLLibraryFunctionWrites;
 import com.arcadedb.function.sql.math.SQLFunctionMathAbstract;
 
 import java.util.Arrays;

@@ -123,7 +123,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
   @Override
   public AnalyzedQuery analyze(final String query) {
     final List<Statement> statements = parseScript(query, database);
-    // WHAT THE LIBRARY FUNCTIONS CALLED BY THE SCRIPT DO BESIDES READING: THEIR BODIES ARE NOT IN THE STATEMENTS
+    // What the library functions called by the script do besides reading: their bodies are not in the statements
     final EnumSet<OperationType> libraryWrites = EnumSet.noneOf(OperationType.class);
     for (final Statement s : statements)
       libraryWrites.addAll(libraryFunctionWrites(s));

@@ -100,7 +100,7 @@ public class SQLFunctionDefinition implements FunctionDefinition {
             operations.add(type);
             declared = true;
           }
-        // A STATEMENT THAT IS NOT IDEMPOTENT AND DECLARES NO OPERATION OF ITS OWN IS TAKEN TO WRITE RECORDS
+        // A statement that is not idempotent and declares no operation of its own is taken to write records
         if (!declared && !statement.isIdempotent()) {
           operations.add(OperationType.CREATE);
           operations.add(OperationType.UPDATE);
@@ -113,7 +113,10 @@ public class SQLFunctionDefinition implements FunctionDefinition {
     }
   }
 
-  /** The statements of the body. None for a body that does not parse, which fails when it is called before it runs anything. */
+  /**
+   * The statements of the body. None for a body that does not parse, which fails when it is called before it runs anything. Two
+   * threads that find it unset both parse the same text and store equal results, so the race is harmless.
+   */
   private Statement[] body() {
     Statement[] result = body;
     if (result == null) {

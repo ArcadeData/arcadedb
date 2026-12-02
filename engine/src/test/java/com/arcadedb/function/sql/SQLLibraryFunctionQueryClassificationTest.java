@@ -21,6 +21,7 @@ package com.arcadedb.function.sql;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.QueryNotIdempotentException;
+import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
@@ -61,7 +62,7 @@ class SQLLibraryFunctionQueryClassificationTest extends TestHelper {
       final MutableVertex b = database.newVertex("Node").set("name", "b").save();
       a.newEdge("Link", b).set("weight", 1.0).save();
     });
-    // THE ROUTES THAT ANSWER A QUERY RUN IT INSIDE A TRANSACTION OF THEIR OWN: WITHOUT ONE A WRITE IS NOT ALLOWED TO START
+    // The routes that answer a query run it inside a transaction of their own: without one a write is not allowed to start
     database.begin();
   }
 
@@ -90,6 +91,22 @@ class SQLLibraryFunctionQueryClassificationTest extends TestHelper {
   }
 
   @Test
+  void anUnquotedDottedNameDoesNotReachALibraryFunction() {
+    // lib.add(7) reads as the method add() of a property called lib, so no function of the library runs from it
+    assertThatThrownBy(() -> {
+      try (final ResultSet rs = database.command("sql", "SELECT lib.add(7) AS r")) {
+        rs.next();
+      }
+    }).isInstanceOf(UnknownFunctionException.class);
+    assertThatThrownBy(() -> {
+      try (final ResultSet rs = database.command("sql", "SELECT eval('lib.add(7) IS NOT NULL') AS v")) {
+        rs.next();
+      }
+    }).isInstanceOf(UnknownFunctionException.class);
+    assertThat(count()).isEqualTo(1);
+  }
+
+  @Test
   void aFunctionWhoseBodyIsAScriptOfReadsIsStillAQuery() {
     database.commit();
     database.command("sql", "DEFINE FUNCTION lib.scripted \"LET $a = (SELECT count(*) AS c FROM Item); "
@@ -111,7 +128,7 @@ class SQLLibraryFunctionQueryClassificationTest extends TestHelper {
   @Test
   void functionsThatCallEachOtherAreClassified() {
     final QueryEngine.AnalyzedQuery analyzed = database.getQueryEngine("sql").analyze("SELECT `lib.pingA`() AS r");
-    // THE CYCLE ENDS, AND NOTHING IN IT WRITES
+    // The cycle ends, and nothing in it writes
     assertThat(analyzed.writesNothing()).isTrue();
   }
 

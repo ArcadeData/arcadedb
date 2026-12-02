@@ -86,7 +86,7 @@ public final class SQLLibraryFunctionWrites {
         if (library.hasFunction(functionName) && library.getFunction(functionName) instanceof SQLFunctionDefinition function)
           function.addWritesTo(operations, inProgress);
       } catch (final UnknownFunctionException e) {
-        // DEFINED NO MORE: CALLING IT FAILS BEFORE ANYTHING RUNS
+        // Not defined any more: calling it fails before anything runs
       }
     }
   }

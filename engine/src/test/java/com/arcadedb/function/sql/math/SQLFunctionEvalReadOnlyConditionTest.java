@@ -43,7 +43,7 @@ class SQLFunctionEvalReadOnlyConditionTest extends TestHelper {
       database.newDocument("Item").set("n", 1).save();
       database.newDocument("Item").set("n", 2).save();
     });
-    // THE ROUTES THAT ANSWER A QUERY RUN IT INSIDE A TRANSACTION OF THEIR OWN: WITHOUT ONE A WRITE IS NOT ALLOWED TO START
+    // The routes that answer a query run it inside a transaction of their own: without one a write is not allowed to start
     database.begin();
   }
 
