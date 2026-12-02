@@ -67,6 +67,11 @@ import java.util.logging.Level;
  */
 final class CypherConstraintRegistry {
   static final String KEY_PREFIX = "cypher.constraint.";
+  /**
+   * The custom value CREATE VECTOR INDEX sets on a property it declared (as an array of floats) because the property had no
+   * declaration: the name of the index, so the mark means "declared for that index" only while that index exists.
+   */
+  static final String VECTOR_INDEX_DECLARATION = "cypherVectorIndexDeclaration";
   // One monitor per open database, held only by the constraint statements themselves: never the schema's own monitor, which
   // the schema takes internally while it changes files. Weakly keyed by the database instance, so a database closed or
   // dropped takes its monitor with it
@@ -543,12 +548,6 @@ final class CypherConstraintRegistry {
       return false;
     }
   }
-
-  /**
-   * The custom value CREATE VECTOR INDEX sets on a property it declared (as an array of floats) because the property had no
-   * declaration: the name of the index, so the mark means "declared for that index" only while that index exists.
-   */
-  static final String VECTOR_INDEX_DECLARATION = "cypherVectorIndexDeclaration";
 
   /**
    * Whether the property is declared for the vector index that made the declaration, which still exists over it. Such a declaration is
