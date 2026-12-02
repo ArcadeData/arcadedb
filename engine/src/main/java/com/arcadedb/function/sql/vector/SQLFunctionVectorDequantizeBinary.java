@@ -64,7 +64,8 @@ public class SQLFunctionVectorDequantizeBinary extends SQLFunctionVectorAbstract
     if (quantizedObj == null)
       return null;
 
-    if (!(quantizedObj instanceof BinaryQuantizationResult quantized))
+    final BinaryQuantizationResult quantized = BinaryQuantizationResult.of(quantizedObj);
+    if (quantized == null)
       throw new CommandSQLParsingException(
           "Quantized vector must be the result of vector.quantizeBinary(), found: " + quantizedObj.getClass().getSimpleName());
 

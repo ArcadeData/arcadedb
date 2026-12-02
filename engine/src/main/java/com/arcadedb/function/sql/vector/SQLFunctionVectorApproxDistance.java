@@ -83,8 +83,9 @@ public class SQLFunctionVectorApproxDistance extends SQLFunctionVectorAbstract {
       final CommandContext context) {
     checkArity(params);
 
-    final Object q1Obj = params[0];
-    final Object q2Obj = params[1];
+    // A result map (returned by the quantize functions, or read back from a record) is read as the result it stands for
+    final Object q1Obj = resultOrValue(params[0]);
+    final Object q2Obj = resultOrValue(params[1]);
 
     if (q1Obj == null || q2Obj == null)
       return null;
@@ -111,6 +112,14 @@ public class SQLFunctionVectorApproxDistance extends SQLFunctionVectorAbstract {
       case INT8 -> computeInt8Distance(q1Obj, q2Obj);
       case BINARY -> computeBinaryDistance(q1Obj, q2Obj);
     };
+  }
+
+  private static Object resultOrValue(final Object value) {
+    final QuantizationResult int8 = QuantizationResult.of(value);
+    if (int8 != null)
+      return int8;
+    final BinaryQuantizationResult binary = BinaryQuantizationResult.of(value);
+    return binary != null ? binary : value;
   }
 
   private static QuantizationType inferType(final Object q1Obj, final Object q2Obj) {
