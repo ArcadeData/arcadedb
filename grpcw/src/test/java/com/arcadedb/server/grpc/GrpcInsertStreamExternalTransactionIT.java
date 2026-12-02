@@ -38,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -280,6 +281,138 @@ class GrpcInsertStreamExternalTransactionIT extends BaseGraphServerTest {
     }
   }
 
+  // Regression: #14529
+  /**
+   * A half-close before START has no session to answer for: the call ends with status OK.
+   */
+  @Test
+  void bidirectionalHalfCloseBeforeStartEndsOk() throws Exception {
+    final ArcadeDbGrpcService service = new ArcadeDbGrpcService(getDatabaseName(), getServer(0));
+    try {
+      final BidiResponseObserver resp = new BidiResponseObserver();
+      final StreamObserver<InsertRequest> req = service.insertBidirectional(resp);
+
+      req.onCompleted();
+
+      assertThat(resp.terminalLatch.await(30, TimeUnit.SECONDS)).as("a terminal status on half-close").isTrue();
+      assertThat(resp.error.get()).isNull();
+      assertThat(resp.committed.get()).isFalse();
+    } finally {
+      service.close();
+    }
+  }
+
+  // Regression: #14529
+  /**
+   * The Java client sends COMMIT and then half-closes: the call ended with the Committed answer, and the half-close, which
+   * finds no session left, must not end it a second time.
+   */
+  @Test
+  void bidirectionalCommitFollowedByHalfCloseEndsTheCallOnce() throws Exception {
+    final String typeName = "Issue14529CommitHalfClose_" + System.nanoTime();
+    getServer(0).getDatabaseForOperator(getDatabaseName()).command("sql", "CREATE DOCUMENT TYPE " + typeName);
+
+    final ArcadeDbGrpcService service = new ArcadeDbGrpcService(getDatabaseName(), getServer(0));
+    try {
+      final BidiResponseObserver resp = new BidiResponseObserver();
+      final StreamObserver<InsertRequest> req = service.insertBidirectional(resp);
+      req.onNext(InsertRequest.newBuilder().setStart(Start.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setOptions(InsertOptions.newBuilder()
+              .setDatabase(getDatabaseName())
+              .setCredentials(credentials())
+              .setTargetClass(typeName)
+              .setTransactionMode(InsertOptions.TransactionMode.PER_STREAM)
+              .build())
+          .build()).build());
+      assertThat(resp.startedLatch.await(30, TimeUnit.SECONDS)).isTrue();
+      final Thread worker = awaitBidiWorker();
+      assertThat(worker).as("bidirectional stream worker thread").isNotNull();
+
+      final InsertChunk.Builder chunk = InsertChunk.newBuilder().setSessionId(resp.sessionId.get()).setChunkSeq(1);
+      for (int i = 0; i < 5; i++)
+        chunk.addRows(GrpcRecord.newBuilder().setType(typeName).putProperties("name", stringValue("v" + i)).build());
+      req.onNext(InsertRequest.newBuilder().setChunk(chunk.build()).build());
+      assertThat(resp.batchAckLatch.await(30, TimeUnit.SECONDS)).isTrue();
+
+      req.onNext(InsertRequest.newBuilder()
+          .setCommit(Commit.newBuilder().setSessionId(resp.sessionId.get()).setCommit(true).build()).build());
+      assertThat(resp.terminalLatch.await(30, TimeUnit.SECONDS)).isTrue();
+      req.onCompleted();
+
+      // The worker ends once everything queued behind the COMMIT has run
+      worker.join(30_000);
+      assertThat(worker.isAlive()).isFalse();
+
+      assertThat(resp.committed.get()).isTrue();
+      assertThat(resp.error.get()).isNull();
+      assertThat(resp.terminals.get()).as("one terminal status for the call").isEqualTo(1);
+      assertThat(countRows(typeName)).isEqualTo(5L);
+    } finally {
+      service.close();
+      getServer(0).getDatabaseForOperator(getDatabaseName()).command("sql", "DROP TYPE " + typeName + " IF EXISTS UNSAFE");
+    }
+  }
+
+  // Regression: #14529
+  /**
+   * A stream that wrote into a client transaction ({@code Start.transaction}) rolls nothing back on a half-close without
+   * COMMIT: the transaction is the client's, and the rows stay in it. The status says so, it does not claim a rollback.
+   */
+  @Test
+  void bidirectionalHalfCloseWithoutCommitUnderExternalTransactionLeavesTheRowsToTheTransaction() throws Exception {
+    final String typeName = "Issue14529ExtTxHalfClose_" + System.nanoTime();
+    getServer(0).getDatabaseForOperator(getDatabaseName()).command("sql", "CREATE DOCUMENT TYPE " + typeName);
+
+    final ArcadeDbGrpcService service = new ArcadeDbGrpcService(getDatabaseName(), getServer(0));
+    try {
+      final String txId = beginTransaction(service).getTransactionId();
+
+      final BidiResponseObserver resp = new BidiResponseObserver();
+      final StreamObserver<InsertRequest> req = service.insertBidirectional(resp);
+      req.onNext(InsertRequest.newBuilder().setStart(Start.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setCredentials(credentials())
+          .setTransaction(TransactionContext.newBuilder().setTransactionId(txId).build())
+          .setOptions(InsertOptions.newBuilder()
+              .setDatabase(getDatabaseName())
+              .setCredentials(credentials())
+              .setTargetClass(typeName)
+              .setConflictMode(InsertOptions.ConflictMode.CONFLICT_ERROR)
+              .build())
+          .build()).build());
+      assertThat(resp.startedLatch.await(30, TimeUnit.SECONDS)).isTrue();
+
+      final InsertChunk.Builder chunk = InsertChunk.newBuilder().setSessionId(resp.sessionId.get()).setChunkSeq(1);
+      for (int i = 0; i < 6; i++)
+        chunk.addRows(GrpcRecord.newBuilder().setType(typeName).putProperties("name", stringValue("v" + i)).build());
+      req.onNext(InsertRequest.newBuilder().setChunk(chunk.build()).build());
+      assertThat(resp.batchAckLatch.await(30, TimeUnit.SECONDS)).isTrue();
+
+      req.onCompleted();
+
+      assertThat(resp.terminalLatch.await(30, TimeUnit.SECONDS)).as("a terminal status on half-close").isTrue();
+      final Status status = Status.fromThrowable(resp.error.get());
+      assertThat(status.getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
+      assertThat(status.getDescription()).contains("without COMMIT").contains("client transaction").doesNotContain("rolled back");
+      assertThat(resp.committed.get()).isFalse();
+
+      // The transaction is still the client's: committing it publishes what the stream wrote into it
+      final AtomicReference<CommitTransactionResponse> commitRef = new AtomicReference<>();
+      service.commitTransaction(
+          CommitTransactionRequest.newBuilder()
+              .setTransaction(TransactionContext.newBuilder().setTransactionId(txId).build())
+              .setCredentials(credentials())
+              .build(),
+          capturing(commitRef));
+      assertThat(commitRef.get().getSuccess()).isTrue();
+      assertThat(countRows(typeName)).isEqualTo(6L);
+    } finally {
+      service.close();
+      getServer(0).getDatabaseForOperator(getDatabaseName()).command("sql", "DROP TYPE " + typeName + " IF EXISTS UNSAFE");
+    }
+  }
+
   // Regression: #5041
   /**
    * CON-1: a bidirectional insert authenticated ONLY through the gRPC context ({@code USER_CONTEXT_KEY},
@@ -384,6 +517,7 @@ class GrpcInsertStreamExternalTransactionIT extends BaseGraphServerTest {
     final AtomicReference<String> sessionId     = new AtomicReference<>("");
     final AtomicBoolean           committed     = new AtomicBoolean(false);
     final AtomicReference<Throwable> error      = new AtomicReference<>();
+    final AtomicInteger           terminals     = new AtomicInteger();
 
     @Override public void onNext(final InsertResponse value) {
       switch (value.getMsgCase()) {
@@ -393,8 +527,8 @@ class GrpcInsertStreamExternalTransactionIT extends BaseGraphServerTest {
         default -> { }
       }
     }
-    @Override public void onError(final Throwable t) { error.set(t); terminalLatch.countDown(); }
-    @Override public void onCompleted() { terminalLatch.countDown(); }
+    @Override public void onError(final Throwable t) { error.set(t); terminals.incrementAndGet(); terminalLatch.countDown(); }
+    @Override public void onCompleted() { terminals.incrementAndGet(); terminalLatch.countDown(); }
 
     @Override public boolean isCancelled() { return false; }
     @Override public void setOnCancelHandler(final Runnable onCancelHandler) { }
