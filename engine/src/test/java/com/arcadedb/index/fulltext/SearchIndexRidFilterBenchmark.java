@@ -41,16 +41,19 @@ import static org.assertj.core.api.Assertions.assertThat;
  * same statement without the RID filter and against the literal-list form, on a Zipf corpus with two FULL_TEXT indexes, with
  * {@code :rids} bound as RIDs and as the RIDs' text (what a remote client binds, issue #13283), and checks the filtered answer
  * against the filtered complete ranking. Run by hand:
- * {@code mvn -o -pl engine test -Dtest=SearchIndexRidFilterBenchmark -Dgroups=benchmark -DexcludedGroups= -Dridfilter.docs=250000}.
+ * {@code mvn -o -pl engine -am test -Dtest=SearchIndexRidFilterBenchmark -Dsurefire.failIfNoSpecifiedTests=false -Dgroups=benchmark
+ * -DexcludedGroups= -Dridfilter.docs=250000}.
+ *
+ * @author lvca (l.garulli@arcadedata.com)
  */
 @Tag("benchmark")
 class SearchIndexRidFilterBenchmark extends TestHelper {
-  private static final int DOCS  = Integer.getInteger("ridfilter.docs", 250_000);
-  private static final int RIDS  = Integer.getInteger("ridfilter.rids", 5_000);
-  private static final int LIMIT = 300;
-  private static final int VOCAB = 20_000;
+  private static final int DOCS       = Integer.getInteger("ridfilter.docs", 250_000);
+  private static final int RIDS       = Integer.getInteger("ridfilter.rids", 5_000);
+  private static final int LIMIT      = 300;
+  private static final int VOCAB      = 20_000;
   private static final int TEXT_WORDS = Integer.getInteger("ridfilter.textWords", 30);
-  private static final int BUCKETS = Integer.getInteger("ridfilter.buckets", 16);
+  private static final int BUCKETS    = Integer.getInteger("ridfilter.buckets", 16);
 
   private static final String PREDICATE = "(SEARCH_INDEX('Chunk[text]', :q) = true OR SEARCH_INDEX('Chunk[questions_text]', :q) = true)";
   private static final String TAIL      = " ORDER BY $score DESC LIMIT " + LIMIT;

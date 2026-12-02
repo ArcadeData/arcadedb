@@ -318,11 +318,10 @@ public final class RIDFilter {
    * The RIDs of an IN right-hand side made of RIDs only, or null when any element is something else: the whole condition is
    * then evaluated per RID, with its own semantics for every element. Dropping the elements that are not RIDs instead would
    * change the answer of a NOT IN, which they can make true or unknown. A string that spells a RID counts as that RID in a list or
-   * an array: the equality of the condition reads it so ({@code QueryOperatorEquals.comparesValues}), and it is how a client whose
-   * parameters have no RID type (JSON, protobuf) binds one; left to the per-RID evaluation, a list of them costs a scan of the
-   * whole list for every match. Not in a {@link Set}, which the condition probes by the RID itself, as is, so a string it holds
-   * is no RID there; and not a string that {@code RID.is} accepts but no RID can be made of (a bucket past the int range): the
-   * condition decides it, for the elements it reaches.
+   * an array, as the equality of the condition reads it ({@code QueryOperatorEquals.comparesValues}): it is how a client without a
+   * RID parameter type (JSON, protobuf) binds one, and left to the per-RID evaluation a list of them costs a scan of the whole list
+   * for every match. Not in a {@link Set}, which the condition probes by the RID itself, and not a string no RID can be made of (a
+   * bucket past the int range): the condition decides those.
    */
   private static Set<RID> ridsOf(final Object value) {
     if (value instanceof final RID rid)
