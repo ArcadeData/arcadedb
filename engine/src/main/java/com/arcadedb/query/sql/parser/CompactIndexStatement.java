@@ -63,6 +63,10 @@ public class CompactIndexStatement extends DDLStatement {
     final DatabaseInternal database = context.getDatabase();
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
+    // Resolved outside the try below, as REBUILD INDEX does (issue #15034): a name the schema does not have is the caller's
+    // mistake, refused with the SchemaException the lookup raises, not wrapped in an IndexException that reads as a server fault
+    final Index namedIndex = all ? null : database.getSchema().getIndexByName(name.getValue());
+
     final ResultInternal result = new ResultInternal(database);
     result.setProperty("operation", "compact index");
 
@@ -81,7 +85,7 @@ public class CompactIndexStatement extends DDLStatement {
           if (idx.isAutomatic() && !(idx instanceof TypeIndex))
             targetIndexes.add(idx);
       } else
-        targetIndexes.add(database.getSchema().getIndexByName(name.getValue()));
+        targetIndexes.add(namedIndex);
 
       int stepIndex = 0;
       for (final Index idx : targetIndexes) {

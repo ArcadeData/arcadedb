@@ -21,6 +21,7 @@ package com.arcadedb.index;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.sparsevector.LSMSparseVectorIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -34,6 +35,7 @@ import java.util.HashSet;
 import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression test for issue #5144: index compaction must be reachable from SQL (and therefore HTTP)
@@ -150,6 +152,17 @@ class CompactIndexStatementTest extends TestHelper {
     } finally {
       database.getConfiguration().setValue(GlobalConfiguration.INDEX_COMPACTION_MIN_PAGES_SCHEDULE, previous);
     }
+  }
+
+  /**
+   * Issue #15034: a name the schema does not have is the caller's mistake, refused with the lookup's SchemaException as
+   * REBUILD INDEX and DROP INDEX refuse it, not wrapped in an IndexException (HTTP 500).
+   */
+  @Test
+  void compactingAnIndexThatDoesNotExistIsRefusedAsASchemaError() {
+    assertThatThrownBy(() -> database.command("sql", "COMPACT INDEX Issue15034Nope"))
+        .isInstanceOf(SchemaException.class)
+        .hasMessageContaining("Issue15034Nope");
   }
 
   private void insertDocs(final int n, final int seedOffset) {

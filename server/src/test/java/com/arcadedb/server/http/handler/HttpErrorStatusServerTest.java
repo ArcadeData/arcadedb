@@ -297,6 +297,12 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     }
 
     @Test
+    void compactingAnIndexThatDoesNotExistIs400() throws Exception {
+      // issue #15034: it answered 500 with the SchemaException wrapped in an IndexException
+      assertAnswer("COMPACT INDEX Issue15034Nope", 400, SchemaException.class, "Issue15034Nope");
+    }
+
+    @Test
     void importingASourceThatDoesNotExistIs400() throws Exception {
       final File missing = new File(System.getProperty("java.io.tmpdir"), "issue11803-" + System.nanoTime() + ".jsonl");
       assertThat(missing).doesNotExist();
