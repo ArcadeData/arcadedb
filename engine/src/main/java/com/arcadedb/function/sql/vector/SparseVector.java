@@ -18,7 +18,13 @@
  */
 package com.arcadedb.function.sql.vector;
 
+import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.index.vector.VectorUtils;
+import com.arcadedb.utility.NumberUtils;
+
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -191,6 +197,55 @@ public class SparseVector {
     }
 
     return new SparseVector(indices, normalized, dimensions);
+  }
+
+  /**
+   * The value the sparse functions return: a map of {@code indices} (ascending), {@code values} and {@code dimensions}, not this
+   * object, so that a client can read it and a record can store it. The object reached an HTTP client as its {@code toString()}
+   * and was stored as null (issue #15013).
+   */
+  public Map<String, Object> toMap() {
+    final int[] indices = new int[values.size()];
+    int i = 0;
+    for (final Integer index : values.keySet())
+      indices[i++] = index;
+    Arrays.sort(indices);
+    final float[] vals = new float[indices.length];
+    for (i = 0; i < indices.length; i++)
+      vals[i] = values.get(indices[i]);
+
+    final Map<String, Object> map = new LinkedHashMap<>(4);
+    map.put("indices", indices);
+    map.put("values", vals);
+    map.put("dimensions", dimensions);
+    return map;
+  }
+
+  /**
+   * Reads a sparse vector back: this object, or the map {@link #toMap()} builds, also once it has been stored in a record or
+   * sent by a client ({@code dimensions} may be omitted, then it is inferred from the largest index). Null when the value is
+   * neither.
+   */
+  public static SparseVector of(final Object value) {
+    if (value instanceof SparseVector sparse)
+      return sparse;
+    if (!(value instanceof Map<?, ?> map) || !map.containsKey("indices"))
+      return null;
+    try {
+      final int[] indices = VectorUtils.toIntArray(map.get("indices"));
+      final float[] vals = VectorUtils.toFloatArray(map.get("values"));
+      final Object dims = map.get("dimensions");
+      if (dims == null)
+        return new SparseVector(indices, vals);
+      if (!(dims instanceof Number number))
+        throw new IllegalArgumentException("dimensions must be a number, found: " + dims);
+      final int dimensions = NumberUtils.toIntWhole(number);
+      if (dimensions <= 0)
+        throw new IllegalArgumentException("dimensions must be positive, found: " + dimensions);
+      return new SparseVector(indices, vals, dimensions);
+    } catch (final IllegalArgumentException | ArithmeticException e) {
+      throw new CommandSQLParsingException("Invalid sparse vector: " + e.getMessage());
+    }
   }
 
   @Override

@@ -469,7 +469,7 @@ class SQLFunctionVectorEnhancementsTest extends TestHelper {
   @Test
   void asSparseConvertsDenseDroppingZeros() {
     final SQLMethodAsSparse m = new SQLMethodAsSparse();
-    final SparseVector sv = (SparseVector) m.execute(new float[] { 0.5f, 0.0f, 0.3f }, null, ctx(), new Object[0]);
+    final SparseVector sv = SparseVector.of(m.execute(new float[] { 0.5f, 0.0f, 0.3f }, null, ctx(), new Object[0]));
     assertThat(sv.getDimensions()).isEqualTo(3);
     assertThat(sv.getNonZeroCount()).isEqualTo(2);
     assertThat(sv.get(0)).isEqualTo(0.5f);
@@ -480,12 +480,12 @@ class SQLFunctionVectorEnhancementsTest extends TestHelper {
   @Test
   void asSparseHonoursThresholdAndWorksInSql() {
     final SQLMethodAsSparse m = new SQLMethodAsSparse();
-    final SparseVector sv = (SparseVector) m.execute(new float[] { 0.5f, 0.05f, 0.3f }, null, ctx(), new Object[] { 0.1f });
+    final SparseVector sv = SparseVector.of(m.execute(new float[] { 0.5f, 0.05f, 0.3f }, null, ctx(), new Object[] { 0.1f }));
     assertThat(sv.getNonZeroCount()).isEqualTo(2); // 0.05 dropped by the 0.1 threshold
 
     try (final ResultSet rs = database.query("sql", "SELECT [0.5, 0.0, 0.3].asSparse() as r")) {
       assertThat(rs.hasNext()).isTrue();
-      final SparseVector fromSql = (SparseVector) rs.next().getProperty("r");
+      final SparseVector fromSql = SparseVector.of(rs.next().getProperty("r"));
       assertThat(fromSql.getDimensions()).isEqualTo(3);
       assertThat(fromSql.getNonZeroCount()).isEqualTo(2);
       assertThat(fromSql.get(0)).isEqualTo(0.5f);
