@@ -339,6 +339,22 @@ public abstract class BaseRaftHATest extends BaseGraphServerTest {
       FileUtils.deleteRecursively(new File(rootPath, "raft-storage-" + peerIdForIndex(i)));
   }
 
+  /**
+   * The teardown stops every server back to back, so the leader is typically stopped milliseconds after a follower,
+   * which still counts as reachable and is picked as the target of the shutdown hand-off (issue #12240): the transfer
+   * to a node that is gone costs its whole slice of the budget (2.5 s by default) per test. A test that stops a server
+   * itself, before the teardown, still gets the hand-off; only the teardown turns it off.
+   */
+  @Override
+  protected void stopServers() {
+    final ArcadeDBServer[] servers = getServers();
+    if (servers != null)
+      for (final ArcadeDBServer server : servers)
+        if (server != null)
+          server.getConfiguration().setValue(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN, false);
+    super.stopServers();
+  }
+
   @Override
   protected String getServerAddresses() {
     // For Raft HA, the server list uses host:raftPort:httpPort so that follower nodes can

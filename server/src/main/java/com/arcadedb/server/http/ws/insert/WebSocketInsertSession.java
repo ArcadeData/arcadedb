@@ -48,6 +48,7 @@ import io.undertow.websockets.core.WebSocketChannel;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
@@ -782,7 +783,19 @@ public class WebSocketInsertSession {
       warnAboutEdgeEndpointUpdateColumns(typeName);
     }
 
-    // A dry run parses and validates the row - the type, the endpoints - and stops here, so `received` counts it
+    // An update or ignore matches by key, and a null key matches nothing: inserting the row would write a keyless record on
+    // every send, which a UNIQUE index does not stop. Refused as a Cypher MERGE on a null property is, and as gRPC's
+    // InsertStream refuses it (issue #13240). Checked before the dry run stops, so a dry run reports it too.
+    if (options.conflictMode == InsertSessionOptions.ConflictMode.UPDATE
+        || options.conflictMode == InsertSessionOptions.ConflictMode.IGNORE) {
+      final String missingKey = missingKeyColumn(properties);
+      if (missingKey != null) {
+        counts.missingKey(rowIndex, missingKey, options.conflictMode);
+        return;
+      }
+    }
+
+    // A dry run parses and validates the row - the type, the endpoints, the key - and stops here, so `received` counts it
     // and nothing else does. Same as gRPC's validate_only.
     if (options.validateOnly)
       return;
@@ -895,6 +908,18 @@ public class WebSocketInsertSession {
     }
   }
 
+  /**
+   * @return the first of the session's key columns the row leaves absent or null, the value the key lookup would bind, or
+   * {@code null} when every key column has a value (issue #13240). A composite key with any part null is as unmatchable as a
+   * single null key.
+   */
+  private String missingKeyColumn(final Map<String, Object> properties) {
+    for (final String key : options.keyColumns)
+      if (properties.get(key) == null)
+        return key;
+    return null;
+  }
+
   /** @return the record of {@code typeName} carrying this row's key values, or {@code null} when there is none */
   private RID findByKey(final String typeName, final Map<String, Object> properties) {
     if (options.keyColumns.isEmpty())
@@ -1005,6 +1030,19 @@ public class WebSocketInsertSession {
     private void fail(final int rowIndex, final Exception e) {
       failed++;
       errors.put(error(rowIndex, codeOf(e), e));
+    }
+
+    /**
+     * A row refused because a key column it is matched on is absent or null: the {@code MISSING_KEY} code of the gRPC
+     * {@code InsertError}, with {@code field} naming the column (issue #13240).
+     */
+    private void missingKey(final int rowIndex, final String column, final InsertSessionOptions.ConflictMode mode) {
+      failed++;
+      final JSONObject error = error(rowIndex, "MISSING_KEY", new IllegalArgumentException(
+          "Key column '" + column + "' is null or absent: conflictMode '" + mode.name().toLowerCase(Locale.ROOT)
+              + "' matches records by keyColumns and a null key matches none, so the row is refused"));
+      error.put("field", column);
+      errors.put(error);
     }
 
     /** A row refused because its key is already taken: the {@code CONFLICT} code of the gRPC {@code InsertError}. */
