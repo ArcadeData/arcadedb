@@ -118,6 +118,7 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
     assertThat(database.query("opencypher", "MATCH (n:Eu) RETURN count(n) AS c").next().<Long>getProperty("c")).isEqualTo(4L);
   }
 
+  /** The write is accepted, as any write of a key a committed node holds is until the end of the statement; the check refuses it. */
   @Test
   void aKeyACommittedNodeHoldsIsStillRefusedAfterALabelChange() {
     database.command("opencypher", "CREATE CONSTRAINT FOR (b:Eu) REQUIRE b.id IS UNIQUE").close();
@@ -126,12 +127,7 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
     try {
       final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
       tx.armEarlyUniqueCheck();
-      try {
-        database.command("opencypher", "CREATE (n:Eu {id: 'dup'}) SET n:Ev").close();
-      } catch (final DuplicatedKeyException e) {
-        // refused at the write, as it is when no label is set
-        return;
-      }
+      database.command("opencypher", "CREATE (n:Eu {id: 'dup'}) SET n:Ev").close();
       assertThatThrownBy(tx::checkClaimedUniqueKeys).isInstanceOf(DuplicatedKeyException.class).hasMessageContaining("dup");
     } finally {
       database.rollback();
