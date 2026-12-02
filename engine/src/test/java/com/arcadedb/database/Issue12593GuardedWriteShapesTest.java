@@ -26,6 +26,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -103,6 +104,28 @@ class Issue12593GuardedWriteShapesTest extends TestHelper {
     assertThat(committed).as("refused with a retryable conflict").isFalse();
     assertThat(labelsOfR0()).containsExactlyInAnyOrder("R", "Lease");
     assertThat(cypherValue("owner")).isEqualTo("A");
+  }
+
+  /**
+   * A REMOVE of a node the statement already wrote reaches the other alias of that node in the row, which a later MATCH read from the
+   * page before the statement's own SET was saved (issue #6328): the record the row writes is the transaction's own copy already, and
+   * the removal still lines the aliases up with it.
+   */
+  @Test
+  void cypherRemoveOfANodeTheStatementAlreadyWroteReachesTheOtherAliasOfTheRow() {
+    final List<Object> states = new ArrayList<>();
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher",
+          "MATCH (a:R {k: 'r0'}) SET a.n = 7 WITH a MATCH (b:R {k: 'r0'}) REMOVE a.state RETURN b.state AS s", Map.of())) {
+        while (rs.hasNext())
+          states.add(rs.next().getProperty("s"));
+      }
+    });
+
+    assertThat(states).hasSize(1);
+    assertThat(states.get(0)).isNull();
+    assertThat(cypherValue("state")).isNull();
+    assertThat(((Number) cypherValue("n")).intValue()).isEqualTo(7);
   }
 
   // ---------------------------------------------------------------- MERGE actions
@@ -394,10 +417,12 @@ class Issue12593GuardedWriteShapesTest extends TestHelper {
   /** A DELETE over a SELECT of the records themselves must not delete a record a concurrent commit claimed after the SELECT read it. */
   @Test
   void sqlDeleteOfASelectSourceOfRecordsDoesNotDeleteAVertexClaimedAfterItsWhere() {
-    runWithConcurrentCommit(CONCURRENT_CLAIM, () -> database.command("sql",
+    final boolean committed = runWithConcurrentCommit(CONCURRENT_CLAIM, () -> database.command("sql",
         "DELETE FROM (SELECT FROM R WHERE claimed IS NULL AND `race12593.interleave`(@rid))").close());
 
-    // skipped or refused with a retryable conflict: either way the claimed record survives
+    // The rows of this source are the records themselves, with no @rid to evaluate the SELECT again from: the delete is refused by
+    // its own version check instead (issue #12472), with the retryable conflict
+    assertThat(committed).as("refused with a retryable conflict").isFalse();
     assertThat(cypherValue("claimed")).isEqualTo("A");
   }
 
