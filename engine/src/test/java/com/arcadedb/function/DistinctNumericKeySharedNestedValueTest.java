@@ -262,6 +262,32 @@ class DistinctNumericKeySharedNestedValueTest {
   }
 
   @Test
+  void memberOfAListOrMapHoldingNoContainerIsDecidedByItsItems() {
+    final boolean[] answers = new boolean[] { MultiValue.sameItem(new ArrayList<>(List.of(1, 2)), new ArrayList<>(List.of(1, 2))),
+        MultiValue.sameItem(new ArrayList<>(List.of(1, 2)), new ArrayList<>(List.of(1, 3))),
+        MultiValue.sameItem(new HashMap<>(Map.of("a", 1)), new HashMap<>(Map.of("a", 1))),
+        MultiValue.sameItem(new HashMap<>(Map.of("a", 1)), new HashMap<>(Map.of("a", 2))), MultiValue.sameItem(1, 1),
+        MultiValue.sameItem(1, 1L), MultiValue.sameItem(1, null), MultiValue.sameItem(new LongRangeList(0L, 1L, 5), new LongRangeList(0L, 1L, 5)),
+        MultiValue.sameItem(new LongRangeList(0L, 1L, 5), new LongRangeList(0L, 1L, 6)) };
+    assertThat(answers).containsExactly(true, false, true, false, true, true, false, true, false);
+  }
+
+  @Test
+  void memberOfAListOrMapHoldingAContainerIsDecidedByItsKey() {
+    final boolean[] answers = new boolean[] {
+        MultiValue.sameItem(new ArrayList<>(List.of(new ArrayList<>(List.of(1)))), new ArrayList<>(List.of(new ArrayList<>(List.of(1.0d))))),
+        MultiValue.sameItem(new ArrayList<>(List.of(new ArrayList<>(List.of(1)))), new ArrayList<>(List.of(new ArrayList<>(List.of(2))))),
+        MultiValue.sameItem(new HashMap<>(Map.of("a", List.of(1))), new HashMap<>(Map.of("a", List.of(1L)))),
+        MultiValue.sameItem(new HashMap<>(Map.of("a", Map.of("b", 1))), new HashMap<>(Map.of("a", Map.of("b", 2)))),
+        MultiValue.sameItem(new ArrayList<>(List.of(Set.of(1))), new ArrayList<>(List.of(Set.of(1)))),
+        MultiValue.sameItem(new ArrayList<>(Collections.singletonList(new Object[] { 1 })),
+            new ArrayList<>(Collections.singletonList(new Object[] { 1 }))),
+        MultiValue.sameItem(new ArrayList<>(Collections.singletonList(new Object[] { 1 })),
+            new ArrayList<>(Collections.singletonList(new Object[] { 2 }))) };
+    assertThat(answers).containsExactly(true, false, true, false, true, true, false);
+  }
+
+  @Test
   void theKeysOfSharedValuesFillAHashSetWithOneEntryPerValue() {
     final int size = bounded(() -> {
       final Set<Object> seen = new HashSet<>();
