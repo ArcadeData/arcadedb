@@ -17,10 +17,12 @@ package com.arcadedb.function.polyglot;/*
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.function.FunctionExecutionException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.proxy.ProxyArray;
 import org.graalvm.polyglot.proxy.ProxyObject;
@@ -152,6 +154,9 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
         return null;
       } catch (final Exception e) {
         final String detail = e.getMessage() != null ? e.getMessage() : e.toString();
+        // issue #14692: a body that does not parse is the caller's mistake, as for CREATE TRIGGER (#12904)
+        if (e instanceof PolyglotException polyglot && polyglot.isSyntaxError())
+          throw new CommandParsingException("Error on definition of function '" + functionName + "': " + detail, e);
         throw new FunctionExecutionException("Error on definition of function '" + functionName + "': " + detail, e);
       }
     });
