@@ -21,12 +21,17 @@ package com.arcadedb.query.search;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -73,5 +78,43 @@ class VectorSearchGoneRecordTest extends TestHelper {
     assertThat(results.getJSONObject(0).getString("rid")).isEqualTo(rid[1].toString());
     assertThat(results.getJSONObject(0).getJSONObject("properties").getInt("pid")).isEqualTo(1);
     assertThat(results.getJSONObject(0).getDouble("distance")).isEqualTo(1.5);
+  }
+
+  /**
+   * The same race with the rows {@code vector.neighbors} really hands on, run through the query the service builds: the rows are taken
+   * before the commit that deletes a ranked record, and serialized after it.
+   */
+  @Test
+  void aRankedRecordOfTheRealQueryDeletedBeforeItsRowIsSerializedIsSkipped() {
+    database.command("sql", "CREATE VERTEX TYPE Doc");
+    database.command("sql", "CREATE PROPERTY Doc.v ARRAY_OF_FLOATS");
+    database.command("sql", "CREATE INDEX ON Doc (v) LSM_VECTOR METADATA { dimensions: 4, similarity: 'EUCLIDEAN' }");
+    database.transaction(() -> {
+      for (int i = 0; i < 5; i++)
+        database.newVertex("Doc").set("pid", i).set("v", new float[] { i, 1f, 0f, 0f }).save();
+    });
+
+    final int k = 5;
+    final JSONObject args = new JSONObject().put("indexName", "Doc[v]").put("queryVector", new JSONArray(List.of(0.0, 1.0, 0.0, 0.0))).put("k", k);
+    final VectorLeg.VectorLegQuery leg = VectorLeg.build(database, args, "indexName", k);
+
+    final List<Result> rows = new ArrayList<>();
+    try (final ResultSet resultSet = database.query("sql", leg.sql(), leg.parameters())) {
+      while (resultSet.hasNext())
+        rows.add(resultSet.next());
+    }
+    assertThat(rows).hasSize(k);
+
+    // a commit of another client removes the record of the row ranked third while its row is not serialized yet
+    final RID gone = VectorLeg.toRID(rows.get(2).getProperty("@rid"));
+    database.transaction(() -> database.lookupByRID(gone, true).asVertex().delete());
+
+    final JSONArray results = new JSONArray();
+    for (final Result row : rows)
+      VectorSearch.appendResult(database, row, false, serializer(), results);
+
+    assertThat(results.length()).isEqualTo(k - 1);
+    for (int i = 0; i < results.length(); i++)
+      assertThat(results.getJSONObject(i).getString("rid")).isNotEqualTo(gone.toString());
   }
 }
