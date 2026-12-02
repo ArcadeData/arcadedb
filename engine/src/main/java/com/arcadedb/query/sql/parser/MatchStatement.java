@@ -31,6 +31,7 @@ import com.arcadedb.query.sql.executor.InternalExecutionPlan;
 import com.arcadedb.query.sql.executor.MatchExecutionPlanner;
 import com.arcadedb.query.sql.executor.PatternEdge;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.utility.NumberUtils;
 
 import java.util.*;
@@ -413,10 +414,17 @@ public class MatchStatement extends Statement {
     this.skip = skip;
   }
 
+  /**
+   * Whether {@code $parent} occurs anywhere in this MATCH: a pattern filter, a RETURN item, a GROUP BY, an ORDER BY, a nested
+   * statement. A MATCH used as a subquery that reads it is correlated with the outer row, so the outer SELECT must evaluate it per
+   * record, not once (issue #14721). A {@code $parent} nested in a statement inside this MATCH refers to this MATCH's own
+   * context, so the answer can only be too generous, which costs the once-per-execution evaluation and never a row; a tree that
+   * cannot be walked answers true for the same reason.
+   */
   @Override
   public boolean refersToParent() {
-    // TODO check this!
-    return false;
+    return !SqlAstInspector.allNodesMatch(this, node -> !(node instanceof Identifier identifier && "$parent".equalsIgnoreCase(
+        identifier.getStringValue())));
   }
 
   /**
