@@ -125,14 +125,15 @@ public class UpdateExecutionPlan extends SelectExecutionPlan {
     try {
       while (true) {
         final ResultSet nextBlock = super.fetchNext(DEFAULT_FETCH_RECORDS_PER_PULL);
-        if (!nextBlock.hasNext()) {
-          if (answerQuota >= 0 && result.size() > answerQuota)
-            result.subList((int) Math.min(answerQuota, Integer.MAX_VALUE), result.size()).clear();
+        if (!nextBlock.hasNext())
           return;
-        }
 
         while (nextBlock.hasNext()) {
           final Result row = nextBlock.next();
+          // The rows past the quota are not answered, so they are not held either (nor counted against the element cap): the loop still
+          // runs to the end, so the steps write every record the statement matches
+          if (answerQuota >= 0 && result.size() >= answerQuota)
+            continue;
           result.add(row);
           if (answerLimit != null)
             answerLimit.add(result.size(), row);

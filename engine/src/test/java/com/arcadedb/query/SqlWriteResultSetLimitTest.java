@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
@@ -121,6 +122,22 @@ class SqlWriteResultSetLimitTest {
     assertThat(answer).hasSize(QUOTA);
 
     bindUser(null);
+    assertThat(countOf("SELECT FROM Item")).isEqualTo(10);
+  }
+
+  /** The rows past the quota are not held, so they do not count against the element cap of the operation: the statement is not refused for them. */
+  @Test
+  void aReturnedAnswerPastTheQuotaDoesNotCountAgainstTheElementCap() {
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 10L);
+    bindUser(quota(QUOTA));
+
+    final List<Result> updated = inTransaction(() -> database.command("sql", "UPDATE Item SET touched = true RETURN AFTER WHERE k > 0"));
+    assertThat(updated).hasSize(QUOTA);
+    final List<Result> deleted = inTransaction(() -> database.command("sql", "DELETE FROM Item RETURN BEFORE WHERE k > 10"));
+    assertThat(deleted).hasSize(QUOTA);
+
+    bindUser(null);
+    assertThat(countOf("SELECT FROM Item WHERE touched = true")).isEqualTo(10);
     assertThat(countOf("SELECT FROM Item")).isEqualTo(10);
   }
 
