@@ -32,7 +32,7 @@ import java.util.Base64;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Issue #12871: over {@code POST /api/v1/command}, a property write on an edge of a {@code LIGHTWEIGHT} type is a caller mistake
+ * Issue #12871: over {@code POST /api/v1/command/graph}, a property write on an edge of a {@code LIGHTWEIGHT} type is a caller mistake
  * and answers 400 on every path, as openCypher {@code CREATE (a)-[:K {x: 1}]->(b)} already did, where SQL {@code CREATE EDGE ...
  * SET/CONTENT}, SQL {@code UPDATE} and openCypher {@code SET} answered 500. An empty {@code CONTENT {}} describes no property and
  * creates the edge.
