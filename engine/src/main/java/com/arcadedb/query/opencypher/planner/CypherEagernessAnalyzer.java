@@ -701,10 +701,21 @@ public final class CypherEagernessAnalyzer {
    * that names it as a creation only ever keeps a barrier that is not strictly needed, never drops one.
    */
   public boolean needsBarrier(final ForeachClause foreachClause, final Set<String> boundVariables) {
+    return needsBarrier(foreachClause, boundVariables, Set.of(), false);
+  }
+
+  /**
+   * @param shadowed       the names a {@code CALL} body binds itself, so a label write through one of them is not a write through the
+   *                       outer variable of the same name
+   * @param mergeInFlight  whether the label actions of a MERGE in the body conflict with any read in flight, as a SET does: a body
+   *                       of a {@code CALL} subquery is weighed so, a MERGE of the outer statement by its own pattern
+   */
+  private boolean needsBarrier(final ForeachClause foreachClause, final Set<String> boundVariables, final Set<String> shadowed,
+      final boolean mergeInFlight) {
     if (foreachClause == null)
       return false;
     // a label write of the body rewrites the vertex as a SET or a REMOVE of the outer query does (issue #13655)
-    if (foreachWritesConflictingLabel(foreachClause, Set.of()))
+    if (foreachWritesConflictingLabel(foreachClause, shadowed, mergeInFlight))
       return true;
     if (!anyRead)
       return false;
@@ -719,7 +730,7 @@ public final class CypherEagernessAnalyzer {
           return true;
         break;
       case FOREACH:
-        if (needsBarrier((ForeachClause) innerClause.getClause(), boundVariables))
+        if (needsBarrier((ForeachClause) innerClause.getClause(), boundVariables, shadowed, mergeInFlight))
           return true;
         break;
       default:
@@ -741,22 +752,34 @@ public final class CypherEagernessAnalyzer {
    * {@code CALL (n)}, matched by it) refers to that entity and creates nothing. The names of a {@code WITH *} and of a clause
    * the analysis does not model are left out of that set, which only keeps a barrier that is not strictly needed. A body that
    * kept no clause order cannot be weighed and conflicts with every read in flight.
+   * <p>
+   * A label write is a rewrite of the vertex under another type, so any read in flight conflicts with it, whether it is a SET,
+   * a REMOVE or the {@code ON CREATE SET} / {@code ON MATCH SET} of a MERGE of the body: unlike the MERGE of the outer
+   * statement, whose pattern is weighed on its own, the label action of a body MERGE can rewrite the node that the read in flight
+   * enumerates ({@code MATCH (n:A) CALL { WITH n MERGE (:B {k: 1}) ON MATCH SET n:C }} answered 2899 rows for 1500 nodes).
    */
   public boolean needsBarrier(final SubqueryClause subqueryClause) {
+    return needsBarrier(subqueryClause, Set.of());
+  }
+
+  /**
+   * @param shadowed the names an enclosing body binds itself: an outer variable of the same name is not the entity they hold
+   */
+  private boolean needsBarrier(final SubqueryClause subqueryClause, final Set<String> shadowed) {
     if (subqueryClause == null)
       return false;
     final Set<String> imported = new HashSet<>();
     if (subqueryClause.getScopeVariables() != null)
       imported.addAll(subqueryClause.getScopeVariables());
-    return bodyNeedsBarrier(subqueryClause.getInnerStatement(), imported);
+    return bodyNeedsBarrier(subqueryClause.getInnerStatement(), imported, shadowed);
   }
 
-  private boolean bodyNeedsBarrier(final CypherStatement body, final Set<String> imported) {
+  private boolean bodyNeedsBarrier(final CypherStatement body, final Set<String> imported, final Set<String> enclosingShadowed) {
     if (body == null || body.isReadOnly())
       return false;
     if (body instanceof UnionStatement union) {
       for (final CypherStatement branch : union.getQueries())
-        if (bodyNeedsBarrier(branch, imported))
+        if (bodyNeedsBarrier(branch, imported, enclosingShadowed))
           return true;
       return false;
     }
@@ -764,28 +787,37 @@ public final class CypherEagernessAnalyzer {
     if (clauses == null || clauses.isEmpty())
       return anyRead || !pendingLabelReads.isEmpty();
     final Set<String> bound = new HashSet<>(imported);
+    // The names the body binds itself and does not import. A label write through one of them is not a write through the outer
+    // variable of the same name, so it does not get the exemption of a variable that holds another entity on every outer row
+    final Set<String> own = new HashSet<>(enclosingShadowed);
     for (final ClauseEntry clause : clauses) {
       final boolean conflicts = switch (clause.getType()) {
         case CREATE -> anyRead && !((CreateClause) clause.getClause()).isEmpty()
             && pathPatternsConflict(((CreateClause) clause.getClause()).getPathPatterns(), bound, true);
-        case MERGE -> anyRead && ((MergeClause) clause.getClause()).getPathPattern() != null
-            && pathPatternsConflict(List.of(((MergeClause) clause.getClause()).getPathPattern()), bound, true)
-            || mergeWritesConflictingLabel((MergeClause) clause.getClause(), Set.of());
-        case SET -> needsBarrier((SetClause) clause.getClause());
-        case REMOVE -> needsBarrier((RemoveClause) clause.getClause());
-        case FOREACH -> needsBarrier((ForeachClause) clause.getClause(), bound);
-        case SUBQUERY -> needsBarrier((SubqueryClause) clause.getClause());
+        case MERGE -> {
+          final MergeClause merge = clause.getTypedClause();
+          yield (anyRead && merge.getPathPattern() != null && pathPatternsConflict(List.of(merge.getPathPattern()), bound, true))
+              || mergeWritesConflictingLabel(merge, own, true);
+        }
+        case SET -> setWritesConflictingLabel(clause.getTypedClause(), own, true);
+        case REMOVE -> removeWritesConflictingLabel(clause.getTypedClause(), own, true);
+        case FOREACH -> needsBarrier((ForeachClause) clause.getClause(), bound, own, true);
+        case SUBQUERY -> needsBarrier((SubqueryClause) clause.getClause(), own);
         case CALL -> SimpleCypherStatement.isWriteProcedureCall((CallClause) clause.getClause()) && needsBarrierForWriteProcedure();
         default -> false;
       };
       if (conflicts)
         return true;
       switch (clause.getType()) {
-      case MATCH -> collectBoundNames(((MatchClause) clause.getClause()).getPathPatterns(), bound);
-      case CREATE -> collectBoundNames(((CreateClause) clause.getClause()).getPathPatterns(), bound);
-      case MERGE -> collectBoundNames(List.of(((MergeClause) clause.getClause()).getPathPattern()), bound);
-      case UNWIND -> bound.add(((UnwindClause) clause.getClause()).getVariable());
-      case WITH -> projectBodyScope(((WithClause) clause.getClause()).getItems(), bound);
+      case MATCH -> bindNames(((MatchClause) clause.getClause()).getPathPatterns(), bound, own);
+      case CREATE -> bindNames(((CreateClause) clause.getClause()).getPathPatterns(), bound, own);
+      case MERGE -> {
+        final PathPattern merged = ((MergeClause) clause.getClause()).getPathPattern();
+        if (merged != null)
+          bindNames(List.of(merged), bound, own);
+      }
+      case UNWIND -> bindName(((UnwindClause) clause.getClause()).getVariable(), bound, own);
+      case WITH -> projectBodyScope(((WithClause) clause.getClause()).getItems(), bound, own);
       default -> {
       }
       }
@@ -796,33 +828,43 @@ public final class CypherEagernessAnalyzer {
   /**
    * Applies a {@code WITH} of a subquery body to the names in scope: an explicit projection leaves exactly the names it lists, so a
    * name it drops is a new variable when a later clause binds it again, and {@code WITH *} forwards the incoming names. The star is
-   * told by {@link ReturnClause.ReturnItem#isStar()}, as the step builder does.
+   * told by {@link ReturnClause.ReturnItem#isStar()}, as the step builder does. A name is the one the item projects, which is not
+   * always the text that wrote it ({@link ReturnClause.ReturnItem#getOutputName()}: the column of {@code WITH a{.p}} is {@code a}).
+   * An item that is no more than a variable forwarded under its own name keeps what the name was; any other item binds a new one.
    */
-  private static void projectBodyScope(final List<ReturnClause.ReturnItem> items, final Set<String> scope) {
+  private static void projectBodyScope(final List<ReturnClause.ReturnItem> items, final Set<String> scope, final Set<String> own) {
     boolean forwardsAll = false;
     final List<String> projected = new ArrayList<>(items.size());
     for (final ReturnClause.ReturnItem item : items) {
-      if (item.isStar())
+      if (item.isStar()) {
         forwardsAll = true;
-      else
-        projected.add(item.getAlias() != null ? item.getAlias() : item.getExpression().getText());
+        continue;
+      }
+      final String name = item.getOutputName();
+      projected.add(name);
+      if (!(item.getExpression() instanceof VariableExpression variable && name.equals(variable.getVariableName())))
+        own.add(name);
     }
     if (!forwardsAll)
       scope.clear();
     scope.addAll(projected);
   }
 
-  private static void collectBoundNames(final List<PathPattern> pathPatterns, final Set<String> target) {
+  private static void bindNames(final List<PathPattern> pathPatterns, final Set<String> bound, final Set<String> own) {
     for (final PathPattern pathPattern : pathPatterns) {
       for (final NodePattern node : pathPattern.getNodes())
-        if (node.getVariable() != null)
-          target.add(node.getVariable());
+        bindName(node.getVariable(), bound, own);
       for (final RelationshipPattern relationship : pathPattern.getRelationships())
-        if (relationship.getVariable() != null)
-          target.add(relationship.getVariable());
+        bindName(relationship.getVariable(), bound, own);
       if (pathPattern.hasPathVariable())
-        target.add(pathPattern.getPathVariable());
+        bindName(pathPattern.getPathVariable(), bound, own);
     }
+  }
+
+  /** A name a clause of the body binds that the body had not bound yet is a new variable of its own, not a reference. */
+  private static void bindName(final String name, final Set<String> bound, final Set<String> own) {
+    if (name != null && bound.add(name))
+      own.add(name);
   }
 
   /**
@@ -881,13 +923,23 @@ public final class CypherEagernessAnalyzer {
     return false;
   }
 
-  private boolean mergeWritesConflictingLabel(final MergeClause mergeClause, final Set<String> shadowed) {
-    return setWritesConflictingLabel(mergeClause.getOnCreateSet(), shadowed, false)
-        || setWritesConflictingLabel(mergeClause.getOnMatchSet(), shadowed, false);
+  /**
+   * @param inFlight whether a read in flight conflicts with the label actions of the MERGE: not for the MERGE of the outer
+   *                 statement, which is weighed by its own pattern, but for the one of a {@code CALL} body, whose action can relabel
+   *                 a node that the read in flight enumerates
+   */
+  private boolean mergeWritesConflictingLabel(final MergeClause mergeClause, final Set<String> shadowed, final boolean inFlight) {
+    return setWritesConflictingLabel(mergeClause.getOnCreateSet(), shadowed, inFlight)
+        || setWritesConflictingLabel(mergeClause.getOnMatchSet(), shadowed, inFlight);
   }
 
-  /** A FOREACH whose body, at any nesting depth, writes a label that conflicts, see {@link #removeWritesConflictingLabel}. */
-  private boolean foreachWritesConflictingLabel(final ForeachClause foreachClause, final Set<String> shadowed) {
+  /**
+   * A FOREACH whose body, at any nesting depth, writes a label that conflicts, see {@link #removeWritesConflictingLabel}.
+   *
+   * @param mergeInFlight see {@link #mergeWritesConflictingLabel}
+   */
+  private boolean foreachWritesConflictingLabel(final ForeachClause foreachClause, final Set<String> shadowed,
+      final boolean mergeInFlight) {
     if (!anyRead && pendingLabelReads.isEmpty())
       return false;
     // the loop variable is a name of the body: a write through it is not a write through the outer variable it may shadow
@@ -897,8 +949,8 @@ public final class CypherEagernessAnalyzer {
       final boolean conflicts = switch (innerClause.getType()) {
         case SET -> setWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed, true);
         case REMOVE -> removeWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed, true);
-        case MERGE -> mergeWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed);
-        case FOREACH -> foreachWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed);
+        case MERGE -> mergeWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed, mergeInFlight);
+        case FOREACH -> foreachWritesConflictingLabel(innerClause.getTypedClause(), bodyShadowed, mergeInFlight);
         default -> false;
       };
       if (conflicts)
@@ -927,7 +979,7 @@ public final class CypherEagernessAnalyzer {
    * MERGE's own pattern, as before.
    */
   public boolean needsBarrierForLabelWrites(final MergeClause mergeClause) {
-    return mergeClause != null && !pendingLabelReads.isEmpty() && mergeWritesConflictingLabel(mergeClause, Set.of());
+    return mergeClause != null && !pendingLabelReads.isEmpty() && mergeWritesConflictingLabel(mergeClause, Set.of(), false);
   }
 
   /**
