@@ -415,7 +415,9 @@ public class CypherOptimizer {
    * (issue #8422). Two anchors qualify:
    * <ul>
    *   <li>a range scan whose index keys, from the first, are the ORDER BY items: its rows come in that order in either
-   *   direction, and a null key never matches the range predicate the scan stands for;</li>
+   *   direction, and a null key never matches the range predicate the scan stands for. That holds for the leading key only:
+   *   a trailing ORDER BY key must be MANDATORY and NOTNULL or required by an {@code IS NOT NULL} conjunct, since the index
+   *   sorts a null component first and openCypher last (#14775);</li>
    *   <li>a scan of a whole label with an index on the single ORDER BY item, and no predicate but, at most,
    *   {@code IS NOT NULL} on that item (#8724). The vertices with no key sort last ascending and first descending: when
    *   the index holds none, a scan of the label that keeps only them follows the index entries ascending and precedes
@@ -469,6 +471,14 @@ public class CypherOptimizer {
           || !indexProperties.subList(0, orderedProperties.size()).equals(orderedProperties)
           || !rangeScan.getPropertyName().equals(indexProperties.getFirst()))
         return null;
+      // The range excludes a null leading key only. The index sorts a null trailing key before every value, openCypher after
+      // them (issue #14775): only a trailing key no vertex can lack, or that the WHERE requires, follows the index order
+      for (int i = 1; i < orderedProperties.size(); i++) {
+        final String property = orderedProperties.get(i);
+        final Property schemaProperty = type.getPolymorphicPropertyIfExists(property);
+        if (!(schemaProperty.isMandatory() && schemaProperty.isNotNull()) && !requiresNonNull(logicalPlan, variable, property))
+          return null;
+      }
       rangeScan.setIndexOrder(ascending, NodeIndexRangeScan.NullKeys.NONE);
       return rootOperator;
     }
@@ -525,6 +535,23 @@ public class CypherOptimizer {
       if (!isNotNullOn(whereClause.getConditionExpression(), variable, property))
         return false;
     return true;
+  }
+
+  /** Whether one of the conjuncts of the WHERE is {@code variable.property IS NOT NULL}. */
+  private static boolean requiresNonNull(final LogicalPlan logicalPlan, final String variable, final String property) {
+    for (final WhereClause whereClause : logicalPlan.getWhereFilters())
+      if (hasNotNullConjunct(whereClause.getConditionExpression(), variable, property))
+        return true;
+    return false;
+  }
+
+  private static boolean hasNotNullConjunct(final BooleanExpression expression, final String variable, final String property) {
+    if (expression instanceof BooleanWrapperExpression wrapper)
+      return hasNotNullConjunct(wrapper.getBooleanExpression(), variable, property);
+    if (expression instanceof LogicalExpression logical)
+      return logical.getOperator() == LogicalExpression.Operator.AND && (hasNotNullConjunct(logical.getLeft(), variable, property)
+          || hasNotNullConjunct(logical.getRight(), variable, property));
+    return isNotNullOn(expression, variable, property);
   }
 
   private static boolean isNotNullOn(final BooleanExpression expression, final String variable, final String property) {
