@@ -84,8 +84,7 @@ class Issue13934ContainsTextOnTextIndexTest extends TestHelper {
   @Test
   void aKeyIndexOnAnotherConditionLeavesContainsTextToTheFilter() {
     createTwins();
-    database.command("sql", "CREATE PROPERTY Doc.id INTEGER");
-    database.command("sql", "CREATE INDEX ON Doc (id) UNIQUE");
+    createKeyIndexOnId();
     database.command("opencypher", "CREATE TEXT INDEX doc_body FOR (n:Doc) ON (n.body)");
 
     final String plan = explain("SELECT id FROM Doc WHERE body CONTAINSTEXT 'abcd' AND id < 3");
@@ -113,6 +112,8 @@ class Issue13934ContainsTextOnTextIndexTest extends TestHelper {
   @Test
   void searchFieldsDoesNotChooseATextIndex() {
     createTwins();
+    // a key index on another property is no full-text index either: the choice passes over it as over the TEXT index
+    createKeyIndexOnId();
     database.command("opencypher", "CREATE TEXT INDEX doc_body FOR (n:Doc) ON (n.body)");
 
     // a TEXT index is no full-text index: the type has none for the field, as without the TEXT index
@@ -129,6 +130,8 @@ class Issue13934ContainsTextOnTextIndexTest extends TestHelper {
   @Test
   void searchFieldsMoreDoesNotChooseATextIndex() {
     createTwins();
+    // a key index on another property is no full-text index either: the choice passes over it as over the TEXT index
+    createKeyIndexOnId();
     database.command("opencypher", "CREATE TEXT INDEX doc_body FOR (n:Doc) ON (n.body)");
     final RID source;
     try (final ResultSet rs = database.query("sql", "SELECT @rid AS rid FROM Doc WHERE id = 2")) {
@@ -154,6 +157,11 @@ class Issue13934ContainsTextOnTextIndexTest extends TestHelper {
         database.newVertex("Plain").set("id", i).set("body", VALUES[i]).save();
       }
     });
+  }
+
+  private void createKeyIndexOnId() {
+    database.command("sql", "CREATE PROPERTY Doc.id INTEGER");
+    database.command("sql", "CREATE INDEX ON Doc (id) UNIQUE");
   }
 
   private List<Integer> ids(final String sql, final Object... args) {
