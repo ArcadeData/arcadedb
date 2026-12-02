@@ -20,14 +20,17 @@ permissions:
 
 # A push to a PR cancels that PR's run still building the previous commit: only the newest
 # commit's result can gate the merge, and the superseded run otherwise keeps a full set of runners
-# busy for nothing. Every other event (merge_group entries included: each is a distinct merge
-# commit, and cancelling one would eject it from the queue) is keyed by its commit SHA, so no two pushes to main ever
-# share a group - each merge keeps its own complete run, and a red main still points at one commit.
-# (A shared main group would not do: GitHub keeps one pending run per group and silently cancels
-# the one it replaces, so merges landing close together would skip their middle commits.)
+# busy for nothing. The same goes for pushes to main: when several PRs land within the hour, the
+# runs of the older commits are superseded by the newest one, which contains them, and they kept
+# every runner busy ahead of the checks of the PRs still waiting to merge. A red newest run still
+# tells that main is broken; to find which of the commits it covers broke it, bisect them (or rerun
+# the one in question with workflow_dispatch). The cost of the shared main group is that GitHub keeps
+# one pending run per group and silently cancels the one it replaces, so a run for a middle commit
+# may never start. Every other event is keyed by its commit SHA (merge_group entries included: each
+# is a distinct merge commit, and cancelling one would eject it from the queue).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'push' && 'main') || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 jobs:
   # Repo/workflow hygiene only: formatting, the meta-checks below, and the CI scripts' own self-test.
