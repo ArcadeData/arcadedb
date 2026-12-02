@@ -34,9 +34,9 @@ import java.util.Set;
  * <p>
  * It is a {@link MutableEdge} <b>in type only</b>, so that {@code newEdge()} can keep its declared return type on a
  * lightweight edge type without a source-breaking signature change. Nothing about it is actually mutable: there is no
- * record behind it, so every mutator that would write a property throws (an empty content writes none and is accepted). {@code save()} is the deliberate exception - it is a no-op returning
- * {@code this}, because the edge is already connected by the time {@code newEdge()} returns and
- * {@code v.newEdge(...).save()} is a harmless idiom that should not fail.
+ * record behind it, so every mutator that would write a property throws (an empty content writes none and is accepted).
+ * {@code save()} is the deliberate exception - it is a no-op returning {@code this}, because the edge is already connected by
+ * the time {@code newEdge()} returns and {@code v.newEdge(...).save()} is a harmless idiom that should not fail.
  * <p>
  * <b>Only ever construct this on the write path.</b> Traversal materialises one edge object per edge-list entry and
  * must keep using {@link ImmutableLightEdge}, which carries no {@link com.arcadedb.database.MutableDocument}
@@ -158,8 +158,8 @@ public class MutableLightEdge extends MutableEdge implements LightEdge {
   }
 
   /**
-   * Whether a content with these keys writes anything to the edge, by the rule {@link com.arcadedb.database.MutableDocument#fromMap}
-   * applies to any record: a property name writes, a metadata name ({@code @rid}, {@code @type}, {@code @cat}, ...) is skipped,
+   * Whether a content with these keys writes anything to the edge, by the rule {@code MutableDocument.fromMap()} applies to
+   * any record: a property name writes, a metadata name ({@code @rid}, {@code @type}, {@code @cat}, ...) is skipped,
    * except {@code @in} / {@code @out}, which re-point the edge and are refused too. So a content echoing only the metadata of a
    * record, as {@code CONTENT} of a document does, describes no property, like an empty one (issue #12871).
    */
