@@ -317,7 +317,7 @@ public final class TimeSeriesGateway {
   static LineProtocolWriteResult writeLineProtocol(final DatabaseInternal database, final String text, final Precision precision,
       final int maxBufferedSamples) throws Exception {
     final SampleAppender appender = new SampleAppender(database, maxBufferedSamples);
-    LineProtocolParser.forEachMeasurement(text, appender::requireWriteAccess);
+    LineProtocolParser.forEachMeasurement(text, measurement -> appender.requireWriteAccess(measurement));
     final MalformedLines malformed = LineProtocolParser.forEachSample(text, precision, appender::add);
     appender.flush();
     return new LineProtocolWriteResult(appender.report(), malformed);
