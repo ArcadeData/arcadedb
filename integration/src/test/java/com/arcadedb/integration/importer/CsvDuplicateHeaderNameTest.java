@@ -42,11 +42,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CsvDuplicateHeaderNameTest {
   private static final String DATABASE = "target/databases/test-import-csv-dup-header";
   private static final File   FILE     = new File("target/importer-csv-dup-header.csv");
+  private static final File   VERTICES = new File("target/importer-csv-dup-header-vertices.csv");
 
   @BeforeEach
   @AfterEach
   void cleanUp() {
     FILE.delete();
+    VERTICES.delete();
     final DatabaseFactory factory = new DatabaseFactory(DATABASE);
     if (factory.exists())
       factory.open().drop();
@@ -83,6 +85,26 @@ class CsvDuplicateHeaderNameTest {
     assertThatThrownBy(() -> importCsv("1,2,3\n", "-documents", "file://" + FILE.getAbsolutePath(), "-documentType", "Doc",
         "-documentsHeader", "a,b,a")).hasStackTraceContaining("supplied with the -documentsHeader setting")
         .hasStackTraceContaining("names 'a' more than once");
+  }
+
+  @Test
+  void aRepeatedColumnNameIsRefusedOnTheEdgesRoute() throws Exception {
+    Files.writeString(VERTICES.toPath(), "1\n2\n", StandardCharsets.UTF_8);
+    assertThatThrownBy(() -> importCsv("from,to,w,w\n1,2,5,6\n", "-vertices", "file://" + VERTICES.getAbsolutePath(), "-edges",
+        "file://" + FILE.getAbsolutePath(), "-vertexType", "Node", "-edgeType", "Rel", "-verticesHeader", "id",
+        "-verticesSkipEntries", "0", "-typeIdProperty", "id", "-typeIdType", "string", "-edgeFromField", "from", "-edgeToField",
+        "to")).hasStackTraceContaining("names 'w' more than once").hasStackTraceContaining("column 4 of 4");
+  }
+
+  @Test
+  void anAnalyzedPropertyKeepsTheColumnItCameFrom() {
+    final AnalyzedEntity entity = new AnalyzedEntity("Doc", AnalyzedEntity.EntityType.DOCUMENT, 10);
+    entity.getOrCreateProperty("a", "1", 0);
+    entity.getOrCreateProperty("a", "2", 1);
+    entity.getOrCreateProperty("b", "3", 2);
+
+    assertThat(entity.getProperty("a").getIndex()).isEqualTo(0);
+    assertThat(entity.getProperty("b").getIndex()).isEqualTo(2);
   }
 
   @Test

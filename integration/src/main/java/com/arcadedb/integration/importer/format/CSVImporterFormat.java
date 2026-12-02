@@ -449,8 +449,11 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * The way out depends on where the header came from, so the message does too: a header read from the file can be fixed in the
    * file or replaced with the one setting this route reads, while a header that already came from that setting can only be fixed
    * there - telling its author to "supply the column names" would describe what they just did.
+   * <p>
+   * It also refuses a header that names a column twice (issue #14230). The comparison is case-sensitive, like property names, so
+   * {@code a} and {@code A} are two distinct columns.
    *
-   * @param names          the header's column names, in order
+   * @param names         the header's column names, in order
    * @param headerSetting  the route's own header setting ({@code documentsHeader}, {@code verticesHeader} or
    *                       {@code edgesHeader})
    * @param fromTheSetting true when the names came from that setting, false when they are the first line of the file
@@ -470,9 +473,9 @@ public class CSVImporterFormat extends AbstractImporterFormat {
                 + headerSetting.replace("Header", "SkipEntries") + " 1, so that the header line of the file is not read as data");
       }
 
-      // A NAME TWICE IS ONE PROPERTY, SO THE SECOND COLUMN HAS NO PROPERTY OF ITS OWN AND EVERY COLUMN AFTER IT IS READ FROM THE
-      // COLUMN BEFORE IT (THE ANALYSIS INDEXES A NEW PROPERTY BY HOW MANY EXIST, NOT BY ITS COLUMN): THE VALUES OF THE COLUMNS
-      // AFTER THE REPEATED NAME WERE STORED UNDER THE NEXT NAME. WHICH OF THE TWO COLUMNS KEEPS THE NAME IS THE USER'S CALL
+      // A NAME TWICE IS ONE PROPERTY, SO ONE OF THE TWO COLUMNS WOULD BE DROPPED WITHOUT A WORD (BEFORE ISSUE #14230 THE ANALYSIS
+      // ALSO INDEXED A NEW PROPERTY BY HOW MANY EXISTED, SO EVERY LATER COLUMN WAS STORED UNDER THE NEXT NAME). WHICH OF THE TWO
+      // COLUMNS KEEPS THE NAME IS THE USER'S CALL
       if (!seen.add(name))
         throw new ImportException((fromTheSetting ?
             "The header supplied with the -" + headerSetting + " setting" :
@@ -1455,7 +1458,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
           entity.setRowSize(row);
           for (int i = 0; i < row.length; ++i) {
-            entity.getOrCreateProperty(fieldNames.get(i), row[i]);
+            entity.getOrCreateProperty(fieldNames.get(i), row[i], i);
           }
         }
       }
