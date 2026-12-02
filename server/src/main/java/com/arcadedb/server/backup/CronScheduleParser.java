@@ -20,6 +20,9 @@ package com.arcadedb.server.backup;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.zone.ZoneOffsetTransition;
 import java.util.BitSet;
 import java.util.Locale;
 
@@ -238,14 +241,37 @@ public class CronScheduleParser {
   }
 
   /**
-   * Calculates the delay in milliseconds until the next execution time.
+   * Calculates the delay in milliseconds until the next execution time, for a {@code from} read off the wall clock of the JVM's
+   * default time zone. Use {@link #getDelayMillis(ZonedDateTime)} when the instant is known: during the hour a DST fall-back
+   * repeats, one local time stands for two instants and this one takes the earlier.
    *
    * @param from The starting point for calculation
    * @return The delay in milliseconds
    */
   public long getDelayMillis(final LocalDateTime from) {
-    final LocalDateTime next = getNextExecutionTime(from);
-    return Duration.between(from, next).toMillis();
+    return getDelayMillis(from.atZone(ZoneId.systemDefault()));
+  }
+
+  /**
+   * Calculates the delay in milliseconds, of real time, until the next execution time. The expression is a wall-clock one, so the
+   * next execution is found on the local calendar of {@code from}'s zone and the delay is the time between the two INSTANTS: the
+   * difference of the two local times is an hour too long across a DST spring-forward and an hour too short across a fall-back, and
+   * a delay computed from it fired the backup an hour after, or an hour before, the time the expression names on those two nights
+   * of the year. A local time the spring-forward skips runs as soon as the clock jumps, which is what cron does.
+   *
+   * @param from The starting point for calculation
+   * @return The delay in milliseconds
+   */
+  public long getDelayMillis(final ZonedDateTime from) {
+    final ZoneId zone = from.getZone();
+    final LocalDateTime next = getNextExecutionTime(from.toLocalDateTime());
+
+    final ZoneOffsetTransition transition = zone.getRules().getTransition(next);
+    final ZonedDateTime at = transition != null && transition.isGap() ?
+        transition.getDateTimeAfter().atZone(zone) :
+        ZonedDateTime.ofLocal(next, zone, from.getOffset());
+
+    return Math.max(0L, Duration.between(from, at).toMillis());
   }
 
   public String getExpression() {
