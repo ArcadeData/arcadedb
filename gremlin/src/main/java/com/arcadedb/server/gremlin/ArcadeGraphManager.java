@@ -59,7 +59,9 @@ import java.util.logging.Level;
 public class ArcadeGraphManager implements GraphManager {
 
   /** The traversal source name that stands for the default database, see {@link #resolveDatabaseName(String)}. */
-  private static final String DEFAULT_SOURCE = Tokens.VAL_TRAVERSAL_SOURCE_ALIAS;
+  private static final String DEFAULT_SOURCE   = Tokens.VAL_TRAVERSAL_SOURCE_ALIAS;
+  /** The database the default source stands for when the server has one by this name. */
+  private static final String DEFAULT_DATABASE = "graph";
 
   private static ArcadeDBServer serverInstance;
 
@@ -152,9 +154,13 @@ public class ArcadeGraphManager implements GraphManager {
    */
   public static String resolveDatabaseName(final String traversalSourceName) {
     if (DEFAULT_SOURCE.equals(traversalSourceName) && serverInstance != null) {
+      // THE COMMON CASE, A DATABASE NAMED 'graph', IS ANSWERED WITHOUT BUILDING THE SET OF NAMES: THE SAME ANSWER, AS A NAME IS IN THAT SET
+      // WHEN IT IS AVAILABLE
+      if (serverInstance.isDatabaseAvailable(DEFAULT_DATABASE))
+        return DEFAULT_DATABASE;
       final Set<String> dbNames = serverInstance.getAvailableDatabaseNames();
       if (!dbNames.isEmpty())
-        return dbNames.contains("graph") ? "graph" : dbNames.iterator().next();
+        return dbNames.iterator().next();
     }
     return traversalSourceName;
   }

@@ -157,9 +157,12 @@ class ArcadeGraphManagerDefaultSourceIT extends BaseGraphServerTest {
     ArcadeGraphManager.setServer(getServer(0));
 
     createDatabaseWithItems("alpha", 3);
+    assertThat(ArcadeGraphManager.resolveDatabaseName("g")).isEqualTo("alpha");
     assertThat(ArcadeGraphManager.databaseOf(request(Map.of("g", "g")))).isEqualTo("alpha");
 
     createDatabaseWithItems("graph", 1);
+    assertThat(ArcadeGraphManager.resolveDatabaseName("g")).isEqualTo("graph");
+    assertThat(ArcadeGraphManager.resolveDatabaseName("alpha")).isEqualTo("alpha");
 
     assertThat(ArcadeGraphManager.databaseOf(request(Map.of("g", "g")))).isEqualTo("graph");
     assertThat(ArcadeGraphManager.databaseOf(request(Map.of("g", "alpha")))).isEqualTo("alpha");
