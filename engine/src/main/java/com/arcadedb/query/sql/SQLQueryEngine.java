@@ -439,7 +439,11 @@ public class SQLQueryEngine implements QueryEngine {
       for (final Object o : MultiValue.getMultiValueIterable(iCurrent, false)) {
         if (MultiValue.isMultiValue(o) || o instanceof Iterator) {
           for (final Object inner : MultiValue.getMultiValueIterable(o, false)) {
-            result.addIterator(iCallable.call((Identifiable) inner));
+            // the same rule as the flat branch below: a value that is no record has no edges to move along and is skipped
+            if (inner instanceof Identifiable identifiable)
+              result.addIterator(iCallable.call(identifiable));
+            else if (inner instanceof Result innerResult && innerResult.getIdentity().isPresent())
+              result.addIterator(iCallable.call(innerResult.getIdentity().get()));
           }
         } else {
           if (o instanceof Identifiable identifiable)
