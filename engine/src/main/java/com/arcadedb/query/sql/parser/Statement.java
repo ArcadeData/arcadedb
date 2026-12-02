@@ -70,6 +70,8 @@ public class Statement extends SimpleNode {
   // Valid because nothing adds a statement to a parsed tree after it is classified: rewrites happen on the text before
   // parsing and planners work on copy(), which starts with no memo.
   private transient volatile NestedClassification nestedClassification;
+  // Memo of dottedFunctionNames(): the same reflective walk of the immutable tree, once per parsed instance
+  private transient volatile String[] dottedFunctionNames;
   // Memo of positionalParameterBounds(): the same reflective walk of the immutable tree, once per parsed instance
   private transient volatile ParameterBounds positionalParameterBounds;
   // Memo of placeholders(): the ? and :name nodes of the tree, in the order the walk meets them, or null when it cannot be read
@@ -347,6 +349,20 @@ public class Statement extends SimpleNode {
    */
   public boolean isIdempotent() {
     return isIdempotentItself() && nestedClassification().idempotent();
+  }
+
+  /**
+   * The names of the functions this statement calls, at any depth, by a name with a dot in it: the shape of a call into a function
+   * library, whose body the statement does not hold ({@link SqlAstInspector#dottedFunctionNames}). Computed once per parsed
+   * instance, and an empty array, shared, for the statements that call none.
+   */
+  public String[] getDottedFunctionNames() {
+    String[] result = dottedFunctionNames;
+    if (result == null) {
+      result = SqlAstInspector.dottedFunctionNames(this);
+      dottedFunctionNames = result;
+    }
+    return result;
   }
 
   /**

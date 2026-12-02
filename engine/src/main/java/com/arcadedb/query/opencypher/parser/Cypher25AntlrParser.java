@@ -54,6 +54,8 @@ import java.util.regex.Pattern;
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
  */
 public class Cypher25AntlrParser {
+  /** Slack over the guard's limit: this count also sees brackets the guard does not count, and the guard stays the one that words the limit. */
+  private static final int PRE_CHECK_SLACK = 20;
 
   // The database whose configuration the per-database parse limits are read from (issue #7922). Null for a
   // syntax-only parse with no database in hand, which keeps the JVM-wide defaults.
@@ -315,24 +317,93 @@ public class Cypher25AntlrParser {
     }
   }
 
-  /** Slack over the guard's limit: this count also sees brackets the guard does not count, and the guard stays the one that words the limit. */
-  private static final int PRE_CHECK_SLACK = 20;
-
+  /**
+   * Refuses, in one pass over the tokens, a nesting far beyond what the guard accepts, before either parse stage pays for it. {@code CASE}
+   * and {@code END} are names as well as keywords (a property, map key, label, parameter or alias), so they count only where they are the
+   * keyword (see {@link #isCaseName} and {@link #isEndName}), and an {@code END} closes a level only while a {@code CASE} is open: a
+   * statement naming a property {@code case} three hundred times is not nested, and a name {@code end} cannot close a level it did not
+   * open.
+   */
   private static void checkNestingBeforeParsing(final CommonTokenStream tokens, final int maxExpressionDepth) {
     final int limit = maxExpressionDepth + PRE_CHECK_SLACK;
+    // checkDeprecatedSyntax fills the stream only for a query holding '{' or PERIODIC: without this the count read an empty list
+    tokens.fill();
+    final List<Token> all = tokens.getTokens();
     int depth = 0;
-    for (final Token token : tokens.getTokens())
-      switch (token.getType()) {
-      case Cypher25Lexer.LPAREN, Cypher25Lexer.LBRACKET, Cypher25Lexer.LCURLY, Cypher25Lexer.CASE -> {
-        if (++depth > limit)
-          throw new CommandParsingException("Expression is too deeply nested (parentheses, list/map literals, function arguments, pattern "
-              + "parentheses, subqueries and CASE expressions nested inside one another) - exceeds the maximum allowed depth of "
-              + maxExpressionDepth);
+    int openCases = 0;
+    int previousType = Token.INVALID_TYPE;
+    int beforePreviousType = Token.INVALID_TYPE;
+    for (int i = 0; i < all.size(); i++) {
+      final Token token = all.get(i);
+      if (token.getChannel() != Token.DEFAULT_CHANNEL)
+        continue;
+
+      final int type = token.getType();
+      switch (type) {
+      case Cypher25Lexer.LPAREN, Cypher25Lexer.LBRACKET, Cypher25Lexer.LCURLY -> depth = checkedDepth(depth + 1, limit, maxExpressionDepth);
+      case Cypher25Lexer.CASE -> {
+        if (!isCaseName(all, i, previousType, beforePreviousType)) {
+          depth = checkedDepth(depth + 1, limit, maxExpressionDepth);
+          ++openCases;
+        }
       }
-      case Cypher25Lexer.RPAREN, Cypher25Lexer.RBRACKET, Cypher25Lexer.RCURLY, Cypher25Lexer.END -> depth = Math.max(0, depth - 1);
+      case Cypher25Lexer.RPAREN, Cypher25Lexer.RBRACKET, Cypher25Lexer.RCURLY -> depth = Math.max(0, depth - 1);
+      case Cypher25Lexer.END -> {
+        if (openCases > 0 && !isEndName(previousType, beforePreviousType)) {
+          --openCases;
+          depth = Math.max(0, depth - 1);
+        }
+      }
       default -> {
       }
       }
+      beforePreviousType = previousType;
+      previousType = type;
+    }
+  }
+
+  private static int checkedDepth(final int depth, final int limit, final int maxExpressionDepth) {
+    if (depth > limit)
+      throw new CommandParsingException("Expression is too deeply nested (parentheses, list/map literals, function arguments, pattern "
+          + "parentheses, subqueries and CASE expressions nested inside one another) - exceeds the maximum allowed depth of "
+          + maxExpressionDepth + ". This protects the server against a stack overflow from a pathologically nested or long query; "
+          + "raise 'arcadedb.cypher.maxExpressionDepth' if this is a legitimate query.");
+    return depth;
+  }
+
+  /**
+   * Whether the {@code CASE} at {@code index} is a name: a property ({@code n.case}), a parameter ({@code $case}), an alias
+   * ({@code AS case}) or a map key ({@code {case: 1}}). A label {@code case} ({@code n:case}) cannot be told from a map value
+   * ({@code {a: CASE ...}}) by its neighbours and counts as the keyword, as does a bare variable {@code case}: both can only refuse a
+   * statement holding more of them than the depth limit plus the slack.
+   */
+  private static boolean isCaseName(final List<Token> all, final int index, final int previousType, final int beforePreviousType) {
+    if (previousType == Cypher25Lexer.DOT || previousType == Cypher25Lexer.DOLLAR || isAliasKeyword(previousType, beforePreviousType))
+      return true;
+    for (int i = index + 1; i < all.size(); i++) {
+      final Token next = all.get(i);
+      if (next.getChannel() == Token.DEFAULT_CHANNEL)
+        return next.getType() == Cypher25Lexer.COLON;
+    }
+    return false;
+  }
+
+  /**
+   * Whether an {@code END} is a name: a property ({@code n.end}), a parameter ({@code $end}), a label ({@code n:end}), an alias
+   * ({@code AS end}) or a map key ({@code {end: 1}}, {@code {a: 1, end: 2}}). The keyword always follows an expression, never one of these
+   * tokens, so a following colon says nothing ({@code CASE ... END:Label} is a label predicate).
+   */
+  private static boolean isEndName(final int previousType, final int beforePreviousType) {
+    return switch (previousType) {
+      case Cypher25Lexer.DOT, Cypher25Lexer.DOLLAR, Cypher25Lexer.COLON, Cypher25Lexer.LCURLY, Cypher25Lexer.COMMA -> true;
+      default -> isAliasKeyword(previousType, beforePreviousType);
+    };
+  }
+
+  /** Whether an {@code AS} is the alias keyword, not itself a name ({@code m.as}, {@code $as}, a label {@code as}). */
+  private static boolean isAliasKeyword(final int previousType, final int beforePreviousType) {
+    return previousType == Cypher25Lexer.AS && beforePreviousType != Cypher25Lexer.DOT && beforePreviousType != Cypher25Lexer.DOLLAR
+        && beforePreviousType != Cypher25Lexer.COLON;
   }
 
   private static boolean containsToken(final CommonTokenStream tokens, final int type) {

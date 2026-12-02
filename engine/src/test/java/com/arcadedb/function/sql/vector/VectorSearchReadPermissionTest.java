@@ -184,6 +184,42 @@ class VectorSearchReadPermissionTest {
     assertThat(rows("opencypher", QUERY_NODES, dense("Child[embedding]", Map.of()))).isEqualTo(4);
   }
 
+  /**
+   * The weights of an IDF search are made of the postings and of the record counts of every bucket of the index, the buckets of
+   * the super type of a sub-type searched included (issue #14525): they tell what the super type holds, so its read is asked
+   * where a search without the modifier asks for the sub-type's alone (see the test above).
+   */
+  @Test
+  void anIdfSearchOfASubTypeNeedsTheReadOfItsSuperTypeToo() {
+    createType("IdfParent");
+    database.command("sql",
+        "CREATE INDEX ON IdfParent (tokens, weights) LSM_SPARSE_VECTOR METADATA { dimensions: 16, modifier: 'IDF' }");
+    database.command("sql", "CREATE VERTEX TYPE IdfChild EXTENDS IdfParent BUCKETS 2");
+    database.transaction(() -> {
+      for (int i = 0; i < 2; i++)
+        newRecord("IdfParent", i);
+      for (int i = 0; i < 4; i++) {
+        final MutableDocument record = newRecord("IdfChild", i);
+        if (i == 0)
+          firstRecord.put("IdfChild", record.getIdentity());
+      }
+    });
+
+    // no user bound, then a user who reads both types
+    assertThat(rows("sql", SPARSE_NEIGHBORS, sparse("IdfChild[tokens,weights]", Map.of()))).isEqualTo(4);
+    assertThat(rows("sql", SPARSE_NEIGHBORS, sparse("IdfParent[tokens,weights]", Map.of()))).isEqualTo(6);
+    deny("Restricted");
+    assertThat(rows("sql", SPARSE_NEIGHBORS, sparse("IdfChild[tokens,weights]", Map.of()))).isEqualTo(4);
+    assertThat(rows("sql", SPARSE_NEIGHBORS, sparse("IdfParent[tokens,weights]", Map.of()))).isEqualTo(6);
+
+    // an empty filter answers no row before any weight is resolved, so it is left out
+    deny("IdfParent");
+    for (final Map<String, Object> options : List.<Map<String, Object>>of(Map.of(), Map.of("filter", List.of(firstRecord.get("IdfChild"))),
+        Map.of("minScore", 1000.0), Map.of("where", Map.of("tag", "a")), Map.of("groupBy", "tag")))
+      assertThat(refused("sql", SPARSE_NEIGHBORS, sparse("IdfChild[tokens,weights]", options))).as(options.toString()).isTrue();
+    assertThat(refused("sql", SPARSE_NEIGHBORS, sparse("IdfParent[tokens,weights]", Map.of()))).isTrue();
+  }
+
   @Test
   void aSearchOverSeveralTypesIsRefusedWhenOneOfThemIsNotReadable() {
     deny("Right");
