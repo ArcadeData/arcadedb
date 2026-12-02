@@ -82,7 +82,8 @@ public class CypherLocalDateTime implements CypherTemporalValue {
    * A local datetime from a map of fields, optionally adjusting a {@code datetime:} base, or a {@code date:} and a
    * {@code time:} base; see {@link TemporalMapFields} (issue #12297).
    */
-  public static CypherLocalDateTime fromMap(final Map<String, Object> map) {
+  public static CypherLocalDateTime fromMap(final Map<String, Object> given) {
+    final Map<String, Object> map = TemporalPropertyNames.canonicalKeys(given);
     if (map.containsKey("timezone"))
       throw new IllegalArgumentException("Cannot assign time zone if also assigning other fields.");
     TemporalMapFields.checkKeys(map, true, true, DATETIME_SELECTIONS);
@@ -108,7 +109,7 @@ public class CypherLocalDateTime implements CypherTemporalValue {
   @Override
   public Object getTemporalProperty(final String name) {
     // Date properties
-    return switch (name) {
+    return switch (TemporalPropertyNames.canonical(name)) {
       case "year" -> (long) value.getYear();
       case "month" -> (long) value.getMonthValue();
       case "day" -> (long) value.getDayOfMonth();

@@ -32,6 +32,7 @@ import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalTime;
+import com.arcadedb.query.opencypher.temporal.TemporalPropertyNames;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.temporal.CypherTime;
 import com.arcadedb.query.opencypher.temporal.TemporalMapFields;
@@ -1257,7 +1258,8 @@ public final class CypherFunctionHelper {
    * as a selection on the truncated value applies them ({@link TemporalMapFields}). Only the calendar fields and
    * {@code dayOfWeek} used to apply, the rest were dropped (issue #12297).
    */
-  public static LocalDate applyDateMap(final LocalDate date, final Map<String, Object> map) {
+  public static LocalDate applyDateMap(final LocalDate date, final Map<String, Object> given) {
+    final Map<String, Object> map = TemporalPropertyNames.canonicalKeys(given);
     if (map == null || map.isEmpty())
       return date;
     TemporalMapFields.checkAdjustmentKeys(map, true, false, false);
@@ -1269,7 +1271,8 @@ public final class CypherFunctionHelper {
    *
    * @param zoned whether the truncated value has a zone, which the map's {@code timezone} then replaces
    */
-  public static LocalTime applyTimeMap(final LocalTime time, final Map<String, Object> map, final boolean zoned) {
+  public static LocalTime applyTimeMap(final LocalTime time, final Map<String, Object> given, final boolean zoned) {
+    final Map<String, Object> map = TemporalPropertyNames.canonicalKeys(given);
     if (map == null || map.isEmpty())
       return time;
     TemporalMapFields.checkAdjustmentKeys(map, false, true, zoned);
@@ -1281,7 +1284,8 @@ public final class CypherFunctionHelper {
    *
    * @param zoned whether the truncated value has a zone, which the map's {@code timezone} then replaces
    */
-  public static LocalDateTime applyDateTimeMap(final LocalDateTime dt, final Map<String, Object> map, final boolean zoned) {
+  public static LocalDateTime applyDateTimeMap(final LocalDateTime dt, final Map<String, Object> given, final boolean zoned) {
+    final Map<String, Object> map = TemporalPropertyNames.canonicalKeys(given);
     if (map == null || map.isEmpty())
       return dt;
     TemporalMapFields.checkAdjustmentKeys(map, true, true, zoned);

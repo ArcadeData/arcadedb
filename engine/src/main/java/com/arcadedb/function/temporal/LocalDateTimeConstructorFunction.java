@@ -27,6 +27,7 @@ import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherTime;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
+import com.arcadedb.query.opencypher.temporal.TemporalPropertyNames;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.time.DateTimeException;
@@ -91,10 +92,11 @@ public class LocalDateTimeConstructorFunction implements StatelessFunction {
       }
     }
     if (args[0] instanceof Map) {
-      final Map<String, Object> map = (Map<String, Object>) args[0];
+      final Map<String, Object> given = (Map<String, Object>) args[0];
       // A map holding only a timezone is the current localdatetime in that zone (issue #12297): it used to read as a map
       // with no year, which defaulted to January 1 of the current year
       try {
+        final Map<String, Object> map = TemporalPropertyNames.canonicalKeys(given);
         if (map.size() == 1 && map.containsKey("timezone") && map.get("timezone") != null) {
           final ZonedDateTime now = CypherFunctionHelper.getClockTime(context, TemporalUtil.parseZone(map.get("timezone").toString()), realtime);
           return new CypherLocalDateTime(now.toLocalDateTime());

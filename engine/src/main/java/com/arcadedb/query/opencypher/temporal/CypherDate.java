@@ -58,7 +58,8 @@ public class CypherDate implements CypherTemporalValue {
    * how the fields resolve (issue #12297). A map holding nothing but a {@code timezone} is the current date in that zone,
    * which needs the statement clock and is answered by the {@code date()} function.
    */
-  public static CypherDate fromMap(final Map<String, Object> map) {
+  public static CypherDate fromMap(final Map<String, Object> given) {
+    final Map<String, Object> map = TemporalPropertyNames.canonicalKeys(given);
     if (map.containsKey("timezone"))
       throw new IllegalArgumentException("Cannot assign time zone if also assigning other fields.");
     TemporalMapFields.checkKeys(map, true, false, DATE_SELECTIONS);
@@ -83,7 +84,7 @@ public class CypherDate implements CypherTemporalValue {
 
   @Override
   public Object getTemporalProperty(final String name) {
-    return switch (name) {
+    return switch (TemporalPropertyNames.canonical(name)) {
       case "year" -> (long) value.getYear();
       case "month" -> (long) value.getMonthValue();
       case "day" -> (long) value.getDayOfMonth();

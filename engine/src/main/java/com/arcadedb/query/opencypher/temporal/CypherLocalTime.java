@@ -55,7 +55,8 @@ public class CypherLocalTime implements CypherTemporalValue {
    * A local time from a map of fields, optionally adjusting the {@code time:} base the map names; see
    * {@link TemporalMapFields} (issue #12297).
    */
-  public static CypherLocalTime fromMap(final Map<String, Object> map) {
+  public static CypherLocalTime fromMap(final Map<String, Object> given) {
+    final Map<String, Object> map = TemporalPropertyNames.canonicalKeys(given);
     if (map.containsKey("timezone"))
       throw new IllegalArgumentException("Cannot assign time zone if also assigning other fields.");
     TemporalMapFields.checkKeys(map, false, true, TIME_SELECTIONS);
@@ -69,7 +70,7 @@ public class CypherLocalTime implements CypherTemporalValue {
 
   @Override
   public Object getTemporalProperty(final String name) {
-    return switch (name) {
+    return switch (TemporalPropertyNames.canonical(name)) {
       case "hour" -> (long) value.getHour();
       case "minute" -> (long) value.getMinute();
       case "second" -> (long) value.getSecond();
