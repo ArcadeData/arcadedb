@@ -823,16 +823,20 @@ public class LocalDocumentType implements DocumentType {
     // issue #10421: the files of the sub-indexes to drop are probed and locked before the first of them is dropped, so a refusal
     // leaves every one of them in place (the caller puts the link back). `dropping` says the first drop has started
     final List<Integer> fileIds = new ArrayList<>();
+    final List<IndexInternal> orphanIndexes = new ArrayList<>(orphans.size());
     for (final String indexName : orphans) {
       final IndexInternal orphan = schema.lookupIndex(indexName);
-      if (orphan != null)
+      if (orphan != null) {
         fileIds.addAll(orphan.getFileIds());
+        orphanIndexes.add(orphan);
+      }
     }
-    schema.executeDroppingFiles("remove the super type '" + formerSuperType.getName() + "' from the type '" + name + "'", fileIds, () -> {
-      dropping[0] = true;
-      schema.dropIndexes(orphans);
-      return null;
-    });
+    schema.executeDroppingFiles("remove the super type '" + formerSuperType.getName() + "' from the type '" + name + "'", fileIds, fileIds,
+        orphanIndexes, () -> {
+          dropping[0] = true;
+          schema.dropIndexes(orphans);
+          return null;
+        });
 
     // A wrapper whose LAST sub-index was one of the orphans has to leave its owner's index list too, or the next
     // schema serialization asks an empty TypeIndex for its property names and fails. LocalSchema's own leaf-drop
@@ -3781,14 +3785,18 @@ public class LocalDocumentType implements DocumentType {
     // bucket detached with the sub-indexes before it gone and the ones after it pointing at a bucket the type no longer has.
     // Their files are probed, and their locks taken once, before anything changes; the drops below re-acquire what is held
     final List<Integer> subIndexFiles = new ArrayList<>();
+    final List<IndexInternal> subIndexes = new ArrayList<>();
     for (final TypeIndex idx : getAllIndexes(true))
       for (final IndexInternal subIndex : idx.getIndexesOnBuckets())
-        if (subIndex.getAssociatedBucketId() == bucket.getFileId())
+        if (subIndex.getAssociatedBucketId() == bucket.getFileId()) {
           subIndexFiles.addAll(subIndex.getFileIds());
-    schema.executeDroppingFiles("remove the bucket '" + bucket.getName() + "' from the type '" + name + "'", subIndexFiles, () -> {
-      detachBucketAndDropItsSubIndexes(bucket);
-      return null;
-    });
+          subIndexes.add(subIndex);
+        }
+    schema.executeDroppingFiles("remove the bucket '" + bucket.getName() + "' from the type '" + name + "'", subIndexFiles, subIndexFiles,
+        subIndexes, () -> {
+          detachBucketAndDropItsSubIndexes(bucket);
+          return null;
+        });
   }
 
   private void detachBucketAndDropItsSubIndexes(final Bucket bucket) {
