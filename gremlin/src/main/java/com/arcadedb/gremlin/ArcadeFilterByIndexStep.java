@@ -187,15 +187,16 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
    * skipped the 0 of an integral index and {@code lt(0)} the -0.0 of a floating one. See
    * {@link #isStrictBoundReadingTheZeroKey}. A strict bound the conversion rounds to the nearest float or double ({@code gt(0.1d)}
    * on a FLOAT key reads above 0.1f, which drops the stored 0.1f that widens to a double above 0.1) is read inclusive too (#13174), see
-   * {@link #isBoundRoundedToFloatingKey}.
+   * {@link #isBoundRoundedToFloatingKey}. A {@code Float} bound of a DOUBLE key is widened to the double Gremlin compares before it
+   * is looked up, an equality too, see {@link #widenFloatBoundOfDoubleKey}.
    */
   private IndexCursor openCursor(final TypeIndex index) {
+    Object[] bound = widenFloatBoundOfDoubleKey(index, keys);
     if (predicate == Compare.eq)
-      return index.get(keys);
+      return index.get(bound);
 
     final boolean lowerBound = predicate == Compare.gt || predicate == Compare.gte;
     boolean inclusive = predicate == Compare.gte || predicate == Compare.lte;
-    Object[] bound = keys;
 
     final Type[] keyTypes = index.getKeyTypes();
     final Type leadingType = keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null;
@@ -217,6 +218,24 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
   }
 
   /**
+   * The bound of a lookup with a {@code Float} widened to the double Gremlin compares it as, when the index key is a DOUBLE
+   * (#13174). Gremlin widens the bits of a float (0.1f is 0.10000000149011612), where the key conversion re-reads its decimal
+   * ({@link Type#widenFloat}, 0.1f is 0.1): a stored 0.1000000005 is below the bound for Gremlin and above the key the index reads, so
+   * no cursor opened at that key, inclusive or not, returns it, and an equality of the float found the 0.1 the {@code HasStep} then
+   * drops, never the double it equals. A {@code Double} is kept by the conversion as it is, so the bound is then exact.
+   */
+  private static Object[] widenFloatBoundOfDoubleKey(final TypeIndex index, final Object[] keys) {
+    if (keys.length == 0 || !(keys[0] instanceof Float floatBound))
+      return keys;
+    final Type[] keyTypes = index.getKeyTypes();
+    if (keyTypes == null || keyTypes.length == 0 || keyTypes[0] != Type.DOUBLE)
+      return keys;
+    final Object[] widened = keys.clone();
+    widened[0] = floatBound.doubleValue();
+    return widened;
+  }
+
+  /**
    * Whether the conversion of a numeric bound to a FLOAT or DOUBLE key rounds it, so a strict cursor exclusive at the rounded key
    * would drop a stored key the {@code HasStep} accepts (#13174). Gremlin compares a stored float with a double, a long or a
    * decimal bound at the width of the bound (the float widens to 0.10000000149011612, which is above the double 0.1), where the
@@ -229,9 +248,8 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
    *   conversion reads it, so it is exact. A {@code Double} or {@code Long} is exact when its float widens back to the same
    *   double, anything else (a decimal) is not;</li>
    *   <li>DOUBLE key: a {@code Double}, {@code Long}, {@code Integer}, {@code Short} or {@code Byte} bound is converted to the
-   *   double Gremlin compares it as, so it is exact. A {@code Float} is exact when {@link Type#widenFloat} reads its bits as the same
-   *   double (0.5f, not 0.1f: the conversion re-reads the decimal of a float, Gremlin widens its bits). A decimal or a big integer
-   *   is not: Gremlin compares it as a decimal, the conversion rounds it to a double.</li>
+   *   double Gremlin compares it as, so it is exact (a {@code Float} was widened to a double by {@link #widenFloatBoundOfDoubleKey}).
+   *   A decimal or a big integer is not: Gremlin compares it as a decimal, the conversion rounds it to a double.</li>
    * </ul>
    */
   private static boolean isBoundRoundedToFloatingKey(final Type leadingType, final Object bound) {
@@ -245,12 +263,9 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
         return Double.compare(number.floatValue(), number.doubleValue()) != 0;
       return true;
     }
-    if (leadingType == Type.DOUBLE) {
-      if (number instanceof Float floatBound)
-        return Double.compare(Type.widenFloat(floatBound), floatBound.doubleValue()) != 0;
+    if (leadingType == Type.DOUBLE)
       return !(number instanceof Double || number instanceof Long || number instanceof Integer || number instanceof Short
           || number instanceof Byte);
-    }
     return false;
   }
 

@@ -52,7 +52,8 @@ class Issue13174FloatKeyDoubleBoundIndexTest {
     createTypes("F", "FLOAT", 0.0f, 0.1f, 0.5f, 1.0f);
     // 2^24 is the last integer a float holds next to its successor; the infinities are the keys a bound beyond a float rounds to
     createTypes("FX", "FLOAT", 16777216f, Float.MAX_VALUE, -Float.MAX_VALUE, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY);
-    createTypes("D", "DOUBLE", 0.1d, 1.0E20d, 9007199254740992d);
+    // 0.1000000005d lies between 0.1d and the double that 0.1f widens to (0.10000000149011612), the key no bound read as 0.1d reaches
+    createTypes("D", "DOUBLE", 0.1d, 0.1000000005d, (double) 0.1f, 1.0E20d, 9007199254740992d);
     graph.tx().commit();
   }
 
@@ -139,6 +140,22 @@ class Issue13174FloatKeyDoubleBoundIndexTest {
         P.lt(16777216d), P.gt(16777217d), P.lt(16777217d));
   }
 
+  /**
+   * Gremlin widens the bits of a float bound (0.1f is 0.10000000149011612) where the key conversion re-reads its decimal (0.1): a
+   * cursor opened at 0.1, inclusive or not, never reaches the stored 0.1000000005 that is below the bound for Gremlin, and an
+   * equality of the float found the 0.1 instead of the double it equals.
+   */
+  @Test
+  void aFloatBoundOnADoubleKeyKeepsTheRowsOfTheScan() {
+    assertThat(run("D_scan", P.lt(0.1f))).containsExactly("0.1", "0.1000000005");
+    assertThat(run("D_scan", P.eq(0.1f))).containsExactly("0.10000000149011612");
+    assertThat(run("D_idx", P.lt(0.1f))).containsExactly("0.1", "0.1000000005");
+    assertThat(run("D_idx", P.eq(0.1f))).containsExactly("0.10000000149011612");
+    assertIndexAnswersLikeTheScan("D", P.gt(0.1f), P.gte(0.1f), P.lt(0.1f), P.lte(0.1f), P.eq(0.1f), P.gt(0.5f), P.lt(0.5f),
+        P.eq(0.5f), P.gt(1.0f), P.lt(1.0f), P.gt(1.0E20f), P.lt(1.0E20f), P.eq(1.0E20f), P.gt(Float.MAX_VALUE),
+        P.lt(Float.MAX_VALUE), P.gt(Float.POSITIVE_INFINITY), P.lt(Float.NEGATIVE_INFINITY));
+  }
+
   /** A double key reads a bound a double holds exactly, and Gremlin widens a decimal or a big integer rather than rounding it. */
   @Test
   void aDecimalOrBigBoundOnADoubleKeyKeepsTheRowsOfTheScan() {
@@ -169,15 +186,18 @@ class Issue13174FloatKeyDoubleBoundIndexTest {
     assertThat(candidatesOf("F_idx", P.lt(0.1d))).isEqualTo(2);
   }
 
-  /** A double key holds a double bound exactly, and a float bound only when the double it widens to is the one it reads as. */
+  /** A double key holds a double, a long and a float bound exactly (the float is widened to the double Gremlin compares). */
   @Test
   void aBoundTheDoubleKeyHoldsExactlyReadsNoCandidateOfItsOwnKey() {
-    assertThat(candidatesOf("D_idx", P.gt(0.1d))).isEqualTo(2);
+    assertThat(candidatesOf("D_idx", P.gt(0.1d))).isEqualTo(4);
+    assertThat(candidatesOf("D_idx", P.gt(0.1000000005d))).isEqualTo(3);
     assertThat(candidatesOf("D_idx", P.gt(1))).isEqualTo(2);
     assertThat(candidatesOf("D_idx", P.gt(0.5f))).isEqualTo(2);
-    // 0.1f widens to 0.10000000149011612 for Gremlin and reads as 0.1 for the key: the key it reads as is read
-    assertThat(candidatesOf("D_idx", P.gt(0.1f))).isEqualTo(3);
-    assertThat(candidatesOf("D_idx", P.gt(new BigDecimal("0.1")))).isEqualTo(3);
+    // 0.1f is the third key as a double: the keys above it are read, not it
+    assertThat(candidatesOf("D_idx", P.gt(0.1f))).isEqualTo(2);
+    assertThat(candidatesOf("D_idx", P.lt(0.1f))).isEqualTo(2);
+    // a decimal is rounded to a double by the conversion: the key it rounds to is read
+    assertThat(candidatesOf("D_idx", P.gt(new BigDecimal("0.1")))).isEqualTo(5);
   }
 
   /** The candidates the index step emits for {@code has(x, predicate)}, before the {@code HasStep} that follows it drops any. */
