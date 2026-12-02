@@ -779,17 +779,47 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return async;
   }
 
+  /**
+   * The asynchronous executor of this database, created on the first call. A database that is closing (or closed) and has none
+   * yet is refused instead, with the exception the other entry points of a closed database throw: the executor starts a whole
+   * pool of worker threads, and one created after the close decided there was nothing to stop is stopped by nobody but the safety
+   * net inside the write-locked teardown, whose join waits for workers that need the very lock the closer holds (issue #14191).
+   * An executor that already exists is returned whatever the state, so the tasks a close is draining can still schedule
+   * their follow-ups.
+   *
+   * @see #getAsyncUnlessClosing()
+   */
   public DatabaseAsyncExecutor async() {
-    if (async == null) {
+    final DatabaseAsyncExecutorImpl executor = getAsyncUnlessClosing();
+    if (executor == null)
+      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+    return executor;
+  }
+
+  /**
+   * Like {@link #async()}, but answering {@code null} instead of throwing when the executor does not exist and this database is
+   * closing or closed: for the callers that schedule BACKGROUND work and can simply skip it. The index compaction hooks are the
+   * ones, and they have to skip rather than throw: they run after the WAL point of no return of the commit, where an exception
+   * fences the database (#6505), and a compaction scheduled while the database closes is moot, as the close flushes the indexes.
+   * <p>
+   * The flag is read under {@link #asyncLock}, the lock the executor is created under, and the close takes that lock once after
+   * it set the flag ({@link #closeInternal}): a creation that saw the flag clear has published its executor by the time the
+   * close looks for one, and a creation that comes later sees the flag set. There is no moment where the close finds none and
+   * the executor appears anyway.
+   */
+  public DatabaseAsyncExecutorImpl getAsyncUnlessClosing() {
+    DatabaseAsyncExecutorImpl executor = async;
+    if (executor == null) {
       asyncLock.lock();
       try {
-        if (async == null)
-          async = new DatabaseAsyncExecutorImpl(wrappedDatabaseInstance, getConfiguration());
+        executor = async;
+        if (executor == null && !closing.get())
+          async = executor = new DatabaseAsyncExecutorImpl(wrappedDatabaseInstance, getConfiguration());
       } finally {
         asyncLock.unlock();
       }
     }
-    return async;
+    return executor;
   }
 
   /**
@@ -4601,6 +4631,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   static volatile Runnable TEST_CLOSE_HOOK = null;
 
   /**
+   * Test-only hook (issue #14191): when set, invoked on the closing thread once the close has decided what to do about the async
+   * executor and flushed the indexes, right before the write-locked teardown starts. The window where a commit that crosses a
+   * compaction threshold used to create the executor after the close had decided there was none to stop.
+   */
+  static volatile Runnable TEST_BEFORE_WRITE_LOCKED_TEARDOWN_HOOK = null;
+
+  /**
    * Test-only hook (issue #8316): when set, invoked inside the write-locked teardown right after the instance is
    * marked closed, so a test can make a close fail at the point where it already reports itself closed.
    */
@@ -4637,6 +4674,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       }
       return false;
     }
+
+    // #14191: from now on async() creates no executor (it reads the flag set above under asyncLock), and one that read the flag
+    // before it was set may still be creating its executor, which the steps below must find. Taking the lock waits for it: the
+    // executor is published before the creator releases it, so every read of the field after this point sees the final answer.
+    // Held only for the creation of an executor, never across a wait for its workers (see asyncLock)
+    asyncLock.lock();
+    asyncLock.unlock();
 
     final Runnable testHook = TEST_CLOSE_HOOK;
     if (testHook != null)
@@ -4774,6 +4818,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // in GraphTraversalProviderRegistry without being in GraphAnalyticalViewRegistry)
       GraphTraversalProviderRegistry.clearAll(this);
     }
+
+    final Runnable beforeTeardownHook = TEST_BEFORE_WRITE_LOCKED_TEARDOWN_HOOK;
+    if (beforeTeardownHook != null)
+      beforeTeardownHook.run();
 
     boolean tornDown = false;
     try {
