@@ -67,6 +67,11 @@ final class VariableScopeValidator {
       open = true;
     }
 
+    /** Whether a clause bound the name: unlike {@link #contains(Object)}, it does not answer for the open state. */
+    boolean isBound(final String name) {
+      return super.contains(name);
+    }
+
     @Override
     public boolean contains(final Object name) {
       return open || super.contains(name);
@@ -105,10 +110,22 @@ final class VariableScopeValidator {
         case MATCH:
           final MatchClause matchClause = entry.getTypedClause();
           if (matchClause.hasPathPatterns()) {
+            // a path variable declares a name, so one that is already bound is refused as Neo4j does (issue #13880)
+            final Set<String> pathVariables = new HashSet<>();
+            for (final PathPattern path : matchClause.getPathPatterns())
+              if (path.hasPathVariable()) {
+                checkNotAlreadyBound(path.getPathVariable(), scope);
+                checkNotAlreadyBound(path.getPathVariable(), pathVariables);
+                pathVariables.add(path.getPathVariable());
+              }
             for (final PathPattern path : matchClause.getPathPatterns())
               VariableBindingValidator.addBoundVarsFromPattern(path, scope);
             for (final PathPattern path : matchClause.getPathPatterns())
               checkGroupWhereScope(path, scope);
+            // The inline property maps read the clause's own variables and the earlier clauses' ones: a name no clause
+            // bound used to read as null there, so the pattern matched nothing instead of being refused (issue #13848)
+            for (final PathPattern path : matchClause.getPathPatterns())
+              checkPatternPropertyScope(path, scope);
           }
           // Validate WHERE clause references against scope
           if (matchClause.getWhereClause() != null)
@@ -122,12 +139,17 @@ final class VariableScopeValidator {
           break;
         case UNWIND:
           final UnwindClause unwindClause = entry.getTypedClause();
-          // The list expression in UNWIND may reference outer scope variables
-          // but the unwind variable itself is new
+          // The list is evaluated before the loop variable exists, so it reads the incoming scope only. It was never walked:
+          // UNWIND foo answered no row and UNWIND [foo] one row of null instead of an error (issue #13848)
+          checkExpressionScope(unwindClause.getListExpression(), scope);
+          // the unwind variable itself is new: a name that is already bound is refused, it used to replace the binding
+          // on every row (issue #13880)
+          checkNotAlreadyBound(unwindClause.getVariable(), scope);
           scope.add(unwindClause.getVariable());
           break;
         case LOAD_CSV:
           final LoadCSVClause loadCSVClause = entry.getTypedClause();
+          checkNotAlreadyBound(loadCSVClause.getVariable(), scope);
           scope.add(loadCSVClause.getVariable());
           break;
         case WITH:
@@ -243,6 +265,10 @@ final class VariableScopeValidator {
         case CALL:
           // Procedure CALL with YIELD — exported yield variables enter scope
           final CallClause callClause = entry.getTypedClause();
+          // The arguments read the scope as well (issue #13848)
+          if (callClause != null)
+            for (final Expression argument : callClause.getArguments())
+              checkExpressionScope(argument, scope);
           if (callClause != null && callClause.hasYield()) {
             if (callClause.isYieldAll()) {
               final List<String> yieldAllFields = CypherSemanticValidator.resolveYieldAllFieldNames(callClause);
@@ -253,8 +279,15 @@ final class VariableScopeValidator {
                 // known only when it runs: any name is accepted until a projection closes the scope (issue #12124)
                 open.open();
             } else
-              for (final CallClause.YieldItem item : callClause.getYieldItems())
+              for (final CallClause.YieldItem item : callClause.getYieldItems()) {
+                // a SEARCH clause restricts the node variable an earlier MATCH bound to the hits of the index, it does not declare it
+                if (!(callClause instanceof SearchCallClause && "node".equals(item.getFieldName())))
+                  checkNotAlreadyBound(item.getOutputName(), scope);
                 scope.add(item.getOutputName());
+              }
+            // and so does the WHERE of the YIELD, once the yielded names are bound
+            if (callClause.getYieldWhere() != null)
+              checkBooleanExpressionScope(callClause.getYieldWhere().getConditionExpression(), scope);
           }
           break;
         case SUBQUERY:
@@ -361,13 +394,18 @@ final class VariableScopeValidator {
       return;
     for (final PathPattern path : createClause.getPathPatterns()) {
       // Check property value expressions for undefined variables
-      for (final NodePattern node : path.getNodes())
+      for (final NodePattern node : path.getNodes()) {
         if (node.hasProperties())
           checkPropertyValuesScope(node.getProperties(), scope);
+        // the $(expr) labels read the scope as well (issue #13996)
+        for (final Expression dynamicLabel : node.getDynamicLabels())
+          checkExpressionScope(dynamicLabel, scope);
+      }
       for (final RelationshipPattern rel : path.getRelationships())
         if (rel.hasProperties())
           checkPropertyValuesScope(rel.getProperties(), scope);
       checkPatternVarsNotShadowed(path, scope, shadowed);
+      checkPatternDeclaresNewVariables(path, scope, false);
       VariableBindingValidator.addBoundVarsFromPattern(path, scope);
     }
   }
@@ -377,7 +415,10 @@ final class VariableScopeValidator {
     if (mergeClause == null)
       return;
     checkPatternVarsNotShadowed(mergeClause.getPathPattern(), scope, shadowed);
+    checkPatternDeclaresNewVariables(mergeClause.getPathPattern(), scope, true);
     VariableBindingValidator.addBoundVarsFromPattern(mergeClause.getPathPattern(), scope);
+    // the inline property maps of the pattern (issue #13848)
+    checkPatternPropertyScope(mergeClause.getPathPattern(), scope);
     // Validate ON CREATE SET / ON MATCH SET variables
     validateSetClauseScope(mergeClause.getOnCreateSet(), scope);
     validateSetClauseScope(mergeClause.getOnMatchSet(), scope);
@@ -1008,6 +1049,8 @@ final class VariableScopeValidator {
       if (var != null && !var.isEmpty() && CypherSemanticValidator.isValidVariableName(var) && !scope.contains(var))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + var + "' not defined");
     }
+    // a pattern predicate binds nothing, so the maps of its nodes and relationships read the scope as it is (issue #13848)
+    checkPatternPropertyScope(path, scope);
   }
 
   static boolean isLiteralListExpression(final Expression expr) {
@@ -1060,6 +1103,69 @@ final class VariableScopeValidator {
   }
 
   /**
+   * The inline property maps of a pattern ({@code (n {i: x})}, {@code -[:R {w: x}]->}) read the variables of the clause the pattern
+   * is written in, the ones of its other parts included, and of the earlier clauses. A name outside all of them used to read as null,
+   * so a typo answered an empty result (or, under UNWIND/CREATE, a write with a null) instead of an error (issue #13848).
+   */
+  private static void checkPatternPropertyScope(final PathPattern path, final Set<String> scope) {
+    for (final NodePattern node : path.getNodes()) {
+      if (node.hasProperties())
+        checkPropertyValuesScope(node.getProperties(), scope);
+      // a MERGE node with $(expr) labels reads the scope as well (issue #13996)
+      for (final Expression dynamicLabel : node.getDynamicLabels())
+        checkExpressionScope(dynamicLabel, scope);
+    }
+    for (final RelationshipPattern rel : path.getRelationships()) {
+      if (rel.hasProperties())
+        checkPropertyValuesScope(rel.getProperties(), scope);
+      if (rel instanceof QuantifiedPathPattern group)
+        checkPatternPropertyScope(group.getInnerPattern(), scope);
+    }
+  }
+
+  /**
+   * A CREATE or MERGE pattern declares its relationship and path variables, so one the scope already holds, or one the pattern names
+   * twice, is refused as Neo4j does (issue #14161); a node variable may be an endpoint of the pattern but not be defined again by it, with
+   * labels or properties or as the whole pattern. The binding phase keeps a set of its own, which {@code WITH *} clears and which holds
+   * neither the variables a CALL subquery exports nor the ones a YIELD names: this scope follows all of them, so the statement used to
+   * run and write a new node, relationship or path under the old name.
+   */
+  private static void checkPatternDeclaresNewVariables(final PathPattern path, final Set<String> scope, final boolean merge) {
+    final Set<String> declared = new HashSet<>();
+    if (path.hasPathVariable())
+      checkDeclaresNewVariable(path.getPathVariable(), scope, declared);
+    for (final RelationshipPattern rel : path.getRelationships())
+      if (rel.getVariable() != null)
+        checkDeclaresNewVariable(rel.getVariable(), scope, declared);
+    for (final NodePattern node : path.getNodes()) {
+      final String name = node.getVariable();
+      if (name != null && isBound(name, scope) && (node.hasLabels() || node.hasDynamicLabels() || node.hasProperties()
+          || (!merge && node.hasExplicitProperties()) || path.isSingleNode()))
+        throw new CommandParsingException("VariableAlreadyBound: Variable '" + name + "' already defined, cannot rebind in "
+            + (merge ? "MERGE" : "CREATE"));
+    }
+  }
+
+  private static void checkDeclaresNewVariable(final String name, final Set<String> scope, final Set<String> declaredByPattern) {
+    if (name != null && CypherSemanticValidator.isValidVariableName(name) && (!declaredByPattern.add(name) || isBound(name, scope)))
+      throw new CommandParsingException("VariableAlreadyBound: Variable '" + name + "' already declared");
+  }
+
+  private static boolean isBound(final String name, final Set<String> scope) {
+    return scope instanceof Scope tracked ? tracked.isBound(name) : scope.contains(name);
+  }
+
+  /**
+   * A clause that declares a variable (UNWIND, LOAD CSV, the YIELD of a CALL, the path variable of a MATCH) must declare a new name:
+   * one the scope already holds used to be replaced on every row instead of being refused (issue #13880). An open scope cannot tell
+   * whether a name is new, so it stays unchecked.
+   */
+  private static void checkNotAlreadyBound(final String name, final Set<String> scope) {
+    if (name != null && CypherSemanticValidator.isValidVariableName(name) && isBound(name, scope))
+      throw new CommandParsingException("VariableAlreadyBound: Variable '" + name + "' already declared");
+  }
+
+  /**
    * The inner {@code WHERE} of a quantified path pattern is held to the scope of the clause it is written in, as the {@code WHERE} of
    * the clause is: the variables the groups write, the ones of the rest of the pattern and the ones of the earlier clauses. A name
    * outside all of them used to evaluate as null, so the typo answered no row instead of an error (issue #10559).
@@ -1088,6 +1194,10 @@ final class VariableScopeValidator {
       }
       if (item.getValueExpression() != null)
         checkExpressionScope(item.getValueExpression(), scope);
+      // SET n:$(expr) (issue #13996)
+      if (item.hasLabelExpressions())
+        for (final Expression labelExpression : item.getLabelExpressions())
+          checkExpressionScope(labelExpression, scope);
     }
   }
 
