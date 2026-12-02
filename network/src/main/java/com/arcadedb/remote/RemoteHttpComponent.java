@@ -940,7 +940,9 @@ public class RemoteHttpComponent extends RWLockContext {
    * <li>a document without an identity (an embedded document): a map of its properties, encoded the same way, with its
    * {@code @type}</li>
    * </ul>
-   * Collections and maps are encoded item by item. A server older than a marker sees a map for such a parameter.
+   * Collections, maps and arrays of objects are encoded item by item; a {@code float[]} or {@code double[]} is sent as it is
+   * unless it holds a non-finite element, which is then a marker in the list. A server older than a marker sees a map for such a
+   * parameter.
    * Returns the same map when no parameter needed a marker.
    */
   static Map<String, Object> encodeParameters(final Map<String, Object> params) {
@@ -1021,9 +1023,9 @@ public class RemoteHttpComponent extends RWLockContext {
       }
       return rewritten != null ? rewritten : value;
     }
-    if (value instanceof Double[] || value instanceof Float[]) {
-      // The elements of a boxed array are scalars to encode like any other: a NaN or an infinity in it is a marker, as it is alone
-      final Object[] array = (Object[]) value;
+    if (value instanceof Object[] array) {
+      // The elements of an array of objects are values to encode like the items of a collection: a NaN or an infinity in it is a
+      // marker, as it is alone, and so is every other value JSON cannot carry
       List<Object> rewritten = null;
       for (int i = 0; i < array.length; i++) {
         final Object encoded = encodeParameter(array[i]);
@@ -1036,6 +1038,28 @@ public class RemoteHttpComponent extends RWLockContext {
           rewritten.add(encoded);
       }
       return rewritten != null ? rewritten : value;
+    }
+    // A primitive array (an embedding) is the value itself unless it holds a number JSON cannot spell: the JSON writer sent null for
+    // that element. Nothing is allocated for an array of finite numbers
+    if (value instanceof float[] floats) {
+      for (int i = 0; i < floats.length; i++)
+        if (!Float.isFinite(floats[i])) {
+          final List<Object> rewritten = new ArrayList<>(floats.length);
+          for (final float f : floats)
+            rewritten.add(Float.isFinite(f) ? (Object) f : Map.of("$float", NonFiniteNumbers.encode(f)));
+          return rewritten;
+        }
+      return value;
+    }
+    if (value instanceof double[] doubles) {
+      for (int i = 0; i < doubles.length; i++)
+        if (!Double.isFinite(doubles[i])) {
+          final List<Object> rewritten = new ArrayList<>(doubles.length);
+          for (final double d : doubles)
+            rewritten.add(Double.isFinite(d) ? (Object) d : Map.of("$double", NonFiniteNumbers.encode(d)));
+          return rewritten;
+        }
+      return value;
     }
     return value;
   }

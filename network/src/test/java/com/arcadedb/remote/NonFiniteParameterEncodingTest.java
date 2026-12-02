@@ -20,6 +20,8 @@ package com.arcadedb.remote;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -67,7 +69,7 @@ class NonFiniteParameterEncodingTest {
   @Test
   void aNonFiniteElementOfABoxedArrayIsEncodedAndTheOthersAreNot() {
     assertThat(RemoteHttpComponent.encodeParameter(new Double[] { 1.0d, Double.NaN, null, Double.NEGATIVE_INFINITY })).isEqualTo(
-        java.util.Arrays.asList(1.0d, Map.of("$double", "NaN"), null, Map.of("$double", "NegInfinity")));
+        Arrays.asList(1.0d, Map.of("$double", "NaN"), null, Map.of("$double", "NegInfinity")));
     assertThat(RemoteHttpComponent.encodeParameter(new Float[] { Float.POSITIVE_INFINITY, 2.5f })).isEqualTo(
         List.of(Map.of("$float", "PosInfinity"), 2.5f));
 
@@ -76,7 +78,38 @@ class NonFiniteParameterEncodingTest {
     assertThat(RemoteHttpComponent.encodeParameter(finite)).isSameAs(finite);
     final String[] strings = { "a", "b" };
     assertThat(RemoteHttpComponent.encodeParameter(strings)).isSameAs(strings);
-    final double[] primitive = { Double.NaN };
-    assertThat(RemoteHttpComponent.encodeParameter(primitive)).isSameAs(primitive);
+  }
+
+  @Test
+  void aNonFiniteElementOfAnArrayOfObjectsIsEncodedLikeTheItemOfACollection() {
+    assertThat(RemoteHttpComponent.encodeParameter(new Object[] { 1.5d, Double.NaN, "x", Float.POSITIVE_INFINITY })).isEqualTo(
+        List.of(1.5d, Map.of("$double", "NaN"), "x", Map.of("$float", "PosInfinity")));
+    assertThat(RemoteHttpComponent.encodeParameter(new Number[] { 7, Double.NEGATIVE_INFINITY })).isEqualTo(
+        List.of(7, Map.of("$double", "NegInfinity")));
+    // nested: an array inside a map inside a list
+    assertThat(RemoteHttpComponent.encodeParameter(List.of(Map.of("v", new Object[] { Double.NaN })))).isEqualTo(
+        List.of(Map.of("v", List.of(Map.of("$double", "NaN")))));
+    // the other values JSON cannot carry are markers in an array as they are in a collection
+    assertThat(RemoteHttpComponent.encodeParameter(new Object[] { LocalDate.of(2024, 1, 15) })).isEqualTo(
+        List.of(Map.of("$date", "2024-01-15")));
+
+    final Object[] plain = { 1.5d, "x", 7, null };
+    assertThat(RemoteHttpComponent.encodeParameter(plain)).isSameAs(plain);
+  }
+
+  @Test
+  void aNonFiniteElementOfAPrimitiveArrayIsEncodedAndAFiniteArrayIsTheValueItself() {
+    assertThat(RemoteHttpComponent.encodeParameter(new double[] { 1.0d, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY }))
+        .isEqualTo(List.of(1.0d, Map.of("$double", "NaN"), Map.of("$double", "PosInfinity"), Map.of("$double", "NegInfinity")));
+    assertThat(RemoteHttpComponent.encodeParameter(new float[] { Float.NEGATIVE_INFINITY, 2.5f, Float.NaN })).isEqualTo(
+        List.of(Map.of("$float", "NegInfinity"), 2.5f, Map.of("$float", "NaN")));
+
+    // an embedding of finite numbers is not copied
+    final double[] doubles = { 0.0d, -0.0d, Double.MAX_VALUE };
+    assertThat(RemoteHttpComponent.encodeParameter(doubles)).isSameAs(doubles);
+    final float[] floats = { 0.1f, Float.MIN_VALUE };
+    assertThat(RemoteHttpComponent.encodeParameter(floats)).isSameAs(floats);
+    final int[] ints = { 1, 2 };
+    assertThat(RemoteHttpComponent.encodeParameter(ints)).isSameAs(ints);
   }
 }

@@ -99,6 +99,25 @@ class RemoteNonFiniteParametersIT extends BaseGraphServerTest {
     }
   }
 
+  @Test
+  void aNonFiniteElementOfAnArrayParameterIsStoredAsTheNumber() {
+    remote.command("sql", "INSERT INTO NF SET k = 'arrays', doubles = :doubles, floats = :floats, objects = :objects",
+        Map.of("doubles", new double[] { 1.5d, Double.NaN, Double.NEGATIVE_INFINITY }, "floats", new float[] { Float.POSITIVE_INFINITY, 2.5f },
+            "objects", new Object[] { 1.5d, Double.POSITIVE_INFINITY }));
+
+    final Result row = serverRow("arrays");
+    final List<Object> doubles = row.getProperty("doubles");
+    assertThat(doubles).hasSize(3);
+    assertThat(doubles.get(0)).isEqualTo(1.5d);
+    assertThat((Double) doubles.get(1)).isNaN();
+    assertThat(doubles.get(2)).isEqualTo(Double.NEGATIVE_INFINITY);
+    final List<Object> floats = row.getProperty("floats");
+    assertThat(floats).hasSize(2);
+    assertThat(floats.get(0)).isEqualTo(Float.POSITIVE_INFINITY);
+    assertThat(((Number) floats.get(1)).floatValue()).isEqualTo(2.5f);
+    assertThat(row.<List<Object>>getProperty("objects")).containsExactly(1.5d, Double.POSITIVE_INFINITY);
+  }
+
   private Result serverRow(final String key) {
     final Database database = getServerDatabase(0, getDatabaseName());
     try (final ResultSet rs = database.query("sql", "SELECT FROM NF WHERE k = :k", Map.of("k", key))) {

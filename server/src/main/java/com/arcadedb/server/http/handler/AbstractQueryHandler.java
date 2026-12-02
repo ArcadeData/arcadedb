@@ -885,7 +885,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       if ("$double".equals(only.getKey()))
         return decodeNonFiniteMarker("$double", only.getValue());
       if ("$float".equals(only.getKey()))
-        return (float) (double) decodeNonFiniteMarker("$float", only.getValue());
+        // Narrowing keeps the three values exactly: NaN stays NaN and an infinity keeps its sign
+        return decodeNonFiniteMarker("$float", only.getValue()).floatValue();
       if ("$localDateTime".equals(only.getKey()))
         return decodeTemporalMarker("$localDateTime", only.getValue(), LocalDateTime::parse);
       if ("$instant".equals(only.getKey()))
