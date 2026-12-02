@@ -22,7 +22,6 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.SchemaException;
@@ -187,7 +186,7 @@ class MatchPatternRegressionTest extends TestHelper {
     assertThatThrownBy(() -> paths("""
         MATCH {type: S, as: s, where: (id = $matched.f.path)}, {type: F, as: f, where: (path = $matched.s.filePath)}
         RETURN f.path AS p"""))
-        .isInstanceOf(CommandExecutionException.class)
+        .isExactlyInstanceOf(CommandSQLParsingException.class)
         .hasMessageContaining("circular dependency");
   }
 
