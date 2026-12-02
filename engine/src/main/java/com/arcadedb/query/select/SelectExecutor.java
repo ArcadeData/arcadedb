@@ -125,16 +125,16 @@ public class SelectExecutor {
     public final String  property;
     public final boolean order;
     /**
-     * True when the index holds folded keys (COLLATE ci): its iteration order is the order of the folded keys, not of the
-     * values, so it never satisfies an ORDER BY (#8937).
+     * True when the index iterates in an order other than that of the values: it holds folded keys (COLLATE ci, #8937), or the
+     * text of a property that is not declared STRING (#14484). It never satisfies an ORDER BY.
      */
-    public final boolean foldsKeys;
+    public final boolean keysOrderOtherThanValues;
 
     IndexInfo(final Index index, final String property, final boolean order) {
       this.index = index;
       this.property = property;
       this.order = order;
-      this.foldsKeys = SelectExecutionPlanner.holdsFoldedKeys(index);
+      this.keysOrderOtherThanValues = SelectExecutionPlanner.keysOrderOtherThanValues(index);
     }
   }
 
@@ -728,7 +728,7 @@ public class SelectExecutor {
     }
 
     final boolean orderByElided = select.orderBy != null && select.orderBy.size() == 1 && trailingProperty != null
-        && select.orderBy.getFirst().getFirst().equals(trailingProperty) && !SelectExecutionPlanner.holdsFoldedKeys(bestIndex);
+        && select.orderBy.getFirst().getFirst().equals(trailingProperty) && !SelectExecutionPlanner.keysOrderOtherThanValues(bestIndex);
 
     // A KEY SHORTER THAN THE INDEX'S FULL ARITY IS A PREFIX, NOT AN EXACT KEY: get() PERFORMS A SINGLE POSITIONAL
     // LOOKUP AND ONLY RETURNS EVERY MATCH WHEN THE KEY'S ARITY MATCHES THE INDEX'S OWN EXACTLY, SO A PREFIX MUST GO
@@ -920,7 +920,7 @@ public class SelectExecutor {
   private boolean isOrderBySafeForCap(final SelectTreeNode leaf) {
     if (select.orderBy == null)
       return true;
-    if (leaf == null || select.orderBy.size() != 1 || SelectExecutionPlanner.holdsFoldedKeys(leaf.index))
+    if (leaf == null || select.orderBy.size() != 1 || SelectExecutionPlanner.keysOrderOtherThanValues(leaf.index))
       return false;
     final Pair<String, Boolean> orderBy = select.orderBy.getFirst();
     // UNCHECKED CAST IS SAFE: leaf CAME FROM soleExactLeaf(), WHICH ONLY EVER RETURNS A NODE WHOSE node.index IS
@@ -1142,9 +1142,10 @@ public class SelectExecutor {
         TypeIndex propertyIndex = found != null && found.getPropertyNamesIfExactKeyLookup() != null ? found : null;
         // A COLLATE ci index holds lower-cased keys: a range over it is not the case sensitive range the leaf asks for and
         // loses rows no residual filter can bring back, so the scan answers it (#9302). A HASH index answers by key only and
-        // refuses a range, which is a scan as well (#12677)
+        // refuses a range, which is a scan as well (#12677). So does an index that keys the text of an undeclared property: its
+        // range is the range of the text of the bound, which reads 12 below 7 (#14484)
         if (propertyIndex != null && RANGE_OPERATORS.contains(node.operator)
-            && (!propertyIndex.supportsOrderedIterations() || SelectExecutionPlanner.holdsFoldedKeys(propertyIndex)))
+            && (!propertyIndex.supportsOrderedIterations() || SelectExecutionPlanner.keysOrderOtherThanValues(propertyIndex)))
           propertyIndex = null;
 
         if (propertyIndex != null)
