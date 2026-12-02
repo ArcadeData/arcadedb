@@ -26,6 +26,7 @@ import com.arcadedb.function.FunctionArity;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexableSQLFunction;
 import com.arcadedb.query.sql.executor.IndexedFunctionPushdown;
@@ -134,6 +135,9 @@ public class SQLFunctionSearchFields extends SQLFunctionAbstract implements Inde
     if (!IndexableSQLFunction.selectsMatches(operator, right))
       return false;
     try {
+      // a field list read from a record attribute is the one of each record, not the one the missing record resolves to
+      if (oExpressions != null && oExpressions.length > 0 && SQLFunctionSearchIndex.readsRecordAttribute(oExpressions[0], context))
+        return false;
       return search(target, context, oExpressions) != null;
     } catch (final CommandExecutionException e) {
       return false;
@@ -220,7 +224,7 @@ public class SQLFunctionSearchFields extends SQLFunctionAbstract implements Inde
     if (targetType == null)
       return null;
     final DocumentType type = context.getDatabase().getSchema().getType(targetType.getStringValue());
-    final Object fields = oExpressions[0].execute((Identifiable) null, context);
+    final Object fields = SQLFunctionSearchIndex.resolveParam(oExpressions[0], context);
     final String queryString = SQLFunctionSearchIndex.resolveStringParam(oExpressions[1], context);
     if (type == null || fields == null || queryString == null)
       return null;
@@ -235,7 +239,7 @@ public class SQLFunctionSearchFields extends SQLFunctionAbstract implements Inde
   private static void registerForHierarchy(final FromClause target, final Expression[] oExpressions,
       final FullTextFunctionSearch search, final CommandContext context) {
     final DocumentType type = context.getDatabase().getSchema().getType(target.getItem().getIdentifier().getStringValue());
-    registerForHierarchy(type, fieldNames(oExpressions[0].execute((Identifiable) null, context)),
+    registerForHierarchy(type, fieldNames(SQLFunctionSearchIndex.resolveParam(oExpressions[0], context)),
         SQLFunctionSearchIndex.resolveStringParam(oExpressions[1], context), search, context);
   }
 
@@ -256,12 +260,16 @@ public class SQLFunctionSearchFields extends SQLFunctionAbstract implements Inde
    * The search of {@code queryString} in {@code fieldNames} on the best full-text index of {@code type} that covers them,
    * or null when none does. The best index is the one over the fewest properties - one over exactly the fields needs no
    * restriction at all - and among those, the first by name, so that every evaluation in a statement picks the same.
+   * <p>
+   * A Cypher TEXT index is a FULL_TEXT index over trigrams ({@link TextTrigramAnalyzer#isTextIndex}), not a full-text index of
+   * words: a search of its trigrams answers whatever shares a three-character fragment with the query, so it is never chosen. It
+   * took the search away from a word index on the same property when its name sorted first (issue #13934).
    */
   private static FullTextFunctionSearch search(final DocumentType type, final List<String> fieldNames, final String queryString) {
     TypeIndex best = null;
     for (final TypeIndex typeIndex : TypeIndex.filterReadyForQueries(type.getAllIndexes(true)))
       if (typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT && covers(typeIndex.getPropertyNames(), fieldNames) && isBetter(
-          typeIndex, best))
+          typeIndex, best) && !TextTrigramAnalyzer.isTextIndex(typeIndex))
         best = typeIndex;
 
     if (best == null)

@@ -75,6 +75,7 @@ import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.graph.olap.GraphAnalyticalView;
+import com.arcadedb.graph.olap.GraphAnalyticalViewAutoCreate;
 import com.arcadedb.graph.olap.GraphAnalyticalViewPersistence;
 import com.arcadedb.graph.olap.GraphAnalyticalViewRegistry;
 import com.arcadedb.index.ConsistentKeyLookup;
@@ -133,14 +134,17 @@ import com.arcadedb.utility.VectorApiSupport;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.io.UncheckedIOException;
 import java.nio.BufferUnderflowException;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -165,7 +169,6 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
-import java.util.stream.Stream;
 
 /**
  * Local implementation of {@link Database}. It is based on files opened on the local file system.
@@ -462,6 +465,9 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error restoring Graph Analytical Views on database open", e);
     }
+
+    // Builds a view for a small graph that has none (arcadedb.gavAutoCreate, off by default, issue #11439)
+    GraphAnalyticalViewAutoCreate.apply(this);
   }
 
   protected void create() {
@@ -499,16 +505,58 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       if (afterDropCloseHook != null)
         afterDropCloseHook.accept(this);
 
+      final File databaseDirectory = new File(databasePath);
       executeInWriteLock(() -> {
-        FileUtils.deleteRecursively(new File(databasePath));
+        FileUtils.deleteRecursively(databaseDirectory);
         return null;
       });
+
+      // THE DELETE ONLY LOGS WHAT IT COULD NOT REMOVE (ISSUE #12865): A DROP THAT LEFT FILES BEHIND MUST NOT REPORT SUCCESS, OR THE
+      // CALLER IS TOLD THE DATABASE IS GONE WHILE create() OF THE PATH IS REFUSED AS "ALREADY EXISTS" AND open() BRINGS THE DATA
+      // BACK. CHECKED WHILE THE PATH IS STILL HELD IN THE REGISTRY, SO NO create() CAN PUT NEW FILES THERE IN BETWEEN. AN EMPTY
+      // DIRECTORY LEFT BEHIND (A MOUNT POINT, A PARENT THAT REFUSES THE UNLINK) HOLDS NO DATABASE AND IS NOT A FAILURE
+      checkDatabaseDirectoryIsGone(databaseDirectory.toPath());
     } finally {
       // WHATEVER BECAME OF THE DELETE: NOTHING IS LEFT TO KEEP THE PATH FOR. A DROP THAT LOST THE CLOSING CAS TO A CONCURRENT
       // close() HAS NOTHING TO UNREGISTER, THAT CLOSE DID IT
       if (registrationKept)
         unregisterClosedInstance();
     }
+  }
+
+  /**
+   * Throws when the directory of the database is still there with any entry in it, or cannot be inspected: only a directory
+   * that is gone (NoSuchFileException) or empty holds no database. File.exists() and File.list() are not enough, because they
+   * answer "absent" or null for a directory they are not allowed to look at (an unreadable directory, an ancestor without
+   * search permission), where the delete removed nothing either.
+   */
+  private void checkDatabaseDirectoryIsGone(final Path databaseDirectory) {
+    final List<String> leftOver = new ArrayList<>();
+    try (final DirectoryStream<Path> entries = Files.newDirectoryStream(databaseDirectory)) {
+      for (final Path entry : entries)
+        leftOver.add(entry.getFileName().toString());
+    } catch (final NoSuchFileException e) {
+      return;
+    } catch (final IOException | DirectoryIteratorException e) {
+      throw new DatabaseOperationException(
+          "Database '" + databasePath + "' was closed but its files could not be deleted: its directory cannot be inspected (" + e
+              + ")", e);
+    }
+
+    if (leftOver.isEmpty())
+      return;
+
+    Collections.sort(leftOver);
+    final int listed = Math.min(leftOver.size(), 10);
+    final StringBuilder buffer = new StringBuilder();
+    for (int i = 0; i < listed; i++) {
+      if (i > 0)
+        buffer.append(", ");
+      buffer.append(leftOver.get(i));
+    }
+    if (leftOver.size() > listed)
+      buffer.append(" and ").append(leftOver.size() - listed).append(" more");
+    throw new DatabaseOperationException("Database '" + databasePath + "' was closed but its files could not be deleted: " + buffer);
   }
 
   /**
@@ -731,17 +779,47 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return async;
   }
 
+  /**
+   * The asynchronous executor of this database, created on the first call. A database that is closing (or closed) and has none
+   * yet is refused instead, with the exception the other entry points of a closed database throw: the executor starts a whole
+   * pool of worker threads, and one created after the close decided there was nothing to stop is stopped by nobody but the safety
+   * net inside the write-locked teardown, whose join waits for workers that need the very lock the closer holds (issue #14191).
+   * An executor that already exists is returned whatever the state, so the tasks a close is draining can still schedule
+   * their follow-ups.
+   *
+   * @see #getAsyncUnlessClosing()
+   */
   public DatabaseAsyncExecutor async() {
-    if (async == null) {
+    final DatabaseAsyncExecutorImpl executor = getAsyncUnlessClosing();
+    if (executor == null)
+      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+    return executor;
+  }
+
+  /**
+   * Like {@link #async()}, but answering {@code null} instead of throwing when the executor does not exist and this database is
+   * closing or closed: for the callers that schedule BACKGROUND work and can simply skip it. The index compaction hooks are the
+   * ones, and they have to skip rather than throw: they run after the WAL point of no return of the commit, where an exception
+   * fences the database (#6505), and a compaction scheduled while the database closes is moot, as the close flushes the indexes.
+   * <p>
+   * The flag is read under {@link #asyncLock}, the lock the executor is created under, and the close takes that lock once after
+   * it set the flag ({@link #closeInternal}): a creation that saw the flag clear has published its executor by the time the
+   * close looks for one, and a creation that comes later sees the flag set. There is no moment where the close finds none and
+   * the executor appears anyway.
+   */
+  public DatabaseAsyncExecutorImpl getAsyncUnlessClosing() {
+    DatabaseAsyncExecutorImpl executor = async;
+    if (executor == null) {
       asyncLock.lock();
       try {
-        if (async == null)
-          async = new DatabaseAsyncExecutorImpl(wrappedDatabaseInstance, getConfiguration());
+        executor = async;
+        if (executor == null && !closing.get())
+          async = executor = new DatabaseAsyncExecutorImpl(wrappedDatabaseInstance, getConfiguration());
       } finally {
         asyncLock.unlock();
       }
     }
-    return async;
+    return executor;
   }
 
   /**
@@ -829,19 +907,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return executeInReadLock(() -> {
       checkDatabaseIsOpen();
       try {
-        final Path dir = Path.of(databasePath);
-        if (!Files.exists(dir))
-          return 0L;
-        try (Stream<Path> stream = Files.walk(dir)) {
-          return stream.filter(Files::isRegularFile).mapToLong(p -> {
-            try {
-              return Files.size(p);
-            } catch (IOException e) {
-              throw new UncheckedIOException(e);
-            }
-          }).sum();
-        }
-      } catch (Exception e) {
+        return FileUtils.getDirectorySize(Path.of(databasePath));
+      } catch (final IOException e) {
         throw new DatabaseOperationException("Error calculating database size", e);
       }
     });
@@ -2083,7 +2150,11 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     final boolean structural = isEdgeListWriteOnly(record);
     // read before addUpdatedRecord() below, which clears the flag it is told by
     final boolean headOnly = isEdgeListHeadOnlyWrite(record);
-    if (!writeNow && isTransactionActive()) {
+    final boolean deferred = !writeNow && isTransactionActive();
+    // An update that writes now hands the record the new content before the AFTER UPDATE listeners run: what it replaces is read here
+    final boolean announceContent = announcesContentToAfterUpdateTriggers(record, fireEvents && !deferred && !discardRecordAfter);
+    final Binary contentBeforeWrite = announceContent ? ((BaseRecord) record).getBuffer() : null;
+    if (deferred) {
       // MARK THE RECORD FOR UPDATE IN TX AND DEFER THE SERIALIZATION AT COMMIT TIME. THIS SPEEDS UP CASES WHEN THE
       // SAME RECORDS ARE UPDATE MULTIPLE TIME INSIDE
       // THE SAME TX. THE MOST CLASSIC EXAMPLE IS INSERTING EDGES: THE RECORD CHUNK IS UPDATED EVERYTIME A NEW EDGE
@@ -2174,16 +2245,39 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (fireEvents) {
       final int edgeAppend = suspendEdgeAppendForListeners(events.hasAfterUpdateListeners()
           || record instanceof Document listened && ((LocalDocumentType) listened.getType()).hasAfterUpdateListeners());
+      // A listener can update other records, which announce their own content in turn: this one is put back when the dispatch is done
+      final DatabaseContext.DatabaseContextTL context = announceContent ? getContext() : null;
+      final DatabaseContext.ContentBeforeUpdate outer =
+          context != null ? context.setContentBeforeUpdate(new DatabaseContext.ContentBeforeUpdate(record, contentBeforeWrite)) : null;
       try {
         events.onAfterUpdate(record);
         if (record instanceof Document document)
           ((LocalDocumentType) document.getType()).fireAfterUpdate(record);
       } finally {
+        if (context != null)
+          context.setContentBeforeUpdate(outer);
         resumeEdgeAppendAfterListeners(edgeAppend);
       }
     }
 
     return true;
+  }
+
+  /**
+   * Whether an update that is written at once has to keep the content it replaces, for the AFTER UPDATE triggers to be given as
+   * {@code oldRecord} (issue #14378). The write hands the record its new content as its buffer before those triggers run, so the
+   * content is read before it, and announced even when there is none: a trigger must not take the new content for the old one.
+   * The record's {@link BaseRecord#getBuffer() buffer} is read, not the stored image: {@code oldRecord} is the record as it was read,
+   * the way {@code record} is, which differs from the stored image only for content an after-read listener rewrote.
+   * <p>
+   * The deferred write of a transaction leaves the buffer as it was read until the commit, and a write that discards the record
+   * leaves it alone too: both pass {@code false} and nothing is kept.
+   *
+   * @param writtenNow whether the update writes now, keeps the record and fires events
+   */
+  private static boolean announcesContentToAfterUpdateTriggers(final Record record, final boolean writtenNow) {
+    return writtenNow && record instanceof BaseRecord && record instanceof Document document
+        && ((LocalDocumentType) document.getType()).hasAfterUpdateTriggerListeners();
   }
 
   /**
@@ -2899,7 +2993,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
           // The caller may be no retry loop of ours, but its own code or a client: a block that committed part of its work
           // does not reach it as a retryable conflict either (#13251)
           if (TransactionContext.isPartiallyCommitted(txAtStart, commitCountAtStart))
-            throw TransactionContext.notReplayable(e, "Transaction block");
+            throw TransactionContext.notReplayable(e, "Transaction block", txAtStart, commitCountAtStart);
           throw e;
         }
 
@@ -2911,7 +3005,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
         // Decided before the error callback runs, so the callback is told the failure the caller is (#13251)
         final boolean partiallyCommitted = TransactionContext.isPartiallyCommitted(txAtStart, commitCountAtStart);
-        final ArcadeDBException failure = partiallyCommitted ? TransactionContext.notReplayable(e, "Transaction block") : e;
+        final ArcadeDBException failure = partiallyCommitted ? TransactionContext.notReplayable(e, "Transaction block", txAtStart, commitCountAtStart) : e;
 
         if (error != null)
           error.call(failure);
@@ -2959,9 +3053,8 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       }
     }
 
-    if (error != null)
-      error.call(lastException);
-
+    // the error callback was told about each failed attempt in the retry arm above, the last one included: telling it again here
+    // reported the last failure twice
     throw lastException;
   }
 
@@ -4565,6 +4658,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   static volatile Runnable TEST_CLOSE_HOOK = null;
 
   /**
+   * Test-only hook (issue #14191): when set, invoked on the closing thread once the close has decided what to do about the async
+   * executor and flushed the indexes, right before the write-locked teardown starts. The window where a commit that crosses a
+   * compaction threshold used to create the executor after the close had decided there was none to stop.
+   */
+  static volatile Runnable TEST_BEFORE_WRITE_LOCKED_TEARDOWN_HOOK = null;
+
+  /**
    * Test-only hook (issue #8316): when set, invoked inside the write-locked teardown right after the instance is
    * marked closed, so a test can make a close fail at the point where it already reports itself closed.
    */
@@ -4601,6 +4701,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       }
       return false;
     }
+
+    // #14191: from now on async() creates no executor (it reads the flag set above under asyncLock), and one that read the flag
+    // before it was set may still be creating its executor, which the steps below must find. Taking the lock waits for it: the
+    // executor is published before the creator releases it, so every read of the field after this point sees the final answer.
+    // Held only for the creation of an executor, never across a wait for its workers (see asyncLock)
+    asyncLock.lock();
+    asyncLock.unlock();
 
     final Runnable testHook = TEST_CLOSE_HOOK;
     if (testHook != null)
@@ -4738,6 +4845,10 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       // in GraphTraversalProviderRegistry without being in GraphAnalyticalViewRegistry)
       GraphTraversalProviderRegistry.clearAll(this);
     }
+
+    final Runnable beforeTeardownHook = TEST_BEFORE_WRITE_LOCKED_TEARDOWN_HOOK;
+    if (beforeTeardownHook != null)
+      beforeTeardownHook.run();
 
     boolean tornDown = false;
     try {
@@ -5265,7 +5376,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       // ISSUE #4511: RELEASE THE FILE LOCK AND CLOSE THE I/O RESOURCES ACQUIRED BEFORE THE FAILURE, OTHERWISE THE
       // DATABASE STAYS PERMANENTLY UNOPENABLE WITHIN THIS JVM (AND THE LOCK FILE CANNOT BE REMOVED ON WINDOWS).
-      releaseResourcesOnOpenFailure(null);
+      try {
+        releaseResourcesOnOpenFailure(null);
+      } catch (final Error cleanupError) {
+        // THE ERROR PROPAGATES, BUT NOT AT THE COST OF THE REASON THE OPEN FAILED
+        cleanupError.addSuppressed(e);
+        throw cleanupError;
+      }
 
       if (e instanceof DatabaseOperationException exception)
         throw exception;
@@ -5300,9 +5417,36 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    * @param primaryError the Error that failed the open, or null when an Exception did. With one, a step's failure of
    *                     any kind is attached to it as suppressed and the next step still runs: a second Error thrown
    *                     from here (an OutOfMemoryError is likely to strike again right away) would otherwise replace
-   *                     the original and skip the steps after it, leaving database.lck locked.
+   *                     the original and skip the steps after it, leaving database.lck locked. Without one, the first
+   *                     Error a step raises is thrown once every step has run, with the later failures suppressed in it.
    */
   private void releaseResourcesOnOpenFailure(final Error primaryError) {
+    Error pending = primaryError;
+
+    // THE TRANSACTION CONTEXT openInternal() REGISTERED FOR THIS THREAD, FIRST, WHILE THE MANAGERS IT MAY HOLD LOCKS IN ARE STILL
+    // THERE: IT BELONGS TO AN INSTANCE THAT NEVER OPENED. LEFT BEHIND, IT PINNED THAT INSTANCE FOR AS LONG AS THE THREAD LIVES AND
+    // FAILED THE THREAD'S FIRST USE OF A DATABASE OF THE SAME PATH OPENED LATER, BY ANY THREAD ("Invalid transactional context
+    // (different db)"). NO LIVE INSTANCE OF THE PATH CAN OWN A CONTEXT OF THIS THREAD: THE FACTORY BUILDS THIS INSTANCE UNDER THE
+    // PATH'S MONITOR AND ONLY WHEN NO ACTIVE INSTANCE OF THE PATH IS REGISTERED, AND A CLOSED INSTANCE TOOK ITS CONTEXTS WITH IT
+    // (removeAllContexts). EACH TRANSACTION IS ROLLED BACK ON ITS OWN: ONE THAT FAILS MUST NOT KEEP THE OUTER ONES' LOCKS HELD
+    try {
+      final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.removeContext(databasePath);
+      if (context != null)
+        for (int i = context.transactions.size() - 1; i > -1; --i) {
+          try {
+            final TransactionContext tx = context.transactions.get(i);
+            if (tx.isActive())
+              tx.rollback();
+          } catch (final Throwable e) {
+            pending = onOpenFailureReleaseError(pending, e, "Error on rolling back a transaction after a failed open of database '%s'",
+                name);
+          }
+        }
+    } catch (final Throwable e) {
+      pending = onOpenFailureReleaseError(pending, e, "Error on clearing the transaction context after a failed open of database '%s'",
+          name);
+    }
+
     try {
       if (columnarIndexManager != null) {
         // a failed open is no clean close: nothing is flushed, the projections opened by the schema load only release their files
@@ -5310,7 +5454,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         columnarIndexManager.close();
       }
     } catch (final Throwable e) {
-      onOpenFailureReleaseError(primaryError, e, "Error on closing the columnar indexes after a failed open of database '%s'", name);
+      pending = onOpenFailureReleaseError(pending, e, "Error on closing the columnar indexes after a failed open of database '%s'", name);
     }
 
     try {
@@ -5329,14 +5473,14 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         }
       }
     } catch (final Throwable e) {
-      onOpenFailureReleaseError(primaryError, e, "Error on releasing lock file '%s' after a failed open", lockFile);
+      pending = onOpenFailureReleaseError(pending, e, "Error on releasing lock file '%s' after a failed open", lockFile);
     }
 
     try {
       if (fileManager != null)
         fileManager.close();
     } catch (final Throwable e) {
-      onOpenFailureReleaseError(primaryError, e, "Error on closing file manager after a failed open of database '%s'", name);
+      pending = onOpenFailureReleaseError(pending, e, "Error on closing file manager after a failed open of database '%s'", name);
     }
 
     try {
@@ -5348,23 +5492,32 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // data files. This instance may not even own a WAL pool; it never owns the right to delete one.
         transactionManager.close(false, true);
     } catch (final Throwable e) {
-      onOpenFailureReleaseError(primaryError, e, "Error on closing transaction manager after a failed open of database '%s'",
+      pending = onOpenFailureReleaseError(pending, e, "Error on closing transaction manager after a failed open of database '%s'",
           name);
     }
+
+    if (pending != primaryError)
+      // AN ERROR OF THE EXCEPTION PATH: IT STILL PROPAGATES, BUT ONLY NOW THAT EVERY STEP RAN (ISSUE #4511: database.lck RELEASED)
+      throw pending;
   }
 
   /**
-   * One step of {@link #releaseResourcesOnOpenFailure(Error)} failed. Without a primary Error the behaviour is the one
-   * the Exception path always had: an Exception is logged and the next step runs, an Error propagates.
+   * One step of {@link #releaseResourcesOnOpenFailure(Error)} failed. With an Error already pending (the one that failed the
+   * open, or the first one a step raised) the failure is attached to it as suppressed. Otherwise an Exception is logged and an
+   * Error becomes the pending one, thrown once the last step has run.
+   *
+   * @return the Error pending after this failure, or null when there is none
    */
-  private void onOpenFailureReleaseError(final Error primaryError, final Throwable failure, final String message,
+  private Error onOpenFailureReleaseError(final Error pending, final Throwable failure, final String message,
       final Object argument) {
-    if (primaryError != null)
-      primaryError.addSuppressed(failure);
-    else if (failure instanceof Error error)
-      throw error;
-    else
-      LogManager.instance().log(this, Level.WARNING, message, failure, argument);
+    if (pending != null) {
+      pending.addSuppressed(failure);
+      return pending;
+    }
+    if (failure instanceof Error error)
+      return error;
+    LogManager.instance().log(this, Level.WARNING, message, failure, argument);
+    return null;
   }
 
   /**

@@ -32,7 +32,6 @@ import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.time.DateTimeException;
 import java.time.LocalDate;
-import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.Map;
@@ -42,6 +41,18 @@ import java.util.Map;
  */
 @SuppressWarnings("unchecked")
 public class DateConstructorFunction implements StatelessFunction {
+  private final boolean realtime;
+
+  /** The statement clock: {@code date()}, {@code date.statement()} and {@code date.transaction()}. */
+  public DateConstructorFunction() {
+    this(false);
+  }
+
+  /** @param realtime true for {@code date.realtime()}, which reads the wall clock at each evaluation (issue #13853) */
+  public DateConstructorFunction(final boolean realtime) {
+    this.realtime = realtime;
+  }
+
   @Override
   public String getName() {
     return "date";
@@ -63,7 +74,7 @@ public class DateConstructorFunction implements StatelessFunction {
     // No argument means "now". checkArity() lets a null array through for a zero-minimum function, so treat it as empty
     // rather than dereferencing it (issue #5602).
     if (args == null || args.length == 0)
-      return CypherFunctionHelper.getStatementTime(context).get("date");
+      return realtime ? CypherFunctionHelper.getRealtimeValue("date") : CypherFunctionHelper.getStatementTime(context).get("date");
     if (args[0] == null)
       return null;
     if (args[0] instanceof String) {
@@ -72,7 +83,7 @@ public class DateConstructorFunction implements StatelessFunction {
         return CypherDate.parse(str);
       } catch (final Exception e) {
         try {
-          return new CypherDate(CypherFunctionHelper.getStatementTime(context, ZoneId.of(str)).toLocalDate());
+          return new CypherDate(CypherFunctionHelper.getClockTime(context, ZoneId.of(str), realtime).toLocalDate());
         } catch (final Exception e2) {
           // Neither a valid date nor a valid timezone: determined entirely by the supplied string, so it is a
           // client error (HTTP 400) rather than a CommandExecutionException (HTTP 500). See issue #5794.
@@ -86,7 +97,7 @@ public class DateConstructorFunction implements StatelessFunction {
       // with no year, which defaulted to January 1 of the current year
       try {
         if (map.size() == 1 && map.containsKey("timezone") && map.get("timezone") != null) {
-          final ZonedDateTime now = CypherFunctionHelper.getStatementTime(context, TemporalUtil.parseZone(map.get("timezone").toString()));
+          final ZonedDateTime now = CypherFunctionHelper.getClockTime(context, TemporalUtil.parseZone(map.get("timezone").toString()), realtime);
           return new CypherDate(now.toLocalDate());
         }
         return CypherDate.fromMap(map);
@@ -95,19 +106,17 @@ public class DateConstructorFunction implements StatelessFunction {
         throw new CommandSemanticException("date() " + e.getMessage());
       }
     }
-    if (args[0] instanceof CypherDate)
-      return args[0];
-    if (args[0] instanceof CypherLocalDateTime)
-      return new CypherDate(((CypherLocalDateTime) args[0]).getValue().toLocalDate());
-    if (args[0] instanceof CypherDateTime)
-      return new CypherDate(((CypherDateTime) args[0]).getValue().toLocalDate());
-    if (args[0] instanceof LocalDate)
-      return new CypherDate((LocalDate) args[0]);
-    if (args[0] instanceof LocalDateTime)
-      return new CypherDate(((LocalDateTime) args[0]).toLocalDate());
-    if (args[0] instanceof CypherTemporalValue) {
+    // A native temporal (a parameter a driver sent, a value read off a map or a list) is the Cypher temporal its literal is (issue #13569)
+    final Object temporal = TemporalUtil.fromCoreJavaType(args[0]);
+    if (temporal instanceof CypherDate)
+      return temporal;
+    if (temporal instanceof CypherLocalDateTime)
+      return new CypherDate(((CypherLocalDateTime) temporal).getValue().toLocalDate());
+    if (temporal instanceof CypherDateTime)
+      return new CypherDate(((CypherDateTime) temporal).getValue().toLocalDate());
+    if (temporal instanceof CypherTemporalValue) {
       // Generic temporal -> extract date part
-      final CypherTemporalValue tv = (CypherTemporalValue) args[0];
+      final CypherTemporalValue tv = (CypherTemporalValue) temporal;
       final Object year = tv.getTemporalProperty("year");
       if (year != null)
         return new CypherDate(LocalDate.of(((Number) year).intValue(),

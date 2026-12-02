@@ -38,11 +38,14 @@ import com.arcadedb.query.opencypher.executor.DeletedReferences;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.opencypher.executor.RowAliases;
+import com.arcadedb.query.opencypher.executor.SelectionPredicates;
+import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.IteratorResultSet;
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -111,9 +114,14 @@ public class ForeachStep extends AbstractExecutionStep {
    * <p>
    * openCypher makes an updating clause eager with respect to a following read for exactly this
    * reason, so the fix is to finish all the writes first: every downstream row then sees the same,
-   * complete post-FOREACH graph. The flag is set by the planner only when a later clause actually
-   * reads the graph, so the streaming {@code MATCH ... FOREACH ... RETURN} bulk-update shape keeps
-   * its bounded memory profile.
+   * complete post-FOREACH graph.
+   * <p>
+   * A later projection is such a reader too: when several rows bind the same node and the body writes
+   * it for only some of them, the rows hold their own copy of the record, and a {@code RETURN n.x} of a
+   * row whose iteration did not write read the value from before the statement (issue #13141). The
+   * rows are therefore held, and lined up with the copies the transaction wrote, whenever a clause
+   * follows the FOREACH, as SET, REMOVE and MERGE do since #12656. A FOREACH that ends the statement has
+   * no reader after it and keeps streaming ({@link #streamRows()}).
    * <p>
    * What eagerness costs is memory: the input rows are held until the last write is applied. A bulk
    * query whose input does not fit in memory can trade the guarantee back for streaming by setting
@@ -121,6 +129,10 @@ public class ForeachStep extends AbstractExecutionStep {
    * be a fix - a smaller chunk only moves the boundary the reader sees the writes at.
    */
   private final boolean eagerExecution;
+  // The predicates in force where the body starts (issue #12593)
+  private final SelectionPredicates bodySelection;
+  // SET WHEN THIS STEP ENDS THE STATEMENT: NOTHING READS ITS ROWS, SO IT DOES NOT HOLD THEM UNTIL EVERY ROW HAS WRITTEN
+  private boolean streamsRows = false;
 
   // THE ROWS MATERIALIZED, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585, #8591). ON
   // THE STEP: THE CLOSE() OF A QUERY REACHES THE STEPS, NOT THEIR RESULT SETS
@@ -130,18 +142,25 @@ public class ForeachStep extends AbstractExecutionStep {
 
   public ForeachStep(final ForeachClause foreachClause, final CommandContext context,
                      final CypherFunctionFactory functionFactory) {
-    this(foreachClause, context, functionFactory, false, false);
+    this(foreachClause, context, functionFactory, false, false, SelectionPredicates.NONE);
   }
 
+  /**
+   * @param enclosing the predicates in force at the FOREACH, which selected the records its body writes: the body's SET, REMOVE
+   *                  and MERGE evaluate them again on a target reloaded with changed content, as the same write outside a FOREACH
+   *                  does (issue #12593)
+   */
   public ForeachStep(final ForeachClause foreachClause, final CommandContext context,
                      final CypherFunctionFactory functionFactory, final boolean eagerMaterialize,
-                     final boolean eagerExecution) {
+                     final boolean eagerExecution, final SelectionPredicates enclosing) {
     super(context);
     this.foreachClause = foreachClause;
     this.functionFactory = functionFactory;
     this.evaluator = new ExpressionEvaluator(functionFactory);
     this.eagerMaterialize = eagerMaterialize;
     this.eagerExecution = eagerExecution;
+    // The body binds the loop variable over any outer variable of that name, so a predicate reading the outer one is out of scope
+    this.bodySelection = enclosing.inBody(null, foreachClause.getVariable());
   }
 
   @Override
@@ -233,28 +252,49 @@ public class ForeachStep extends AbstractExecutionStep {
           }
         }
 
-        while ((eagerExecution || buffer.size() < n) && hasMoreInput()) {
-          final Result inputRow = nextInput();
-          final long begin = context.isProfiling() ? System.nanoTime() : 0;
-          try {
-            if (context.isProfiling())
-              rowCount++;
+        // The body runs for every row before the first one is handed out (see eagerExecution). The drain is one region the
+        // statement-level deadline check cannot reach, and a row whose list is empty never reaches the per-element check
+        final boolean drains = eagerExecution && !streamsRows;
+        final WorkGuard guard = drains ? WorkGuard.forCommandDeadline(context) : null;
+        try {
+          while ((drains || buffer.size() < n) && hasMoreInput()) {
+            if (guard != null)
+              guard.check();
+            final Result inputRow = nextInput();
+            final long begin = context.isProfiling() ? System.nanoTime() : 0;
+            try {
+              if (context.isProfiling())
+                rowCount++;
 
-            executeForeach(inputRow, context);
-            // Pass through the input row unchanged
-            buffer.add(inputRow);
-            if (eagerExecution) {
-              // HELD UNTIL THE LAST WRITE IS APPLIED, NOT JUST FOR A BATCH (a materialized input shares the rows, so they
-              // are counted twice while both hold them: conservatively)
-              if (eagerHeapLimit == null)
-                eagerHeapLimit = OperationHeapLimit.of(context, "FOREACH eager execution");
-              eagerHeapLimit.add(buffer.size(), inputRow);
+              executeForeach(inputRow, context);
+              // Pass through the input row unchanged
+              buffer.add(inputRow);
+              if (drains) {
+                // HELD UNTIL THE LAST WRITE IS APPLIED, NOT JUST FOR A BATCH (a materialized input shares the rows, so they
+                // are counted twice while both hold them: conservatively)
+                if (eagerHeapLimit == null)
+                  eagerHeapLimit = OperationHeapLimit.of(context, "FOREACH eager execution");
+                eagerHeapLimit.add(buffer.size(), inputRow);
+              }
+            } finally {
+              if (context.isProfiling())
+                cost += System.nanoTime() - begin;
             }
-          } finally {
-            if (context.isProfiling())
-              cost += System.nanoTime() - begin;
           }
+        } catch (final RuntimeException | Error e) {
+          // A FAILED DRAIN HANDS OUT NOTHING: ITS ROWS AND THEIR CHARGE GO NOW, NOT WHEN THE QUERY IS CLOSED
+          if (drains) {
+            buffer.clear();
+            if (eagerHeapLimit != null)
+              eagerHeapLimit.release();
+          }
+          throw e;
         }
+
+        // A row holding its own copy of a record the body of a later row wrote is lined up with the copy the transaction
+        // wrote, so every row reads the writes of every row (issue #13141)
+        if (drains)
+          WrittenCopy.resolveRows(context, buffer);
 
         if (!hasMoreInput()) {
           finished = true;
@@ -295,6 +335,10 @@ public class ForeachStep extends AbstractExecutionStep {
       iterable = (Collection<?>) listValue;
     else if (listValue instanceof Iterable)
       iterable = (Iterable<?>) listValue;
+    else if (MultiValue.isSequenceArray(listValue))
+      // Any array but a byte[] is a sequence, the same decision UNWIND takes: the stored value of an ARRAY_OF_* property or an
+      // array passed as a parameter runs the body once per element, not once with the whole array bound to the variable
+      iterable = MultiValue.getMultiValueIterable(listValue);
     else
       iterable = List.of(listValue);
 
@@ -528,13 +572,14 @@ public class ForeachStep extends AbstractExecutionStep {
    * FOREACH). Returns {@code null} for unsupported clause types.
    */
   private AbstractExecutionStep createStepForClause(final ClauseEntry clauseEntry, final CommandContext context) {
+    final List<ClauseEntry> bodyClauses = foreachClause.getInnerClauses();
     switch (clauseEntry.getType()) {
       case CREATE:
         final CreateClause createClause = clauseEntry.getTypedClause();
         return new CreateStep(createClause, context, functionFactory);
       case SET:
         final SetClause setClause = clauseEntry.getTypedClause();
-        return new SetStep(setClause, context, functionFactory);
+        return new SetStep(setClause, context, functionFactory, bodySelection.nestedBefore(bodyClauses, setClause));
       case DELETE:
         // Non-eager DeleteStep is safe here: "tail" (the chain's source, above) feeds exactly one row
         // per FOREACH iteration - a literal iterationRow, never a MATCH's row stream - so there is no
@@ -544,19 +589,25 @@ public class ForeachStep extends AbstractExecutionStep {
         return new DeleteStep(deleteClause, context);
       case MERGE:
         final MergeClause mergeClause = clauseEntry.getTypedClause();
-        return new MergeStep(mergeClause, context, functionFactory);
+        return new MergeStep(mergeClause, context, functionFactory, bodySelection.nestedThrough(bodyClauses, mergeClause));
       case REMOVE:
         final RemoveClause removeClause = clauseEntry.getTypedClause();
-        return new RemoveStep(removeClause, context, functionFactory);
+        return new RemoveStep(removeClause, context, functionFactory, bodySelection.nestedBefore(bodyClauses, removeClause));
       case FOREACH:
         // eagerExecution is deliberately left off for a nested FOREACH rather than forgotten: the
         // chain built here is drained to exhaustion by executeInnerClauses() once per outer iteration,
         // so the nRecords cap never splits a nested body across two pulls in the first place.
         final ForeachClause nestedForeach = clauseEntry.getTypedClause();
-        return new ForeachStep(nestedForeach, context, functionFactory);
+        return new ForeachStep(nestedForeach, context, functionFactory, false, false,
+            bodySelection.nestedBefore(bodyClauses, nestedForeach));
       default:
         return null;
     }
+  }
+
+  /** Called when this step ends the statement: nothing reads its rows, so it does not hold them until every row has written. */
+  public void streamRows() {
+    streamsRows = true;
   }
 
   private void releaseHeap() {

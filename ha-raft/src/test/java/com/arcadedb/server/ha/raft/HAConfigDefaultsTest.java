@@ -87,4 +87,16 @@ class HAConfigDefaultsTest {
     assertThat(GlobalConfiguration.HA_RAFT_STORAGE_MIN_FREE_SPACE_PERC.getDefValue()).isEqualTo(20);
     assertThat(GlobalConfiguration.HA_RAFT_STORAGE_MIN_FREE_SPACE_PERC.getType()).isEqualTo(Integer.class);
   }
+
+  /**
+   * Issue #12240: a graceful stop of the leader hands its leadership off by default, within a budget that leaves room,
+   * with the rest of the shutdown, in the 30 s Kubernetes gives a pod to stop (terminationGracePeriodSeconds).
+   */
+  @Test
+  void leaderHandOffOnShutdownDefaults() {
+    assertThat(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN.getDefValue()).isEqualTo(true);
+    assertThat(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN.getType()).isEqualTo(Boolean.class);
+    assertThat(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS.getDefValue()).isEqualTo(10_000L);
+    assertThat(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS.getType()).isEqualTo(Long.class);
+  }
 }

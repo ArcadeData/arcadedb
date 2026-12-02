@@ -21,6 +21,7 @@ package com.arcadedb.integration.restore.format;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.integration.restore.RestoreException;
 import com.arcadedb.integration.restore.RestoreSettings;
@@ -42,8 +43,11 @@ import javax.crypto.spec.SecretKeySpec;
 
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.spec.KeySpec;
 import java.util.Arrays;
 import java.util.logging.Level;
@@ -142,6 +146,9 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       throw new RestoreException(
           "The database directory '%s' already exist and '-o' setting is false".formatted(settings.databaseDirectory));
 
+    if (settings.overwriteDestination && databaseDirectory.exists())
+      checkOverwriteReplacesADatabase(databaseDirectory);
+
     final File parentDirectory = databaseDirectory.getParentFile();
     if (parentDirectory == null)
       // A FILESYSTEM ROOT HAS NO SIBLING TO STAGE IN, AND IS NOT A DATABASE DIRECTORY ANYWAY
@@ -174,6 +181,46 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
       FileUtils.deleteRecursively(stagingDirectory);
       throw t;
     }
+  }
+
+  /**
+   * Refuses a {@code -o} restore onto something that is not a database (issue #14279). {@code -o} replaces the destination, and
+   * {@code moveIntoPlace()} deletes what it replaced: whatever was at a wrong {@code -d} - a directory of unrelated files, or a
+   * regular file - was renamed aside and deleted after a successful restore. An empty directory is still replaced, as there
+   * is nothing in it to lose.
+   * <p>
+   * A database is recognised by the files {@code DatabaseFactory.exists()} looks for, {@code schema.prev.json} included (it is
+   * what the schema loads from when the primary is missing), or by its {@code configuration.json}. Like the check before it,
+   * this is an early answer against an operator's mistake, not a lock: it runs before anything is staged, so a refused restore
+   * leaves nothing behind.
+   */
+  private void checkOverwriteReplacesADatabase(final File databaseDirectory) {
+    if (!databaseDirectory.isDirectory())
+      throw new RestoreException(
+          "The path '%s' is not a directory: it will not be replaced by the restore, even with '-o'".formatted(
+              settings.databaseDirectory));
+
+    // isFile(), NOT exists(): A SUBDIRECTORY THAT HAPPENS TO CARRY ONE OF THESE NAMES DOES NOT MAKE ITS PARENT A DATABASE
+    if (new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).isFile()
+        || new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME).isFile()
+        || new File(databaseDirectory, LocalDatabase.CONFIGURATION_FILE_NAME).isFile())
+      return;
+
+    // ONLY WHETHER THERE IS A FIRST ENTRY MATTERS: NO NEED TO LIST A DIRECTORY THAT MAY HOLD MILLIONS OF FILES
+    final boolean empty;
+    try (final DirectoryStream<Path> entries = Files.newDirectoryStream(databaseDirectory.toPath())) {
+      empty = !entries.iterator().hasNext();
+    } catch (final IOException | DirectoryIteratorException e) {
+      // A DIRECTORY THAT CANNOT BE READ CANNOT BE SHOWN TO BE EMPTY
+      throw new RestoreException(
+          "The directory '%s' cannot be read: it will not be replaced by the restore, even with '-o'".formatted(
+              settings.databaseDirectory), e);
+    }
+
+    if (!empty)
+      throw new RestoreException(
+          "The directory '%s' is not empty and does not hold a database: it will not be replaced by the restore, even with '-o'".formatted(
+              settings.databaseDirectory));
   }
 
   /**

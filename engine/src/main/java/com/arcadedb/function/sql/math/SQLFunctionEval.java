@@ -20,6 +20,7 @@ package com.arcadedb.function.sql.math;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.function.sql.SQLLibraryFunctionWrites;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.parser.WhereClause;
@@ -56,13 +57,19 @@ public class SQLFunctionEval extends SQLFunctionMathAbstract {
     checkArity(params);
 
     if (predicate == null) {
+      final WhereClause parsed;
       try {
-        predicate = new SQLAntlrParser(context.getDatabase()).parseCondition(params[0].toString());
+        parsed = new SQLAntlrParser(context.getDatabase()).parseCondition(params[0].toString());
       } catch (final CommandSQLParsingException e) {
         throw e;
       } catch (final Exception e) {
         throw new CommandSQLParsingException("Error on parsing expression for the eval()", e);
       }
+      // The text is parsed here, after the statement around it was classified, so what it holds was never part of that
+      // classification: a condition only reads, whatever statements it nests and whatever library functions it calls
+      if (SQLLibraryFunctionWrites.mayWrite(context.getDatabase(), parsed))
+        throw new CommandSQLParsingException("eval() expression cannot contain a statement that writes");
+      predicate = parsed;
     }
     return predicate.matchesFilters(record, context);
   }
