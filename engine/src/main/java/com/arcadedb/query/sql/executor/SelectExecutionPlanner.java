@@ -5904,13 +5904,7 @@ public class SelectExecutionPlanner {
    * considered: both fall back to the null sub-plan, which is always correct.
    */
   private static boolean cannotHoldNull(final DocumentType type, final String propertyName, final QueryPlanningInfo info) {
-    // Polymorphic: a subtype inherits the MANDATORY NOTNULL property of its supertype, whose index then holds every one of
-    // its records too. Looking only at the subtype's own properties sent ORDER BY k ASC on the subtype to a scan of it for
-    // null keys that cannot exist (#11701)
-    final Property property = type.getPolymorphicPropertyIfExists(propertyName);
-    // NOTNULL alone only rejects an explicit null: a record that never sets the property is legal and is not in the index
-    // either (#8701). Only NOTNULL together with MANDATORY rules out both cases the index does not hold.
-    if (property != null && property.isNotNull() && property.isMandatory())
+    if (everyRecordHoldsAValue(type, propertyName))
       return true;
 
     if (info.flattenedWhereClause == null || info.flattenedWhereClause.isEmpty())
@@ -5926,6 +5920,30 @@ public class SelectExecutionPlanner {
       if (!excludes)
         return false;
     }
+    return true;
+  }
+
+  /**
+   * True when every record a polymorphic read of {@code type} returns holds a non-null value for {@code propertyName}, so an index on it
+   * holds every one of them: the type and every type below it resolve the name to a MANDATORY NOTNULL declaration. NOTNULL alone only
+   * rejects an explicit null: a record that never sets the property is legal and is not in the index either (#8701). The read goes
+   * down to the sub types, whose records are validated against the declaration THEY resolve: their own, or the one of the first super
+   * type in their lineage that declares the name, which is not the queried type's when the sub type declares the name itself or
+   * inherits it first from another super type (#14765). A sub type that inherits the queried type's declaration (#11701) passes.
+   */
+  public static boolean everyRecordHoldsAValue(final DocumentType type, final String propertyName) {
+    return everyRecordHoldsAValue(type, propertyName, new HashSet<>());
+  }
+
+  private static boolean everyRecordHoldsAValue(final DocumentType type, final String propertyName, final Set<DocumentType> visited) {
+    if (!visited.add(type))
+      return true;
+    final Property property = type.getPolymorphicPropertyIfExists(propertyName);
+    if (property == null || !property.isNotNull() || !property.isMandatory())
+      return false;
+    for (final DocumentType subType : type.getSubTypes())
+      if (!everyRecordHoldsAValue(subType, propertyName, visited))
+        return false;
     return true;
   }
 
