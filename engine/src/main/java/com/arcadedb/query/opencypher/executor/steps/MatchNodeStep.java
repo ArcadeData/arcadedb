@@ -464,8 +464,14 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
               final Identifiable identifiable = iterator.next();
 
-              // Load the record if it's not already loaded
-              final Document record = identifiable.asDocument();
+              // Load the record if it's not already loaded. An index cursor answers RIDs, and a vertex a concurrent commit
+              // deleted since it answered is skipped, as the chained branch above does (issue #14058)
+              final Document record;
+              try {
+                record = identifiable.asDocument();
+              } catch (final RecordNotFoundException e) {
+                continue;
+              }
               if (record instanceof Vertex) {
                 final Vertex vertex = (Vertex) record;
 
