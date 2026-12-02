@@ -26,6 +26,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -250,7 +251,8 @@ class SqlExistingRecordsDdlTest {
     @Test
     void createPropertyAcceptsConvertibleValues() {
       database.command("sql", "CREATE DOCUMENT TYPE T");
-      insert("T", "v = '12'");
+      // a DOUBLE that fits an INTEGER reads as the same number to a scan and to an index. A text '12' does not: it is refused (#14795)
+      insert("T", "v = 12.0");
       insert("T", "v = 7");
       insert("T", "id = 1");
       database.command("sql", "CREATE PROPERTY T.v INTEGER");
@@ -406,6 +408,84 @@ class SqlExistingRecordsDdlTest {
       assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY T.s STRING")).isInstanceOf(ValidationException.class)
           .hasMessageContaining("STRING");
       assertThat(hasProperty("T", "s")).isFalse();
+    }
+
+    /**
+     * Issue #14795, the mirror of #10204: a text that reads as the declared type stays a text, so an index on the property (keyed
+     * by the converted value) disagreed with a scan (comparing the text): {@code n > 9} answered [] by a scan and [2, 3] by the
+     * index. The declaration is refused until the values are converted.
+     */
+    @Test
+    void createNumericPropertyOverStoredTextsIsRefused() {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      insert("T", "id = 1, n = '5'");
+      insert("T", "id = 2, n = '50'");
+      insert("T", "id = 3, n = '100'");
+      insert("T", "id = 4, n = 7");
+
+      assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY T.n INTEGER")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("Cannot create property 'T.n'").hasMessageContaining("String").hasMessageContaining("convert('INTEGER')");
+      assertThat(hasProperty("T", "n")).isFalse();
+
+      // CONVERTED FIRST, THE DECLARATION IS ACCEPTED AND THE INDEX AGREES WITH A SCAN
+      database.transaction(() -> database.command("sql", "UPDATE T SET n = n.convert('INTEGER')").close());
+      database.command("sql", "CREATE PROPERTY T.n INTEGER");
+      final List<Integer> scanned = ids("SELECT id FROM T WHERE n > 9 ORDER BY n");
+      database.command("sql", "CREATE INDEX ON T (n) NOTUNIQUE");
+      assertThat(scanned).containsExactly(2, 3);
+      assertThat(ids("SELECT id FROM T WHERE n > 9 ORDER BY n")).containsExactly(2, 3);
+      assertThat(ids("SELECT id FROM T ORDER BY n")).containsExactly(1, 4, 2, 3);
+    }
+
+    @Test
+    void everyScalarTypeOverAReadableTextIsRefused() {
+      final String[][] cases = { { "LONG", "'5'" }, { "DOUBLE", "'5.0'" }, { "DECIMAL", "'5.5'" }, { "DATE", "'2024-01-02'" },
+          { "DATETIME", "'2024-01-02 10:00:00'" }, { "BOOLEAN", "'true'" }, { "BOOLEAN", "1" } };
+      for (int i = 0; i < cases.length; i++) {
+        final String typeName = "S" + i;
+        database.command("sql", "CREATE DOCUMENT TYPE " + typeName);
+        insert(typeName, "n = " + cases[i][1]);
+        final String declaration = "CREATE PROPERTY " + typeName + ".n " + cases[i][0];
+        assertThatThrownBy(() -> database.command("sql", declaration)).as(declaration).isInstanceOf(ValidationException.class)
+            .hasMessageContaining("is declared as " + cases[i][0]);
+        assertThat(hasProperty(typeName, "n")).isFalse();
+      }
+    }
+
+    /** A value a scan and an index read alike is still accepted: a narrower number, a number that fits, an epoch under DATETIME. */
+    @Test
+    void storedValuesOfACompatibleClassAreAccepted() {
+      final String[][] cases = { { "LONG", "5" }, { "DOUBLE", "5" }, { "DECIMAL", "5.5" }, { "INTEGER", "5.0" },
+          { "DATETIME", "1700000000000" }, { "DATE", "date('2024-01-02', 'yyyy-MM-dd')" }, { "BOOLEAN", "true" },
+          { "STRING", "'5'" } };
+      for (int i = 0; i < cases.length; i++) {
+        final String typeName = "A" + i;
+        database.command("sql", "CREATE DOCUMENT TYPE " + typeName);
+        insert(typeName, "n = " + cases[i][1]);
+        database.command("sql", "CREATE PROPERTY " + typeName + ".n " + cases[i][0]);
+        assertThat(hasProperty(typeName, "n")).as(cases[i][0] + " over " + cases[i][1]).isTrue();
+      }
+    }
+
+    /** The same rule holds where a type inherits the declaration from a new super type. */
+    @Test
+    void linkingASuperTypeOverStoredTextsIsRefused() {
+      database.command("sql", "CREATE DOCUMENT TYPE S");
+      database.command("sql", "CREATE PROPERTY S.n INTEGER");
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      insert("T", "n = '5'");
+      assertThatThrownBy(() -> database.command("sql", "ALTER TYPE T SUPERTYPE +S")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("INTEGER");
+      assertThat(database.getSchema().getType("T").getSuperTypes()).isEmpty();
+    }
+
+    private List<Integer> ids(final String sql) {
+      final List<Integer> result = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", sql)) {
+        while (rs.hasNext())
+          result.add(rs.next().<Integer>getProperty("id"));
+      }
+      return result;
     }
 
     @Test
