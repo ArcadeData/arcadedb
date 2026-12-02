@@ -36,7 +36,9 @@ import java.util.Locale;
  * <p>
  * {@code MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity) WHERE e.uuid = $u} used to anchor on a scan of every Entity and expand every
  * one of its edges to find the one the index holds; the step-by-step plan already answered the same lookup with anonymous endpoints
- * from the index, and this operator runs that same step, {@link MatchEdgeByIndexStep}, so both plans seek alike.
+ * from the index, and this operator runs that same step, {@link MatchEdgeByIndexStep}, so both plans seek alike. An undirected
+ * relationship, {@code (n:Entity)-[e:RELATES_TO]-(m:Entity)}, is sought the same way and bound in both orders of its endpoints
+ * (issue #13268).
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */

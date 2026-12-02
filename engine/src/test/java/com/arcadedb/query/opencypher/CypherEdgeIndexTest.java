@@ -862,6 +862,41 @@ class CypherEdgeIndexTest {
       assertThat(rows(seek)).containsExactlyInAnyOrderElementsOf(rows(scan)).hasSize(2);
     }
 
+    @Test
+    void theChainGoesOnFromBothEndpointsOfTheSeekAndNeverReusesItsRelationship() {
+      final String seek = "MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity)-[f:RELATES_TO]-(k) WHERE e.uuid IN ['e1', 'e3', 'e5'] "
+          + "RETURN e.uuid + ':' + n.name + m.name + ':' + f.uuid + k.name AS r";
+      final String scan = seek.replace("e.uuid IN", "e.uuid + '' IN");
+      assertThat(plan(seek)).contains("MATCH EDGE BY INDEX");
+      assertThat(plan(scan)).doesNotContain("MATCH EDGE BY INDEX");
+      assertThat(rows(seek)).isNotEmpty().containsExactlyInAnyOrderElementsOf(rows(scan));
+    }
+
+    @Test
+    void anUndirectedHopNoIndexAnswersKeepsItsPlan() {
+      // Plenty of edges and no index on them: a labelled hop whose WHERE requires a property of the relationship could start from
+      // a scan of the edge type when it is written directed (#11874). The undirected hop is not planned that way, and answers
+      // what the walk answers: every edge in both orders of its endpoints, a self-loop once
+      database.command("sql", "CREATE VERTEX TYPE Hub13268");
+      database.command("sql", "CREATE EDGE TYPE Plain13268");
+      database.transaction(() -> {
+        final List<MutableVertex> hubs = new ArrayList<>();
+        for (int i = 0; i < 60; i++)
+          hubs.add(database.newVertex("Hub13268").set("id", i).save());
+        for (int i = 0; i < 300; i++)
+          hubs.get(i % 60).newEdge("Plain13268", hubs.get((i * 7 + 1) % 60)).set("w", i % 10).save();
+        hubs.get(3).newEdge("Plain13268", hubs.get(3)).set("w", 3).save();
+      });
+
+      final String hop = "MATCH (a:Hub13268)-[e:Plain13268]-(b:Hub13268) ";
+      final String ret = "RETURN toString(a.id) + ':' + toString(b.id) + ':' + toString(id(e)) AS r";
+      final String required = hop + "WHERE e.w = 3 " + ret;
+      final String walk = hop + "WITH a, e, b WHERE e.w = 3 " + ret;
+      assertThat(plan(required)).doesNotContain("TYPE SCAN").doesNotContain("MATCH EDGE BY INDEX");
+      assertThat(rows(required)).hasSize(2 * 30 + 1).containsExactlyInAnyOrderElementsOf(rows(walk));
+      assertThat(rows(hop + "WHERE e.w >= 0 RETURN count(*) AS r")).containsExactly("601");
+    }
+
     private String plan(final String query) {
       return plan(query, Map.of());
     }
