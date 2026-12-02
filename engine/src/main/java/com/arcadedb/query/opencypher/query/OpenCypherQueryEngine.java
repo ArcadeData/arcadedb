@@ -96,6 +96,7 @@ import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.index.vector.LSMVectorIndex;
@@ -885,6 +886,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // so the discard below is a no-op then, not a second deletion of the records check() just removed.
       if (deferredChecks != null)
         deferredChecks.discard();
+      // A write is not planned again on a stale index as a read is, it may already have written: it is refused with the retryable
+      // conflict, and the retry of the auto-commit transaction runs the whole statement again (issues #11835, #14062)
+      if (e instanceof StaleIndexException stale)
+        throw stale.asWriteConflict();
       throw e;
     } finally {
       if (deferredChecks != null)
