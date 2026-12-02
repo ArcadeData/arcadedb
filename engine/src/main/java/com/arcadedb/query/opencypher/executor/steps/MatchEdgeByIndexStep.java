@@ -130,6 +130,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
    * that a PROFILE does not report a seek where the type was scanned (issue #13966).
    */
   private volatile boolean answeredByTypeScan;
+  /** Told when an execution reads a type in place of its seek, by the plan operator that reports it; null for none. */
+  private Runnable typeScanListener;
 
   // Read-only empty row used to evaluate the (row-independent) key value expressions - literals,
   // parameters and functions such as date('...'). Mirrors MatchNodeStep.EMPTY_RESULT.
@@ -226,6 +228,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             seen = null;
             scan = context.getDatabase().iterateType(seek.edgeType(), true);
             answeredByTypeScan = true;
+            if (typeScanListener != null)
+              typeScanListener.run();
             return true;
           }
           scan = null;
@@ -426,14 +430,40 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
    * <p>
    * Null when a list the statement computes ({@code t.k IN range(0, $max)}) makes more keys than the type holds edges: the scan of
    * the type, with the IN answered by the filter above in constant time per edge (a range from its bounds, a list of texts or of
-   * numbers and booleans from a hash built once, see {@link InExpression#isAnsweredInConstantTime}), costs less than building every key and looking each up, and the keys are then not built (issue #13966, as
-   * {@code NodeIndexSeek} does since #11890). A list the caller passed is already in memory, and seeks as it always did.
+   * numbers and booleans from a hash built once, see {@link InExpression#isAnsweredInConstantTime}), costs less than building every
+   * key and looking each up, and the keys are then not built (issue #13966, as {@code NodeIndexSeek} does since #11890). The filter
+   * answers every column for each edge, so a list of any column it would walk for every edge keeps the seek, and a list the caller
+   * passed alone is already in memory, and seeks as it always did.
    */
   private List<Object[]> resolveSeekKeys(final Object[] keyValues, final Type[] keyTypes, final String edgeType) {
-    final TypeCount typeCount = new TypeCount(edgeType);
+    // Every column is evaluated before any key is built: a list of a later column the filter walks keeps the seek
+    final Object[][] resolved = new Object[keyValues.length][];
+    boolean computedList = false;
+    boolean everyListConstant = true;
+    for (int i = 0; i < keyValues.length; i++) {
+      final Type keyType = keyTypes != null && i < keyTypes.length ? keyTypes[i] : null;
+      if (keyValues[i] instanceof InListValues inList) {
+        final List<Expression> elements = inList.getValues();
+        resolved[i] = new Object[elements.size()];
+        for (int e = 0; e < resolved[i].length; e++) {
+          final Expression element = elements.get(e);
+          final Object value = coerceForIndexKey(evaluator.evaluate(element, EMPTY_RESULT, context));
+          resolved[i][e] = value;
+          if (value instanceof Collection<?> || value != null && value.getClass().isArray()) {
+            computedList |= value instanceof Collection<?> && RowIndependentValues.isComputedList(element);
+            everyListConstant &= InExpression.isAnsweredInConstantTime(element, value, keyType);
+          }
+        }
+      } else
+        resolved[i] = new Object[] { coerceForIndexKey(evaluator.evaluate((Expression) keyValues[i], EMPTY_RESULT, context)) };
+    }
+    final TypeCount typeCount = computedList && everyListConstant ? new TypeCount(edgeType) : null;
+
     final List<List<Object>> columns = new ArrayList<>(keyValues.length);
     for (int i = 0; i < keyValues.length; i++) {
-      final List<Object> values = resolveColumnValues(keyValues[i], keyTypes, i, typeCount);
+      final List<Object> values = keyValues[i] instanceof InListValues ?
+          resolveColumnValues(resolved[i], keyTypes, i, typeCount) :
+          singleValue(RidTextKeys.keyFor(resolved[i][0], keyTypes, i));
       if (values == null)
         return null;
       if (values.isEmpty())
@@ -445,7 +475,7 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
 
     // The keys are the product of the columns: with a computed list among them, read the type rather than build more keys than it
     // holds edges
-    if (typeCount.computedList) {
+    if (typeCount != null) {
       long product = 1L;
       for (final List<Object> values : columns) {
         product *= values.size();
@@ -492,39 +522,39 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     return result;
   }
 
-  /** The values of one key column, or null when a computed list of it holds more items than the type edges, see {@link #resolveSeekKeys}. */
-  private List<Object> resolveColumnValues(final Object keyValue, final Type[] keyTypes, final int column, final TypeCount typeCount) {
+  /**
+   * The values of one key column, from what its elements resolved to, or null when a list of it holds more items than the type
+   * edges and {@code typeCount} is given, see {@link #resolveSeekKeys}.
+   *
+   * @param typeCount the edges of the type, null when the column is sought whatever its length
+   */
+  private List<Object> resolveColumnValues(final Object[] resolved, final Type[] keyTypes, final int column, final TypeCount typeCount) {
     final Set<Object> values = new LinkedHashSet<>();
-    if (keyValue instanceof InListValues inList) {
-      for (final Expression element : inList.getValues()) {
-        final Object resolved = coerceForIndexKey(evaluator.evaluate(element, EMPTY_RESULT, context));
-        // A single parameter may stand for the whole list (t.k IN $ids), so a multi-value element expands.
-        if (resolved instanceof Collection<?> collection) {
-          if (RowIndependentValues.isComputedList(element) && InExpression.isAnsweredInConstantTime(collection)) {
-            typeCount.computedList = true;
-            if (values.size() + (long) collection.size() > typeCount.get())
-              return null;
-          }
-          for (final Object v : collection)
-            addValue(values, RidTextKeys.keyFor(coerceForIndexKey(v), keyTypes, column));
-        } else if (resolved != null && resolved.getClass().isArray()) {
-          for (final Object v : MultiValue.getMultiValueAsList(resolved))
-            addValue(values, RidTextKeys.keyFor(coerceForIndexKey(v), keyTypes, column));
-        } else
-          addValue(values, RidTextKeys.keyFor(resolved, keyTypes, column));
-      }
-    } else
-      addValue(values, RidTextKeys.keyFor(coerceForIndexKey(evaluator.evaluate((Expression) keyValue, EMPTY_RESULT, context)), keyTypes,
-          column));
+    for (final Object value : resolved) {
+      // A single parameter may stand for the whole list (t.k IN $ids), so a multi-value element expands.
+      if (value instanceof Collection<?> collection) {
+        if (typeCount != null && values.size() + (long) collection.size() > typeCount.get())
+          return null;
+        for (final Object v : collection)
+          addValue(values, RidTextKeys.keyFor(coerceForIndexKey(v), keyTypes, column));
+      } else if (value != null && value.getClass().isArray()) {
+        for (final Object v : MultiValue.getMultiValueAsList(value))
+          addValue(values, RidTextKeys.keyFor(coerceForIndexKey(v), keyTypes, column));
+      } else
+        addValue(values, RidTextKeys.keyFor(value, keyTypes, column));
+    }
     return new ArrayList<>(values);
+  }
+
+  /** The values of a key column an equality pins: the key, or none for a null. */
+  private static List<Object> singleValue(final Object key) {
+    return key == null ? Collections.emptyList() : List.of(key);
   }
 
   /** The edges of a relationship type, its subtypes included, counted once a computed list asks. */
   private final class TypeCount {
     private final String  edgeType;
     private       long    count = -1L;
-    /** Whether a key column holds a list the statement computed, which the product of the columns is weighed against the count for */
-    private       boolean computedList;
 
     private TypeCount(final String edgeType) {
       this.edgeType = edgeType;
@@ -537,9 +567,9 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
     }
   }
 
-  /** Whether the last execution read a relationship type in place of its seek, as its plan reports. */
-  public boolean isAnsweredByTypeScan() {
-    return answeredByTypeScan;
+  /** Tells {@code listener} whenever an execution reads a relationship type in place of its seek, as its plan reports. */
+  public void onTypeScan(final Runnable listener) {
+    this.typeScanListener = listener;
   }
 
   private static void addValue(final Set<Object> values, final Object value) {

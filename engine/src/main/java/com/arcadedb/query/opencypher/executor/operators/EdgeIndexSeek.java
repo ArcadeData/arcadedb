@@ -49,8 +49,12 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
   private final EdgeIndexSeedPlanner.EndpointFilter sourceFilter;
   private final EdgeIndexSeedPlanner.EndpointFilter targetFilter;
   private final Schema                              schema;
-  /** The step the last execution ran, asked by {@link #explain} whether it read the type in place of the seek (issue #13966). */
-  private volatile MatchEdgeByIndexStep             lastStep;
+  /**
+   * Whether the last execution read a type in place of its seek, shown by {@link #explain} (issue #13966). A flag rather than the
+   * step: the operator lives as long as the cached plan, and must not keep the context and the parameters of a finished execution
+   * reachable.
+   */
+  private volatile boolean                          answeredByTypeScan;
 
   public EdgeIndexSeek(final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final Direction direction, final String sourceVariable,
       final String relationshipVariable, final String targetVariable, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
@@ -78,7 +82,8 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
   private MatchEdgeByIndexStep newStep(final CommandContext context) {
     final MatchEdgeByIndexStep step = new MatchEdgeByIndexStep(seeks, direction, sourceVariable, relationshipVariable, targetVariable,
         sourceFilter, targetFilter, null, context);
-    lastStep = step;
+    answeredByTypeScan = false;
+    step.onTypeScan(() -> answeredByTypeScan = true);
     return step;
   }
 
@@ -115,8 +120,7 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
     sb.append(getIndent(depth)).append("+ ").append(getOperatorType()).append(' ');
     sb.append(MatchEdgeByIndexStep.describe(schema, seeks, direction, sourceVariable, relationshipVariable, targetVariable,
         sourceFilter, targetFilter));
-    final MatchEdgeByIndexStep step = lastStep;
-    if (step != null && step.isAnsweredByTypeScan())
+    if (answeredByTypeScan)
       sb.append(MatchEdgeByIndexStep.TYPE_SCAN_NOTE);
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);

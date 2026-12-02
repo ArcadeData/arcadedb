@@ -1554,10 +1554,12 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * <p>
    * Null as well when the whole right side is a list the statement computes ({@code range(0, $max)}, a variable a WITH bound to
    * one) that holds more items than the scan reads records, and that the WHERE filter answers in constant time per record (a range
-   * from its bounds, a list of texts or of numbers and booleans from a hash built once, see
-   * {@link InExpression#isAnsweredInConstantTime}), where the seek would build one key per item and look each up. A list the filter
-   * would walk for every record (one holding a null, a fraction, a temporal) is still sought
-   * (issue #13966, as {@code NodeIndexSeek} since #11890). A list the caller passed is already in memory, and seeks as it always did.
+   * from its bounds, a list it does not build again per record, of texts or of numbers and booleans of the kind of the indexed
+   * property, from a hash built once, see {@link InExpression#isAnsweredInConstantTime}), where the seek would build one key per item
+   * and look each up. A list the filter would walk or build for every record (one holding a null, a fraction, a temporal, one of
+   * another kind than the property, a comprehension that reads the row) is still sought, and so is any list but a range when no key
+   * type is known (issue #13966, as {@code NodeIndexSeek} since #11890). A list the caller passed is already in memory, and seeks as
+   * it always did.
    *
    * @param scanned the number of records the scan that answers in place of the seek reads, asked only for such a list
    */
@@ -1570,7 +1572,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
         final Object listValue = evaluator.evaluate(list.getFirst(), currentInputResult, context);
         if (listValue instanceof Collection<?> collection) {
           if (RowIndependentValues.isComputedList(list.getFirst()) && collection.size() > scanned.getAsLong()
-              && InExpression.isAnsweredInConstantTime(collection))
+              && InExpression.isAnsweredInConstantTime(list.getFirst(), collection,
+              keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null))
             return null;
           elements.addAll(collection);
         }

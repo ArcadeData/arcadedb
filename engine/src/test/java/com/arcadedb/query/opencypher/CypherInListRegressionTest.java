@@ -1233,6 +1233,76 @@ class CypherInListRegressionTest {
       assertThat(iteratedTypes()).isEqualTo(before);
     }
 
+    // Regression: #13966
+    /**
+     * A list of texts meets a LONG property as a text meets a number: compared as the declared property stores it, which the hash
+     * of the IN filter does not answer, so the filter walks it for every record. Such a list is still sought, where a list of
+     * numbers the filter evaluates once per execution reads the label.
+     */
+    @Test
+    void aComputedListOfAnotherKindThanThePropertyIsStillSought() {
+      final String texts = "OPTIONAL MATCH (p:P) WHERE p.id IN [x IN range(0, 999) | toString(x)] RETURN count(p) AS c";
+      assertThat(plan(texts)).contains("[index: P[id]]");
+
+      final String numbers = "OPTIONAL MATCH (p:P) WHERE p.id IN [x IN range(0, 999) | x * 1] RETURN count(p) AS c";
+      assertThat(plan(numbers)).contains("MATCH NODE").doesNotContain("[index: P[id]]");
+      assertThat(count(numbers)).isEqualTo((long) NODES).isEqualTo(count(numbers.replace("(p:P)", "(p:Plain)")));
+
+      final String costBased = "MATCH (p:P) WHERE p.id IN [x IN range(0, 999) | toString(x)] RETURN p.id AS c";
+      assertThat(plan(costBased)).doesNotContain("read by NodeByLabelScan");
+    }
+
+    // Regression: #13966
+    /**
+     * A comprehension that reads the row is built anew by the IN filter for every record a scan reads: it is still sought, once per
+     * row, however long it is.
+     */
+    @Test
+    void aComputedListThatReadsTheRowIsStillSought() {
+      final String query = "UNWIND [0, 1] AS offset OPTIONAL MATCH (p:P) WHERE p.id IN [x IN range(0, 999) | x + offset] RETURN count(p) AS c";
+      assertThat(plan(query)).contains("[index: P[id]]");
+      assertThat(count(query)).isEqualTo(2L * NODES - 1L).isEqualTo(count(query.replace("(p:P)", "(p:Plain)")));
+    }
+
+    // Regression: #13966
+    /**
+     * The filter of a pattern comprehension start evaluates every source of the property for each vertex: a long computed list
+     * beside one the filter walks keeps the seek, as the walk would cost label x list.
+     */
+    @Test
+    void aPatternComprehensionStartWithAWalkedListBesideTheComputedOneIsStillSought() {
+      final long before = iteratedTypes();
+      assertThat(count("RETURN size([(p:P)-[:T]->() WHERE p.id IN range(-10, 1000000) OR p.id IN range(0, 999) + [null] | p.id]) AS c"))
+          .isEqualTo(NODES - 1L);
+      assertThat(iteratedTypes()).isEqualTo(before);
+    }
+
+    // Regression: #13966
+    /**
+     * A composite relationship seek whose keys are the product of a computed range and of a list the filter walks keeps the seek: the
+     * filter would walk the second list for every edge a scan reads.
+     */
+    @Test
+    void aCompositeRelationshipSeekWithAWalkedColumnIsStillSought() {
+      database.getSchema().createEdgeType("TC");
+      database.command("sql", "CREATE PROPERTY TC.a LONG");
+      database.command("sql", "CREATE PROPERTY TC.b LONG");
+      database.command("sql", "CREATE INDEX ON TC (a, b) NOTUNIQUE");
+      database.transaction(() -> {
+        final Vertex from = database.newVertex("Plain").set("id", -1L).save();
+        for (int i = 0; i < 50; i++)
+          from.newEdge("TC", database.newVertex("Plain").set("id", -2L).save()).set("a", (long) (i % 3), "b", (long) i).save();
+      });
+
+      final String walked = "MATCH ()-[r:TC]->() WHERE r.a IN range(0, 2) AND r.b IN range(0, 999) + [null] RETURN count(r) AS c";
+      assertThat(plan(walked)).contains("MATCH EDGE BY INDEX").doesNotContain("read by a scan of the type");
+      assertThat(count(walked)).isEqualTo(50L);
+
+      final String hashed = "MATCH ()-[r:TC]->() WHERE r.a IN range(0, 2) AND r.b IN range(0, 999) RETURN count(r) AS c";
+      assertThat(plan(hashed)).contains("MATCH EDGE BY INDEX").contains("read by a scan of the type");
+      assertThat(count(hashed)).isEqualTo(50L);
+    }
+
     private long iteratedTypes() {
       return ((Number) database.getStats().get("iterateType")).longValue();
     }

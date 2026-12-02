@@ -577,18 +577,31 @@ public class InExpression implements BooleanExpression {
   }
 
   /**
-   * Whether {@code x IN listValue} is answered in constant time per value once the list has been met twice: a range from its
-   * bounds, any other list from the hash {@link ListLookup} builds of it. That takes a list of texts only, or of booleans and
-   * numbers {@link #hashKey} keys only. A list holding a null, a NaN, a fraction, a temporal, a list or a map, or mixing texts
-   * with other values, is walked for every value instead, at a cost of its length. A seek that trades a long computed list for a
-   * scan asks this first, as the scan then pays the walk for every record it reads (issue #13966). Walks the list once and
-   * allocates nothing for a collection.
+   * Whether {@code x IN rightSide} is answered in constant time per record by the filter of a scan that reads a property indexed
+   * with {@code keyType}: a range from its bounds, any other list from the hash {@link ListLookup} builds of it once the filter has
+   * met it twice. A scan that trades a long computed list for a seek asks this first, as the filter otherwise pays the walk of the
+   * list for every record it reads (issue #13966). That takes:
+   * <ul>
+   * <li>a right side the filter does not build again for every record: a pure one it evaluates once per execution
+   * ({@link #isConstantList}), or a variable or a parameter, whose list is the same object on every record. A comprehension that reads the row
+   * ({@code [x IN range(0, 9) | x + n.offset]}) is built anew for every record;</li>
+   * <li>a list of texts only for a {@code STRING} property, or of booleans and numbers {@link #hashKey} keys only for an integral
+   * or boolean one. A list holding a null, a NaN, a fraction, a temporal, a list or a map, mixing texts with other values, or of
+   * another kind than the values of the property (a text meeting a number is compared as the declared property stores it), is
+   * walked for every record instead, at a cost of its length.</li>
+   * </ul>
+   * Walks the list once and allocates nothing for a collection.
    *
-   * @param listValue the list, not null
+   * @param rightSide the whole right side of the IN
+   * @param listValue its value, a list
+   * @param keyType   the type of the property the index keys, null when unknown: only a range is answered then
    */
-  public static boolean isAnsweredInConstantTime(final Object listValue) {
+  public static boolean isAnsweredInConstantTime(final Expression rightSide, final Object listValue, final Type keyType) {
     if (listValue instanceof LongRangeList)
       return true;
+    if (keyType == null || !(rightSide instanceof VariableExpression) && !(rightSide instanceof ParameterExpression) && !isConstantList(
+        rightSide))
+      return false;
     boolean hasText = false;
     boolean hasNonText = false;
     for (final Object element : listOperand(listValue)) {
@@ -603,6 +616,13 @@ public class InExpression implements BooleanExpression {
       if (hasText && hasNonText)
         return false;
     }
+    if (hasText)
+      return keyType == Type.STRING;
+    if (hasNonText)
+      return switch (keyType) {
+        case LONG, INTEGER, SHORT, BYTE, BOOLEAN -> true;
+        default -> false;
+      };
     return true;
   }
 
