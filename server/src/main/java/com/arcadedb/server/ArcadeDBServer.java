@@ -1893,11 +1893,12 @@ public class ArcadeDBServer {
    * mistake (400) and not a server fault (issue #12801). Decided from the failure and not ahead of it, because the limit is the
    * file system's own: a name of 100 three-byte characters is refused by ext4 and accepted by APFS and NTFS.
    * <p>
-   * The name is held responsible only when all of this holds: the directory is not there, the name is past the bytes a file name
-   * holds on the usual file systems, and the database directory does take a new directory of a short name right now. The last
-   * one is asked of the file system itself, with a directory created and deleted at once under a reserved name no listing shows:
-   * a database directory that is read-only, not writable by the server or out of space fails it, and that failure stays the
-   * server fault it is. The message names neither the name nor the path, which the engine's own failure echoes whole.
+   * The name is held responsible only when all of this holds: the database directory is not there, the name is past the bytes a
+   * file name holds on the usual file systems, and the databases directory of the server (the parent of the new database's
+   * directory) does take a new directory of a short name right now. The last one is asked of the file system itself, with a
+   * directory created and deleted at once under a reserved name no listing shows: a databases directory that is read-only, not
+   * writable by the server or out of space fails it, and that failure stays the server fault it is. The message names neither
+   * the name nor the path, which the engine's own failure echoes whole.
    */
   private void refuseNameTooLongForTheFileSystem(final String databaseName, final File databaseDirectory) {
     if (databaseDirectory.exists())

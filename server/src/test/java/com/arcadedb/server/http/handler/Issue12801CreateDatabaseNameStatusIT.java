@@ -123,17 +123,17 @@ class Issue12801CreateDatabaseNameStatusIT extends BaseGraphServerTest {
   }
 
   /**
-   * A long name is not what failed when the database directory takes no new directory at all: that stays a server fault (500),
-   * whatever the length of the name.
+   * A long name is not what failed when the databases directory of the server (the parent of the new database's directory)
+   * takes no new directory at all: that stays a server fault (500), whatever the length of the name.
    */
   @Test
-  void aLongNameIsNotBlamedWhenTheDatabaseDirectoryTakesNoNewDirectory() throws Exception {
-    final File databaseDirectory = new File(
+  void aLongNameIsNotBlamedWhenTheDatabasesDirectoryTakesNoNewDirectory() throws Exception {
+    final File databasesDirectory = new File(
         getServer(0).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY));
-    assumeThat(databaseDirectory.setWritable(false)).as("the directory can be made read-only").isTrue();
+    assumeThat(databasesDirectory.setWritable(false)).as("the directory can be made read-only").isTrue();
     try {
       // Whoever ignores the permission (root) still creates the database, and there is no failure to classify
-      assumeThat(Files.isWritable(databaseDirectory.toPath())).isFalse();
+      assumeThat(Files.isWritable(databasesDirectory.toPath())).isFalse();
 
       for (final String name : new String[] { "x".repeat(256), "\u65e5".repeat(100) }) {
         final HttpResponse<String> response = executeServerCommand("create database " + name);
@@ -141,7 +141,7 @@ class Issue12801CreateDatabaseNameStatusIT extends BaseGraphServerTest {
         assertThat(response.statusCode()).as("body=%s", response.body()).isEqualTo(500);
       }
     } finally {
-      databaseDirectory.setWritable(true);
+      databasesDirectory.setWritable(true);
     }
   }
 
