@@ -119,13 +119,10 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/GAVVertex#providerCovers", GAV_INTERNAL),
       Map.entry("graph/olap/CSRBuilder#concreteEdgeTypes", GAV_INTERNAL),
       Map.entry("graph/olap/CSRBuilder#concreteVertexTypes", GAV_INTERNAL),
-      Map.entry("graph/olap/GraphAnalyticalViewAutoCreate#createIfEligible",
-          "runs when a database opens: counts the records of the types to decide whether to build the automatic view, answers no "
-              + "caller (issue #11439)"),
       Map.entry("graph/olap/GraphAnalyticalView#coversEdgeType", GAV_INTERNAL),
       Map.entry("graph/olap/GraphAnalyticalViewAutoCreate#createIfEligible",
-          "counts the vertices and edges of every type to decide whether the automatic view fits its limits (issue #11439): "
-              + "the totals go to the server log, answers no caller"),
+          "runs when a database opens: counts the vertices and edges of every type to decide whether the automatic view fits its "
+              + "limits (issue #11439): the totals go to the server log, answers no caller"),
       Map.entry("graph/olap/GraphAnalyticalView#coveredBucketIds",
           "resolves the buckets of the types the view covers, to check the bound user against each: answers a yes/no, describes no type"),
       Map.entry("graph/olap/GraphAnalyticalView#coversEveryEdge", GAV_INTERNAL),
@@ -159,7 +156,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("integration/exporter/format/JsonlExporterFormat#exportDatabase", IMPORT_EXPORT),
       Map.entry("integration/importer/format/AbstractImporterFormat#countRecordsOfKind", IMPORT_EXPORT),
       Map.entry("integration/importer/format/CSVImporterFormat#findVertexByKey", IMPORT_EXPORT),
-      Map.entry("console/Console#executeInfo", CLIENT)));
+      Map.entry("console/Console#executeInfo", CLIENT),
+      Map.entry("remote/RemoteDocumentType#getBuckets", CLIENT),
+      Map.entry("remote/RemoteDocumentType#isSuperTypeOf", CLIENT)));
 
   @Test
   void everyWalkOfTheTypesThatAnswersACallerIsTheReadableOne() throws Exception {
