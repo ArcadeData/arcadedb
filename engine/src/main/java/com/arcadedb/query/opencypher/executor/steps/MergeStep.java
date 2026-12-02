@@ -217,6 +217,7 @@ public class MergeStep extends AbstractExecutionStep {
 
           // A MERGE that writes properties runs for every row before it hands out the first one (issue #12656)
           final boolean writesForEveryRowFirst = drainsBeforeHandingOut();
+          final boolean writesProperties = writesPropertiesOrLabels();
           // The drain is one uninterrupted region the statement-level deadline check cannot reach, as in EagerStep (#6266)
           final WorkGuard guard = writesForEveryRowFirst ? WorkGuard.forCommandDeadline(context) : null;
           if (writesForEveryRowFirst)
@@ -236,10 +237,14 @@ public class MergeStep extends AbstractExecutionStep {
                 // Free while the statement replaced nothing
                 labelReplacements.redirect(inputResult);
                 // ...and a node the pattern only reads ({v: x.c}), or reads through a list or a map the row holds
-                // ({v: held.n.c}), is read as the earlier rows left it, not as the row got it (issue #14500). Free while the
-                // transaction has written nothing
-                SetClauseApplier.alignAliasesWithWrittenDocs(inputResult, Map.of(), context);
-                HeldCollectionRefresher.of(context).refresh(inputResult);
+                // ({v: held.n.c}), is read as the earlier rows left it, not as the row got it (issue #14500). Only a MERGE that
+                // writes properties or labels can leave one different, and only once the transaction has written something: a
+                // plain MERGE, and the rows before the first write, pay nothing. The row comes from an earlier step and has no
+                // map of written records of this clause, so the transaction's own copy is the only one to line it up with
+                if (writesProperties && WrittenCopy.resolves(context)) {
+                  SetClauseApplier.alignAliasesWithWrittenDocs(inputResult, Map.of(), context);
+                  HeldCollectionRefresher.of(context).refresh(inputResult);
+                }
                 final List<Result> mergedResults = executeMerge(inputResult, labelReplacements);
                 buffer.addAll(mergedResults);
                 if (heapLimit != null)
@@ -299,7 +304,16 @@ public class MergeStep extends AbstractExecutionStep {
    * the input takes (issue #12656). The plain MERGE, and one that ends the statement, keep streaming.
    */
   private boolean drainsBeforeHandingOut() {
-    return !streamsRows && (mergeClause.hasOnCreateSet() || mergeClause.hasOnMatchSet() || absorbedSet != null);
+    return !streamsRows && writesPropertiesOrLabels();
+  }
+
+  /**
+   * Whether the MERGE writes properties or labels of the records it binds besides the pattern it merges: an ON CREATE SET, an ON
+   * MATCH SET or a SET it absorbed. Only then can an earlier row of the MERGE leave a record a later row reads different from
+   * the copy that row holds (issue #14500): a plain MERGE only creates records, and reads no write of its own.
+   */
+  private boolean writesPropertiesOrLabels() {
+    return mergeClause.hasOnCreateSet() || mergeClause.hasOnMatchSet() || absorbedSet != null;
   }
 
   /**

@@ -131,6 +131,46 @@ class Issue14500SetReadsEarlierRowWriteTest extends TestHelper {
     assertThat(stored).containsExactly(12L, 22L);
   }
 
+  /** The same two nodes in the other order: row 1 writes the second node, and row 2 reads that write, never the other way. */
+  @Test
+  void aRowReadsTheWritesOfTheRowsBeforeItNeverOfTheRowsAfterIt() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:Pair {k: 1, v: 1}), (:Pair {k: 2, v: 2})").close());
+    command("MATCH (a:Pair), (b:Pair) WHERE a <> b WITH a, b ORDER BY a.k DESC SET a.v = b.v + 10");
+    final List<Long> stored = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", "MATCH (x:Pair) RETURN x.v AS v ORDER BY x.k")) {
+      while (rs.hasNext())
+        stored.add(rs.next().<Number>getProperty("v").longValue());
+    }
+    assertThat(stored).containsExactly(21L, 11L);
+  }
+
+  /** A node the row binds twice is one record: the alias the clause only reads is lined up as the one it writes. */
+  @Test
+  void aNodeBoundTwiceInARowReadsWhatTheEarlierRowsWrote() {
+    command("MATCH (a:Acct)-[:NEXT]->(b:Acct) WITH a, b, b AS c ORDER BY a.id SET b.bal = c.bal + a.bal");
+    assertThat(balances()).containsExactly(1L, 2L, 3L);
+  }
+
+  /** A MERGE that writes no property leaves the nodes it binds as they are and still creates what its pattern asks for. */
+  @Test
+  void aPlainMergeCreatesWhatItsPatternAsksFor() {
+    command(CHAIN + "MERGE (b)-[:LOG]->(:Log {v: a.bal})");
+    assertThat(balances()).containsExactly(1L, 1L, 1L);
+    assertThat(logs("l.v")).containsExactly(1L, 1L);
+  }
+
+  /** A MERGE that writes, over rows that each carry their own map (the bulk-import shape), keeps every row's own map. */
+  @Test
+  void rowMapsOfAMergeThatWritesStayTheOnesOfTheirRows() {
+    command("UNWIND [{id: 10, v: 1}, {id: 11, v: 2}, {id: 12, v: 3}] AS row MERGE (n:Item {id: row.id}) ON CREATE SET n.v = row.v");
+    final List<Long> values = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:Item) RETURN n.v AS v ORDER BY n.id")) {
+      while (rs.hasNext())
+        values.add(rs.next().<Number>getProperty("v").longValue());
+    }
+    assertThat(values).containsExactly(1L, 2L, 3L);
+  }
+
   private void command(final String cypher) {
     database.transaction(() -> database.command("opencypher", cypher).close());
   }
