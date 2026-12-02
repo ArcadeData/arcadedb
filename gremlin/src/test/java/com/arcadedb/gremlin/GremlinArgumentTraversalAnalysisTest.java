@@ -146,6 +146,46 @@ class GremlinArgumentTraversalAnalysisTest {
     database.query("gremlin", script).close();
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {//
+      // A COLLECTION, THEN AN INTEGER
+      "g.withStrategies(PartitionStrategy(partitionKey: 'name', writePartition: 'a', readPartitions: g.inject(['stored']).next())).V()"
+          + ".valueMap().with(WithOptions.tokens, g.inject(1).next())",//
+      // AN INTEGER, THEN A COLLECTION
+      "g.V().hasLabel('Probe').valueMap().with(WithOptions.tokens, g.inject(1).next()); "
+          + "g.withStrategies(PartitionStrategy(partitionKey: 'name', writePartition: 'a', readPartitions: g.inject(['stored']).next())).V()",//
+      // A COLLECTION, A STRING AND AN INTEGER
+      "g.withStrategies(PartitionStrategy(partitionKey: 'name', writePartition: 'a', readPartitions: g.inject(['stored']).next()))"
+          + ".V().has('name', " + NAMES + ".next()).valueMap().with(WithOptions.tokens, g.inject(1).next())" })
+  void argumentsThatRequireValuesOfDifferentClassesAreAnalysedTogether(final String script) {
+    assertIsAReadThatReadsNothing(script);
+
+    // AND THE STATEMENT RUNS
+    database.query("gremlin", script).close();
+  }
+
+  @Test
+  void anArgumentThatWritesAmongArgumentsOfDifferentClassesIsStillAWrite() {
+    final QueryEngine.AnalyzedQuery analyzed = analyze(
+        "g.withStrategies(PartitionStrategy(partitionKey: 'name', writePartition: 'a', readPartitions: g.inject(['a']).next())).V()"
+            + ".valueMap().with(WithOptions.tokens, g.inject(1).next()).V(g.addV('Probe').id().next())");
+
+    assertThat(analyzed.getOperationTypes()).contains(OperationType.CREATE).doesNotContain(OperationType.READ);
+    assertThat(database.countType("Probe", true)).isEqualTo(1L);
+    assertThat(recordsRead).hasValue(0);
+  }
+
+  @Test
+  void aScriptThatFailsForAnotherReasonStillFailsAmongManyArguments() {
+    final String script = "g.V(" + NAMES + ".next(), " + NAMES + ".next(), " + NAMES + ".next(), " + NAMES + ".next(), " + NAMES
+        + ".next(), " + NAMES + ".next(), " + NAMES + ".next(), " + NAMES + ".next()).has('name', " + NAMES + ".iterate())";
+
+    assertThatThrownBy(() -> analyze(script)).isInstanceOf(CommandParsingException.class);
+
+    assertThat(recordsRead).hasValue(0);
+    assertThat(database.isTransactionActive()).isFalse();
+  }
+
   @Test
   void anArgumentThatWritesAfterAStepOptionThatIsANumberIsStillAWrite() {
     final QueryEngine.AnalyzedQuery analyzed = analyze(

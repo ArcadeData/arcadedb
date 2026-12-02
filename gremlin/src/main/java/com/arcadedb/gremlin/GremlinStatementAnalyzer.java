@@ -48,6 +48,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversal
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.Iterator;
 import java.util.List;
@@ -92,8 +93,10 @@ final class GremlinStatementAnalyzer {
   private static final String             ARGUMENT_VALUE          = "0";
   // THE VALUES AN ARGUMENT STANDS FOR, IN THE ORDER THEY ARE TRIED. WHAT THE STEP OR THE STRATEGY THAT TAKES THE ARGUMENT REQUIRES CAN BE
   // OF ANOTHER CLASS THAN A STRING: AN INTEGER (THE tokens AND indexer OF with()), A BOOLEAN, A COLLECTION (THE readPartitions OF
-  // PartitionStrategy). THE FIRST ONE THAT THE SCRIPT IS BUILT WITH IS THE ONE USED
+  // PartitionStrategy). EACH ARGUMENT OF A SCRIPT TAKES THE FIRST ONE THAT ITS STEP ACCEPTS
   private static final Object[]           ARGUMENT_VALUES         = { ARGUMENT_VALUE, 1, Boolean.TRUE, List.of(ARGUMENT_VALUE) };
+  // BUILDS OF ONE SCRIPT, WHEN THE VALUES OF ITS ARGUMENTS ARE SEARCHED FOR: A SCRIPT THAT FAILS FOR ANOTHER REASON FAILS WITH EVERY ONE
+  private static final int                MAX_BUILDS              = 64;
   // VISITS NOTHING BELOW THE ROOT OF THE PARSE TREE: WHAT IS LEFT OF GremlinQueryParser.parse() IS THE GRAMMAR
   private static final GremlinBaseVisitor<Object> GRAMMAR_ONLY = new GremlinBaseVisitor<>() {
     @Override
@@ -158,16 +161,22 @@ final class GremlinStatementAnalyzer {
   static List<Traversal.Admin<?, ?>> traversalsOf(final GraphTraversalSource source, final String query,
       final Map<String, Object> parameters) {
     RuntimeException failure = null;
-    for (final Object value : ARGUMENT_VALUES) {
+    int[] choices = new int[0];
+    for (int build = 0; build < MAX_BUILDS; build++) {
+      final ArgumentTraversalStrategy arguments = new ArgumentTraversalStrategy(choices);
       try {
-        return build(source, new ArgumentTraversalStrategy(value), query, parameters);
+        return build(source, arguments, query, parameters);
       } catch (final WriteRefusedException e) {
         throw e;
       } catch (final RuntimeException e) {
-        // A STEP OR A STRATEGY CAN REQUIRE A VALUE OF ANOTHER CLASS THAN THE ONE THE ARGUMENT STANDS FOR, AND TAKE IT FROM AN ARGUMENT:
-        // BUILD AGAIN WITH THE NEXT ONE. A SCRIPT THAT FAILS FOR ANOTHER REASON FAILS WITH EVERY ONE, AND THE FIRST FAILURE IS REPORTED
+        // A STEP OR A STRATEGY CAN REQUIRE A VALUE OF ANOTHER CLASS THAN THE ONE ITS ARGUMENT STANDS FOR (A COLLECTION, A NUMBER, A
+        // BOOLEAN), AND DIFFERENT ARGUMENTS OF A SCRIPT REQUIRE DIFFERENT ONES: BUILD AGAIN WITH ANOTHER VALUE FOR THE ARGUMENT THAT WAS
+        // BUILT LAST. A SCRIPT THAT FAILS FOR ANOTHER REASON FAILS WITH EVERY ONE, AND THE FIRST FAILURE IS REPORTED
         if (failure == null)
           failure = e;
+        choices = arguments.nextChoices();
+        if (choices == null)
+          break;
       }
     }
     throw failure;
@@ -397,10 +406,14 @@ final class GremlinStatementAnalyzer {
    */
   private static final class ArgumentTraversalStrategy extends AbstractTraversalStrategy<TraversalStrategy.DecorationStrategy>
       implements TraversalStrategy.DecorationStrategy {
-    private final Object value;
+    // THE VALUE EACH ARGUMENT STANDS FOR, AS AN INDEX OF ARGUMENT_VALUES, IN THE ORDER THE ARGUMENTS ARE BUILT. THE FIRST ONE FOR THOSE
+    // BEYOND THE LAST
+    private final int[] choices;
+    // THE ARGUMENTS BUILT SO FAR
+    private int built = 0;
 
-    private ArgumentTraversalStrategy(final Object value) {
-      this.value = value;
+    private ArgumentTraversalStrategy(final int[] choices) {
+      this.choices = choices;
     }
 
     @Override
@@ -415,8 +428,27 @@ final class GremlinStatementAnalyzer {
       if (collectWrites(traversal, writes) || collectStrategyWrites(traversal, writes, 0))
         throw new WriteRefusedException();
 
+      final int argument = built++;
       TraversalHelper.removeAllSteps(traversal);
-      traversal.addStep(new InjectStep<>(traversal, value));
+      traversal.addStep(new InjectStep<>(traversal, ARGUMENT_VALUES[argument < choices.length ? choices[argument] : 0]));
+    }
+
+    /**
+     * The choices to build the script again with, after it failed: the value of the last argument that was built moves on to the
+     * next one, and once it has tried them all, the argument built before it does, as the digits of a counter. The arguments that
+     * were not built are not part of the failure, so they keep the first value.
+     *
+     * @return the choices, or {@code null} when every combination of the arguments built before the failure was tried (also when
+     * none was built: the failure is not about the value of an argument)
+     */
+    private int[] nextChoices() {
+      final int[] next = Arrays.copyOf(choices, built);
+      for (int i = built - 1; i >= 0; i--)
+        if (next[i] + 1 < ARGUMENT_VALUES.length) {
+          next[i]++;
+          return Arrays.copyOf(next, i + 1);
+        }
+      return null;
     }
   }
 
