@@ -1956,13 +1956,13 @@ public class SelectExecutionPlanner {
       final String identifierValue = target.getIdentifier().getStringValue();
       if (identifierValue.startsWith("$")) {
         // Resolve the variable first, then apply modifiers
-        variableValue = context.getVariable(identifierValue);
-        if (variableValue != null) {
-          variableValue = target.getModifier().execute((Result) null, variableValue, context);
-        } else {
-          // Variable not available at plan creation time (e.g., script LET variable).
-          // Defer resolution to execution time.
-          info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, target.getModifier(), context));
+        final Object variable = context.getVariable(identifierValue);
+        variableValue = variable != null ? target.getModifier().execute((Result) null, variable, context) : null;
+
+        // Variable not available at plan creation time (e.g., script LET variable): defer resolution to execution time. A
+        // projection row ($parent.$current over a projection) has no record to load: the step reads it as it is (issue #14674)
+        if (variable == null || FetchFromVariableStep.holdsProjectionRows(variableValue)) {
+          info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, target.getModifier(), true, context));
           return;
         }
       } else {
@@ -2025,6 +2025,11 @@ public class SelectExecutionPlanner {
             info.fetchExecutionPlan.chain(new FetchFromRidsStep(List.of(identifiable.getIdentity()), context));
             return;
           }
+          // A projection row has no record to load: the step reads it as it is (issue #14674)
+          else if (FetchFromVariableStep.holdsProjectionRows(variableValue)) {
+            info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, null, true, context));
+            return;
+          }
           // Handle variable containing a collection of RIDs or Identifiables
           else if (variableValue instanceof Iterable<?> iterable) {
             final List<RID> rids = new ArrayList<>();
@@ -2050,7 +2055,7 @@ public class SelectExecutionPlanner {
         } else {
           // Variable not available at plan creation time (e.g., script LET variable).
           // Defer resolution to execution time.
-          info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, null, context));
+          info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, null, true, context));
           return;
         }
       }
