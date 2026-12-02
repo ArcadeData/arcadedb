@@ -1343,7 +1343,7 @@ public class TimeSeriesShard implements AutoCloseable {
    * A read lock cannot be upgraded: taking the compaction write lock while this thread holds the read lock would wait for itself
    * forever. Said out loud, before the mutex is taken, instead of as a hung maintenance thread.
    */
-  private void refuseRewriteUnderCompactionReadLock() {
+  void refuseRewriteUnderCompactionReadLock() {
     if (compactionLock.getReadHoldCount() > 0)
       throw new IllegalStateException("A rewrite of the sealed file of shard " + shardIndex + " of type '" + typeName
           + "' was started while holding the compaction read lock, which would wait for itself to release it");

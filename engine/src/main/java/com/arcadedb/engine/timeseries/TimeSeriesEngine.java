@@ -1619,12 +1619,18 @@ public class TimeSeriesEngine implements AutoCloseable {
    * <p>
    * The shard order is what makes it safe to hold several mutexes: two statements that take them all wait on the first shard the
    * other holds and never on each other, and a compaction, a merge or a downsample holds the mutex of one shard and waits for no
-   * other mutex, so nobody holds a mutex this thread waits for while waiting for one it holds. A shard that refuses (this thread
-   * holds its compaction read lock) gives back the ones already taken, so a refused statement leaves nothing owned and nothing
-   * deleted. Whatever waits for a mutex here waits with no session open, which is the point: a session in progress holds up every
-   * commit of an HA leader.
+   * other mutex, so nobody holds a mutex this thread waits for while waiting for one it holds. A shard whose compaction read lock
+   * this thread holds refuses before any mutex is waited for, so a refused statement owns nothing and deletes nothing. Whatever
+   * waits for a mutex here waits with no session open, which is the point: a session in progress holds up every commit of an HA
+   * leader.
    */
   private int ownRewriteOfEveryShard() {
+    // Every shard says whether this thread holds its compaction read lock BEFORE the first mutex is waited for: a thread that holds
+    // the read lock of a later shard and waits for the mutex of an earlier one, which a statement owns while it waits for that read lock
+    // to be given back, would wait for it for ever. It is refused at once instead, with nothing owned and nothing deleted
+    for (final TimeSeriesShard shard : shards)
+      shard.refuseRewriteUnderCompactionReadLock();
+
     int owned = 0;
     try {
       for (final TimeSeriesShard shard : shards) {

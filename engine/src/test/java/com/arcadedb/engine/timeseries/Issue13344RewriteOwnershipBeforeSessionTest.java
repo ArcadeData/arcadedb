@@ -43,6 +43,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -141,15 +142,22 @@ class Issue13344RewriteOwnershipBeforeSessionTest extends TestHelper {
       assertThat(blockerHolds.await(60, TimeUnit.SECONDS)).as("the blocker holds the rewrite of the second shard").isTrue();
 
       final AtomicReference<Thread> operationThread = new AtomicReference<>();
+      // read on the thread that took the ownership: from another thread the mutex always reads as not owned
+      final AtomicBoolean ownedAfterwards = new AtomicBoolean(true);
       final Future<Long> running = executor.submit(() -> inContext(() -> {
         operationThread.set(Thread.currentThread());
-        return switch (operation) {
+        final long result = switch (operation) {
           case DELETE -> engine.deleteSamples(DELETE_FROM, DELETE_TO, null);
           case RETENTION -> {
             engine.applyRetention(CUTOFF);
             yield 0L;
           }
         };
+        boolean owned = false;
+        for (int s = 0; s < SHARDS; s++)
+          owned |= engine.getShard(s).isRewriteOwnedByCurrentThread();
+        ownedAfterwards.set(owned);
+        return result;
       }));
 
       // queued on the mutex of the shard the blocker holds: that is the point the operation cannot go past
@@ -180,8 +188,7 @@ class Issue13344RewriteOwnershipBeforeSessionTest extends TestHelper {
       if (operation == Operation.DELETE)
         assertThat(answer).as("samples deleted").isEqualTo((long) (BATCHES * PER_BATCH - expected.size()));
       assertThat(timestamps(engine)).as("what the shards hold afterwards").isEqualTo(expected);
-      for (int s = 0; s < SHARDS; s++)
-        assertThat(engine.getShard(s).isRewriteOwnedByCurrentThread()).isFalse();
+      assertThat(ownedAfterwards.get()).as("a rewrite still owned by the thread that ran the operation").isFalse();
     } finally {
       release.countDown();
       executor.shutdownNow();
@@ -266,6 +273,49 @@ class Issue13344RewriteOwnershipBeforeSessionTest extends TestHelper {
       // and the same calls go through once the lock is given back
       assertThat(engine.deleteSamples(DELETE_FROM, DELETE_TO, null)).isEqualTo((DELETE_TO - DELETE_FROM) / STEP + 1);
     } finally {
+      engine.close();
+    }
+  }
+
+  /**
+   * The refusal for a compaction read lock this thread holds is decided for every shard BEFORE the first mutex is waited for: a
+   * statement that held the read lock of a later shard and waited for the mutex of an earlier one, which another statement owns
+   * while it waits for that read lock to be given back, would wait for it for ever. The timeout is a hang detector for that.
+   */
+  @Test
+  @Timeout(60)
+  void aReadLockHeldOnALaterShardIsRefusedWithoutWaitingForTheMutexOfAnEarlierOne() throws Exception {
+    final TimeSeriesEngine engine = engineWithSealedBlocks("ts_13344_refused_first");
+    final ExecutorService executor = Executors.newSingleThreadExecutor();
+    final CountDownLatch holds = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    try {
+      final TimeSeriesShard first = engine.getShard(0);
+      executor.submit(() -> {
+        first.acquireRewriteOwnership();
+        try {
+          holds.countDown();
+          awaitQuietly(release);
+        } finally {
+          first.releaseRewriteOwnership();
+        }
+      });
+      assertThat(holds.await(30, TimeUnit.SECONDS)).as("another thread owns the rewrite of the first shard").isTrue();
+
+      final TimeSeriesShard last = engine.getShard(SHARDS - 1);
+      last.getCompactionLock().readLock().lock();
+      try {
+        assertThatThrownBy(() -> engine.deleteSamples(DELETE_FROM, DELETE_TO, null)).isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("compaction read lock");
+        assertThatThrownBy(() -> engine.applyRetention(CUTOFF)).isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("compaction read lock");
+      } finally {
+        last.getCompactionLock().readLock().unlock();
+      }
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      executor.awaitTermination(30, TimeUnit.SECONDS);
       engine.close();
     }
   }
