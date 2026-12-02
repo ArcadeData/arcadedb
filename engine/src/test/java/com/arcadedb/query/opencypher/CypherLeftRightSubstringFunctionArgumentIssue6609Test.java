@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -107,7 +108,7 @@ class CypherLeftRightSubstringFunctionArgumentIssue6609Test extends TestHelper {
   void leftOfListPropertyIsRejectedAtRuntime() {
     database.transaction(() -> database.command("opencypher", "CREATE (:Issue6609 {name: 'a', tags: [1, 2]})"));
     assertThatThrownBy(() -> consume("MATCH (n:Issue6609) RETURN left(n.name, n.tags) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("left()")
         .hasMessageContaining("LIST");
   }

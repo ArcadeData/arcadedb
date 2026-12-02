@@ -19,7 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -49,7 +49,7 @@ class CypherReverseArgumentIssue5801Test extends TestHelper {
   void reverseOfIntegerIsATypeError() {
     // The reproducer from the issue: RETURN reverse(5) used to answer {"value": null}.
     assertThatThrownBy(() -> consume("RETURN reverse(5) AS value"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("reverse()")
         .hasMessageContaining("INTEGER");
   }
@@ -57,7 +57,7 @@ class CypherReverseArgumentIssue5801Test extends TestHelper {
   @Test
   void reverseOfFloatIsATypeError() {
     assertThatThrownBy(() -> consume("RETURN reverse(3.14) AS value"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("reverse()")
         .hasMessageContaining("FLOAT");
   }
@@ -65,7 +65,7 @@ class CypherReverseArgumentIssue5801Test extends TestHelper {
   @Test
   void reverseOfBooleanIsATypeError() {
     assertThatThrownBy(() -> consume("RETURN reverse(true) AS value"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("reverse()")
         .hasMessageContaining("BOOLEAN");
   }
@@ -74,7 +74,7 @@ class CypherReverseArgumentIssue5801Test extends TestHelper {
   void reverseOfNodeIsATypeError() {
     database.transaction(() -> database.command("opencypher", "CREATE (:Issue5801 {name: 'a'})"));
     assertThatThrownBy(() -> consume("MATCH (n:Issue5801) RETURN reverse(n) AS value"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("reverse()");
   }
 
@@ -84,7 +84,7 @@ class CypherReverseArgumentIssue5801Test extends TestHelper {
     // parse-time literal check.
     database.transaction(() -> database.command("opencypher", "CREATE (:Issue5801 {name: 'a', age: 42})"));
     assertThatThrownBy(() -> consume("MATCH (n:Issue5801) RETURN reverse(n.age) AS value"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("reverse()")
         .hasMessageContaining("INTEGER");
   }

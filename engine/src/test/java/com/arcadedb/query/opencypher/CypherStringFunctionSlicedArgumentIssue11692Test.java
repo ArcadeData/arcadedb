@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
@@ -47,17 +48,17 @@ class CypherStringFunctionSlicedArgumentIssue11692Test extends TestHelper {
 
   @Test
   void leftOfListLiteralIsAClientTypeError() {
-    assertTypeError("RETURN left([1, 2], 1) AS r", "left()", "LIST");
+    assertStaticTypeError("RETURN left([1, 2], 1) AS r", "left()", "LIST");
   }
 
   @Test
   void rightOfListLiteralIsAClientTypeError() {
-    assertTypeError("RETURN right([1, 2], 1) AS r", "right()", "LIST");
+    assertStaticTypeError("RETURN right([1, 2], 1) AS r", "right()", "LIST");
   }
 
   @Test
   void substringOfListLiteralIsAClientTypeError() {
-    assertTypeError("RETURN substring([1, 2], 0) AS r", "substring()", "LIST");
+    assertStaticTypeError("RETURN substring([1, 2], 0) AS r", "substring()", "LIST");
   }
 
   // ===================== property values, known only once the query runs =====================
@@ -94,19 +95,19 @@ class CypherStringFunctionSlicedArgumentIssue11692Test extends TestHelper {
 
   @Test
   void nonStringLiteralsAreClientTypeErrors() {
-    assertTypeError("RETURN left(5, 1) AS r", "left()", "INTEGER");
-    assertTypeError("RETURN right(true, 1) AS r", "right()", "BOOLEAN");
-    assertTypeError("RETURN substring(1.5, 0) AS r", "substring()", "FLOAT");
-    assertTypeError("RETURN left({a: 1}, 1) AS r", "left()", "MAP");
+    assertStaticTypeError("RETURN left(5, 1) AS r", "left()", "INTEGER");
+    assertStaticTypeError("RETURN right(true, 1) AS r", "right()", "BOOLEAN");
+    assertStaticTypeError("RETURN substring(1.5, 0) AS r", "substring()", "FLOAT");
+    assertStaticTypeError("RETURN left({a: 1}, 1) AS r", "left()", "MAP");
   }
 
   @Test
   void aNonStringLiteralFailsEvenWhenNoRowMatches() {
     // A literal's type is readable in the query text, so it is rejected before the query runs, as Neo4j does and as the
     // numeric positions of the same functions already are (#6609).
-    assertTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN left([1, 2], 1) AS r", "left()", "LIST");
-    assertTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN right(5, 1) AS r", "right()", "INTEGER");
-    assertTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN substring(true, 0) AS r", "substring()", "BOOLEAN");
+    assertStaticTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN left([1, 2], 1) AS r", "left()", "LIST");
+    assertStaticTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN right(5, 1) AS r", "right()", "INTEGER");
+    assertStaticTypeError("MATCH (a:Issue11692) WHERE a.id = 42 RETURN substring(true, 0) AS r", "substring()", "BOOLEAN");
   }
 
   // ===================== arguments that are still accepted =====================
@@ -132,9 +133,19 @@ class CypherStringFunctionSlicedArgumentIssue11692Test extends TestHelper {
     assertThat(single("MATCH (a:Issue11692 {id: 1}) RETURN left(a.s, null) AS r")).isNull();
   }
 
-  private void assertTypeError(final String query, final String function, final String actualType) {
+  /** A literal: its type is readable in the query text, so the statement is refused before it runs. */
+  private void assertStaticTypeError(final String query, final String function, final String actualType) {
     assertThatThrownBy(() -> consume(query))
         .isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("Type mismatch")
+        .hasMessageContaining(function)
+        .hasMessageContaining("a STRING")
+        .hasMessageContaining(actualType);
+  }
+
+  private void assertTypeError(final String query, final String function, final String actualType) {
+    assertThatThrownBy(() -> consume(query))
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("Type mismatch")
         .hasMessageContaining(function)
         .hasMessageContaining("a STRING")

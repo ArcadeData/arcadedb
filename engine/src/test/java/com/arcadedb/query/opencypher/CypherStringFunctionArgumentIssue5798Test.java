@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -60,7 +61,7 @@ class CypherStringFunctionArgumentIssue5798Test extends TestHelper {
   @Test
   void toUpperOfListIsAClientTypeError() {
     assertThatThrownBy(() -> consume("RETURN toUpper([1,2]) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("toUpper()")
         .hasMessageContaining("LIST");
   }
@@ -68,7 +69,7 @@ class CypherStringFunctionArgumentIssue5798Test extends TestHelper {
   @Test
   void splitOfNonStringFirstArgumentIsAClientTypeError() {
     assertThatThrownBy(() -> consume("RETURN split(5, ',') AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("split()")
         .hasMessageContaining("STRING");
   }
@@ -108,7 +109,7 @@ class CypherStringFunctionArgumentIssue5798Test extends TestHelper {
   @Test
   void replaceOfNonStringFirstArgumentIsAClientTypeError() {
     assertThatThrownBy(() -> consume("RETURN replace(5, 'a', 'b') AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("replace()")
         .hasMessageContaining("STRING");
   }
@@ -119,7 +120,7 @@ class CypherStringFunctionArgumentIssue5798Test extends TestHelper {
     // forms above (CypherTrimFunction's args.length == 3 branch); exercise it directly since it is not
     // reachable through the 1-argument parse-time static check.
     assertThatThrownBy(() -> consume("RETURN trim(BOTH 'x' FROM 5) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("trim()")
         .hasMessageContaining("STRING");
   }
@@ -157,23 +158,23 @@ class CypherStringFunctionArgumentIssue5798Test extends TestHelper {
     // before null propagation decides the answer, mirroring the #5484 convention for MathBinaryFunction
     // and RoundFunction.
     assertThatThrownBy(() -> consume("RETURN replace(5, null, 'b') AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("replace()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> consume("RETURN split(5, null) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("split()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> consume("RETURN lTrim(5, null) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("lTrim()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> consume("RETURN rTrim(5, null) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("rTrim()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> consume("RETURN btrim(5, null) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("trim()")
         .hasMessageContaining("STRING");
   }
@@ -220,7 +221,7 @@ class CypherStringFunctionArgumentIssue5798Test extends TestHelper {
     // statically-known-argument check in the validator.
     database.transaction(() -> database.command("opencypher", "CREATE (:Issue5798 {name: 'a', age: 42})"));
     assertThatThrownBy(() -> consume("MATCH (n:Issue5798) RETURN toUpper(n.age) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("toUpper()")
         .hasMessageContaining("STRING");
   }

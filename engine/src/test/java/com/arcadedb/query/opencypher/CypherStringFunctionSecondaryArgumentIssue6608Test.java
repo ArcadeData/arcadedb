@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -47,15 +48,15 @@ class CypherStringFunctionSecondaryArgumentIssue6608Test extends TestHelper {
   @Test
   void replaceOfNonStringSearchOrReplacementArgumentIsAClientTypeError() {
     assertThatThrownBy(() -> consume("RETURN replace('a', 1, 'b') AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("replace()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> consume("RETURN replace('a', 1, []) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("replace()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> consume("RETURN replace('a', 'x', []) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("replace()")
         .hasMessageContaining("STRING");
   }
@@ -65,11 +66,11 @@ class CypherStringFunctionSecondaryArgumentIssue6608Test extends TestHelper {
     // a LIST of delimiters is a valid second argument since issue #12396 (Neo4j 5: split('a', ['b'])), so the
     // refused shape is a list with an element that is not a string
     assertThatThrownBy(() -> consume("RETURN split('a', [1]) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("split()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> consume("RETURN split('a', true) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("split()")
         .hasMessageContaining("STRING");
   }
@@ -77,7 +78,7 @@ class CypherStringFunctionSecondaryArgumentIssue6608Test extends TestHelper {
   @Test
   void lTrimOfNonStringTrimCharacterIsAClientTypeError() {
     assertThatThrownBy(() -> consume("RETURN lTrim('a', []) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("lTrim()")
         .hasMessageContaining("STRING");
   }
@@ -85,7 +86,7 @@ class CypherStringFunctionSecondaryArgumentIssue6608Test extends TestHelper {
   @Test
   void rTrimOfNonStringTrimCharacterIsAClientTypeError() {
     assertThatThrownBy(() -> consume("RETURN rTrim('a', []) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("rTrim()")
         .hasMessageContaining("STRING");
   }
@@ -94,7 +95,7 @@ class CypherStringFunctionSecondaryArgumentIssue6608Test extends TestHelper {
   void btrimOfNonStringTrimCharacterIsAClientTypeError() {
     // 2-argument form: btrim(source, trimCharacter).
     assertThatThrownBy(() -> consume("RETURN btrim('a', []) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("trim()")
         .hasMessageContaining("STRING");
   }
@@ -103,7 +104,7 @@ class CypherStringFunctionSecondaryArgumentIssue6608Test extends TestHelper {
   void theSqlStyleThreeArgumentTrimFormRejectsANonStringTrimCharacter() {
     // trim(BOTH/LEADING/TRAILING char FROM string): char is args[1], source is args[2].
     assertThatThrownBy(() -> consume("RETURN trim(BOTH [] FROM 'a') AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("trim()")
         .hasMessageContaining("STRING");
   }
@@ -114,11 +115,11 @@ class CypherStringFunctionSecondaryArgumentIssue6608Test extends TestHelper {
     // so both report under the executor's own getName() spelling, same convention as the toUpper()/upper()
     // aliases in issue #5798.
     assertThatThrownBy(() -> consume("RETURN char.length([]) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("char_length()")
         .hasMessageContaining("STRING");
     assertThatThrownBy(() -> consume("RETURN char_length(5) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("char_length()")
         .hasMessageContaining("STRING");
   }
@@ -128,13 +129,13 @@ class CypherStringFunctionSecondaryArgumentIssue6608Test extends TestHelper {
   @Test
   void thePrimaryArgumentPositionsFixedByIssue5798StillReject() {
     assertThatThrownBy(() -> consume("RETURN split(5, ',') AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("split()");
     assertThatThrownBy(() -> consume("RETURN replace(5, 'a', 'b') AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("replace()");
     assertThatThrownBy(() -> consume("RETURN btrim('a', 1, []) AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("trim()");
   }
 

@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.LongRangeList;
@@ -123,7 +124,7 @@ class CypherCollFunctionParityIssue6403Test {
         "coll.unionAll(42, [1])" })
       assertThatThrownBy(() -> drain("RETURN " + call + " AS r"))
           .as("%s must report a client type error, not a server fault", call)
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("Type mismatch")
           .hasMessageContaining("but got INTEGER");
   }
@@ -144,7 +145,7 @@ class CypherCollFunctionParityIssue6403Test {
     // Found in code review: depth silently stayed at its default of 1 instead of raising, for any argument that
     // was neither null, a Number nor a Boolean.
     assertThatThrownBy(() -> drain("RETURN coll.flatten([[1, 2], [3]], 'x') AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("Type mismatch");
   }
 
@@ -158,7 +159,7 @@ class CypherCollFunctionParityIssue6403Test {
         .hasMessageContaining("out of range");
     // A non-numeric index used to reach ((Number) args[1]) and surface as a bare ClassCastException.
     assertThatThrownBy(() -> drain("RETURN coll.remove([1, 2], 'x') AS r"))
-        .isInstanceOf(CommandSemanticException.class)
+        .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("Type mismatch");
   }
 
