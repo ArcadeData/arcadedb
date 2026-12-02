@@ -20,7 +20,6 @@ package com.arcadedb.function.sql.graph;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.function.sql.FunctionOptions;
 import com.arcadedb.function.sql.math.SQLFunctionMathAbstract;
@@ -58,7 +57,9 @@ import java.util.Set;
  * Syntax: {@code bellmanFord(<sourceVertex>, <destinationVertex>, <weightEdgeFieldName> [, <direction>])}
  * <p>
  * Returns a list of RIDs representing the path from source to destination, or an empty list
- * if no path exists.
+ * if no path exists. A negative-weight cycle reachable from the source is refused, as {@code algo.bellmanford} reports it
+ * (issue #14891): no shortest path exists then. With direction BOTH every negative edge is walked both ways, so it is such a
+ * cycle of two.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -86,13 +87,10 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
       final Object[] params, final CommandContext context) {
     checkArity(params);
 
-    final Vertex sourceVertex = toVertex(params[0], context);
-    final Vertex destVertex = toVertex(params[1], context);
+    final Vertex sourceVertex = SQLFunctionPathFinder.toVertex(params[0], null, "sourceVertex");
+    final Vertex destVertex = SQLFunctionPathFinder.toVertex(params[1], null, "destinationVertex");
     final String weightProperty = FileUtils.getStringContent(params[2]);
     final String direction = parseDirectionParam(params);
-
-    if (sourceVertex == null || destVertex == null)
-      return new LinkedList<>();
 
     final Database db = context.getDatabase();
     final List<Vertex> vertices = getAllVertices(db);
@@ -194,9 +192,11 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
       }
     }
 
-    // Bellman-Ford: V-1 relaxation iterations
-    for (int iter = 0; iter < n - 1; iter++) {
-      boolean relaxed = false;
+    // Bellman-Ford: V-1 relaxation iterations, then one more pass that relaxes an edge only when a negative-weight cycle is
+    // reachable from the source (issue #14891). A pass that relaxes nothing has converged and makes the check pass moot.
+    boolean relaxed = true;
+    for (int iter = 0; iter < n && relaxed; iter++) {
+      relaxed = false;
       for (int e = 0; e < edgeList.size(); e++) {
         final int u = edgeList.get(e)[0];
         final int v = edgeList.get(e)[1];
@@ -207,9 +207,10 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
           relaxed = true;
         }
       }
-      if (!relaxed)
-        break;
     }
+    if (relaxed)
+      throw new IllegalArgumentException("bellmanFord(): a negative-weight cycle is reachable from the source vertex, so no "
+          + "shortest path exists (with direction BOTH every negative edge is walked both ways, a cycle of two)");
 
     if (dist[endIdx] == Double.MAX_VALUE)
       return new LinkedList<>();
@@ -231,17 +232,6 @@ public class SQLFunctionBellmanFord extends SQLFunctionMathAbstract {
     for (final Vertex v : path)
       result.add(v.getIdentity());
     return result;
-  }
-
-  private Vertex toVertex(final Object arg, final CommandContext context) {
-    if (arg instanceof Vertex v)
-      return v;
-    if (arg instanceof Identifiable id) {
-      final Record rec = id.getRecord();
-      if (rec instanceof Vertex v)
-        return v;
-    }
-    return null;
   }
 
   @SuppressWarnings("unchecked")
