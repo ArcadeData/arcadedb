@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.optimizer;
 
+import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
@@ -195,6 +196,10 @@ public class AnchorSelector {
     // side and reverse-traversing (which silently returns empty over unidirectional edges or a GAV).
     final Map<String, InListOperand> inListPredicates = extractInListPredicates(variable, plan);
 
+    // `<constant> IN var.list` and ANY(x IN var.list WHERE x = <constant>) over a list property indexed BY ITEM: the constant is one
+    // key of the index, as an equality's is (issue #13115)
+    final Map<String, Object> membershipPredicates = extractListMembershipPredicates(variable, plan);
+
     // An OR whose every disjunct is an equality or IN-list on an indexed property is a union of index seeks (issue #8723).
     // Over one property that is the IN-list seek above; over several it is a seek per property, tried further down. The
     // whole WHERE is still evaluated above the anchor, so a seek that finds a superset of the matching rows is safe.
@@ -210,11 +215,12 @@ public class AnchorSelector {
     // (issue #10775). Returning the first indexed property found made a non-unique index beat a UNIQUE one on the same
     // node depending on the property names, an equality on any index beat an IN-list on a unique one, and an equality
     // with no index at all kept an indexed range from being used. Candidates are tried in a fixed order - equality,
-    // IN-list, range, OR of seeks - each in the order the query writes them, and only a strictly cheaper one replaces
-    // the best so far, so a tie is decided by that order.
+    // IN-list, list membership, range, OR of seeks - each in the order the query writes them, and only a strictly cheaper one
+    // replaces the best so far, so a tie is decided by that order.
     AnchorSelection best = null;
 
-    if (!allPredicates.isEmpty() || !inListPredicates.isEmpty() || !rangePredicates.isEmpty() || !textPredicates.isEmpty()) {
+    if (!allPredicates.isEmpty() || !inListPredicates.isEmpty() || !rangePredicates.isEmpty() || !textPredicates.isEmpty()
+        || !membershipPredicates.isEmpty()) {
       final List<IndexStatistics> indexes = statisticsProvider.getIndexesForType(label);
 
       for (final Map.Entry<String, Object> property : allPredicates.entrySet()) {
@@ -279,6 +285,24 @@ public class AnchorSelector {
             cost,
             estimatedRows
         ));
+      }
+
+      // List membership over a BY ITEM index: the value is one item key, so one seek of it finds the records that hold the item. The
+      // WHERE stays above the anchor and runs on each record the seek yields (issue #13115)
+      for (final Map.Entry<String, Object> membership : membershipPredicates.entrySet()) {
+        final String propertyName = membership.getKey();
+        final IndexStatistics indexStats = findByItemIndex(indexes, propertyName);
+        if (indexStats == null || !statisticsProvider.isByItemKeyExact(label, propertyName))
+          continue;
+
+        final Object value = membership.getValue();
+        final double selectivity = seekSelectivity(indexStats, 1, typeCount);
+        final long estimatedRows = resolvesOneRow(indexStats, 1) ? 1 : Math.max(1L, (long) (typeCount * selectivity));
+        // The index is named by its own first property ("aliases by item"), which is what the cost model finds it under
+        final double cost = costModel.estimateIndexSeekCost(label, indexStats.getPropertyNames().getFirst(), selectivity);
+
+        best = cheaper(best, new AnchorSelection(variable, node, true, indexStats, propertyName, value,
+            Collections.singletonList(value), cost, estimatedRows));
       }
 
       for (final Map.Entry<String, List<RangePredicate>> rangeEntry : rangePredicates.entrySet())
@@ -863,6 +887,79 @@ public class AnchorSelector {
 
       predicates.putIfAbsent(propAccess.getPropertyName(), operand);
     }
+  }
+
+  /** The single-property index over {@code propertyName} keyed by item, or null: its key is one item of the list, not the list. */
+  private static IndexStatistics findByItemIndex(final List<IndexStatistics> indexes, final String propertyName) {
+    if (indexes == null)
+      return null;
+    final String byItem = propertyName + ColumnarIndex.BY_ITEM_SUFFIX;
+    for (final IndexStatistics index : indexes)
+      if (index.getPropertyNames().size() == 1 && index.getPropertyNames().getFirst().equals(byItem))
+        return index;
+    return null;
+  }
+
+  /**
+   * The list properties of {@code variable} a WHERE conjunct tests for one constant item, by property (issue #13115): a literal or a
+   * parameter {@code IN variable.property}, and {@code ANY(x IN variable.property WHERE x = <constant>)}, the same test written as a
+   * list predicate. Only the top-level AND chain is read, so a predicate that is not always applied (under OR, XOR or NOT) is never
+   * taken for one. The value is kept as {@link #putSeekValue} keeps it, and a null literal is left out: null is a member of no
+   * list, and the scan says so.
+   */
+  private Map<String, Object> extractListMembershipPredicates(final String variable, final LogicalPlan plan) {
+    final Map<String, Object> predicates = new LinkedHashMap<>();
+    if (plan.getWhereFilters() != null)
+      for (final WhereClause whereClause : plan.getWhereFilters())
+        collectListMembership(variable, whereClause.getConditionExpression(), predicates);
+    return predicates;
+  }
+
+  private void collectListMembership(final String variable, final BooleanExpression expression, final Map<String, Object> predicates) {
+    if (expression instanceof BooleanWrapperExpression wrapper)
+      collectListMembership(variable, wrapper.getBooleanExpression(), predicates);
+    else if (expression instanceof LogicalExpression logical) {
+      if (logical.getOperator() == LogicalExpression.Operator.AND) {
+        collectListMembership(variable, logical.getLeft(), predicates);
+        collectListMembership(variable, logical.getRight(), predicates);
+      }
+    } else if (expression instanceof InExpression in) {
+      // x IN var.list: the right side is the property itself, one expression (a list literal or a parameter there is the IN-list seek)
+      if (in.getList() != null && in.getList().size() == 1 && in.getList().getFirst() instanceof PropertyAccessExpression list
+          && list.getVariableName().equals(variable))
+        putMembershipValue(predicates, list.getPropertyName(), in.getExpression());
+    } else if (expression instanceof BooleanCoercionExpression coercion
+        && coercion.getExpression() instanceof ListPredicateExpression any
+        && any.getPredicateType() == ListPredicateExpression.PredicateType.ANY
+        && any.getListExpression() instanceof PropertyAccessExpression list && list.getVariableName().equals(variable)) {
+      // ANY(x IN var.list WHERE x = <constant>), the constant on either side of the equality
+      final ComparisonExpression equality = equalityOf(any.getWhereExpression());
+      if (equality == null)
+        return;
+      if (isItemVariable(equality.getLeft(), any.getVariable()))
+        putMembershipValue(predicates, list.getPropertyName(), equality.getRight());
+      else if (isItemVariable(equality.getRight(), any.getVariable()))
+        putMembershipValue(predicates, list.getPropertyName(), equality.getLeft());
+    }
+  }
+
+  private static ComparisonExpression equalityOf(final Expression expression) {
+    final ComparisonExpression comparison = switch (expression) {
+      case ComparisonExpressionWrapper wrapper -> wrapper.getComparison();
+      case BooleanWrapperExpression wrapper when wrapper.getBooleanExpression() instanceof ComparisonExpression inner -> inner;
+      case null, default -> null;
+    };
+    return comparison != null && comparison.getOperator() == ComparisonExpression.Operator.EQUALS ? comparison : null;
+  }
+
+  private static boolean isItemVariable(final Expression expression, final String itemVariable) {
+    return expression instanceof VariableExpression variable && variable.getVariableName().equals(itemVariable);
+  }
+
+  private static void putMembershipValue(final Map<String, Object> predicates, final String property, final Expression value) {
+    if (value instanceof LiteralExpression literal && literal.getValue() == null)
+      return;
+    putSeekValue(predicates, property, value);
   }
 
   /**
