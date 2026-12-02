@@ -202,9 +202,9 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
         }
 
         if (lastStep instanceof ScriptLineStep step) {
-          ((InternalResultSet) finalResult).setPlan(step.plan);
+          ((InternalResultSet) finalResult).setPlan(step.plan());
           // the rows are drained, so a SELECT ... FACETS on the last line has its facets computed: they are the script's
-          ((InternalResultSet) finalResult).setFacets(step.plan.getFacets());
+          ((InternalResultSet) finalResult).setFacets(step.plan().getFacets());
         }
       }
     }
@@ -229,8 +229,27 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
   }
 
   public void chain(final InternalExecutionPlan nextPlan) {
+    chain(new ScriptLineStep(nextPlan, context));
+  }
+
+  /**
+   * Chains a line planned when the script reaches it (issue #14779): planned up front, a statement missed what the statements
+   * before it changed in the schema, a type or a bucket they created or an index they dropped.
+   */
+  public void chain(final Statement statement) {
+    chain(statement, false, 0);
+  }
+
+  /**
+   * @param noCache plans the statement without the execution plan cache
+   * @param rowCap  the rows the caller reads at most from this line, {@code 0} for none
+   */
+  public void chain(final Statement statement, final boolean noCache, final int rowCap) {
+    chain(new ScriptLineStep(statement, noCache, rowCap, context));
+  }
+
+  private void chain(final ScriptLineStep nextStep) {
     final ScriptLineStep lastStep = steps.isEmpty() ? null : steps.getLast();
-    final ScriptLineStep nextStep = new ScriptLineStep(nextPlan, context);
     if (lastStep != null)
       nextStep.setPrevious(lastStep);
 

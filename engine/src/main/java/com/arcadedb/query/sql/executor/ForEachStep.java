@@ -93,7 +93,7 @@ public class ForEachStep extends AbstractExecutionStep {
     subCtx1.setParent(context);
     final ScriptExecutionPlan plan = new ScriptExecutionPlan(subCtx1);
     for (final Statement stm : body)
-      plan.chain(stm.createExecutionPlan(subCtx1));
+      plan.chain(stm);
 
     return plan;
   }

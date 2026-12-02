@@ -261,7 +261,7 @@ public class RetryStep extends AbstractExecutionStep {
 
     final ScriptExecutionPlan plan = new ScriptExecutionPlan(subCtx1);
     for (Statement stm : body)
-      plan.chain(stm.createExecutionPlan(subCtx1));
+      plan.chain(stm);
 
     return plan;
   }
