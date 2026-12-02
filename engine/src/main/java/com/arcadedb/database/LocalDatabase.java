@@ -1020,16 +1020,22 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
       final DatabaseContext.DatabaseContextTL current =
           DatabaseContext.INSTANCE.getContext(LocalDatabase.this.getDatabasePath());
+      final TransactionContext committing = current.getLastTransaction();
       try {
         schema.saveConfigurationBeforeCommit();
-        final Binary result = current.getLastTransaction().commit();
+        final Binary result = committing.commit();
         if (result != null) {
           stats.writeTx.incrementAndGet();
           markModified();
         } else
           stats.readTx.incrementAndGet();
       } finally {
-        current.popIfNotLastTransaction();
+        // A COMMIT REFUSED BEFORE IT STARTED (ROLLBACK-ONLY AFTER A STATEMENT THAT COULD NOT BE TAKEN BACK, A TERMINATED QUERY, A NODE
+        // THAT CANNOT TAKE WRITES) LEAVES THE TRANSACTION BEGUN, FOR THE CALLER TO ROLL BACK (TransactionContext.commit1stPhase). A
+        // NESTED ONE POPPED HERE WAS DROPPED LIVE: NEVER ROLLED BACK, ITS EXPLICIT LOCKS AND COMPLETION CALLBACKS NEVER RELEASED, AND
+        // THE ROLLBACK() THE EXCEPTION ASKS FOR ROLLED BACK THE ENCLOSING TRANSACTION INSTEAD
+        if (committing.getStatus() != TransactionContext.STATUS.BEGUN)
+          current.popIfNotLastTransaction();
         // AFTER THE POP, AND FOR A FAILED COMMIT TOO: THE DDL IT RAN STANDS EITHER WAY (#8635). WRITTEN WITH THE INTERRUPT FLAG
         // CLEARED AND HANDED BACK AFTER: A COMMIT CANCELLED IN ITS 2ND PHASE CARRIES THE FLAG OUT (#10416), AND A CHANNEL WRITTEN
         // BY A THREAD WITH THE FLAG SET IS CLOSED UNDER THE WRITE
