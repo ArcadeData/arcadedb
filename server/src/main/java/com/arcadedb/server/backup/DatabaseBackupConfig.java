@@ -42,9 +42,20 @@ public class DatabaseBackupConfig {
   public static final int MAX_COMPRESSION_THREADS = 256;
   public static final int MIN_MAX_MB_PER_SECOND   = 0;
 
+  /** What {@link #isEnabled()} answers when neither this configuration nor the server defaults say. */
+  private static final boolean DEFAULT_ENABLED       = true;
+  /** What {@link #getRunOnServer()} answers when neither this configuration nor the server defaults say. */
+  private static final String  DEFAULT_RUN_ON_SERVER = "$leader";
+
   private final String          databaseName;
-  private       boolean         enabled     = true;
-  private       String          runOnServer = "$leader";
+  /**
+   * {@code null} means "not said here": {@link #mergeWithDefaults} then takes the server default, and without one
+   * {@link #isEnabled()} answers {@link #DEFAULT_ENABLED}. A flag that started out {@code true} could never be told from one the
+   * operator wrote, so a database entry that did not mention it always overrode a server default of {@code false}.
+   */
+  private       Boolean         enabled;
+  /** {@code null} means "not said here", the same way as {@link #enabled}; the fallback is {@link #DEFAULT_RUN_ON_SERVER}. */
+  private       String          runOnServer;
   private       ScheduleConfig  schedule;
   private       RetentionConfig retention;
   /**
@@ -131,6 +142,14 @@ public class DatabaseBackupConfig {
     if (defaults == null)
       return;
 
+    // THE SAME RULE AS THE COMPRESSION OVERRIDES BELOW: A DATABASE THAT SET NOTHING INHERITS THE SERVER DEFAULT, ONE THAT SET A
+    // VALUE KEEPS IT. A DATABASE WITHOUT AN ENTRY GETS THE DEFAULTS' VALUES (AutoBackupConfig.getEffectiveConfig), SO A DATABASE
+    // WITH AN ENTRY THAT ONLY CHANGES ITS SCHEDULE HAS TO GET THEM TOO
+    if (this.enabled == null)
+      this.enabled = defaults.enabled;
+    if (this.runOnServer == null)
+      this.runOnServer = defaults.runOnServer;
+
     if (this.schedule == null)
       this.schedule = defaults.schedule;
     else if (defaults.schedule != null)
@@ -156,7 +175,7 @@ public class DatabaseBackupConfig {
   }
 
   public boolean isEnabled() {
-    return enabled;
+    return enabled != null ? enabled : DEFAULT_ENABLED;
   }
 
   public void setEnabled(final boolean enabled) {
@@ -164,7 +183,7 @@ public class DatabaseBackupConfig {
   }
 
   public String getRunOnServer() {
-    return runOnServer;
+    return runOnServer != null ? runOnServer : DEFAULT_RUN_ON_SERVER;
   }
 
   public void setRunOnServer(final String runOnServer) {
@@ -216,8 +235,8 @@ public class DatabaseBackupConfig {
    */
   public JSONObject toJSON() {
     final JSONObject json = new JSONObject();
-    json.put("enabled", enabled);
-    json.put("runOnServer", runOnServer);
+    json.put("enabled", isEnabled());
+    json.put("runOnServer", getRunOnServer());
 
     if (schedule != null)
       json.put("schedule", schedule.toJSON());
