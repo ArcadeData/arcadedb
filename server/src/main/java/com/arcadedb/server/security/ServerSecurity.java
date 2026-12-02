@@ -906,6 +906,7 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
     final String name = userConfiguration.getString("name");
     // Before the replication below: the entry it submits is applied by every peer, which does not check the name again
     UserNameCheck.requireStorableName(name);
+    requireReadableDatabases(userConfiguration);
 
     final HAServerPlugin ha = server != null ? server.getHA() : null;
     if (ha == null) {
@@ -1011,11 +1012,23 @@ public class ServerSecurity implements ServerPlugin, SecurityManager {
   }
 
   /**
+   * Refuses a user whose per-database group lists the permission evaluator cannot read (see {@link SecurityDefinitionCheck}). Stored
+   * as it came, such a user answered every request that reached a database with an internal error, and an HA cluster replicated it.
+   * Before the replication, like the name check: the entry is applied by every peer, which does not check it again.
+   */
+  private static void requireReadableDatabases(final JSONObject userConfiguration) {
+    final String problem = SecurityDefinitionCheck.userDatabasesProblem(userConfiguration);
+    if (problem != null)
+      throw new IllegalArgumentException(problem);
+  }
+
+  /**
    * Cluster-aware {@link #updateUser}. See {@link #createUserClusterWide} for why this exists; the payload is
    * built by replacing the named user in the current list rather than appending, so the replicated snapshot
    * carries exactly one entry per user.
    */
   public void updateUserClusterWide(final JSONObject userConfiguration) {
+    requireReadableDatabases(userConfiguration);
     final HAServerPlugin ha = server != null ? server.getHA() : null;
     if (ha == null) {
       // updateUser() itself revokes the principal's sessions when the password changed.
