@@ -63,6 +63,12 @@ public class ExporterContext {
    * rather than removed and no mixed-resolution answer is a consistent one.
    */
   public final AtomicLong vanishedTimeSeriesBlocks = new AtomicLong();
+  /**
+   * Edges of a selected edge type that were left out because the type filters ({@code includeTypes} / {@code excludeTypes}) left out
+   * the vertex type of one of their endpoints. The export is consistent without them, which is why this is reported and does not fail
+   * the export: written, they would make a file the importer refuses.
+   */
+  public final AtomicLong skippedEdges = new AtomicLong();
   public       long       startedOn;
   public       long       lastLapOn;
   public       long       lastDocuments;
