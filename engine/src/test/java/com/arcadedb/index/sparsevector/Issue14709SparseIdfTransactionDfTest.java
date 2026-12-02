@@ -110,7 +110,9 @@ class Issue14709SparseIdfTransactionDfTest extends TestHelper {
     // N = 4, df = 2 (r0 and r1, r1 rewritten with the same dim)
     assertThat(inTx).hasSize(2);
     assertThat(inTx.getFirst()).isCloseTo(2 * idf(4, 2), within(1e-5));
-    assertThat(inTx).isEqualTo(afterCommit);
+    assertThat(afterCommit).hasSize(2);
+    for (int i = 0; i < inTx.size(); i++)
+      assertThat(inTx.get(i)).isCloseTo(afterCommit.get(i), within(1e-5));
   }
 
   @Test

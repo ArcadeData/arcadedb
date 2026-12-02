@@ -1122,6 +1122,9 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
    * per-bucket searches of a fan-out are, so the counting takes about what counting one bucket's postings does. It runs on
    * the calling thread alone when the caller holds uncommitted changes (a worker could not see a segment its transaction
    * flushed) or is itself a pool worker.
+   * <p>
+   * Inside a transaction both counts are the transaction's view: {@code N} counts its pending rows, so {@code df} counts the
+   * vectors its overlay leaves the touched rows with instead of their committed postings (issue #14709).
    */
   public float[] effectiveWeights(final int[] queryIndices, final float[] queryValues) {
     return effectiveWeights(queryIndices, queryValues, WorkGuard.forCommandDeadline(null));
