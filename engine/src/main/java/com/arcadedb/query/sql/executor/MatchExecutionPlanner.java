@@ -578,6 +578,46 @@ public class MatchExecutionPlanner {
    */
   private List<EdgeTraversal> getTopologicalSortedSchedule(final Map<String, Long> estimatedRootEntries, final Pattern pattern,
       final Schema schema) {
+    final List<EdgeTraversal> schedule = buildSchedule(estimatedRootEntries, pattern, schema, null);
+    if (isWalkable(schedule))
+      return schedule;
+
+    // THE FIRST START LEFT A NODE THAT WAITS FOR ANOTHER ONE (A where: THAT READS ITS ALIAS THROUGH $matched) TO A LATER PASS THAT STARTS FROM A NODE NO
+    // EDGE HAS REACHED: ITS HOPS WOULD LEAVE FROM AN ALIAS NOTHING BOUND AND ANSWER NO ROWS (A PASS THAT SCHEDULES NO EDGE IS UNDONE, ISSUE #12943, BUT
+    // ONE THAT SCHEDULES AN EDGE IS NOT). THE FIRST START THAT SCHEDULES A WALK EACH HOP OF WHICH LEAVES FROM A BOUND ALIAS IS TAKEN INSTEAD
+    for (final String alias : pattern.aliasToNode.keySet()) {
+      final List<EdgeTraversal> other;
+      try {
+        other = buildSchedule(estimatedRootEntries, pattern, schema, alias);
+      } catch (final CommandExecutionException | AssertionError e) {
+        continue;
+      }
+      if (other != null && isWalkable(other))
+        return other;
+    }
+    return schedule;
+  }
+
+  /** Whether every hop of {@code schedule} leaves from an alias an earlier hop bound, the first one from its own start. */
+  private static boolean isWalkable(final List<EdgeTraversal> schedule) {
+    final Set<String> bound = new HashSet<>();
+    for (final EdgeTraversal hop : schedule) {
+      final String from = hop.out ? hop.edge.out.alias : hop.edge.in.alias;
+      final String to = hop.out ? hop.edge.in.alias : hop.edge.out.alias;
+      if (!bound.isEmpty() && !bound.contains(from))
+        return false;
+      bound.add(from);
+      bound.add(to);
+    }
+    return true;
+  }
+
+  /**
+   * @param forcedStart the alias the first pass starts from, or null for the first one the roots' sizes and the dependencies allow; null is
+   *                    answered when {@code forcedStart} cannot start a pass
+   */
+  private List<EdgeTraversal> buildSchedule(final Map<String, Long> estimatedRootEntries, final Pattern pattern, final Schema schema,
+      final String forcedStart) {
     final List<EdgeTraversal> resultingSchedule = new ArrayList<>();
     final Map<String, Set<String>> remainingDependencies = getDependencies(pattern);
     final Set<PatternNode> visitedNodes = new HashSet<>();
@@ -617,6 +657,13 @@ public class MatchExecutionPlanner {
       //    edge's source when the source can be a root itself: started from, the node would have to walk the edge backwards
       //    (issue #10216). It is taken anyway when nothing else can start
       PatternNode startingNode = null;
+      if (forcedStart != null && resultingSchedule.isEmpty()) {
+        final PatternNode forced = pattern.aliasToNode.get(forcedStart);
+        if (forced == null || !remainingDependencies.get(forcedStart).isEmpty())
+          return null;
+        startingNode = forced;
+        remainingStarts.remove(forcedStart);
+      }
       for (int pass = 0; pass < 2 && startingNode == null; pass++) {
         final List<String> startsToRemove = new ArrayList<>();
         for (final String currentAlias : remainingStarts) {
