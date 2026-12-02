@@ -21,8 +21,11 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.TestHelper;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.schema.Schema;
 import org.junit.jupiter.api.Test;
 
@@ -233,5 +236,50 @@ class TruncateBucketStatementExecutionTest extends TestHelper {
       assertThat((String) row.getProperty("bucketName")).isEqualTo("StandaloneBucket");
       result.close();
     });
+  }
+
+  /**
+   * The {@code _out_edges} / {@code _in_edges} buckets of a vertex type belong to no type, so the guard of the vertex and edge
+   * buckets did not see them: truncating one was accepted and left the vertices with edge lists that point at records that no
+   * longer exist.
+   */
+  @Test
+  void truncateNotEmptyEdgeListBucketOfAVertexTypeIsRefused() {
+    final Schema schema = database.getSchema();
+    schema.createVertexType("Person");
+    schema.createEdgeType("Knows");
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("Person").set("name", "a").save();
+      final MutableVertex b = database.newVertex("Person").set("name", "b").save();
+      a.newEdge("Knows", b).save();
+    });
+
+    final String vertexBucket = schema.getType("Person").getBuckets(false).get(0).getName();
+    for (final String edgeListBucket : new String[] { InternalBucketNaming.outEdgesBucketName(vertexBucket),
+        InternalBucketNaming.inEdgesBucketName(vertexBucket) }) {
+      assertThat(database.countBucket(edgeListBucket)).isPositive();
+      assertThatThrownBy(() -> database.command("sql", "TRUNCATE BUCKET " + edgeListBucket)).isInstanceOf(ObjectInUseException.class)
+          .hasMessageContaining("UNSAFE").hasMessageContaining("Person");
+      assertThat(database.countBucket(edgeListBucket)).isPositive();
+    }
+
+    try (final ResultSet rs = database.query("sql", "SELECT out('Knows').size() AS n FROM Person WHERE name = 'a'")) {
+      assertThat(rs.next().<Number>getProperty("n").intValue()).isEqualTo(1);
+    }
+    try (final ResultSet rs = database.command("sql", "CHECK DATABASE")) {
+      assertThat(rs.next().<Number>getProperty("totalErrors").intValue()).isZero();
+    }
+  }
+
+  /** Nothing points into an empty edge-list bucket, so there is nothing to protect. */
+  @Test
+  void truncateEmptyEdgeListBucketOfAVertexTypeIsAllowed() {
+    final Schema schema = database.getSchema();
+    schema.createVertexType("Person");
+    final String edgeListBucket = InternalBucketNaming.outEdgesBucketName(schema.getType("Person").getBuckets(false).get(0).getName());
+
+    try (final ResultSet rs = database.command("sql", "TRUNCATE BUCKET " + edgeListBucket)) {
+      assertThat(rs.next().<String>getProperty("operation")).isEqualTo("truncate bucket");
+    }
   }
 }

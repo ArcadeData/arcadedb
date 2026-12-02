@@ -113,6 +113,18 @@ public class InternalBucketNaming {
   }
 
   /**
+   * The vertex bucket an edge-list bucket name is derived from ({@code V_0} for {@code V_0_out_edges} and {@code V_0_in_edges}),
+   * or {@code null} when the name is not shaped like an edge-list bucket's. The inverse of {@link #outEdgesBucketName} and
+   * {@link #inEdgesBucketName}.
+   */
+  public static String vertexBucketOfEdgeListBucket(final String bucketName) {
+    for (final Convention convention : new Convention[] { Convention.OUT_EDGES, Convention.IN_EDGES })
+      if (bucketName.length() > convention.suffix().length() && bucketName.endsWith(convention.suffix()))
+        return bucketName.substring(0, bucketName.length() - convention.suffix().length());
+    return null;
+  }
+
+  /**
    * Whether the name is shaped like an external-property bucket's. Used to warn a user creating a bucket that would
    * collide with the pairing before the collision turns into a {@code SchemaException} on a later property change.
    */

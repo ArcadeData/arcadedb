@@ -21,6 +21,9 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.TestHelper;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.schema.Schema;
 
 import org.junit.jupiter.api.Test;
@@ -54,5 +57,48 @@ class DropBucketStatementExecutionTest extends TestHelper {
 
       assertThat(schema.existsBucket(bucket.getName())).isFalse();
     }
+  }
+
+  /**
+   * The {@code _out_edges} / {@code _in_edges} buckets of a vertex type belong to no type, but every vertex of the type points into
+   * them: dropping one used to be accepted, after which the traversals answered fewer edges than exist and CHECK DATABASE reported
+   * the missing edge lists.
+   */
+  @Test
+  void dropEdgeListBucketOfAVertexTypeIsRefused() {
+    final Schema schema = database.getSchema();
+    schema.createVertexType("Person");
+    schema.createEdgeType("Knows");
+    database.transaction(() -> {
+      final MutableVertex a = database.newVertex("Person").set("name", "a").save();
+      final MutableVertex b = database.newVertex("Person").set("name", "b").save();
+      a.newEdge("Knows", b).save();
+    });
+
+    final String vertexBucket = schema.getType("Person").getBuckets(false).get(0).getName();
+    for (final String edgeListBucket : new String[] { InternalBucketNaming.outEdgesBucketName(vertexBucket),
+        InternalBucketNaming.inEdgesBucketName(vertexBucket) }) {
+      assertThatThrownBy(() -> database.command("sql", "DROP BUCKET " + edgeListBucket)).isInstanceOf(InvalidArgumentException.class)
+          .hasMessageContaining(edgeListBucket).hasMessageContaining("Person");
+      assertThat(schema.existsBucket(edgeListBucket)).isTrue();
+    }
+
+    try (final ResultSet rs = database.query("sql", "SELECT out('Knows').size() AS n FROM Person WHERE name = 'a'")) {
+      assertThat(rs.next().<Number>getProperty("n").intValue()).isEqualTo(1);
+    }
+    try (final ResultSet rs = database.command("sql", "CHECK DATABASE")) {
+      assertThat(rs.next().<Number>getProperty("totalErrors").intValue()).isZero();
+    }
+  }
+
+  /** A bucket that only happens to end like an edge-list bucket, with no vertex bucket behind the name, is an ordinary bucket. */
+  @Test
+  void dropBucketNamedLikeAnEdgeListBucketWithoutAnOwnerIsAllowed() {
+    final Schema schema = database.getSchema();
+    schema.createBucket("Orphan_0_out_edges");
+
+    database.command("sql", "DROP BUCKET Orphan_0_out_edges").close();
+
+    assertThat(schema.existsBucket("Orphan_0_out_edges")).isFalse();
   }
 }

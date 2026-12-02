@@ -28,6 +28,7 @@ import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.VertexType;
 
 import java.util.Map;
 import java.util.Objects;
@@ -89,6 +90,12 @@ public class DropBucketStatement extends DDLStatement {
     // a bucket that belongs to a type is not one this statement drops: the caller's mistake, answered 400 (issue #12436)
     if (type != null)
       throw new InvalidArgumentException("Cannot drop bucket '" + bucketName + "' because used by type '" + type.getName() + "'");
+
+    // the edge-list buckets of a vertex type belong to no type either, but its vertices point into them
+    final VertexType edgeListOwner = vertexTypeOwningEdgeListBucket(database.getSchema(), bucketName);
+    if (edgeListOwner != null)
+      throw new InvalidArgumentException(
+          "Cannot drop bucket '" + bucketName + "' because it holds the edge lists of the vertices of type '" + edgeListOwner.getName() + "'");
 
     // REMOVE CACHE OF COMMAND RESULTS IF ACTIVE
     database.getSchema().dropBucket(bucketName);
