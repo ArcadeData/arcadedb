@@ -5394,14 +5394,15 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   // Merge incoming values onto the matched record (explicit update_columns, else all non-key props).
-  // Skips @-fields and absent/null columns (so a field cannot be nulled here), and edge out/in -
-  // writing those via set() would bypass the graph engine's vertex edge-list bookkeeping.
+  // Skips the record's metadata (@rid, @type...; any other @-prefixed name is an ordinary property), absent/null columns (so a
+  // field cannot be nulled here), and edge out/in - writing those via set() would bypass the graph engine's vertex edge-list
+  // bookkeeping.
   private void applyConflictUpdates(final InsertContext ctx, final GrpcRecord r, final boolean isEdge,
       final MutableDocument existing) {
     final boolean mergeAll = ctx.updateCols.isEmpty();
     final Iterable<String> cols = mergeAll ? r.getPropertiesMap().keySet() : ctx.updateCols;
     for (final String col : cols) {
-      if (col.startsWith("@"))
+      if (MutableDocument.isReservedName(col))
         continue;
       if (mergeAll && ctx.keyColsSet.contains(col))
         continue;
@@ -5772,8 +5773,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   private void applyGrpcRecord(MutableDocument doc, GrpcRecord r) {
     r.getPropertiesMap().forEach((k, grpcVal) -> {
-      // Skip system fields
-      if (k.startsWith("@"))
+      // Skip the record's metadata, not every @-prefixed name: `@special` is an ordinary property
+      if (MutableDocument.isReservedName(k))
         return;
       Object javaVal = fromGrpcValue(grpcVal);
       if (LogManager.instance().isLoggable(this, Level.FINE))
@@ -5785,8 +5786,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   private void applyGrpcRecord(MutableVertex vertex, GrpcRecord r) {
     r.getPropertiesMap().forEach((k, grpcVal) -> {
-      // Skip system fields
-      if (k.startsWith("@"))
+      // Skip the record's metadata, not every @-prefixed name: `@special` is an ordinary property
+      if (MutableDocument.isReservedName(k))
         return;
       Object javaVal = fromGrpcValue(grpcVal);
       if (LogManager.instance().isLoggable(this, Level.FINE))
@@ -5803,8 +5804,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final Object[] pairs = new Object[properties.size() * 2];
     int used = 0;
     for (final Map.Entry<String, GrpcValue> entry : properties.entrySet()) {
-      // Skip system fields
-      if (entry.getKey().startsWith("@"))
+      // Skip the record's metadata (@rid, @type, @cat, @in, @out...), which a row read from the database carries: any other
+      // @-prefixed name is an ordinary property (MutableDocument.isReservedName)
+      if (MutableDocument.isReservedName(entry.getKey()))
         continue;
       final Object javaVal = fromGrpcValue(entry.getValue());
       if (LogManager.instance().isLoggable(this, Level.FINE))
