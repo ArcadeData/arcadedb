@@ -69,6 +69,7 @@ import com.arcadedb.query.opencypher.ast.CypherTransactionStatement;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.OpenCypherExplainExecutionPlan;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser.ParsedQuery;
 import com.arcadedb.query.opencypher.parser.ReturnScope;
@@ -78,6 +79,7 @@ import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.parser.ExplainResultSet;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -134,6 +136,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
    */
   private static final String WHEN_BRANCH_KEY_PREFIX = "\u0000WHEN#";
   private static final String ELSE_BRANCH_KEY_PREFIX = "\u0000ELSE\u0000";
+
+  /** The plan text of an EXPLAIN of a statement that is run directly, around the kind of the command (issue #13927). */
+  private static final String EXPLAIN_COMMAND_HEADER       = "OpenCypher Query Plan\n=====================\n";
+  private static final String EXPLAIN_COMMAND_NOT_EXECUTED = "\nThe command is described, not executed: EXPLAIN runs nothing.\n";
 
   /** Columns of {@code SHOW USERS} and {@code SHOW CURRENT USER}. */
   private static final List<String> USER_COLUMNS = List.of("user", "databases");
@@ -295,6 +301,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       if (!explain && statement instanceof CypherAdminStatement admin && admin.isTransactionsCommand())
         return executeAdmin(admin, actualQuery, effectiveParameters);
 
+      // An EXPLAIN of a statement that is run directly, not planned, describes it and runs nothing, as in Neo4j (issue #13927)
+      if (explain && isRunWithoutPlan(statement))
+        return explainCommandOnly(statement);
+
       // SHOW CONSTRAINTS / SHOW INDEXES are answered from the schema (issue #9706)
       if (!explain && statement instanceof CypherShowSchemaStatement show)
         return CypherSchemaCommands.execute(database, show, actualQuery, effectiveParameters);
@@ -316,6 +326,40 @@ public class OpenCypherQueryEngine implements QueryEngine {
   @Override
   public ResultSet query(final String query, final ContextConfiguration configuration, final Object... parameters) {
     return query(query, configuration, convertPositionalParameters(parameters));
+  }
+
+  /**
+   * Whether the statement is one {@link #command} hands to an executor of its own in place of the planner: a schema command
+   * (CREATE/DROP INDEX and CONSTRAINT), a user or transactions command, a SESSION statement, SHOW INDEXES/CONSTRAINTS, SHOW
+   * PROCEDURES/FUNCTIONS. The
+   * planner has no steps for any of them, so their EXPLAIN is answered by {@link #explainCommandOnly} before the dispatch,
+   * which would run them. A transaction control is not one of them: command() runs it whichever prefix it carries, and
+   * {@link #analyze} says so (issue #12232).
+   */
+  private static boolean isRunWithoutPlan(final CypherStatement statement) {
+    return statement instanceof CypherDDLStatement || statement instanceof CypherAdminStatement
+        || statement instanceof CypherSessionStatement || statement instanceof CypherShowSchemaStatement
+        || statement instanceof CypherShowRoutinesStatement;
+  }
+
+  /**
+   * The plan of an EXPLAIN of a statement that is run directly (see {@link #isRunWithoutPlan}): the command, and the fact that
+   * nothing was executed. The statement is not handed to the executor that would run it, and the plan names its kind only: none
+   * of its arguments, so no password of a user command.
+   */
+  private static ResultSet explainCommandOnly(final CypherStatement statement) {
+    final String command;
+    if (statement instanceof CypherDDLStatement ddl)
+      command = "DDL " + ddl.getKind();
+    else if (statement instanceof CypherAdminStatement admin)
+      command = "ADMIN " + admin.getKind();
+    else if (statement instanceof CypherSessionStatement session)
+      command = "SESSION " + session.getKind();
+    else if (statement instanceof CypherShowRoutinesStatement routines)
+      command = "SHOW " + routines.getKind();
+    else
+      command = "SHOW " + ((CypherShowSchemaStatement) statement).getKind();
+    return new ExplainResultSet(new OpenCypherExplainExecutionPlan(EXPLAIN_COMMAND_HEADER + command + EXPLAIN_COMMAND_NOT_EXECUTED));
   }
 
   /**
@@ -560,6 +604,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // See the EXPLAIN note in query(): a plan can be inspected before the values are known.
       if (!explain)
         checkParametersAreBound(parsed.parameters(), effectiveParameters);
+
+      // An EXPLAIN of a statement that is run directly, not planned, describes it and runs nothing, as in Neo4j (issue #13927)
+      if (explain && isRunWithoutPlan(statement))
+        return explainCommandOnly(statement);
 
       // DDL statements (constraints) are executed directly without the planner pipeline
       if (statement instanceof CypherDDLStatement)
