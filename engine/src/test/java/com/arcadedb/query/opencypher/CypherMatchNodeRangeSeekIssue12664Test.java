@@ -194,6 +194,15 @@ class CypherMatchNodeRangeSeekIssue12664Test {
         "MATCH (a:P {id: 5}) OPTIONAL MATCH (n:%s) WHERE n.id > $lo RETURN n.id AS id",
         "MATCH (a:P {id: 5}) OPTIONAL MATCH (n:%s) WHERE n.id > 100000 RETURN n.id AS id",
         "WITH $none AS lo MATCH (n:%s) WHERE n.id > lo RETURN n.id AS id",
+        // a null bound is null for every vertex, whatever the rows around it hold
+        "UNWIND [1, 2] AS x MATCH (n:%s) WHERE n.id > $none RETURN n.id AS id",
+        "UNWIND [null, 990, null, 995, 'a'] AS lo MATCH (n:%s) WHERE n.id > lo RETURN n.id AS id",
+        "UNWIND [null, 990, null, 995] AS lo MATCH (n:%s) WHERE n.id >= 5 AND n.id < lo RETURN n.id AS id",
+        "UNWIND [null, 'c19', null, 'c5'] AS p MATCH (n:%s) WHERE n.city STARTS WITH p RETURN n.id AS id",
+        "UNWIND [1, 2] AS x MATCH (n:%s) WHERE n.city STARTS WITH $none RETURN n.id AS id",
+        "UNWIND [1, 2] AS x MATCH (n:%s) WHERE n.id > 990 AND n.city > $none RETURN n.id AS id",
+        "MATCH (a:P {id: 5}) OPTIONAL MATCH (n:%s) WHERE n.id > $none RETURN n.id AS id",
+        "UNWIND [null, 990] AS lo OPTIONAL MATCH (n:%s) WHERE n.id > lo RETURN n.id AS id",
         "WITH 11.5 AS lo, 11.9 AS hi MATCH (n:%s) WHERE n.id > lo AND n.id < hi RETURN n.id AS id",
         "WITH 11.5 AS lo, 13.2 AS hi MATCH (n:%s) WHERE n.id >= lo AND n.id <= hi RETURN n.id AS id",
         "WITH 1e19 AS lo MATCH (n:%s) WHERE n.id < lo RETURN n.id AS id",
@@ -234,6 +243,81 @@ class CypherMatchNodeRangeSeekIssue12664Test {
         differences.add(pair[0] + " | " + indexed + " | " + scanned);
     }
     assertThat(differences).as("statement | with the index | without the index").isEmpty();
+  }
+
+  /**
+   * A statement over many input rows used to walk the label once per row for the rows whose bound the index cannot take, where the
+   * walk of such a statement is cached and replayed for the rows that follow it (issue #6602). A null bound is null for every
+   * vertex and needs no walk at all, and a bound of a kind no key holds gives the cached walk back after a few rows.
+   */
+  @Test
+  void rowsTheIndexCannotTakeDoNotWalkTheLabelOncePerRow() {
+    createNumbered();
+    final String nulls = "null, ".repeat(30);
+    final String strings = "'a', ".repeat(30);
+
+    // the counter tells a walk of a label from a seek of an index: a seek of a range reads no type
+    final String seeked = "UNWIND [995, 996, 997] AS lo MATCH (n:%s) WHERE n.id > lo RETURN n.id AS id";
+    long before = typesIterated();
+    final String answered = run(String.format(seeked, "P"), Map.of());
+    assertThat(typesIterated() - before).as("a range answered by the index").isZero();
+    assertThat(answered).isEqualTo(run(String.format(seeked, "N"), Map.of())).isNotEqualTo("rows []");
+
+    final String oneAmongNulls = "UNWIND [" + nulls + "990] AS lo MATCH (n:%s) WHERE n.id > lo RETURN n.id AS id";
+    before = typesIterated();
+    final String oneRow = run(String.format(oneAmongNulls, "P"), Map.of());
+    assertThat(typesIterated() - before).as("a null bound is answered with no candidate").isZero();
+    assertThat(oneRow).isEqualTo(run(String.format(oneAmongNulls, "N"), Map.of())).isNotEqualTo("rows []");
+
+    before = typesIterated();
+    assertThat(run("UNWIND [" + nulls + "null] AS p MATCH (n:P) WHERE n.city STARTS WITH p RETURN n.id AS id", Map.of()))
+        .isEqualTo("rows []");
+    assertThat(typesIterated() - before).as("a null prefix is answered with no candidate").isZero();
+
+    before = typesIterated();
+    assertThat(run("UNWIND [" + strings + "'a'] AS lo MATCH (n:P) WHERE n.id > lo RETURN n.id AS id", Map.of()))
+        .isEqualTo("rows []");
+    assertThat(typesIterated() - before).as("a bound no key holds: the walk, cached after a few rows").isBetween(1L, 10L);
+
+    // the statement keeps answering as the walk does when the rows alternate
+    final String mixed = "UNWIND [null, 'a', 995, null, 'a', 996] AS lo MATCH (n:%s) WHERE n.id > lo RETURN n.id AS id";
+    assertThat(run(String.format(mixed, "P"), Map.of())).isEqualTo(run(String.format(mixed, "N"), Map.of()));
+  }
+
+  /**
+   * The entries of a composite key that share their leading column are one run: a range on the leading column holds the run whole
+   * or not at all, whatever the second column holds.
+   */
+  @Test
+  void aCompositeKeyWhoseLeadingValueRepeatsIsSoughtAsWholeRuns() {
+    for (final String type : new String[] { "Runs", "Plain" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type).close();
+      database.command("sql", "CREATE PROPERTY " + type + ".a INTEGER").close();
+      database.command("sql", "CREATE PROPERTY " + type + ".b INTEGER").close();
+    }
+    database.command("sql", "CREATE INDEX ON Runs (a, b) NOTUNIQUE").close();
+    database.transaction(() -> {
+      for (int a = 1; a <= 600; a++)
+        for (int b = 1; b <= 3; b++)
+          for (final String type : new String[] { "Runs", "Plain" })
+            database.newVertex(type).set("a", a).set("b", b).save();
+    });
+
+    final List<String> differences = new ArrayList<>();
+    for (final String shape : new String[] {
+        "UNWIND [1, 5, 300, 599, 600, 601] AS x MATCH (n:%s) WHERE n.a <= x RETURN n.a * 10 + n.b AS id",
+        "UNWIND [0, 5, 300, 599, 600] AS x MATCH (n:%s) WHERE n.a > x RETURN n.a * 10 + n.b AS id",
+        "UNWIND [5, 300, 598] AS x MATCH (n:%s) WHERE n.a >= x AND n.a < x + 2 RETURN n.a * 10 + n.b AS id",
+        "UNWIND [5, 300, 598] AS x MATCH (n:%s) WHERE n.a > x AND n.a <= x + 2 AND n.b = 2 RETURN n.a * 10 + n.b AS id",
+        "UNWIND [5, 300] AS x MATCH (n:%s) WHERE n.a <= x AND n.b > 2 RETURN n.a * 10 + n.b AS id" }) {
+      final String indexed = run(String.format(shape, "Runs"), Map.of());
+      final String scanned = run(String.format(shape, "Plain"), Map.of());
+      if (!indexed.equals(scanned))
+        differences.add(shape + " | " + indexed + " | " + scanned);
+    }
+    assertThat(differences).as("statement | with the index | without the index").isEmpty();
+    assertThat(profile("WITH 5 AS x MATCH (n:Runs) WHERE n.a <= x RETURN n.a AS id", Map.of()))
+        .contains("MATCH NODE (n:Runs) [index: Runs[a, b], range: a");
   }
 
   @ParameterizedTest(name = "{0}")
@@ -502,6 +586,11 @@ class CypherMatchNodeRangeSeekIssue12664Test {
       for (final String type : new String[] { "P", "N" })
         database.newVertex(type).set("other", 1).save();
     });
+  }
+
+  /** The times a statement opened the walk of a type: a seek of an index opens none. */
+  private long typesIterated() {
+    return ((Number) database.getStats().get("iterateType")).longValue();
   }
 
   private String profile(final String statement, final Map<String, Object> parameters) {

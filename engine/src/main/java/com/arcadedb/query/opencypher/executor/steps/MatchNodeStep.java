@@ -119,14 +119,19 @@ public class MatchNodeStep extends AbstractExecutionStep {
   // The large range the step is reading in physical order, closed with the step: a LIMIT stops reading it before its last record
   private       PhysicalOrderRidFetcher openRangeFetcher;
   // The range seek gave way to the walk of the label for good: its range is the same for every row and holds too much of the
-  // label, or ranges only the row can tell did so several rows in a row
+  // label, or ranges only the row can tell did so, or left the row to the walk, MAX_ROW_RANGE_SEEKS_GIVEN_WAY rows in a row (see
+  // #tryRangeIndexSeek). Read-only statements only: it is what turns the walk back into a cached one once the seek has proved to
+  // serve none of the rows
   private       boolean             rangeSeekDeclined;
   private       int                 rangeSeeksGivenWay;
+  /** Consecutive rows whose own bounds the range seek may leave to the walk of the label before it stops trying for the statement. */
+  private static final int          MAX_ROW_RANGE_SEEKS_GIVEN_WAY = 8;
   // Display-only diagnostic fields surfaced through {@link #prettyPrint}. Mirrors the
   // {@code usedIndexName} pattern: written once during the first iterator setup and read by the
   // pretty printer at plan-print time. Not safe to share a step instance across concurrent MATCH
   // branches - if a future change drives parallel sub-plans through the same step, all three fields
-  // (including cachedFullScanCandidates below) need to move to a per-execution scope or be guarded.
+  // (including cachedFullScanCandidates below, and the per-execution range seek state above: openRangeFetcher, rangeSeekDeclined
+  // and rangeSeeksGivenWay) need to move to a per-execution scope or be guarded.
   private       String              usedIndexName; // Track which index was used (if any)
   private final Set<String>         usedIndexNames = new LinkedHashSet<>(); // the indexes sought by the plan of a node with no single type, once each
   // TRUE WHEN THE CANDIDATES OF THE LAST COMPUTED ITERATOR DEPEND ON THE INPUT ROW: a node pattern that names no single
@@ -1667,10 +1672,19 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * this the label was walked whole, once per input row, for a range of a few keys.
    * <p>
    * The WHERE filter still runs on every record the range yields, so the range only has to hold every vertex the walk would have
-   * answered, and each bound narrows it on its own: a bound that cannot be told here, is null, or is not of the kind of the key
-   * (a string against a numeric key, a number a DOUBLE key rounds, a Cypher temporal value) is left out, never read as a key. A
-   * null bound in particular is not "no bound" for the predicate, which is null for every vertex: the walk and the filter answer
-   * it. With no bound left on any indexed property the method returns null and the walk answers.
+   * answered, and each bound narrows it on its own: a bound that cannot be told here, or is not of the kind of the key (a string
+   * against a numeric key, a number a DOUBLE key rounds, a Cypher temporal value) is left out, never read as a key. A null bound is
+   * not "no bound" either: the predicate is null for every vertex, so the AND chain it belongs to is true for none and the method
+   * answers no candidate, which is what the walk would have come to after reading the whole label. With no bound left on any
+   * indexed property the method returns null and the walk answers.
+   * <p>
+   * The walk answering a row whose bounds the index cannot take is the walk the statement ran before this seek existed, and for a
+   * read-only statement it is cached and replayed for every row ({@link #isRowIndependentFullScan}). That cache is off while the
+   * seek can still answer rows whose bounds only the row can tell, so the rows left to the walk, and the ranges that held too much
+   * of the label to be read through the index, are counted: {@link #MAX_ROW_RANGE_SEEKS_GIVEN_WAY} of them in a row, with no row
+   * answered by the index in between, stop the seeking for the rest of the statement and give the cached walk back. A statement
+   * whose rows are mostly answered by the index never gets there, and one whose rows never are pays the walk a few times, not once
+   * per row.
    * <p>
    * A statement that writes reads a range only between bounds that are the same for every row: such a range is read before its
    * first vertex is returned, so a key the statement moves is not met again (issue #10251), and its candidates are cached like those
@@ -1689,6 +1703,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
     String bestProperty = null;
     NodeIndexRangeScan.KeyBounds bestBounds = null;
     boolean bestDependsOnTheRow = false;
+    // A bound only this row can tell was left to the walk: the row is one the seek did not answer (see rangeSeeksGivenWay)
+    boolean leftRowBoundToTheWalk = false;
 
     final int size = rangeBounds.size();
     for (int i = 0; i < size; i++) {
@@ -1715,16 +1731,30 @@ public class MatchNodeStep extends AbstractExecutionStep {
         try {
           value = evaluator.evaluate(bound.value(), currentInputResult, context);
         } catch (final Exception e) {
-          // A value only an input row can answer (a leading MATCH has none): the WHERE filter answers it
+          // A value only an input row can answer (a leading MATCH has none, and so does a variable the row does not hold), or an
+          // expression that fails (a function of a value of the wrong type): the WHERE filter evaluates it again and answers, or
+          // raises the error, as it does for the walk
+          leftRowBoundToTheWalk |= !bound.rowIndependent();
           continue;
         }
-        if (!NodeIndexRangeScan.isBoundOfKeyKind(index, value))
+        if (value == null) {
+          // Any comparison with null is null, and so is a STARTS WITH of it: this conjunct of the top-level AND chain is true for no
+          // vertex, so neither is the filter. Not read as "no bound", which would leave the walk of the label, once per row, to
+          // find that out
+          candidatesDependOnTheRow |= !bound.rowIndependent();
+          return Collections.emptyIterator();
+        }
+        if (!NodeIndexRangeScan.isBoundOfKeyKind(index, value)) {
+          leftRowBoundToTheWalk |= !bound.rowIndependent();
           continue;
+        }
         boolean used = false;
         if (bound.side() == BoundSide.PREFIX) {
           // n.p STARTS WITH 'abc' is the range [abc, abd) (issue #8666); a prefix with no successor leaves it open above
-          if (!(value instanceof String prefix) || prefix.isEmpty())
+          if (!(value instanceof String prefix) || prefix.isEmpty()) {
+            leftRowBoundToTheWalk |= !bound.rowIndependent();
             continue;
+          }
           if (lower == null) {
             lower = prefix;
             lowerInclusive = true;
@@ -1759,8 +1789,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
         usedIndexName = rangeSeekName(index, property);
         return Collections.emptyIterator();
       }
-      if (bounds.lower() == null && bounds.upper() == null)
+      if (bounds.lower() == null && bounds.upper() == null) {
+        leftRowBoundToTheWalk |= dependsOnTheRow;
         continue;
+      }
 
       // Two bounds read less than one: the first property bounded on both sides is sought, or else the first bounded at all
       final boolean closed = bounds.lower() != null && bounds.upper() != null;
@@ -1773,8 +1805,13 @@ public class MatchNodeStep extends AbstractExecutionStep {
           break;
       }
     }
-    if (bestBounds == null)
+    if (bestBounds == null) {
+      // The walk answers this row. A statement whose rows the index never answers (a bound the key cannot be compared with, a
+      // Cypher temporal value) must get the cached walk back, not read the whole label once per row
+      if (leftRowBoundToTheWalk && ++rangeSeeksGivenWay >= MAX_ROW_RANGE_SEEKS_GIVEN_WAY)
+        rangeSeekDeclined = true;
       return null;
+    }
 
     final Iterator<Identifiable> seek = seekRange(type, bestIndex, label, bestBounds, readOnly, bestDependsOnTheRow);
     // Only a seek that answered is reported: a null leaves the scan in charge
@@ -1885,7 +1922,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
         || (outcome == PhysicalOrderRidFetcher.Outcome.PHYSICAL_ORDER_CHUNKED && !readOnly)) {
       fetcher.close();
       // The same range would be read, and given up, for every row; ranges the row decides are tried a few more times
-      if (!dependsOnTheRow || ++rangeSeeksGivenWay >= 8)
+      if (!dependsOnTheRow || ++rangeSeeksGivenWay >= MAX_ROW_RANGE_SEEKS_GIVEN_WAY)
         rangeSeekDeclined = true;
       return null;
     }
