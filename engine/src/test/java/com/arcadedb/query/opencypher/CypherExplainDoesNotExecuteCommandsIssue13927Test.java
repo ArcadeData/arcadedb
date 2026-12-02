@@ -38,7 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Issue #13927: an EXPLAIN of a schema or user command was dispatched to the executor that runs it, so {@code EXPLAIN CREATE INDEX} created the
  * index, {@code EXPLAIN DROP INDEX} dropped it and {@code EXPLAIN CREATE USER} created the user, and the answer carried no plan. Neo4j answers a plan
  * and changes nothing. The same holds for every statement {@code command()} runs directly instead of planning: a SESSION statement and
- * SHOW INDEXES/CONSTRAINTS.
+ * SHOW INDEXES/CONSTRAINTS and SHOW PROCEDURES/FUNCTIONS.
  */
 class CypherExplainDoesNotExecuteCommandsIssue13927Test extends TestHelper {
   private static final String[] SCHEMA_COMMANDS = { "EXPLAIN CREATE INDEX new_ix FOR (n:Fresh) ON (n.a)",
@@ -134,7 +134,8 @@ class CypherExplainDoesNotExecuteCommandsIssue13927Test extends TestHelper {
   void anExplainOfAShowSchemaCommandAnswersAPlanAndNoRow() {
     createTheSchemaToKeep();
 
-    for (final String statement : new String[] { "EXPLAIN SHOW INDEXES", "EXPLAIN SHOW CONSTRAINTS" })
+    for (final String statement : new String[] { "EXPLAIN SHOW INDEXES", "EXPLAIN SHOW CONSTRAINTS", "EXPLAIN SHOW PROCEDURES",
+        "EXPLAIN SHOW FUNCTIONS" })
       try (final ResultSet rs = database.command("opencypher", statement)) {
         assertDescribedNotExecuted(rs, statement);
       }

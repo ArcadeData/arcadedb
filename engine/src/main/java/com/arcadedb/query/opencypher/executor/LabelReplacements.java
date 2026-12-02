@@ -218,7 +218,15 @@ public final class LabelReplacements {
   public Object distinctKey(final Object value) {
     if (origins.isEmpty())
       return value;
+    return distinctKey(value, value instanceof List<?> || value instanceof Map<?, ?> ? new IdentityHashMap<>() : null);
+  }
 
+  /**
+   * @param keys the key of each list and map met so far, by identity: a container held at several positions is read once.
+   *             {@code null} for a value that is no container, which holds nothing to remember
+   */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // identity says whether the element was replaced: a copy is built only then
+  private Object distinctKey(final Object value, final IdentityHashMap<Object, Object> keys) {
     if (value instanceof Vertex || value instanceof Edge) {
       final Identifiable origin = originOf((Identifiable) value);
       return origin != null ? origin.getIdentity() : value;
@@ -251,49 +259,47 @@ public final class LabelReplacements {
 
     // A lazy range holds numbers only: walking it would materialise what it exists not to
     if (value instanceof List<?> list && !(value instanceof LongRangeList)) {
+      final Object known = keys.get(value);
+      if (known != null)
+        return known;
       List<Object> rebuilt = null;
       for (int i = 0; i < list.size(); i++) {
         final Object element = list.get(i);
-        final Object key = distinctKey(element);
+        final Object key = distinctKey(element, containerKeys(element, keys));
         if (key != element && rebuilt == null)
           rebuilt = new ArrayList<>(list);
         if (rebuilt != null)
           rebuilt.set(i, key);
       }
-      return rebuilt != null ? rebuilt : value;
+      final Object answer = rebuilt != null ? rebuilt : value;
+      keys.put(value, answer);
+      return answer;
     }
 
     if (value instanceof Map<?, ?> map) {
+      final Object known = keys.get(value);
+      if (known != null)
+        return known;
       Map<Object, Object> rebuilt = null;
       for (final Map.Entry<?, ?> entry : map.entrySet()) {
         final Object element = entry.getValue();
-        final Object key = distinctKey(element);
+        final Object key = distinctKey(element, containerKeys(element, keys));
         if (key != element && rebuilt == null)
           rebuilt = new LinkedHashMap<>(map);
         if (rebuilt != null)
           rebuilt.put(entry.getKey(), key);
       }
-      return rebuilt != null ? rebuilt : value;
+      final Object answer = rebuilt != null ? rebuilt : value;
+      keys.put(value, answer);
+      return answer;
     }
 
     return value;
   }
 
-  /**
-   * Points every row a statement is about to answer at the live records, when the statement replaced any (issue #10614).
-   * A row leaves the write step as soon as it is written, so a LATER row's label write can delete a record it still holds:
-   * a row waiting in a barrier further down (an ORDER BY, a DISTINCT, the drain of the statement itself) kept the deleted
-   * vertex and the deleted re-attached edges of its path, and the client was answered with records that no longer exist -
-   * the Bolt serializer failed on them with a {@code RecordNotFoundException}. Called once the statement has produced every
-   * row and before {@link #endOfStatement}, while the map still answers for the replaced RIDs. Free for a statement that
-   * replaced nothing: no map was ever created, or it is empty.
-   */
-  public static void redirectRows(final CommandContext context, final Iterable<? extends Result> rows) {
-    final LabelReplacements replacements = existing(context);
-    if (replacements == null || replacements.isEmpty())
-      return;
-    for (final Result row : rows)
-      replacements.redirect(row);
+  /** The memory of the containers met, for an element that is one: an element that is not holds nothing to remember. */
+  private static IdentityHashMap<Object, Object> containerKeys(final Object element, final IdentityHashMap<Object, Object> keys) {
+    return element instanceof List<?> || element instanceof Map<?, ?> ? keys : null;
   }
 
   /**
@@ -648,6 +654,15 @@ public final class LabelReplacements {
     vertex.delete();
 
     newVertex.save();
+    // The vertex at the other end of each edge is named by the RID read from the edge list, before this vertex was created. When a
+    // concurrent label write moved that vertex and committed, its RID is free, and the new vertex can have taken it: the edges
+    // would then join the new vertex to itself, and the commit accepts them (a vertex created on a RID freed since the transaction
+    // began is taken for the transaction's own, issue #11592). The neighbour is gone: a conflict with that commit (issue #14065)
+    final RID createdRid = newVertex.getIdentity();
+    for (final EdgeToMigrate edge : toMigrate)
+      if (createdRid.equals(edge.from) || createdRid.equals(edge.to))
+        throw new ConcurrentModificationException("A vertex at the other end of " + originalRid
+            + " was moved or deleted by a concurrent transaction before its label write, and its RID taken by the moved vertex. Please retry the operation");
     for (final EdgeToMigrate edge : toMigrate) {
       final Edge replacement;
       if (edge.from == null)

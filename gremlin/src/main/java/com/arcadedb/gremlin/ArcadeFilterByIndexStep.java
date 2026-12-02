@@ -145,8 +145,9 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
         return false; // A FULL_TEXT INDEX ANSWERS BY TOKEN AND MISSES A VALUE WITH NONE (#8439)
       if (predicate == Compare.eq)
         return true;
-      // A HASH INDEX ANSWERS EQUALITY ONLY (#9144); A COLLATE ci INDEX HOLDS LOWER-CASED KEYS, ITS RANGE LOSES ROWS (#9302)
-      return index.supportsOrderedIterations() && !SelectExecutionPlanner.holdsFoldedKeys(index);
+      // A HASH INDEX ANSWERS EQUALITY ONLY (#9144); A COLLATE ci INDEX HOLDS LOWER-CASED KEYS, ITS RANGE LOSES ROWS (#9302); AN
+      // INDEX OF THE TEXT OF AN UNDECLARED PROPERTY ORDERS 12 BEFORE 7, SO ITS RANGE OF 7 READS NO KEY ABOVE IT (#14484)
+      return index.supportsOrderedIterations() && !SelectExecutionPlanner.keysOrderOtherThanValues(index);
     } catch (final IndexException e) {
       return false;
     }

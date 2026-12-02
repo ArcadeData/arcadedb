@@ -54,6 +54,7 @@ import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.ConditionalStatement;
 import com.arcadedb.query.opencypher.ast.CypherAdminStatement;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement;
+import com.arcadedb.query.opencypher.ast.CypherShowRoutinesStatement;
 import com.arcadedb.query.opencypher.ast.CypherShowSchemaStatement;
 import com.arcadedb.query.opencypher.ast.CypherTypeName;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -79,7 +80,6 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.ExplainResultSet;
-import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
@@ -109,7 +109,6 @@ import java.math.BigDecimal;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -207,29 +206,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
         @Override
         public Set<OperationType> getOperationTypes() {
-          if (statement instanceof CypherAdminStatement)
-            return CollectionUtils.singletonSet(OperationType.ADMIN);
-          // Server-control statements (transaction control and session management) read/write no data
-          // themselves; the writes they wrap are gated by their own operation types. They must not be
-          // classified as ADMIN (that would lock them behind the MCP admin flag and stop a write-capable
-          // agent from committing its own writes). This permission axis is independent of isReadOnly()/HA
-          // routing - see CypherStatement.isServerControlStatement() - so keep this check ahead of the
-          // isReadOnly()/write-detection fallback below to avoid the write-set misclassification.
-          if (statement.isServerControlStatement())
-            return CollectionUtils.singletonSet(OperationType.READ);
-          if (statement instanceof CypherDDLStatement)
-            return CollectionUtils.singletonSet(OperationType.SCHEMA);
-          if (statement.isReadOnly())
-            return CollectionUtils.singletonSet(OperationType.READ);
-
-          // Every write the statement can run, read from the whole clause tree: what a subquery, a FOREACH body or a union branch
-          // writes counts as what the top-level clauses write. A schema-changing procedure is a SCHEMA operation as its SQL
-          // statement is, not the CREATE/UPDATE/DELETE fallback below; data writes next to it keep their own types (issue #11438)
-          final EnumSet<OperationType> ops = EnumSet.noneOf(OperationType.class);
-          statement.collectWriteOperations(ops);
-          if (ops.isEmpty())
-            return Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
-          return Set.copyOf(ops);
+          // Every write the statement can run is read from the whole clause tree: what a subquery, a FOREACH body, a union branch or
+          // a statement a procedure runs from its arguments writes counts as what the top-level clauses write. A schema-changing
+          // procedure is a SCHEMA operation as its SQL statement is, and user management is ADMIN (issue #11438)
+          return statement.getOperationTypes();
         }
       };
     } catch (final CommandParsingException e) {
@@ -288,6 +268,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // A namespaced function no built-in answers is refused before anything runs, as an unknown plain one is at parse time
       // (issue #11115); before the idempotency refusal below, which such a call would otherwise trip first
       CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
+      // EXPLAIN never runs the statement, so no row ever reaches a CALL to find out that nothing answers its name; Neo4j
+      // resolves it while it plans and refuses with ProcedureNotFound (issue #13721)
+      if (explain)
+        CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
 
       // Make any session parameters (SESSION SET) visible to this query as $name.
       final QuerySession session = currentQuerySession();
@@ -306,8 +290,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // whose planning evaluates a function that is not confirmed to be a built-in one is refused as the bare statement is.
       if (!statement.isReadOnly() && !isPlanOnly(explain, statement)) {
         // A CALL of a name nothing answers is what makes some statements a possible write: the name is reported, as it is
-        // where the statement is allowed to write, in place of a write it does not make (issue #13564)
-        CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
+        // where the statement is allowed to write, in place of a write it does not make (issue #13564). An EXPLAIN had its
+        // names checked above already
+        if (!explain)
+          CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
       }
 
@@ -322,6 +308,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // SHOW CONSTRAINTS / SHOW INDEXES are answered from the schema (issue #9706)
       if (!explain && statement instanceof CypherShowSchemaStatement show)
         return CypherSchemaCommands.execute(database, show, actualQuery, effectiveParameters);
+
+      // SHOW PROCEDURES / SHOW FUNCTIONS are answered from the registries (issue #13541)
+      if (!explain && statement instanceof CypherShowRoutinesStatement show)
+        return CypherRoutineCommands.execute(database, show, actualQuery, effectiveParameters);
 
       return execute(planCacheKey(lookup), statement, configuration, effectiveParameters, explain, profile, timeExecution);
     } catch (final QueryNotIdempotentException | CommandExecutionException | CommandParsingException | SecurityException
@@ -340,14 +330,16 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
   /**
    * Whether the statement is one {@link #command} hands to an executor of its own in place of the planner: a schema command
-   * (CREATE/DROP INDEX and CONSTRAINT), a user or transactions command, a SESSION statement, SHOW INDEXES/CONSTRAINTS. The
+   * (CREATE/DROP INDEX and CONSTRAINT), a user or transactions command, a SESSION statement, SHOW INDEXES/CONSTRAINTS, SHOW
+   * PROCEDURES/FUNCTIONS. The
    * planner has no steps for any of them, so their EXPLAIN is answered by {@link #explainCommandOnly} before the dispatch,
    * which would run them. A transaction control is not one of them: command() runs it whichever prefix it carries, and
    * {@link #analyze} says so (issue #12232).
    */
   private static boolean isRunWithoutPlan(final CypherStatement statement) {
     return statement instanceof CypherDDLStatement || statement instanceof CypherAdminStatement
-        || statement instanceof CypherSessionStatement || statement instanceof CypherShowSchemaStatement;
+        || statement instanceof CypherSessionStatement || statement instanceof CypherShowSchemaStatement
+        || statement instanceof CypherShowRoutinesStatement;
   }
 
   /**
@@ -363,6 +355,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
       command = "ADMIN " + admin.getKind();
     else if (statement instanceof CypherSessionStatement session)
       command = "SESSION " + session.getKind();
+    else if (statement instanceof CypherShowRoutinesStatement routines)
+      command = "SHOW " + routines.getKind();
     else
       command = "SHOW " + ((CypherShowSchemaStatement) statement).getKind();
     return new ExplainResultSet(new OpenCypherExplainExecutionPlan(EXPLAIN_COMMAND_HEADER + command + EXPLAIN_COMMAND_NOT_EXECUTED));
@@ -593,6 +587,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // A namespaced function no built-in answers is refused before anything runs, as an unknown plain one is at parse time
       // (issue #11115); before the idempotency refusal below, which such a call would otherwise trip first
       CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
+      // EXPLAIN never runs the statement, so no row ever reaches a CALL to find out that nothing answers its name; Neo4j
+      // resolves it while it plans and refuses with ProcedureNotFound (issue #13721)
+      if (explain)
+        CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
 
       // Make any session parameters (SESSION SET) visible to this command as $name. Resolve the session
       // once and thread it to the merge, the parameter check and executeSession (avoids repeated
@@ -618,6 +616,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // SHOW CONSTRAINTS / SHOW INDEXES are answered from the schema (issue #9706)
       if (statement instanceof CypherShowSchemaStatement show)
         return CypherSchemaCommands.execute(database, show, actualQuery, effectiveParameters);
+
+      // SHOW PROCEDURES / SHOW FUNCTIONS are answered from the registries (issue #13541); an EXPLAIN of one lists nothing
+      if (!explain && statement instanceof CypherShowRoutinesStatement show)
+        return CypherRoutineCommands.execute(database, show, actualQuery, effectiveParameters);
 
       // Admin statements (user management) are executed directly against the security manager
       if (statement instanceof CypherAdminStatement)
@@ -790,8 +792,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final DatabaseInternal execDb = executionDatabase(statement);
 
     // A transaction holding uncommitted changes gets no Graph Analytical View: a cached plan may carry one it would
-    // read past those changes, and a plan built now carries none, so it must not reach the cache either
-    if (!explain && !profile && queryString != null && !GraphTraversalProviderRegistry.isWithheld(execDb)) {
+    // read past those changes, and a plan built now carries none, so it must not reach the cache either. The same holds for a user
+    // a view is withheld from because the user may not read all it holds: a cached plan may carry it, and a plan built now does not
+    if (!explain && !profile && queryString != null && !GraphTraversalProviderRegistry.isWithheld(execDb)
+        && !GraphTraversalProviderRegistry.isWithheldFromCurrentUser(execDb)) {
       // Only use plan cache for normal execution (not explain/profile)
       final PhysicalPlan physicalPlan = database.getCypherPlanCache().get(queryString);
       // A cached plan that reads a view no longer usable (gone stale, dropped), or that walks the records because a view was
@@ -862,26 +866,46 @@ public class OpenCypherQueryEngine implements QueryEngine {
     // and in Neo4j, and CALL { ... } IN TRANSACTIONS is the way to commit it in batches.
     final ResultSet[] result = new ResultSet[1];
     final boolean inTransactions = statement.hasSubqueryInTransactions();
-    execDb.transaction(() -> {
-      // Opened here around this one statement, as its auto-commit: an implicit transaction, which a CALL { ... } IN TRANSACTIONS
-      // commits before each of its batches so the batch sees what the statement wrote before it (issue #13172)
-      if (inTransactions)
-        execDb.getTransaction().setImplicit(true);
-      result[0] = executeWrite(plan, execDb, profile, timeExecution);
-    }, false, inTransactions ? 1 : execDb.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES));
+    try {
+      execDb.transaction(() -> {
+        // A retried statement: the rows of the failed attempt give their heap back before it runs again
+        discard(result);
+        // Opened here around this one statement, as its auto-commit: an implicit transaction, which a CALL { ... } IN TRANSACTIONS
+        // commits before each of its batches so the batch sees what the statement wrote before it (issue #13172)
+        if (inTransactions)
+          execDb.getTransaction().setImplicit(true);
+        result[0] = executeWrite(plan, execDb, profile, timeExecution);
+      }, false, inTransactions ? 1 : execDb.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_RETRIES));
+    } catch (final RuntimeException | Error e) {
+      // A statement whose commit failed answers no one
+      discard(result);
+      throw e;
+    }
     return result[0];
+  }
+
+  /** Closes the result set an attempt of a write statement left, if any, which gives back the heap of its rows. */
+  private static void discard(final ResultSet[] result) {
+    if (result[0] != null) {
+      result[0].close();
+      result[0] = null;
+    }
   }
 
   /** Runs a write statement inside the transaction already open, with the existence constraints checked at its end. */
   private static ResultSet executeWrite(final CypherExecutionPlan plan, final DatabaseInternal execDb, final boolean profile,
       final boolean timeExecution) {
     final DeferredExistenceChecks deferredChecks = DeferredExistenceChecks.open(execDb);
+    ResultSet result = null;
     try {
-      final ResultSet result = profile ? plan.profile() : plan.execute(null, timeExecution);
+      result = profile ? plan.profile() : plan.execute(null, timeExecution);
       if (deferredChecks != null && !deferredChecks.isEmpty())
         deferredChecks.check();
       return result;
     } catch (final RuntimeException | Error e) {
+      // The rows of a statement that fails its checks are answered to no one: their heap goes back now
+      if (result != null)
+        result.close();
       // A statement that fails for any other reason leaves nothing provisional behind either: the records it
       // created and never completed are taken back without a second exception hiding this one. This also catches
       // the ValidationException check() itself raises, which lands here having already emptied the pending set -

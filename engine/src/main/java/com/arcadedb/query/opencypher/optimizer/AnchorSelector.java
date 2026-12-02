@@ -259,7 +259,7 @@ public class AnchorSelector {
 
         final InListValues inListValues = new InListValues(values, Collections.emptySet(), wholeRightSides(property.getValue()));
         final List<Object> keyValues = collectKeyPrefixValues(indexStats, allPredicates, inListValues);
-        final int nValues = Math.max(1, values.size());
+        final long nValues = seekValueCount(values, typeCount);
         // Per-seek selectivity: one row per value for a unique index resolved by its whole key, ~10% per key column otherwise
         final double perSeekSelectivity = seekSelectivity(indexStats, keyValues.size(), typeCount);
         final long estimatedRows = resolvesOneRow(indexStats, keyValues.size())
@@ -856,12 +856,12 @@ public class AnchorSelector {
 
       // A parenthesized list literal (x IN [a, b, c]) is unwrapped to its elements, and only constant ones (literals /
       // parameters) can seed a static anchor seek. A single parameter is allowed too (it resolves to a whole list at
-      // runtime, e.g. x IN $ids).
-      final List<Expression> list = seekableInListValues(inExpr);
-      if (list == null)
+      // runtime, e.g. x IN $ids), and so is a constant list expression such as x IN range(1, 3) (issue #11890).
+      final InListOperand operand = seekableInListValues(inExpr);
+      if (operand == null)
         return;
 
-      predicates.putIfAbsent(propAccess.getPropertyName(), new InListOperand(list, isWholeRightSide(inExpr)));
+      predicates.putIfAbsent(propAccess.getPropertyName(), operand);
     }
   }
 
@@ -897,12 +897,6 @@ public class AnchorSelector {
     return whole;
   }
 
-  /** {@code x IN $ids} or {@code x IN f()}: one expression that is not a list literal, so it is the whole right side. */
-  private static boolean isWholeRightSide(final InExpression inExpr) {
-    final List<Expression> list = inExpr.getList();
-    return list != null && list.size() == 1 && !(list.get(0) instanceof ListExpression);
-  }
-
   /**
    * Costs an OR of index-served predicates on different properties as a union of one index seek per property, the shape
    * SQL plans for {@code WHERE x = 1 OR s = 'a'} (issue #8723). All-or-nothing: a property without an index would need a
@@ -928,8 +922,9 @@ public class AnchorSelector {
       // equality seek would look up as one key
       final Object value = branch.getValue().toInList();
       final double perSeekSelectivity = seekSelectivity(indexStats, 1, typeCount);
-      totalCost += values.size() * costModel.estimateIndexSeekCost(label, propertyName, perSeekSelectivity);
-      estimatedRows += resolvesOneRow(indexStats, 1) ? values.size() : (long) (values.size() * typeCount * perSeekSelectivity);
+      final long nValues = seekValueCount(values, typeCount);
+      totalCost += nValues * costModel.estimateIndexSeekCost(label, propertyName, perSeekSelectivity);
+      estimatedRows += resolvesOneRow(indexStats, 1) ? nValues : (long) (nValues * typeCount * perSeekSelectivity);
       seeks.add(new AnchorSelection.UnionIndexSeek(propertyName, value, indexStats, List.of(value)));
     }
 
@@ -954,7 +949,7 @@ public class AnchorSelector {
 
     final InListValues inListValues = only.getValue().toInList();
     final List<Object> keyValues = collectKeyPrefixValues(indexStats, allPredicates, inListValues);
-    final int nValues = Math.max(1, only.getValue().values.size());
+    final long nValues = seekValueCount(only.getValue().values, typeCount);
     final double perSeekSelectivity = seekSelectivity(indexStats, keyValues.size(), typeCount);
     final long estimatedRows = resolvesOneRow(indexStats, keyValues.size()) ?
         nValues :
@@ -1027,13 +1022,13 @@ public class AnchorSelector {
     if (expression instanceof InExpression inExpr) {
       if (!(inExpr.getExpression() instanceof PropertyAccessExpression access) || !access.getVariableName().equals(variable))
         return false;
-      final List<Expression> values = seekableInListValues(inExpr);
-      if (values == null)
+      final InListOperand operand = seekableInListValues(inExpr);
+      if (operand == null)
         return false;
       final SeekValues target = branches.computeIfAbsent(access.getPropertyName(), k -> new SeekValues());
-      target.values.addAll(values);
-      if (isWholeRightSide(inExpr))
-        target.whole.addAll(values);
+      target.values.addAll(operand.elements());
+      if (operand.wholeRightSide())
+        target.whole.addAll(operand.elements());
       return true;
     }
 
@@ -1067,27 +1062,104 @@ public class AnchorSelector {
     seekValues.scalar.add(operand);
   }
 
+  /**
+   * How many keys the seek of these IN values looks up, as far as the plan can tell: one per value a caller passes or writes
+   * ({@code 7}, {@code $id}, {@code $ids}, whose length only the execution knows, as the plan is cached across parameter values),
+   * and for a list the statement computes ({@code range(0, 59999)}, {@code [1, 2] + [3]}) the items it yields, at most the label
+   * count, since a longer list is answered by reading the label (issue #11890). Costed as one key, such a list would make a
+   * long {@code range()} look as selective as a single equality, and take the anchor from a node that has one.
+   */
+  private static long seekValueCount(final List<Expression> values, final long typeCount) {
+    final long labelCount = Math.max(1L, typeCount);
+    long count = 0L;
+    for (final Expression value : values) {
+      if (isConstant(value))
+        count++;
+      else {
+        final long size = computedListSize(value);
+        count += size < 0L ? labelCount : Math.min(size, labelCount);
+      }
+    }
+    return Math.max(1L, count);
+  }
+
+  /**
+   * An upper bound of the items a constant list expression yields, read from its literals, or -1 when only the execution knows it
+   * ({@code range($from, $to)}): a list literal, a {@code range} of integer literals, a concatenation, a {@code reverse} and a
+   * comprehension (its source bounds it, a WHERE only drops items).
+   */
+  private static long computedListSize(final Expression expression) {
+    if (expression instanceof ListExpression list)
+      return list.getElements().size();
+    if (expression instanceof ListComprehensionExpression comprehension)
+      return computedListSize(comprehension.getListExpression());
+    if (expression instanceof ArithmeticExpression arithmetic) {
+      if (arithmetic.getOperator() != ArithmeticExpression.Operator.ADD)
+        return -1L;
+      final long left = computedListSize(arithmetic.getLeft());
+      final long right = computedListSize(arithmetic.getRight());
+      return left < 0L || right < 0L ? -1L : left + right;
+    }
+    if (expression instanceof FunctionCallExpression call) {
+      final List<Expression> arguments = call.getArguments();
+      if ("reverse".equals(call.getFunctionName()) && arguments.size() == 1)
+        return computedListSize(arguments.get(0));
+      if ("range".equals(call.getFunctionName()) && (arguments.size() == 2 || arguments.size() == 3)) {
+        final long[] bounds = new long[3];
+        bounds[2] = 1L;
+        for (int i = 0; i < arguments.size(); i++) {
+          if (!(arguments.get(i) instanceof LiteralExpression literal) || !(literal.getValue() instanceof Long
+              || literal.getValue() instanceof Integer))
+            return -1L;
+          bounds[i] = ((Number) literal.getValue()).longValue();
+        }
+        final long step = bounds[2];
+        if (step == 0L)
+          return -1L;
+        final double span = ((double) bounds[1] - bounds[0]) / step;
+        return span < 0 ? 0L : (long) Math.min(Long.MAX_VALUE / 2, Math.floor(span) + 1);
+      }
+    }
+    return -1L;
+  }
+
   /** A value a node seek can be built from before any row exists (issue #11480), see {@link RowIndependentValues#isParameterDerived}. */
   private static boolean isConstant(final Expression expression) {
     return RowIndependentValues.isParameterDerived(expression);
   }
 
   /**
-   * The elements of an IN-list a seek can look up: literals and parameters only, a parenthesized list literal unwrapped to
-   * its elements. {@code null} when the list is empty or has an element only a row can evaluate.
+   * What a seek can look up for an IN predicate, or {@code null} when it cannot: the list is empty, or an element only a row can
+   * evaluate.
+   * <ul>
+   *   <li>the items of a list literal of literals and parameters ({@code x IN [1, $a]}), one key each;</li>
+   *   <li>a parameter or a part of one ({@code x IN $ids}), the whole right side, a list split into one key per item;</li>
+   *   <li>a constant list expression ({@code x IN range(1, 3)}, {@code x IN [1, 2] + [3]}, {@code x IN [x IN range(1, 3) | x * 10]}),
+   *   the whole right side too, evaluated once per execution as {@link InExpression#isConstantList} evaluates it for the filter,
+   *   which before this scanned the label where {@code WITH range(1, 3) AS ids ... x IN ids} sought the index (issue #11890).</li>
+   * </ul>
    */
-  private static List<Expression> seekableInListValues(final InExpression inExpr) {
-    List<Expression> list = inExpr.getList();
+  private static InListOperand seekableInListValues(final InExpression inExpr) {
+    final List<Expression> list = inExpr.getList();
     if (list == null || list.isEmpty())
       return null;
-    if (list.size() == 1 && list.get(0) instanceof ListExpression listExpr)
-      list = listExpr.getElements();
-    if (list.isEmpty())
+    final boolean literal = list.size() == 1 && list.get(0) instanceof ListExpression;
+    final List<Expression> elements = literal ? ((ListExpression) list.get(0)).getElements() : list;
+    if (elements.isEmpty())
       return null;
-    for (final Expression element : list)
+    if (allConstant(elements))
+      // x IN $ids or x IN $m.k is one expression that is not a list literal: the whole right side
+      return new InListOperand(elements, !literal && list.size() == 1);
+    if (list.size() == 1 && InExpression.isConstantList(list.get(0)))
+      return new InListOperand(list, true);
+    return null;
+  }
+
+  private static boolean allConstant(final List<Expression> elements) {
+    for (final Expression element : elements)
       if (!isConstant(element))
-        return null;
-    return list;
+        return false;
+    return true;
   }
 
   /**
