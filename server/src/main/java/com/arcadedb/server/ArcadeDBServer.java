@@ -2138,7 +2138,7 @@ public class ArcadeDBServer {
 
   /**
    * {@link #checkDatabaseNameIsValid} for the name of a database a client asks the server to create (create, import, restore): it
-   * also refuses a {@linkplain #isReservedDatabaseName reserved} name. The server does not register, list or open a database whose
+   * also refuses a name that cannot be addressed over HTTP (one with a '?'), and a {@linkplain #isReservedDatabaseName reserved} name. The server does not register, list or open a database whose
    * name starts with {@value #RESERVED_DATABASE_PREFIX} (or is {@value #FILESYSTEM_RECOVERY_DIRECTORY}), so creating one answered
    * success and left files that no request could reach: it was missing from {@code list databases}, every query on it answered 404,
    * and {@code create database} of the same name answered 409 only after the directory was there.
@@ -2147,6 +2147,12 @@ public class ArcadeDBServer {
    */
   public void checkNewDatabaseNameIsValid(final String databaseName) {
     checkDatabaseNameIsValid(databaseName);
+    // '?' ends the path parameter at Undertow's route matcher, even percent-encoded ("/exists/a%3Fb" reads the database "a"), so a
+    // database named with one was created and then no HTTP request could address it. Every other character a name can hold
+    // (a space, '#', '%', ';', a control character, any script) reaches the handler intact through its percent-encoding
+    if (databaseName.indexOf('?') >= 0)
+      throw new IllegalArgumentException("Database name '" + databaseName
+          + "' contains '?', which cannot be addressed in the path of an HTTP request: choose another name");
     if (isReservedDatabaseName(databaseName))
       throw new IllegalArgumentException("Database name '" + databaseName + "' is reserved for the server (a name starting with '"
           + RESERVED_DATABASE_PREFIX + "' or '" + FILESYSTEM_RECOVERY_DIRECTORY + "' is not served as a database): choose another name");

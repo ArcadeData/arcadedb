@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -50,6 +51,29 @@ class HttpReservedDatabaseNameIT extends BaseGraphServerTest {
       assertThat(response.body()).as(name).contains("reserved");
       assertThat(new File(getServer(0).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY), name))
           .as(name).doesNotExist();
+    }
+  }
+
+  @Test
+  void aNameWithAQuestionMarkIsRefusedBecauseNoHttpRequestCouldAddressIt() throws Exception {
+    final HttpResponse<String> response = postCommand("create database what?");
+
+    assertThat(response.statusCode()).isEqualTo(400);
+    assertThat(response.body()).contains("'?'");
+    assertThat(new File(getServer(0).getConfiguration().getValueAsString(GlobalConfiguration.SERVER_DATABASE_DIRECTORY), "what?"))
+        .doesNotExist();
+  }
+
+  @Test
+  void everyOtherCharacterOfANameIsAddressableAfterItsPercentEncoding() throws Exception {
+    for (final String name : new String[] { "a b", "a#b", "a%b", "a;b", "a\tb", "caf\u00e9" }) {
+      assertThat(postCommand("create database " + name).statusCode()).as(name).isEqualTo(200);
+      try {
+        final HttpResponse<String> exists = get("/api/v1/exists/" + URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20"));
+        assertThat(exists.body()).as(name).contains("true");
+      } finally {
+        assertThat(postCommand("drop database " + name).statusCode()).as(name).isEqualTo(200);
+      }
     }
   }
 
@@ -86,6 +110,16 @@ class HttpReservedDatabaseNameIT extends BaseGraphServerTest {
     super.onServerConfiguration(config);
     // The import and restore tests name a local file, which the SSRF guard refuses by default before the name is looked at
     config.setValue(GlobalConfiguration.SERVER_RESTORE_IMPORT_ALLOW_LOCAL_URLS, true);
+  }
+
+  private HttpResponse<String> get(final String path) throws Exception {
+    final HttpRequest request = HttpRequest.newBuilder().uri(URI.create(getServerHttpUrl(0, path)))
+        .header("Authorization",
+            "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)))
+        .GET().build();
+    try (final HttpClient client = HttpClient.newHttpClient()) {
+      return client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
   }
 
   private HttpResponse<String> postCommand(final String command) throws Exception {
