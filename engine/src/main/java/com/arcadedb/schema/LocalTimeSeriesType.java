@@ -357,6 +357,16 @@ public class LocalTimeSeriesType extends LocalDocumentType implements TimeSeries
   }
 
   /**
+   * Files first, outside the session: a shard's compaction holds its compaction mutex while it begins a transaction, which takes the
+   * database read lock, and {@link #renameFiles} takes that mutex, so a rename that held the write lock for it would deadlock with
+   * a compaction that is running.
+   */
+  @Override
+  protected boolean movesFilesInsideSession() {
+    return false;
+  }
+
+  /**
    * The rename steps of a TIMESERIES type (issue #10749): the document part, then the files of the engine, which hold every sample
    * and are named after the type - per shard a mutable bucket and the sealed file beside it, and one tag dictionary. The rename used
    * to move the document part only: the session kept reading the engine still open on the old files, and the next open built an
