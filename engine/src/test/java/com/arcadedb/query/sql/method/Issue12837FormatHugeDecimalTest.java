@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -43,10 +44,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class Issue12837FormatHugeDecimalTest extends TestHelper {
   @Test
   void aHugeDecimalIsRefusedAsAValidationError() {
-    assertThatThrownBy(() -> run("SELECT '1e2000000'.asDecimal().format('%f') AS v")).isInstanceOf(IllegalArgumentException.class)
+    // the decimals arrive as parameters: a text of that exponent is no decimal asDecimal() reads
+    assertThatThrownBy(() -> run("SELECT :d.format('%f') AS v", new BigDecimal("1e2000000"))).isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("1000000");
-    assertThatThrownBy(() -> run("SELECT format('%.2f', '1e2000000'.asDecimal()) AS v")).isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> run("SELECT '1e-2000000'.asDecimal().format('%f') AS v")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> run("SELECT format('%.2f', :d) AS v", new BigDecimal("1e2000000"))).isInstanceOf(
+        IllegalArgumentException.class);
+    assertThatThrownBy(() -> run("SELECT :d.format('%f') AS v", new BigDecimal("1e-2000000"))).isInstanceOf(
+        IllegalArgumentException.class);
     assertThatThrownBy(() -> StringUtils.format("format", "%f", new BigDecimal("1E+2000000"))).isInstanceOf(
         IllegalArgumentException.class);
     // A zero is padded like any other value: 0E+2000000 is two million zeros
@@ -120,9 +124,9 @@ class Issue12837FormatHugeDecimalTest extends TestHelper {
 
   @Test
   void aHugeDecimalBesideAnUnrelatedFixedPointConversionStillFormats() {
-    assertThat(run("SELECT format('%s is not %f', '1e999999999'.asDecimal(), 1.5) AS v")).isEqualTo("1E+999999999 is not 1.500000");
-    assertThat(run("SELECT format('%2$f is not %1$e', '1e999999999'.asDecimal(), 1.5) AS v")).isEqualTo(
-        "1.500000 is not 1.000000e+999999999");
+    final BigDecimal huge = new BigDecimal("1e999999999");
+    assertThat(run("SELECT format('%s is not %f', :d, 1.5) AS v", huge)).isEqualTo("1E+999999999 is not 1.500000");
+    assertThat(run("SELECT format('%2$f is not %1$e', :d, 1.5) AS v", huge)).isEqualTo("1.500000 is not 1.000000e+999999999");
   }
 
   /**
@@ -140,8 +144,9 @@ class Issue12837FormatHugeDecimalTest extends TestHelper {
 
   @Test
   void theOtherConversionsAndOrdinaryDecimalsStillFormat() {
-    assertThat(run("SELECT '1e999999999'.asDecimal().format('%s') AS v")).isEqualTo("1E+999999999");
-    assertThat(run("SELECT '1e999999999'.asDecimal().format('%e') AS v")).isEqualTo("1.000000e+999999999");
+    final BigDecimal huge = new BigDecimal("1e999999999");
+    assertThat(run("SELECT :d.format('%s') AS v", huge)).isEqualTo("1E+999999999");
+    assertThat(run("SELECT :d.format('%e') AS v", huge)).isEqualTo("1.000000e+999999999");
     assertThat(run("SELECT '1234.5'.asDecimal().format('%.2f') AS v")).isEqualTo("1234.50");
     // 301 digits and ".0"
     assertThat(run("SELECT '1e300'.asDecimal().format('%.1f') AS v").toString()).hasSize(303);
@@ -150,6 +155,12 @@ class Issue12837FormatHugeDecimalTest extends TestHelper {
 
   private Object run(final String sql) {
     try (final ResultSet rs = database.query("sql", sql)) {
+      return rs.next().getProperty("v");
+    }
+  }
+
+  private Object run(final String sql, final BigDecimal decimal) {
+    try (final ResultSet rs = database.query("sql", sql, Map.of("d", decimal))) {
       return rs.next().getProperty("v");
     }
   }

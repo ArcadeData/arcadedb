@@ -85,6 +85,63 @@ public class NumberUtils {
   public static final int MAX_NUMERIC_LITERAL_LENGTH = 64;
 
   /**
+   * The widest scale, in either direction, of a decimal read from text. It is the bound the JSON numbers of the HTTP API (up to
+   * 1,000 digits after the point and an exponent of up to 1,000) and the {@code decimal_value} of the gRPC API are held to, so a
+   * decimal is read at the same width whichever way it arrives.
+   */
+  public static final int MAX_DECIMAL_SCALE = 2_000;
+
+  /**
+   * The widest gap between the scales of the two operands of a decimal operator that brings them to a common scale ({@code +},
+   * {@code -}, {@code %}, {@code /}): two decimals within {@link #MAX_DECIMAL_SCALE} of zero are within this of each other.
+   */
+  public static final int MAX_DECIMAL_SCALE_SPREAD = 2 * MAX_DECIMAL_SCALE;
+
+  /**
+   * The longest text a decimal is read from, checked before any digit is parsed. The widest decimal within
+   * {@link #MAX_DECIMAL_SCALE} is about 3,250 characters in plain notation: 1,234 digits followed by the 2,000 zeros of a scale
+   * of -2,000.
+   */
+  public static final int MAX_DECIMAL_TEXT_LENGTH = 4_096;
+
+  /**
+   * Reads the text of a decimal number, within {@link #MAX_DECIMAL_TEXT_LENGTH} characters and a scale within
+   * {@link #MAX_DECIMAL_SCALE}. The scale is measured on the number that was parsed, not on the text, so every spelling of an
+   * exponent (digits of other scripts, leading zeros, a sign) is held to the same bound.
+   *
+   * @param text the text of the number, not trimmed
+   *
+   * @return the decimal, with the scale it was written with
+   *
+   * @throws NumberFormatException when the text is not a number or is beyond the bounds
+   */
+  public static BigDecimal parseBoundedDecimal(final String text) {
+    if (text.length() > MAX_DECIMAL_TEXT_LENGTH)
+      throw new NumberFormatException(
+          "Decimal text of " + text.length() + " characters is out of range: at most " + MAX_DECIMAL_TEXT_LENGTH + " are read");
+
+    final BigDecimal decimal = new BigDecimal(text);
+    if (!hasBoundedScale(decimal))
+      throw new NumberFormatException(
+          "Decimal scale " + decimal.scale() + " is out of range: its magnitude is at most " + MAX_DECIMAL_SCALE);
+    return decimal;
+  }
+
+  /** Whether the scale of a decimal is within {@link #MAX_DECIMAL_SCALE} in either direction. */
+  public static boolean hasBoundedScale(final BigDecimal decimal) {
+    final int scale = decimal.scale();
+    return scale <= MAX_DECIMAL_SCALE && scale >= -MAX_DECIMAL_SCALE;
+  }
+
+  /**
+   * Whether the gap between the scales of two decimals is within {@link #MAX_DECIMAL_SCALE_SPREAD}, which is what an operator that
+   * brings them to a common scale ({@code +}, {@code -}, {@code %}, {@code /}) is asked to take.
+   */
+  public static boolean hasAlignableScales(final BigDecimal left, final BigDecimal right) {
+    return Math.abs((long) left.scale() - right.scale()) <= MAX_DECIMAL_SCALE_SPREAD;
+  }
+
+  /**
    * Reads an argument that has to be a whole number - a character index, an offset, a window size - as an int,
    * saturating rather than wrapping, or answers {@code null} when the value is not a number at all.
    * <p>
