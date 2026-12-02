@@ -1251,7 +1251,8 @@ public class MatchExecutionPlanner {
     if (this.pattern != null) {
       return;
     }
-    assignDefaultAliases(this.matchExpressions);
+    // ONE COUNTER FOR BOTH LISTS: A NOT NODE MUST NOT REUSE THE DEFAULT ALIAS OF A POSITIVE NODE (ISSUE #14857)
+    assignDefaultAliases(this.notMatchExpressions, assignDefaultAliases(this.matchExpressions, 0));
     pattern = new Pattern();
     for (final MatchExpression expr : this.matchExpressions) {
       // NOT A COPY: rebindFilters() below gives every occurrence of an alias the where: of the others, and it has to reach the items
@@ -1414,10 +1415,9 @@ public class MatchExecutionPlanner {
   /**
    * assigns default aliases to pattern nodes that do not have an explicit alias
    *
-   * @param matchExpressions
+   * @return the next free counter value
    */
-  private void assignDefaultAliases(final List<MatchExpression> matchExpressions) {
-    int counter = 0;
+  private int assignDefaultAliases(final List<MatchExpression> matchExpressions, int counter) {
     for (final MatchExpression expression : matchExpressions) {
       if (expression.getOrigin().getAlias() == null) {
         expression.getOrigin().setAlias(DEFAULT_ALIAS_PREFIX + (counter++));
@@ -1432,6 +1432,7 @@ public class MatchExecutionPlanner {
         }
       }
     }
+    return counter;
   }
 
   private Map<String, Long> estimateRootEntries(final Map<String, String> aliasUserTypes, final Map<String, String> aliasClusters,
