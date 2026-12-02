@@ -90,6 +90,10 @@ final class GremlinStatementAnalyzer {
   // STANDS FOR THE VALUE OF A TRAVERSAL PASSED AS AN ARGUMENT. NOT null, WHICH tryNext() AND SEVERAL ARGUMENTS REFUSE. A STRING, AS THE
   // LABEL OF mergeV()/mergeE() HAS TO BE, AND ONE THAT READS AS THE NUMBER SeedStrategy ASKS FOR
   private static final String             ARGUMENT_VALUE          = "0";
+  // THE VALUES AN ARGUMENT STANDS FOR, IN THE ORDER THEY ARE TRIED. WHAT THE STEP OR THE STRATEGY THAT TAKES THE ARGUMENT REQUIRES CAN BE
+  // OF ANOTHER CLASS THAN A STRING: AN INTEGER (THE tokens AND indexer OF with()), A BOOLEAN, A COLLECTION (THE readPartitions OF
+  // PartitionStrategy). THE FIRST ONE THAT THE SCRIPT IS BUILT WITH IS THE ONE USED
+  private static final Object[]           ARGUMENT_VALUES         = { ARGUMENT_VALUE, 1, Boolean.TRUE, List.of(ARGUMENT_VALUE) };
   // VISITS NOTHING BELOW THE ROOT OF THE PARSE TREE: WHAT IS LEFT OF GremlinQueryParser.parse() IS THE GRAMMAR
   private static final GremlinBaseVisitor<Object> GRAMMAR_ONLY = new GremlinBaseVisitor<>() {
     @Override
@@ -153,13 +157,20 @@ final class GremlinStatementAnalyzer {
    */
   static List<Traversal.Admin<?, ?>> traversalsOf(final GraphTraversalSource source, final String query,
       final Map<String, Object> parameters) {
-    try {
-      return build(source, ArgumentTraversalStrategy.SINGLE, query, parameters);
-    } catch (final IllegalStateException e) {
-      // A STRATEGY OPTION THAT HAS TO BE A COLLECTION (THE readPartitions OF PartitionStrategy...) CAN TAKE ITS VALUE FROM AN ARGUMENT,
-      // AND THE STRATEGY IS NOT BUILT WITH A SINGLE ONE: BUILD AGAIN WITH A COLLECTION. ANY OTHER FAILURE HAPPENS AGAIN
-      return build(source, ArgumentTraversalStrategy.COLLECTION, query, parameters);
+    RuntimeException failure = null;
+    for (final Object value : ARGUMENT_VALUES) {
+      try {
+        return build(source, new ArgumentTraversalStrategy(value), query, parameters);
+      } catch (final WriteRefusedException e) {
+        throw e;
+      } catch (final RuntimeException e) {
+        // A STEP OR A STRATEGY CAN REQUIRE A VALUE OF ANOTHER CLASS THAN THE ONE THE ARGUMENT STANDS FOR, AND TAKE IT FROM AN ARGUMENT:
+        // BUILD AGAIN WITH THE NEXT ONE. A SCRIPT THAT FAILS FOR ANOTHER REASON FAILS WITH EVERY ONE, AND THE FIRST FAILURE IS REPORTED
+        if (failure == null)
+          failure = e;
+      }
     }
+    throw failure;
   }
 
   private static List<Traversal.Admin<?, ?>> build(final GraphTraversalSource source, final ArgumentTraversalStrategy arguments,
@@ -380,15 +391,12 @@ final class GremlinStatementAnalyzer {
 
   /**
    * On the source the analysis builds from, so it is applied only to a traversal that is run while the script is built: a terminated
-   * traversal passed as an argument. Its steps give way to a single value, which is what its terminal step then answers:
-   * {@link #ARGUMENT_VALUE}, or a collection of it. One that writes raises a {@link WriteRefusedException} instead. A decoration
+   * traversal passed as an argument. Its steps give way to a single value, which is what its terminal step then answers (one of
+   * {@link #ARGUMENT_VALUES}). One that writes raises a {@link WriteRefusedException} instead. A decoration
    * strategy, so it comes before every strategy that prepares the steps for running.
    */
   private static final class ArgumentTraversalStrategy extends AbstractTraversalStrategy<TraversalStrategy.DecorationStrategy>
       implements TraversalStrategy.DecorationStrategy {
-    private static final ArgumentTraversalStrategy SINGLE     = new ArgumentTraversalStrategy(ARGUMENT_VALUE);
-    private static final ArgumentTraversalStrategy COLLECTION = new ArgumentTraversalStrategy(List.of(ARGUMENT_VALUE));
-
     private final Object value;
 
     private ArgumentTraversalStrategy(final Object value) {

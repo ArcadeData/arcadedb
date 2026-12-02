@@ -132,6 +132,29 @@ class GremlinArgumentTraversalAnalysisTest {
     database.query("gremlin", script).close();
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {//
+      "g.V().hasLabel('Probe').valueMap().with(WithOptions.tokens, g.inject(1).next())",//
+      "g.V().hasLabel('Probe').valueMap().with(WithOptions.tokens, g.inject(true).next())",//
+      "g.V().hasLabel('Probe').valueMap().with(WithOptions.tokens, g.V().hasLabel('Probe').has('name', 'stored').constant(2).next())",//
+      "g.V().hasLabel('Probe').index().with(WithOptions.indexer, g.inject(1).next())",//
+      "g.V().hasLabel('Probe').index().with(WithOptions.indexer, g.inject(0).next())" })
+  void aStepOptionThatIsANumberOrABooleanCanComeFromAnArgument(final String script) {
+    assertIsAReadThatReadsNothing(script);
+
+    // AND THE STATEMENT RUNS
+    database.query("gremlin", script).close();
+  }
+
+  @Test
+  void anArgumentThatWritesAfterAStepOptionThatIsANumberIsStillAWrite() {
+    final QueryEngine.AnalyzedQuery analyzed = analyze(
+        "g.V().valueMap().with(WithOptions.tokens, g.inject(1).next()).V(g.addV('Probe').id().next())");
+
+    assertThat(analyzed.getOperationTypes()).contains(OperationType.CREATE).doesNotContain(OperationType.READ);
+    assertThat(database.countType("Probe", true)).isEqualTo(1L);
+  }
+
   @Test
   void anArgumentThatWritesAfterACollectionOptionIsStillAWrite() {
     final QueryEngine.AnalyzedQuery analyzed = analyze(
