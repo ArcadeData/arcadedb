@@ -63,6 +63,11 @@ public class ExporterContext {
    * rather than removed and no mixed-resolution answer is a consistent one.
    */
   public final AtomicLong vanishedTimeSeriesBlocks = new AtomicLong();
+  /**
+   * Edges left out because an endpoint vertex is not in the export: created by a writer after the vertices were read (the export is not
+   * a snapshot), or of a vertex type or record a filter left out. Written, they would make a file the importer refuses.
+   */
+  public final AtomicLong skippedEdges = new AtomicLong();
   public       long       startedOn;
   public       long       lastLapOn;
   public       long       lastDocuments;
