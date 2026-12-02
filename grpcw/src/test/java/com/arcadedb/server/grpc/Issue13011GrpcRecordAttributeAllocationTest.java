@@ -38,6 +38,7 @@ import java.util.Map;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Issue #13011: {@code ArcadeDbGrpcService.convertResultToGrpcRecord} and {@code convertToGrpcRecord} asked
@@ -68,6 +69,9 @@ class Issue13011GrpcRecordAttributeAllocationTest {
 
   @BeforeEach
   void createAnEdgeWithManyProperties() {
+    assumeTrue(ManagementFactory.getThreadMXBean() instanceof ThreadMXBean threads && threads.isThreadAllocatedMemorySupported()
+        && threads.isThreadAllocatedMemoryEnabled(), "this JVM does not measure the bytes a thread allocates");
+
     FileUtils.deleteRecursively(new File(DB_PATH));
     service = new ArcadeDbGrpcService("/tmp/notused", null, 0L, 0L, 0L);
     database = new DatabaseFactory(DB_PATH).create();
