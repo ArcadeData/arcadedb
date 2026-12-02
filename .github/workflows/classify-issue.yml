@@ -41,7 +41,7 @@ jobs:
   select:
     # Never on a fork: the schedule would otherwise label issues on someone's copy of the repo.
     if: github.repository == 'ArcadeData/arcadedb'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
     permissions:
       contents: read
       issues: read
@@ -75,7 +75,7 @@ jobs:
   label-sponsor-issues:
     needs: select
     if: needs.select.result == 'success' && needs.select.outputs.sponsor != '[]'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
     steps:
       - name: Evaluate sponsorship and label
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -222,7 +222,7 @@ jobs:
   classify-issue:
     needs: select
     if: needs.select.result == 'success' && needs.select.outputs.classify != '[]'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
     # One job per issue, three at a time: a burst can never hold more than three runners, and one
     # issue the classifier chokes on does not stop the others.
     strategy:
