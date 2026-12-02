@@ -20,7 +20,6 @@ package com.arcadedb.query.opencypher.parser;
 
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.*;
-import java.util.*;
 
 /**
  * The phase of the semantic validation that rejects an operand of AND, OR, XOR or NOT whose type is known when the
@@ -35,73 +34,41 @@ final class BooleanOperandValidator {
   private BooleanOperandValidator() {
   }
 
+  /**
+   * Checks the operands of AND, OR, XOR and NOT in every expression of the statement, wherever it is written: a projection, a WHERE,
+   * an ORDER BY, an UNWIND, a SET, a pattern, a subquery body. The check used to start from the RETURN and WITH items and the WHERE
+   * conditions only, so {@code ORDER BY NOT [10]} and {@code UNWIND [NOT [10]]} ran as list truthiness (issue #14913).
+   */
   static void validateBooleanOperandTypes(final CypherStatement statement) {
-    // Check RETURN clause expressions
-    if (statement.getReturnClause() != null)
-      for (final ReturnClause.ReturnItem item : statement.getReturnClause().getReturnItems())
-        checkBooleanOperandInExpression(item.getExpression());
-
-    // Check WITH clause expressions
-    for (final WithClause withClause : statement.getWithClauses())
-      for (final ReturnClause.ReturnItem item : withClause.getItems())
-        checkBooleanOperandInExpression(item.getExpression());
-
-    // Check WHERE clause expressions
-    final List<ClauseEntry> clauses = statement.getClausesInOrder();
-    if (clauses != null) {
-      for (final ClauseEntry entry : clauses) {
-        if (entry.getType() == ClauseEntry.ClauseType.MATCH) {
-          final MatchClause matchClause = entry.getTypedClause();
-          if (matchClause.hasWhereClause())
-            checkBooleanOperandInBooleanExpression(matchClause.getWhereClause().getConditionExpression());
-        } else if (entry.getType() == ClauseEntry.ClauseType.WITH) {
-          final WithClause withClause = entry.getTypedClause();
-          if (withClause.getWhereClause() != null)
-            checkBooleanOperandInBooleanExpression(withClause.getWhereClause().getConditionExpression());
-        }
-      }
-    }
+    CypherExpressionWalker.walk(statement, OPERAND_CHECK);
     if (statement.getWhereClause() != null)
       checkBooleanOperandInBooleanExpression(statement.getWhereClause().getConditionExpression());
   }
 
-  private static void checkBooleanOperandInExpression(final Expression expr) {
-    if (expr == null)
-      return;
-
-    if (expr instanceof TernaryLogicalExpression) {
-      final TernaryLogicalExpression tle = (TernaryLogicalExpression) expr;
-      // Check that operands are valid boolean types
-      checkOperandForBooleanContext(tle.getLeft());
-      if (tle.getRight() != null)
-        checkOperandForBooleanContext(tle.getRight());
-      // Recurse into operands
-      checkBooleanOperandInExpression(tle.getLeft());
-      if (tle.getRight() != null)
-        checkBooleanOperandInExpression(tle.getRight());
-    } else if (expr instanceof FunctionCallExpression) {
-      for (final Expression arg : ((FunctionCallExpression) expr).getArguments())
-        checkBooleanOperandInExpression(arg);
-    } else if (expr instanceof ArithmeticExpression) {
-      checkBooleanOperandInExpression(((ArithmeticExpression) expr).getLeft());
-      checkBooleanOperandInExpression(((ArithmeticExpression) expr).getRight());
-    } else if (expr instanceof ListExpression) {
-      for (final Expression elem : ((ListExpression) expr).getElements())
-        checkBooleanOperandInExpression(elem);
-    } else if (expr instanceof BooleanWrapperExpression) {
-      checkBooleanOperandInBooleanExpression(((BooleanWrapperExpression) expr).getBooleanExpression());
-    } else if (expr instanceof CaseExpression) {
-      final CaseExpression caseExpr = (CaseExpression) expr;
-      if (caseExpr.getCaseExpression() != null)
-        checkBooleanOperandInExpression(caseExpr.getCaseExpression());
-      for (final CaseAlternative alt : caseExpr.getAlternatives()) {
-        checkBooleanOperandInExpression(alt.getWhenExpression());
-        checkBooleanOperandInExpression(alt.getThenExpression());
+  /**
+   * Checks every operand of AND, OR, XOR and NOT it reaches, at any depth: in a function argument, a list or map element, a CASE, a
+   * comprehension. The walk used to descend into four shapes only, and into none but the operators in a WHERE condition, so
+   * {@code WHERE coalesce(null, NOT [10])} ran as list truthiness while the same item in a RETURN was refused (issue #14913).
+   */
+  private static final CypherExpressionWalker.Visitor OPERAND_CHECK = new CypherExpressionWalker.Visitor() {
+    @Override
+    public void visit(final Expression expression) {
+      if (expression instanceof TernaryLogicalExpression logical) {
+        checkOperandForBooleanContext(logical.getLeft());
+        if (logical.getRight() != null)
+          checkOperandForBooleanContext(logical.getRight());
       }
-      if (caseExpr.getElseExpression() != null)
-        checkBooleanOperandInExpression(caseExpr.getElseExpression());
     }
-  }
+
+    @Override
+    public void visitPredicate(final BooleanExpression predicate) {
+      if (predicate instanceof LogicalExpression logical) {
+        checkBooleanExprOperandValidity(logical.getLeft());
+        if (logical.getRight() != null)
+          checkBooleanExprOperandValidity(logical.getRight());
+      }
+    }
+  };
 
   /**
    * The operand check of a WHERE (or FILTER) condition, run on the condition as parsed, BEFORE the rewriters simplify it: the
@@ -114,29 +81,7 @@ final class BooleanOperandValidator {
   }
 
   private static void checkBooleanOperandInBooleanExpression(final BooleanExpression boolExpr) {
-    if (boolExpr == null)
-      return;
-
-    if (boolExpr instanceof LogicalExpression) {
-      final LogicalExpression logExpr = (LogicalExpression) boolExpr;
-      // Check operands
-      checkBooleanExprOperandValidity(logExpr.getLeft());
-      if (logExpr.getRight() != null)
-        checkBooleanExprOperandValidity(logExpr.getRight());
-      // Recurse
-      checkBooleanOperandInBooleanExpression(logExpr.getLeft());
-      if (logExpr.getRight() != null)
-        checkBooleanOperandInBooleanExpression(logExpr.getRight());
-    } else if (boolExpr instanceof ComparisonExpression) {
-      final ComparisonExpression comp = (ComparisonExpression) boolExpr;
-      checkBooleanOperandInExpression(comp.getLeft());
-      checkBooleanOperandInExpression(comp.getRight());
-    } else if (boolExpr instanceof InExpression) {
-      final InExpression inExpr = (InExpression) boolExpr;
-      checkBooleanOperandInExpression(inExpr.getExpression());
-      for (final Expression elem : inExpr.getList())
-        checkBooleanOperandInExpression(elem);
-    }
+    CypherExpressionWalker.walk(boolExpr, OPERAND_CHECK);
   }
 
   /**
