@@ -31,6 +31,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.index.InvalidIndexDefinitionException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
@@ -133,12 +134,12 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     @Override
     public IndexInternal create(final IndexBuilder builder) {
       if (builder.isUnique())
-        throw new IllegalArgumentException("Full text index cannot be unique");
+        throw new InvalidIndexDefinitionException("Full text index cannot be unique");
 
       // Allow multiple STRING properties for multi-property indexes
       for (final Type keyType : builder.getKeyTypes()) {
         if (keyType != Type.STRING)
-          throw new IllegalArgumentException(
+          throw new InvalidIndexDefinitionException(
               "Full text index can only be defined on STRING properties, found: " + keyType);
       }
 
@@ -158,8 +159,21 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
             base.associatedBucketId);
       }
 
-      return new LSMTreeFullTextIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
-          ComponentFile.MODE.READ_WRITE, builder.getPageSize(), builder.getNullStrategy(), ftMetadata);
+      try {
+        return new LSMTreeFullTextIndex(builder.getDatabase(), builder.getIndexName(), builder.getFilePath(),
+            ComponentFile.MODE.READ_WRITE, builder.getPageSize(), builder.getNullStrategy(), ftMetadata);
+      } catch (final AnalyzerNotInstantiableException e) {
+        // the definition names a class that is no analyzer: the caller's to correct. Opening an index whose metadata names one is a
+        // failure of the database instead, and keeps the IndexException
+        throw new InvalidIndexDefinitionException(e.getMessage(), e);
+      }
+    }
+  }
+
+  /** The analyzer class a definition or a stored metadata names cannot be instantiated: absent, not a Lucene analyzer, or failing. */
+  private static final class AnalyzerNotInstantiableException extends IndexException {
+    AnalyzerNotInstantiableException(final String message, final Throwable cause) {
+      super(message, cause);
     }
   }
 
@@ -172,7 +186,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
     if (propertyNames != null)
       for (final String property : propertyNames)
         if (FullTextQueryExecutor.DEFAULT_FIELD.equals(property))
-          throw new IllegalArgumentException(
+          throw new InvalidIndexDefinitionException(
               "Property name '" + property + "' is reserved for full-text indexes; please rename the property");
   }
 
@@ -2067,7 +2081,7 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
         throw new ClassCastException("The class is not a Lucene Analyzer");
       return (Analyzer) clazz.getDeclaredConstructor().newInstance();
     } catch (final Exception e) {
-      throw new IndexException("Cannot instantiate analyzer: " + analyzerClass, e);
+      throw new AnalyzerNotInstantiableException("Cannot instantiate analyzer: " + analyzerClass, e);
     }
   }
 

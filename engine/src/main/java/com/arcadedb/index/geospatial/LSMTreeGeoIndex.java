@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.function.sql.geo.GeoUtils;
+import com.arcadedb.index.InvalidIndexDefinitionException;
 import com.arcadedb.index.EmptyIndexCursor;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexBuildTestHooks;
@@ -134,10 +135,10 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     @Override
     public IndexInternal create(final IndexBuilder builder) {
       if (builder.isUnique())
-        throw new IllegalArgumentException("Geospatial index cannot be unique");
+        throw new InvalidIndexDefinitionException("Geospatial index cannot be unique");
       for (final Type keyType : builder.getKeyTypes())
         if (keyType != Type.STRING)
-          throw new IllegalArgumentException(
+          throw new InvalidIndexDefinitionException(
               "Geospatial index can only be defined on STRING properties, found: " + keyType);
 
       int precision = GeoIndexMetadata.DEFAULT_PRECISION;

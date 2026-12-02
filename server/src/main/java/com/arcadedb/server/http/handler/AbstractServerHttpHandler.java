@@ -27,6 +27,7 @@ import com.arcadedb.database.ProtocolContext;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.timeseries.TimeSeriesWalkCoarsenedException;
 import com.arcadedb.exception.*;
+import com.arcadedb.index.IndexBuildRefusedException;
 import com.arcadedb.index.fulltext.FullTextQueryParseException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
@@ -1640,6 +1641,16 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final BackupRefusedException backupRefused = firstOf(e, cause, BackupRefusedException.class);
     if (backupRefused != null) {
       return new ErrorClassification(400, backupRefused.getMessage(), backupRefused, null, ErrorLogKind.USER);
+    }
+
+    // An index build refused for the definition the caller wrote (FULL_TEXT over a property that is not a STRING, an analyzer that does
+    // not exist) or for a key a NULL_STRATEGY ERROR index refuses: the same refusal INSERT answers 400. IndexException has NO arm of
+    // its own, a build that failed is a server fault, so the build says which it was with this subtype. Ahead of the
+    // IllegalArgumentException arm only for the reading order: the refusal sits one link below the build's wrapper, which is not
+    // one of the generic wrappers the unwrapping above knows
+    final IndexBuildRefusedException buildRefused = firstOf(e, cause, IndexBuildRefusedException.class);
+    if (buildRefused != null) {
+      return new ErrorClassification(400, "Cannot execute command", buildRefused, null, ErrorLogKind.USER);
     }
 
     // Bad client input (malformed parameter, unparseable marker, ...).
