@@ -202,14 +202,26 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
         // A VALUE NESTED TOO DEEPLY, OR THAT HOLDS ITSELF, IS COPIED BY RECURSION: THE STACK IS UNWOUND TO THIS FRAME
         throw new FunctionExecutionException("Error on execution of function '" + functionName + "': a value is nested too deeply", e);
       } catch (final PolyglotException e) {
-        // The refusal of a statement the function ran, nested too deep, comes back as the host exception of the polyglot one
-        if (e.isHostException() && e.asHostException() instanceof UserCodeNesting.UserCodeNestingException refusal)
+        final UserCodeNesting.UserCodeNestingException refusal = nestingRefusalOf(e);
+        if (refusal != null)
           throw refusal;
         throw new FunctionExecutionException("Error on execution of function '" + functionName + "'", e);
       } catch (final Exception e) {
         throw new FunctionExecutionException("Error on execution of function '" + functionName + "'", e);
       }
     });
+  }
+
+  /**
+   * The refusal of a statement that the script ran nested too deep comes back out of the polyglot context as the host exception of the
+   * polyglot one.
+   *
+   * @return the refusal, or null when the exception is anything else
+   */
+  private static UserCodeNesting.UserCodeNestingException nestingRefusalOf(final PolyglotException e) {
+    if (e.isHostException() && e.asHostException() instanceof UserCodeNesting.UserCodeNestingException refusal)
+      return refusal;
+    return null;
   }
 
   public static List<?> jsArrayToJava(final ProxyArray array) {
@@ -381,8 +393,14 @@ public class JavascriptFunctionDefinition implements PolyglotFunctionDefinition 
         final Object hosted = result.as(Object.class);
         if (hosted instanceof Map<?, ?> || hosted instanceof List<?>)
           return jsAnyToJava(hosted, copy);
-      } catch (final HeapLimitExceededException e) {
+      } catch (final HeapLimitExceededException | UserCodeNesting.UserCodeNestingException e) {
         throw e;
+      } catch (final PolyglotException e) {
+        // A member that called a user function nested too deep is refused, which says nothing of the value: reading the member again
+        // below would run that call again at every level
+        final UserCodeNesting.UserCodeNestingException refusal = nestingRefusalOf(e);
+        if (refusal != null)
+          throw refusal;
       } catch (final Exception ignored) {
         // Not a hosted Java collection — fall through to the JS-object member enumeration below.
       }

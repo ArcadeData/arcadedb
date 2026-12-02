@@ -20,15 +20,21 @@ package com.arcadedb.function;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.UserCodeNesting;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.function.sql.SQLFunctionAbstract;
+import com.arcadedb.query.sql.SQLQueryEngine;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.trigger.JavaTrigger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
@@ -210,6 +216,50 @@ class UserCodeNestingTest extends TestHelper {
     assertThat(refused).isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("JavaScript function 'rec'").hasMessageContaining("nested 20 deep");
     assertThat(refused.getMessage()).doesNotContain("Error on execution");
+  }
+
+  /**
+   * A function that returns an object whose member calls the function again runs the call while the result is converted, after the
+   * function returned. The refusal raised that deep is the host exception of a polyglot one, and the conversion tries a member twice
+   * (as a hosted collection first, as a script object next): a refusal it swallowed on the first try made every level run the level
+   * below it twice, so the work to reach the bound grew as two to the power of it.
+   */
+  @Test
+  void aJavaScriptResultWhoseMemberCallsTheFunctionAgainIsRefusedAfterOneCallPerLevel() {
+    final String probe = "usercodenesting_probe";
+    final AtomicInteger calls = new AtomicInteger();
+    final SQLQueryEngine sql = (SQLQueryEngine) database.getQueryEngine("sql");
+    sql.getFunctionFactory().register(new SQLFunctionAbstract(probe) {
+      @Override
+      public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
+          final CommandContext context) {
+        return calls.incrementAndGet();
+      }
+
+      @Override
+      public String getSyntax() {
+        return probe + "()";
+      }
+    });
+    try {
+      database.getConfiguration().setValue("arcadedb.userCodeMaxNesting", 10);
+      database.command("sql", "DEFINE FUNCTION js.lazy 'return { get v() { database.query(\"sql\", \"SELECT " + probe
+          + "() AS p\").next(); return database.query(\"sql\", \"SELECT `js.lazy`(1) AS r\").next().getProperty(\"r\"); } }' PARAMETERS [n] LANGUAGE js")
+          .close();
+
+      final Throwable refused = catchThrowable(() -> {
+        try (final ResultSet rs = database.query("sql", "SELECT `js.lazy`(1) AS r")) {
+          rs.next();
+        }
+      });
+
+      assertThat(refused).isInstanceOf(CommandSemanticException.class).hasMessageContaining("JavaScript function 'lazy'")
+          .hasMessageContaining("nested 10 deep");
+      // one read of the member per level, a few more where the conversion falls back, never one per path down to the bound
+      assertThat(calls.get()).as("reads of the member made before the refusal reached the caller").isLessThanOrEqualTo(10 * 4);
+    } finally {
+      sql.getFunctionFactory().unregister(probe);
+    }
   }
 
   /**
