@@ -287,8 +287,9 @@ public final class InlineProperties {
   public static boolean matchesResolvedValue(final Object actual, final Object expected) {
     if (actual == null || expected == null)
       return false;
+    // equals() says a NaN equals itself (Double, Float, and a List element by element); under = NaN equals nothing (issue #14825)
     if (actual.equals(expected))
-      return true;
+      return !holdsNaN(actual);
     if (expected instanceof CypherTemporalValue wanted)
       return temporalEqual(actual, wanted);
     if (actual instanceof Number a && expected instanceof Number b)
@@ -300,6 +301,19 @@ public final class InlineProperties {
     // A native java.time value (a parameter, or an element of a list parameter) compares as its Cypher form does under =
     return !(expected instanceof String) && TemporalUtil.fromCoreJavaType(expected) instanceof CypherTemporalValue wanted
         && temporalEqual(actual, wanted);
+  }
+
+  /** Whether the value is a NaN or a list holding one, which {@code =} never finds equal to anything. */
+  private static boolean holdsNaN(final Object value) {
+    if (value instanceof Double d)
+      return d.isNaN();
+    if (value instanceof Float f)
+      return f.isNaN();
+    if (value instanceof List<?> list)
+      for (final Object element : list)
+        if (holdsNaN(element))
+          return true;
+    return false;
   }
 
   /** A list, or an array that is not the BINARY {@code byte[]}: what {@code =} compares element by element. */

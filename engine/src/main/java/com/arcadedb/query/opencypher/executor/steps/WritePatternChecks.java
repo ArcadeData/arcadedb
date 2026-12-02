@@ -79,12 +79,15 @@ final class WritePatternChecks {
   }
 
   /**
-   * Refuses a null inline property of a MERGE pattern, whatever produced it: a variable, a parameter, a property that is
-   * missing. Nothing can match a null - it is not equal to anything - so the MERGE would create the element every time,
-   * without the property, and a second row with the same null would create a second one.
+   * Refuses a null or NaN inline property of a MERGE pattern, whatever produced it: a variable, a parameter, a property that is
+   * missing, {@code 0.0/0.0}. Nothing can match a null or a NaN - neither is equal to anything - so the MERGE would create the
+   * element every time, and a second row with the same value would create a second one.
    */
-  static void checkMergePropertyNotNull(final String key, final Object value) {
+  static void checkMergePropertyValue(final String key, final Object value) {
     if (value == null)
       throw new InvalidArgumentException(CypherSemanticValidator.NULL_MERGE_PROPERTY + " (property `" + key + "`)");
+    // NaN equals nothing either, so the MERGE could never find what it creates: Neo4j refuses it the same way (issue #14825)
+    if (value instanceof Double d && d.isNaN() || value instanceof Float f && f.isNaN())
+      throw new InvalidArgumentException("Cannot merge the following node or relationship because of NaN property value for '" + key + "'");
   }
 }
