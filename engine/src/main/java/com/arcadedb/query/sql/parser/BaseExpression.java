@@ -21,6 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
@@ -229,9 +230,17 @@ public class BaseExpression extends MathExpression {
       result = inputParam.getValue(context.getInputParameters());
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, endpointVertexIfMemberRead(currentRecord, result), context);
 
     return result;
+  }
+
+  /**
+   * An edge endpoint followed by a member read ({@code @in.id}) reads the vertex through the graph (issue #15036): see
+   * {@link SuffixIdentifier#endpointVertexIfMemberRead(Object, Object)}. A method call ({@code @in.asString()}) keeps the RID.
+   */
+  private Object endpointVertexIfMemberRead(final Object row, final Object value) {
+    return value instanceof RID && identifier != null && modifier.suffix != null ? identifier.endpointVertexIfMemberRead(row, value) : value;
   }
 
   public Object execute(final Result currentRecord, final CommandContext context) {
@@ -261,7 +270,7 @@ public class BaseExpression extends MathExpression {
     }
 
     if (modifier != null)
-      result = modifier.execute(currentRecord, result, context);
+      result = modifier.execute(currentRecord, endpointVertexIfMemberRead(currentRecord, result), context);
 
     return result;
   }
