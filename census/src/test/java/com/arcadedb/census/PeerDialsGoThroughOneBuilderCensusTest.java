@@ -79,6 +79,16 @@ class PeerDialsGoThroughOneBuilderCensusTest {
    * file. A new method that dials a peer is not on this list, and fails the census.
    */
   private static final Map<String, String> OUTSIDE_THE_CLUSTER = new TreeMap<>(Map.ofEntries(//
+      Map.entry("bench/server/ClusterUnderTest#clusterAnswerOf",
+          "the cluster status endpoint of a server a benchmark harness drives, as a client of the cluster under test"),//
+      Map.entry("bench/server/ServerUnderTest#answers",
+          "the readiness endpoints of the server a benchmark harness drives, as an anonymous HTTP client"),//
+      Map.entry("bench/workload/CorrectnessWorkload#plan",
+          "the EXPLAIN of a query on the server a benchmark harness drives, as a client of the server under test"),//
+      Map.entry("bench/workload/soak/SoakSampler$RemoteSource#scrape",
+          "the /prometheus endpoint of the server a benchmark soak samples, as a client of the server under test"),//
+      Map.entry("bench/workload/LineProtocolClient#write",
+          "the line-protocol ingest endpoint of the server a benchmark harness drives, as a client of the server under test"),//
       Map.entry("server/ai/AiActivateHandler#execute", AI_PROVIDER),//
       Map.entry("server/ai/AiAnalyzeProfilerHandler#callGateway", AI_PROVIDER),//
       Map.entry("server/ai/AiChatHandler#callGateway", AI_PROVIDER),//

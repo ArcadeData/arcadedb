@@ -73,6 +73,7 @@ import com.arcadedb.query.opencypher.executor.steps.OrderByStep;
 import com.arcadedb.query.opencypher.executor.steps.ProjectReturnStep;
 import com.arcadedb.query.opencypher.executor.steps.QuantifiedPathStep;
 import com.arcadedb.query.opencypher.executor.steps.RemoveStep;
+import com.arcadedb.query.opencypher.executor.steps.RowAtATimeStep;
 import com.arcadedb.query.opencypher.executor.steps.SemiJoinStep;
 import com.arcadedb.query.opencypher.executor.steps.SetStep;
 import com.arcadedb.query.opencypher.executor.steps.ShortestPathStep;
@@ -143,7 +144,82 @@ final class CypherStepBuilder {
   }
 
   /**
-   * A SET, a REMOVE or a MERGE with actions holds its rows until every row has written, so the clauses after it read the writes
+   * Whether no clause after the write at {@code index} reads what it writes (issue #13120): neither the graph (a MATCH, a MERGE,
+   * a procedure, a subquery, a pattern) nor a property, a label or a whole entity it writes. The write then hands its rows out
+   * as it writes them, so the rows run clause after clause in their order, as in Neo4j, instead of every row's write running
+   * before the first row reaches the next clause. When a clause after it writes too, the rows are handed out one at a time.
+   *
+   * @return true only when the write now hands its rows out one at a time: the caller then keeps the rows in their order up to
+   * the next write clause, see {@link #inRowOrder}. False when it still drains, and when it streams in pull batches
+   */
+  private boolean streamsOneRowAtATime(final AbstractExecutionStep write, final List<ClauseEntry> clausesInOrder,
+      final int index) {
+    if (GraphReadAnalysis.graphReadFollows(clausesInOrder, index)
+        || CypherEagernessAnalyzer.writeIsReadLater(statement, clausesInOrder, index, parameters))
+      return false;
+    if (!writeFollows(clausesInOrder, index)) {
+      // the rows go on to clauses that only read what the write leaves alone: they keep the pull batches
+      withLastWriteStreaming(write);
+      return false;
+    }
+    if (write instanceof SetStep set)
+      set.streamRowsOneAtATime();
+    else if (write instanceof RemoveStep remove)
+      remove.streamRowsOneAtATime();
+    else if (write instanceof MergeStep merge) {
+      // A MERGE writes a row when the step after it asks whether there is one, and a WITH or an UNWIND asks for the next row
+      // before it hands the current one on: with one of them before the next write, the MERGE keeps draining
+      if (!onlyWritesUntilTheLastWrite(clausesInOrder, index))
+        return false;
+      merge.streamRowsOneAtATime();
+    } else
+      return false;
+    return true;
+  }
+
+  /** Whether every clause after the one at {@code index}, up to the last one that writes, writes. */
+  private static boolean onlyWritesUntilTheLastWrite(final List<ClauseEntry> clausesInOrder, final int index) {
+    boolean readOnlyBetween = false;
+    for (int i = index + 1; i < clausesInOrder.size(); i++)
+      if (!isWriteClause(clausesInOrder.get(i)))
+        readOnlyBetween = true;
+      else if (readOnlyBetween)
+        return false;
+    return true;
+  }
+
+  /**
+   * Plants a {@link RowAtATimeStep} in front of the next write clause after a write that hands its rows out one at a time, when
+   * other steps stand between them: each of those buffers a pull batch, which would run the first write for a whole batch of
+   * rows before the next write sees the first of them (issue #13120).
+   */
+  private static AbstractExecutionStep inRowOrder(final AbstractExecutionStep currentStep, final AbstractExecutionStep rowOrderWrite,
+      final CommandContext context) {
+    if (currentStep == null || currentStep == rowOrderWrite)
+      return currentStep;
+    final RowAtATimeStep rowAtATime = new RowAtATimeStep(context);
+    rowAtATime.setPrevious(currentStep);
+    return rowAtATime;
+  }
+
+  /** Whether the clause writes the graph, so the rows must reach it in their order. */
+  private static boolean isWriteClause(final ClauseEntry entry) {
+    return switch (entry.getType()) {
+      case SET, REMOVE, MERGE, CREATE, DELETE, FOREACH, CALL, SUBQUERY -> true;
+      default -> false;
+    };
+  }
+
+  /** Whether a clause after the one at {@code index} writes. */
+  private static boolean writeFollows(final List<ClauseEntry> clausesInOrder, final int index) {
+    for (int i = index + 1; i < clausesInOrder.size(); i++)
+      if (isWriteClause(clausesInOrder.get(i)))
+        return true;
+    return false;
+  }
+
+  /**
+   * A SET, a REMOVE, a MERGE with actions or a FOREACH holds its rows until every row has written, so the clauses after it read the writes
    * of every row (issue #12656). One that ends the statement has no clause after it to read them: it hands them out as it
    * writes them, so a bulk write ({@code UNWIND $rows AS row MATCH (n {id: row.id}) SET n += row}) keeps streaming and stays
    * out of the per-operation heap limit.
@@ -155,7 +231,24 @@ final class CypherStepBuilder {
       remove.streamRows();
     else if (root instanceof MergeStep merge)
       merge.streamRows();
+    else if (root instanceof ForeachStep foreach)
+      foreach.streamRows();
     return root;
+  }
+
+  /**
+   * The predicates that selected the records a write at {@code clause} targets (issue #11818): those of the clauses before it, and,
+   * for the body of a {@code CALL { }}, those of the enclosing statement the body sees (issue #12593).
+   */
+  private SelectionPredicates selectionBefore(final List<ClauseEntry> clausesInOrder, final Object clause) {
+    final SelectionPredicates enclosing = plan.getEnclosingSelection();
+    return enclosing != null ? enclosing.nestedBefore(clausesInOrder, clause) : SelectionPredicates.before(clausesInOrder, clause);
+  }
+
+  /** {@link #selectionBefore}, plus the pattern of {@code merge}, for the actions of the MERGE (issue #12593). */
+  private SelectionPredicates selectionThrough(final List<ClauseEntry> clausesInOrder, final MergeClause merge) {
+    final SelectionPredicates enclosing = plan.getEnclosingSelection();
+    return enclosing != null ? enclosing.nestedThrough(clausesInOrder, merge) : SelectionPredicates.through(clausesInOrder, merge);
   }
 
   /**
@@ -187,10 +280,17 @@ final class CypherStepBuilder {
     final List<MatchClause> currentSegmentMatchClauses = new ArrayList<>();
     // See buildExecutionStepsWithOrder(): the same read/write barrier analysis, over the same clause list
     // (issue #7171). This path never sees a CALL or a FOREACH, so only CREATE and MERGE are weighed here.
-    final CypherEagernessAnalyzer eagerness = CypherEagernessAnalyzer.forStatement(statement);
+    final CypherEagernessAnalyzer eagerness = CypherEagernessAnalyzer.forStatement(statement, parameters);
     final Set<String> optimizerBoundVariables = new HashSet<>();
     if (clausesInOrder != null) {
-      for (final ClauseEntry entry : clausesInOrder) {
+      // The write that hands its rows out one at a time to the write clause still to come, see streamsOneRowAtATime()
+      AbstractExecutionStep rowOrderWrite = null;
+      for (int entryIndex = 0; entryIndex < clausesInOrder.size(); entryIndex++) {
+        final ClauseEntry entry = clausesInOrder.get(entryIndex);
+        if (rowOrderWrite != null && isWriteClause(entry)) {
+          currentStep = inRowOrder(currentStep, rowOrderWrite, context);
+          rowOrderWrite = null;
+        }
         // The physical plan runs every MATCH ahead of the clauses below: only one that starts the statement binds a row each.
         // An identity check on purpose: the loop walks the statement's own list, not a copy
         final boolean startsStatement = entry == clausesInOrder.getFirst();
@@ -235,7 +335,9 @@ final class CypherStepBuilder {
             if (currentStep != null && (barrierFirst || eagerness.needsBarrier(setClause)))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             final SetStep setStep = new SetStep(setClause, context, functionFactory,
-                SelectionPredicates.before(clausesInOrder, setClause));
+                selectionBefore(clausesInOrder, setClause));
+            if (streamsOneRowAtATime(setStep, clausesInOrder, entryIndex))
+              rowOrderWrite = setStep;
             setStep.setPrevious(currentStep);
             currentStep = setStep;
             eagerness.observeWriteClause();
@@ -247,11 +349,13 @@ final class CypherStepBuilder {
         case DELETE: {
           final DeleteClause deleteClause = entry.getTypedClause();
           if (!deleteClause.isEmpty()) {
-            // A MATCH here is never preceded by a WITH (see CypherExecutionPlanner.shouldUseOptimizer()), so the walk of an
-            // earlier segment never reaches this DELETE (issue #12254)
+            // A MATCH here is never preceded by a WITH, an UNWIND, a LOAD CSV or a CALL (see
+            // CypherExecutionPlanner.shouldUseOptimizer()), so neither the walk of an earlier segment (issue #12254) nor a row
+            // source reaches this DELETE (issue #12521): what is left of the second is more than one relationship in the MATCH
             final DeleteStep deleteStep = new DeleteStep(deleteClause, context,
                 EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses)
-                    || EagerBarriers.detachDeleteNeedsEagerRead(deleteClause, currentSegmentMatchClauses, false));
+                    || EagerBarriers.detachDeleteNeedsEagerRead(deleteClause, currentSegmentMatchClauses, false)
+                    || EagerBarriers.deleteNeedsEagerReRead(deleteClause, currentSegmentMatchClauses, List.of(), false));
             deleteStep.setPrevious(currentStep);
             currentStep = deleteStep;
             eagerness.observeWriteClause();
@@ -267,7 +371,9 @@ final class CypherStepBuilder {
                 || eagerness.needsBarrierForPropertyWrites(removeClause)))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             final RemoveStep removeStep = new RemoveStep(removeClause, context, functionFactory,
-                SelectionPredicates.before(clausesInOrder, removeClause));
+                selectionBefore(clausesInOrder, removeClause));
+            if (streamsOneRowAtATime(removeStep, clausesInOrder, entryIndex))
+              rowOrderWrite = removeStep;
             removeStep.setPrevious(currentStep);
             currentStep = removeStep;
             eagerness.observeWriteClause();
@@ -278,9 +384,11 @@ final class CypherStepBuilder {
         case MERGE: {
           final MergeClause mergeClause = entry.getTypedClause();
           if (eagerness.needsBarrier(mergeClause, optimizerBoundVariables) || eagerness.needsBarrierAfterMerge(mergeClause)
-              || eagerness.needsBarrierForPropertyWrites(mergeClause))
+              || eagerness.needsBarrierForPropertyWrites(mergeClause) || eagerness.needsBarrierForLabelWrites(mergeClause))
             currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
-          final MergeStep mergeStep = new MergeStep(mergeClause, context, functionFactory);
+          final MergeStep mergeStep = new MergeStep(mergeClause, context, functionFactory, selectionThrough(clausesInOrder, mergeClause));
+          if (streamsOneRowAtATime(mergeStep, clausesInOrder, entryIndex))
+            rowOrderWrite = mergeStep;
           mergeStep.setPrevious(currentStep);
           currentStep = mergeStep;
           eagerness.observeWriteClause();
@@ -303,7 +411,9 @@ final class CypherStepBuilder {
         case WITH: {
           final WithClause withClause = entry.getTypedClause();
           currentStep = EagerBarriers.withLimitBarrier(currentStep, context, eagerness, functionFactory, withClause);
-          currentStep = buildWithStepForOptimizer(withClause, currentStep, context, functionFactory);
+          // The rows reach the first WITH in the order of an index when the physical plan answers its ORDER BY (issue #12141)
+          currentStep = buildWithStepForOptimizer(withClause, currentStep, context, functionFactory,
+              physicalPlan.isFirstWithIndexOrdered() && withClause == firstWith(clausesInOrder));
           EagerBarriers.markDrainOnZeroLimit(currentStep, withClause, eagerness);
           eagerness.observeClause(entry, false, optimizerBoundVariables);
           if (withClause.hasAggregations())
@@ -393,22 +503,8 @@ final class CypherStepBuilder {
 
     // Step 8: ORDER BY (if any), unless the operators already produce the rows in that order from an index (issue #8422)
     if (statement.getOrderByClause() != null && !physicalPlan.isIndexOrdered()) {
-      // Evaluate LIMIT before creating OrderByStep for Top-K optimization
-      // When SKIP is also present, TopK must keep SKIP + LIMIT results so SKIP can discard from them
-      Integer limitVal = statement.getLimit() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getLimit(),
-              new ResultInternal(), context) : null;
-      if (limitVal != null && statement.getSkip() != null) {
-        final int skipVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-            new ResultInternal(), context);
-        limitVal = limitVal + skipVal;
-      }
-
-      // Top-K must account for SKIP so enough rows survive after skipping
-      final Integer skipVal = statement.getSkip() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-              new ResultInternal(), context) : null;
-      final Integer topKVal = limitVal != null ? limitVal + (skipVal != null ? skipVal : 0) : null;
+      // Top-K must keep SKIP + LIMIT rows so SKIP can discard from them
+      final Integer topKVal = topKRows(statement, functionFactory, context);
 
       final OrderByStep orderByStep =
           new OrderByStep(statement.getOrderByClause(), context, functionFactory, topKVal).withProjection(returnItemsOf(statement));
@@ -569,13 +665,22 @@ final class CypherStepBuilder {
     // since: the rows it produces still reach this segment one at a time, so a DETACH DELETE here still cuts the edge lists
     // under it (issue #12254). Set where a WITH closes a segment, see EagerBarriers.relationshipsWalkedAfter()
     boolean relationshipsWalkedBefore = false;
-    // The UNWIND and CALL subquery clauses of the open segment, whose names take the taint of the segment's own MATCH variables
-    // only when it closes (issue #12323): see EagerBarriers.closeMatchSegment()
+    // True when the rows an earlier segment hands the open one may repeat, so a relationship pattern here expands the same edge
+    // list for more than one of them and a delete of a relationship can take it away from the next expansion (issue #12521).
+    // Set where a WITH closes a segment, see EagerBarriers.rowsMayRepeatAfter()
+    boolean rowsMayRepeatBefore = false;
+    // The UNWIND, LOAD CSV, CALL and CALL subquery clauses of the open segment: the row sources behind the MATCH clauses (issue
+    // #12521). The names an UNWIND and a CALL subquery bind take the taint of the segment's own MATCH variables only when it
+    // closes (issue #12323): see EagerBarriers.closeMatchSegment()
     final List<ClauseEntry> currentSegmentBindings = new ArrayList<>();
+    // True when a CALL subquery that reads the graph runs once per row of what precedes it and feeds the rows a write clause
+    // is about to see, in the open segment or behind a WITH that forwards rows one at a time (issue #13653): see
+    // EagerBarriers.subqueryReadsGraphPerRow()
+    boolean subqueryReadsPerRow = false;
 
     // Shape of everything read so far, weighed against each write clause's own shape to decide where an
     // eager read/write barrier has to go so the query never reads back what it just created (issue #7171).
-    final CypherEagernessAnalyzer eagerness = CypherEagernessAnalyzer.forStatement(statement);
+    final CypherEagernessAnalyzer eagerness = CypherEagernessAnalyzer.forStatement(statement, parameters);
 
     // Both count push-downs answer from the schema and the CSR arrays alone: they read the statement's patterns and
     // never look at the incoming rows. That makes the enumerating form of them wrong the moment the seed row binds
@@ -652,6 +757,8 @@ final class CypherStepBuilder {
     AbstractExecutionStep semiJoinOuter = null;
     SemiJoinStep.ChainInputStep semiJoinInput = null;
 
+    // The write that hands its rows out one at a time to the write clause still to come, see streamsOneRowAtATime()
+    AbstractExecutionStep rowOrderWrite = null;
     // Process clauses in order (indexed loop to support look-ahead for optimizations)
     for (int entryIndex = 0; entryIndex < clausesInOrder.size(); entryIndex++) {
       if (semiJoin != null && entryIndex == semiJoin.start() && currentStep != null) {
@@ -660,6 +767,10 @@ final class CypherStepBuilder {
         currentStep = semiJoinInput;
       }
       final ClauseEntry entry = clausesInOrder.get(entryIndex);
+      if (rowOrderWrite != null && isWriteClause(entry)) {
+        currentStep = inRowOrder(currentStep, rowOrderWrite, context);
+        rowOrderWrite = null;
+      }
       switch (entry.getType()) {
       case UNWIND:
         final UnwindClause unwindClause = entry.getTypedClause();
@@ -688,6 +799,7 @@ final class CypherStepBuilder {
         currentStep = loadCSVStep;
         eagerness.observeClause(entry, false, boundVariables);
         boundVariables.add(loadCSVClause.getVariable());
+        currentSegmentBindings.add(entry);
         break;
 
       case MATCH:
@@ -717,6 +829,9 @@ final class CypherStepBuilder {
             // the skipped WITH starts a new segment (issue #6631)
             relationshipsWalkedBefore =
                 EagerBarriers.relationshipsWalkedAfter(nextWith, currentSegmentMatchClauses, relationshipsWalkedBefore);
+            rowsMayRepeatBefore =
+                EagerBarriers.rowsMayRepeatAfter(nextWith, currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore);
+            subqueryReadsPerRow = EagerBarriers.subqueryReadsGraphPerRowAfter(nextWith, subqueryReadsPerRow);
             EagerBarriers.closeMatchSegment(currentSegmentMatchClauses, currentSegmentBindings, disconnectedTaintedVariables);
             EagerBarriers.propagateTaintThroughRenames(nextWith, disconnectedTaintedVariables);
             break;
@@ -735,6 +850,9 @@ final class CypherStepBuilder {
             // the skipped WITH starts a new segment (issue #6631)
             relationshipsWalkedBefore =
                 EagerBarriers.relationshipsWalkedAfter(nextWith, currentSegmentMatchClauses, relationshipsWalkedBefore);
+            rowsMayRepeatBefore =
+                EagerBarriers.rowsMayRepeatAfter(nextWith, currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore);
+            subqueryReadsPerRow = EagerBarriers.subqueryReadsGraphPerRowAfter(nextWith, subqueryReadsPerRow);
             EagerBarriers.closeMatchSegment(currentSegmentMatchClauses, currentSegmentBindings, disconnectedTaintedVariables);
             EagerBarriers.propagateTaintThroughRenames(nextWith, disconnectedTaintedVariables);
             break;
@@ -759,6 +877,9 @@ final class CypherStepBuilder {
         // the walk of a relationship pattern (issue #12254): only an aggregating WITH ends it
         relationshipsWalkedBefore =
             EagerBarriers.relationshipsWalkedAfter(withClause, currentSegmentMatchClauses, relationshipsWalkedBefore);
+        rowsMayRepeatBefore =
+            EagerBarriers.rowsMayRepeatAfter(withClause, currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore);
+        subqueryReadsPerRow = EagerBarriers.subqueryReadsGraphPerRowAfter(withClause, subqueryReadsPerRow);
         EagerBarriers.closeMatchSegment(currentSegmentMatchClauses, currentSegmentBindings, disconnectedTaintedVariables);
         // A rename (WITH n AS m) doesn't change how rows flow either - propagate the taint onto the
         // new name too, or a later DELETE of m would find nothing tainted under that name.
@@ -772,12 +893,15 @@ final class CypherStepBuilder {
       case MERGE:
         final MergeClause mergeClause = entry.getTypedClause();
         if (currentStep != null && (eagerness.needsBarrier(mergeClause, boundVariables)
-            || eagerness.needsBarrierAfterMerge(mergeClause) || eagerness.needsBarrierForPropertyWrites(mergeClause)))
+            || eagerness.needsBarrierAfterMerge(mergeClause) || eagerness.needsBarrierForPropertyWrites(mergeClause)
+            || eagerness.needsBarrierForLabelWrites(mergeClause)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         // A MERGE that starts the statement runs its lookup once: no later write can change what it finds (issue #10889)
         final boolean mergeRunsPerRow = currentStep != null && currentStep != singleRowSource;
         final MergeStep mergeStep =
-            new MergeStep(mergeClause, context, functionFactory);
+            new MergeStep(mergeClause, context, functionFactory, selectionThrough(clausesInOrder, mergeClause));
+        if (streamsOneRowAtATime(mergeStep, clausesInOrder, entryIndex))
+          rowOrderWrite = mergeStep;
         if (currentStep != null) {
           mergeStep.setPrevious(currentStep);
         }
@@ -821,7 +945,9 @@ final class CypherStepBuilder {
             if (barrierFirst || eagerness.needsBarrier(setClause))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             final SetStep setStep =
-                new SetStep(setClause, context, functionFactory, SelectionPredicates.before(clausesInOrder, setClause));
+                new SetStep(setClause, context, functionFactory, selectionBefore(clausesInOrder, setClause));
+            if (streamsOneRowAtATime(setStep, clausesInOrder, entryIndex))
+              rowOrderWrite = setStep;
             setStep.setPrevious(currentStep);
             currentStep = setStep;
           }
@@ -838,7 +964,9 @@ final class CypherStepBuilder {
               || eagerness.needsBarrierForPropertyWrites(removeClause))
             currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final RemoveStep removeStep =
-              new RemoveStep(removeClause, context, functionFactory, SelectionPredicates.before(clausesInOrder, removeClause));
+              new RemoveStep(removeClause, context, functionFactory, selectionBefore(clausesInOrder, removeClause));
+          if (streamsOneRowAtATime(removeStep, clausesInOrder, entryIndex))
+            rowOrderWrite = removeStep;
           removeStep.setPrevious(currentStep);
           currentStep = removeStep;
           eagerness.observeWrite(removeClause);
@@ -850,7 +978,11 @@ final class CypherStepBuilder {
         if (!deleteClause.isEmpty() && currentStep != null) {
           final boolean eagerMaterialize = EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses)
               || EagerBarriers.deleteMayTargetTaintedVariable(deleteClause, disconnectedTaintedVariables)
-              || EagerBarriers.detachDeleteNeedsEagerRead(deleteClause, currentSegmentMatchClauses, relationshipsWalkedBefore);
+              || EagerBarriers.detachDeleteNeedsEagerRead(deleteClause, currentSegmentMatchClauses, relationshipsWalkedBefore)
+              || EagerBarriers.deleteNeedsEagerReRead(deleteClause, currentSegmentMatchClauses, currentSegmentBindings,
+                  rowsMayRepeatBefore)
+              // a subquery before it reads the graph again for the rows that follow (issue #13653)
+              || subqueryReadsPerRow;
           final DeleteStep deleteStep = new DeleteStep(deleteClause, context, eagerMaterialize);
           deleteStep.setPrevious(currentStep);
           currentStep = deleteStep;
@@ -882,6 +1014,9 @@ final class CypherStepBuilder {
         if (plan.isFollowedByCountOnlyReturn(clausesInOrder, entryIndex)) {
           callStep.setCountOnlyOptimization(true);
         }
+        // A void call passes its input rows on when another clause follows it, and answers no row when it ends the query, as
+        // in Neo4j (issue #13537)
+        callStep.setVoidCallKeepsRows(entryIndex + 1 < clausesInOrder.size() || statement.getReturnClause() != null);
         currentStep = callStep;
         eagerness.observeClause(entry, false, boundVariables);
         // A CALL binds the names it yields the way UNWIND binds its variable: they belong to the scope a
@@ -889,6 +1024,7 @@ final class CypherStepBuilder {
         // MATCH push a predicate that reads one of them down into its scan, and what keeps a yielded
         // relationship out of the MATCH's clause-scoped uniqueness set (issue #7165).
         collectCallOutputVariables(callClause, boundVariables);
+        currentSegmentBindings.add(entry);
         break;
 
       case FOREACH:
@@ -899,15 +1035,22 @@ final class CypherStepBuilder {
             && (EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses)
                 || EagerBarriers.foreachDeleteMayTargetTaintedVariable(foreachClause, disconnectedTaintedVariables)
                 || (foreachClause.containsDetachDelete()
-                    && EagerBarriers.relationshipsWalked(currentSegmentMatchClauses, relationshipsWalkedBefore)));
+                    && EagerBarriers.relationshipsWalked(currentSegmentMatchClauses, relationshipsWalkedBefore))
+                // a relationship the body deletes can be read again by an expansion that starts after it (issue #12521)
+                || EagerBarriers.relationshipsMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore)
+                // a subquery before it reads the graph again for the rows that follow (issue #13653)
+                || subqueryReadsPerRow);
+        // The body runs for every row before a clause after it reads one: a later read of the graph (issue #6922), but also a
+        // projection of a node the body of another row wrote (issue #13141). A FOREACH that ends the statement keeps
+        // streaming (withLastWriteStreaming)
         final boolean foreachEagerExecution =
-            database.getConfiguration().getValueAsBoolean(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ)
-                && GraphReadAnalysis.graphReadFollows(clausesInOrder, entryIndex);
+            database.getConfiguration().getValueAsBoolean(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ);
         if (currentStep != null && (eagerness.needsBarrier(foreachClause, boundVariables)
             || eagerness.needsBarrierAfterMerge(foreachClause) || eagerness.needsBarrierForPropertyWrites(foreachClause)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         final ForeachStep foreachStep =
-            new ForeachStep(foreachClause, context, functionFactory, foreachEagerMaterialize, foreachEagerExecution);
+            new ForeachStep(foreachClause, context, functionFactory, foreachEagerMaterialize, foreachEagerExecution,
+                selectionBefore(clausesInOrder, foreachClause));
         if (currentStep != null) {
           foreachStep.setPrevious(currentStep);
         }
@@ -919,23 +1062,34 @@ final class CypherStepBuilder {
       case SUBQUERY:
         final SubqueryClause subqueryClause = entry.getTypedClause();
         final CypherStatement subqueryBody = subqueryClause.getInnerStatement();
+        // Decided on the rows that reach the body, before an eager barrier placed below stands in front of them
+        final boolean subqueryRunsPerRow = currentStep != null && currentStep != singleRowSource;
         // The body runs once per row the enumeration behind it hands over, so a node it deletes is unlinked while that
         // enumeration is still walking it (issue #10512). The rows are read ahead of the first run on the same terms as for
         // a DELETE placed in the outer query, where DeleteStep.eagerMaterialize is decided. A DETACH DELETE in it also cuts the
         // edge lists of a relationship pattern's walk, whatever it names (issue #12254)
+        // A relationship it deletes can be read again by an expansion that starts after it (issue #12521)
         if (currentStep != null && ((EagerBarriers.subqueryBodyDeletes(subqueryBody)
-            && (EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses) || !disconnectedTaintedVariables.isEmpty()))
+            && (EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses) || !disconnectedTaintedVariables.isEmpty()
+            || EagerBarriers.relationshipsMayBeReadAgain(currentSegmentMatchClauses, currentSegmentBindings, rowsMayRepeatBefore)
+            // a subquery before it reads the graph again for the rows that follow (issue #13653)
+            || subqueryReadsPerRow))
             || (EagerBarriers.subqueryBodyDetachDeletes(subqueryBody)
             && EagerBarriers.relationshipsWalked(currentSegmentMatchClauses, relationshipsWalkedBefore))
             || eagerness.needsBarrierForPropertyWrites(subqueryBody)
             // a body that writes what a MERGE before it matches on runs after the MERGE of every row (issue #12520)
-            || eagerness.needsBarrierAfterMerge(subqueryBody)))
+            || eagerness.needsBarrierAfterMerge(subqueryBody)
+            // a body that adds what a read ahead of it matches, or writes a label, runs after that read of every row
+            || eagerness.needsBarrier(subqueryClause)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         final SubqueryStep subqueryStep =
-            new SubqueryStep(subqueryClause, context, database, parameters, expressionEvaluator);
+            new SubqueryStep(subqueryClause, context, database, parameters, expressionEvaluator,
+                selectionBefore(clausesInOrder, subqueryClause));
         // Nothing in a statement that cannot write needs the body's reads finished before the next clause: its rows stream,
         // so a LIMIT after the CALL stops the body too (issue #11082)
         subqueryStep.setStreamBody(statement.isReadOnly());
+        if (EagerBarriers.subqueryReadsGraphPerRow(subqueryBody, subqueryRunsPerRow))
+          subqueryReadsPerRow = true;
         if (currentStep != null) {
           subqueryStep.setPrevious(currentStep);
         }
@@ -1010,22 +1164,8 @@ final class CypherStepBuilder {
 
     // ORDER BY
     if (statement.getOrderByClause() != null && currentStep != null) {
-      // Evaluate LIMIT before creating OrderByStep for Top-K optimization
-      // When SKIP is also present, TopK must keep SKIP + LIMIT results
-      Integer limitVal = statement.getLimit() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getLimit(),
-              new ResultInternal(), context) : null;
-      if (limitVal != null && statement.getSkip() != null) {
-        final int skipVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-            new ResultInternal(), context);
-        limitVal = limitVal + skipVal;
-      }
-
-      // Top-K must account for SKIP so enough rows survive after skipping
-      final Integer skipVal = statement.getSkip() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-              new ResultInternal(), context) : null;
-      final Integer topKVal = limitVal != null ? limitVal + (skipVal != null ? skipVal : 0) : null;
+      // Top-K must keep SKIP + LIMIT rows so SKIP can discard from them
+      final Integer topKVal = topKRows(statement, functionFactory, context);
 
       final OrderByStep orderByStep =
           new OrderByStep(statement.getOrderByClause(), context, functionFactory, topKVal).withProjection(returnItemsOf(statement));
@@ -1132,6 +1272,15 @@ final class CypherStepBuilder {
    */
   private AbstractExecutionStep addWithOrderSkipLimit(final WithClause withClause, AbstractExecutionStep currentStep,
       final CommandContext context, final CypherFunctionFactory functionFactory) {
+    return addWithOrderSkipLimit(withClause, currentStep, context, functionFactory, false);
+  }
+
+  /**
+   * @param orderedByIndex whether the rows already arrive in the order of the ORDER BY, read from an index (issue #12141): the
+   *                       sort is left out, the SKIP, LIMIT and projection stay
+   */
+  private AbstractExecutionStep addWithOrderSkipLimit(final WithClause withClause, AbstractExecutionStep currentStep,
+      final CommandContext context, final CypherFunctionFactory functionFactory, final boolean orderedByIndex) {
     final boolean ordered = withClause.getOrderByClause() != null;
     if (!ordered && !withClause.hasAggregations())
       return currentStep;
@@ -1142,14 +1291,8 @@ final class CypherStepBuilder {
     final Integer limitVal = withClause.getLimit() != null ?
         evaluator.evaluateSkipLimit(withClause.getLimit(), new ResultInternal(), context) : null;
 
-    if (ordered) {
-      // Top-K keeps SKIP + LIMIT rows so enough survive the skip; a sum past int range sorts everything instead
-      Integer topKVal = null;
-      if (limitVal != null) {
-        final long topK = (long) limitVal + (skipVal != null ? skipVal : 0);
-        topKVal = topK <= Integer.MAX_VALUE ? (int) topK : null;
-      }
-      final OrderByStep orderByStep = new OrderByStep(withClause.getOrderByClause(), context, functionFactory, topKVal)
+    if (ordered && !orderedByIndex) {
+      final OrderByStep orderByStep = new OrderByStep(withClause.getOrderByClause(), context, functionFactory, topKRows(limitVal, skipVal))
           .withProjection(withClause.getItems());
       if (currentStep != null)
         orderByStep.setPrevious(currentStep);
@@ -1189,7 +1332,7 @@ final class CypherStepBuilder {
    */
   private AbstractExecutionStep buildWithStepForOptimizer(final WithClause withClause,
       AbstractExecutionStep currentStep, final CommandContext context,
-      final CypherFunctionFactory functionFactory) {
+      final CypherFunctionFactory functionFactory, final boolean orderedByIndex) {
     if (withClause.hasAggregations()) {
       if (withClause.hasNonAggregations()) {
         // Try to fuse aggregation into the GAVFusedChainOperator for parallel count(*)
@@ -1227,7 +1370,15 @@ final class CypherStepBuilder {
       currentStep = withStep;
     }
 
-    return addWithOrderSkipLimit(withClause, currentStep, context, functionFactory);
+    return addWithOrderSkipLimit(withClause, currentStep, context, functionFactory, orderedByIndex);
+  }
+
+  /** The first WITH of {@code clausesInOrder}, or null. */
+  private static WithClause firstWith(final List<ClauseEntry> clausesInOrder) {
+    for (final ClauseEntry entry : clausesInOrder)
+      if (entry.getType() == ClauseEntry.ClauseType.WITH)
+        return entry.getTypedClause();
+    return null;
   }
 
   /**
@@ -1305,6 +1456,31 @@ final class CypherStepBuilder {
     final List<String> yieldFields = procedure.getYieldFields();
     if (yieldFields != null)
       boundVariables.addAll(yieldFields);
+  }
+
+  /**
+   * The rows the ORDER BY of a RETURN has to keep when a LIMIT follows it: see {@link #topKRows(Integer, Integer)}.
+   */
+  private static Integer topKRows(final CypherStatement statement, final CypherFunctionFactory functionFactory, final CommandContext context) {
+    if (statement.getLimit() == null)
+      return null;
+    final ExpressionEvaluator evaluator = new ExpressionEvaluator(functionFactory);
+    final int limit = evaluator.evaluateSkipLimit(statement.getLimit(), new ResultInternal(), context);
+    final Integer skip = statement.getSkip() != null ? evaluator.evaluateSkipLimit(statement.getSkip(), new ResultInternal(), context) : null;
+    return topKRows(limit, skip);
+  }
+
+  /**
+   * The rows an ORDER BY has to keep when a LIMIT follows it: the LIMIT plus the SKIP that discards from them, or null to sort
+   * every row, for no LIMIT or for a bound that reaches {@link Integer#MAX_VALUE}. A bound that large keeps every row a list can
+   * hold, so a heap of that size would only be a slower full sort, and the sum is taken in long so that two large values do not
+   * wrap negative (#12757). One rule for the ORDER BY of a WITH and of a RETURN.
+   */
+  private static Integer topKRows(final Integer limit, final Integer skip) {
+    if (limit == null)
+      return null;
+    final long rows = (long) limit + (skip != null ? skip : 0);
+    return rows < Integer.MAX_VALUE ? (int) rows : null;
   }
 
   /**
@@ -1461,9 +1637,13 @@ final class CypherStepBuilder {
                 matchVariables.add(targetVar);
               }
 
-              // Now add the ShortestPathStep to compute the path
+              // Now add the ShortestPathStep to compute the path; a WHERE conjunct on the path variable restricts the search
+              // (issue #13574)
+              final WhereClause pathWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
+                  statement.getWhereClause();
               final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
-                  shortestPathPattern, context);
+                  shortestPathPattern, FilterPushdown.extractShortestPathPredicate(pathWhere, pathVariable,
+                  legacyBoundVariables, matchVariables), context);
               if (currentStep != null) {
                 shortestStep.setPrevious(currentStep);
               }
@@ -1793,7 +1973,7 @@ final class CypherStepBuilder {
     // single-segment by construction, so the whole MATCH list is the read footprint for both writes below.
     // legacyBoundVariables already holds every variable the MATCH clauses above bound, which is what tells a
     // CREATE/MERGE node that names an existing entity from one that creates a new one.
-    final CypherEagernessAnalyzer eagerness = CypherEagernessAnalyzer.forStatement(statement);
+    final CypherEagernessAnalyzer eagerness = CypherEagernessAnalyzer.forStatement(statement, parameters);
     for (final MatchClause matchClause : statement.getMatchClauses())
       eagerness.observeRead(matchClause);
 
@@ -1849,9 +2029,13 @@ final class CypherStepBuilder {
     // statement.getMatchClauses() - one flat list each, not one per WITH-delimited segment), so it never
     // sees the multi-segment shape #6631 is about.
     if (statement.getDeleteClause() != null && !statement.getDeleteClause().isEmpty() && currentStep != null) {
+      // The flat statement keeps no clause order, so any row source it holds is taken to run ahead of the MATCH (issue #12521)
+      final boolean rowSources = !statement.getUnwindClauses().isEmpty() || !statement.getWithClauses().isEmpty()
+          || !statement.getCallClauses().isEmpty();
       final DeleteStep deleteStep = new DeleteStep(statement.getDeleteClause(), context,
           EagerBarriers.matchClausesNeedEagerDelete(statement.getMatchClauses())
-              || EagerBarriers.detachDeleteNeedsEagerRead(statement.getDeleteClause(), statement.getMatchClauses(), false));
+              || EagerBarriers.detachDeleteNeedsEagerRead(statement.getDeleteClause(), statement.getMatchClauses(), false)
+              || EagerBarriers.deleteNeedsEagerReRead(statement.getDeleteClause(), statement.getMatchClauses(), List.of(), rowSources));
       deleteStep.setPrevious(currentStep);
       currentStep = deleteStep;
       eagerness.observeWriteClause();
@@ -1902,22 +2086,8 @@ final class CypherStepBuilder {
 
     // Step 8: ORDER BY clause - sort results
     if (statement.getOrderByClause() != null && currentStep != null) {
-      // Evaluate LIMIT before creating OrderByStep for Top-K optimization
-      // When SKIP is also present, TopK must keep SKIP + LIMIT results
-      Integer limitVal = statement.getLimit() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getLimit(), new ResultInternal(),
-              context) : null;
-      if (limitVal != null && statement.getSkip() != null) {
-        final int skipVal = new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(),
-            new ResultInternal(), context);
-        limitVal = limitVal + skipVal;
-      }
-
-      // Top-K must account for SKIP so enough rows survive after skipping
-      final Integer skipVal = statement.getSkip() != null ?
-          new ExpressionEvaluator(functionFactory).evaluateSkipLimit(statement.getSkip(), new ResultInternal(),
-              context) : null;
-      final Integer topKVal = limitVal != null ? limitVal + (skipVal != null ? skipVal : 0) : null;
+      // Top-K must keep SKIP + LIMIT rows so SKIP can discard from them
+      final Integer topKVal = topKRows(statement, functionFactory, context);
 
       final OrderByStep orderByStep = new OrderByStep(
           statement.getOrderByClause(), context, functionFactory, topKVal).withProjection(returnItemsOf(statement));
