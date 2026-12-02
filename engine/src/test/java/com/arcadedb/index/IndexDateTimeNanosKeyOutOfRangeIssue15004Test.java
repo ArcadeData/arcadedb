@@ -69,7 +69,7 @@ class IndexDateTimeNanosKeyOutOfRangeIssue15004Test extends TestHelper {
 
     database.transaction(() -> {
       try (final ResultSet rs = database.command("sql", "DELETE FROM I WHERE v = '0500-06-15 00:00:00.000000001'")) {
-        assertThat(rs.next().<Long>getProperty("count")).isZero();
+        assertThat(((Number) rs.next().getProperty("count")).longValue()).isZero();
       }
     });
     assertThat(years("SELECT y FROM I")).containsExactlyInAnyOrder(400, 1600, 2024, 3000);

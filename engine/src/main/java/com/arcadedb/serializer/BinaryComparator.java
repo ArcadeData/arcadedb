@@ -220,8 +220,9 @@ public class BinaryComparator {
         throw unsupportedPair(type1, type2);
       // Two points in time compare by their exact instant. The epoch count below saturates outside the range its unit holds
       // (1677-2262 in nanoseconds), so two instants past it on one side compared equal: a DATE past the millisecond range
-      // (issue #11625), and a DATETIME before 1677 against a lookup key with a nanosecond digit (issue #15004)
-      final int exact = compareInstants(pointInTime(value1), pointInTime(value2));
+      // (issue #11625), and a DATETIME before 1677 against a lookup key with a nanosecond digit (issue #15004). A string keeps
+      // the conversion: it never raises the unit, and is read at the precision of the other operand
+      final int exact = compareInstants(value1, value2);
       if (exact != NOT_INSTANTS)
         return exact;
       final ChronoUnit higherPrecision = DateUtils.getHigherPrecision(value1, value2);
