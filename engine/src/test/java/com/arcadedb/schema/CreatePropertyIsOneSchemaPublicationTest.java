@@ -19,6 +19,7 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.function.sql.SQLFunctionAbstract;
@@ -46,7 +47,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * property exists, by a function that reads the schema file as it is at that moment.
  */
 class CreatePropertyIsOneSchemaPublicationTest extends TestHelper {
-  private static final AtomicReference<String> SCHEMA_FILE_SEEN_BY_THE_STATEMENT = new AtomicReference<>();
+  private static final AtomicReference<String>  SCHEMA_FILE_SEEN_BY_THE_STATEMENT = new AtomicReference<>();
+  private static final AtomicReference<Boolean> FRAME_OPEN_WHERE_THE_PROBE_RAN    = new AtomicReference<>();
 
   /** Answers 100 and keeps the content of schema.json as the statement that calls it is half done. */
   public static class SchemaFileProbe extends SQLFunctionAbstract {
@@ -59,6 +61,9 @@ class CreatePropertyIsOneSchemaPublicationTest extends TestHelper {
     @Override
     public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
         final CommandContext context) {
+      // an expression must not run under the schema write lock the frame of the statement holds: it may wait for work that needs it
+      // the frame of a schema change marks the schema dirty as it opens: an expression that finds it clean runs before the frame
+      FRAME_OPEN_WHERE_THE_PROBE_RAN.set(((DatabaseInternal) context.getDatabase()).getSchema().getEmbedded().isDirty());
       try {
         SCHEMA_FILE_SEEN_BY_THE_STATEMENT.set(
             Files.readString(new File(context.getDatabase().getDatabasePath(), "schema.json").toPath()));
@@ -78,6 +83,7 @@ class CreatePropertyIsOneSchemaPublicationTest extends TestHelper {
   void registerProbe() {
     DefaultSQLFunctionFactory.getInstance().register(new SchemaFileProbe());
     SCHEMA_FILE_SEEN_BY_THE_STATEMENT.set(null);
+    FRAME_OPEN_WHERE_THE_PROBE_RAN.set(null);
     database.command("sql", "CREATE DOCUMENT TYPE T").close();
     database.command("sql", "CREATE PROPERTY T.a STRING").close();
   }
@@ -93,9 +99,12 @@ class CreatePropertyIsOneSchemaPublicationTest extends TestHelper {
 
   @Test
   void thePropertyIsNotInTheSchemaFileWhileItsAttributesAreBeingSet() {
+    final long versionBefore = database.getSchema().getEmbedded().getVersion();
     database.command("sql", "CREATE PROPERTY T.p INTEGER (MAX schemaFileProbe(), MANDATORY true)").close();
 
     assertThat(SCHEMA_FILE_SEEN_BY_THE_STATEMENT.get()).as("the statement ran the probe").isNotNull();
+    assertThat(FRAME_OPEN_WHERE_THE_PROBE_RAN.get()).as("the expression of an attribute runs outside the schema frame").isFalse();
+    assertThat(database.getSchema().getEmbedded().getVersion() - versionBefore).as("one publication for the statement").isEqualTo(1);
     assertThat(propertiesOfT(SCHEMA_FILE_SEEN_BY_THE_STATEMENT.get()).has("p"))
         .as("schema.json as a process death in the middle of the statement leaves it").isFalse();
 

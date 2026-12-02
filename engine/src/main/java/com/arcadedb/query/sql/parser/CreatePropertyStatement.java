@@ -114,6 +114,11 @@ public class CreatePropertyStatement extends DDLStatement {
     // must not leave the property it was declared on behind, and a user expression never runs under the write lock the frame below holds
     final Map<String, Object> customValues = evaluateCustomProperties(context);
     final String ofTypeAsString = ofType != null ? ofType.getStringValue() : null;
+    // The values of the attributes are computed here too, for the same reason: an expression of an attribute can be a registered function,
+    // which may wait for work that needs the write lock the frame below holds
+    final List<Object> attributeValues = new ArrayList<>(attributes.size());
+    for (final CreatePropertyAttributeStatement attr : attributes)
+      attributeValues.add(attr.evaluate(context));
 
     // ONE SCHEMA PUBLICATION FOR THE WHOLE STATEMENT, as for CREATE TYPE (issue #10147): the property, each attribute, the check of the
     // stored records and the CUSTOM values used to be a publication of schema.json of their own, so a process that died between them left
@@ -137,8 +142,9 @@ public class CreatePropertyStatement extends DDLStatement {
       }
       result.setProperty("created", true);
       try {
-        for (final CreatePropertyAttributeStatement attr : attributes) {
-          final Object val = attr.setOnProperty(internalProp, context);
+        for (int i = 0; i < attributes.size(); i++) {
+          final CreatePropertyAttributeStatement attr = attributes.get(i);
+          final Object val = attr.applyToProperty(internalProp, attributeValues.get(i));
           result.setProperty(attr.settingName.getStringValue(), val);
         }
 
