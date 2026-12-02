@@ -22,6 +22,9 @@ import com.arcadedb.database.Document;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Type;
 
 import java.math.BigInteger;
 import java.util.List;
@@ -77,6 +80,26 @@ public final class CypherValues {
   private static boolean isWholeKind(final Number number) {
     return number instanceof Long || number instanceof Integer || number instanceof Short || number instanceof Byte
         || number instanceof BigInteger;
+  }
+
+  /**
+   * A number written to a property declared with a type is stored as that type ({@code SET n.price = 1} over a DOUBLE
+   * column stores 1.0), so it is compared in the form the write will give it: the INTEGER 1 is no new value for a stored
+   * 1.0 of a DOUBLE column, while it is for an undeclared property, whose kind the write keeps (issue #12981).
+   */
+  public static Object asStored(final Document doc, final String propertyName, final Object value) {
+    if (!(value instanceof Number))
+      return value;
+    final DocumentType type = doc.getType();
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    if (property == null)
+      return value;
+    try {
+      return Type.convert(doc.getDatabase(), value, property.getType().getJavaImplementation(doc.getDatabase()), property);
+    } catch (final RuntimeException e) {
+      // a value the declared type cannot take: the write reports why
+      return value;
+    }
   }
 
   /**
