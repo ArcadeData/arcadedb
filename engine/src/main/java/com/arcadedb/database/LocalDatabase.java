@@ -62,6 +62,7 @@ import com.arcadedb.exception.GraphBatchInProgressException;
 import com.arcadedb.exception.InvalidDatabaseInstanceException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SerializationException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.Edge;
@@ -2589,6 +2590,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // comes back as BrokenChunkChainException on an attempt that is not racing a publication.
       }
 
+      final long writesBefore = getTransaction().getCompletedRecordWrites();
       try {
         if (record instanceof Edge edge) {
           graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection);
@@ -2627,6 +2629,13 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         }
       } catch (final RecordNotFoundException e) {
         throw asConcurrentDeleteIfReadHere(record, e);
+      } catch (final RecordVetoedException e) {
+        // A LISTENER REFUSED THE DELETE OF AN EDGE OF THIS VERTEX (issue #14696), so the vertex stays, and the edges deleted before
+        // that one are in the transaction. A statement is taken back to its savepoint by the layer that runs it; a direct call has
+        // no savepoint, so its commit is refused rather than publish a vertex that lost part of its edges
+        if (getTransaction().getActiveStatement() == null)
+          getTransaction().refuseCommitIfWrittenSince(writesBefore, e);
+        throw e;
       } catch (final SecurityException e) {
         // The up-front check above covers the record's own bucket; this refusal came from a bucket reached only after the
         // delete had started (the edges of a vertex, say), so index entries, external values or links are already gone and
