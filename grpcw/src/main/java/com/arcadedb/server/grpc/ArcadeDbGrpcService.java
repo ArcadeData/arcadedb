@@ -7220,6 +7220,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           case DECIMAL_VALUE -> GrpcTypeConverter.toBigDecimal(v.getDecimalValue());
           case STRING_VALUE -> GrpcTypeConverter.parseBoundedDecimal(v.getStringValue());
           case DOUBLE_VALUE -> BigDecimal.valueOf(v.getDoubleValue());
+          // Issue #14735: the Float itself, which MutableDocument.set() converts as it does the same value from a bulk row
+          case FLOAT_VALUE -> fromGrpcValue(v);
           case INT32_VALUE -> BigDecimal.valueOf(v.getInt32Value());
           case INT64_VALUE -> BigDecimal.valueOf(v.getInt64Value());
           default -> throw cannotConvert(propName, t, v);
