@@ -1643,26 +1643,30 @@ public class FullTextQueryExecutor {
 
   /**
    * Converts a Lucene-style wildcard pattern (using {@code *} and {@code ?}) to a {@link Pattern}.
-   * Other regex metacharacters in the input are escaped so they match literally.
+   * Other regex metacharacters in the input are escaped so they match literally. Like Lucene's WildcardQuery, it reads the
+   * pattern by code point, so a character above U+FFFF is quoted whole rather than as two halves that never match, and
+   * {@code ?} and {@code *} match any character, a line terminator included (issue #14672).
    */
   private static Pattern wildcardToRegex(final String wildcard) {
     final StringBuilder sb = new StringBuilder(wildcard.length() + 8);
     sb.append('^');
-    for (int i = 0; i < wildcard.length(); i++) {
-      final char c = wildcard.charAt(i);
-      if (c == '*') {
+    for (int i = 0; i < wildcard.length(); ) {
+      int c = wildcard.codePointAt(i);
+      i += Character.charCount(c);
+      if (c == '*')
         sb.append(".*");
-      } else if (c == '?') {
+      else if (c == '?')
         sb.append('.');
-      } else if (c == '\\' && i + 1 < wildcard.length()) {
-        sb.append(Pattern.quote(String.valueOf(wildcard.charAt(i + 1))));
-        i++;
-      } else {
-        sb.append(Pattern.quote(String.valueOf(c)));
+      else {
+        if (c == '\\' && i < wildcard.length()) {
+          c = wildcard.codePointAt(i);
+          i += Character.charCount(c);
+        }
+        sb.append(Pattern.quote(Character.toString(c)));
       }
     }
     sb.append('$');
-    return Pattern.compile(sb.toString());
+    return Pattern.compile(sb.toString(), Pattern.DOTALL);
   }
 
   @FunctionalInterface
