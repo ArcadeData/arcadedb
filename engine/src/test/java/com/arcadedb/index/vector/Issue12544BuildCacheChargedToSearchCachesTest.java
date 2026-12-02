@@ -69,7 +69,7 @@ class Issue12544BuildCacheChargedToSearchCachesTest extends TestHelper {
     final long withNoBuild = searched.affordableSearchCacheEntries(1, bytesPerEntry, available, false);
     final long percentEntries = available / 100 / bytesPerEntry;
     assertThat(withNoBuild).as("with no build running, the percent is the first cache's, less the smallest plan the building index is owed")
-        .isLessThanOrEqualTo(percentEntries - SLOTS).isGreaterThan((percentEntries - SLOTS) / 2);
+        .isLessThanOrEqualTo(percentEntries - SLOTS).isGreaterThan((percentEntries - SLOTS) * 9 / 10);
     assertThat(searched.affordableSearchCacheEntries(1, bytesPerEntry, tight, false))
         .as("with no build running, the first cache keeps at least the floor").isGreaterThanOrEqualTo(FLOOR);
 
@@ -96,7 +96,7 @@ class Issue12544BuildCacheChargedToSearchCachesTest extends TestHelper {
         .isEqualTo(buildPlan);
     // The build's cache, and the smallest plan the building index is owed, are charged
     assertThat(entriesDuringBuild.get()).as("a search cache sized during the build is charged the build's cache")
-        .isLessThanOrEqualTo(FLOOR + 30 - SLOTS).isGreaterThan((FLOOR + 30 - SLOTS) / 2).isLessThan(withNoBuild);
+        .isLessThanOrEqualTo(FLOOR + 30 - SLOTS).isGreaterThan((FLOOR + 30 - SLOTS) * 9 / 10).isLessThan(withNoBuild);
     assertThat(entriesWhenTight.get()).as("a budget the build's cache takes whole leaves no search cache, not the floor").isZero();
     assertThat(searchedHeapForABuild.get()).as("a build sized on another index is charged the running build's cache")
         .isEqualTo(available - buildPlan);

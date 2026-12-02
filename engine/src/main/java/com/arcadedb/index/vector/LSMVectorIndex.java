@@ -15310,7 +15310,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     for (final Index index : indexes) {
       if (!(index instanceof LSMVectorIndex owner))
         continue;
-      // An index that holds no vector and has no cache has nothing to want and is owed nothing; this one is sized whatever it holds
+      // An index that holds no vector and has no cache has nothing to want and is owed nothing; this one is sized whatever it holds.
+      // hasAnyVectors() reads a counter and takes no lock: it never loads the locations of the other index
       final boolean holdsVectors = owner == this || owner.hasAnyVectors();
       long wantEntries = owner == this ? searchCacheWantEntries(true) : owner.searchCacheWantEntries(false);
       // Not loaded: it wants the whole budget only when the search under way is about to load it (a bucket of the same type)
