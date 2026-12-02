@@ -21,8 +21,14 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
+import com.arcadedb.query.opencypher.procedures.control.DoWhen;
 import org.junit.jupiter.api.Test;
 
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -256,6 +262,81 @@ class CypherNestedWriteOperationTypesTest extends TestHelper {
     assertThat(operationTypes(doWhen("'RETURN 1 AS one'", "'RETURN 2 AS one'"))).containsExactly(OperationType.READ);
     assertThat(operationTypes("CALL apoc.do.when(true, 'RETURN 1') YIELD value RETURN value")).containsExactly(OperationType.READ);
     assertThat(operationTypes(doWhen("1", "''"))).containsExactly(OperationType.READ);
+  }
+
+  @Test
+  void aBranchOfDoWhenThatIsNotATextRunsNothingNextToABranchThatWrites() {
+    // A literal that is not a text is refused when the call runs, and a blank one runs nothing: only the other branch counts
+    assertThat(operationTypes(doWhen("'CREATE (n:Person) RETURN n'", "1"))).containsExactly(OperationType.CREATE);
+    assertThat(operationTypes(doWhen("true", "'MATCH (n:Person) DELETE n'"))).containsExactly(OperationType.DELETE);
+    assertThat(operationTypes(doWhen("'  '", "'MATCH (n:Person) DELETE n'"))).containsExactly(OperationType.DELETE);
+  }
+
+  @Test
+  void aBranchOfDoWhenThatControlsTheSessionOrTheTransactionDeclaresEveryDataWrite() {
+    // Not read-only (HA routes them to the leader) yet no operation of their own: the call counts as every data write
+    final Set<OperationType> everyDataWrite = Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    assertThat(operationTypes(doWhen("'COMMIT'", "''"))).isEqualTo(everyDataWrite);
+    assertThat(operationTypes(doWhen("'RETURN 1 AS one'", "'START TRANSACTION'"))).isEqualTo(everyDataWrite);
+    assertThat(operationTypes(doWhen("'SESSION RESET'", "''"))).isEqualTo(everyDataWrite);
+  }
+
+  @Test
+  void aCallOfDoWhenThatDeclaresNoWriteIsEveryDataWrite() {
+    final Set<OperationType> everyDataWrite = Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    // The null branch is not told apart from one that is not written out, so the call is a write that declares no type
+    assertThat(operationTypes(doWhen("'RETURN 1 AS one'", "null"))).isEqualTo(everyDataWrite);
+    assertThat(database.getQueryEngine("opencypher").analyze(doWhen("'RETURN 1 AS one'", "null")).isIdempotent()).isFalse();
+    // Inside a subquery body too: a body that writes never declares less than one kind of write
+    assertThat(operationTypes("MATCH (a:Person) CALL (a) { " + doWhen("'RETURN 1 AS one'", "null") + " } RETURN a"))
+        .isEqualTo(everyDataWrite);
+  }
+
+  @Test
+  void aCallOfDoWhenThatIsRefusedWhenItRunsDeclaresNoTypeNextToATopLevelWrite() {
+    // Two arguments: refused by the argument check before a branch can run, so the call adds nothing to the CREATE
+    assertThat(operationTypes("CREATE (a:Person) WITH a CALL apoc.do.when(true, 'SHOW USERS') YIELD value RETURN a"))
+        .containsExactly(OperationType.CREATE);
+  }
+
+  @Test
+  void aCallOfAProcedureThatIsNotRegisteredDeclaresEveryDataWrite() {
+    final Set<OperationType> everyDataWrite = Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    assertThat(operationTypes("CALL unknownlibrary.run(1) YIELD value RETURN value")).isEqualTo(everyDataWrite);
+    assertThat(operationTypes("CREATE (a:Person) WITH a CALL unknownlibrary.run(1) YIELD value RETURN a")).isEqualTo(everyDataWrite);
+  }
+
+  @Test
+  void aCallOfDoWhenWithTheWrongNumberOfArgumentsDeclaresNothing() {
+    final DoWhen doWhen = new DoWhen();
+    final Expression branch = new LiteralExpression("CREATE (n:Person) RETURN n", "'CREATE (n:Person) RETURN n'");
+    final Set<OperationType> operations = EnumSet.noneOf(OperationType.class);
+    // Refused when the call runs, before a branch can: nothing of it is declared
+    doWhen.collectWriteOperations(List.of(), operations);
+    doWhen.collectWriteOperations(List.of(branch, branch), operations);
+    doWhen.collectWriteOperations(List.of(branch, branch, branch, branch, branch), operations);
+    assertThat(operations).isEmpty();
+    doWhen.collectWriteOperations(List.of(branch, branch, branch), operations);
+    assertThat(operations).containsExactly(OperationType.CREATE);
+  }
+
+  @Test
+  void aServerControlStatementIsAReadOfItsOwn() {
+    assertThat(operationTypes("START TRANSACTION")).containsExactly(OperationType.READ);
+    assertThat(operationTypes("COMMIT")).containsExactly(OperationType.READ);
+    assertThat(operationTypes("ROLLBACK")).containsExactly(OperationType.READ);
+    assertThat(operationTypes("SESSION RESET")).containsExactly(OperationType.READ);
+  }
+
+  @Test
+  void aStatementThatIsNotAReadAndDeclaresNoWriteIsEveryDataWrite() {
+    final CypherStatement statement = new CypherStatement() {
+      @Override
+      public boolean isReadOnly() {
+        return false;
+      }
+    };
+    assertThat(statement.getOperationTypes()).isEqualTo(Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE));
   }
 
   @Test
