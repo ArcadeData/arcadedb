@@ -128,14 +128,17 @@ class Issue14779ScriptPlansEachStatementWhenReachedTest extends TestHelper {
     assertThat(database.getSchema().existsType("Z")).isFalse();
   }
 
+  /** Runs the script in a transaction, as the HTTP and gRPC handlers do, and answers one column of what it returns. */
   private List<Object> column(final String script, final String property) {
     final List<Object> values = new ArrayList<>();
-    try (final ResultSet rs = database.command("sqlscript", script)) {
-      while (rs.hasNext()) {
-        final Result row = rs.next();
-        values.add(row.getProperty(property));
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("sqlscript", script)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          values.add(row.getProperty(property));
+        }
       }
-    }
+    });
     return values;
   }
 }
