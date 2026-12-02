@@ -2387,7 +2387,17 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               txCtx.db.rollback();
             throw e;
           }
-          txCtx.db.commit();
+          // A BEGIN statement run in this transaction left a nested transaction on this thread (issue #14670). Every level is
+          // committed, the innermost first: a commit of the innermost alone lost the levels under it with the thread, and
+          // answered committed=true. When a level fails, the levels left are rolled back
+          try {
+            do
+              txCtx.db.commit();
+            while (txCtx.db.isTransactionActive());
+          } catch (final RuntimeException e) {
+            txCtx.db.rollbackAllNested();
+            throw e;
+          }
         } finally {
           ProtocolContext.clear();
           if (readConsistency != null)
