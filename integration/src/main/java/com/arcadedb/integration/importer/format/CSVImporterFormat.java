@@ -55,7 +55,6 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -122,6 +121,22 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       throw new IllegalArgumentException("The CSV delimiter is set to an empty value: a field separator is at least "
           + "one character, such as \",\" or \";\". Set it with -delimiter (or WITH delimiter = '...')");
     return resolved;
+  }
+
+  /**
+   * Switches off univocity's comment handling. Its default comment character is '#', so every row whose first value is
+   * not quoted and starts with '#' (a hex colour, a "#1" ticket id, a hashtag) was dropped without a word, anywhere
+   * below the header, in the analysis and in the load alike (issue #14238). The only comment block the importer
+   * supports is the leading one, which {@code Parser} removes before any format reads the source.
+   * <p>
+   * Both switches on purpose. {@code setCommentProcessingEnabled(false)} is the one the row loop obeys: it lives on the
+   * settings rather than on the format, so a later {@code setFormat()} cannot undo it, and it does not depend on a NUL
+   * never opening a row. The comment character is cleared too because the format detector reads it straight from the
+   * format and would otherwise still leave '#' rows out of its sample.
+   */
+  private static void disableComments(final CommonParserSettings<?> parserSettings) {
+    parserSettings.setCommentProcessingEnabled(false);
+    parserSettings.getFormat().setComment('\0');
   }
 
   /**
@@ -249,16 +264,12 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       // (issue #7782).
       final List<AnalyzedProperty> properties = new ArrayList<>();
       if (entity != null) {
-        if (!"*".equalsIgnoreCase(settings.documentPropertiesInclude)) {
-          final String[] includes = settings.documentPropertiesInclude.split(",");
-
-          final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
-
-          for (final AnalyzedProperty p : entity.getProperties()) {
-            if (propertiesSet.contains(p.getName())) {
+        // PARSED BY THE SAME HELPER AS THE JSON AND XML IMPORTERS, SO " a, b" KEEPS b HERE TOO (ISSUE #14277)
+        final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.documentPropertiesInclude);
+        if (propertiesSet != null) {
+          for (final AnalyzedProperty p : entity.getProperties())
+            if (propertiesSet.contains(p.getName()))
               properties.add(p);
-            }
-          }
         } else {
           // INCLUDE ALL THE PROPERTIES
           properties.addAll(entity.getProperties());
@@ -449,6 +460,9 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * The way out depends on where the header came from, so the message does too: a header read from the file can be fixed in the
    * file or replaced with the one setting this route reads, while a header that already came from that setting can only be fixed
    * there - telling its author to "supply the column names" would describe what they just did.
+   * <p>
+   * It also refuses a header that names a column twice (issue #14230). The comparison is case-sensitive, like property names, so
+   * {@code a} and {@code A} are two distinct columns.
    *
    * @param names          the header's column names, in order
    * @param headerSetting  the route's own header setting ({@code documentsHeader}, {@code verticesHeader} or
@@ -456,6 +470,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * @param fromTheSetting true when the names came from that setting, false when they are the first line of the file
    */
   private static void checkHeaderNames(final List<String> names, final String headerSetting, final boolean fromTheSetting) {
+    final Set<String> seen = new HashSet<>();
     for (int i = 0; i < names.size(); i++) {
       final String name = names.get(i);
       if (name == null || name.isBlank()) {
@@ -468,6 +483,15 @@ public class CSVImporterFormat extends AbstractImporterFormat {
                 // LINE WOULD BE IMPORTED AS THE FIRST RECORD
                 + headerSetting.replace("Header", "SkipEntries") + " 1, so that the header line of the file is not read as data");
       }
+
+      // A NAME TWICE IS ONE PROPERTY, SO ONE OF THE TWO COLUMNS WOULD BE DROPPED WITHOUT A WORD (BEFORE ISSUE #14230 THE ANALYSIS
+      // ALSO INDEXED A NEW PROPERTY BY HOW MANY EXISTED, SO EVERY LATER COLUMN WAS STORED UNDER THE NEXT NAME). WHICH OF THE TWO
+      // COLUMNS KEEPS THE NAME IS THE USER'S CALL
+      if (!seen.add(name))
+        throw new ImportException((fromTheSetting ?
+            "The header supplied with the -" + headerSetting + " setting" :
+            "The header on the first line of the file") + " names '" + name + "' more than once (column " + (i + 1) + " of "
+            + names.size() + " repeats an earlier column): give every column a distinct name");
     }
   }
 
@@ -730,9 +754,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       }
 
       final List<AnalyzedProperty> properties = new ArrayList<>();
-      if (!settings.vertexPropertiesInclude.isEmpty() && !"*".equalsIgnoreCase(settings.vertexPropertiesInclude)) {
-        final String[] includes = settings.vertexPropertiesInclude.split(",");
-        final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
+      final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.vertexPropertiesInclude);
+      if (propertiesSet != null) {
         for (final AnalyzedProperty p : entity.getProperties())
           if (propertiesSet.contains(p.getName()))
             properties.add(p);
@@ -923,16 +946,11 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       csvParser.beginParsing(inputFileReader);
 
       final List<AnalyzedProperty> properties = new ArrayList<>();
-      if (!settings.edgePropertiesInclude.isEmpty() && !"*".equalsIgnoreCase(settings.edgePropertiesInclude)) {
-        final String[] includes = settings.edgePropertiesInclude.split(",");
-
-        final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
-
-        for (final AnalyzedProperty p : entity.getProperties()) {
-          if (propertiesSet.contains(p.getName())) {
+      final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.edgePropertiesInclude);
+      if (propertiesSet != null) {
+        for (final AnalyzedProperty p : entity.getProperties())
+          if (propertiesSet.contains(p.getName()))
             properties.add(p);
-          }
-        }
       } else {
         // INCLUDE ALL THE PROPERTIES
         properties.addAll(entity.getProperties());
@@ -1335,6 +1353,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     parserSettings.setReadInputOnSeparateThread(false);
     applyTrimText(parserSettings, settings);
 
+    disableComments(parserSettings);
+
     final int maxProperties = settings.getIntValue("maxProperties", 0);
     if (maxProperties > 0)
       parserSettings.setMaxColumns(maxProperties);
@@ -1446,7 +1466,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
           entity.setRowSize(row);
           for (int i = 0; i < row.length; ++i) {
-            entity.getOrCreateProperty(fieldNames.get(i), row[i]);
+            entity.getOrCreateProperty(fieldNames.get(i), row[i], i);
           }
         }
       }
@@ -1486,6 +1506,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       tsvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", tsvParserSettings.getMaxColumns()));
       tsvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", tsvParserSettings.getMaxCharsPerColumn()));
       applyTrimText(tsvParserSettings, settings);
+      disableComments(tsvParserSettings);
       return new TsvParser(tsvParserSettings);
     } else {
       final CsvParserSettings csvParserSettings = new CsvParserSettings();
@@ -1503,6 +1524,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       csvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", csvParserSettings.getMaxColumns()));
       csvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", csvParserSettings.getMaxCharsPerColumn()));
       applyTrimText(csvParserSettings, settings);
+      // After setFormat() above, which brings the comment character of the detected format along.
+      disableComments(csvParserSettings);
       return new CsvParser(csvParserSettings);
     }
 

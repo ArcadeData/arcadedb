@@ -56,6 +56,7 @@ import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphBatch;
 import com.arcadedb.graph.MutableEdge;
@@ -123,6 +124,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -148,6 +150,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -206,6 +209,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // reject any caller other than the owner. Null only when the transaction was opened on a server with
     // security disabled (open mode), where there is no authenticated identity to bind to.
     final String          owner;
+    // The owner as the transaction authenticated it. Its statements run on the transaction's own thread, long after the call
+    // that began it, so each of them resolves the owner again through this, and runs with what the owner holds NOW. Null when
+    // the server authenticates nobody
+    final GrpcCallUser    user;
     final long            createdAtMs;
     volatile long         lastAccessMs;
     // Statements of this transaction that are executing right now: a transaction in the middle of one is in use, however long
@@ -228,9 +235,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     volatile com.arcadedb.database.TransactionContext engineTransaction;
 
     TransactionContext(Database db, String txId, String owner) {
+      this(db, txId, owner, null);
+    }
+
+    TransactionContext(final Database db, final String txId, final String owner, final GrpcCallUser user) {
       this.db = db;
       this.txId = txId;
       this.owner = owner;
+      this.user = user;
       this.createdAtMs = System.currentTimeMillis();
       this.lastAccessMs = this.createdAtMs;
       // Single-thread executor ensures all tx operations happen on the same thread. Built directly (not via
@@ -313,6 +325,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   // Sentinel used as the per-principal counter key when a transaction is opened on a security-disabled server
   // (no authenticated identity to bind to).
   private static final String ANONYMOUS_PRINCIPAL = "";
+
+  /** The three values of {@code @cat}, immutable and shared by every record that carries one. */
+  private static final GrpcValue CATEGORY_VERTEX   = GrpcValue.newBuilder().setStringValue("v").build();
+  private static final GrpcValue CATEGORY_EDGE     = GrpcValue.newBuilder().setStringValue("e").build();
+  private static final GrpcValue CATEGORY_DOCUMENT = GrpcValue.newBuilder().setStringValue("d").build();
 
   private final long                     txMaxIdleMs;
   private final long                     txMaxAgeMs;
@@ -552,12 +569,24 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * (fail-closed) on any mismatch.
    */
   private void authorizeTransactionAccess(final TransactionContext txCtx, final DatabaseCredentials credentials) {
-    // Authorize against the transaction's actual database so a caller cannot lie about the database name.
-    validateCredentials(credentials, txCtx.db.getName());
+    try {
+      // Authorize against the transaction's actual database so a caller cannot lie about the database name.
+      validateCredentials(credentials, txCtx.db.getName());
 
-    final String caller = resolvedUsername(credentials);
-    if (txCtx.owner != null && !txCtx.owner.equals(caller))
-      throw Status.PERMISSION_DENIED.withDescription("Transaction is owned by another user").asRuntimeException();
+      final String caller = resolvedUsername(credentials);
+      if (txCtx.owner != null && !txCtx.owner.equals(caller))
+        throw Status.PERMISSION_DENIED.withDescription("Transaction is owned by another user").asRuntimeException();
+    } catch (final StatusRuntimeException e) {
+      // A refused call may be the last one that ever reaches a transaction whose owner can no longer act (the owner's own
+      // calls are refused here too): the transaction is ended now, on its own thread, not left to the idle reaper
+      if (txCtx.user != null && !txCtx.user.isValid())
+        try {
+          txCtx.executor.submit(() -> endTransactionOfInvalidUser(txCtx));
+        } catch (final RejectedExecutionException ignore) {
+          // already being ended by a commit, a rollback or the reaper
+        }
+      throw e;
+    }
   }
 
   /**
@@ -671,6 +700,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         Throwable failure = null;
         txCtx.runningStatements.incrementAndGet();
         try {
+          // The owner as it stands now, for every statement: the thread was bound once, when the transaction began
+          bindOwnerToCurrentThread(txCtx);
           return GrpcPackedArraysInterceptor.callWith(packedArrays, task);
         } catch (final Throwable t) {
           failure = t;
@@ -684,7 +715,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             readConsistency.clear();
           if (binding != null)
             binding.close();
-          if (runningQuery != null && runningQuery.isTerminated())
+          if (failure instanceof GrpcCallUser.NoLongerValid)
+            endTransactionOfInvalidUser(txCtx);
+          else if (runningQuery != null && runningQuery.isTerminated())
             endTerminatedTransaction(txCtx, runningQuery);
           else if (failure != null && !(notFoundIsAnAnswer && failure instanceof RecordNotFoundException))
             endFailedTransaction(txCtx);
@@ -781,6 +814,59 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         releaseTransactionSlot(txCtx.owner);
         txCtx.shutdown();
       }
+    }
+  }
+
+  /**
+   * Binds the owner of {@code txCtx}, as it stands now, onto the calling thread, which must be the transaction's own. The
+   * engine's permission checks read the user bound to the thread, and the transaction's statements all run on this one, so
+   * the user bound when the transaction began would otherwise be the user of every statement for as long as the transaction
+   * lives: its groups as they were then, whatever an administrator changed since. One lookup per statement.
+   *
+   * @throws GrpcCallUser.NoLongerValid when the owner was dropped, or its password changed, since the transaction began
+   */
+  private void bindOwnerToCurrentThread(final TransactionContext txCtx) {
+    final GrpcCallUser user = txCtx.user;
+    if (user != null)
+      user.bindTo(txCtx.db);
+  }
+
+  /**
+   * Ends the transaction of an owner who can no longer act, on the transaction's own thread: rolled back and removed, so
+   * nothing of it can be committed and its thread, its slot and its locks are given back now instead of at the idle reaper.
+   * A commit that claimed the transaction while the statement ran, and queued behind it, finds it failed and publishes nothing.
+   */
+  private void endTransactionOfInvalidUser(final TransactionContext txCtx) {
+    txCtx.failed = true;
+    try {
+      if (txCtx.db != null && txCtx.db.isTransactionActive())
+        txCtx.db.rollback();
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING, "Error rolling back the transaction of a user no longer valid txId=%s", e,
+          txCtx.txId);
+    } finally {
+      // Released here only if nobody claimed it meanwhile: a commit or rollback that did releases it itself
+      if (activeTransactions.remove(txCtx.txId, txCtx)) {
+        releaseTransactionSlot(txCtx.owner);
+        txCtx.shutdown();
+      }
+    }
+  }
+
+  /**
+   * As {@link #endTransactionOfInvalidUser}, for a caller that is not on the transaction's thread: a stream whose user can no
+   * longer act ends the transaction it writes into, which is that user's. Waits for the transaction to be ended, so the call
+   * that reports the refusal finds it gone.
+   */
+  private void endTransactionOfInvalidUserFrom(final TransactionContext txCtx) {
+    if (txCtx == null || activeTransactions.get(txCtx.txId) != txCtx)
+      return;
+    try {
+      txCtx.executor.submit(() -> endTransactionOfInvalidUser(txCtx)).get();
+    } catch (final RejectedExecutionException | ExecutionException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot end the transaction of a user no longer valid txId=%s", e, txCtx.txId);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
     }
   }
 
@@ -1075,7 +1161,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
             int emitted = 0;
             // the rows go out in one response: they share what it may encode
-            final GrpcEncodingBudget encodingBudget = newEncodingBudget();
+            final GrpcEncodingBudget encodingBudget = newRecordEncodingBudget();
 
             while (rs.hasNext()) {
 
@@ -1364,9 +1450,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (outStr == null || inStr == null)
           throw new IllegalArgumentException("Edge requires 'out' and 'in' RIDs");
 
-        final var outEl = db.lookupByRID(new RID(outStr), false);
-        final var inEl = db.lookupByRID(new RID(inStr), false);
-        final Vertex outV = outEl.asVertex(false);
+        // Both endpoints are read before the edge is created: the engine saves the edge record first and wires it after, so
+        // an endpoint that is no vertex raised a ClassCastException (INTERNAL) from inside the wiring
+        final Vertex outV = requireEndpointVertex(db, outStr);
+        final Vertex inV = requireEndpointVertex(db, inStr);
 
         // The properties are set on the edge BEFORE it is saved, so they are part of the create: a listener's veto and a unique index
         // that refuses one of them refuse the whole edge, and nothing is left wired in an externally managed transaction (issue #10085)
@@ -1375,7 +1462,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (!"out".equals(k) && !"in".equals(k))
             edge.set(k, toJavaForProperty(db, edge, dt, k, val));
         });
-        final MutableEdge e = ((DatabaseInternal) db).getGraphEngine().newEdgeInitializedReportingVeto(outV, cls, inEl, setProperties);
+        final MutableEdge e = ((DatabaseInternal) db).getGraphEngine().newEdgeInitializedReportingVeto(outV, cls, inV, setProperties);
         if (e == null)
           throw vetoed(cls, outStr, inStr);
 
@@ -1401,6 +1488,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       }
       throw e;
     }
+  }
+
+  /**
+   * The vertex an edge is created from or to, read before anything of the edge is stored. A record that does not exist is refused as
+   * SQL {@code CREATE EDGE} refuses it (NOT_FOUND), and one that is no vertex as a {@link TypeMismatchException} (INVALID_ARGUMENT).
+   * Left to the engine, an endpoint was refused only after the edge record was saved: a ClassCastException (INTERNAL) for a document,
+   * and, for a row of a load that goes on after a failed row, an edge stored and half wired under a row reported as failed.
+   */
+  private static Vertex requireEndpointVertex(final Database db, final String rid) {
+    final Record record = db.lookupByRID(new RID(rid), true);
+    if (record instanceof Vertex vertex)
+      return vertex;
+    throw new TypeMismatchException(
+        "Invalid vertex for edge creation: the " + (record instanceof Edge ? "edge " : "document ") + rid + " is not a vertex");
   }
 
   /** The refusal of a write that has to answer a record, which a listener's veto leaves without one (issue #10085). */
@@ -2072,6 +2173,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // Bind the transaction to the authenticated principal so a transaction-scoped RPC can later reject
       // any caller other than the owner (authorizeDatabase() above already authenticated/authorized this user).
       owner = resolvedUsername(request.getCredentials());
+      // The owner as it is now, kept for the life of the transaction: each statement resolves it again (see bindOwnerToCurrentThread)
+      final GrpcCallUser ownerUser = GrpcCallUser.of(arcadeServer, owner, principal);
 
       // Enforce the concurrent-transaction caps BEFORE allocating the dedicated executor thread, so a
       // beginTransaction flood is rejected without ever creating the thread it is trying to exhaust.
@@ -2089,7 +2192,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       reserved = true;
 
       // Create transaction context with dedicated executor thread
-      txCtx = new TransactionContext(database, transactionId, owner);
+      txCtx = new TransactionContext(database, transactionId, owner, ownerUser);
 
       LogManager.instance().log(this, Level.FINE, """
           beginTransaction(): calling database.begin() on dedicated thread \
@@ -2109,10 +2212,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // are deliberate no-ops when no user is bound - silently passed. That let a read-only caller run LANGUAGE js
         // inside an external transaction and reach database.getSecurity().createUser(), escalating to server admin
         // (GHSA-p29f-345w-4qwf; same defect class as GHSA-5j4x on the HTTP async worker and GHSA-6x73 on MCP).
-        // Binding once here is sufficient and permanent for the transaction's lifetime: the executor is single-threaded
-        // and dedicated to this transaction, resolveAuthorizedTransaction() rejects any caller other than the owner,
-        // and DatabaseContext.init() does not clear an already-bound user.
+        // What the call authenticated is bound first, so the thread never runs without a user; then the owner's rights as they
+        // stand now, refused if the owner can no longer act. Bound again before every later statement (submitToActiveTransaction):
+        // the executor is single-threaded and dedicated to this transaction, so what is bound here would otherwise stay the user
+        // of every statement however the owner changes meanwhile.
         bindPrincipalToCurrentThread(database, principal);
+        bindOwnerToCurrentThread(startedTxCtx);
 
         // A client request, on a thread no listener callback runs on (issue #8363): see submitToActiveTransaction.
         ProtocolContext.set(GRPC_PROTOCOL);
@@ -2273,6 +2378,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // A client request, on a thread no listener callback runs on (issue #8363): see submitToActiveTransaction.
         ProtocolContext.set(GRPC_PROTOCOL);
         try (final QueryAdmissionGate.Adoption ignored = admission.adopt()) {
+          // What the commit runs on this thread (the triggers of the records it publishes) runs as the owner as it stands now
+          try {
+            bindOwnerToCurrentThread(txCtx);
+          } catch (final GrpcCallUser.NoLongerValid e) {
+            // An owner that can no longer act publishes nothing
+            txCtx.failed = true;
+            if (txCtx.db.isTransactionActive())
+              txCtx.db.rollback();
+            throw e;
+          }
           txCtx.db.commit();
         } finally {
           ProtocolContext.clear();
@@ -2615,7 +2730,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     QueryResult.Builder batch = QueryResult.newBuilder();
     int inBatch = 0;
     // the rows of a batch go out in one message: they share what it may encode
-    GrpcEncodingBudget encodingBudget = newEncodingBudget();
+    GrpcEncodingBudget encodingBudget = newRecordEncodingBudget();
     // A completed full batch is held back one step: it is emitted (non-terminal) only once the next row
     // proves more data follows; otherwise it is the terminal batch and is marked is_last_batch=true at the
     // end. This keeps is_last_batch correct when the total row count is an exact multiple of batchSize
@@ -2662,7 +2777,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           pending = batch.setTotalRecordsInBatch(inBatch).setRunningTotalEmitted(running).setIsLastBatch(false).build();
           batch = QueryResult.newBuilder();
           inBatch = 0;
-          encodingBudget = newEncodingBudget();
+          encodingBudget = newRecordEncodingBudget();
         }
       }
       // a cancel after the last row: nobody reads the facets any more, so they are not computed
@@ -2692,7 +2807,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private static QueryResult.Builder withFacets(final QueryResult.Builder terminalBatch, final FacetResults facets) {
     if (facets != null)
       // the values encoded as the rows' scalars are
-      terminalBatch.setFacets(FacetProtocol.toProto(facets, GrpcTypeConverter::toGrpcValue));
+      terminalBatch.setFacets(FacetProtocol.toProto(facets, GrpcTypeConverter::toGrpcFacetValue));
     return terminalBatch;
   }
 
@@ -2712,7 +2827,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     final List<GrpcRecord> all = new ArrayList<>();
     // the whole result is held in memory before it goes out: it shares what one message may encode
-    final GrpcEncodingBudget encodingBudget = newEncodingBudget();
+    final GrpcEncodingBudget encodingBudget = newRecordEncodingBudget();
 
     // MATERIALIZE_ALL buffers the whole result before emitting, so bound it: a limitless query in this mode
     // would otherwise build an unbounded list and exhaust heap (DoS). Exceeding the cap fails the call with
@@ -2898,7 +3013,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // External transaction — run on the transaction's dedicated thread
         try {
           final InsertSummary summary = submitToActiveTransaction(txCtx, () -> {
-            try (InsertContext ctx = new InsertContext(txCtx.db, opts)) {
+            try (InsertContext ctx = new InsertContext(txCtx.db, opts, txCtx.user)) {
               final Counts totals = insertRows(ctx, req.getRowsList().iterator(), new Counts());
               ctx.flushCommit(true); // no-op in external tx mode
               return ctx.summary(totals, started);
@@ -3076,7 +3191,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // External transaction — build InsertContext with the transaction's database.
               // The InsertContext skips begin/commit/rollback; the external TransactionContext
               // manages the lifecycle on its dedicated executor thread.
-              ctx = new InsertContext(txCtx.db, effective);
+              ctx = new InsertContext(txCtx.db, effective, txCtx.user);
             } else {
               ctx = new InsertContext(effective); // begins tx if PER_STREAM / PER_BATCH per your logic
             }
@@ -3104,6 +3219,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             LogManager.instance().log(this, Level.FINE, "insertStream: initialized context with options:\n%s",
                 effective);
           } else {
+
+            // The user of the stream as it stands now: the chunk is written with what that user holds, and one dropped or
+            // given other credentials since the stream began ends the call (see the catch below)
+            ctx.refreshUser();
 
             // Issue #4644: a later chunk may be dispatched on a different pool thread than the one
             // that began the transaction; re-bind the transaction to this thread before inserting.
@@ -3148,6 +3267,19 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             insertRows(runCtx, c.getRowsList().iterator(), chunk);
           totals.add(chunk);
         } catch (Exception e) {
+          // The user of the stream can no longer act - found before the chunk, or by the thread of the client transaction it
+          // writes into: not a failure of the chunk to report in the summary, but the end of the call, with what the stream
+          // holds open rolled back and the client transaction it wrote into
+          if (e instanceof GrpcCallUser.NoLongerValid invalid) {
+            cancelled.set(true);
+            final InsertContext ended = ctxRef.getAndSet(null);
+            if (ended != null)
+              ended.closeQuietly();
+            endTransactionOfInvalidUserFrom(extTxCtxRef.get());
+            out.onError(invalid);
+            entry.close();
+            return;
+          }
           // Terminated (issue #9875): not a failure of the chunk to report in the summary, but the end of the load,
           // which the finally below carries out
           if (entry.isTerminated())
@@ -3236,6 +3368,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
             out.onCompleted();
             return;
+          }
+
+          // A user dropped or given other credentials since the last chunk commits nothing: the call ends with the refusal
+          // (the finally below rolls back what the stream holds open) and the client transaction it wrote into goes with it.
+          // Asked after a failed chunk too: such a stream commits nothing, but its client transaction is still open
+          try {
+            ctx.refreshUser();
+          } catch (final GrpcCallUser.NoLongerValid invalid) {
+            endTransactionOfInvalidUserFrom(extTxCtxRef.get());
+            throw invalid;
           }
 
           // Issue #4198: PER_STREAM / PER_REQUEST defer the commit to here. A commit-time constraint
@@ -3501,12 +3643,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // Vertex accumulation state
     final ArrayList<Object[]> vertexPropsBatch = new ArrayList<>();
     final ArrayList<String> vertexTempIds = new ArrayList<>();
+    // The temp_ids of the buffered vertices. Those of the flushed ones are in tempIdMap, so between the two a temp_id that was
+    // already declared is known (issue #14527) without a second structure that grows with the whole load: this one is emptied
+    // at every flush, so it never outgrows the vertex buffer
+    final Set<String> bufferedTempIds = new HashSet<>();
     final String[] currentType = { null };
     final long[] counts = new long[2]; // [0]=vertices, [1]=edges
     final boolean[] inEdgePhase = { false };
     // Resolved from the first chunk's options, then fixed for the whole stream.
     final int[] vertexBatchSize = { GRAPH_BATCH_VERTEX_BUFFER };
     final Boolean[] returnIdMapping = { null };
+    // The user the first chunk authenticated, resolved again by every later chunk and by the end of the call
+    final GrpcCallUser[] streamUser = { null };
 
     // Issue #9875: listed by "list queries" from the first chunk to the end of the stream, and stopped by "terminate query"
     final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "GraphBatchLoad");
@@ -3616,13 +3764,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               return;
             }
             batchRef.set(batch);
+            streamUser[0] = GrpcCallUser.of(arcadeServer, principal[0]);
 
             // Once the database has authenticated the caller: the entry names who runs the load, and where
             entry.open(db.getName(), principal[0], null, () -> "GraphBatchLoad",
                 () -> entry.runIfIdle(endTerminated));
+            // getDatabase() set this thread up: only the rights are brought up to date, so a user changed since the call
+            // started is refused before anything is written
+            if (streamUser[0] != null)
+              streamUser[0].bindTo(dbRef.get());
           } else
-            // A later chunk may run on another thread than the first: the user of the stream is applied to this one
-            principalScope = bindCallbackPrincipal(dbRef.get(), principal[0]);
+            // A later chunk may run on another thread than the first: the user of the stream is applied to this one as it
+            // stands now. One dropped or given other credentials since the first chunk ends the load, which drops the batch
+            // instead of writing what it still buffers
+            principalScope = bindStreamUser(dbRef.get(), principal[0], streamUser[0]);
 
           // Process records in this chunk
           for (final GraphBatchRecord rec : chunk.getRecordsList()) {
@@ -3632,7 +3787,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // Flush remaining vertices on transition to edge phase
               if (!inEdgePhase[0]) {
                 if (!vertexPropsBatch.isEmpty())
-                  counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+                  counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
                 inEdgePhase[0] = true;
               }
               processEdge(batch, rec, dbRef.get(), tempIdMap);
@@ -3644,15 +3799,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // Type change -> flush
               final String prevType = currentType[0];
               if (prevType != null && !prevType.equals(rec.getTypeName()))
-                counts[0] += flushVertexBatch(batch, prevType, vertexPropsBatch, vertexTempIds, tempIdMap);
+                counts[0] += flushVertexBatch(batch, prevType, vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
               currentType[0] = rec.getTypeName();
 
+              final String tempId = rec.getTempId().isEmpty() ? null : rec.getTempId();
+              // A temporary id names one vertex, as HTTP /batch refuses it (#11801): a second one took the id over, and the
+              // edges that named it attached to the later vertex only (issue #14527). Refused before the vertex is buffered, so
+              // it is never created: the flushed vertices are in tempIdMap, the buffered ones in bufferedTempIds
+              if (tempId != null && (tempIdMap.containsKey(tempId) || !bufferedTempIds.add(tempId)))
+                throw new IllegalArgumentException("Vertex record declares temp_id '" + tempId
+                    + "', which an earlier vertex record of the load already declared. A temporary id names one vertex: give every"
+                    + " vertex its own temp_id, or none if no edge references it");
               final Object[] props = rec.getPropertiesMap().isEmpty() ? new Object[0] : toPropertyArray(rec.getPropertiesMap());
               vertexPropsBatch.add(props);
-              vertexTempIds.add(rec.getTempId().isEmpty() ? null : rec.getTempId());
+              vertexTempIds.add(tempId);
 
               if (vertexPropsBatch.size() >= vertexBatchSize[0])
-                counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+                counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
             }
           }
         } catch (final Exception e) {
@@ -3690,7 +3853,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (entry.isTerminated())
           endTerminated.run();
         else
-          closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0]);
+          closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0], streamUser[0]);
         entry.close();
       }
 
@@ -3713,12 +3876,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             return;
           }
 
-          // The completion may run on another thread than the chunks: the user of the stream is applied to this one
-          principalScope = bindCallbackPrincipal(dbRef.get(), principal[0]);
+          // The completion may run on another thread than the chunks. The user of the stream is applied to this one as it stands
+          // now: one dropped or given other credentials since the last chunk writes nothing more, and the buffer is dropped
+          principalScope = bindStreamUser(dbRef.get(), principal[0], streamUser[0]);
 
           // Flush remaining vertices
           if (!vertexPropsBatch.isEmpty())
-            counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, tempIdMap);
+            counts[0] += flushVertexBatch(batch, currentType[0], vertexPropsBatch, vertexTempIds, bufferedTempIds, tempIdMap);
 
           // Close batch -> flushes edges, connects incoming edges
           batch.close();
@@ -3751,7 +3915,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // buffered that the counters must not claim: the batch is asked what it actually flushed.
           final Metadata trailers = partialCommitTrailer(batchRef.get(), counts, tempIdMap, startedAt);
           out.onError(graphBatchLoadError(e, trailers, ha(), conceal));
-          closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0]);
+          closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0], streamUser[0]);
         } finally {
           if (principalScope != null)
             principalScope.close();
@@ -3878,6 +4042,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final AtomicReference<Database> dbRef = new AtomicReference<>();
     // The user the first chunk authenticated, applied again by every later chunk, which may run on another thread
     final String[] principal = { null };
+    // The same user, resolved again by every later chunk
+    final GrpcCallUser[] streamUser = { null };
 
     // Totals across the whole stream. Each chunk is appended as it arrives and its measurements commit their
     // own shard transactions, so these are counts of what is already durable, not of what a final commit would
@@ -3946,8 +4112,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             // Once the database has authenticated the caller: the entry names who runs the load, and where
             entry.open(db.getName(), principal[0], null, () -> "TimeSeriesWriteStream",
                 () -> entry.runIfIdle(endTerminated));
+            streamUser[0] = GrpcCallUser.of(arcadeServer, principal[0]);
+            // getDatabase() set this thread up: only the rights are brought up to date, so a user changed since the call started
+            // is refused before anything is appended
+            if (streamUser[0] != null)
+              streamUser[0].bindTo(db);
           } else
-            principalScope = bindCallbackPrincipal(db, principal[0]);
+            // One dropped or given other credentials since the first chunk ends the stream, and the chunk is not appended
+            principalScope = bindStreamUser(db, principal[0], streamUser[0]);
 
           entry.checkNotTerminated();
           final List<Sample> samples = GrpcTimeSeriesSupport.toSamples(chunk.getPointsList(), chunk.getType(),
@@ -4677,8 +4849,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return rid;
   }
 
+  /**
+   * Creates the buffered vertices and moves their temporary ids from {@code bufferedTempIds} to {@code tempIdMap}: from then on
+   * an id is known by the map, which {@code graphBatchLoad} reads together with the buffered ids to refuse a temporary id that
+   * a second vertex declares (issue #14527).
+   */
   private int flushVertexBatch(final GraphBatch batch, final String typeName,
-      final List<Object[]> propsBatch, final List<String> tempIds, final Map<String, RID> tempIdMap) {
+      final List<Object[]> propsBatch, final List<String> tempIds, final Set<String> bufferedTempIds,
+      final Map<String, RID> tempIdMap) {
     final int count = propsBatch.size();
     final Object[][] propsArray = propsBatch.toArray(new Object[count][]);
     final RID[] rids = batch.createVertices(typeName, propsArray);
@@ -4689,6 +4867,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     }
     propsBatch.clear();
     tempIds.clear();
+    bufferedTempIds.clear();
     return count;
   }
 
@@ -4764,13 +4943,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * whichever thread runs the end of the call. A stream whose user can no longer be resolved drops them instead, which gives the
    * batch slot of the database back without writing anything.
    */
-  private void closeQuietly(final GraphBatch batch, final Database db, final String principal) {
+  private void closeQuietly(final GraphBatch batch, final Database db, final String principal, final GrpcCallUser user) {
     if (batch == null)
       return;
 
     final PrincipalScope scope;
     try {
-      scope = bindCallbackPrincipal(db, principal);
+      scope = bindStreamUser(db, principal, user);
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.WARNING,
           "graphBatchLoad: the edges still buffered by an ended stream were dropped: its user is not valid any more");
@@ -4956,7 +5135,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 // lifecycle) and, below, dispatch CHUNK's insertRows() onto its own dedicated executor. COMMIT's
                 // ctx.flushCommit(true) is already a no-op for an external transaction (InsertContext.close()
                 // too), so the stream's own COMMIT/half-close never touches the caller's transaction.
-                final InsertContext ctx = txCtx != null ? new InsertContext(txCtx.db, opts) : new InsertContext(opts);
+                final InsertContext ctx = txCtx != null ? new InsertContext(txCtx.db, opts, txCtx.user) : new InsertContext(opts);
                 ctx.startedAt = System.currentTimeMillis();
                 ctx.totals = new Counts();
 
@@ -4988,6 +5167,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               case CHUNK -> {
                 final InsertContext ctx = require(ref.get(), "session not started");
                 final InsertChunk c = reqMsg.getChunk();
+
+                // The user of the stream as it stands now, before anything is acknowledged: the chunk is written with what that
+                // user holds, and one dropped or given other credentials since START ends the session instead of being
+                // acknowledged as a failed chunk (or as a replay)
+                try {
+                  ctx.refreshUser();
+                } catch (final GrpcCallUser.NoLongerValid invalid) {
+                  endTransactionOfInvalidUserFrom(extTxCtxRef.get());
+                  throw invalid;
+                }
+
+                // The chunks are numbered 1, 2, 3, ... (arcadedb-server.proto): an unset chunk_seq (the proto3 default 0) or a
+                // negative one read as a replay below the watermark, and its rows were dropped with status OK (issue #14529)
+                if (c.getChunkSeq() < 1)
+                  throw Status.INVALID_ARGUMENT.withDescription(
+                      "insertBidirectional: chunk_seq must be 1 or more (1, 2, 3, ...), got " + c.getChunkSeq()).asRuntimeException();
 
                 // idempotent replay guard
                 final long hi = sessionWatermark.getOrDefault(ctx.sessionId, 0L);
@@ -5031,6 +5226,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                       .build());
 
                 } catch (Exception e) {
+                  // The thread of the client transaction found the user no longer valid, after the check above: the end of
+                  // the session, not a failed chunk to acknowledge
+                  if (e instanceof GrpcCallUser.NoLongerValid invalid)
+                    throw invalid;
                   // Terminated: not a failed chunk to acknowledge, but the end of the load, which the finally below
                   // carries out
                   if (entry.isTerminated())
@@ -5077,7 +5276,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               case COMMIT -> {
                 final InsertContext ctx = require(ref.get(), "session not started");
                 try {
-                  ctx.flushCommit(true); // commit unless validate_only in your InsertContext logic
+                  final Commit commitMsg = reqMsg.getCommit();
+                  // Both flags ask for opposite outcomes: neither is guessed at, and nothing the session holds open is committed
+                  if (commitMsg.getCommit() && commitMsg.getRollback())
+                    throw new IllegalArgumentException("insertBidirectional: COMMIT sets both commit and rollback, set one of them");
+                  // A user dropped or given other credentials since the last chunk commits nothing. Asked before a rollback too: a
+                  // session writing into a client transaction rolls back nothing itself, and that transaction goes with the refusal
+                  try {
+                    ctx.refreshUser();
+                  } catch (final GrpcCallUser.NoLongerValid invalid) {
+                    endTransactionOfInvalidUserFrom(extTxCtxRef.get());
+                    throw invalid;
+                  }
+                  if (commitMsg.getRollback())
+                    ctx.rollbackSession(ctx.totals);
+                  else
+                    ctx.flushCommit(true); // commit unless validate_only in your InsertContext logic
                   final InsertSummary sum = ctx.summary(ctx.totals, ctx.startedAt);
                   out.onNext(InsertResponse.newBuilder().setCommitted(Committed.newBuilder().setSummary(sum).build()).build());
                   out.onCompleted();
@@ -5152,6 +5366,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               ctx.closeQuietly();
             }
             entry.close();
+            // The call ends here too, or a client without a deadline waited forever (issue #14529). A session still open is
+            // answered with what the half-close did, which the client has to know (it commits nothing; a client transaction is
+            // left to its owner, and nothing is said of its outcome, which the owner may have changed since); a COMMIT or a
+            // failure already ended the call and SynchronizedStreamObserver drops a second terminal
+            if (ctx != null)
+              out.onError(Status.FAILED_PRECONDITION.withDescription(extTxCtxRef.get() != null ?
+                  "insertBidirectional: the stream was half-closed without COMMIT, the half-close neither commits nor rolls back "
+                      + "the client transaction it wrote into, its owner ends it" :
+                  "insertBidirectional: the stream was half-closed without COMMIT, so what it had not committed yet was rolled back")
+                  .asRuntimeException());
+            else
+              out.onCompleted();
           }));
         } catch (RejectedExecutionException ignore) {
           // Executor already shut down
@@ -5168,14 +5394,15 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   // Merge incoming values onto the matched record (explicit update_columns, else all non-key props).
-  // Skips @-fields and absent/null columns (so a field cannot be nulled here), and edge out/in -
-  // writing those via set() would bypass the graph engine's vertex edge-list bookkeeping.
+  // Skips the record's metadata (@rid, @type...; any other @-prefixed name is an ordinary property), absent/null columns (so a
+  // field cannot be nulled here), and edge out/in - writing those via set() would bypass the graph engine's vertex edge-list
+  // bookkeeping.
   private void applyConflictUpdates(final InsertContext ctx, final GrpcRecord r, final boolean isEdge,
       final MutableDocument existing) {
     final boolean mergeAll = ctx.updateCols.isEmpty();
     final Iterable<String> cols = mergeAll ? r.getPropertiesMap().keySet() : ctx.updateCols;
     for (final String col : cols) {
-      if (col.startsWith("@"))
+      if (MutableDocument.isReservedName(col))
         continue;
       if (mergeAll && ctx.keyColsSet.contains(col))
         continue;
@@ -5204,14 +5431,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   // MutableVertex and MutableEdge both extend MutableDocument, so asDocument().modify() returns the
   // record's real mutable subtype; saveReportingVeto() therefore persists a vertex/edge through its own path.
   private UpsertOutcome tryUpsertByRecord(final InsertContext ctx, final GrpcRecord r, final boolean isEdge) {
-    final List<String> keys = ctx.keyCols;
-    if (keys.isEmpty())
+    if (ctx.keyCols.isEmpty())
       return UpsertOutcome.NO_MATCH;
 
-    final String where = String.join(" AND ", keys.stream().map(k -> quoteName(k) + " = ?").toList());
-    final Object[] params = keys.stream().map(k -> recordValue(r, k)).toArray();
-
-    try (final ResultSet rs = ctx.db.query("sql", "SELECT FROM " + quoteName(ctx.opts.getTargetClass()) + " WHERE " + where, params)) {
+    try (final ResultSet rs = ctx.db.query("sql", ctx.keyLookupSql(), keyValues(ctx, r))) {
       if (!rs.hasNext())
         return UpsertOutcome.NO_MATCH;
 
@@ -5242,10 +5465,39 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private boolean keyExistsByRecord(final InsertContext ctx, final GrpcRecord r) {
     if (ctx.keyCols.isEmpty())
       return false;
-    final String where = String.join(" AND ", ctx.keyCols.stream().map(k -> quoteName(k) + " = ?").toList());
-    final Object[] params = ctx.keyCols.stream().map(k -> recordValue(r, k)).toArray();
-    try (final ResultSet rs = ctx.db.query("sql", "SELECT FROM " + quoteName(ctx.opts.getTargetClass()) + " WHERE " + where, params)) {
+    try (final ResultSet rs = ctx.db.query("sql", ctx.keyLookupSql(), keyValues(ctx, r))) {
       return rs.hasNext();
+    }
+  }
+
+  /**
+   * The values of the key columns of a row as the columns STORE them, which is what a key lookup has to compare. The insert applies the
+   * declared type of each column to the value it writes: a DATETIME keeps milliseconds, a DATETIME_SECOND seconds, a DATETIME_MICROS
+   * microseconds. A key looked up as the row sent it, an {@link java.time.Instant} with nanoseconds, equals no stored value, so an
+   * upsert (CONFLICT_UPDATE) or an ignore (CONFLICT_IGNORE) of a row it has stored already did not find it and inserted it again on every
+   * send.
+   * <p>
+   * The type and its properties are read from the schema for every row, as the insert reads them: a stream outlives the schema
+   * it started with, and a property resolved once would convert the key by a declaration the column no longer has.
+   */
+  private Object[] keyValues(final InsertContext ctx, final GrpcRecord r) {
+    final DocumentType type = ctx.db.getSchema().getType(ctx.opts.getTargetClass());
+    final Object[] values = new Object[ctx.keyCols.size()];
+    for (int i = 0; i < values.length; i++) {
+      final String column = ctx.keyCols.get(i);
+      final Object value = recordValue(r, column);
+      final Property property = value == null ? null : type.getPolymorphicPropertyIfExists(column);
+      values[i] = property == null ? value : storedValue(ctx.db, value, property);
+    }
+    return values;
+  }
+
+  private static Object storedValue(final Database db, final Object value, final Property property) {
+    try {
+      return Type.convert(db, value, property.getType().getJavaImplementation(db), property);
+    } catch (final RuntimeException e) {
+      // A value the column cannot hold matches nothing, and the insert that follows refuses it with the engine's own message
+      return value;
     }
   }
 
@@ -5419,13 +5671,32 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               c.errors.add(InsertError.newBuilder().setRowIndex(c.received - 1).setCode("MISSING_ENDPOINTS")
                   .setMessage("Edge requires 'out' and 'in'").build());
             } else {
-              final var outV = ctx.db.lookupByRID(new RID(outRid), false).asVertex(false);
+              // Both endpoints are read before the edge is created, as SQL CREATE EDGE does: the engine saves the edge record first
+              // and wires it after, so an endpoint refused only then left a stored edge behind a row reported as failed
+              final Vertex outV = requireEndpointVertex(ctx.db, outRid);
+              requireEndpointVertex(ctx.db, inRid);
 
-              // Create edge from the OUT vertex. The `in` RID is stored in the edge record; use DatabaseRID so edge.getIn() resolves across threads.
-              // The properties go INTO the creation, so one a unique index refuses refuses the create and a listener's veto is the answer
-              // to the whole edge: created and then updated, a refusal arrived at the update with the edge already wired (issue #10085)
-              c.inserted(((DatabaseInternal) ctx.db).getGraphEngine()
-                  .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null);
+              // Under NONE nothing begins a transaction for the row: the edge is saved and then wired, which needs one, so the
+              // record stayed stored, wired to neither vertex, under a row reported as failed. A row with no transaction around it is
+              // its own
+              final boolean ownTransaction = !ctx.db.isTransactionActive();
+              if (ownTransaction)
+                ctx.db.begin();
+              try {
+                // Create edge from the OUT vertex. The `in` RID is stored in the edge record; use DatabaseRID so edge.getIn() resolves across threads.
+                // The properties go INTO the creation, so one a unique index refuses refuses the create and a listener's veto is the answer
+                // to the whole edge: created and then updated, a refusal arrived at the update with the edge already wired (issue #10085)
+                final boolean created = ((DatabaseInternal) ctx.db).getGraphEngine()
+                    .newEdgeReportingVeto(outV, ctx.opts.getTargetClass(), ctx.db.newRID(inRid), edgeProperties(r)) != null;
+                if (ownTransaction)
+                  ctx.db.commit();
+                // Counted after the row's own commit: a unique index refuses a duplicate there, and a row counted before it was
+                // reported as inserted and as failed (or ignored) at once
+                c.inserted(created);
+              } finally {
+                if (ownTransaction && ctx.db.isTransactionActive())
+                  ctx.db.rollback();
+              }
             }
           }
         } else {
@@ -5502,8 +5773,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   private void applyGrpcRecord(MutableDocument doc, GrpcRecord r) {
     r.getPropertiesMap().forEach((k, grpcVal) -> {
-      // Skip system fields
-      if (k.startsWith("@"))
+      // Skip the record's metadata, not every @-prefixed name: `@special` is an ordinary property
+      if (MutableDocument.isReservedName(k))
         return;
       Object javaVal = fromGrpcValue(grpcVal);
       if (LogManager.instance().isLoggable(this, Level.FINE))
@@ -5515,8 +5786,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   private void applyGrpcRecord(MutableVertex vertex, GrpcRecord r) {
     r.getPropertiesMap().forEach((k, grpcVal) -> {
-      // Skip system fields
-      if (k.startsWith("@"))
+      // Skip the record's metadata, not every @-prefixed name: `@special` is an ordinary property
+      if (MutableDocument.isReservedName(k))
         return;
       Object javaVal = fromGrpcValue(grpcVal);
       if (LogManager.instance().isLoggable(this, Level.FINE))
@@ -5533,8 +5804,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final Object[] pairs = new Object[properties.size() * 2];
     int used = 0;
     for (final Map.Entry<String, GrpcValue> entry : properties.entrySet()) {
-      // Skip system fields
-      if (entry.getKey().startsWith("@"))
+      // Skip the record's metadata (@rid, @type, @cat, @in, @out...), which a row read from the database carries: any other
+      // @-prefixed name is an ordinary property (MutableDocument.isReservedName)
+      if (MutableDocument.isReservedName(entry.getKey()))
         continue;
       final Object javaVal = fromGrpcValue(entry.getValue());
       if (LogManager.instance().isLoggable(this, Level.FINE))
@@ -5614,14 +5886,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return GrpcEncodingBudget.of(serverConfiguration());
   }
 
-  /** A value that is a message of its own (a facet value): it gets a budget of its own. */
+  /**
+   * A budget for a message that holds its records itself (a batch of StreamQuery, ExecuteCommandResponse, LookupByRidResponse):
+   * their values sit one level less deep than in an ExecuteQueryResponse, so one more level of them is one a client reads.
+   */
+  private GrpcEncodingBudget newRecordEncodingBudget() {
+    return newEncodingBudget().valuesAt(GrpcEncodingBudget.RECORD_VALUE_DEPTH);
+  }
+
+  /** A facet value: it gets a budget of its own, counting its nesting from where a facet bucket places it. */
   private GrpcValue toGrpcValue(final Object o) {
-    return toGrpcValue(o, null, newEncodingBudget());
+    return toGrpcValue(o, null, newEncodingBudget().valuesAt(GrpcEncodingBudget.FACET_VALUE_DEPTH));
   }
 
   /**
    * Encodes {@code o} for the client, charging every value to {@code budget}, the one of the outgoing message the value goes
-   * out in. The encoding stops with {@code RESOURCE_EXHAUSTED} once the message would be larger than the server accepts.
+   * out in. The encoding stops with {@code RESOURCE_EXHAUSTED} once the message would be larger than the server accepts, or would nest
+   * deeper than a protobuf decoder reads (see {@link GrpcEncodingBudget#MAX_MESSAGE_DEPTH}).
    */
   private GrpcValue toGrpcValue(final Object o, final ProjectionConfig pc, final GrpcEncodingBudget budget) {
 
@@ -5649,8 +5930,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       GrpcEmbedded.Builder eb = GrpcEmbedded.newBuilder();
       if (edoc.getType() != null)
         eb.setType(edoc.getTypeName());
-      for (String k : edoc.getPropertyNames()) {
-        eb.putFields(k, toGrpcValue(edoc.get(k), pc, budget));
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+      try {
+        for (String k : edoc.getPropertyNames()) {
+          eb.putFields(k, toGrpcValue(edoc.get(k), pc, budget));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
       }
       return dbgEnc(debug, o, GrpcValue.newBuilder().setEmbeddedValue(eb.build()).build());
     }
@@ -5666,17 +5952,21 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (debug)
             LogManager.instance()
                 .log(this, Level.FINE, "GRPC-ENC [toGrpcValue] DOC-NON-PROJECTION -> LINK rid=%s", doc.getIdentity());
-          return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-              .setLogicalType("rid").build();
+          return linkTo(doc, budget);
         }
         // No identity → treat as EMBEDDED-like MAP
         if (debug)
           LogManager.instance().log(this, Level.FINE, "GRPC-ENC [toGrpcValue] DOC-NON-PROJECTION (no rid) -> MAP");
         GrpcMap.Builder mb = GrpcMap.newBuilder();
-        if (doc.getType() != null)
-          mb.putEntries("@type", GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
-        for (String k : doc.getPropertyNames()) {
-          mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+        budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+        try {
+          if (doc.getType() != null)
+            mb.putEntries("@type", budget.placed(GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build()));
+          for (String k : doc.getPropertyNames()) {
+            mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+          }
+        } finally {
+          budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
         }
         return GrpcValue.newBuilder().setMapValue(mb.build()).build();
       }
@@ -5690,8 +5980,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (debug)
             LogManager.instance().log(this, Level.FINE, "GRPC-ENC [toGrpcValue] PROJECTION -> LINK rid=%s",
                 doc.getIdentity());
-          return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-              .setLogicalType("rid").build();
+          return linkTo(doc, budget);
         }
         // No rid: fall back to MAP
         if (debug)
@@ -5707,42 +5996,43 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   "null");
         GrpcMap.Builder mb = GrpcMap.newBuilder();
 
-        // meta
-        if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
-          GrpcValue ridVal =
-              GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-                  .setLogicalType("rid").build();
-          // soft limit accounting (precise, using serialized sizes)
-          if (!pc.wouldExceed(GrpcTypeConverter.bytesOf("@rid") + ridVal.getSerializedSize())) {
-            mb.putEntries("@rid", ridVal);
-          } else {
-            pc.truncated = true;
-          }
-        }
-        if (doc.getType() != null) {
-          GrpcValue typeVal = GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build();
-          if (!pc.wouldExceed(GrpcTypeConverter.bytesOf("@type") + typeVal.getSerializedSize())) {
-            mb.putEntries("@type", typeVal);
-          } else {
-            pc.truncated = true;
-          }
-        }
+        budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+        try {
+          // meta: the keys the top-level record carries (issue #13545), each one counted by the soft limit and by the budget of
+          // the message
+          if (doc.getIdentity() != null && doc.getIdentity().isValid())
+            putProjectedMeta(mb, pc, budget, Property.RID_PROPERTY, ridValue(doc.getIdentity()));
+          if (doc.getType() != null)
+            putProjectedMeta(mb, pc, budget, Property.TYPE_PROPERTY, GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
 
-        for (String k : doc.getPropertyNames()) {
-          GrpcValue child = toGrpcValue(doc.get(k), pc, budget); // recurse with config
-          int add = GrpcTypeConverter.bytesOf(k) + child.getSerializedSize();
-          if (pc.wouldExceed(add)) {
-            if (debug)
-              LogManager.instance()
-                  .log(this, Level.FINE, """
-                          GRPC-ENC [toGrpcValue] PROJECTION MAP soft-limit hit; skipping '%s' \
-                          (limit=%s, used~%s)""",
-                      k,
-                      pc.softLimitBytes, pc.used.get());
-            pc.truncated = true;
-            break;
+          putProjectedMeta(mb, pc, budget, Property.CAT_PROPERTY, categoryOf(doc));
+
+          if (doc instanceof Edge edge) {
+            if (edge.getOut() != null)
+              putProjectedMeta(mb, pc, budget, Property.OUT_PROPERTY, ridValue(edge.getOut()));
+            if (edge.getIn() != null)
+              putProjectedMeta(mb, pc, budget, Property.IN_PROPERTY, ridValue(edge.getIn()));
           }
-          mb.putEntries(k, child);
+
+          for (String k : doc.getPropertyNames()) {
+            GrpcValue child = toGrpcValue(doc.get(k), pc, budget); // recurse with config
+            int add = GrpcTypeConverter.bytesOf(k) + child.getSerializedSize();
+            if (pc.wouldExceed(add)) {
+              if (debug)
+                LogManager.instance()
+                    .log(this, Level.FINE, """
+                            GRPC-ENC [toGrpcValue] PROJECTION MAP soft-limit hit; skipping '%s' \
+                            (limit=%s, used~%s)""",
+                        k,
+                        pc.softLimitBytes, pc.used.get());
+              pc.truncated = true;
+              break;
+            }
+            budget.charge(k.length());
+            mb.putEntries(k, child);
+          }
+        } finally {
+          budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
         }
 
         return GrpcValue.newBuilder().setMapValue(mb.build()).build();
@@ -5784,8 +6074,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   pc.softLimitBytes);
             // Prefer a RID fallback if we have one
             if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
-              return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-                  .setLogicalType("rid").build();
+              return linkTo(doc, budget);
             } else {
               jsonBytes = "{\"__truncated\":true}".getBytes(StandardCharsets.UTF_8);
             }
@@ -5810,16 +6099,19 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
           GrpcMap.Builder mb = GrpcMap.newBuilder();
 
-          if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
-            mb.putEntries("@rid", GrpcValue.newBuilder()
-                .setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build()).setLogicalType("rid"
-                ).build());
-          }
-          if (doc.getType() != null) {
-            mb.putEntries("@type", GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
-          }
-          for (String k : doc.getPropertyNames()) {
-            mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+          budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+          try {
+            if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
+              mb.putEntries("@rid", linkTo(doc, budget));
+            }
+            if (doc.getType() != null) {
+              mb.putEntries("@type", budget.placed(GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build()));
+            }
+            for (String k : doc.getPropertyNames()) {
+              mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+            }
+          } finally {
+            budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
           }
 
           return GrpcValue.newBuilder().setMapValue(mb.build()).build();
@@ -5832,14 +6124,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             .log(this, Level.FINE, "GRPC-ENC [toGrpcValue] PROJECTION unknown encoding %s; falling back to LINK/STRING",
                 enc.name());
       if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
-        return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-            .setLogicalType("rid").build();
+        return linkTo(doc, budget);
       }
 
       // else small MAP fallback
       GrpcMap.Builder mb = GrpcMap.newBuilder();
-      for (String k : doc.getPropertyNames())
-        mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+      try {
+        for (String k : doc.getPropertyNames())
+          mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
+      }
       return GrpcValue.newBuilder().setMapValue(mb.build()).build();
     }
 
@@ -5861,35 +6157,45 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     // RID/Identifiable string fallback
     if (o instanceof Identifiable id)
-      return dbgEnc(debug, o, GrpcValue.newBuilder()
-          .setLinkValue(GrpcLink.newBuilder().setRid(id.getIdentity().toString()).build()).setLogicalType("rid").build());
+      return dbgEnc(debug, o, linkTo(id, budget));
 
     // Support ArcadeDB Result/ResultInternal as structural MAP
     if (o instanceof Result res) {
       GrpcMap.Builder mb = GrpcMap.newBuilder();
-      if (res.isElement()) {
-        final Document element = res.toElement();
-        // A nested SELECT *, !@rid row keeps its exclusions too, as the top-level row does in convertResultToGrpcRecord (issue #11942)
-        final Set<String> excluded = res instanceof ResultInternal internal ? internal.getProjectionExcludes() : null;
-        // A result that is just a record (a sub-query row) is that record, encoded as the request asks for records
-        if (excluded == null && res.getPropertyNames().equals(element.getPropertyNames()))
-          return toGrpcValue(element, pc, budget);
-        // A row with columns of its own besides the record (SELECT *, name AS alias; a Cypher RETURN n row): its columns, with the
-        // record's @rid and @type, as the HTTP serializer sends it
-        if (element.getIdentity() != null && element.getIdentity().isValid() && !isExcluded(excluded, Property.RID_PROPERTY))
-          mb.putEntries(Property.RID_PROPERTY, GrpcValue.newBuilder()
-              .setLinkValue(GrpcLink.newBuilder().setRid(element.getIdentity().toString()).build()).setLogicalType("rid").build());
-        if (element.getType() != null && !isExcluded(excluded, Property.TYPE_PROPERTY))
-          mb.putEntries(Property.TYPE_PROPERTY, GrpcValue.newBuilder().setStringValue(element.getTypeName()).build());
-      }
+      final Document element = res.isElement() ? res.toElement() : null;
+      // A nested SELECT *, !@rid row keeps its exclusions too, as the top-level row does in convertResultToGrpcRecord (issue #11942)
+      final Set<String> excluded = element != null && res instanceof ResultInternal internal ? internal.getProjectionExcludes() : null;
+      // A result that is just a record (a sub-query row) is that record, encoded as the request asks for records. Ahead of the
+      // descend below: the record's own arm counts the levels it writes, and counting them here too refused a row a client reads
+      if (element != null && excluded == null && res.getPropertyNames().equals(element.getPropertyNames()))
+        return toGrpcValue(element, pc, budget);
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
       try {
+        if (element != null) {
+          // A row with columns of its own besides the record (SELECT *, name AS alias; a Cypher RETURN n row): its columns, with
+          // the record's @rid, @type, @cat and, for an edge, @out and @in, as the HTTP serializer sends it (issue #13545)
+          if (!isExcluded(excluded, Property.CAT_PROPERTY))
+            mb.putEntries(Property.CAT_PROPERTY, chargedCategoryOf(element, budget));
+          if (element instanceof Edge edge) {
+            if (edge.getOut() != null && !isExcluded(excluded, Property.OUT_PROPERTY))
+              mb.putEntries(Property.OUT_PROPERTY, chargedRidValue(edge.getOut(), budget));
+            if (edge.getIn() != null && !isExcluded(excluded, Property.IN_PROPERTY))
+              mb.putEntries(Property.IN_PROPERTY, chargedRidValue(edge.getIn(), budget));
+          }
+          if (element.getIdentity() != null && element.getIdentity().isValid() && !isExcluded(excluded, Property.RID_PROPERTY))
+            mb.putEntries(Property.RID_PROPERTY, linkTo(element, budget));
+          if (element.getType() != null && !isExcluded(excluded, Property.TYPE_PROPERTY))
+            mb.putEntries(Property.TYPE_PROPERTY, budget.placed(GrpcValue.newBuilder().setStringValue(element.getTypeName()).build()));
+        }
         // ONE PASS OVER THE RECORD BEHIND THE ROW, NOT ONE PER PROPERTY (issue #11738)
         for (final Map.Entry<String, Object> property : ResultInternal.propertiesOf(res).entrySet())
           mb.putEntries(property.getKey(), toGrpcValue(property.getValue(), pc, budget));
       } catch (final StatusRuntimeException e) {
-        // the message is too large: a row that stopped here would answer fewer columns than it has
+        // the message is too large or too deep: a row that stopped here would answer fewer columns than it has
         throw e;
       } catch (Throwable ignore) {
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
       }
 
       return dbgEnc(debug, o, GrpcValue.newBuilder().setMapValue(mb.build()).build());
@@ -5903,6 +6209,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               summarizeJava(o));
 
     return dbgEnc(debug, o, budget.chargeScalar(GrpcTypeConverter.toGrpcString(o)));
+  }
+
+  /** The link a record is sent as, refused when it would sit deeper in the message than a client reads (issue #14141). */
+  private static GrpcValue linkTo(final Identifiable record, final GrpcEncodingBudget budget) {
+    return budget.placed(
+        GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(record.getIdentity().toString()).build()).setLogicalType("rid")
+            .build());
   }
 
   private InsertOptions defaults(InsertOptions in) {
@@ -5967,11 +6280,36 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     private com.arcadedb.database.TransactionContext tx;
     private SecurityDatabaseUser                     txUser;
 
+    // The user the stream authenticated as, resolved again by refreshUser() before each chunk: txUser alone is the user as
+    // it stood on the first chunk. Null when the server authenticates nobody
+    private final GrpcCallUser user;
+
+    // The statement of the key lookup of CONFLICT_UPDATE / CONFLICT_IGNORE. It depends on the options alone, so it is built
+    // for the first row and bound again for every other one, instead of being assembled row by row
+    private String keyLookupSql;
+
+    String keyLookupSql() {
+      if (keyLookupSql == null) {
+        final StringBuilder sql = new StringBuilder("SELECT FROM ").append(quoteName(opts.getTargetClass())).append(" WHERE ");
+        for (int i = 0; i < keyCols.size(); i++) {
+          if (i > 0)
+            sql.append(" AND ");
+          sql.append(quoteName(keyCols.get(i))).append(" = ?");
+        }
+        keyLookupSql = sql.toString();
+      }
+      return keyLookupSql;
+    }
+
     InsertContext(InsertOptions opts) {
 
       this.opts = opts;
 
       this.db = getDatabase(opts.getDatabase(), opts.getCredentials());
+      this.user = GrpcCallUser.of(arcadeServer, resolvedUsername(opts.getCredentials()));
+      // Checked before anything is begun or written: the first message of a stream can arrive long after the call started
+      if (user != null)
+        user.live();
 
       this.keyCols = opts.getKeyColumnsList();
       this.keyColsSet = Set.copyOf(this.keyCols);
@@ -6002,9 +6340,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
      * {@link TransactionContext}) instead of resolving one from the options. The caller is
      * responsible for managing the transaction lifecycle: begin/commit/rollback are skipped.
      */
-    InsertContext(final Database externalDb, final InsertOptions opts) {
+    InsertContext(final Database externalDb, final InsertOptions opts, final GrpcCallUser user) {
       this.opts = opts;
       this.db = externalDb;
+      this.user = user;
       this.externalTransaction = true;
       this.ownsTransaction = false;
       this.keyCols = opts.getKeyColumnsList();
@@ -6012,6 +6351,27 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       this.updateCols = opts.getUpdateColumnsOnConflictList();
       // Skip db.begin() — the external transaction is already active on the executor thread.
       // Skip captureTransaction() — the external TransactionContext manages its own lifecycle.
+    }
+
+    /**
+     * Resolves the user of the stream as it stands now, before a chunk (or the end of the stream) runs: the rows of the chunk
+     * are written with what that user holds, not with what it held on the first chunk, and a user that was dropped, or whose
+     * password changed, since the stream began ends the stream. Applied to the calling thread's context when it holds one for
+     * the database; {@link #bindToCurrentThread()} carries it to the thread a transaction is moved to. A stream in a client
+     * transaction only checks the user: its rows run on the transaction's own thread, which resolves its owner itself.
+     *
+     * @throws GrpcCallUser.NoLongerValid when the user can no longer act
+     */
+    void refreshUser() {
+      if (user == null)
+        return;
+
+      if (externalTransaction) {
+        user.live();
+        return;
+      }
+
+      txUser = user.bindTo(db);
     }
 
     /**
@@ -6148,6 +6508,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       abortTransaction();
       db.begin();
       captureTransaction();
+    }
+
+    /**
+     * The client's rollback of the session ({@code Commit.rollback}): what the transaction this context holds open has written is
+     * undone and counted as failed, the way a commit that failed is ({@link #recordTransactionFailure}), so the summary says what
+     * is stored. What was committed already stands: the earlier batches under {@code PER_BATCH}, the rows under {@code PER_ROW} and
+     * {@code NONE}. A client transaction is the client's to end, and {@code validate_only} holds nothing: neither is touched. Must
+     * run on the thread the transaction is bound to.
+     */
+    void rollbackSession(final Counts counts) {
+      if (!ownsTransaction)
+        return;
+      final long lostInserted = openInserted;
+      final long lostUpdated = openUpdated;
+      abortTransaction();
+      // a session that had written nothing since its last commit loses nothing to report. Counted before the rows are
+      // forgotten, because recordTransactionFailure reads them off the context
+      if (lostInserted + lostUpdated > 0)
+        recordTransactionFailure(counts, this, 0, InsertError.newBuilder().setRowIndex(-1).setCode("ROLLED_BACK").setField("")
+            .setMessage("The session was rolled back at the client's request: " + lostInserted + " inserted and " + lostUpdated
+                + " updated rows were not committed").build());
+      forgetOpenRows();
     }
 
     /** The open transaction is over, committed or lost, and the next one starts empty. */
@@ -6562,18 +6944,40 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * @return the scope to close when the callback is done, which puts back the user the thread held
    */
   PrincipalScope bindCallbackPrincipal(final Database db, final String principal) {
-    final DatabaseContext.DatabaseContextTL ctx = DatabaseContext.INSTANCE.init((DatabaseInternal) db);
-    final SecurityDatabaseUser previous = ctx.getCurrentUser();
+    return bindCallback(db, () -> databaseUserNamed(db, principal));
+  }
 
-    SecurityDatabaseUser user = null;
-    if (usersConfigured()) {
-      final ServerSecurityUser secUser = principal != null ? arcadeServer.getSecurity().getUser(principal) : null;
-      if (secUser == null)
-        throw Status.UNAUTHENTICATED.withDescription("User/Password not valid").asRuntimeException();
-      user = secUser.getDatabaseUser(db);
+  /**
+   * {@link #bindCallbackPrincipal} for a stream that holds the user its call authenticated: that user is re-validated, so one
+   * dropped or given other credentials since is refused. Without one to re-validate, the user is resolved by name.
+   *
+   * @throws GrpcCallUser.NoLongerValid when the user was dropped, or its password changed, since the stream began
+   */
+  private PrincipalScope bindStreamUser(final Database db, final String principal, final GrpcCallUser user) {
+    return user != null ? bindCallback(db, () -> user.databaseUser(db)) : bindCallbackPrincipal(db, principal);
+  }
+
+  private PrincipalScope bindCallback(final Database db, final Supplier<SecurityDatabaseUser> userOf) {
+    // Asked before the user is resolved: the first resolution of the rights reads the schema, which creates a context by itself
+    final boolean created = DatabaseContext.INSTANCE.getContextIfExists(db.getDatabasePath()) == null;
+    final DatabaseContext.DatabaseContextTL ctx = DatabaseContext.INSTANCE.init((DatabaseInternal) db);
+    final PrincipalScope scope = new PrincipalScope(ctx, ctx.getCurrentUser(), created ? db.getDatabasePath() : null);
+    try {
+      ctx.setCurrentUser(userOf.get());
+    } catch (final RuntimeException e) {
+      scope.close();
+      throw e;
     }
-    ctx.setCurrentUser(user);
-    return new PrincipalScope(ctx, previous);
+    return scope;
+  }
+
+  private SecurityDatabaseUser databaseUserNamed(final Database db, final String principal) {
+    if (!usersConfigured())
+      return null;
+    final ServerSecurityUser secUser = principal != null ? arcadeServer.getSecurity().getUser(principal) : null;
+    if (secUser == null)
+      throw Status.UNAUTHENTICATED.withDescription("User/Password not valid").asRuntimeException();
+    return secUser.getDatabaseUser(db);
   }
 
   /** Whether the server has users configured, that is, authenticates its callers. */
@@ -6582,19 +6986,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return security != null && security.getUsers() != null && !security.getUsers().isEmpty();
   }
 
-  /** The user a thread held before {@link #bindCallbackPrincipal} bound the one of a call, which {@link #close()} gives back. */
+  /**
+   * What a thread held before {@link #bindCallbackPrincipal} bound the user of a call. {@link #close()} gives the user back,
+   * and removes the database context the binding created, unless a transaction is open in it, so a pooled thread is left as it
+   * was found.
+   */
   static final class PrincipalScope implements AutoCloseable {
     private final DatabaseContext.DatabaseContextTL ctx;
     private final SecurityDatabaseUser              previous;
+    private final String                            createdFor;
 
-    private PrincipalScope(final DatabaseContext.DatabaseContextTL ctx, final SecurityDatabaseUser previous) {
+    private PrincipalScope(final DatabaseContext.DatabaseContextTL ctx, final SecurityDatabaseUser previous,
+        final String createdFor) {
       this.ctx = ctx;
       this.previous = previous;
+      this.createdFor = createdFor;
     }
 
     @Override
     public void close() {
       ctx.setCurrentUser(previous);
+      if (createdFor != null && !ctx.hasActiveTransaction())
+        DatabaseContext.INSTANCE.removeContext(createdFor);
     }
   }
 
@@ -6773,8 +7186,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // HTTP (issue #6404). Sending it removes the client's need to resolve the type through the remote schema -
       // RemoteGrpcDatabase.lookupByRID() has no result to fall back to when that resolution fails or lags.
       if (!builder.getPropertiesMap().containsKey(Property.CAT_PROPERTY) && !isExcluded(excluded, Property.CAT_PROPERTY))
-        builder.putProperties(Property.CAT_PROPERTY,
-            toGrpcValue(document instanceof Vertex ? "v" : document instanceof Edge ? "e" : "d", null, budget));
+        builder.putProperties(Property.CAT_PROPERTY, chargedCategoryOf(document, budget));
     }
 
     // If this is an Edge and @out/@in are not already in properties, add them
@@ -6818,7 +7230,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   private GrpcRecord convertToGrpcRecord(Record dbRecord, Database db) {
 
-    final GrpcEncodingBudget budget = newEncodingBudget();
+    // its one caller is LookupByRid, whose response holds the record itself
+    final GrpcEncodingBudget budget = newRecordEncodingBudget();
     GrpcRecord.Builder builder = GrpcRecord.newBuilder().setRid(dbRecord.getIdentity().toString());
 
     if (dbRecord instanceof Document doc) {
@@ -6875,8 +7288,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // HTTP (issue #6404). Sending it removes the client's need to resolve the type through the remote schema -
       // RemoteGrpcDatabase.lookupByRID() has no result to fall back to when that resolution fails or lags.
       if (!builder.getPropertiesMap().containsKey(Property.CAT_PROPERTY))
-        builder.putProperties(Property.CAT_PROPERTY,
-            toGrpcValue(dbRecord instanceof Vertex ? "v" : dbRecord instanceof Edge ? "e" : "d", null, budget));
+        builder.putProperties(Property.CAT_PROPERTY, chargedCategoryOf(doc, budget));
     }
 
     LogManager.instance().log(this, Level.FINE, "ENC-REC DONE rid=%s type=%s props=%s", builder.getRid(),
@@ -6950,13 +7362,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // The text a list_value of the same elements gives, not the array's identity hash
           case FLOAT_ARRAY_VALUE -> Arrays.toString(GrpcPackedArrays.toFloats(v.getFloatArrayValue()));
           case DOUBLE_ARRAY_VALUE -> Arrays.toString(GrpcPackedArrays.toDoubles(v.getDoubleArrayValue()));
+          // Not String.valueOf(byte[]), which is the identity hash ("[B@1b2c3d"): the engine refuses a byte[] for a STRING property
+          // as well, on the bulk, stream and parameter paths
+          case BYTES_VALUE -> throw cannotConvert(propName, t, v);
           default -> String.valueOf(fromGrpcValue(v));
         };
 
       case DECIMAL:
         return switch (v.getKindCase()) {
           case DECIMAL_VALUE -> GrpcTypeConverter.toBigDecimal(v.getDecimalValue());
-          case STRING_VALUE -> new BigDecimal(v.getStringValue());
+          case STRING_VALUE -> GrpcTypeConverter.parseBoundedDecimal(v.getStringValue());
           case DOUBLE_VALUE -> BigDecimal.valueOf(v.getDoubleValue());
           case INT32_VALUE -> BigDecimal.valueOf(v.getInt32Value());
           case INT64_VALUE -> BigDecimal.valueOf(v.getInt64Value());
@@ -7274,11 +7689,58 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       case LINK_VALUE:
         return "LINK(" + v.getLinkValue().getRid() + ")";
       case DECIMAL_VALUE:
-        return "DECIMAL(" + GrpcTypeConverter.toBigDecimal(v.getDecimalValue()) + ")";
+        // Unbounded: this also describes the values the server encodes, and a stored decimal may be beyond the request bounds
+        return "DECIMAL(" + GrpcTypeConverter.toUnboundedBigDecimal(v.getDecimalValue()) + ")";
       case KIND_NOT_SET:
       default:
         return "GrpcValue(KIND_NOT_SET)";
     }
+  }
+
+  private static GrpcValue ridValue(final RID rid) {
+    return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(rid.toString()).build()).setLogicalType("rid")
+        .build();
+  }
+
+  /** A link charged to {@code budget} as a value of the message. */
+  private static GrpcValue chargedRidValue(final RID rid, final GrpcEncodingBudget budget) {
+    budget.chargeValue();
+    return budget.placed(ridValue(rid));
+  }
+
+  /**
+   * The {@code @cat} of a record: its Java shape and, for a record that has none of its own (a detached document), its schema
+   * type. The rule of {@code JsonSerializer}, so the three encodings of a record agree on it. The values are shared: there are
+   * only three, and the MAP encoding asks for one per nested record.
+   */
+  private static GrpcValue categoryOf(final Document document) {
+    if (document instanceof Vertex)
+      return CATEGORY_VERTEX;
+    if (document instanceof Edge)
+      return CATEGORY_EDGE;
+    final DocumentType type = document.getType();
+    return type instanceof VertexType ? CATEGORY_VERTEX : type instanceof EdgeType ? CATEGORY_EDGE : CATEGORY_DOCUMENT;
+  }
+
+  /** Charges {@code budget} what {@link #toGrpcValue(Object, ProjectionConfig, GrpcEncodingBudget)} charges for a text. */
+  private static GrpcValue chargedCategoryOf(final Document document, final GrpcEncodingBudget budget) {
+    budget.chargeValue();
+    return budget.chargeScalar(categoryOf(document));
+  }
+
+  /**
+   * Puts one metadata entry of a record nested in a MAP projection, unless the soft limit of the projection has no room for it.
+   * An entry that goes out is charged to the budget of the message as a property is: its key, and its value.
+   */
+  private static void putProjectedMeta(final GrpcMap.Builder mb, final ProjectionConfig pc, final GrpcEncodingBudget budget,
+      final String key, final GrpcValue value) {
+    if (pc.wouldExceed(GrpcTypeConverter.bytesOf(key) + value.getSerializedSize())) {
+      pc.truncated = true;
+      return;
+    }
+    budget.charge(key.length() + GrpcEncodingBudget.VALUE_COST);
+    budget.chargeScalar(value);
+    mb.putEntries(key, budget.placed(value));
   }
 
   /**
@@ -7335,7 +7797,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           } catch (ArithmeticException ignore) {
           }
         }
-        return b.setDecimalValue(GrpcTypeConverter.toGrpcDecimal(bd)).build();
+        return budget.placed(b.setDecimalValue(GrpcTypeConverter.toGrpcDecimal(bd)).build());
       }
       final String text = p.getAsString();
       budget.charge(text.length());
@@ -7344,8 +7806,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     if (n.isJsonArray()) {
       GrpcList.Builder lb = GrpcList.newBuilder();
-      for (JsonElement e : n.getAsJsonArray()) {
-        lb.addValues(gsonToGrpc(e, budget));
+      budget.descend(GrpcEncodingBudget.LIST_LEVELS);
+      try {
+        for (JsonElement e : n.getAsJsonArray()) {
+          lb.addValues(gsonToGrpc(e, budget));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.LIST_LEVELS);
       }
       return b.setListValue(lb.build()).build();
     }
@@ -7353,9 +7820,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (n.isJsonObject()) {
       GrpcMap.Builder mb = GrpcMap.newBuilder();
       JsonObject obj = n.getAsJsonObject();
-      for (var entry : obj.entrySet()) {
-        budget.charge(entry.getKey().length());
-        mb.putEntries(entry.getKey(), gsonToGrpc(entry.getValue(), budget));
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+      try {
+        for (var entry : obj.entrySet()) {
+          budget.charge(entry.getKey().length());
+          mb.putEntries(entry.getKey(), gsonToGrpc(entry.getValue(), budget));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
       }
       return b.setMapValue(mb.build()).build();
     }
