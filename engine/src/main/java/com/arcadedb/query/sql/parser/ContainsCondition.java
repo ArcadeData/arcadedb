@@ -31,6 +31,7 @@ import com.arcadedb.utility.CollectionUtils;
 
 import java.lang.reflect.Array;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class ContainsCondition extends BooleanExpression {
 
@@ -43,6 +44,14 @@ public class ContainsCondition extends BooleanExpression {
    * (issue #11730).
    */
   public boolean           lookUpWholeOperand;
+
+  /** Hands every node its own key into {@link CommandContext#getCachedValue(String)}, as {@link InCondition} does. */
+  private static final AtomicLong MEMO_KEY_SEQUENCE = new AtomicLong();
+
+  /** Lazily assigned on the first row that can use the memo; see {@link #constantLeftHandSide}. */
+  private volatile String     memoKey;
+  /** The left-hand expression last found not to be a literal, so it is not walked again for every row. */
+  private volatile Expression notConstantLeft;
 
   public ContainsCondition() {
   }
@@ -205,6 +214,10 @@ public class ContainsCondition extends BooleanExpression {
 
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
+    final InListMembership constantLeft = constantLeftHandSide(context);
+    if (constantLeft != null)
+      return execute(constantLeft, right.execute(currentRecord, context));
+
     final Object leftValue = left.execute(currentRecord, context);
     if (right != null) {
       final Object rightValue = right.execute(currentRecord, context);
@@ -229,6 +242,10 @@ public class ContainsCondition extends BooleanExpression {
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
+    final InListMembership constantLeft = constantLeftHandSide(context);
+    if (constantLeft != null)
+      return execute(constantLeft, right.execute(currentRecord, context));
+
     final Object leftValue = left.execute(currentRecord, context);
     if (right != null) {
       final Object rightValue = right.execute(currentRecord, context);
@@ -251,6 +268,51 @@ public class ContainsCondition extends BooleanExpression {
       }
       return false;
     }
+  }
+
+  /**
+   * The membership probe of a left-hand side that cannot change while this command runs - a literal list, or a bound parameter -
+   * built once per execution and kept in the context, or {@code null} when the left side is evaluated per row. Without it a
+   * residual {@code :list CONTAINS field} rebuilt the list and scanned it for every row, rows x listSize, where {@code field IN
+   * :list} probes it (issue #14860). The memo lives in the context, never on the node: a cached plan runs again with other
+   * bindings.
+   */
+  private InListMembership constantLeftHandSide(final CommandContext context) {
+    String key = memoKey;
+    if (key != null) {
+      final InListMembership known = (InListMembership) context.getCachedValue(key);
+      if (known != null)
+        return known;
+    }
+
+    final Expression expression = left;
+    // CONTAINS (condition) walks the left side's items itself
+    if (right == null || expression == notConstantLeft)
+      return null;
+    if (!expression.isLiteral(true)) {
+      notConstantLeft = expression;
+      return null;
+    }
+
+    if (key == null) {
+      // A benign race, as in InCondition: two threads may hand this node two keys, and the loser's memo is rebuilt once
+      key = "$CONTAINS$" + MEMO_KEY_SEQUENCE.incrementAndGet();
+      memoKey = key;
+    }
+
+    // Never null, so a null left side is memoized too
+    final InListMembership membership = InListMembership.build(expression.execute((Result) null, context));
+    context.setCachedValue(key, membership);
+    return membership;
+  }
+
+  /**
+   * {@link #execute(Object, Object)} against the probe of a constant left side: a string or a number looked for in a list of strings
+   * or of numbers is answered from the probe's keys under the same {@code =} the scan applies, and anything else by the scan.
+   */
+  private boolean execute(final InListMembership constantLeft, final Object rightValue) {
+    final Boolean held = constantLeft.holds(rightValue);
+    return held != null ? held : execute(constantLeft.getRightValue(), rightValue);
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
