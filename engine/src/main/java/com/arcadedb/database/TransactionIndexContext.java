@@ -1404,6 +1404,7 @@ public class TransactionIndexContext {
    * transaction committed into the bucket index of ANOTHER bucket is only there in those pages: the transaction writes none of that
    * index, so no page-version check of the commit sees it, and the copy of the page the transaction pinned with an earlier read
    * (any lookup or scan of the index) does not hold it. The check ran on that copy and let the second record with the key in.
+   * The pages of the buckets are released too for an index that may hold old spellings, whose check reads the records.
    * The files are locked by the commit at this point, so what the check reads is stable until it ends.
    */
   private void unpinUniqueCheckFiles(final TransactionContext tx) {
@@ -1416,6 +1417,16 @@ public class TransactionIndexContext {
         if (files == null)
           files = new HashSet<>();
         files.addAll(checked.getFileIds());
+      }
+      // The check of an index that may hold entries an older build wrote under the old text of a number loads the record of each holder
+      // (LSMTreeIndex#holdsKey): from the pages of the bucket too, which the transaction pinned with an earlier read, where a record
+      // another transaction committed meanwhile is not. What the transaction wrote itself is not pinned, and stays
+      final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
+      if (withLegacyKeys != null) {
+        if (files == null)
+          files = new HashSet<>();
+        for (final LSMTreeIndex bucketIndex : withLegacyKeys)
+          files.add(bucketIndex.getAssociatedBucketId());
       }
     }
     if (files != null)

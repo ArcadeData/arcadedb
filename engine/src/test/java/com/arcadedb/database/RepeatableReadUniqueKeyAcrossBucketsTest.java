@@ -20,6 +20,7 @@ package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.index.lsm.LegacyKeyIndexes;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -136,5 +137,50 @@ class RepeatableReadUniqueKeyAcrossBucketsTest extends TestHelper {
     database.commit();
 
     assertKeyHeldOnce();
+  }
+
+  /**
+   * An index an older build wrote reads the record of every entry of a STRING that spells a number ("5.0"), to tell the holders of the
+   * text from those of the number: the check of the commit loads those records, which a REPEATABLE_READ transaction reads from the
+   * pages it pinned, where a record another transaction committed meanwhile is not.
+   */
+  @Test
+  void aKeyOfAnOldIndexCommittedIntoAnotherBucketIsADuplicateWhenItsRecordPageIsPinned() throws Exception {
+    database.command("sql", "CREATE VERTEX TYPE K BUCKETS 2");
+    database.command("opencypher", "CREATE CONSTRAINT FOR (n:K) REQUIRE n.v IS UNIQUE");
+    final List<String> buckets = database.getSchema().getType("K").getBuckets(false).stream().map(b -> b.getName()).toList();
+    final RID[] seed = new RID[2];
+    database.transaction(() -> {
+      for (int i = 0; i < 2; i++)
+        seed[i] = database.newVertex("K").set("v", "seed" + i).save(buckets.get(i)).getIdentity();
+    });
+    database.close();
+    LegacyKeyIndexes.forgetCanonicalKeys(getDatabasePath());
+    database = factory.open();
+
+    database.begin(Database.TRANSACTION_ISOLATION_LEVEL.REPEATABLE_READ);
+    try {
+      // pins the page of the other bucket, where the other transaction will write
+      assertThat(database.lookupByRID(seed[1], true)).isNotNull();
+      database.newVertex("K").set("v", "5.0").save(buckets.get(0));
+
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread other = new Thread(() -> {
+        try {
+          database.transaction(() -> database.newVertex("K").set("v", "5.0").save(buckets.get(1)));
+        } catch (final Throwable e) {
+          failure.set(e);
+        }
+      });
+      other.start();
+      other.join();
+      assertThat(failure.get()).isNull();
+
+      assertThatThrownBy(() -> database.commit()).isInstanceOf(DuplicatedKeyException.class);
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(count("SELECT count(@rid) AS c FROM K WHERE v = '5.0'")).isEqualTo(1L);
   }
 }
