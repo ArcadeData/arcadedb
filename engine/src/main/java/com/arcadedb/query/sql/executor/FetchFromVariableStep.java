@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -34,15 +35,20 @@ import java.util.NoSuchElementException;
  * Resolves a variable reference with modifiers at execution time and fetches the corresponding records.
  * This is needed when the FROM clause references a script variable (e.g., UPDATE $x.@rid[0] SET ...)
  * because variables are not available at plan creation time.
+ * <p>
+ * A variable that holds a String resolves as the planner resolves it when the variable is already set (issue #14966): a
+ * {@code '#bucket:position'} String is that record, any other String is the name of a type whose records (polymorphic)
+ * are fetched as {@code FROM <type>} fetches them, with the same schema and permission checks.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class FetchFromVariableStep extends AbstractExecutionStep {
   private final String   variableName;
   private final Modifier modifier;
-  private       Iterator<RID> iterator;
-  private       Result        nextResult = null;
-  private       boolean       resolved   = false;
+  private       Iterator<RID>              iterator;
+  private       FetchFromTypeExecutionStep typeStep;
+  private       Result                     nextResult = null;
+  private       boolean                    resolved   = false;
 
   public FetchFromVariableStep(final String variableName, final Modifier modifier, final CommandContext context) {
     super(context);
@@ -60,13 +66,17 @@ public class FetchFromVariableStep extends AbstractExecutionStep {
     if (value != null && modifier != null)
       value = modifier.execute((Result) null, value, context);
 
-    if (value != null)
-      extractRids(value, rids);
+    // as in SelectExecutionPlanner.handleFetchFromTarget, a String counts only for a variable without modifiers
+    final boolean acceptStrings = modifier == null;
+    if (acceptStrings && value instanceof String typeName && !typeName.startsWith("#"))
+      typeStep = new FetchFromTypeExecutionStep(typeName, null, context, null);
+    else if (value != null)
+      extractRids(value, rids, acceptStrings, context.getDatabase());
 
     iterator = rids.iterator();
   }
 
-  private void extractRids(final Object value, final List<RID> rids) {
+  private void extractRids(final Object value, final List<RID> rids, final boolean acceptStrings, final Database database) {
     if (value instanceof RID rid)
       rids.add(rid);
     else if (value instanceof Identifiable identifiable)
@@ -78,14 +88,18 @@ public class FetchFromVariableStep extends AbstractExecutionStep {
         result.getIdentity().ifPresent(rids::add);
     } else if (value instanceof Collection<?> collection) {
       for (final Object item : collection)
-        extractRids(item, rids);
-    }
+        extractRids(item, rids, acceptStrings, database);
+    } else if (acceptStrings && value instanceof String ridString && ridString.startsWith("#"))
+      rids.add(database.newRID(ridString));
   }
 
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
     pullPrevious(context, nRecords);
     resolve(context);
+
+    if (typeStep != null)
+      return typeStep.syncPull(context, nRecords);
 
     return new ResultSet() {
       int internalNext = 0;
