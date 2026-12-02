@@ -38,6 +38,7 @@ import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.WALVersionGapException;
 import com.arcadedb.index.columnar.ColumnarIndexManager;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.network.binary.ReplicatedEntryTooLargeException;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
 import com.arcadedb.server.ha.raft.ratis.RatisSnapshotDigestWarningFilter;
@@ -56,6 +57,7 @@ import org.apache.ratis.protocol.RaftGroupMemberId;
 import org.apache.ratis.protocol.RaftPeerId;
 import org.apache.ratis.protocol.exceptions.StateMachineException;
 import org.apache.ratis.server.RaftServer;
+import org.apache.ratis.server.RaftServerConfigKeys;
 import org.apache.ratis.server.protocol.TermIndex;
 import org.apache.ratis.server.raftlog.RaftLog;
 import org.apache.ratis.server.storage.FileInfo;
@@ -248,6 +250,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
   // Raft term seen at the last notifyLeaderChanged. Lets us tell a genuine re-election (term
   // advanced) from a same-term re-notification, so we only warn about real leader churn (#4809 follow-up).
   private volatile long                      lastNotifiedLeaderTerm = -1;
+  // Largest payload this node's Raft log accepts for one entry, resolved on first use (see replicatedPayloadLimit()); -1 = not yet.
+  private volatile long                      replicatedPayloadLimit = -1L;
 
   volatile ArcadeDBServer server;
   volatile RaftHAServer   raftHAServer;
@@ -381,7 +385,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * Not final so a test can substitute a recording seeder; production never replaces it.
    */
   private volatile MembershipSecuritySeeder membershipSecuritySeeder = new MembershipSecuritySeeder(
-      this::isLocalNodeRaftLeader, this::securitySeedRetryBudgetMs, this::seedSecurityStateClusterWide);
+      this::isLocalNodeRaftLeader, this::securitySeedRetryBudgetMs, this::seedSecurityStateClusterWide,
+      this::peersWithholdingSecurityEntries);
 
   /**
    * Records whether this node was added to the Raft configuration while running, which is what arms the
@@ -767,9 +772,6 @@ public class ArcadeStateMachine extends BaseStateMachine {
   // longer than this means something is not releasing, and failing the apply loudly is better than installing
   // a sealed store that a copy in flight can pair with the wrong page image.
   static final long              SEALED_INSTALL_LOCK_TIMEOUT_MS    = 120_000L;
-  /** The keys of the range a continuous aggregate records as invalidated, in the schema JSON (see ContinuousAggregateImpl.toJSON). */
-  static final String            INVALIDATED_FROM_KEY              = "invalidatedFromTs";
-  static final String            INVALIDATED_TO_KEY                = "invalidatedToTs";
 
   // The transactions this node originated that are in flight between replication and the publication of their
   // pages, and the page versions the Raft log has assigned but this node has not applied yet (issue #6965).
@@ -1199,10 +1201,20 @@ public class ArcadeStateMachine extends BaseStateMachine {
         .setStateMachine(this)
         .setClientRequest(request);
 
+    // An entry whose payload, once Ratis wraps it, is above this leader's own appender byte limit is refused here through the
+    // context, before it is appended. The originator already measures against its own configuration, so this covers a peer
+    // configured with a larger limit.
+    final ByteString content = request.getMessage() != null ? request.getMessage().getContent() : null;
+    final long payloadLimit = replicatedPayloadLimit();
+    if (content != null && content.size() > payloadLimit)
+      return context.build().setException(new ReplicatedEntryTooLargeException(String.format(
+          "Replicated entry size %d bytes exceeds the maximum replicated Raft entry size of %d bytes accepted by this node "
+              + "(arcadedb.ha.appendBufferSize). Reduce the batch size or the size of the records, or raise "
+              + "arcadedb.ha.appendBufferSize on every node of the cluster", content.size(), payloadLimit)));
+
     // A schema entry allocates file ids from its proposer's local file manager, so it may only enter the log from the
     // session that allocated them, on this leader, in the term that session was bound to (issue #9547). Checked only when
     // the origin of the request can be told at all: with no client of our own there is nothing to compare against.
-    final ByteString content = request.getMessage() != null ? request.getMessage().getContent() : null;
     if (localClientId != null && content != null && !content.isEmpty()
         && RaftLogEntryType.fromId(content.byteAt(0)) == RaftLogEntryType.SCHEMA_ENTRY) {
       final NeedRetryException refusal;
@@ -1410,6 +1422,38 @@ public class ArcadeStateMachine extends BaseStateMachine {
 
   int schemaChangesAppliedBetween(final String databaseName, final long fromExclusive, final long toInclusive) {
     return schemaHistory.schemaChangesAppliedBetween(databaseName, fromExclusive, toInclusive);
+  }
+
+  /**
+   * The largest payload this node's Raft log accepts for one entry: its appender byte limit less the framing Ratis wraps
+   * around the payload, or {@link Long#MAX_VALUE} while the limit cannot be read (no Raft server attached yet). Resolved once
+   * per state machine, which lives exactly as long as the Raft server whose properties it reads, so the hot path pays a
+   * volatile read.
+   */
+  private long replicatedPayloadLimit() {
+    long limit = replicatedPayloadLimit;
+    if (limit < 0L) {
+      final long appenderLimit = appenderByteLimit();
+      if (appenderLimit <= 0L)
+        return Long.MAX_VALUE;
+      limit = GlobalConfiguration.replicatedPayloadLimit(appenderLimit);
+      replicatedPayloadLimit = limit;
+    }
+    return limit;
+  }
+
+  /** The appender byte limit the Raft server of this node was built with, or {@code -1} when it cannot be read. */
+  // @VisibleForTesting
+  long appenderByteLimit() {
+    try {
+      final CompletableFuture<RaftServer> raftServer = getServer();
+      if (raftServer == null || !raftServer.isDone())
+        return -1L;
+      return RaftServerConfigKeys.Log.Appender.bufferByteLimit(raftServer.join().getProperties()).getSize();
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.FINE, "Could not read the appender byte limit of the Raft server: %s", e.getMessage());
+      return -1L;
+    }
   }
 
   /** The id of the Raft client this node submits its own entries through, or {@code null} when it has none yet. */
@@ -1635,6 +1679,14 @@ public class ArcadeStateMachine extends BaseStateMachine {
             index, decoded.databaseName(), installGate.installedIndex());
         return CompletableFuture.completedFuture(Message.valueOf("OK"));
       }
+      // An entry of an incarnation of this database that a drop removed and a later create replaced (issue #11919): the
+      // replay of a log from a snapshot marker older than that drop. Its effect is superseded by the drop, and applied it
+      // would reach the copy the later create made - the old create is skipped because the name exists, its schema
+      // entries reload the old schema over the new files, and its drop renames the new copy away. Skipped like an entry
+      // the copy already carries (issue #8579): nothing is applied, the applied position still advances. Decided under the
+      // install gate: an install that acquires a copy records its boundary before it releases the gate, so an entry that
+      // waited for that install reads the boundary the install recorded, not the one before it
+      final boolean ofEarlierIncarnation = !namesNoDatabase && appliedIndexes.isOfEarlierIncarnation(decoded.databaseName(), index);
       // Already in the copy an install just put in place (issue #8579): the leader that served it had applied this
       // entry before capturing the copy, so applying it again would at best redo what the copy carries, and at worst
       // roll a newer copy back to an older state until the replay catches up (a schema document is written whole).
@@ -1655,7 +1707,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
             schemaHistory.recordSchemaChangeApplied(decoded.databaseName(), index);
         }
         case INSTALL_DATABASE_ENTRY -> bootstrapInstalls.applyInstallDatabaseEntry(decoded, index);
-        case DROP_DATABASE_ENTRY -> applyDropDatabaseEntry(decoded);
+        case DROP_DATABASE_ENTRY -> dropEntries.applyDropDatabaseEntry(decoded, index);
         case SECURITY_USERS_ENTRY -> securitySuperseded[0] = !securityEntries.applySecurityUsersEntry(decoded, index);
         case SECURITY_GROUPS_ENTRY -> securitySuperseded[0] = !securityEntries.applySecurityGroupsEntry(decoded, index);
         case SECURITY_API_TOKENS_ENTRY -> securitySuperseded[0] = !securityEntries.applySecurityApiTokensEntry(decoded, index);
@@ -1665,7 +1717,9 @@ public class ArcadeStateMachine extends BaseStateMachine {
       };
       boolean staleNoDatabaseEntry = false;
       try {
-        if (carriedByServedCopy)
+        if (ofEarlierIncarnation)
+          logEntryOfEarlierIncarnation(decoded, index);
+        else if (carriedByServedCopy)
           LogManager.instance().log(this, Level.FINE,
               "Not re-applying entry %d to database '%s': the copy installed from the leader, served at applied index %d, "
                   + "already carries it (issue #8579)", index, decoded.databaseName(), installGate.servedCopyIndex());
@@ -1693,7 +1747,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
         return CompletableFuture.completedFuture(Message.valueOf("OK"));
 
       // After the apply, so the proposer persists its swap over a state the entry is already applied to (issue #11240)
-      if (decoded.type() == RaftLogEntryType.SCHEMA_ENTRY && !pendingPublications.isEmpty())
+      if (!ofEarlierIncarnation && decoded.type() == RaftLogEntryType.SCHEMA_ENTRY && !pendingPublications.isEmpty())
         confirmPublication(decoded, termIndex.getTerm(), index);
 
       final long previousApplied;
@@ -1712,12 +1766,19 @@ public class ArcadeStateMachine extends BaseStateMachine {
         // position advances and its per-database entry is evicted in a single atomic write (avoids
         // growing the map for the node lifetime with names of dropped databases).
         final boolean drop = decoded.type() == RaftLogEntryType.DROP_DATABASE_ENTRY;
-        if (belowInstall)
+        if (ofEarlierIncarnation) {
+          // Issue #11919: the database's own position, and its create index, stay those of the copy the later create made
+          if (!belowInstall)
+            appliedIndexes.writePersistedAppliedIndex(index, null);
+        } else if (belowInstall)
           appliedIndexes.writePersistedDatabaseAppliedIndex(index, decoded.databaseName(), drop);
         else if (drop)
           appliedIndexes.writePersistedAppliedIndexDroppingDatabase(index, decoded.databaseName());
         else
           appliedIndexes.writePersistedAppliedIndex(index, decoded.databaseName());
+        // What a replay tells the entries of an earlier incarnation apart by (issue #11919)
+        if (!ofEarlierIncarnation && createdDatabase(decoded))
+          appliedIndexes.recordDatabaseCreated(index, decoded.databaseName());
       }
 
       // A security document pinned by a failed write is written again from time to time, on this thread, so a volume
@@ -1727,6 +1788,11 @@ public class ArcadeStateMachine extends BaseStateMachine {
         securityDurabilityFloor.retryIfDue(srv.getSecurity());
       // The same for a database configuration whose configuration.json could not be written (issue #10124)
       configurationEntries.retryHeldConfigurationsIfDue();
+      // And for a dropped database whose files could not be removed (issue #12611)
+      dropEntries.retryUndeletedDropsIfDue();
+      // And the creation boundaries, whose last write failed (issue #11919)
+      if (appliedIndexes.isCreatedIndexFilePending())
+        appliedIndexes.retryCreatedIndexFile();
 
       // Wake up any threads waiting for this index (READ_YOUR_WRITES, waitForLocalApply)
       final RaftHAServer raftHA = this.raftHAServer;
@@ -2586,6 +2652,15 @@ public class ArcadeStateMachine extends BaseStateMachine {
           e.getMessage());
       return false;
     }
+  }
+
+  /**
+   * The peers the capability gate of the group and API-token entries is refusing for (issue #7511), as the seeder
+   * reads them to name the peer a failed seed waited for and to run that seed again (issue #13447).
+   */
+  private List<String> peersWithholdingSecurityEntries() {
+    final RaftHAServer raftHA = this.raftHAServer;
+    return raftHA == null ? List.of() : SecurityEntryCapabilityGate.peersWithholdingSecurityEntries(this.server, raftHA);
   }
 
   /** The time budget {@code arcadedb.ha.securitySeedRetryTimeout} gives the membership seed. */
@@ -4088,10 +4163,44 @@ public class ArcadeStateMachine extends BaseStateMachine {
     configurationEntries.setConfigurationRetryClock(clock);
   }
 
+  /** Whether {@code decoded} is a create (not a restore) whose database exists here once it is applied (issue #11919). */
+  private boolean createdDatabase(final RaftLogEntryCodec.DecodedEntry decoded) {
+    final ArcadeDBServer srv = server;
+    return decoded.type() == RaftLogEntryType.INSTALL_DATABASE_ENTRY && !decoded.forceSnapshot() && srv != null
+        && srv.existsDatabase(decoded.databaseName());
+  }
+
+  /**
+   * Says why an entry of a dropped incarnation is not applied (issue #11919): the drop, whose replay used to rename the
+   * current copy away, at INFO, the rest of what that incarnation wrote at FINE.
+   */
+  private void logEntryOfEarlierIncarnation(final RaftLogEntryCodec.DecodedEntry decoded, final long index) {
+    LogManager.instance().log(this, decoded.type() == RaftLogEntryType.DROP_DATABASE_ENTRY ? Level.INFO : Level.FINE,
+        "Not applying the %s entry at index %d to database '%s': it is below the index %d the copy this node holds starts "
+            + "at, created there or acquired from the leader (issue #11919)", decoded.type(), index, decoded.databaseName(),
+        appliedIndexes.createdIndex(decoded.databaseName()));
+  }
+
   // DropDatabaseApplier holds the implementation of these; they stay here for the callers outside this class.
 
+  /**
+   * For the tests that drive the drop outside the log: with no index of its own, a failed drop has no entry to hold. The
+   * hold it registers at {@link RaftLog#INVALID_LOG_INDEX} is below every install boundary, so {@link #lowestHeldEntry()}
+   * drops it and no checkpoint is lowered by it.
+   */
+  // @VisibleForTesting
   void applyDropDatabaseEntry(final RaftLogEntryCodec.DecodedEntry decoded) {
-    dropEntries.applyDropDatabaseEntry(decoded);
+    dropEntries.applyDropDatabaseEntry(decoded, RaftLog.INVALID_LOG_INDEX);
+  }
+
+  // @VisibleForTesting
+  void applyDropDatabaseEntry(final RaftLogEntryCodec.DecodedEntry decoded, final long index) {
+    dropEntries.applyDropDatabaseEntry(decoded, index);
+  }
+
+  // @VisibleForTesting
+  void setUndeletedDropRetryClock(final LongSupplier clock) {
+    dropEntries.setUndeletedDropRetryClock(clock);
   }
 
   void setLocalDropVerbs(final LocalDropVerbs localDropVerbs) {

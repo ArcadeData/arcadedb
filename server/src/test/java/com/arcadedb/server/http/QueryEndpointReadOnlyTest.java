@@ -263,7 +263,7 @@ class QueryEndpointReadOnlyTest extends BaseGraphServerTest {
       final HttpURLConnection post = open(serverIndex, "POST", "/api/v1/query/graph");
       final JSONObject payload = new JSONObject();
       payload.put("language", "sql");
-      payload.put("command", "SELECT fw8775.add() AS r");
+      payload.put("command", "SELECT `fw8775.add`() AS r");
       formatPayload(post, payload);
       final int status = post.getResponseCode();
       post.disconnect();

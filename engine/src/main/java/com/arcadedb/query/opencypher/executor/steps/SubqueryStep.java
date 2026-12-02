@@ -20,11 +20,15 @@ package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DeferredExistenceChecks;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
@@ -41,16 +45,20 @@ import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.RidHashSet;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -82,6 +90,7 @@ import java.util.function.UnaryOperator;
  */
 public class SubqueryStep extends AbstractExecutionStep {
   private static final String STAR_SCOPE = "*";
+  private static final BigDecimal MAX_BATCH_SIZE = BigDecimal.valueOf(Integer.MAX_VALUE);
 
   private final SubqueryClause subqueryClause;
   private final DatabaseInternal database;
@@ -90,17 +99,32 @@ public class SubqueryStep extends AbstractExecutionStep {
   private final Set<String> importedVariables;
   private final boolean importAllVariables;
   private final boolean innerMayWrite;
+  // The predicates in force at the CALL (issue #12593)
+  private final SelectionPredicates enclosing;
   // SET BY THE PLANNER FOR A STATEMENT THAT CANNOT WRITE: THE BODY'S ROWS ARE THEN HANDED ON AS THEY ARE READ
   private boolean streamBody;
   // THE BODY RESULT SET BEING STREAMED, CLOSED WHEN IT ENDS OR WHEN THE CONSUMER STOPS EARLY
   private ResultSet streamedBody;
+  // THE BODY'S PLAN, BUILT ON THE FIRST OUTER ROW AND RUN FOR EVERY LATER ONE (ISSUE #12136)
+  private CypherExecutionPlan innerPlan;
   // THE COLUMNS THE BODY RETURNS, BOUND TO NULL ON A ROW THE BODY ANSWERED NOTHING FOR: COMPUTED ON FIRST USE
   private String[] returnedColumns;
+  // THE ROWS HELD IN HEAP WHILE THE BODY RUNS, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES: THE OUTER ROWS OF
+  // AN IN TRANSACTIONS BATCH AND THE ROWS THE BODY ANSWERED FOR THEM, OR THE ROWS A BODY ANSWERED FOR ONE OUTER ROW. ON THE STEP:
+  // THE CLOSE() OF A QUERY REACHES THE STEPS, NOT THEIR RESULT SETS
+  private OperationHeapLimit collectedHeapLimit;
+  // THE ROWS OF AN IN TRANSACTIONS BATCH, MERGED AND WAITING TO BE SERVED
+  private OperationHeapLimit servedHeapLimit;
 
+  /**
+   * @param enclosing the predicates in force at the CALL, which selected the records a write of the body may target: the body checks
+   *                  its writes against those of them it can see, as the same write outside a CALL does (issue #12593)
+   */
   public SubqueryStep(final SubqueryClause subqueryClause, final CommandContext context,
                        final DatabaseInternal database, final Map<String, Object> parameters,
-                       final ExpressionEvaluator expressionEvaluator) {
+                       final ExpressionEvaluator expressionEvaluator, final SelectionPredicates enclosing) {
     super(context);
+    this.enclosing = enclosing;
     this.subqueryClause = subqueryClause;
     this.database = database;
     this.parameters = parameters;
@@ -196,10 +220,23 @@ public class SubqueryStep extends AbstractExecutionStep {
 
   @Override
   public ResultSet syncPull(final CommandContext context, final int nRecords) throws TimeoutException {
-    if (subqueryClause.isInTransactions())
+    // What an earlier pull of this step still holds goes back before this one counts its own rows
+    releaseHeap();
+    collectedHeapLimit = OperationHeapLimit.of(context, "CALL subquery rows");
+
+    if (subqueryClause.isInTransactions()) {
+      servedHeapLimit = OperationHeapLimit.of(context, "CALL subquery batch");
       return syncPullInTransactions(context, nRecords);
+    }
 
     return syncPullNormal(context, nRecords);
+  }
+
+  private void releaseHeap() {
+    if (collectedHeapLimit != null)
+      collectedHeapLimit.release();
+    if (servedHeapLimit != null)
+      servedHeapLimit.release();
   }
 
   private ResultSet syncPullNormal(final CommandContext context, final int nRecords) {
@@ -219,7 +256,12 @@ public class SubqueryStep extends AbstractExecutionStep {
           return true;
         if (finished)
           return false;
-        fetchMore(nRecords);
+        try {
+          fetchMore(nRecords);
+        } catch (final RuntimeException | Error e) {
+          releaseHeap();
+          throw e;
+        }
         return bufferIndex < buffer.size();
       }
 
@@ -279,6 +321,8 @@ public class SubqueryStep extends AbstractExecutionStep {
           }
           closeStreamedBody();
           currentInnerResults = null;
+          // The rows the body answered for the last outer row are all merged: their heap goes back before the next body runs
+          collectedHeapLimit.release();
 
           // Need a new outer row
           if (!prevResults.hasNext()) {
@@ -296,11 +340,12 @@ public class SubqueryStep extends AbstractExecutionStep {
               // The body reads as many rows at a time as this step was asked for, so a LIMIT after it bounds the body too
               final ResultSet body = executeBody(currentOuterRow, context,
                   Math.max(1, Math.min(nRecords, CypherExecutionPlan.SEEDED_BATCH_SIZE)));
+              // Registered before the first pull, so close() also reaches a body that fails on it
+              streamedBody = body;
               if (body.hasNext()) {
-                streamedBody = body;
                 currentInnerResults = body;
               } else {
-                body.close();
+                closeStreamedBody();
                 if (subqueryClause.isOptional())
                   buffer.add(withReturnedColumnsNull(currentOuterRow));
               }
@@ -308,7 +353,7 @@ public class SubqueryStep extends AbstractExecutionStep {
             }
 
             // Execute the inner query seeded with the outer row
-            final List<Result> innerResults = executeInnerQuery(currentOuterRow, context);
+            final List<Result> innerResults = executeInnerQuery(currentOuterRow, context, 0L);
             refreshOuterBindings(currentOuterRow, context);
 
             if (innerResults.isEmpty()) {
@@ -365,9 +410,20 @@ public class SubqueryStep extends AbstractExecutionStep {
         // A batch whose rows all produced no inner row leaves the buffer empty while input remains: run the next batch
         // instead of reporting the end, or every later batch is silently skipped (issue #10886)
         while (bufferIndex >= buffer.size()) {
-          if (finished)
+          if (finished) {
+            // Every row was served: the batch's heap goes back even if the consumer keeps the result set open, so the rows are
+            // dropped with it
+            buffer.clear();
+            bufferIndex = 0;
+            servedHeapLimit.release();
             return false;
-          fetchMore();
+          }
+          try {
+            fetchMore();
+          } catch (final RuntimeException | Error e) {
+            releaseHeap();
+            throw e;
+          }
         }
         return true;
       }
@@ -379,9 +435,31 @@ public class SubqueryStep extends AbstractExecutionStep {
         return liveRow(buffer.get(bufferIndex++), context);
       }
 
+      /**
+       * Keeps a row of a batch that did not commit to serve, counted against the element cap and the heap budget until the batch is
+       * served. The rows of a batch that committed are reserved before its commit instead, see {@link #reserveServed}.
+       */
+      private void serve(final Result row) {
+        buffer.add(row);
+        servedHeapLimit.add(buffer.size(), row);
+      }
+
+      /**
+       * Reserves the heap of the rows a batch is about to serve, before its transaction commits: a refusal is then a failure of the
+       * batch, undone with the rest of the statement, and not one raised after the writes of the batch are durable. The merged rows
+       * hold what the batch collected, so that is what is reserved for them.
+       */
+      private void reserveServed(final long rows, final long bytes) {
+        servedHeapLimit.check(rows);
+        servedHeapLimit.charge(bytes);
+        servedHeapLimit.settle();
+      }
+
       private void fetchMore() {
         buffer.clear();
         bufferIndex = 0;
+        // The rows of the batch just served and of the one before it go back to the budget before the next batch counts its own
+        releaseHeap();
 
         if (prevResults == null) {
           if (hasPrevious)
@@ -411,9 +489,14 @@ public class SubqueryStep extends AbstractExecutionStep {
         }
 
         // Collect a batch of outer rows
+        // The batch is held in heap until it has committed, and the batch size comes from the query: each row is counted as it is
+        // collected, so a size larger than the limits allow fails the query instead of filling the heap
         final List<Result> batch = new ArrayList<>();
-        while (batch.size() < batchSize && prevResults.hasNext())
-          batch.add(prevResults.next());
+        while (batch.size() < batchSize && prevResults.hasNext()) {
+          final Result outerRow = prevResults.next();
+          batch.add(outerRow);
+          collectedHeapLimit.add(batch.size(), outerRow);
+        }
 
         if (batch.isEmpty()) {
           finished = true;
@@ -423,23 +506,26 @@ public class SubqueryStep extends AbstractExecutionStep {
         if (broken) {
           // After ON ERROR BREAK the rows are passed on with what the subquery returns bound to null, and no transaction started
           for (final Result outerRow : batch)
-            buffer.add(rowOfUncommittedBatch(outerRow, statusVariable, status(false, false, null, null)));
+            serve(rowOfUncommittedBatch(outerRow, statusVariable, status(false, false, null, null)));
           if (!prevResults.hasNext())
             finished = true;
           return;
         }
 
         // Execute the batch in its own transaction
+        long innerRows = 0L;
+        long servedRows = 0L;
         final List<List<Result>> innerResultsPerRow = new ArrayList<>(batch.size());
         final String transactionId = String.valueOf(++batchNumber);
         committedWrites = commitStatementWrites(committedWrites);
         final boolean callerTransaction = database.isTransactionActive();
         final int nesting = database.getNestedTransactions();
         // A label the batch writes replaces the node by a new record, noted for the outer rows to follow: a batch that does not
-        // commit takes its notes back with it. Only a body that can write has any, and the map is not created for one that cannot
+        // commit takes its notes back with it. Only a body that can write has any, and the map is not created for one that cannot.
+        // Taken after begin(), right before the try whose finally releases it, so a begin() that throws leaves no snapshot live
+        database.begin();
         final LabelReplacements.Snapshot labelReplacements =
             innerMayWrite && onError != SubqueryClause.OnError.FAIL ? LabelReplacements.of(context).copy() : null;
-        database.begin();
         try {
           for (final Result outerRow : batch) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -448,12 +534,17 @@ public class SubqueryStep extends AbstractExecutionStep {
                 rowCount++;
 
               reloadCommittedRecords(outerRow, committedWrites);
-              innerResultsPerRow.add(executeInnerQuery(outerRow, context));
+              // The outer rows of the batch are held while their bodies answer, so they count with the rows already answered
+              final List<Result> innerResults = executeInnerQuery(outerRow, context, batch.size() + innerRows);
+              innerRows += innerResults.size();
+              servedRows += innerResults.isEmpty() ? (subqueryClause.isOptional() ? 1 : 0) : innerResults.size();
+              innerResultsPerRow.add(innerResults);
             } finally {
               if (context.isProfiling())
                 cost += System.nanoTime() - begin;
             }
           }
+          reserveServed(servedRows, collectedHeapLimit.getChargedBytes());
           if (innerMayWrite) {
             // What this batch wrote is a version ahead, once it commits, of the copies the outer rows not run yet hold
             final TransactionContext tx = database.getTransactionIfExists();
@@ -463,33 +554,48 @@ public class SubqueryStep extends AbstractExecutionStep {
               tx.collectWrittenRecordIds(committedWrites);
             }
           }
+          // A record the batch left without a MANDATORY property must not be committed with it: checked here, where a violation is a
+          // failure of this batch that ON ERROR governs, and not only at the end of the statement, when the batch has long committed
+          // and the record can no longer be taken back (issue #13221)
+          DeferredExistenceChecks.checkBeforeCommit(database);
           commitBatch();
-        } catch (final TimeoutException e) {
-          // The statement's deadline ends it whatever ON ERROR says
+        } catch (final TimeoutException | HeapLimitExceededException | QueryHeapBudgetExceededException e) {
+          // The statement's deadline and the limits of the heap it may hold end it whatever ON ERROR says: it is not a failure of
+          // the batch's own work
           database.rollbackAllNested();
+          DeferredExistenceChecks.rolledBack(database);
           throw e;
         } catch (final Exception e) {
           if (onError == SubqueryClause.OnError.FAIL) {
             database.rollbackAllNested();
+            DeferredExistenceChecks.rolledBack(database);
             throw e;
           }
           // ON ERROR CONTINUE or BREAK (issue #11595): only the batch's own transaction is undone, never the caller's. A failed
           // commit has already ended it
           if (database.getNestedTransactions() > nesting || !callerTransaction && database.isTransactionActive())
             database.rollback();
+          // What the batch left provisional went with it
+          DeferredExistenceChecks.rolledBack(database);
           if (labelReplacements != null)
             LabelReplacements.of(context).restore(labelReplacements);
           if (onError == SubqueryClause.OnError.BREAK)
             broken = true;
           final Map<String, Object> status = status(true, false, transactionId,
               e.getMessage() != null ? e.getMessage() : e.getClass().getName());
+          // The rows reserved for the batch's answers are not produced: the rows of the failed batch are counted instead
+          servedHeapLimit.release();
           for (final Result outerRow : batch) {
             refreshOuterBindings(outerRow, context);
-            buffer.add(rowOfUncommittedBatch(outerRow, statusVariable, status));
+            serve(rowOfUncommittedBatch(outerRow, statusVariable, status));
           }
           if (!prevResults.hasNext())
             finished = true;
           return;
+        } finally {
+          // The batch either committed or was taken back: its notes can no longer be restored
+          if (labelReplacements != null)
+            LabelReplacements.of(context).release(labelReplacements);
         }
         final Map<String, Object> committedStatus = statusVariable != null ? status(true, true, transactionId, null) : null;
 
@@ -518,6 +624,9 @@ public class SubqueryStep extends AbstractExecutionStep {
             }
           }
         }
+        // The outer rows and what the bodies answered for them are not read again: only the merged rows are held from here, and
+        // their heap was reserved before the commit
+        collectedHeapLimit.release();
 
         // If no more input, mark finished
         if (!prevResults.hasNext())
@@ -549,8 +658,8 @@ public class SubqueryStep extends AbstractExecutionStep {
    * the HTTP, gRPC and MCP auto-commit wrappers, {@code Database.transaction()} and the asynchronous executor do not replay a request
    * whose writes before the CALL are durable, the conflict reaches the caller instead (issue #13223).
    * <p>
-   * Known gap, tracked on its own: a record the prefix left provisional under a deferred existence check is committed here, so
-   * the check at the end of the statement cannot remove it although its message says so (#13221).
+   * The existence constraints deferred for the records written before the CALL are enforced before this commit, as at any commit
+   * point of the statement (issue #13221): an incomplete record fails the statement and is not committed.
    *
    * @return the set of the records the outer rows produced before must re-read, with what this commit wrote added to it
    */
@@ -564,6 +673,10 @@ public class SubqueryStep extends AbstractExecutionStep {
     // The copies the outer rows produced so far hold are a version behind once this commits
     final RidHashSet written = committedWrites != null ? committedWrites : new RidHashSet();
     tx.collectWrittenRecordIds(written);
+
+    // A record written before the CALL and still incomplete fails the statement here, before it is committed: the check at the
+    // end of the statement could not take it back any more (issue #13221)
+    DeferredExistenceChecks.checkBeforeCommit(database);
 
     final Database.TRANSACTION_ISOLATION_LEVEL isolationLevel = tx.getIsolationLevel();
     database.commit();
@@ -661,11 +774,39 @@ public class SubqueryStep extends AbstractExecutionStep {
     if (batchSizeExpr == null)
       return subqueryClause.getDefaultBatchSize();
 
-    final Object value = expressionEvaluator.evaluate(batchSizeExpr, new ResultInternal(), context);
-    if (value instanceof Number number)
-      return number.intValue();
+    return positiveBatchSize(expressionEvaluator.evaluate(batchSizeExpr, new ResultInternal(), context));
+  }
 
-    throw new CommandExecutionException("IN TRANSACTIONS batch size must be a number, got: " + value);
+  /**
+   * The batch size a value denotes: an integral number of at least 1, clamped to {@code Integer.MAX_VALUE} (a batch of every
+   * row) rather than wrapped. A size of 0 or less collects an empty first batch, which reads as the end of the input and drops
+   * every outer row without running the body, and {@code intValue()} did the same for 2^32 (issue #12983). Anything else is
+   * refused, as SKIP and LIMIT refuse a value that is not an integer.
+   */
+  private static int positiveBatchSize(final Object value) {
+    if (value instanceof Number number) {
+      final long size;
+      if (number instanceof Double || number instanceof Float) {
+        final double d = number.doubleValue();
+        if (d != Math.rint(d) || Double.isInfinite(d))
+          throw invalidBatchSize(value);
+        size = (long) d;
+      } else if (number instanceof BigInteger || number instanceof BigDecimal) {
+        // longValue() drops the fraction of a BigDecimal and keeps the low 64 bits of either: read the value itself
+        final BigDecimal exact = number instanceof BigInteger big ? new BigDecimal(big) : (BigDecimal) number;
+        if (exact.signum() < 1 || exact.stripTrailingZeros().scale() > 0)
+          throw invalidBatchSize(value);
+        return exact.compareTo(MAX_BATCH_SIZE) > 0 ? Integer.MAX_VALUE : exact.intValue();
+      } else
+        size = number.longValue();
+      if (size >= 1)
+        return (int) Math.min(size, Integer.MAX_VALUE);
+    }
+    throw invalidBatchSize(value);
+  }
+
+  private static CommandParsingException invalidBatchSize(final Object value) {
+    return new CommandParsingException("InvalidArgumentValue: IN TRANSACTIONS batch size must be a positive integer, got: " + value);
   }
 
   /**
@@ -679,7 +820,7 @@ public class SubqueryStep extends AbstractExecutionStep {
    * The caller then refreshes the outer row's bindings with {@link #refreshOuterBindings}, in the transaction the outer
    * row belongs to.
    */
-  private List<Result> executeInnerQuery(final Result outerRow, final CommandContext context) {
+  private List<Result> executeInnerQuery(final Result outerRow, final CommandContext context, final long heldBefore) {
     final CypherStatement innerStatement = subqueryClause.getInnerStatement();
     final ResultSet resultSet = executeBody(outerRow, context, CypherExecutionPlan.SEEDED_BATCH_SIZE);
 
@@ -689,12 +830,20 @@ public class SubqueryStep extends AbstractExecutionStep {
       if (innerStatement.getReturnClause() == null) {
         while (resultSet.hasNext())
           resultSet.next();
-        return List.of(new ResultInternal());
+        // The row kept for the outer row is held like any answer of a body
+        final ResultInternal unitRow = new ResultInternal();
+        collectedHeapLimit.add(heldBefore + 1, unitRow);
+        return List.of(unitRow);
       }
 
+      // The rows are held until the caller has merged them, and the body can answer any number of them for one outer row: each is
+      // counted as it is collected, with the heldBefore rows the caller already holds for the other outer rows of its batch
       final List<Result> results = new ArrayList<>();
-      while (resultSet.hasNext())
-        results.add(resultSet.next());
+      while (resultSet.hasNext()) {
+        final Result row = resultSet.next();
+        results.add(row);
+        collectedHeapLimit.add(heldBefore + results.size(), row);
+      }
 
       return results;
     }
@@ -739,12 +888,21 @@ public class SubqueryStep extends AbstractExecutionStep {
     return row;
   }
 
-  /** Runs the body seeded with the outer row, {@code batchSize} rows at a time, as far as the returned result set is pulled. */
+  /**
+   * Runs the body seeded with the outer row, {@code batchSize} rows at a time, as far as the returned result set is pulled.
+   * The body is planned once for the step, and in a statement that cannot write its step chain is run again for each outer
+   * row (issue #12136).
+   */
   private ResultSet executeBody(final Result outerRow, final CommandContext context, final int batchSize) {
     if (innerMayWrite)
       refreshWrittenBindings(outerRow);
-    final CypherExecutionPlan innerPlan = new CypherExecutionPlan(
-        database, subqueryClause.getInnerStatement(), parameters, database.getConfiguration(), null, expressionEvaluator);
+    if (innerPlan == null) {
+      innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, database.getConfiguration(),
+          null, expressionEvaluator);
+      // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports
+      if (innerMayWrite)
+        innerPlan.setEnclosingSelection(enclosing.inBody(importAllVariables ? null : importedVariables, null));
+    }
     return innerPlan.executeWithSeedRow(filterSeedRow(outerRow), context, batchSize);
   }
 
@@ -758,6 +916,7 @@ public class SubqueryStep extends AbstractExecutionStep {
   @Override
   public void close() {
     closeStreamedBody();
+    releaseHeap();
     super.close();
   }
 

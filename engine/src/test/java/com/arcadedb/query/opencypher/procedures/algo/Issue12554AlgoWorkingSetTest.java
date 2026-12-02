@@ -40,6 +40,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
 import java.lang.ref.Reference;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -50,6 +52,7 @@ import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 /**
  * Issue #12554: {@code algo.pagerank} and {@code algo.wcc} reserved about a tenth of the heap a call held, so the working-memory budget
@@ -108,6 +111,20 @@ class Issue12554AlgoWorkingSetTest {
     final BasicCommandContext context = new BasicCommandContext();
     context.setDatabase(database);
     return context;
+  }
+
+  /**
+   * The held heap is read as the used heap after a collection, which is the live set to the byte on G1, Parallel and Serial. ZGC and
+   * Shenandoah account the used heap in whole regions (2 MiB pages on ZGC) and keep regions of unrelated garbage across a
+   * {@code System.gc()}, so the difference of two readings is 0, negative or a multiple of the region size that says nothing about the
+   * call (issue #13280). There the measurement cannot see the call at all, so the test is skipped rather than failed.
+   */
+  private static void assumeTheUsedHeapIsBytePrecise() {
+    for (final GarbageCollectorMXBean collector : ManagementFactory.getGarbageCollectorMXBeans()) {
+      final String name = collector.getName();
+      assumeFalse(name.startsWith("ZGC") || name.startsWith("Shenandoah"),
+          () -> "the used heap is not byte-precise under the collector '" + name + "': it moves in whole regions, so a heap delta cannot measure what the call holds");
+    }
   }
 
   private static long usedHeapAfterCollection() {
@@ -179,6 +196,7 @@ class Issue12554AlgoWorkingSetTest {
   @Tag("slow")
   @Test
   void pageRankReservesWhatItHolds() {
+    assumeTheUsedHeapIsBytePrecise();
     final int vertices = 100_000;
     createRing(vertices);
 
@@ -194,6 +212,7 @@ class Issue12554AlgoWorkingSetTest {
   @Tag("slow")
   @Test
   void wccReservesWhatItHolds() {
+    assumeTheUsedHeapIsBytePrecise();
     final int vertices = 100_000;
     createRing(vertices);
 
