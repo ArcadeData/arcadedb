@@ -180,6 +180,8 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/support/SupportBundleManager#lease", SERVER),
       Map.entry("mongo/MongoDBDatabaseWrapper#aggregateCollection",
           "a MongoServerError with code 26 NamespaceNotFound: the wire protocol's own answer for a missing collection"),
+      Map.entry("mongo/MongoDBDatabaseWrapper#resolveCollection",
+          "a MongoServerError with code 26 NamespaceNotFound: the wire protocol's own answer for a missing collection"),
       Map.entry("server/ServerControlPlane#dropDatabase", DATABASE),
       Map.entry("server/info/SchemaInfo#forUser", DATABASE),
       Map.entry("server/ai/AiSchemaDigest#forUser", DATABASE),

@@ -149,6 +149,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 
 /**
@@ -207,6 +208,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // reject any caller other than the owner. Null only when the transaction was opened on a server with
     // security disabled (open mode), where there is no authenticated identity to bind to.
     final String          owner;
+    // The owner as the transaction authenticated it. Its statements run on the transaction's own thread, long after the call
+    // that began it, so each of them resolves the owner again through this, and runs with what the owner holds NOW. Null when
+    // the server authenticates nobody
+    final GrpcCallUser    user;
     final long            createdAtMs;
     volatile long         lastAccessMs;
     // Statements of this transaction that are executing right now: a transaction in the middle of one is in use, however long
@@ -229,9 +234,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     volatile com.arcadedb.database.TransactionContext engineTransaction;
 
     TransactionContext(Database db, String txId, String owner) {
+      this(db, txId, owner, null);
+    }
+
+    TransactionContext(final Database db, final String txId, final String owner, final GrpcCallUser user) {
       this.db = db;
       this.txId = txId;
       this.owner = owner;
+      this.user = user;
       this.createdAtMs = System.currentTimeMillis();
       this.lastAccessMs = this.createdAtMs;
       // Single-thread executor ensures all tx operations happen on the same thread. Built directly (not via
@@ -558,12 +568,24 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * (fail-closed) on any mismatch.
    */
   private void authorizeTransactionAccess(final TransactionContext txCtx, final DatabaseCredentials credentials) {
-    // Authorize against the transaction's actual database so a caller cannot lie about the database name.
-    validateCredentials(credentials, txCtx.db.getName());
+    try {
+      // Authorize against the transaction's actual database so a caller cannot lie about the database name.
+      validateCredentials(credentials, txCtx.db.getName());
 
-    final String caller = resolvedUsername(credentials);
-    if (txCtx.owner != null && !txCtx.owner.equals(caller))
-      throw Status.PERMISSION_DENIED.withDescription("Transaction is owned by another user").asRuntimeException();
+      final String caller = resolvedUsername(credentials);
+      if (txCtx.owner != null && !txCtx.owner.equals(caller))
+        throw Status.PERMISSION_DENIED.withDescription("Transaction is owned by another user").asRuntimeException();
+    } catch (final StatusRuntimeException e) {
+      // A refused call may be the last one that ever reaches a transaction whose owner can no longer act (the owner's own
+      // calls are refused here too): the transaction is ended now, on its own thread, not left to the idle reaper
+      if (txCtx.user != null && !txCtx.user.isValid())
+        try {
+          txCtx.executor.submit(() -> endTransactionOfInvalidUser(txCtx));
+        } catch (final RejectedExecutionException ignore) {
+          // already being ended by a commit, a rollback or the reaper
+        }
+      throw e;
+    }
   }
 
   /**
@@ -677,6 +699,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         Throwable failure = null;
         txCtx.runningStatements.incrementAndGet();
         try {
+          // The owner as it stands now, for every statement: the thread was bound once, when the transaction began
+          bindOwnerToCurrentThread(txCtx);
           return GrpcPackedArraysInterceptor.callWith(packedArrays, task);
         } catch (final Throwable t) {
           failure = t;
@@ -690,7 +714,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             readConsistency.clear();
           if (binding != null)
             binding.close();
-          if (runningQuery != null && runningQuery.isTerminated())
+          if (failure instanceof GrpcCallUser.NoLongerValid)
+            endTransactionOfInvalidUser(txCtx);
+          else if (runningQuery != null && runningQuery.isTerminated())
             endTerminatedTransaction(txCtx, runningQuery);
           else if (failure != null && !(notFoundIsAnAnswer && failure instanceof RecordNotFoundException))
             endFailedTransaction(txCtx);
@@ -787,6 +813,59 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         releaseTransactionSlot(txCtx.owner);
         txCtx.shutdown();
       }
+    }
+  }
+
+  /**
+   * Binds the owner of {@code txCtx}, as it stands now, onto the calling thread, which must be the transaction's own. The
+   * engine's permission checks read the user bound to the thread, and the transaction's statements all run on this one, so
+   * the user bound when the transaction began would otherwise be the user of every statement for as long as the transaction
+   * lives: its groups as they were then, whatever an administrator changed since. One lookup per statement.
+   *
+   * @throws GrpcCallUser.NoLongerValid when the owner was dropped, or its password changed, since the transaction began
+   */
+  private void bindOwnerToCurrentThread(final TransactionContext txCtx) {
+    final GrpcCallUser user = txCtx.user;
+    if (user != null)
+      user.bindTo(txCtx.db);
+  }
+
+  /**
+   * Ends the transaction of an owner who can no longer act, on the transaction's own thread: rolled back and removed, so
+   * nothing of it can be committed and its thread, its slot and its locks are given back now instead of at the idle reaper.
+   * A commit that claimed the transaction while the statement ran, and queued behind it, finds it failed and publishes nothing.
+   */
+  private void endTransactionOfInvalidUser(final TransactionContext txCtx) {
+    txCtx.failed = true;
+    try {
+      if (txCtx.db != null && txCtx.db.isTransactionActive())
+        txCtx.db.rollback();
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.WARNING, "Error rolling back the transaction of a user no longer valid txId=%s", e,
+          txCtx.txId);
+    } finally {
+      // Released here only if nobody claimed it meanwhile: a commit or rollback that did releases it itself
+      if (activeTransactions.remove(txCtx.txId, txCtx)) {
+        releaseTransactionSlot(txCtx.owner);
+        txCtx.shutdown();
+      }
+    }
+  }
+
+  /**
+   * As {@link #endTransactionOfInvalidUser}, for a caller that is not on the transaction's thread: a stream whose user can no
+   * longer act ends the transaction it writes into, which is that user's. Waits for the transaction to be ended, so the call
+   * that reports the refusal finds it gone.
+   */
+  private void endTransactionOfInvalidUserFrom(final TransactionContext txCtx) {
+    if (txCtx == null || activeTransactions.get(txCtx.txId) != txCtx)
+      return;
+    try {
+      txCtx.executor.submit(() -> endTransactionOfInvalidUser(txCtx)).get();
+    } catch (final RejectedExecutionException | ExecutionException e) {
+      LogManager.instance().log(this, Level.WARNING, "Cannot end the transaction of a user no longer valid txId=%s", e, txCtx.txId);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
     }
   }
 
@@ -2093,6 +2172,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       // Bind the transaction to the authenticated principal so a transaction-scoped RPC can later reject
       // any caller other than the owner (authorizeDatabase() above already authenticated/authorized this user).
       owner = resolvedUsername(request.getCredentials());
+      // The owner as it is now, kept for the life of the transaction: each statement resolves it again (see bindOwnerToCurrentThread)
+      final GrpcCallUser ownerUser = GrpcCallUser.of(arcadeServer, owner, principal);
 
       // Enforce the concurrent-transaction caps BEFORE allocating the dedicated executor thread, so a
       // beginTransaction flood is rejected without ever creating the thread it is trying to exhaust.
@@ -2110,7 +2191,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       reserved = true;
 
       // Create transaction context with dedicated executor thread
-      txCtx = new TransactionContext(database, transactionId, owner);
+      txCtx = new TransactionContext(database, transactionId, owner, ownerUser);
 
       LogManager.instance().log(this, Level.FINE, """
           beginTransaction(): calling database.begin() on dedicated thread \
@@ -2130,10 +2211,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // are deliberate no-ops when no user is bound - silently passed. That let a read-only caller run LANGUAGE js
         // inside an external transaction and reach database.getSecurity().createUser(), escalating to server admin
         // (GHSA-p29f-345w-4qwf; same defect class as GHSA-5j4x on the HTTP async worker and GHSA-6x73 on MCP).
-        // Binding once here is sufficient and permanent for the transaction's lifetime: the executor is single-threaded
-        // and dedicated to this transaction, resolveAuthorizedTransaction() rejects any caller other than the owner,
-        // and DatabaseContext.init() does not clear an already-bound user.
+        // What the call authenticated is bound first, so the thread never runs without a user; then the owner's rights as they
+        // stand now, refused if the owner can no longer act. Bound again before every later statement (submitToActiveTransaction):
+        // the executor is single-threaded and dedicated to this transaction, so what is bound here would otherwise stay the user
+        // of every statement however the owner changes meanwhile.
         bindPrincipalToCurrentThread(database, principal);
+        bindOwnerToCurrentThread(startedTxCtx);
 
         // A client request, on a thread no listener callback runs on (issue #8363): see submitToActiveTransaction.
         ProtocolContext.set(GRPC_PROTOCOL);
@@ -2294,6 +2377,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // A client request, on a thread no listener callback runs on (issue #8363): see submitToActiveTransaction.
         ProtocolContext.set(GRPC_PROTOCOL);
         try (final QueryAdmissionGate.Adoption ignored = admission.adopt()) {
+          // What the commit runs on this thread (the triggers of the records it publishes) runs as the owner as it stands now
+          try {
+            bindOwnerToCurrentThread(txCtx);
+          } catch (final GrpcCallUser.NoLongerValid e) {
+            // An owner that can no longer act publishes nothing
+            txCtx.failed = true;
+            if (txCtx.db.isTransactionActive())
+              txCtx.db.rollback();
+            throw e;
+          }
           txCtx.db.commit();
         } finally {
           ProtocolContext.clear();
@@ -2919,7 +3012,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // External transaction — run on the transaction's dedicated thread
         try {
           final InsertSummary summary = submitToActiveTransaction(txCtx, () -> {
-            try (InsertContext ctx = new InsertContext(txCtx.db, opts)) {
+            try (InsertContext ctx = new InsertContext(txCtx.db, opts, txCtx.user)) {
               final Counts totals = insertRows(ctx, req.getRowsList().iterator(), new Counts());
               ctx.flushCommit(true); // no-op in external tx mode
               return ctx.summary(totals, started);
@@ -3097,7 +3190,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               // External transaction — build InsertContext with the transaction's database.
               // The InsertContext skips begin/commit/rollback; the external TransactionContext
               // manages the lifecycle on its dedicated executor thread.
-              ctx = new InsertContext(txCtx.db, effective);
+              ctx = new InsertContext(txCtx.db, effective, txCtx.user);
             } else {
               ctx = new InsertContext(effective); // begins tx if PER_STREAM / PER_BATCH per your logic
             }
@@ -3125,6 +3218,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             LogManager.instance().log(this, Level.FINE, "insertStream: initialized context with options:\n%s",
                 effective);
           } else {
+
+            // The user of the stream as it stands now: the chunk is written with what that user holds, and one dropped or
+            // given other credentials since the stream began ends the call (see the catch below)
+            ctx.refreshUser();
 
             // Issue #4644: a later chunk may be dispatched on a different pool thread than the one
             // that began the transaction; re-bind the transaction to this thread before inserting.
@@ -3169,6 +3266,19 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             insertRows(runCtx, c.getRowsList().iterator(), chunk);
           totals.add(chunk);
         } catch (Exception e) {
+          // The user of the stream can no longer act - found before the chunk, or by the thread of the client transaction it
+          // writes into: not a failure of the chunk to report in the summary, but the end of the call, with what the stream
+          // holds open rolled back and the client transaction it wrote into
+          if (e instanceof GrpcCallUser.NoLongerValid invalid) {
+            cancelled.set(true);
+            final InsertContext ended = ctxRef.getAndSet(null);
+            if (ended != null)
+              ended.closeQuietly();
+            endTransactionOfInvalidUserFrom(extTxCtxRef.get());
+            out.onError(invalid);
+            entry.close();
+            return;
+          }
           // Terminated (issue #9875): not a failure of the chunk to report in the summary, but the end of the load,
           // which the finally below carries out
           if (entry.isTerminated())
@@ -3257,6 +3367,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
             out.onCompleted();
             return;
+          }
+
+          // A user dropped or given other credentials since the last chunk commits nothing: the call ends with the refusal
+          // (the finally below rolls back what the stream holds open) and the client transaction it wrote into goes with it.
+          // Asked after a failed chunk too: such a stream commits nothing, but its client transaction is still open
+          try {
+            ctx.refreshUser();
+          } catch (final GrpcCallUser.NoLongerValid invalid) {
+            endTransactionOfInvalidUserFrom(extTxCtxRef.get());
+            throw invalid;
           }
 
           // Issue #4198: PER_STREAM / PER_REQUEST defer the commit to here. A commit-time constraint
@@ -3528,6 +3648,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // Resolved from the first chunk's options, then fixed for the whole stream.
     final int[] vertexBatchSize = { GRAPH_BATCH_VERTEX_BUFFER };
     final Boolean[] returnIdMapping = { null };
+    // The user the first chunk authenticated, resolved again by every later chunk and by the end of the call
+    final GrpcCallUser[] streamUser = { null };
 
     // Issue #9875: listed by "list queries" from the first chunk to the end of the stream, and stopped by "terminate query"
     final StreamingLoadEntry entry = new StreamingLoadEntry(runningQueries(), "GraphBatchLoad");
@@ -3637,13 +3759,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               return;
             }
             batchRef.set(batch);
+            streamUser[0] = GrpcCallUser.of(arcadeServer, principal[0]);
 
             // Once the database has authenticated the caller: the entry names who runs the load, and where
             entry.open(db.getName(), principal[0], null, () -> "GraphBatchLoad",
                 () -> entry.runIfIdle(endTerminated));
+            // getDatabase() set this thread up: only the rights are brought up to date, so a user changed since the call
+            // started is refused before anything is written
+            if (streamUser[0] != null)
+              streamUser[0].bindTo(dbRef.get());
           } else
-            // A later chunk may run on another thread than the first: the user of the stream is applied to this one
-            principalScope = bindCallbackPrincipal(dbRef.get(), principal[0]);
+            // A later chunk may run on another thread than the first: the user of the stream is applied to this one as it
+            // stands now. One dropped or given other credentials since the first chunk ends the load, which drops the batch
+            // instead of writing what it still buffers
+            principalScope = bindStreamUser(dbRef.get(), principal[0], streamUser[0]);
 
           // Process records in this chunk
           for (final GraphBatchRecord rec : chunk.getRecordsList()) {
@@ -3711,7 +3840,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         if (entry.isTerminated())
           endTerminated.run();
         else
-          closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0]);
+          closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0], streamUser[0]);
         entry.close();
       }
 
@@ -3734,8 +3863,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             return;
           }
 
-          // The completion may run on another thread than the chunks: the user of the stream is applied to this one
-          principalScope = bindCallbackPrincipal(dbRef.get(), principal[0]);
+          // The completion may run on another thread than the chunks. The user of the stream is applied to this one as it stands
+          // now: one dropped or given other credentials since the last chunk writes nothing more, and the buffer is dropped
+          principalScope = bindStreamUser(dbRef.get(), principal[0], streamUser[0]);
 
           // Flush remaining vertices
           if (!vertexPropsBatch.isEmpty())
@@ -3772,7 +3902,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // buffered that the counters must not claim: the batch is asked what it actually flushed.
           final Metadata trailers = partialCommitTrailer(batchRef.get(), counts, tempIdMap, startedAt);
           out.onError(graphBatchLoadError(e, trailers, ha(), conceal));
-          closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0]);
+          closeQuietly(batchRef.getAndSet(null), dbRef.get(), principal[0], streamUser[0]);
         } finally {
           if (principalScope != null)
             principalScope.close();
@@ -3899,6 +4029,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final AtomicReference<Database> dbRef = new AtomicReference<>();
     // The user the first chunk authenticated, applied again by every later chunk, which may run on another thread
     final String[] principal = { null };
+    // The same user, resolved again by every later chunk
+    final GrpcCallUser[] streamUser = { null };
 
     // Totals across the whole stream. Each chunk is appended as it arrives and its measurements commit their
     // own shard transactions, so these are counts of what is already durable, not of what a final commit would
@@ -3967,8 +4099,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             // Once the database has authenticated the caller: the entry names who runs the load, and where
             entry.open(db.getName(), principal[0], null, () -> "TimeSeriesWriteStream",
                 () -> entry.runIfIdle(endTerminated));
+            streamUser[0] = GrpcCallUser.of(arcadeServer, principal[0]);
+            // getDatabase() set this thread up: only the rights are brought up to date, so a user changed since the call started
+            // is refused before anything is appended
+            if (streamUser[0] != null)
+              streamUser[0].bindTo(db);
           } else
-            principalScope = bindCallbackPrincipal(db, principal[0]);
+            // One dropped or given other credentials since the first chunk ends the stream, and the chunk is not appended
+            principalScope = bindStreamUser(db, principal[0], streamUser[0]);
 
           entry.checkNotTerminated();
           final List<Sample> samples = GrpcTimeSeriesSupport.toSamples(chunk.getPointsList(), chunk.getType(),
@@ -4785,13 +4923,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * whichever thread runs the end of the call. A stream whose user can no longer be resolved drops them instead, which gives the
    * batch slot of the database back without writing anything.
    */
-  private void closeQuietly(final GraphBatch batch, final Database db, final String principal) {
+  private void closeQuietly(final GraphBatch batch, final Database db, final String principal, final GrpcCallUser user) {
     if (batch == null)
       return;
 
     final PrincipalScope scope;
     try {
-      scope = bindCallbackPrincipal(db, principal);
+      scope = bindStreamUser(db, principal, user);
     } catch (final RuntimeException e) {
       LogManager.instance().log(this, Level.WARNING,
           "graphBatchLoad: the edges still buffered by an ended stream were dropped: its user is not valid any more");
@@ -4977,7 +5115,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                 // lifecycle) and, below, dispatch CHUNK's insertRows() onto its own dedicated executor. COMMIT's
                 // ctx.flushCommit(true) is already a no-op for an external transaction (InsertContext.close()
                 // too), so the stream's own COMMIT/half-close never touches the caller's transaction.
-                final InsertContext ctx = txCtx != null ? new InsertContext(txCtx.db, opts) : new InsertContext(opts);
+                final InsertContext ctx = txCtx != null ? new InsertContext(txCtx.db, opts, txCtx.user) : new InsertContext(opts);
                 ctx.startedAt = System.currentTimeMillis();
                 ctx.totals = new Counts();
 
@@ -5009,6 +5147,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               case CHUNK -> {
                 final InsertContext ctx = require(ref.get(), "session not started");
                 final InsertChunk c = reqMsg.getChunk();
+
+                // The user of the stream as it stands now, before anything is acknowledged: the chunk is written with what that
+                // user holds, and one dropped or given other credentials since START ends the session instead of being
+                // acknowledged as a failed chunk (or as a replay)
+                try {
+                  ctx.refreshUser();
+                } catch (final GrpcCallUser.NoLongerValid invalid) {
+                  endTransactionOfInvalidUserFrom(extTxCtxRef.get());
+                  throw invalid;
+                }
 
                 // The chunks are numbered 1, 2, 3, ... (arcadedb-server.proto): an unset chunk_seq (the proto3 default 0) or a
                 // negative one read as a replay below the watermark, and its rows were dropped with status OK (issue #14529)
@@ -5058,6 +5206,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                       .build());
 
                 } catch (Exception e) {
+                  // The thread of the client transaction found the user no longer valid, after the check above: the end of
+                  // the session, not a failed chunk to acknowledge
+                  if (e instanceof GrpcCallUser.NoLongerValid invalid)
+                    throw invalid;
                   // Terminated: not a failed chunk to acknowledge, but the end of the load, which the finally below
                   // carries out
                   if (entry.isTerminated())
@@ -5104,6 +5256,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               case COMMIT -> {
                 final InsertContext ctx = require(ref.get(), "session not started");
                 try {
+                  // A user dropped or given other credentials since the last chunk commits nothing
+                  try {
+                    ctx.refreshUser();
+                  } catch (final GrpcCallUser.NoLongerValid invalid) {
+                    endTransactionOfInvalidUserFrom(extTxCtxRef.get());
+                    throw invalid;
+                  }
                   ctx.flushCommit(true); // commit unless validate_only in your InsertContext logic
                   final InsertSummary sum = ctx.summary(ctx.totals, ctx.startedAt);
                   out.onNext(InsertResponse.newBuilder().setCommitted(Committed.newBuilder().setSummary(sum).build()).build());
@@ -5179,11 +5338,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               ctx.closeQuietly();
             }
             entry.close();
-            // The call ends here too, or a client without a deadline waited forever (issue #14529). A session still open was
-            // rolled back, which the client is told; a COMMIT or a failure already ended the call and SynchronizedStreamObserver
-            // drops a second terminal
+            // The call ends here too, or a client without a deadline waited forever (issue #14529). A session still open is
+            // answered with what became of what it wrote, which the client has to know; a COMMIT or a failure already ended the
+            // call and SynchronizedStreamObserver drops a second terminal
             if (ctx != null)
-              out.onError(Status.FAILED_PRECONDITION.withDescription(
+              out.onError(Status.FAILED_PRECONDITION.withDescription(extTxCtxRef.get() != null ?
+                  "insertBidirectional: the stream was half-closed without COMMIT, the rows it wrote stay in the client transaction, "
+                      + "which its owner commits or rolls back" :
                   "insertBidirectional: the stream was half-closed without COMMIT, so what it had not committed yet was rolled back")
                   .asRuntimeException());
             else
@@ -6026,11 +6187,19 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     private com.arcadedb.database.TransactionContext tx;
     private SecurityDatabaseUser                     txUser;
 
+    // The user the stream authenticated as, resolved again by refreshUser() before each chunk: txUser alone is the user as
+    // it stood on the first chunk. Null when the server authenticates nobody
+    private final GrpcCallUser user;
+
     InsertContext(InsertOptions opts) {
 
       this.opts = opts;
 
       this.db = getDatabase(opts.getDatabase(), opts.getCredentials());
+      this.user = GrpcCallUser.of(arcadeServer, resolvedUsername(opts.getCredentials()));
+      // Checked before anything is begun or written: the first message of a stream can arrive long after the call started
+      if (user != null)
+        user.live();
 
       this.keyCols = opts.getKeyColumnsList();
       this.keyColsSet = Set.copyOf(this.keyCols);
@@ -6061,9 +6230,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
      * {@link TransactionContext}) instead of resolving one from the options. The caller is
      * responsible for managing the transaction lifecycle: begin/commit/rollback are skipped.
      */
-    InsertContext(final Database externalDb, final InsertOptions opts) {
+    InsertContext(final Database externalDb, final InsertOptions opts, final GrpcCallUser user) {
       this.opts = opts;
       this.db = externalDb;
+      this.user = user;
       this.externalTransaction = true;
       this.ownsTransaction = false;
       this.keyCols = opts.getKeyColumnsList();
@@ -6071,6 +6241,27 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       this.updateCols = opts.getUpdateColumnsOnConflictList();
       // Skip db.begin() — the external transaction is already active on the executor thread.
       // Skip captureTransaction() — the external TransactionContext manages its own lifecycle.
+    }
+
+    /**
+     * Resolves the user of the stream as it stands now, before a chunk (or the end of the stream) runs: the rows of the chunk
+     * are written with what that user holds, not with what it held on the first chunk, and a user that was dropped, or whose
+     * password changed, since the stream began ends the stream. Applied to the calling thread's context when it holds one for
+     * the database; {@link #bindToCurrentThread()} carries it to the thread a transaction is moved to. A stream in a client
+     * transaction only checks the user: its rows run on the transaction's own thread, which resolves its owner itself.
+     *
+     * @throws GrpcCallUser.NoLongerValid when the user can no longer act
+     */
+    void refreshUser() {
+      if (user == null)
+        return;
+
+      if (externalTransaction) {
+        user.live();
+        return;
+      }
+
+      txUser = user.bindTo(db);
     }
 
     /**
@@ -6621,18 +6812,40 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * @return the scope to close when the callback is done, which puts back the user the thread held
    */
   PrincipalScope bindCallbackPrincipal(final Database db, final String principal) {
-    final DatabaseContext.DatabaseContextTL ctx = DatabaseContext.INSTANCE.init((DatabaseInternal) db);
-    final SecurityDatabaseUser previous = ctx.getCurrentUser();
+    return bindCallback(db, () -> databaseUserNamed(db, principal));
+  }
 
-    SecurityDatabaseUser user = null;
-    if (usersConfigured()) {
-      final ServerSecurityUser secUser = principal != null ? arcadeServer.getSecurity().getUser(principal) : null;
-      if (secUser == null)
-        throw Status.UNAUTHENTICATED.withDescription("User/Password not valid").asRuntimeException();
-      user = secUser.getDatabaseUser(db);
+  /**
+   * {@link #bindCallbackPrincipal} for a stream that holds the user its call authenticated: that user is re-validated, so one
+   * dropped or given other credentials since is refused. Without one to re-validate, the user is resolved by name.
+   *
+   * @throws GrpcCallUser.NoLongerValid when the user was dropped, or its password changed, since the stream began
+   */
+  private PrincipalScope bindStreamUser(final Database db, final String principal, final GrpcCallUser user) {
+    return user != null ? bindCallback(db, () -> user.databaseUser(db)) : bindCallbackPrincipal(db, principal);
+  }
+
+  private PrincipalScope bindCallback(final Database db, final Supplier<SecurityDatabaseUser> userOf) {
+    // Asked before the user is resolved: the first resolution of the rights reads the schema, which creates a context by itself
+    final boolean created = DatabaseContext.INSTANCE.getContextIfExists(db.getDatabasePath()) == null;
+    final DatabaseContext.DatabaseContextTL ctx = DatabaseContext.INSTANCE.init((DatabaseInternal) db);
+    final PrincipalScope scope = new PrincipalScope(ctx, ctx.getCurrentUser(), created ? db.getDatabasePath() : null);
+    try {
+      ctx.setCurrentUser(userOf.get());
+    } catch (final RuntimeException e) {
+      scope.close();
+      throw e;
     }
-    ctx.setCurrentUser(user);
-    return new PrincipalScope(ctx, previous);
+    return scope;
+  }
+
+  private SecurityDatabaseUser databaseUserNamed(final Database db, final String principal) {
+    if (!usersConfigured())
+      return null;
+    final ServerSecurityUser secUser = principal != null ? arcadeServer.getSecurity().getUser(principal) : null;
+    if (secUser == null)
+      throw Status.UNAUTHENTICATED.withDescription("User/Password not valid").asRuntimeException();
+    return secUser.getDatabaseUser(db);
   }
 
   /** Whether the server has users configured, that is, authenticates its callers. */
@@ -6641,19 +6854,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return security != null && security.getUsers() != null && !security.getUsers().isEmpty();
   }
 
-  /** The user a thread held before {@link #bindCallbackPrincipal} bound the one of a call, which {@link #close()} gives back. */
+  /**
+   * What a thread held before {@link #bindCallbackPrincipal} bound the user of a call. {@link #close()} gives the user back,
+   * and removes the database context the binding created, unless a transaction is open in it, so a pooled thread is left as it
+   * was found.
+   */
   static final class PrincipalScope implements AutoCloseable {
     private final DatabaseContext.DatabaseContextTL ctx;
     private final SecurityDatabaseUser              previous;
+    private final String                            createdFor;
 
-    private PrincipalScope(final DatabaseContext.DatabaseContextTL ctx, final SecurityDatabaseUser previous) {
+    private PrincipalScope(final DatabaseContext.DatabaseContextTL ctx, final SecurityDatabaseUser previous,
+        final String createdFor) {
       this.ctx = ctx;
       this.previous = previous;
+      this.createdFor = createdFor;
     }
 
     @Override
     public void close() {
       ctx.setCurrentUser(previous);
+      if (createdFor != null && !ctx.hasActiveTransaction())
+        DatabaseContext.INSTANCE.removeContext(createdFor);
     }
   }
 

@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityDatabaseUser.ACCESS;
 import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
@@ -32,11 +33,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.fail;
 
 /**
@@ -160,6 +163,35 @@ class MongoCommandAccessOnCollectionTest {
   }
 
   @Test
+  void aStageThatNamesACollectionTheUserMayNotReadIsRefused() {
+    final Set<Integer> files = new HashSet<>();
+    for (final Bucket bucket : database.getSchema().getType(FILLED).getBuckets(false))
+      files.add(bucket.getFileId());
+    final SecurityDatabaseUser readsFilledOnly = new FileReader(FILLED, files);
+
+    assertRefused(readsFilledOnly, "a join from a collection the user may not read", () -> command("aggregate", lookup(FILLED, EMPTY)));
+    assertRefused(readsFilledOnly, "a join from a collection the user may not read, with rows", () -> command("aggregate", lookup(FILLED, INDEXED)));
+
+    final List<Document> joined = firstBatch(as(readsFilledOnly, () -> command("aggregate", lookup(FILLED, FILLED))));
+    assertThat(joined).hasSize(3).allSatisfy(row -> assertThat((List<?>) row.get("j")).hasSize(1));
+  }
+
+  /** The library asks for a collection of the database it joins and takes the answer {@code null} for one that is not there. */
+  @Test
+  void aCollectionIsResolvedByItsNameAndOneThatIsMissingOnlyWhenTheLibraryDoesNotAskForIt() {
+    assertThat(wrapper.resolveCollection(FILLED, false)).isNotNull().extracting(collection -> collection.getCollectionName())
+        .isEqualTo(FILLED);
+    assertThat(wrapper.resolveCollection(FILLED, true)).isNotNull();
+    assertThat(wrapper.resolveCollection(MISSING, false)).isNull();
+
+    assertThatThrownBy(() -> wrapper.resolveCollection(MISSING, true)).isInstanceOfSatisfying(MongoServerError.class, e -> {
+      assertThat(e.getCode()).isEqualTo(26);
+      assertThat(e.getCodeName()).isEqualTo("NamespaceNotFound");
+    });
+    assertThat(database.getSchema().existsType(MISSING)).as("resolving a collection creates none").isFalse();
+  }
+
+  @Test
   void aUserWhoMayReadIsAnswered() {
     final SecurityDatabaseUser reader = user(false, ACCESS.READ_RECORD);
 
@@ -278,6 +310,13 @@ class MongoCommandAccessOnCollectionTest {
     return new AccessUser(records.length == 0 ? EnumSet.noneOf(ACCESS.class) : EnumSet.copyOf(List.of(records)), schema);
   }
 
+  /** An aggregation over {@code collection} that joins each document with the ones of {@code from} that hold the same {@code k}. */
+  private static Document lookup(final String collection, final String from) {
+    return new Document("aggregate", collection).append("pipeline",
+        List.of(new Document("$lookup", new Document("from", from).append("localField", "k").append("foreignField", "k").append("as", "j"))))
+        .append("cursor", new Document());
+  }
+
   /** A user granted the record accesses it is given, and the schema one only when it says so. */
   private record AccessUser(Set<ACCESS> records, boolean schema) implements SecurityDatabaseUser {
     @Override
@@ -298,6 +337,39 @@ class MongoCommandAccessOnCollectionTest {
     @Override
     public boolean requestAccessOnType(final String typeName, final ACCESS access) {
       return records.contains(access);
+    }
+
+    @Override
+    public long getResultSetLimit() {
+      return -1L;
+    }
+
+    @Override
+    public long getReadTimeout() {
+      return -1L;
+    }
+  }
+
+  /** A user who may read the records of one collection, given by its name and the files of its buckets, and nothing else. */
+  private record FileReader(String type, Set<Integer> files) implements SecurityDatabaseUser {
+    @Override
+    public String getName() {
+      return "reader";
+    }
+
+    @Override
+    public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+      return false;
+    }
+
+    @Override
+    public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+      return access == ACCESS.READ_RECORD && files.contains(fileId);
+    }
+
+    @Override
+    public boolean requestAccessOnType(final String typeName, final ACCESS access) {
+      return access == ACCESS.READ_RECORD && type.equals(typeName);
     }
 
     @Override
