@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.BinaryComparator;
@@ -1055,6 +1056,200 @@ class IndexKeyTypeRoundTripTest {
         ++count;
       }
       return count;
+    }
+  }
+
+  /**
+   * Regression tests for #11596: an LSM_TREE index on a property declared {@code ARRAY_OF_*} was created, but the
+   * comparator had no order for two keys of those types, so the second insert and every lookup failed with "Comparison
+   * between type 26 and 26 not supported". The keys are now ordered element by element, as a list is.
+   */
+  @Nested
+  class PrimitiveArrayKey extends TestHelper {
+
+    // Regression: #11596
+    @ParameterizedTest
+    @ValueSource(strings = { "ARRAY_OF_SHORTS", "ARRAY_OF_INTEGERS", "ARRAY_OF_LONGS", "ARRAY_OF_FLOATS", "ARRAY_OF_DOUBLES" })
+    void notUniqueIndexTakesWritesAndAnswersLookups(final String type) {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      database.command("sql", "CREATE PROPERTY T.k " + type);
+      insertRows();
+      final List<Integer> withoutIndex = ids("SELECT id FROM T WHERE k = [1, 2] ORDER BY id");
+      assertThat(withoutIndex).containsExactly(1, 2);
+
+      database.transaction(() -> database.command("sql", "DELETE FROM T"));
+      database.command("sql", "CREATE INDEX ON T (k) NOTUNIQUE");
+      insertRows();
+
+      assertThat(ids("SELECT id FROM T WHERE k = [1, 2] ORDER BY id")).isEqualTo(withoutIndex);
+      assertThat(ids("SELECT id FROM T WHERE k = [3] ORDER BY id")).containsExactly(3);
+      assertThat(ids("SELECT id FROM T WHERE k = [1] ORDER BY id")).isEmpty();
+      assertThat(ids("SELECT id FROM T WHERE k = [1, 2, 0] ORDER BY id")).isEmpty();
+      assertThat(database.getSchema().getIndexByName("T[k]").countEntries()).isEqualTo(3);
+    }
+
+    // Regression: #11596
+    @Test
+    void uniqueIndexRefusesTheSameArrayTwice() {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      database.command("sql", "CREATE PROPERTY T.k ARRAY_OF_DOUBLES");
+      database.command("sql", "CREATE INDEX ON T (k) UNIQUE");
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO T SET id = 1, k = [1.5, 2.0]");
+        database.command("sql", "INSERT INTO T SET id = 2, k = [1.5]");
+      });
+      assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "INSERT INTO T SET id = 3, k = [1.5, 2.0]")))
+          .isInstanceOf(DuplicatedKeyException.class);
+      assertThat(ids("SELECT id FROM T WHERE k = [1.5] ORDER BY id")).containsExactly(2);
+    }
+
+    // Regression: #11596
+    @ParameterizedTest
+    @ValueSource(strings = { "ARRAY_OF_FLOATS", "ARRAY_OF_DOUBLES" })
+    void fractionalKeysAndRangeAgreeWithAScan(final String type) {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      database.command("sql", "CREATE PROPERTY T.k " + type);
+      final Runnable insert = () -> database.transaction(() -> {
+        database.command("sql", "INSERT INTO T SET id = 1, k = [0.5, 0.25]");
+        database.command("sql", "INSERT INTO T SET id = 2, k = [0.5]");
+        database.command("sql", "INSERT INTO T SET id = 3, k = [0.75]");
+        database.command("sql", "INSERT INTO T SET id = 4, k = [0.5, 0.5]");
+        database.command("sql", "INSERT INTO T SET id = 5, k = [0.125, 9.0]");
+      });
+      insert.run();
+      final List<Integer> range = ids("SELECT id FROM T WHERE k > [0.5] ORDER BY id");
+      final List<Integer> eq = ids("SELECT id FROM T WHERE k = [0.5, 0.25] ORDER BY id");
+
+      database.transaction(() -> database.command("sql", "DELETE FROM T"));
+      database.command("sql", "CREATE INDEX ON T (k) NOTUNIQUE");
+      insert.run();
+
+      assertThat(ids("SELECT id FROM T WHERE k > [0.5] ORDER BY id")).as("scan range: " + range).containsExactly(1, 3, 4);
+      assertThat(ids("SELECT id FROM T WHERE k = [0.5, 0.25] ORDER BY id")).isEqualTo(eq);
+      assertThat(eq).containsExactly(1);
+    }
+
+    // Regression: #11596
+    @Test
+    void indexBuiltOverExistingArrays() {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      database.command("sql", "CREATE PROPERTY T.k ARRAY_OF_FLOATS");
+      insertRows();
+      database.command("sql", "CREATE INDEX ON T (k) NOTUNIQUE");
+      assertThat(ids("SELECT id FROM T WHERE k = [1, 2] ORDER BY id")).containsExactly(1, 2);
+    }
+
+    // Regression: #11596
+    @Test
+    void cypherIndexOverVectorsWrittenAsPrimitiveArrays() {
+      // A numeric array nested in a parameter row reaches the write as a double[] and is stored as ARRAY_OF_DOUBLES
+      final Map<String, Object> params = Map.of("rows", List.of(Map.of("id", 1, "embedding", new double[] { 0.1, 0.2 }),
+          Map.of("id", 2, "embedding", new double[] { 0.3, 0.4 }), Map.of("id", 3, "embedding", new double[] { 0.1, 0.2 })));
+      database.transaction(() -> database.command("opencypher", "UNWIND $rows AS row CREATE (:Doc {id: row.id, embedding: row.embedding})",
+          params));
+      assertThat(ids("SELECT id FROM Doc WHERE embedding = [0.1, 0.2] ORDER BY id")).as("scan before index").containsExactly(1, 3);
+      database.command("sql", "CREATE PROPERTY Doc.embedding IF NOT EXISTS ARRAY_OF_DOUBLES");
+      database.command("opencypher", "CREATE INDEX FOR (n:Doc) ON (n.embedding)");
+      assertThat(ids("SELECT id FROM Doc WHERE embedding = [0.1, 0.2] ORDER BY id")).containsExactly(1, 3);
+    }
+
+    private void insertRows() {
+      database.transaction(() -> {
+        database.command("sql", "INSERT INTO T SET id = :id, k = :k", Map.of("id", 1, "k", List.of(1, 2)));
+        database.command("sql", "INSERT INTO T SET id = :id, k = :k", Map.of("id", 2, "k", List.of(1, 2)));
+        database.command("sql", "INSERT INTO T SET id = :id, k = :k", Map.of("id", 3, "k", List.of(3)));
+      });
+    }
+
+    private List<Integer> ids(final String query) {
+      final List<Integer> out = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", query)) {
+        while (rs.hasNext())
+          out.add(rs.next().<Number>getProperty("id").intValue());
+      }
+      return out;
+    }
+  }
+
+  /**
+   * Issue #12753: an LSM_TREE index on an EMBEDDED property was accepted at CREATE INDEX and then failed the second insert with a
+   * ClassCastException in {@code BinaryComparator.compareTo} (an embedded document is not a comparable key). HASH and FULL_TEXT
+   * already refuse the key type at creation; LSM_TREE must too.
+   */
+  @Nested
+  class EmbeddedKeyRefused extends TestHelper {
+
+    private DocumentType embeddedOwner() {
+      database.getSchema().createDocumentType("Emb");
+      final DocumentType type = database.getSchema().createDocumentType("D");
+      type.createProperty("p", Type.EMBEDDED, "Emb");
+      return type;
+    }
+
+    // Regression: #12753
+    @Test
+    void sqlCreateIndexOnEmbeddedPropertyIsRefused() {
+      embeddedOwner();
+
+      assertThatThrownBy(() -> database.command("sql", "CREATE INDEX ON D (p) NOTUNIQUE")).isInstanceOf(IndexException.class)
+          .hasMessageContaining("EMBEDDED").hasMessageContaining("LSM_TREE");
+      assertThatThrownBy(() -> database.command("sql", "CREATE INDEX ON D (p) UNIQUE")).hasMessageContaining("EMBEDDED");
+
+      assertThat(database.getSchema().getType("D").getAllIndexes(true)).isEmpty();
+    }
+
+    // Regression: #12753
+    @Test
+    void apiCreateIndexOnEmbeddedPropertyIsRefusedAndLeavesNoFile() {
+      embeddedOwner();
+
+      assertThatThrownBy(() -> database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "D", "p")).isInstanceOf(
+          IndexException.class);
+
+      assertThat(database.getSchema().getType("D").getAllIndexes(true)).isEmpty();
+      assertThat(database.getSchema().getIndexes()).isEmpty();
+    }
+
+    // Regression: #12753
+    @Test
+    void refusedIndexLeavesTheTypeWritable() {
+      embeddedOwner();
+      assertThatThrownBy(() -> database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "D", "p")).isInstanceOf(
+          IndexException.class);
+
+      for (int i = 0; i < 3; i++) {
+        final int x = i;
+        database.transaction(() -> database.command("sql", "INSERT INTO D SET p = {'@type':'Emb','x':" + x + "}"));
+      }
+      assertThat(database.countType("D", false)).isEqualTo(3);
+    }
+
+    // Regression: #12753
+    @Test
+    void byItemIndexOnAListOfEmbeddedDocumentsIsStillAccepted() {
+      // A BY ITEM index over a LIST of embedded documents is keyed by STRING, so the refusal of the EMBEDDED key type does not reach it
+      database.getSchema().createDocumentType("Emb");
+      database.getSchema().createDocumentType("L").createProperty("items", Type.LIST, "Emb");
+
+      database.command("sql", "CREATE INDEX ON L (items BY ITEM) NOTUNIQUE");
+
+      final TypeIndex index = database.getSchema().getType("L").getAllIndexes(true).iterator().next();
+      assertThat(index.getKeyTypes()).containsExactly(Type.STRING);
+    }
+
+    // Regression: #12753
+    @Test
+    void indexOnAFieldOfTheEmbeddedDocumentIsStillAccepted() {
+      embeddedOwner();
+      database.getSchema().getType("Emb").createProperty("x", Type.INTEGER);
+
+      database.command("sql", "CREATE INDEX ON D (`p.x`) NOTUNIQUE");
+
+      for (int i = 0; i < 3; i++) {
+        final int x = i;
+        database.transaction(() -> database.command("sql", "INSERT INTO D SET p = {'@type':'Emb','x':" + x + "}"));
+      }
+      assertThat(database.countType("D", false)).isEqualTo(3);
     }
   }
 }

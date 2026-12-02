@@ -23,6 +23,7 @@ import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.StringUtils;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -174,6 +175,35 @@ public class ImporterSettings {
         "-onRowError skip requires exclusive control of the transaction and cannot be used while a transaction is "
             + "already active (e.g. inside a caller-managed transaction, or a server HTTP command executed with the "
             + "default atomic/autoCommit behavior - retry with autoCommit=false or from a session)");
+  }
+
+  /**
+   * The property names a {@code *PropertiesInclude} setting keeps, or null when it keeps them all ({@code *}, the default, or a
+   * blank value). The names are trimmed, so {@code "a, b"} keeps {@code a} and {@code b}. Resolved once per import, before the
+   * record loop, and applied to each record with {@link #retainIncluded(Map, Set)}: the delimited-text importers apply the list to
+   * their columns, the JSON and XML importers to the properties of a record, so the same setting means the same on every format.
+   */
+  public static Set<String> includedProperties(final String include) {
+    if (include == null || include.isBlank() || "*".equals(include.trim()))
+      return null;
+
+    final Set<String> names = new HashSet<>();
+    for (final String name : include.split(",")) {
+      final String trimmed = name.trim();
+      if (!trimmed.isEmpty())
+        names.add(trimmed);
+    }
+    return names;
+  }
+
+  /**
+   * Drops, in place, the entries of {@code properties} whose name is not in {@code included}; a null {@code included} (see
+   * {@link #includedProperties(String)}) keeps them all. In place because the map is the record being read, which the caller owns
+   * and saves right after: a filtered copy per record would only feed the garbage collector.
+   */
+  public static void retainIncluded(final Map<String, Object> properties, final Set<String> included) {
+    if (included != null)
+      properties.keySet().retainAll(included);
   }
 
   public <T> T getValue(final String name, final T defaultValue) {

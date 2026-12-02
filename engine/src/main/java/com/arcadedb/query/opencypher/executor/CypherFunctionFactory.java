@@ -30,6 +30,7 @@ import com.arcadedb.function.agg.CollectFunction;
 import com.arcadedb.function.agg.CypherAvgFunction;
 import com.arcadedb.function.agg.CypherMaxFunction;
 import com.arcadedb.function.agg.CypherMinFunction;
+import com.arcadedb.function.agg.CypherSumFunction;
 import com.arcadedb.function.agg.DistinctAggregationWrapper;
 import com.arcadedb.function.agg.PercentileContFunction;
 import com.arcadedb.function.agg.PercentileDiscFunction;
@@ -48,6 +49,8 @@ import com.arcadedb.function.convert.ToStringFunction;
 import com.arcadedb.function.convert.ToStringListFunction;
 import com.arcadedb.function.convert.ValueTypeFunction;
 import com.arcadedb.function.cypher.CustomFunctionAdapter;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.cypher.CypherNumericAggregateBridge;
 import com.arcadedb.function.cypher.LoadCSVFileFunction;
 import com.arcadedb.function.cypher.LoadCSVLineNumberFunction;
 import com.arcadedb.function.cypher.SQLFunctionBridge;
@@ -146,6 +149,14 @@ import java.util.logging.Level;
  */
 public class CypherFunctionFactory {
   private static final String SQL_PREFIX = "sql.";
+  // THE AGGREGATIONS BRIDGED TO A SQL FUNCTION THAT WOULD ADD THE ELEMENTS OF A LIST OR MAP OPERAND: IN CYPHER THAT OPERAND IS A
+  // TYPE ERROR, AS IN avg() AND NEO4J (ISSUE #13516). THE VALUE IS THE ACCEPTED DOMAIN, PHRASED FOR THE ERROR MESSAGE
+  private static final Map<String, String> NUMERIC_AGGREGATE_DOMAINS = Map.of(//
+      "sum", "an INTEGER, a FLOAT or a DURATION",//
+      "stdev", CypherFunctionHelper.NUMERIC_DOMAIN,//
+      "stdevp", CypherFunctionHelper.NUMERIC_DOMAIN,//
+      "stdev_samp", CypherFunctionHelper.NUMERIC_DOMAIN,//
+      "stdev_pop", CypherFunctionHelper.NUMERIC_DOMAIN);
 
   private final DefaultSQLFunctionFactory sqlFunctionFactory;
   private final Map<String, String>       cypherToSqlMapping;
@@ -180,7 +191,7 @@ public class CypherFunctionFactory {
 
     // Aggregation functions
     mapping.put("count", "count");
-    mapping.put("sum", "sum");
+    // sum is handled as Cypher-specific: an INTEGER total past the long range is a long overflow, not a DECIMAL (issue #12993)
     // avg is handled as Cypher-specific (always returns Double, matching Neo4j)
     // min/max handled as Cypher-specific to support mixed-type comparison
     mapping.put("stdev", "stddev");
@@ -340,7 +351,10 @@ public class CypherFunctionFactory {
     final String sqlFunctionName = cypherToSqlMapping.getOrDefault(functionName, functionName);
     if (sqlFunctionFactory.hasFunction(sqlFunctionName)) {
       final SQLFunction sqlFunction = sqlFunctionFactory.getFunctionInstance(sqlFunctionName);
-      final SQLFunctionBridge bridge = new SQLFunctionBridge(sqlFunction, functionName);
+      final String numericDomain = NUMERIC_AGGREGATE_DOMAINS.get(functionName);
+      final SQLFunctionBridge bridge = numericDomain != null ?
+          new CypherNumericAggregateBridge(sqlFunction, functionName, numericDomain) :
+          new SQLFunctionBridge(sqlFunction, functionName);
       if (distinct && bridge.aggregateResults())
         return new DistinctAggregationWrapper(bridge);
       return bridge;
@@ -360,7 +374,7 @@ public class CypherFunctionFactory {
    * Whether {@code lowercaseName} is one of APOC's aggregating {@code apoc.agg.*} functions, unless an application registered a
    * function of its own under the name (issue #12102).
    */
-  private static boolean isApocAggregate(final String lowercaseName) {
+  public static boolean isApocAggregate(final String lowercaseName) {
     return lowercaseName.startsWith(ApocAggregates.PREFIX) && ApocAggregates.isAggregate(lowercaseName)
         && CypherFunctionRegistry.isBuiltInOrUnregistered(lowercaseName);
   }
@@ -487,6 +501,17 @@ public class CypherFunctionFactory {
   }
 
   /**
+   * The openCypher {@code sum()}: an integral total past the {@code long} range is a {@code long overflow} (issue #12993), and a
+   * LIST or MAP operand is a type error, as for the other numeric aggregations (issue #13516), so it goes through the same bridge
+   * with the domain of {@link #NUMERIC_AGGREGATE_DOMAINS}.
+   */
+  private static StatelessFunction createCypherSum(final boolean distinct) {
+    final StatelessFunction sum = new CypherNumericAggregateBridge(new CypherSumFunction(), "sum",
+        NUMERIC_AGGREGATE_DOMAINS.get("sum"));
+    return distinct ? new DistinctAggregationWrapper(sum) : sum;
+  }
+
+  /**
    * Create executor for Cypher-specific functions.
    *
    * @param functionName the function name (lowercase)
@@ -588,11 +613,14 @@ public class CypherFunctionFactory {
       case "valuetype" -> new ValueTypeFunction();
       // Aggregation functions
       case "avg" -> distinct ? new DistinctAggregationWrapper(new CypherAvgFunction()) : new CypherAvgFunction();
+      case "sum" -> createCypherSum(distinct);
       case "collect", "collect_list" -> distinct ? new CollectDistinctFunction() : new CollectFunction();
       case "min" -> distinct ? new DistinctAggregationWrapper(new CypherMinFunction()) : new CypherMinFunction();
       case "max" -> distinct ? new DistinctAggregationWrapper(new CypherMaxFunction()) : new CypherMaxFunction();
-      case "percentiledisc", "percentile_disc" -> new PercentileDiscFunction();
-      case "percentilecont", "percentile_cont" -> new PercentileContFunction();
+      case "percentiledisc", "percentile_disc" ->
+          distinct ? new DistinctAggregationWrapper(new PercentileDiscFunction(), 1) : new PercentileDiscFunction();
+      case "percentilecont", "percentile_cont" ->
+          distinct ? new DistinctAggregationWrapper(new PercentileContFunction(), 1) : new PercentileContFunction();
       // stdev/stdevp are SQL functions, not Cypher-specific
       // Temporal functions
       case "timestamp" -> new TimestampFunction();
@@ -640,13 +668,18 @@ public class CypherFunctionFactory {
       case "duration.inmonths" -> new DurationInMonthsFunction();
       case "duration.indays" -> new DurationInDaysFunction();
       case "duration.inseconds" -> new DurationInSecondsFunction();
-      // Temporal clock functions (aliases for no-arg constructors)
-      case "date.realtime", "date.statement", "date.transaction" -> new DateConstructorFunction();
-      case "localtime.realtime", "localtime.statement", "localtime.transaction" -> new LocalTimeConstructorFunction();
-      case "time.realtime", "time.statement", "time.transaction" -> new TimeConstructorFunction();
-      case "localdatetime.realtime", "localdatetime.statement", "localdatetime.transaction" ->
-          new LocalDateTimeConstructorFunction();
-      case "datetime.realtime", "datetime.statement", "datetime.transaction" -> new DateTimeConstructorFunction();
+      // Temporal clock functions (aliases for no-arg constructors). X.statement and X.transaction answer the statement's pinned
+      // instant; X.realtime reads the wall clock at each evaluation (issue #13853)
+      case "date.statement", "date.transaction" -> new DateConstructorFunction();
+      case "date.realtime" -> new DateConstructorFunction(true);
+      case "localtime.statement", "localtime.transaction" -> new LocalTimeConstructorFunction();
+      case "localtime.realtime" -> new LocalTimeConstructorFunction(true);
+      case "time.statement", "time.transaction" -> new TimeConstructorFunction();
+      case "time.realtime" -> new TimeConstructorFunction(true);
+      case "localdatetime.statement", "localdatetime.transaction" -> new LocalDateTimeConstructorFunction();
+      case "localdatetime.realtime" -> new LocalDateTimeConstructorFunction(true);
+      case "datetime.statement", "datetime.transaction" -> new DateTimeConstructorFunction();
+      case "datetime.realtime" -> new DateTimeConstructorFunction(true);
       default -> throw new CommandExecutionException("Cypher function not implemented: " + functionName);
     };
   }

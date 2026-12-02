@@ -32,7 +32,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Issue #12847, over the wire: a function or procedure argument the caller got wrong answers 400 naming it, never 500. The engine
- * half is {@code Issue12847FunctionArgumentMistakesTest}; this pins the status {@code AbstractServerHttpHandler} answers each with.
+ * half is {@code CypherFunctionArgumentValidationTest.FunctionArgumentMistakes}; this pins the status
+ * {@code AbstractServerHttpHandler} answers each with.
  */
 class Issue12847FunctionArgumentMistakesHttpTest extends BaseGraphServerTest {
 
