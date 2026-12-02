@@ -90,4 +90,30 @@ class MongoUpdateMultiReplacementTest extends BaseMongoServerTest {
     assertThat(database.getCollection("doc").find(new Document("_id", 1)).first()).isEqualTo(Document.parse("{_id: 1, b: 1, c: 3}"));
     assertThat(database.getCollection("doc").find(new Document("_id", 2)).first()).isEqualTo(Document.parse("{_id: 2, a: 2, c: 3}"));
   }
+
+  /** A refused statement reads and writes no record: the _id index a valid upsert would prepare is not prepared for it. */
+  @Test
+  void aRefusedReplacementUpsertDoesNotPrepareTheIdIndexOfACollectionHoldingRecords() {
+    final com.arcadedb.database.Database arcade = getServerDatabase(0, getDatabaseName());
+    arcade.getSchema().createDocumentType("raw");
+    arcade.transaction(() -> {
+      arcade.newDocument("raw").set("_id", 1).set("a", 1).save();
+      arcade.newDocument("raw").set("_id", 2).set("a", 2).save();
+    });
+    assertThat(MongoKeys.hasIdKeyIndex(arcade.getSchema().getType("raw"))).isFalse();
+
+    final Document reply = database.runCommand(
+        Document.parse("{update: 'raw', updates: [{q: {_id: 999}, u: {b: 1}, multi: true, upsert: true}]}"));
+
+    final List<?> errors = (List<?>) reply.get("writeErrors");
+    assertThat(errors).hasSize(1);
+    assertThat(((Document) errors.get(0)).get("index")).isEqualTo(0);
+    assertThat(((Document) errors.get(0)).get("code")).isEqualTo(9);
+    assertThat(MongoKeys.hasIdKeyIndex(arcade.getSchema().getType("raw"))).as("no index was prepared").isFalse();
+    arcade.iterateType("raw", false).forEachRemaining(record -> assertThat(record.asDocument().has(MongoKeys.ID_KEY)).as("no key written").isFalse());
+
+    // a valid upsert of the same collection still prepares it
+    assertThat(database.runCommand(Document.parse("{update: 'raw', updates: [{q: {_id: 999}, u: {b: 1}, upsert: true}]}")).get("n")).isEqualTo(1);
+    assertThat(MongoKeys.hasIdKeyIndex(arcade.getSchema().getType("raw"))).isTrue();
+  }
 }

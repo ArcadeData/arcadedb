@@ -1656,6 +1656,10 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     return error;
   }
 
+  private static boolean isRefusedReplacement(final Document statement) {
+    return Utils.isTrue(statement.get("multi")) && statement.get("u") instanceof Document u && isReplacement(u);
+  }
+
   /**
    * A schema change cannot happen inside the transaction, so an upsert creates the collection and its {@code _id} index up front.
    *
@@ -1663,7 +1667,9 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    */
   private boolean prepareUpsertIdIndex(final String collectionName, final List<Document> updates) {
     for (final Document upd : updates)
-      if (Utils.isTrue(upd.get("upsert"))) {
+      // a statement refused as it is parsed (a replacement with multi) does not upsert: nothing is prepared for it, or the keys
+      // of the whole collection would be written for a request that changes nothing
+      if (Utils.isTrue(upd.get("upsert")) && !isRefusedReplacement(upd)) {
         database.getSchema().getOrCreateDocumentType(collectionName);
         // an upsert inserts: asked before the _id index is built under the exclusive lock
         MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
