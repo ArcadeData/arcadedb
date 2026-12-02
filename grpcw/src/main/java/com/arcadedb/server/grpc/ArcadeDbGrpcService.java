@@ -5798,6 +5798,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       case EMBEDDED_VALUE: {
         var out = new LinkedHashMap<String, Object>();
+        // Issue #14733: the type as the "@type" entry, see GrpcTypeConverter.fromGrpcValue()
+        final String type = v.getEmbeddedValue().getType();
+        if (!type.isEmpty())
+          out.put(Property.TYPE_PROPERTY, type);
         v.getEmbeddedValue().getFieldsMap().forEach((k, vv) -> out.put(k, fromGrpcValue(vv)));
         return dbgDec("fromGrpcValue", v, out, null);
       }

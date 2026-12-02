@@ -23,6 +23,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.schema.Property;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
 
@@ -149,6 +150,11 @@ class GrpcTypeConverter {
     }
     case EMBEDDED_VALUE: {
       final var out = new LinkedHashMap<String, Object>();
+      // Issue #14733: the type travels as the "@type" entry an HTTP client sends, from which the engine builds the embedded
+      // document and checks it against the property's ofType. Without it the map was stored as a plain map, or as the ofType
+      final String type = v.getEmbeddedValue().getType();
+      if (!type.isEmpty())
+        out.put(Property.TYPE_PROPERTY, type);
       v.getEmbeddedValue().getFieldsMap().forEach((k, vv) -> out.put(k, fromGrpcValue(vv)));
       return out;
     }

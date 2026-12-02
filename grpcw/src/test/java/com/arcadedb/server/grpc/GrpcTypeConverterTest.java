@@ -242,6 +242,8 @@ class GrpcTypeConverterTest {
     @SuppressWarnings("unchecked")
     Map<String, Object> mapResult = (Map<String, Object>) result;
     assertThat(mapResult).containsEntry("city", "Rome");
+    // Issue #14733: the type travels as the "@type" entry the engine builds the embedded document from
+    assertThat(mapResult).containsEntry("@type", "Address");
   }
 
   @Test
