@@ -21,6 +21,7 @@ package com.arcadedb.mongo;
 import com.arcadedb.GlobalConfiguration;
 import com.mongodb.MongoClient;
 import com.mongodb.MongoClientOptions;
+import com.mongodb.MongoException;
 import com.mongodb.MongoCredential;
 import com.mongodb.ServerAddress;
 import com.mongodb.client.MongoCollection;
@@ -33,6 +34,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * An array that a path reaches by the position of an element of another array ({@code m.0} on {@code {m: [[2]]}}) is one value for a
@@ -117,6 +119,18 @@ class MongoPositionalArrayPathTest extends BaseMongoServerTest {
     assertThat(sorted(c, "{'m.1': 1, _id: 1}")).containsExactly(3, 5, 4, 2, 6, 1);
     assertThat(sorted(c, "{'m.1': -1, _id: 1}")).containsExactly(1, 6, 2, 4, 3, 5);
     assertThat(sorted(c, "{'m.0': 1, _id: 1}")).containsExactly(4, 6, 1, 2, 3, 5);
+  }
+
+  /** The array a path ends on by position is the key and is not expanded, but it is still an array: parallel to another one expanded. */
+  @Test
+  void aSortKeyReachedByPositionIsAParallelArrayToAnotherOneExpanded() {
+    final MongoCollection<Document> parallel = collection("{_id: 1, m: [[2]], n: [9, 1]}", "{_id: 2, m: [[1]], n: 3}");
+    assertThatThrownBy(() -> sorted(parallel, "{'m.0': 1, n: 1}")).isInstanceOf(MongoException.class)
+        .hasMessageContaining("parallel arrays");
+
+    // a scalar there is no array: the sort keys the array of m by its position, and n by its value
+    final MongoCollection<Document> scalar = collection("{_id: 1, m: [[2]], n: 5}", "{_id: 2, m: [[1]], n: 7}");
+    assertThat(sorted(scalar, "{'m.0': 1, n: 1}")).containsExactly(2, 1);
   }
 
   private static List<Integer> ids(final MongoCollection<Document> c, final String filter) {

@@ -99,10 +99,11 @@ final class MongoSortOrder implements Comparator<Object[]> {
     final Object[] values = new Object[fields];
     final int[] depths = new int[fields];
     final boolean[] expanded = new boolean[fields];
+    final boolean[] opaque = new boolean[fields];
     for (int i = 0; i < fields; i++)
       values[i] = document;
     final Object[][] best = new Object[1][];
-    generate(values, depths, expanded, best);
+    generate(values, depths, expanded, opaque, best);
     return best[0];
   }
 
@@ -113,8 +114,11 @@ final class MongoSortOrder implements Comparator<Object[]> {
    * @param values   per field, the value reached so far
    * @param depths   per field, the number of path segments consumed to reach it
    * @param expanded per field, whether the value is an element of the array that ended its path (a nested array is then a value)
+   * @param opaque   per field, whether the value is an array reached by a numeric position that ended its path: it is the key, not
+   *                 expanded, but the path went through an array all the same, so it is a parallel array to any other one expanded
    */
-  private void generate(final Object[] values, final int[] depths, final boolean[] expanded, final Object[][] best) {
+  private void generate(final Object[] values, final int[] depths, final boolean[] expanded, final boolean[] opaque,
+      final Object[][] best) {
     final int fields = paths.length;
     // walk each field through embedded documents and positional segments, up to the end of its path or an array to expand
     for (int i = 0; i < fields; i++) {
@@ -136,6 +140,7 @@ final class MongoSortOrder implements Comparator<Object[]> {
             if (array.isEmpty())
               values[i] = EMPTY_ARRAY;
             expanded[i] = true;
+            opaque[i] = true;
           }
         } else if (value instanceof List)
           break;
@@ -160,6 +165,9 @@ final class MongoSortOrder implements Comparator<Object[]> {
     // the fields that reached the same array, by the same path; any other field on an array is a parallel array
     final boolean[] together = new boolean[fields];
     for (int i = 0; i < fields; i++) {
+      if (opaque[i])
+        // the key of a path that ended on an array by position is not expanded, but another array in the document is parallel to it
+        throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.getName(), "cannot sort with keys that are parallel arrays");
       if (!(values[i] instanceof List) || expanded[i])
         continue;
       if (Arrays.equals(paths[i], 0, depths[i], paths[expanding], 0, depths[expanding]))
@@ -173,6 +181,7 @@ final class MongoSortOrder implements Comparator<Object[]> {
       final Object[] nextValues = values.clone();
       final int[] nextDepths = depths.clone();
       final boolean[] nextExpanded = expanded.clone();
+      final boolean[] nextOpaque = opaque.clone();
       for (int i = 0; i < fields; i++)
         if (together[i]) {
           // an empty array ends a path with its own key, and reaches nothing below it
@@ -180,7 +189,7 @@ final class MongoSortOrder implements Comparator<Object[]> {
           nextDepths[i] = paths[i].length;
           nextExpanded[i] = true;
         }
-      generate(nextValues, nextDepths, nextExpanded, best);
+      generate(nextValues, nextDepths, nextExpanded, nextOpaque, best);
       return;
     }
 
@@ -188,6 +197,7 @@ final class MongoSortOrder implements Comparator<Object[]> {
       final Object[] nextValues = values.clone();
       final int[] nextDepths = depths.clone();
       final boolean[] nextExpanded = expanded.clone();
+      final boolean[] nextOpaque = opaque.clone();
       for (int i = 0; i < fields; i++)
         if (together[i]) {
           if (nextDepths[i] == paths[i].length) {
@@ -203,7 +213,7 @@ final class MongoSortOrder implements Comparator<Object[]> {
             nextExpanded[i] = true;
           }
         }
-      generate(nextValues, nextDepths, nextExpanded, best);
+      generate(nextValues, nextDepths, nextExpanded, nextOpaque, best);
     }
   }
 
