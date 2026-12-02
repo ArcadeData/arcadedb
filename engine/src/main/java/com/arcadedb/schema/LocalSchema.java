@@ -3839,10 +3839,13 @@ public class LocalSchema implements Schema {
       // partition suitability of a type that was being dropped (#8169).
       typeBeingDropped = canonicalTypeName;
 
+      final List<MaterializedViewImpl> viewsLosingRows;
       try {
         final LocalDocumentType type = (LocalDocumentType) database.getSchema().getType(typeName);
         checkSubTypesCanBeReattached(type);
         checkNoSubTypeIndexLosesItsProperty(type);
+        // issue #14691: asked while the type is still linked to its super types and its records can be read
+        viewsLosingRows = MaterializedViewRefresher.viewsLosingRowsOnDrop(this, type);
 
         // issue #10421: everything that can refuse is asked before the first change. The sub types are unlinked, the indexes
         // dropped and the buckets removed one after the other, and a refusal from any of them left the ones before it done
@@ -3867,6 +3870,8 @@ public class LocalSchema implements Schema {
         saveConfiguration();
         updateSecurity();
       }
+      // After the drop, with the sub types linked again and the bucket maps rebuilt: the records of the type are gone with it
+      MaterializedViewRefresher.refreshViewsAfterTypeDrop(this, viewsLosingRows, canonicalTypeName);
       return null;
     });
   }
