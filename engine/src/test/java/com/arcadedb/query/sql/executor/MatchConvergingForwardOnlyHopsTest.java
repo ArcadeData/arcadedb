@@ -168,6 +168,17 @@ class MatchConvergingForwardOnlyHopsTest extends TestHelper {
   }
 
   @Test
+  void aPrefetchedSourceIsJoinedFromItsPrefetchedCandidates() {
+    // both sources are typed and selective, so both are prefetched: one starts the schedule, the other is joined from its prefetch
+    final String match = "MATCH {type: V, as: a, where: (name = 'a')}.out(){as: b, while: (%1$s), maxDepth: 1}, "
+        + "{type: V, as: c, where: (name = 'b')}.out(){as: b, while: (%1$s), maxDepth: 1} RETURN a.name AS a, b.name AS b, c.name AS c";
+    final String explain = plan(match.formatted("name <> 'zzz'"));
+    final String joined = explain.contains("+ JOIN a") ? "a" : "c";
+    assertThat(explain).contains("+ JOIN " + joined).contains("+ PREFETCH " + joined);
+    assertThat(rows(match.formatted("name <> 'zzz'"))).containsExactly("a,b,b").isEqualTo(rows(match.formatted("$depth < 5")));
+  }
+
+  @Test
   void aJoinedRootIsShownByExplain() {
     assertThat(plan(CONVERGING.formatted("name <> 'zzz'", "name <> 'zzz'"))).contains("+ JOIN c");
   }

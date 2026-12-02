@@ -41,6 +41,10 @@ import java.util.function.Function;
  * operation. A node whose {@code where:} or {@code rid:} reads {@code $matched} is fetched again for every row, with
  * {@code $matched} bound to that row, through a plan built afresh each time: the fetch and filter steps of a SELECT do not restart on
  * reset, the reason {@link CartesianProductStep} plans a correlated level again per outer tuple.
+ * <p>
+ * Cost: a nested-loop join, O(candidates x upstream rows). A node with no {@code type:}, {@code bucket:}, {@code rid:} or selective
+ * {@code where:} has every vertex of the database as its candidates, so the {@code + JOIN} line of a plan is what to look at first when
+ * such a MATCH is slow.
  */
 public class MatchJoinRootStep extends AbstractExecutionStep {
   private final PatternNode                                     node;
