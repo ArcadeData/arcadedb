@@ -115,7 +115,7 @@ function selectDbInWidget(dbName) {
     $w.find(".db-name").text(dbName || "—");
     $w.attr("data-selected", dbName || "");
     $w.find(".db-select-list li").removeClass("active");
-    $w.find('.db-select-list li[data-db="' + dbName + '"]').addClass("active");
+    filterByAttribute($w.find(".db-select-list li"), "data-db", dbName).addClass("active");
   });
 }
 
