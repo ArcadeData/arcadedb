@@ -41,6 +41,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesStorableRows;
 import com.arcadedb.engine.timeseries.codec.TimeSeriesCodec;
 import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.index.CompressedRID2RIDIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract.NULL_STRATEGY;
 import com.arcadedb.integration.exporter.format.JsonlExporterFormat;
@@ -379,6 +380,12 @@ public class JsonlImporterFormat extends AbstractImporterFormat {
     databaseSchema.setZoneId(ZoneId.of(importedSettings.getString("zoneId")));
 
     var types = importedSchema.getJSONObject("types");
+
+    // A type the database already has refuses the import before the first type is made, with the error its creation gives (issue
+    // #14644): a schema change is not part of the transaction that the refusal rolls back, so the types made before it stayed behind
+    for (final String typeName : types.keySet())
+      if (databaseSchema.existsType(typeName))
+        throw new TypeAlreadyExistsException(typeName);
 
     //create types
     types.keySet()
