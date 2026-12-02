@@ -81,6 +81,20 @@ class Issue14910OrderBySubTypeIndexesTest extends TestHelper {
     assertThat(plan).doesNotContain("ORDER BY");
   }
 
+  @Test
+  void perRecordLetResidualGivesTheIndexUpAndSorts() {
+    database.command("sql", "CREATE DOCUMENT TYPE A");
+    database.command("sql", "CREATE DOCUMENT TYPE B EXTENDS A");
+    database.command("sql", "CREATE PROPERTY B.x INTEGER");
+    database.command("sql", "CREATE INDEX ON B (x) NOTUNIQUE");
+    insert("B", 3, 1, 4, 2);
+    // the residual reads a per-record LET: the sub type's index search is given up for a scan, which has to sort
+    for (int run = 0; run < 2; run++) {
+      assertThat(xs("SELECT x FROM A LET $v = x WHERE x > 0 AND $v > 0 ORDER BY x")).containsExactly(1, 2, 3, 4);
+      assertThat(xs("SELECT x FROM A LET $v = x WHERE x > 0 AND $v > 0 ORDER BY x DESC")).containsExactly(4, 3, 2, 1);
+    }
+  }
+
   private void createHierarchy(final String... statements) {
     database.command("sql", "CREATE DOCUMENT TYPE A");
     database.command("sql", "CREATE DOCUMENT TYPE B EXTENDS A");
