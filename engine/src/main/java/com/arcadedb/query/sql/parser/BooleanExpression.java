@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
 import com.arcadedb.query.sql.executor.Result;
@@ -280,6 +281,53 @@ public abstract class BooleanExpression extends SimpleNode {
   }
 
   public abstract BooleanExpression copy();
+
+  /**
+   * Whether the condition reads an aggregate outside of a subquery, as {@code (count(*) = 3)} in a projection does (issue
+   * #14846). The operands are the ones {@link #getCacheableElements()} lists, the same walk {@link #isCacheable()} takes.
+   */
+  public boolean isAggregate(final CommandContext context) {
+    for (final SimpleNode element : getCacheableElements())
+      if (isAggregate(element, context))
+        return true;
+    return false;
+  }
+
+  /**
+   * The condition evaluated after the aggregation: a copy in which every operand that reads an aggregate is replaced by its
+   * split, so the aggregate is computed by the aggregation step and read back under its alias. This condition is left
+   * untouched, as it belongs to a parsed statement that is reused.
+   */
+  public BooleanExpression splitForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    if (!isAggregate(context))
+      return this;
+    final BooleanExpression result = copy();
+    result.splitOperandsForAggregation(aggregateSplit, context);
+    return result;
+  }
+
+  /**
+   * Replaces, in place, every operand of this (copied) condition that reads an aggregate by its split. An operand of a kind
+   * it cannot replace in place is refused rather than left to be evaluated per record; a subclass holding one overrides this.
+   */
+  protected void splitOperandsForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    for (final SimpleNode element : getCacheableElements()) {
+      if (!isAggregate(element, context))
+        continue;
+      if (element instanceof Expression expression)
+        expression.takeFieldsOf(expression.splitForAggregation(aggregateSplit, context));
+      else if (element instanceof BooleanExpression condition)
+        condition.splitOperandsForAggregation(aggregateSplit, context);
+      else
+        throw new CommandSemanticException("Aggregate functions are not supported in the condition " + this);
+    }
+  }
+
+  private static boolean isAggregate(final SimpleNode element, final CommandContext context) {
+    return element instanceof Expression expression && expression.isAggregate(context) ||//
+        element instanceof MathExpression math && math.isAggregate(context) ||//
+        element instanceof BooleanExpression condition && condition.isAggregate(context);
+  }
 
   public boolean isEmpty() {
     return false;

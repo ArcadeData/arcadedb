@@ -423,7 +423,10 @@ public class Expression extends SimpleNode {
     if (arrayConcatExpression != null && arrayConcatExpression.isAggregate(context)) {
       return true;
     }
-    return json != null && json.isAggregate(context);
+    if (json != null && json.isAggregate(context))
+      return true;
+    // a parenthesised condition over an aggregate: (count(*) = 3) (issue #14846)
+    return whereCondition != null && whereCondition.isAggregate(context);
   }
 
   public Expression splitForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
@@ -451,6 +454,8 @@ public class Expression extends SimpleNode {
       }
       if (json != null)
         result.json = json.splitForAggregation(aggregateSplit, context);
+      if (whereCondition != null)
+        result.whereCondition = whereCondition.splitForAggregation(aggregateSplit, context);
 
       return result;
     } else {
