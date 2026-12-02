@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.query.opencypher.ast.ChainedPropertyAccessExpression;
+import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -116,6 +117,16 @@ public final class RowIndependentValues {
    * graph at the moment it is evaluated. A value evaluated once for a seek and once more by a filter must be one.
    */
   public static boolean isDeterministic(final Expression expression) {
+    return isDeterministic(expression, false);
+  }
+
+  /**
+   * {@link #isDeterministic(Expression)}, for a caller that knows the graph cannot change between the two evaluations, because
+   * the statement writes nothing ({@code graphIsStable}). A pattern or a nested read-only statement then reads the same answer
+   * both times, so only a non-deterministic function (also inside the nested statement), an aggregation of the expression itself,
+   * or a procedure {@code CALL}, whose answer nothing here can vouch for, still makes the two differ (issue #14827).
+   */
+  public static boolean isDeterministic(final Expression expression, final boolean graphIsStable) {
     // The shapes nearly every predicate value is written with (a literal, $param, e.src_id): a leaf has nothing to walk, and this runs
     // once per input row of UNWIND ... MATCH (a:T) WHERE a.id = e.src_id, so it must not allocate a visitor for them
     if (expression instanceof LiteralExpression || expression instanceof ParameterExpression
@@ -123,26 +134,7 @@ public final class RowIndependentValues {
       return true;
 
     final boolean[] dependent = new boolean[1];
-    CypherExpressionWalker.walk(expression, new CypherExpressionWalker.Visitor() {
-      @Override
-      public void visit(final Expression node) {
-        if (node instanceof FunctionCallExpression call
-            && (call.isAggregation() || !ExpressionOptimizer.isDeterministicFunction(call.getFunctionName())))
-          dependent[0] = true;
-      }
-
-      @Override
-      public void visitPattern(final PathPattern pattern) {
-        // A pattern reads the graph, which the statement itself may be changing between two evaluations
-        dependent[0] = true;
-      }
-
-      @Override
-      public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
-        dependent[0] = true;
-        return null;
-      }
-    });
+    CypherExpressionWalker.walk(expression, new DependenceCheck(dependent, graphIsStable, false));
     return !dependent[0];
   }
 
@@ -165,5 +157,50 @@ public final class RowIndependentValues {
     if (value instanceof Expression expression)
       return OpenCypherQueryEngine.getExpressionEvaluator().evaluate(expression, NO_ROW, context);
     return value;
+  }
+
+  /** Flags what makes two evaluations of an expression differ, see {@link #isDeterministic(Expression, boolean)}. */
+  private static final class DependenceCheck implements CypherExpressionWalker.Visitor {
+    private final boolean[] dependent;
+    private final boolean   graphIsStable;
+    // Inside a nested statement an aggregation is part of what the statement computes, not an aggregation of the outer row
+    private final boolean   nested;
+
+    private DependenceCheck(final boolean[] dependent, final boolean graphIsStable, final boolean nested) {
+      this.dependent = dependent;
+      this.graphIsStable = graphIsStable;
+      this.nested = nested;
+    }
+
+    @Override
+    public void visit(final Expression node) {
+      if (node instanceof FunctionCallExpression call
+          && ((call.isAggregation() && !nested) || (!call.isAggregation() && !ExpressionOptimizer.isDeterministicFunction(
+          call.getFunctionName()))))
+        dependent[0] = true;
+    }
+
+    @Override
+    public void visitPattern(final PathPattern pattern) {
+      // A pattern reads the graph, which the statement itself may be changing between two evaluations
+      if (!graphIsStable)
+        dependent[0] = true;
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      if (!graphIsStable || !statement.isReadOnly()) {
+        dependent[0] = true;
+        return null;
+      }
+      return nested ? this : new DependenceCheck(dependent, true, true);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
+      if (entry.getType() == ClauseEntry.ClauseType.CALL)
+        dependent[0] = true;
+      return this;
+    }
   }
 }

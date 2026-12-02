@@ -22,12 +22,17 @@ import com.arcadedb.database.RID;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.BooleanWrapperExpression;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
+import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
+import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
+import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.steps.MatchNodeStep;
@@ -97,28 +102,74 @@ final class FilterPushdown {
    * @param pathVariable   the path variable the shortestPath() pattern binds, or {@code null} when it binds none
    * @param boundVariables variables bound in previous MATCH clauses
    * @param matchVariables variables bound earlier in the current MATCH clause, the pattern's endpoints included
+   * @param statement      the statement: when it writes nothing, a conjunct that reads the graph answers the same on both
+   *                       evaluations and restricts the search too (issue #14827)
    */
   static BooleanExpression extractShortestPathPredicate(final WhereClause whereClause, final String pathVariable,
-      final Set<String> boundVariables, final Set<String> matchVariables) {
+      final Set<String> boundVariables, final Set<String> matchVariables, final CypherStatement statement) {
     if (pathVariable == null || pathVariable.isEmpty() || whereClause == null || whereClause.getConditionExpression() == null)
       return null;
 
     final Set<String> available = new HashSet<>(boundVariables);
     available.addAll(matchVariables);
     available.add(pathVariable);
+    final boolean readOnly = statement.isReadOnly();
+    Set<String> patternVariables = null;
 
     BooleanExpression result = null;
     for (final BooleanExpression conjunct : WhereClause.conjuncts(whereClause.getConditionExpression())) {
       final Set<String> vars = WhereClause.collectVariables(conjunct);
-      if (!vars.contains(pathVariable) || !available.containsAll(vars))
+      if (!vars.contains(pathVariable))
         continue;
-      // A conjunct that may answer differently on a second evaluation (rand(), a pattern or subquery that reads the graph) is
-      // left to the clause's filter alone: the search and the filter would otherwise decide it twice, and could disagree
-      if (!RowIndependentValues.isDeterministic(new BooleanWrapperExpression(conjunct)))
+      if (!available.containsAll(vars)) {
+        // The names a subquery body or a pattern comprehension binds for itself are collected too (q in EXISTS { MATCH (q) ... }).
+        // One that no MATCH pattern of the statement binds is such a local name, not a variable this step has yet to see
+        if (!readOnly)
+          continue;
+        if (patternVariables == null)
+          patternVariables = patternVariables(statement);
+        if (readsAVariableBoundLater(vars, available, patternVariables))
+          continue;
+      }
+      // A conjunct that may answer differently on a second evaluation (rand(), or a pattern or subquery that reads the graph a
+      // writing statement may change) is left to the clause's filter alone: the search and the filter would otherwise decide it
+      // twice, and could disagree
+      if (!RowIndependentValues.isDeterministic(new BooleanWrapperExpression(conjunct), readOnly))
         continue;
       result = result == null ? conjunct : new LogicalExpression(LogicalExpression.Operator.AND, result, conjunct);
     }
     return result;
+  }
+
+  private static boolean readsAVariableBoundLater(final Set<String> vars, final Set<String> available,
+      final Set<String> patternVariables) {
+    for (final String name : vars)
+      if (!available.contains(name) && patternVariables.contains(name))
+        return true;
+    return false;
+  }
+
+  /** The node, relationship and path variables the MATCH patterns of {@code statement} name. */
+  private static Set<String> patternVariables(final CypherStatement statement) {
+    final Set<String> names = new HashSet<>();
+    for (final MatchClause match : statement.getMatchClauses()) {
+      if (!match.hasPathPatterns())
+        continue;
+      for (final PathPattern pattern : match.getPathPatterns()) {
+        if (pattern.hasPathVariable())
+          names.add(pattern.getPathVariable());
+        for (final NodePattern node : pattern.getNodes())
+          if (node.getVariable() != null)
+            names.add(node.getVariable());
+        for (final RelationshipPattern relationship : pattern.getRelationships()) {
+          if (relationship.getVariable() != null)
+            names.add(relationship.getVariable());
+          if (relationship instanceof QuantifiedPathPattern quantified)
+            names.addAll(quantified.getGroupVariables());
+        }
+      }
+    }
+    return names;
   }
 
   /**
