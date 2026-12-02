@@ -125,6 +125,14 @@ public class MongoDBBackend extends AbstractMongoBackend {
       "connectionstatus", "hostinfo", "getcmdlineopts", "getfreemonitoringstatus", "getlog", "replsetgetstatus",
       "getparameter", "atlasversion");
 
+  /**
+   * The commands on a cursor, which {@link #handleCommandOrCursor} serves without going through the dispatch of
+   * {@link MongoDBDatabaseWrapper#handleCommand}: lower case, to the name {@code mongod} gives each, which is the name of its
+   * {@link MongoCommandFields} table. Their fields are checked before either is served, as the dispatch checks the fields of the
+   * commands it routes (issue #13532: they were the two commands served and never checked).
+   */
+  private static final Map<String, String> CURSOR_COMMANDS = Map.of("getmore", "getMore", "killcursors", "killCursors");
+
   private final ArcadeDBServer        server;
   private final MongoDBProtocolPlugin plugin;
 
@@ -142,6 +150,11 @@ public class MongoDBBackend extends AbstractMongoBackend {
   @Override
   protected MongoDatabase openOrCreateDatabase(final String databaseName) throws MongoServerException {
     return new MongoDBDatabaseWrapper(databaseForClient(databaseName), plugin, this);
+  }
+
+  /** The commands on a cursor this backend serves itself: read by the census of their field tables (issue #13532). */
+  static Set<String> cursorCommands() {
+    return Set.copyOf(CURSOR_COMMANDS.values());
   }
 
   /** The wrapper that serves a database, whichever connection it was opened for. */
@@ -299,14 +312,20 @@ public class MongoDBBackend extends AbstractMongoBackend {
     // opens) "local" or "config" by name exactly like any other, so a database called that is no exemption.
     if (!isAdminDatabase(databaseName)) {
       final ServerSecurityUser user = authorizeOnDatabase(channel, databaseName, COMMAND, command);
+      // a field a getMore or a killCursors would not read is refused, not ignored, as the fields of every other command are (issue
+      // #13532). Refused before the request is admitted or a cursor is looked up, whichever cursor it names: one of a find, one of
+      // the library, or none
+      final String cursorCommand = CURSOR_COMMANDS.get(normalizedCommand);
+      if (cursorCommand != null)
+        MongoCommandFields.check(cursorCommand, query);
       // A getMore of the cursor of a find is admitted like the find: it reads, filters and converts the rows of its batch (a filtered
       // cursor scans the collection to find the next matches), so it is bounded by the gate, listed as a running query and stopped
       // by a terminate. A refused one leaves the cursor where it was. What is not that, a killCursors that only releases and a
       // getMore of a cursor of the library (its rows are read already), is not admitted
-      final boolean admit = !"killcursors".equals(normalizedCommand) && (!"getmore".equals(normalizedCommand) || readsFindCursor(
-          databaseName, query));
+      final boolean admit = !"killCursors".equals(cursorCommand) && (!"getMore".equals(cursorCommand) || readsFindCursor(databaseName,
+          query));
       return runAuthorized(channel, databaseName, user, admit, () -> command + " " + query, () -> handleCommandOrCursor(channel,
-          databaseName, command, normalizedCommand, query));
+          databaseName, command, cursorCommand, query));
     }
 
     // The virtual admin database: the handshake commands stay public, anything else (listDatabases, renameCollection,
@@ -316,6 +335,10 @@ public class MongoDBBackend extends AbstractMongoBackend {
       // answered here, where the logged-in user is known, so that its grants apply to the names
       if ("listdatabases".equals(normalizedCommand))
         return listAuthorizedDatabases(user);
+      // the cursors of the admin namespace are the library's: it reads the fields it knows and would acknowledge the others
+      final String cursorCommand = CURSOR_COMMANDS.get(normalizedCommand);
+      if (cursorCommand != null)
+        MongoCommandFields.check(cursorCommand, query);
       // these two resolve the database the library is told about, which for the admin namespace is one named "admin"
       if (("dropdatabase".equals(normalizedCommand) || "getmore".equals(normalizedCommand)) && !user.canAccessToDatabase(
           databaseName))
@@ -358,16 +381,19 @@ public class MongoDBBackend extends AbstractMongoBackend {
   /**
    * A {@code getMore} or {@code killCursors} on a cursor of a {@code find} is served by the database that holds it, for the user that
    * opened it; anything else (a change stream's cursor, an unknown id) is the library's.
+   *
+   * @param cursorCommand the name of the command in {@link #CURSOR_COMMANDS} when it is one of them, whose fields the caller has
+   *                      checked, or {@code null}
    */
   private Document handleCommandOrCursor(final Channel channel, final String databaseName, final String command,
-      final String normalizedCommand, final Document query) {
-    if ("getmore".equals(normalizedCommand)) {
+      final String cursorCommand, final Document query) {
+    if ("getMore".equals(cursorCommand)) {
       if (resolveDatabase(databaseName) instanceof MongoDBDatabaseWrapper wrapper) {
         final Document reply = wrapper.getMore(query);
         if (reply != null)
           return reply;
       }
-    } else if ("killcursors".equals(normalizedCommand) && query.get("cursors") instanceof List<?> ids
+    } else if ("killCursors".equals(cursorCommand) && query.get("cursors") instanceof List<?> ids
         && resolveDatabase(databaseName) instanceof MongoDBDatabaseWrapper wrapper) {
       final List<Object> killed = new ArrayList<>();
       final List<Object> notFound = new ArrayList<>();
