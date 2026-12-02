@@ -136,6 +136,7 @@ final class VariableBindingValidator {
   }
 
   private static void checkCreateBinding(final PathPattern path, final Set<String> boundVars) {
+    checkNoRepeatRedefinedInPath(path, "CREATE");
     for (final NodePattern node : path.getNodes()) {
       final String var = node.getVariable();
       if (var != null && boundVars.contains(var)) {
@@ -153,6 +154,7 @@ final class VariableBindingValidator {
   }
 
   private static void checkMergeBinding(final PathPattern path, final Set<String> boundVars) {
+    checkNoRepeatRedefinedInPath(path, "MERGE");
     // Check if MERGE rebinds node variables with new labels/properties
     for (final NodePattern node : path.getNodes()) {
       final String var = node.getVariable();
@@ -162,5 +164,24 @@ final class VariableBindingValidator {
     }
     // MERGE binds variables similarly to CREATE — add them
     addBoundVarsFromPattern(path, boundVars);
+  }
+
+  /**
+   * A node variable one CREATE or MERGE path names twice is one node: a bare repeat closes a loop ({@code (n)-[:T]->(n)}), but a
+   * repeat with labels or properties defines it again, which Neo4j refuses (issue #14824). The checks above compare a node only
+   * with the variables of the earlier patterns, so the second labels and properties of {@code (n:A)-[:T]->(n:B)} were dropped.
+   */
+  private static void checkNoRepeatRedefinedInPath(final PathPattern path, final String clause) {
+    final List<NodePattern> nodes = path.getNodes();
+    if (nodes.size() < 2)
+      return;
+    final Set<String> seen = new HashSet<>();
+    for (final NodePattern node : nodes) {
+      final String var = node.getVariable();
+      if (var != null && !seen.add(var) && (node.hasLabels() || node.hasDynamicLabels() || node.hasProperties()
+          || node.hasExplicitProperties()))
+        throw new CommandParsingException(
+            "VariableAlreadyBound: Variable '" + var + "' already defined, cannot rebind in " + clause);
+    }
   }
 }
