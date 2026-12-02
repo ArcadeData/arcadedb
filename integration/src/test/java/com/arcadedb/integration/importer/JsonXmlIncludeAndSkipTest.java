@@ -191,6 +191,46 @@ class JsonXmlIncludeAndSkipTest {
     assertThat(propertiesOfTheRecordsOf("item")).containsExactly("a,b");
   }
 
+  /**
+   * The reproduction of the issue: SQL {@code IMPORT DATABASE} is the DATABASE route, which reads the document settings for both
+   * formats (an XML source still lands in vertices there).
+   */
+  private List<String> importWithSql(final String name, final String content, final String type) throws Exception {
+    final File file = new File("target", name);
+    Files.writeString(file.toPath(), content, StandardCharsets.UTF_8);
+    try {
+      final Database database = new DatabaseFactory(DATABASE).create();
+      try {
+        database.command("sql", "IMPORT DATABASE file://" + file.getAbsolutePath()
+            + " WITH documentPropertiesInclude = 'b', documentsSkipEntries = 1").close();
+      } finally {
+        database.close();
+      }
+      return propertiesOfTheRecordsOf(type);
+    } finally {
+      file.delete();
+    }
+  }
+
+  @Test
+  void sqlImportDatabaseOfJsonHonoursTheDocumentSettings() throws Exception {
+    assertThat(importWithSql("sql-route.json", JSON_THREE, "Document")).containsExactly("b", "b");
+  }
+
+  @Test
+  void sqlImportDatabaseOfXmlHonoursTheDocumentSettings() throws Exception {
+    assertThat(importWithSql("sql-route.xml", XML_THREE, "v_item")).containsExactly("b", "b");
+  }
+
+  @Test
+  void csvIncludeListIsTrimmedLikeTheJsonAndXmlOnes() throws Exception {
+    final Map<String, Object> report = importDocuments("include-trim.csv", "a,b,c\n1,2,3\n4,5,6\n", "-documentPropertiesInclude",
+        " a , c");
+
+    assertThat(report).containsEntry("createdDocuments", 2L);
+    assertThat(propertiesOfTheRecordsOf("Doc")).containsExactly("a,c", "a,c");
+  }
+
   @Test
   void withoutTheSettingsEverythingIsImported() throws Exception {
     final Map<String, Object> report = importDocuments("plain.json", "[{\"a\":1,\"b\":2},{\"a\":3,\"b\":4}]");
