@@ -47,9 +47,13 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.IoStep;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.EnumSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -137,8 +141,7 @@ final class GremlinStatementAnalyzer {
       // A TRAVERSAL BOUND AS A PARAMETER IS A VALUE OF THE SCRIPT: WHEN AN ARGUMENT THAT TAKES IT STANDS FOR ITS VALUE, THE STEP THAT RUNS
       // IT IS NOT BUILT, SO WHAT IT WRITES IS READ HERE, WHETHER OR NOT THE SCRIPT TAKES IT
       if (parameters != null)
-        for (final Object value : parameters.values())
-          collectConfigurationWrites(value, writes, 0);
+        collectParameterWrites(parameters, writes);
       return analyze(traversalsOf(source, query, parameters), writes);
     } catch (final WriteRefusedException e) {
       // THE OUTER TRAVERSAL CANNOT BE BUILT WITHOUT THE VALUE OF THE ONE THAT WRITES, SO WHAT IT DOES IS NOT KNOWN: ANY WRITE
@@ -287,8 +290,8 @@ final class GremlinStatementAnalyzer {
   }
 
   /**
-   * What a value of the configuration of a strategy, or a parameter of a script, writes: a traversal, itself or inside a
-   * collection, a map, an array or a parameter. Nothing else holds a step. A structure nested deeper than {@value #MAX_CONFIGURATION_DEPTH} levels is not read, and
+   * What a value of the configuration of a strategy writes: a traversal, itself or inside a collection, a map, an array or a
+   * parameter. Nothing else holds a step. A structure nested deeper than {@value #MAX_CONFIGURATION_DEPTH} levels is not read, and
    * is taken for any write.
    */
   private static boolean collectConfigurationWrites(final Object value, final EnumSet<OperationType> writes, final int depth) {
@@ -327,6 +330,59 @@ final class GremlinStatementAnalyzer {
           writing = true;
     }
     return writing;
+  }
+
+  /**
+   * Adds to {@code writes} what the traversals bound as parameters write, itself or inside a collection, a map, an array or a
+   * parameter. Nothing is iterated but what holds its elements: a collection, a map or an array, never a lazy {@link Iterable}, which
+   * running it would consume. A structure that holds itself, or the same one twice, is read once.
+   */
+  private static void collectParameterWrites(final Map<String, Object> parameters, final EnumSet<OperationType> writes) {
+    ArrayDeque<Object> pending = null;
+    for (final Object parameter : parameters.values())
+      if (!isScalar(parameter)) {
+        if (pending == null)
+          pending = new ArrayDeque<>();
+        pending.add(parameter);
+      }
+    if (pending == null)
+      return;
+
+    final Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    while (!pending.isEmpty()) {
+      final Object value = pending.poll();
+      if (!visited.add(value))
+        continue;
+
+      if (value instanceof Traversal<?, ?> traversal) {
+        final Traversal.Admin<?, ?> admin = traversal.asAdmin();
+        collectWrites(admin, writes);
+        collectStrategyWrites(admin, writes, 0);
+      } else if (value instanceof TraversalStrategy<?> strategy)
+        collectStrategyWrites(strategy, writes, 0);
+      else if (value instanceof GValue<?> parameter) {
+        if (!isScalar(parameter.get()))
+          pending.add(parameter.get());
+      } else if (value instanceof Collection<?> collection) {
+        for (final Object element : collection)
+          if (!isScalar(element))
+            pending.add(element);
+      } else if (value instanceof Map<?, ?> map) {
+        for (final Map.Entry<?, ?> entry : map.entrySet()) {
+          if (!isScalar(entry.getKey()))
+            pending.add(entry.getKey());
+          if (!isScalar(entry.getValue()))
+            pending.add(entry.getValue());
+        }
+      } else if (value instanceof Object[] array)
+        for (final Object element : array)
+          if (!isScalar(element))
+            pending.add(element);
+    }
+  }
+
+  private static boolean isScalar(final Object value) {
+    return value == null || value instanceof String || value instanceof Number || value instanceof Boolean;
   }
 
   /**

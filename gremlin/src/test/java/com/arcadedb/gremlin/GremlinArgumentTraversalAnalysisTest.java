@@ -33,7 +33,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -213,6 +215,57 @@ class GremlinArgumentTraversalAnalysisTest {
     assertThat(analyzed.getOperationTypes()).containsExactly(OperationType.READ);
     assertThat(recordsRead).hasValue(0);
     assertThat(database.isTransactionActive()).isFalse();
+  }
+
+  @Test
+  void aTraversalHeldByAParameterThatIsACollectionOrAMapIsRead() {
+    final String script = "g.inject([1]).combine(g.V().has('name', p0).values('name').next())";
+    final List<Map<String, Object>> parameters = List.of(Map.of("p0", List.of(__.addV("Probe").constant(List.of(2)))),
+        Map.of("p0", Map.of("k", __.addV("Probe").constant(List.of(2)))), Map.of("p0", new Object[] { __.addV("Probe").constant(List.of(2)) }));
+
+    for (final Map<String, Object> bindings : parameters) {
+      final ArcadeGremlin gremlin = graph.gremlin(script);
+      gremlin.setParameters(bindings);
+
+      final QueryEngine.AnalyzedQuery analyzed = gremlin.parse();
+
+      assertThat(analyzed.isIdempotent()).as("%s", bindings).isFalse();
+      assertThat(analyzed.getOperationTypes()).as("%s", bindings).contains(OperationType.CREATE).doesNotContain(OperationType.READ);
+    }
+    assertThat(database.countType("Probe", true)).isEqualTo(1L);
+  }
+
+  @Test
+  void aParameterThatHoldsItselfIsReadOnce() {
+    final List<Object> cycle = new ArrayList<>();
+    for (int i = 0; i < 40; i++)
+      cycle.add(cycle);
+    final Map<String, Object> self = new HashMap<>();
+    self.put("k", self);
+    self.put("list", cycle);
+
+    final ArcadeGremlin gremlin = graph.gremlin("g.V().hasLabel('Probe').count()");
+    gremlin.setParameters(Map.of("p0", cycle, "p1", self));
+
+    final QueryEngine.AnalyzedQuery analyzed = gremlin.parse();
+
+    assertThat(analyzed.isIdempotent()).isTrue();
+    assertThat(analyzed.getOperationTypes()).containsExactly(OperationType.READ);
+  }
+
+  @Test
+  void aParameterThatIsALazyIterableIsNotIterated() {
+    final AtomicInteger iterated = new AtomicInteger();
+    final Iterable<Object> lazy = () -> {
+      iterated.incrementAndGet();
+      return List.of().iterator();
+    };
+
+    final ArcadeGremlin gremlin = graph.gremlin("g.V().hasLabel('Probe').count()");
+    gremlin.setParameters(Map.of("p0", lazy));
+
+    assertThat(gremlin.parse().getOperationTypes()).containsExactly(OperationType.READ);
+    assertThat(iterated).hasValue(0);
   }
 
   @Test
