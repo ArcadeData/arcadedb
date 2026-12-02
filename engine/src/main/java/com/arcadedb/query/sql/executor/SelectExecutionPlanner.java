@@ -1363,7 +1363,7 @@ public class SelectExecutionPlanner {
    * none of these early-exit conditions holds.
    */
   private static boolean canAddOrderByProjections(final QueryPlanningInfo info) {
-    return !(info.orderApplied || info.expand || info.unwind != null || info.orderBy == null || info.orderBy.getItems().size() == 0
+    return !(info.orderApplied || info.expand || info.orderBy == null || info.orderBy.getItems().size() == 0
         || info.projection == null || info.projection.getItems() == null || (info.projection.getItems().size() == 1
         && info.projection.getItems().getFirst().isAll()));
   }
@@ -1382,7 +1382,12 @@ public class SelectExecutionPlanner {
     for (final ProjectionItem item : info.projection.getItems())
       if (!item.exclude)
         projectedAliases.add(item.getProjectionAliasAsString());
-    final List<ProjectionItem> additionalOrderByProjections = calculateAdditionalOrderByProjections(projectedAliases, newOrderBy);
+    // With UNWIND the sort runs on the unwound rows, while a generated column is computed before the unwind: a key that reads the
+    // unwound value or an alias only the projected row holds stays on the row, any other key is computed like without UNWIND, or
+    // the sort read it as null on every row (#14720)
+    final Set<String> rowOnlyNames = info.unwind != null ? namesReadOnlyAfterProjection(info) : null;
+    final List<ProjectionItem> additionalOrderByProjections = calculateAdditionalOrderByProjections(projectedAliases, newOrderBy,
+        rowOnlyNames, context);
     if (additionalOrderByProjections.size() > 0) {
       info.orderBy = newOrderBy;//the ORDER BY has changed
     }
@@ -1403,6 +1408,13 @@ public class SelectExecutionPlanner {
           final ProjectionItem excluded = projectionFromAlias(item.getAlias());
           excluded.exclude = true;
           info.projectionAfterOrderBy.getItems().add(excluded);
+        }
+      if (info.unwind != null)
+        // the alias of UNWIND <operand> AS <alias> is a column of the unwound rows the projection does not list (#14720)
+        for (int i = 0; i < info.unwind.getItems().size(); i++) {
+          final Identifier alias = info.unwind.getItems().get(i);
+          if (info.unwind.getExpression(i) != null && !projectedAliases.contains(alias.getStringValue()))
+            info.projectionAfterOrderBy.getItems().add(projectionFromAlias(alias));
         }
 
       for (final ProjectionItem item : additionalOrderByProjections) {
@@ -1665,11 +1677,21 @@ public class SelectExecutionPlanner {
    * @return a list of additional projections to add to the existing projections to allow ORDER BY calculation (empty if nothing has
    * to be added).
    */
-  private static List<ProjectionItem> calculateAdditionalOrderByProjections(final List<String> allAliases, final OrderBy orderBy) {
+  private static List<ProjectionItem> calculateAdditionalOrderByProjections(final List<String> allAliases, final OrderBy orderBy,
+      final Set<String> rowOnlyNames, final CommandContext context) {
     final List<ProjectionItem> result = new ArrayList<>();
     int nextAliasCount = 0;
     if (orderBy != null && orderBy.getItems() != null && !orderBy.getItems().isEmpty()) {
       for (final OrderByItem item : orderBy.getItems()) {
+        if (rowOnlyNames != null && !(item.expression != null && item.expression.isAggregate(context))) {
+          // a record attribute (@rid) is read off the unwound row, which keeps the record, as before #14720
+          if (item.getRecordAttr() != null)
+            continue;
+          final StringBuilder text = new StringBuilder();
+          item.toString(new HashMap<>(), text);
+          if (mentionsAnyName(text.toString(), rowOnlyNames))
+            continue;
+        }
         if (!allAliases.contains(item.getName())) {
           final ProjectionItem newProj = new ProjectionItem();
           if (item.expression != null) {
