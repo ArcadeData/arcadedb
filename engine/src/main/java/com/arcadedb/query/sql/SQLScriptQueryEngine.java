@@ -250,7 +250,12 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
    *               statement of the script answers, so that statement is the only one it bounds: a statement before it feeds the
    *               script and is not an answer to the caller
    */
-  private ResultSet executeInternal(final List<Statement> statements, final CommandContext scriptContext, final int rowCap) {
+  private ResultSet executeInternal(final List<Statement> statements, final BasicCommandContext scriptContext, final int rowCap) {
+    // The transactions open now are the caller's: a COMMIT or ROLLBACK in an IF, WHILE or FOREACH body that finds only these open
+    // has no BEGIN of its own and is refused, as one at the top level is below (issue #14961)
+    final DatabaseInternal db = scriptContext.getDatabase();
+    scriptContext.setScriptCallerTransactionLevels(db.isTransactionActive() ? db.getNestedTransactions() : 0);
+
     final ScriptExecutionPlan plan = new ScriptExecutionPlan(scriptContext);
 
     plan.setStatements(statements);

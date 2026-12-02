@@ -96,10 +96,29 @@ class Issue11893ScriptUserErrorsHttpIT extends BaseGraphServerTest {
   @Test
   void aCommitInALoopWithNoTransactionLeftReturns400() throws Exception {
     testEachServer(serverIndex -> {
-      // the first COMMIT ends the request's own transaction, as it always did; the second has none left to end
+      // the request's own transaction is not the script's to end: the first COMMIT is refused (issue #14961)
       final JSONObject json = executeScript(serverIndex, "LET $i = 0; WHILE ($i < 2) { LET $i = $i + 1; COMMIT; }", 400);
       assertThat(json.getString("exception")).isEqualTo(CommandSQLParsingException.class.getName());
       assertThat(json.getString("detail")).contains("Found COMMIT statement without a BEGIN");
+    });
+  }
+
+  /**
+   * Issue #14961: a COMMIT with no BEGIN of its own in an IF body committed the request's transaction, so the statement before it
+   * stayed stored when a later one failed. It is refused, and the request stores nothing.
+   */
+  @Test
+  void aNestedCommitDoesNotCommitTheRequestsTransaction() throws Exception {
+    testEachServer(serverIndex -> {
+      executeScript(serverIndex, "CREATE DOCUMENT TYPE N14961 IF NOT EXISTS; CREATE PROPERTY N14961.a IF NOT EXISTS INTEGER (MAX 10);",
+          200);
+      final JSONObject json = executeScript(serverIndex,
+          "INSERT INTO N14961 SET n = 3; IF (1 = 1) { COMMIT; } INSERT INTO N14961 SET n = 99, a = 99;", 400);
+      assertThat(json.getString("exception")).isEqualTo(CommandSQLParsingException.class.getName());
+      assertThat(json.getString("detail")).contains("Found COMMIT statement without a BEGIN");
+
+      final JSONObject count = executeScript(serverIndex, "SELECT count(*) AS c FROM N14961;", 200);
+      assertThat(count.getJSONArray("result").getJSONObject(0).getLong("c")).isZero();
     });
   }
 

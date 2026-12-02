@@ -130,9 +130,10 @@ class Issue12797ScriptUnclosedBeginTest extends TestHelper {
   }
 
   @Test
-  void aSecondRollbackAfterTheBlockIsClosedRunsDirectly() {
-    // The second ROLLBACK is at depth 0: it is planned as a plain statement, as a ROLLBACK outside any block always was
-    lastValue("BEGIN;\nINSERT INTO T SET v = 1;\nROLLBACK;\nROLLBACK;");
+  void aSecondRollbackAfterTheBlockIsClosedIsRefused() {
+    // The second ROLLBACK has no BEGIN left to close: it is refused, as a COMMIT there is (issue #14548)
+    assertThatThrownBy(() -> database.command("sqlscript", "BEGIN;\nINSERT INTO T SET v = 1;\nROLLBACK;\nROLLBACK;"))
+        .isInstanceOf(CommandSQLParsingException.class).hasMessageContaining("ROLLBACK statement without a BEGIN");
     assertThat(values()).isEmpty();
   }
 

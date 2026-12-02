@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
@@ -50,7 +51,7 @@ public class CommitStatement extends SimpleExecStatement {
   public ResultSet executeSimple(final CommandContext context) {
     // A COMMIT inside a loop or an IF is not paired with a BEGIN when the script is parsed, as one at the top level is. Reached with
     // no transaction open it is the same mistake, so it is refused the same way rather than as a server fault (issue #11893)
-    if (!context.getDatabase().isTransactionActive())
+    if (endsNoBeginOfItsOwn(context))
       throw new CommandSQLParsingException("Found COMMIT statement without a BEGIN");
     context.getDatabase().commit(); // no RETRY and ELSE here, that case is allowed only for batch scripts;
     final InternalResultSet result = new InternalResultSet();
@@ -58,6 +59,18 @@ public class CommitStatement extends SimpleExecStatement {
     item.setProperty("operation", "commit");
     result.add(item);
     return result;
+  }
+
+  /**
+   * Whether a COMMIT or ROLLBACK reached now has no BEGIN of its own to end: no transaction is open or, in a SQL script, only the
+   * ones its caller had open when the script started (issue #14961). Those are the HTTP request's or the embedding application's:
+   * ending one made the statements before it stay stored when a later statement of the script failed, and the statements after it
+   * run outside any transaction of the script.
+   */
+  static boolean endsNoBeginOfItsOwn(final CommandContext context) {
+    final DatabaseInternal database = context.getDatabase();
+    final int levels = database.isTransactionActive() ? database.getNestedTransactions() : 0;
+    return levels <= Math.max(0, context.getScriptCallerTransactionLevels());
   }
 
   @Override
