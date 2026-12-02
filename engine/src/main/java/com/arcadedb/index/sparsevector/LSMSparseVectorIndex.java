@@ -1114,9 +1114,12 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
 
   /**
    * The query weights actually scored: the caller's, times each dim's IDF when the index was created with
-   * {@code modifier = "IDF"}. The IDF is a property of the TYPE (its document frequency over every bucket index, against
-   * its record count), so it is the same whichever bucket index resolves it, and a caller searching several bucket indexes
-   * resolves it once and passes the result to the {@code *Weighted} searches instead of letting each one count again.
+   * {@code modifier = "IDF"}. The IDF is a property of the TYPE INDEX (its document frequency over every bucket index, against
+   * the record count of the buckets of those indexes, the buckets of a sub-type included), so it is the same whichever bucket
+   * index resolves it, and a caller searching several bucket indexes resolves it once and passes the result to the
+   * {@code *Weighted} searches instead of letting each one count again. As it is made of what every one of those buckets
+   * holds, the record count asks the read permission of each of them, the super type's buckets included when a sub-type is
+   * searched.
    * <p>
    * Every bucket index of the type counts its own postings, concurrently on the {@link SparseVectorScoringPool} as the
    * per-bucket searches of a fan-out are, so the counting takes about what counting one bucket's postings does. It runs on
