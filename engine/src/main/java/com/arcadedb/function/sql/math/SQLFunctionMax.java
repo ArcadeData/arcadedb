@@ -53,7 +53,7 @@ public class SQLFunctionMax extends SQLAggregatedFunction {
         for (Object subitem : MultiValue.getMultiValueIterable(item)) {
           if (subitem instanceof Number subNumber && max instanceof Number maxNumber &&//
               !subitem.getClass().equals(max.getClass())) {
-            final Number[] converted = Type.castComparableNumber(subNumber, maxNumber);
+            final Number[] converted = Type.castOrderableNumber(subNumber, maxNumber);
             subitem = converted[0];
             max = converted[1];
           }
@@ -63,7 +63,7 @@ public class SQLFunctionMax extends SQLAggregatedFunction {
       } else {
         if (item instanceof Number number && max instanceof Number number1 &&//
             !item.getClass().equals(max.getClass())) {
-          final Number[] converted = Type.castComparableNumber(number, number1);
+          final Number[] converted = Type.castOrderableNumber(number, number1);
           item = converted[0];
           max = converted[1];
         }
@@ -95,8 +95,8 @@ public class SQLFunctionMax extends SQLAggregatedFunction {
       // FIRST TIME
       context = max;
     else {
-      if (context instanceof Number number && max instanceof Number number1 && !Type.castComparableNumberIsIdentity(number, number1)) {
-        final Number[] casted = Type.castComparableNumber(number, number1);
+      if (context instanceof Number number && max instanceof Number number1 && number.getClass() != number1.getClass()) {
+        final Number[] casted = Type.castOrderableNumber(number, number1);
         context = casted[0];
         max = casted[1];
       }

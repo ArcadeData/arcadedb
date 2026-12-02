@@ -2390,24 +2390,6 @@ public enum Type {
     return false;
   }
 
-  /**
-   * Whether {@link #castComparableNumber(Number, Number)} would leave both of its operands exactly as they are: two
-   * numbers of one class, and not a pair of {@link BigDecimal}s (a pair of decimals is stripped of its trailing zeros,
-   * so the cast is not the identity for it).
-   * <p>
-   * The cast answers a fresh pair of numbers on every call, so a caller that folds a value into a running one asks
-   * this first: the fold of a column of one numeric type - what a typed column holds - is the case where the pair
-   * says nothing, and an aggregation over a million rows allocated a million pairs to say it.
-   *
-   * @param left  the first operand
-   * @param right the second operand
-   *
-   * @return {@code true} when the cast would change neither operand
-   */
-  public static boolean castComparableNumberIsIdentity(final Number left, final Number right) {
-    return left.getClass() == right.getClass() && !(left instanceof BigDecimal);
-  }
-
   public static Number[] castComparableNumber(Number left, Number right) {
     // CHECK FOR CONVERSION
     if (left instanceof Short) {
@@ -2655,6 +2637,27 @@ public enum Type {
     }
 
     return new Number[] { left, right };
+  }
+
+  /**
+   * The pair {@link #castComparableNumber(Number, Number)} answers, for a caller that orders the two numbers and answers one of
+   * them as they are (min(), max(), the STATS facet): two numbers of different classes still meet in their common class, but an
+   * operand the cast leaves in its own class comes back as it was. The cast strips a pair of decimals of their trailing zeros
+   * for an equality (#7613), so the answer was a DECIMAL with a scale no row holds, {@code 200} coming back as {@code 2E+2}
+   * (#14932). {@link BigDecimal#compareTo} ignores the scale, so the order of the pair is the same.
+   *
+   * @param left  the first operand
+   * @param right the second operand
+   *
+   * @return the pair in a common class, each operand the cast did not move to another class as it was given
+   */
+  public static Number[] castOrderableNumber(final Number left, final Number right) {
+    final Number[] pair = castComparableNumber(left, right);
+    if (pair[0].getClass() == left.getClass())
+      pair[0] = left;
+    if (pair[1].getClass() == right.getClass())
+      pair[1] = right;
+    return pair;
   }
 
   /**
