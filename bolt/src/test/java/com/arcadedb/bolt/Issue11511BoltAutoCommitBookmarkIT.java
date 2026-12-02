@@ -30,8 +30,15 @@ import org.neo4j.driver.GraphDatabase;
 import org.neo4j.driver.Session;
 import org.neo4j.driver.SessionConfig;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -83,6 +90,34 @@ public class Issue11511BoltAutoCommitBookmarkIT extends BaseBoltServerTest {
       }
     }
     assertThat(seen).hasSize(200);
+  }
+
+  /** The sequence is the server's, not the connection's: transactions of different connections finishing together never share one. */
+  @Test
+  void bookmarksOfConcurrentConnectionsAreAllDifferent() throws Exception {
+    final int connections = 4;
+    final int queriesEach = 100;
+    final Set<String> seen = ConcurrentHashMap.newKeySet();
+    final ExecutorService executor = Executors.newFixedThreadPool(connections);
+    try (final Driver driver = driver()) {
+      final List<Future<?>> runs = new ArrayList<>();
+      for (int c = 0; c < connections; c++)
+        runs.add(executor.submit(() -> {
+          try (final Session session = driver.session(SessionConfig.forDatabase(getDatabaseName()))) {
+            for (int i = 0; i < queriesEach; i++) {
+              session.run("RETURN 1").consume();
+              for (final Bookmark bookmark : session.lastBookmarks())
+                assertThat(seen.add(bookmark.value())).as("bookmark %s was handed out twice", bookmark.value()).isTrue();
+            }
+          }
+        }));
+      // A generous wait only to not hang the build: what is asserted is the bookmarks, never the time
+      for (final Future<?> run : runs)
+        run.get(120, TimeUnit.SECONDS);
+    } finally {
+      executor.shutdownNow();
+    }
+    assertThat(seen).hasSize(connections * queriesEach);
   }
 
   /** On the wire: the last SUCCESS of an auto-commit stream carries it, and that of a stream inside a transaction does not. */

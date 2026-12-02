@@ -234,7 +234,7 @@ public class BoltNetworkExecutor extends Thread {
   /** What every bookmark this server issues starts with; a bookmark that does not is refused (issue #13680). */
   private static final String BOOKMARK_PREFIX = "arcade:tx:";
   /** The last bookmark handed out by any connection of this server: the next one is above it (see {@link #generateBookmark()}). */
-  private static final AtomicLong LAST_BOOKMARK      = new AtomicLong();
+  private static final AtomicLong LAST_BOOKMARK = new AtomicLong();
   /** How {@code SHOW TRANSACTIONS} and {@code list queries} name this connection (issue #9689). */
   private final String connectionId = "bolt-" + LAST_CONNECTION_ID.incrementAndGet();
 
@@ -2264,8 +2264,8 @@ public class BoltNetworkExecutor extends Thread {
    * same millisecond (an auto-commit pair, which a client chains through {@code Session.lastBookmarks()}) never share one.
    */
   private static String generateBookmark() {
-    final long now = System.currentTimeMillis();
-    return BOOKMARK_PREFIX + LAST_BOOKMARK.updateAndGet(last -> Math.max(last + 1, now));
+    // A lambda that captures nothing is one shared instance: no allocation per call, on the path of every completed statement
+    return BOOKMARK_PREFIX + LAST_BOOKMARK.accumulateAndGet(System.currentTimeMillis(), (last, now) -> Math.max(last + 1, now));
   }
 
   /**
