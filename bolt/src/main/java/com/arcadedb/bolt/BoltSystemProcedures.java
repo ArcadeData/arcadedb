@@ -57,6 +57,7 @@ import java.util.stream.Stream;
 final class BoltSystemProcedures {
   private static final Object[] NO_ARGS       = new Object[0];
   private static final String   CALL_PREFIX   = "call ";
+  private static final String   SHOW_PREFIX   = "show ";
   /** Real probes are tiny; a longer statement is never matched, which also bounds the regex work on client input. */
   private static final int      MAX_PROBE_LENGTH = 4096;
   // One alternation, so each region is taken by whichever opener comes first: an apostrophe inside a block comment
@@ -182,7 +183,7 @@ final class BoltSystemProcedures {
    * @return the normalized form used by every anchored match
    */
   static String normalize(final String query) {
-    return WHITESPACE.matcher(stripCommentsAfterCall(stripLeadingComments(query.trim())).toLowerCase(Locale.ROOT))
+    return WHITESPACE.matcher(stripCommentsAfterKeyword(stripLeadingComments(query.trim())).toLowerCase(Locale.ROOT))
         .replaceAll(" ");
   }
 
@@ -216,11 +217,12 @@ final class BoltSystemProcedures {
   }
 
   /**
-   * Drops the comments between the {@code CALL} a statement opens with and what it calls, so that
+   * Drops the comments between the {@code CALL} or the {@code SHOW} a statement opens with and what it calls or lists, so that
    * {@code CALL /*+ OGM READ_ONLY *&#47; dbms.components()} - the hint Neo4j-OGM tags every read-only statement with - anchors
-   * like the bare call (issue #13583). Neo4j skips such a comment, and so does the Cypher lexer; the procedures served only
-   * here have no engine to fall back on, so missing the call answered ProcedureNotFound. Done on the raw text, for the
-   * reason {@link #stripLeadingComments(String)} gives.
+   * like the bare call (issue #13583), and {@code SHOW /* metadata *&#47; PROCEDURES} like the bare command, which is what the
+   * Cypher lexer, and Neo4j, make of both. The procedures served only here have no engine to fall back on, so missing the call
+   * answered ProcedureNotFound, and a listing the engine ran instead of this layer lacked the calls this layer serves. Done on the
+   * raw text, for the reason {@link #stripLeadingComments(String)} gives.
    * <p>
    * Only the comments are removed: what follows them is anchored and checked as it always was, so a commented call that
    * goes on with a write is still the engine's.
@@ -228,19 +230,22 @@ final class BoltSystemProcedures {
    *
    * @param statement the statement with its leading comments already dropped
    *
-   * @return the statement as it was when no comment follows its {@code CALL}, else {@code call } and what the comments hid
+   * @return the statement as it was when no comment follows its opening keyword, else the keyword and what the comments hid
    */
-  private static String stripCommentsAfterCall(final String statement) {
-    final int keywordEnd = CALL_PREFIX.length() - 1;
-    if (!statement.regionMatches(true, 0, CALL_PREFIX, 0, keywordEnd))
+  private static String stripCommentsAfterKeyword(final String statement) {
+    final String prefix = statement.regionMatches(true, 0, CALL_PREFIX, 0, CALL_PREFIX.length() - 1) ?
+        CALL_PREFIX :
+        statement.regionMatches(true, 0, SHOW_PREFIX, 0, SHOW_PREFIX.length() - 1) ? SHOW_PREFIX : null;
+    if (prefix == null)
       return statement;
+    final int keywordEnd = prefix.length() - 1;
     int pos = keywordEnd;
     while (pos < statement.length() && Character.isWhitespace(statement.charAt(pos)))
       ++pos;
     // The common statement has no comment here and is returned as it came, without a copy
     if (!statement.startsWith("//", pos) && !statement.startsWith("/*", pos))
       return statement;
-    return CALL_PREFIX + stripLeadingComments(statement.substring(pos));
+    return prefix + stripLeadingComments(statement.substring(pos));
   }
 
   /**

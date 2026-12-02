@@ -36,6 +36,7 @@ import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.SQLFunction;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -219,6 +220,18 @@ public final class CypherRoutineCommands {
             continue;
           byName.putIfAbsent(name, functionRow(name, null, name + "(...)", false, false, allColumns));
         }
+
+      // The SQL functions, which a call reaches under the sql. prefix (RETURN sql.abs(-1)): last, as the prefix is an explicit way in
+      // and no name above starts with it
+      for (final String sqlName : new TreeSet<>(sqlFunctions.getFunctionNames())) {
+        // No description and no syntax: a SQL function describes itself from the parameters it is configured with for one call, and
+        // asked unconfigured it throws. Whether it aggregates depends on them too (sql.max(x) does, sql.max(x, y) does not), so it is
+        // asked as the call of one argument, the form the aggregates are written in
+        final SQLFunction function = sqlFunctions.getFunctionInstance(sqlName);
+        function.config(new Object[] { 0 });
+        final String name = "sql." + sqlName;
+        byName.putIfAbsent(name, functionRow(name, null, name + "(...)", false, function.aggregateResults(), allColumns));
+      }
     }
     return new ArrayList<>(byName.values());
   }
