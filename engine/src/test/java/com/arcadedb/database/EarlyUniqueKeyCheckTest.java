@@ -93,6 +93,51 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
     assertThat(database.countType("Euk", false)).isEqualTo(1L);
   }
 
+  /**
+   * {@code SET n:Label} makes the node again under the type of the new label set and deletes the first one, which held its key a moment:
+   * the first write is no claim at the end of the statement (what langchain-neo4j's {@code MERGE (s:__Entity__ {id: row.id}) SET s:$(row.type)}
+   * does for every entity).
+   */
+  @Test
+  void aKeyTheStatementMovedToAnotherLabelSetIsNotADuplicateOfItself() {
+    database.command("opencypher", "CREATE CONSTRAINT FOR (b:Eu) REQUIRE b.id IS UNIQUE").close();
+    database.begin();
+    try {
+      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+      tx.armEarlyUniqueCheck();
+      database.command("opencypher", "CREATE (n:Eu {id: 'foo'}) SET n:Ev").close();
+      tx.checkClaimedUniqueKeys();
+      database.command("opencypher", "MERGE (n:Eu {id: 'bar'}) SET n:Ew").close();
+      database.command("opencypher", "UNWIND ['x', 'y'] AS id MERGE (n:Eu {id: id}) SET n:$(id)").close();
+      tx.checkClaimedUniqueKeys();
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(database.query("opencypher", "MATCH (n:Eu) RETURN count(n) AS c").next().<Long>getProperty("c")).isEqualTo(4L);
+  }
+
+  @Test
+  void aKeyACommittedNodeHoldsIsStillRefusedAfterALabelChange() {
+    database.command("opencypher", "CREATE CONSTRAINT FOR (b:Eu) REQUIRE b.id IS UNIQUE").close();
+    database.command("opencypher", "CREATE (:Eu {id: 'dup'})").close();
+    database.begin();
+    try {
+      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+      tx.armEarlyUniqueCheck();
+      try {
+        database.command("opencypher", "CREATE (n:Eu {id: 'dup'}) SET n:Ev").close();
+      } catch (final DuplicatedKeyException e) {
+        // refused at the write, as it is when no label is set
+        return;
+      }
+      assertThatThrownBy(tx::checkClaimedUniqueKeys).isInstanceOf(DuplicatedKeyException.class).hasMessageContaining("dup");
+    } finally {
+      database.rollback();
+    }
+  }
+
   @Test
   void aKeyOfANonUniqueIndexIsNeverRefused() {
     database.transaction(() -> {

@@ -108,6 +108,38 @@ public class Issue13573BoltUniqueKeyAtStatementIT extends BaseBoltServerTest {
     }
   }
 
+  /**
+   * Verified against Neo4j 5.26.33: langchain-neo4j's entity import. {@code SET n:Label} moves the node to the type of the new label
+   * set, which is no second holder of its key; the statement must run and the transaction commit, in a managed transaction as in an open one.
+   */
+  @Test
+  void aNodeThatMovesToAnotherLabelSetKeepsItsKeyInAStatementOfAnExplicitTransaction() {
+    try (final Driver driver = driver(); final Session session = session(driver)) {
+      session.run("CREATE CONSTRAINT uq7 FOR (n:UQSeven) REQUIRE n.id IS UNIQUE").consume();
+      final String importRows = "UNWIND $data AS row MERGE (source:UQSeven {id: row.id}) SET source += row.properties "
+          + "WITH source, row SET source:$(row.type) WITH source AS node RETURN DISTINCT 'done' AS result";
+      final java.util.Map<String, Object> parameters = java.util.Map.of("data", java.util.List.of(
+          java.util.Map.of("id", "foo", "type", "Foo", "properties", java.util.Map.of()),
+          java.util.Map.of("id", "bar", "type", "Bar", "properties", java.util.Map.of())));
+
+      session.executeWrite(tx -> tx.run(importRows, parameters).list());
+      try (final Transaction tx = session.beginTransaction()) {
+        tx.run("CREATE (n:UQSeven {id: 'baz'}) SET n:Baz").consume();
+        tx.commit();
+      }
+      assertThat(session.run("MATCH (n:UQSeven) RETURN n.id AS id ORDER BY id").list(r -> r.get("id").asString()))
+          .containsExactly("bar", "baz", "foo");
+
+      // the key of a committed node is still refused when the node that takes it also changes its labels
+      try (final Transaction tx = session.beginTransaction()) {
+        final Neo4jException refused = catchThrowableOfType(Neo4jException.class,
+            () -> tx.run("CREATE (n:UQSeven {id: 'foo'}) SET n:Another").consume());
+        assertThat(refused).isNotNull();
+        assertThat(refused.code()).isEqualTo(CONSTRAINT_FAILED);
+      }
+    }
+  }
+
   /** Verified against Neo4j 5.26.33 with the same statements: both succeed there, and commit. */
   @Test
   void aKeyFreedByTheSameStatementIsAccepted() {

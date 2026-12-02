@@ -1330,6 +1330,12 @@ public class TransactionIndexContext {
           ++totalEntries;
 
         if (found.hasNext() || (totalEntries == 1 && !firstEntry.equals(key.rid))) {
+          // An early check asks for the key a statement wrote, some of which the statement has taken back since: SET n:Label creates the
+          // node again under the type of its new label set and deletes the first record, so the key the first record claimed is held by
+          // the second, a record of this transaction that is queued for the index and no committed holder. Commit asks for what is
+          // queued, never for the first write, which is why it did not see it
+          if (!repair && totalEntries == 1 && isQueuedByThisTransaction(typeIndex, key.keyValues, firstEntry.getIdentity()))
+            return false;
           final Set<RID> deleted = deletedKeys.of(typeIndex, key.keyValues);
           if (deleted != null && deleted.contains(firstEntry.getIdentity()))
             // DELETED IN TX
@@ -1367,6 +1373,22 @@ public class TransactionIndexContext {
           }
         }
       }
+    }
+    return false;
+  }
+
+  /** Whether this transaction queues an ADD or a REPLACE of {@code keyValues} for {@code rid} in a bucket index of {@code typeIndex}. */
+  private boolean isQueuedByThisTransaction(final TypeIndex typeIndex, final Object[] keyValues, final RID rid) {
+    if (typeIndex == null)
+      return false;
+    final ComparableKey comparableKey = new ComparableKey(keyValues);
+    for (final Index bucketIndex : typeIndex.getIndexesByKeys(keyValues)) {
+      final TreeMap<ComparableKey, Map<IndexKey, IndexKey>> lane = indexEntries.get(bucketIndex.getName());
+      final Map<IndexKey, IndexKey> queued = lane != null ? lane.get(comparableKey) : null;
+      if (queued != null)
+        for (final IndexKey entry : queued.values())
+          if ((entry.operation == IndexKey.IndexKeyOperation.ADD || entry.operation == IndexKey.IndexKeyOperation.REPLACE) && rid.equals(entry.rid))
+            return true;
     }
     return false;
   }
