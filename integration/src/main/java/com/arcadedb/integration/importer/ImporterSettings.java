@@ -306,9 +306,25 @@ public class ImporterSettings {
     } catch (final RuntimeException e) {
       throw new IllegalArgumentException("Invalid value '" + value + "' for -" + name + ": it must be a size such as 100000, 64KB or 2MB");
     }
-    if (parsed < 0)
+    // the sign is read before the conversion to whole bytes drops it: -0.5B is 0 bytes there, and 0 is no limit
+    if (parsed < 0 || isNegative(value))
       throw new IllegalArgumentException("Invalid value '" + value + "' for -" + name + ": it cannot be negative");
     return parsed;
+  }
+
+  /** Whether a size is below zero as written: a minus sign and a digit that is not zero, so "-0" stays the zero it is. */
+  private static boolean isNegative(final String size) {
+    final String trimmed = size.trim();
+    if (!trimmed.startsWith("-"))
+      return false;
+    for (int i = 1; i < trimmed.length(); i++) {
+      final char c = trimmed.charAt(i);
+      if (c >= '1' && c <= '9')
+        return true;
+      if (!Character.isDigit(c) && c != '.')
+        return false;
+    }
+    return false;
   }
 
   public void parseParameter(final String name, String value) {
@@ -318,9 +334,13 @@ public class ImporterSettings {
     value = FileUtils.getStringContent(value);
 
     // READ LATER BY NAME AS RAW TEXT (getIntValue), SO A VALUE THAT IS NOT A NUMBER ONLY FAILED THERE, AS AN UNNAMED NumberFormatException
-    // OR A NegativeArraySizeException FROM THE PARSER, OR WAS NEVER READ AT ALL
+    // OR A NegativeArraySizeException FROM THE PARSER, OR WAS NEVER READ AT ALL. What is read later is the number that was checked here,
+    // not the text it was written as (" 10 " is 10)
+    String optionValue = value;
     switch (name) {
-    case "maxProperties", "maxPropertySize", "maxValueSampling", "objectNestLevel", "m", "beamWidth" -> parseNumber(name, value, 0, Integer.MAX_VALUE);
+    case "maxProperties", "maxPropertySize", "maxValueSampling", "objectNestLevel", "m", "beamWidth" ->
+        optionValue = Long.toString(parseNumber(name, value, 0, Integer.MAX_VALUE));
+    case "analyzingLimitEntries" -> optionValue = Long.toString(parseNumber(name, value, 0, Long.MAX_VALUE));
     default -> {
     }
     }
@@ -331,7 +351,7 @@ public class ImporterSettings {
     case "forceDatabaseCreate" -> forceDatabaseCreate = parseStrictBoolean(name, value);
     case "wal" -> wal = parseStrictBoolean(name, value);
     case "commitEvery" -> commitEvery = (int) parseNumber(name, value, Integer.MIN_VALUE, Integer.MAX_VALUE);
-    case "parallel" -> parallel = Integer.parseInt(value);
+    case "parallel" -> parallel = (int) parseNumber(name, value, 1, Integer.MAX_VALUE);
     case "typeIdProperty" -> typeIdProperty = value;
     case "typeIdUnique" -> typeIdPropertyIsUnique = parseStrictBoolean(name, value);
     case "typeIdType" -> typeIdType = value;
@@ -380,6 +400,6 @@ public class ImporterSettings {
     }
 
     // SAVE THE SETTING IN THE OPTIONS
-    options.put(name, value);
+    options.put(name, optionValue);
   }
 }

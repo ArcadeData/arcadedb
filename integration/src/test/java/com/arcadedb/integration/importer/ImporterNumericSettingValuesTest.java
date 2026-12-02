@@ -40,7 +40,7 @@ class ImporterNumericSettingValuesTest {
   void aValueThatIsNotANumberNamesTheSetting() {
     for (final String name : new String[] { "commitEvery", "parsingLimitEntries", "analysisLimitEntries", "documentsSkipEntries",
         "verticesSkipEntries", "edgesSkipEntries", "expectedVertices", "expectedEdges", "maxProperties", "maxPropertySize",
-        "maxValueSampling", "objectNestLevel" })
+        "maxValueSampling", "objectNestLevel", "parallel", "analyzingLimitEntries" })
       assertThatThrownBy(() -> parse(name, "abc")).isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Invalid value 'abc' for -" + name + ": it must be a whole number");
 
@@ -51,7 +51,7 @@ class ImporterNumericSettingValuesTest {
   @Test
   void aNegativeCountIsRefused() {
     for (final String name : new String[] { "documentsSkipEntries", "parsingLimitEntries", "analysisLimitEntries", "maxProperties",
-        "expectedVertices" })
+        "expectedVertices", "analyzingLimitEntries" })
       assertThatThrownBy(() -> parse(name, "-1")).hasMessageContaining("Invalid value '-1' for -" + name);
   }
 
@@ -71,5 +71,29 @@ class ImporterNumericSettingValuesTest {
     assertThat(settings.commitEvery).isEqualTo(100);
     assertThat(settings.analysisLimitBytes).isEqualTo(64 * 1024L);
     assertThat(settings.documentsSkipEntries).isEqualTo(2L);
+  }
+
+  @Test
+  void aNegativeSizeIsRefusedWhateverItsFraction() {
+    for (final String name : new String[] { "analysisLimitBytes", "parsingLimitBytes" })
+      for (final String value : new String[] { "-0.5B", "-1", "-0.5KB" })
+        assertThatThrownBy(() -> parse(name, value)).hasMessageContaining("Invalid value '" + value + "' for -" + name);
+
+    assertThat(parse("parsingLimitBytes", "0").parsingLimitBytes).isZero();
+  }
+
+  @Test
+  void theValueReadLaterIsTheNumberThatWasChecked() {
+    final ImporterSettings settings = parse("maxProperties", " 10 ");
+    settings.parseParameter("analyzingLimitEntries", " 7 ");
+
+    assertThat(settings.getIntValue("maxProperties", 0)).isEqualTo(10);
+    assertThat(settings.getLongValue("analyzingLimitEntries", 0)).isEqualTo(7L);
+  }
+
+  @Test
+  void parallelIsAtLeastOne() {
+    assertThatThrownBy(() -> parse("parallel", "0")).hasMessageContaining("Invalid value '0' for -parallel");
+    assertThat(parse("parallel", "4").parallel).isEqualTo(4);
   }
 }
