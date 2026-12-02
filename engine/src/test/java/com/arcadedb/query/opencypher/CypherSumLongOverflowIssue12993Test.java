@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ArithmeticErrorException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -141,6 +142,17 @@ class CypherSumLongOverflowIssue12993Test extends TestHelper {
         database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, true);
       }
     }
+  }
+
+  @Test
+  void aListOperandIsStillATypeErrorAndTheSqlSumStillAddsIt() {
+    // THE OVERFLOW-CHECKED sum() IS REACHED THROUGH THE SAME BRIDGE AS THE OTHER NUMERIC AGGREGATIONS (ISSUE #13516)
+    for (final String query : new String[] { "UNWIND [1, [1, 2], 2] AS x RETURN sum(x) AS v",
+        "UNWIND [1, [1, 2], 2] AS x RETURN sum(DISTINCT x) AS v" })
+      assertThatThrownBy(() -> single(query))//
+          .as(query)//
+          .isInstanceOf(TypeMismatchException.class);
+    assertThat(single("UNWIND [1, [1, 2], 2] AS x RETURN sql.sum(x) AS v")).isEqualTo(6L);
   }
 
   @Test

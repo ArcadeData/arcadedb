@@ -501,6 +501,17 @@ public class CypherFunctionFactory {
   }
 
   /**
+   * The openCypher {@code sum()}: an integral total past the {@code long} range is a {@code long overflow} (issue #12993), and a
+   * LIST or MAP operand is a type error, as for the other numeric aggregations (issue #13516), so it goes through the same bridge
+   * with the domain of {@link #NUMERIC_AGGREGATE_DOMAINS}.
+   */
+  private static StatelessFunction createCypherSum(final boolean distinct) {
+    final StatelessFunction sum = new CypherNumericAggregateBridge(new CypherSumFunction(), "sum",
+        NUMERIC_AGGREGATE_DOMAINS.get("sum"));
+    return distinct ? new DistinctAggregationWrapper(sum) : sum;
+  }
+
+  /**
    * Create executor for Cypher-specific functions.
    *
    * @param functionName the function name (lowercase)
@@ -602,8 +613,7 @@ public class CypherFunctionFactory {
       case "valuetype" -> new ValueTypeFunction();
       // Aggregation functions
       case "avg" -> distinct ? new DistinctAggregationWrapper(new CypherAvgFunction()) : new CypherAvgFunction();
-      case "sum" -> distinct ? new DistinctAggregationWrapper(new SQLFunctionBridge(new CypherSumFunction(), "sum")) :
-          new SQLFunctionBridge(new CypherSumFunction(), "sum");
+      case "sum" -> createCypherSum(distinct);
       case "collect", "collect_list" -> distinct ? new CollectDistinctFunction() : new CollectFunction();
       case "min" -> distinct ? new DistinctAggregationWrapper(new CypherMinFunction()) : new CypherMinFunction();
       case "max" -> distinct ? new DistinctAggregationWrapper(new CypherMaxFunction()) : new CypherMaxFunction();
