@@ -453,7 +453,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * It also refuses a header that names a column twice (issue #14230). The comparison is case-sensitive, like property names, so
    * {@code a} and {@code A} are two distinct columns.
    *
-   * @param names         the header's column names, in order
+   * @param names          the header's column names, in order
    * @param headerSetting  the route's own header setting ({@code documentsHeader}, {@code verticesHeader} or
    *                       {@code edgesHeader})
    * @param fromTheSetting true when the names came from that setting, false when they are the first line of the file
