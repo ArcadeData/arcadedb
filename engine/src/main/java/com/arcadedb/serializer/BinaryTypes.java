@@ -32,12 +32,14 @@ import org.locationtech.spatial4j.shape.Shape;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
+import java.time.Period;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
@@ -213,7 +215,10 @@ public class BinaryTypes {
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_OFFSET_TIME;
     else if (value instanceof LocalTime)
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_LOCAL_TIME;
-    else if (value instanceof CypherDuration)
+    else if (value instanceof CypherDuration || value instanceof Duration || value instanceof Period)
+      // A java.time.Duration (WHAT SQL date - date ANSWERS) OR Period IS THE DURATION A DECLARED DURATION PROPERTY CONVERTS IT TO:
+      // IT USED TO FALL TO THE UNKNOWN BRANCH BELOW, SO THE PROPERTY WAS LEFT OUT OF THE RECORD AND A LIST OR MAP ELEMENT BECAME
+      // null (ISSUE #13935). BinarySerializer CONVERTS IT TO THE CypherDuration IT WRITES
       type = propertyType != null ? propertyType.getType().getBinaryType() : TYPE_DURATION;
     else if (value instanceof OffsetDateTime time) {
       if (propertyType != null)

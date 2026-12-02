@@ -914,7 +914,9 @@ public class BinarySerializer {
       break;
     }
     case BinaryTypes.TYPE_DURATION: {
-      final CypherDuration duration = (CypherDuration) value;
+      // A java.time.Duration OR Period IS STORED AS THE CypherDuration A DECLARED DURATION PROPERTY CONVERTS IT TO (ISSUE #13935)
+      final CypherDuration duration =
+          value instanceof CypherDuration cypherDuration ? cypherDuration : (CypherDuration) Type.convert(database, value, CypherDuration.class);
       content.putNumber(duration.getMonths());
       content.putNumber(duration.getDays());
       content.putNumber(duration.getSeconds());
