@@ -160,15 +160,6 @@ class GrpcTypeConverter {
    * values of one outgoing message.
    */
   static GrpcValue toGrpcValue(final Object o, final GrpcEncodingBudget budget) {
-    budget.descend(o);
-    try {
-      return encodeValue(o, budget);
-    } finally {
-      budget.ascend(o);
-    }
-  }
-
-  private static GrpcValue encodeValue(final Object o, final GrpcEncodingBudget budget) {
     budget.chargeValue();
 
     final GrpcValue scalar = toGrpcScalar(o);
@@ -251,33 +242,45 @@ class GrpcTypeConverter {
    * that asked for it with {@link GrpcPackedArrays#HEADER}, and as a list otherwise (issue #11714).
    * <p>
    * Each element is encoded by {@code element} as it is reached, and charged to {@code budget} there (the map keys here), so the
-   * encoding stops once the message would be larger than the budget allows.
+   * encoding stops once the message would be larger than the budget allows. The nesting is counted here too, around the elements
+   * of each container this method opens, so the encoding stops as well once a value would sit deeper than a client reads
+   * (issue #14141).
    */
   static GrpcValue toGrpcContainer(final Object o, final Function<Object, GrpcValue> element, final GrpcEncodingBudget budget) {
     if (o instanceof Map<?, ?> map) {
       final GrpcMap.Builder mb = GrpcMap.newBuilder();
-      for (final Map.Entry<?, ?> entry : map.entrySet()) {
-        final String key = String.valueOf(entry.getKey());
-        budget.charge(key.length());
-        mb.putEntries(key, element.apply(entry.getValue()));
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+      try {
+        for (final Map.Entry<?, ?> entry : map.entrySet()) {
+          final String key = String.valueOf(entry.getKey());
+          budget.charge(key.length());
+          mb.putEntries(key, element.apply(entry.getValue()));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
       }
       return GrpcValue.newBuilder().setMapValue(mb.build()).build();
     }
 
     if (o instanceof Iterable<?> iterable)
-      return toGrpcList(iterable.iterator(), element);
+      return toGrpcList(iterable.iterator(), element, budget);
     if (o instanceof Iterator<?> iterator)
-      return toGrpcList(iterator, element);
+      return toGrpcList(iterator, element, budget);
 
     if (o.getClass().isArray()) {
       if (o instanceof float[] floats && GrpcPackedArraysInterceptor.requested())
-        return GrpcPackedArrays.encode(floats);
+        return budget.placed(GrpcPackedArrays.encode(floats));
       if (o instanceof double[] doubles && GrpcPackedArraysInterceptor.requested())
-        return GrpcPackedArrays.encode(doubles);
+        return budget.placed(GrpcPackedArrays.encode(doubles));
       final GrpcList.Builder lb = GrpcList.newBuilder();
       final int len = Array.getLength(o);
-      for (int i = 0; i < len; i++)
-        lb.addValues(element.apply(Array.get(o, i)));
+      budget.descend(GrpcEncodingBudget.LIST_LEVELS);
+      try {
+        for (int i = 0; i < len; i++)
+          lb.addValues(element.apply(Array.get(o, i)));
+      } finally {
+        budget.ascend(GrpcEncodingBudget.LIST_LEVELS);
+      }
       // a primitive numeric array keeps its class on the client (issue #12189)
       final GrpcValue.Builder vb = GrpcValue.newBuilder().setListValue(lb.build());
       final String logicalType = GrpcArrayCodec.logicalTypeOf(o);
@@ -289,10 +292,16 @@ class GrpcTypeConverter {
     return null;
   }
 
-  private static GrpcValue toGrpcList(final Iterator<?> iterator, final Function<Object, GrpcValue> element) {
+  private static GrpcValue toGrpcList(final Iterator<?> iterator, final Function<Object, GrpcValue> element,
+      final GrpcEncodingBudget budget) {
     final GrpcList.Builder lb = GrpcList.newBuilder();
-    while (iterator.hasNext())
-      lb.addValues(element.apply(iterator.next()));
+    budget.descend(GrpcEncodingBudget.LIST_LEVELS);
+    try {
+      while (iterator.hasNext())
+        lb.addValues(element.apply(iterator.next()));
+    } finally {
+      budget.ascend(GrpcEncodingBudget.LIST_LEVELS);
+    }
     return GrpcValue.newBuilder().setListValue(lb.build()).build();
   }
 
