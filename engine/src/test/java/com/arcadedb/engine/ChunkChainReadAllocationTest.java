@@ -38,10 +38,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * Regression for issue #13244: reading a record that outgrew its page, a head chunk
- * and a short tail on another page, copied each chunk twice, once when the walk kept it and once into the record, and sized the walk's
- * bookkeeping arrays for eight chunks. A bucket whose records were all grown by one small property (the "add a property to every
- * record" migration) read each of them at more than four times its size.
+ * Regression for issue #13244: reading a record that outgrew its page (a head chunk and a short tail on another page) copied each
+ * chunk twice, once when the walk kept it and once into the record, and sized the walk's bookkeeping arrays for eight chunks. A
+ * bucket whose records were all grown by one small property (the "add a property to every record" migration) read each of them at
+ * more than four times its size.
  * <p>
  * Measured by the bytes the reading thread allocates, which are exact per thread, and never by time.
  *
