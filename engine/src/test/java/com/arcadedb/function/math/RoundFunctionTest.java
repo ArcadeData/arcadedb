@@ -60,4 +60,17 @@ class RoundFunctionTest {
     assertThat(fn.execute(new Object[] { 2.341, 2, "FLOOR" }, null)).isEqualTo(2.34);
     assertThat(fn.execute(new Object[] { 2.341, 2, "CEILING" }, null)).isEqualTo(2.35);
   }
+
+  // An explicit null precision answers null for every value, as round(1.5, null) already did: a NaN or an infinite value
+  // returned early and answered itself (issue #15010).
+  @Test
+  void nullPrecisionPropagatesForANonFiniteValue() {
+    assertThat(fn.execute(new Object[] { 1.5, null }, null)).isNull();
+    assertThat(fn.execute(new Object[] { Double.NaN, null }, null)).isNull();
+    assertThat(fn.execute(new Object[] { Double.POSITIVE_INFINITY, null }, null)).isNull();
+    assertThat(fn.execute(new Object[] { Double.NEGATIVE_INFINITY, null, "UP" }, null)).isNull();
+    // a non-finite value with a precision, or alone, is still answered as itself
+    assertThat((Double) fn.execute(new Object[] { Double.NaN, 2 }, null)).isNaN();
+    assertThat(fn.execute(new Object[] { Double.POSITIVE_INFINITY }, null)).isEqualTo(Double.POSITIVE_INFINITY);
+  }
 }
