@@ -77,6 +77,13 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
    */
   private final static int                TIMESERIES_CHUNK_SIZE = 1_000;
   private              OutputStreamWriter writer;
+  /**
+   * Test seam, {@code null} in production: called once the vertices are written and before the documents and the edges, so a test
+   * can commit a change between the two walks of a database that is being written to.
+   */
+  static volatile      Runnable           afterVerticesForTesting;
+  /** The vertices written so far, or null when the edges are not to be matched with them (see {@link #exportDatabase}). */
+  private              ExportedVertices   exportedVertices;
   protected final      JSONObject         sharedJson = new JSONObject();
   /** The vertex types a type filter kept, or null when no type filter is set. */
   private              Set<String>        vertexTypesOfTheExport;
@@ -175,7 +182,18 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           .setIncludeVertexEdgeMetadata(false)
           .setPrecisionAwareTemporals(true);
 
+      // THE EDGES ARE EXPORTED ONLY WITH BOTH OF THEIR VERTICES. THE VERTICES ARE WALKED FIRST AND THE EDGES AFTER, AND A DATABASE THAT
+      // IS WRITTEN TO IN BETWEEN HOLDS EDGES WHOSE VERTEX THE FIRST WALK DID NOT SEE: A LINE OF THE FILE THAT NAMES A VERTEX THE FILE
+      // DOES NOT HOLD, WHICH THE IMPORTER REFUSES ("Out vertex not found") AND THE WHOLE IMPORT FAILS AFTER AN EXPORT THAT REPORTED
+      // SUCCESS. NOT WHEN NO VERTEX TYPE IS EXPORTED (THE EDGES ALONE ARE WHAT WAS ASKED FOR) OR WHEN includeRecords NAMES THE RECORDS
+      // TO KEEP ITSELF
+      exportedVertices = settings.includeRecords == null && !vertexTypes.isEmpty() ? new ExportedVertices() : null;
+
       exportVertices(vertexTypes, graphSerializer);
+
+      final Runnable afterVertices = afterVerticesForTesting;
+      if (afterVertices != null)
+        afterVertices.run();
       exportDocuments(documentTypes, graphSerializer);
       exportEdges(edgeTypes, graphSerializer);
       // NO EDGE TYPE SELECTED, NO EDGE TO FIND: THE WALK READS EVERY VERTEX, SO IT IS SKIPPED RATHER THAN RUN TO FILTER OUT ALL
@@ -208,6 +226,8 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
             continue;
 
           writeJsonLine("v", typed(record, graphSerializer));
+          if (exportedVertices != null)
+            exportedVertices.add(record.getIdentity());
           context.vertices.incrementAndGet();
         } catch (Exception e) {
           context.skippedRecords.incrementAndGet();
@@ -303,16 +323,23 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
    * record list ({@code includeRecords}) names the records to keep itself.
    */
   private boolean hasEndpointOutsideTheSelectedTypes(final RID out, final RID in) {
-    if (vertexTypesOfTheExport == null)
-      return false;
+    if (vertexTypesOfTheExport != null) {
+      final Schema schema = database.getSchema();
+      if (!vertexTypesOfTheExport.contains(schema.getTypeNameByBucketId(out.getBucketId())) || !vertexTypesOfTheExport.contains(
+          schema.getTypeNameByBucketId(in.getBucketId()))) {
+        context.skippedEdges.incrementAndGet();
+        return true;
+      }
+    }
 
-    final Schema schema = database.getSchema();
-    if (vertexTypesOfTheExport.contains(schema.getTypeNameByBucketId(out.getBucketId())) && vertexTypesOfTheExport.contains(
-        schema.getTypeNameByBucketId(in.getBucketId())))
-      return false;
+    // A VERTEX CREATED AFTER THE VERTICES WERE WALKED IS OF A SELECTED TYPE AND IS NOT IN THE FILE EITHER: ONLY THE VERTICES THE
+    // EXPORT WROTE COUNT. NOT CHECKED WHEN NO VERTEX TYPE IS EXPORTED OR includeRecords NAMES THE RECORDS (exportedVertices IS NULL)
+    if (exportedVertices != null && (!exportedVertices.contains(out) || !exportedVertices.contains(in))) {
+      context.skippedEdges.incrementAndGet();
+      return true;
+    }
 
-    context.skippedEdges.incrementAndGet();
-    return true;
+    return false;
   }
 
   private void exportDocuments(final List<String> documentTypes, final JsonGraphSerializer graphSerializer) throws IOException {
