@@ -39,6 +39,7 @@ import javax.xml.stream.XMLStreamReader;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.logging.Level;
 
 public class XMLImporterFormat implements FormatImporter {
@@ -48,6 +49,14 @@ public class XMLImporterFormat implements FormatImporter {
       final ImporterContext context, final ImporterSettings settings) throws IOException {
     try {
       final int objectNestLevel = settings.getIntValue("objectNestLevel", 1);
+
+      // THE ROUTE'S -*SkipEntries AND -*PropertiesInclude, RESOLVED ONCE: -vertices READS THE VERTEX ONES, -documents AND THE
+      // -url ROUTE (DATABASE, WHICH STORES VERTICES FOR BACKWARD COMPATIBILITY) THE DOCUMENT ONES, AS CSVImporterFormat.skipEntries()
+      // MAPS DOCUMENT, DATABASE TO -documentsSkipEntries (ISSUE #14277)
+      final boolean vertexRoute = entityType == AnalyzedEntity.EntityType.VERTEX;
+      final Long skipEntries = vertexRoute ? settings.verticesSkipEntries : settings.documentsSkipEntries;
+      final Set<String> includedProperties = ImporterSettings.includedProperties(
+          vertexRoute ? settings.vertexPropertiesInclude : settings.documentPropertiesInclude);
 
       final XMLInputFactory xmlFactory = newXmlInputFactory();
       final XMLStreamReader xmlReader = xmlFactory.createXMLStreamReader(parser.getInputStream());
@@ -120,15 +129,15 @@ public class XMLImporterFormat implements FormatImporter {
           if (nestLevel == objectNestLevel) {
             context.parsed.incrementAndGet();
 
-            // -documentsSkipEntries / -verticesSkipEntries DROP THE FIRST N OBJECTS (THE URL ROUTE IS THE DOCUMENTS ROUTE), COUNTED IN
-            // skippedRecords
-            final Long skipEntries = entityType == AnalyzedEntity.EntityType.VERTEX ? settings.verticesSkipEntries : settings.documentsSkipEntries;
+            // -documentsSkipEntries / -verticesSkipEntries DROP THE FIRST N OBJECTS, COUNTED IN skippedRecords. A SKIPPED OBJECT
+            // IS STILL PARSED, SO IT COUNTS TOWARDS -parsingLimitEntries BELOW, AS A SKIPPED JSON RECORD DOES. THE break LEAVES
+            // ONLY THE switch: THE LIMIT CHECK STILL RUNS, AND THE NEXT OBJECT'S START_ELEMENT CLEARS object AND lastName
             if (skipEntries != null && context.parsed.get() <= skipEntries) {
               context.skippedRecords.incrementAndGet();
               break;
             }
-            final Map<String, Object> kept = ImporterSettings.includeOnly(object,
-                entityType == AnalyzedEntity.EntityType.VERTEX ? settings.vertexPropertiesInclude : settings.documentPropertiesInclude);
+            // IN PLACE: object IS CLEARED AT THE NEXT OBJECT'S START_ELEMENT, AND fromMap() BELOW COPIES IT
+            ImporterSettings.retainIncluded(object, includedProperties);
 
             // Create record based on entityType
             final MutableDocument record;
@@ -138,7 +147,7 @@ public class XMLImporterFormat implements FormatImporter {
                 database.getSchema().createDocumentType(entityName);
 
               record = database.newDocument(entityName);
-              record.fromMap(kept);
+              record.fromMap(object);
               database.async().createRecord(record, newDocument -> context.createdDocuments.incrementAndGet());
             } else if (entityType == AnalyzedEntity.EntityType.VERTEX || entityType == AnalyzedEntity.EntityType.DATABASE) {
               // DATABASE creates vertices for backward compatibility
@@ -153,7 +162,7 @@ public class XMLImporterFormat implements FormatImporter {
               }
 
               record = database.newVertex(entityName);
-              record.fromMap(kept);
+              record.fromMap(object);
               database.async().createRecord(record, newDocument -> context.createdVertices.incrementAndGet());
             } else {
               throw new IllegalArgumentException("XMLImporterFormat only supports DOCUMENT and VERTEX entity types, got: " + entityType);

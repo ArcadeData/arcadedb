@@ -23,6 +23,7 @@ import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.StringUtils;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -177,23 +178,32 @@ public class ImporterSettings {
   }
 
   /**
-   * The entries of {@code properties} a {@code *PropertiesInclude} setting keeps: all of them for {@code *} (the default), else only
-   * the names in the comma-separated list. The delimited-text importers apply the list to their columns; the JSON and XML importers
-   * apply it here, to the properties of a record, so the same setting means the same on every format.
+   * The property names a {@code *PropertiesInclude} setting keeps, or null when it keeps them all ({@code *}, the default, or a
+   * blank value). The names are trimmed, so {@code "a, b"} keeps {@code a} and {@code b}. Resolved once per import, before the
+   * record loop, and applied to each record with {@link #retainIncluded(Map, Set)}: the delimited-text importers apply the list to
+   * their columns, the JSON and XML importers to the properties of a record, so the same setting means the same on every format.
    */
-  public static Map<String, Object> includeOnly(final Map<String, Object> properties, final String include) {
+  public static Set<String> includedProperties(final String include) {
     if (include == null || include.isBlank() || "*".equals(include.trim()))
-      return properties;
+      return null;
 
-    final Set<String> names = new java.util.HashSet<>();
-    for (final String name : include.split(","))
-      names.add(name.trim());
+    final Set<String> names = new HashSet<>();
+    for (final String name : include.split(",")) {
+      final String trimmed = name.trim();
+      if (!trimmed.isEmpty())
+        names.add(trimmed);
+    }
+    return names;
+  }
 
-    final Map<String, Object> kept = new java.util.LinkedHashMap<>();
-    for (final Map.Entry<String, Object> entry : properties.entrySet())
-      if (names.contains(entry.getKey()))
-        kept.put(entry.getKey(), entry.getValue());
-    return kept;
+  /**
+   * Drops, in place, the entries of {@code properties} whose name is not in {@code included}; a null {@code included} (see
+   * {@link #includedProperties(String)}) keeps them all. In place because the map is the record being read, which the caller owns
+   * and saves right after: a filtered copy per record would only feed the garbage collector.
+   */
+  public static void retainIncluded(final Map<String, Object> properties, final Set<String> included) {
+    if (included != null)
+      properties.keySet().retainAll(included);
   }
 
   public <T> T getValue(final String name, final T defaultValue) {

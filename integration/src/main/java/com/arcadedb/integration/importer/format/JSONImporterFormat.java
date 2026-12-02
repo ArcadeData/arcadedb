@@ -134,8 +134,14 @@ public class JSONImporterFormat implements FormatImporter {
                 "The JSON source holds more than one top-level value: the first object was read and more content follows it. "
                     + "A JSON document is one value: if the source is newline-delimited JSON, wrap its objects in an array",
                 null);
-          if (record instanceof Map)
-            saveTopLevelRecord(database, settings, context, (Map<String, Object>) record);
+          // THE ONE OBJECT IS THE SOURCE'S FIRST ENTRY: -documentsSkipEntries 1 OR MORE SKIPS IT, AS IT SKIPS THE FIRST ENTRY OF AN
+          // ARRAY (ISSUE #14277)
+          if (record instanceof Map) {
+            if (settings.documentsSkipEntries != null && settings.documentsSkipEntries >= 1)
+              context.skippedRecords.incrementAndGet();
+            else
+              saveTopLevelRecord(database, settings, context, (Map<String, Object>) record);
+          }
           return;
         }
 
@@ -239,6 +245,8 @@ public class JSONImporterFormat implements FormatImporter {
     JSONObject mappingObject;
 
     long recordIndex = 0;
+    // -documentPropertiesInclude, RESOLVED ONCE FOR THE WHOLE ARRAY RATHER THAN SPLIT AGAIN FOR EVERY RECORD (ISSUE #14277)
+    final Set<String> includedProperties = ImporterSettings.includedProperties(settings.documentPropertiesInclude);
     // "abort" mode on a transaction the import owns commits every -commitEvery records. "skip" mode commits every record on its
     // own: only a rollback that takes back no other record can keep the rest of the file importable.
     final boolean batched = ownsTransaction && !settings.isSkipOnRowError();
@@ -297,20 +305,24 @@ public class JSONImporterFormat implements FormatImporter {
         final AtomicBoolean recordFailed = new AtomicBoolean();
 
         try {
-          final Object record = parseRecord(reader, settings, context, database, mappingObject, ignore, recordFailed);
-          if (recordFailed.get())
-            throw new ImportException("A nested object/array failed to import, skipping the whole record", null);
+          // -documentsSkipEntries DROPS THE FIRST N ANONYMOUS RECORDS, COUNTED IN skippedRecords AS THE DELIMITED-TEXT IMPORTERS
+          // COUNT THEIRS, AND IN parsed AS A SKIPPED XML OBJECT IS. SKIPPED UNREAD: BUILDING THE MAP OF A RECORD THAT IS THROWN AWAY
+          // ONLY FEEDS THE GARBAGE COLLECTOR. A MAPPED IMPORT KEEPS ITS OWN @ignore DIRECTIVE INSTEAD (ISSUE #14277)
+          if (mappingObject == null && settings.documentsSkipEntries != null && recordIndex <= settings.documentsSkipEntries) {
+            reader.skipValue();
+            context.parsed.incrementAndGet();
+            context.skippedRecords.incrementAndGet();
+          } else {
+            final Object record = parseRecord(reader, settings, context, database, mappingObject, ignore, recordFailed);
+            if (recordFailed.get())
+              throw new ImportException("A nested object/array failed to import, skipping the whole record", null);
 
-          // ONLY A RECORD WITH NO MAPPING AT ALL IS AN ANONYMOUS DOCUMENT. WITH A MAPPING OBJECT, a Map COMING BACK
-          // MEANS createRecord() REFUSED THE RECORD (MISSING @cat/@type, UNRESOLVABLE @type, OR AN EDGE DEFERRED TO
-          // THE MAPPING PHASE) - MATERIALIZING IT INTO settings.documentTypeName SAVED EXACTLY WHAT THE IMPORTER HAD
-          // JUST LOGGED AS SKIPPED (ISSUE #6812)
-          if (record instanceof Map && mappingObject == null) {
-            // -documentsSkipEntries DROPS THE FIRST N RECORDS, COUNTED IN skippedRecords AS THE DELIMITED-TEXT IMPORTERS COUNT THEIRS
-            if (settings.documentsSkipEntries != null && recordIndex <= settings.documentsSkipEntries)
-              context.skippedRecords.incrementAndGet();
-            else
-              saveAnonymousRecord(database, settings, context, (Map<String, Object>) record);
+            // ONLY A RECORD WITH NO MAPPING AT ALL IS AN ANONYMOUS DOCUMENT. WITH A MAPPING OBJECT, a Map COMING BACK
+            // MEANS createRecord() REFUSED THE RECORD (MISSING @cat/@type, UNRESOLVABLE @type, OR AN EDGE DEFERRED TO
+            // THE MAPPING PHASE) - MATERIALIZING IT INTO settings.documentTypeName SAVED EXACTLY WHAT THE IMPORTER HAD
+            // JUST LOGGED AS SKIPPED (ISSUE #6812)
+            if (record instanceof Map && mappingObject == null)
+              saveAnonymousRecord(database, settings, context, (Map<String, Object>) record, includedProperties);
           }
 
           // The flag is cleared BEFORE the call (a commit that pops our nested level leaves somebody else's transaction
@@ -451,7 +463,7 @@ public class JSONImporterFormat implements FormatImporter {
     if (ownsTransaction)
       ImporterTransactions.beginOwnTransaction(database, txOpen, ownTx);
     try {
-      saveAnonymousRecord(database, settings, context, map);
+      saveAnonymousRecord(database, settings, context, map, ImporterSettings.includedProperties(settings.documentPropertiesInclude));
       if (ownsTransaction)
         ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
     } catch (final RuntimeException e) {
@@ -462,11 +474,13 @@ public class JSONImporterFormat implements FormatImporter {
   }
 
   private static MutableDocument saveAnonymousRecord(final Database database, final ImporterSettings settings,
-      final ImporterContext context, final Map<String, Object> map) {
+      final ImporterContext context, final Map<String, Object> map, final Set<String> includedProperties) {
     // NO MAPPING, SAVE THE RECORD AS A DOCUMENT. COUNTED LIKE EVERY MAPPED ONE, OR THE IMPORT REPORTS 0 DOCUMENTS FOR A
-    // SOURCE IT IMPORTED (ISSUE #10754)
+    // SOURCE IT IMPORTED (ISSUE #10754). ONLY THE -documentPropertiesInclude PROPERTIES ARE KEPT: THE MAP IS THE RECORD JUST
+    // PARSED, SO IT IS FILTERED IN PLACE (ISSUE #14277)
     database.getSchema().getOrCreateDocumentType(settings.documentTypeName);
-    final MutableDocument document = database.newDocument(settings.documentTypeName).set(ImporterSettings.includeOnly(map, settings.documentPropertiesInclude)).save();
+    ImporterSettings.retainIncluded(map, includedProperties);
+    final MutableDocument document = database.newDocument(settings.documentTypeName).set(map).save();
     context.createdDocuments.incrementAndGet();
     return document;
   }
