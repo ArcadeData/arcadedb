@@ -62,7 +62,10 @@ public class SQLMethodTransform extends AbstractSQLMethod {
     for (Object o : params) {
       if (o == null)
         throw new CommandSQLParsingException("Null argument in arguments for transform() method");
-      transformers.add(methodFactory.createMethod(o.toString()));
+      final SQLMethod method = methodFactory.createMethod(o.toString());
+      // each method runs with no arguments: one that needs an argument is refused as a direct call is (issue #14646)
+      method.checkArity(EMPTY_ARGS);
+      transformers.add(method);
     }
 
     if (value instanceof Set set) {
