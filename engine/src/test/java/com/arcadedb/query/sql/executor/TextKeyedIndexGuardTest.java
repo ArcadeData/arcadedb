@@ -20,6 +20,10 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -61,6 +65,25 @@ class TextKeyedIndexGuardTest extends TestHelper {
     database.command("sql", "CREATE PROPERTY M.attrs MAP");
     database.command("sql", "CREATE INDEX mattrs ON M (attrs BY KEY) NOTUNIQUE");
     assertThat(SelectExecutionPlanner.holdsTextOfNonTextProperty(index("mattrs"))).isFalse();
+  }
+
+  @Test
+  void aBucketIndexOfAnUndeclaredPropertyHoldsText() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:B {id: 1})"));
+    database.command("opencypher", "CREATE INDEX bid FOR (n:B) ON (n.id)");
+    final TypeIndex typeIndex = (TypeIndex) index("bid");
+    assertThat(typeIndex.getIndexesOnBuckets()).isNotEmpty();
+    for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+      assertThat(SelectExecutionPlanner.holdsTextOfNonTextProperty(bucketIndex)).isTrue();
+  }
+
+  @Test
+  void aNestedPathIndexKeysTheTextOfItsValues() {
+    // THE KEY TYPE OF A NESTED PATH IS ALWAYS STRING, WHATEVER THE NESTED VALUES ARE: ONLY THE SCAN ANSWERS A RANGE ON IT
+    database.getSchema().createDocumentType("N").createProperty("obj", Type.MAP);
+    final TypeIndex nested = database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "N", "obj.age");
+    assertThat(nested.getKeyTypes()).containsExactly(Type.STRING);
+    assertThat(SelectExecutionPlanner.holdsTextOfNonTextProperty(nested)).isTrue();
   }
 
   private Index index(final String name) {

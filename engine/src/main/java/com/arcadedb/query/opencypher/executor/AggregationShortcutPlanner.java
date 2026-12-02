@@ -95,6 +95,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -1491,7 +1492,8 @@ final class AggregationShortcutPlanner {
           || index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX)
         return null;
       final IndexMetadata metadata = index.getMetadata();
-      if (metadata == null || metadata.isCaseInsensitive(0))
+      // An index that keys the text of a property declared after it ends on '7', not on 30 (issue #14484)
+      if (metadata == null || metadata.isCaseInsensitive(0) || SelectExecutionPlanner.holdsTextOfNonTextProperty(index))
         return null;
     } catch (final IndexException e) {
       return null;

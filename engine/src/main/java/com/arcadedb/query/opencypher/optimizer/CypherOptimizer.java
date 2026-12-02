@@ -459,10 +459,10 @@ public class CypherOptimizer {
     }
 
     if (anchorOperator instanceof NodeIndexRangeScan rangeScan) {
-      // The scan may carry a case-insensitive index, whose order is that of its folded keys (issue #8700). An index the
-      // schema no longer offers cannot give an order either
+      // The scan may carry a case-insensitive index, whose order is that of its folded keys (issue #8700), or one that keys the
+      // text of a property declared after it (issue #14484). An index the schema no longer offers cannot give an order either
       final TypeIndex scanIndex = type.getPolymorphicIndexByProperties(rangeScan.getIndexProperties());
-      if (scanIndex == null || SelectExecutionPlanner.holdsFoldedKeys(scanIndex))
+      if (scanIndex == null || SelectExecutionPlanner.keysOrderOtherThanValues(scanIndex))
         return null;
       final List<String> indexProperties = rangeScan.getIndexProperties();
       if (orderedProperties.size() > indexProperties.size()
@@ -483,7 +483,7 @@ public class CypherOptimizer {
     final TypeIndex index = type.getPolymorphicIndexByProperties(property);
     if (!(index instanceof RangeIndex) || !index.supportsOrderedIterations() || index.getType() != Schema.INDEX_TYPE.LSM_TREE
         || index.getPropertyNames().size() != 1
-        || SelectExecutionPlanner.holdsFoldedKeys(index))
+        || SelectExecutionPlanner.keysOrderOtherThanValues(index))
       return null;
 
     final boolean nullKeysInIndex = index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX;

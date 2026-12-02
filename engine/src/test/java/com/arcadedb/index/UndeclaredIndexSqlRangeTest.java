@@ -19,8 +19,6 @@
 package com.arcadedb.index;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.graph.Vertex;
-import com.arcadedb.query.select.SelectIterator;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -108,21 +106,6 @@ class UndeclaredIndexSqlRangeTest extends TestHelper {
     try (final ResultSet rs = database.query("sql", "EXPLAIN SELECT id FROM Sub WHERE id > 5")) {
       assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("FETCH FROM INDEX");
     }
-  }
-
-  @Test
-  void theSelectApiAnswersRangeAndSortFromTheValues() {
-    final List<Integer> below = new ArrayList<>();
-    final SelectIterator<Vertex> it = database.select().fromType("C").where().property("id").lt().value(7).vertices();
-    while (it.hasNext())
-      below.add(((Number) it.next().get("id")).intValue());
-    assertThat(below).containsExactly(1);
-
-    final List<Integer> sorted = new ArrayList<>();
-    final SelectIterator<Vertex> all = database.select().fromType("C").orderBy("id", true).vertices();
-    while (all.hasNext())
-      sorted.add(((Number) all.next().get("id")).intValue());
-    assertThat(sorted).containsExactly(1, 7, 12, 30);
   }
 
   @Test

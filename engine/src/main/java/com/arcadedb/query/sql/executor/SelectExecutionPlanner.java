@@ -7770,38 +7770,49 @@ public class SelectExecutionPlanner {
     return false;
   }
 
-  /** Whether the keys of the index iterate in an order other than that of the values: case-folded, or the text of undeclared values. */
-  static boolean keysOrderOtherThanValues(final Index index) {
+  /**
+   * Whether the keys of the index iterate in an order other than that of the values: case-folded, or the text of values the
+   * schema does not declare as text (see {@link #holdsTextOfNonTextProperty}). Every reader that stands an ordered walk or a key
+   * range of an index in for a sort or a range predicate asks it, in SQL, the select API, Gremlin and openCypher.
+   */
+  public static boolean keysOrderOtherThanValues(final Index index) {
     return holdsFoldedKeys(index) || holdsTextOfNonTextProperty(index);
   }
 
   /**
    * Whether a key of the index is the text of a property that is not declared STRING. Such an index (openCypher CREATE INDEX on
-   * a property with no schema type, kept after a later CREATE PROPERTY) keys every value by its text, which orders 12 before 7:
-   * neither a range of its keys nor its iteration order is that of the values, so only the scan answers a range or a sort on
-   * it. An equality still seeks it.
+   * a property with no schema type, kept after a later CREATE PROPERTY, or an index on a nested path) keys every value by its
+   * text, which orders 12 before 7: neither a range of its keys nor its iteration order is that of the values, so only the scan
+   * answers a range or a sort on it. An equality still seeks it. The key of a BY ITEM / BY KEY / BY VALUE column is not looked
+   * at: it is the item, key or value inside the collection, never the text of the property itself, and how those indexes key it
+   * is not decided by the property being declared.
+   * <p>
+   * Like {@link #holdsFoldedKeys}, it answers false for an index a concurrent DROP or REBUILD INDEX took away while it was read:
+   * the caller's own read of the index says so.
    */
-  static boolean holdsTextOfNonTextProperty(final Index index) {
+  public static boolean holdsTextOfNonTextProperty(final Index index) {
     final TypeIndex typeIndex = index instanceof TypeIndex t ? t : index instanceof IndexInternal i ? i.getTypeIndex() : null;
     if (typeIndex == null)
       return false;
-    final DocumentType type = typeIndex.getDocumentType();
-    final Type[] keyTypes = typeIndex.getKeyTypes();
-    final List<String> properties = typeIndex.getPropertyNames();
-    if (type == null || keyTypes == null || properties == null)
+    try {
+      final DocumentType type = typeIndex.getDocumentType();
+      final Type[] keyTypes = typeIndex.getKeyTypes();
+      final List<String> properties = typeIndex.getPropertyNames();
+      if (type == null || keyTypes == null || properties == null)
+        return false;
+      for (int i = 0; i < keyTypes.length && i < properties.size(); i++)
+        if (keyTypes[i] == Type.STRING) {
+          final String column = properties.get(i);
+          if (!column.equals(Index.basePropertyName(column)))
+            continue;
+          final Property property = type.getPolymorphicPropertyIfExists(column);
+          if (property == null || property.getType() != Type.STRING)
+            return true;
+        }
       return false;
-    for (int i = 0; i < keyTypes.length && i < properties.size(); i++)
-      if (keyTypes[i] == Type.STRING) {
-        final String column = properties.get(i);
-        final String name = Index.basePropertyName(column);
-        // A BY ITEM / BY KEY / BY VALUE column keys the real strings held inside a LIST or MAP, in their own order
-        if (!column.equals(name))
-          continue;
-        final Property property = type.getPolymorphicPropertyIfExists(name);
-        if (property == null || property.getType() != Type.STRING)
-          return true;
-      }
-    return false;
+    } catch (final IndexException e) {
+      return false;
+    }
   }
 
   /**
