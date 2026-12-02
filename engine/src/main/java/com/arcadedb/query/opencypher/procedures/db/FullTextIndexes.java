@@ -20,8 +20,10 @@ package com.arcadedb.query.opencypher.procedures.db;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.FullTextSearch;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.sql.executor.RIDFilter;
 import com.arcadedb.query.sql.executor.WorkGuard;
 
@@ -41,9 +43,18 @@ final class FullTextIndexes {
   private FullTextIndexes() {
   }
 
-  /** The per-type full-text indexes behind the name, at least one. */
+  /**
+   * The per-type full-text indexes behind the name, at least one. A TEXT index is a FULL_TEXT index over trigrams (issue
+   * #13472): Neo4j answers the full-text procedures with no such index for it, and a BM25 search of its trigrams would rank
+   * nothing a caller asked for, so it is refused.
+   */
   static List<TypeIndex> resolve(final Database database, final String indexName) {
-    return FullTextSearch.resolveFullTextIndexes(database, indexName);
+    final List<TypeIndex> indexes = FullTextSearch.resolveFullTextIndexes(database, indexName);
+    for (final TypeIndex index : indexes)
+      if (TextTrigramAnalyzer.isTextIndex(index))
+        throw new CommandSQLParsingException(
+            "Index '" + indexName + "' is a TEXT index, not a full-text index: query it with CONTAINS, STARTS WITH or ENDS WITH");
+    return indexes;
   }
 
   /**

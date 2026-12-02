@@ -29,6 +29,8 @@ import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -63,6 +65,8 @@ final class BoltSystemProcedures {
       "'[^'\\\\]*+(?:\\\\.[^'\\\\]*+)*+'|\"[^\"\\\\]*+(?:\\\\.[^\"\\\\]*+)*+\"|`[^`]*+`|/\\*.*?\\*/");
   private static final Pattern  UNION         = Pattern.compile(" union (?:all )?");
   private static final Pattern  WHITESPACE    = Pattern.compile("\\s+");
+  private static final Pattern  SHOW_ROUTINES = Pattern.compile(
+      "show (?:procedures?|(?:all |built in |user defined )?functions?)(?![a-z0-9_])");
   private static final Pattern  FOREIGN_CLAUSE = Pattern.compile(
       "(?<![\\w$.])(?:create|merge|set|delete|detach|remove|foreach|call|load|match|optional|union|use|finish|insert|drop|alter|grant|deny|revoke|start|stop|terminate|enable|rename)\\b");
   private static final String   LABELS        = DbLabels.NAME.toLowerCase(Locale.ROOT);
@@ -85,13 +89,89 @@ final class BoltSystemProcedures {
   record Served(List<String> fields, List<List<Object>> rows) {
   }
 
+  /** A procedure that exists only in the Bolt interception: what {@code SHOW PROCEDURES} lists for it, as Neo4j describes it. */
+  private record BoltProcedure(String name, String description, String mode, List<String> yields) {
+  }
+
+  /** What the database listing answers, as {@code SHOW DATABASES} and the two calls that are the same listing report it. */
+  private static final List<String> DATABASE_COLUMNS = List.of("name", "type", "aliases", "access", "address", "role", "writer",
+      "requestedStatus", "currentStatus", "statusMessage", "default", "home", "constituents");
+
+  private static final List<BoltProcedure> BOLT_PROCEDURES = List.of(
+      new BoltProcedure("db.ping", "This procedure can be used by client side tooling to test whether they are correctly connected to a "
+          + "database. The procedure is available in all databases and always returns true. A faulty connection can be detected by not "
+          + "being able to call this procedure.", "READ", List.of("success")),
+      new BoltProcedure("dbms.clientConfig", "Returns the configuration settings of the server that clients may use.", "DBMS",
+          List.of("name", "value")),
+      new BoltProcedure("dbms.components", "List DBMS components and their versions.", "DBMS", List.of("name", "versions", "edition")),
+      new BoltProcedure("dbms.info", "Provides information regarding the DBMS.", "DBMS", List.of("id", "name", "creationDate")),
+      new BoltProcedure("dbms.listDatabases", "Lists the databases the current user may access.", "DBMS", DATABASE_COLUMNS),
+      new BoltProcedure("dbms.licenseAgreementDetails", "Returns the license agreement the server runs under.", "DBMS",
+          List.of("name", "status", "version")),
+      new BoltProcedure("dbms.showDatabase", "Lists the databases the current user may access.", "DBMS", DATABASE_COLUMNS),
+      new BoltProcedure("dbms.showCurrentUser", "Provides attributes for the current user.", "DBMS",
+          List.of("user", "roles", "passwordChangeRequired", "suspended", "home")));
+
   private BoltSystemProcedures() {
     // Utility class - prevent instantiation
   }
 
   /**
+   * The rows of the engine's {@code SHOW PROCEDURES} with the calls this layer answers itself added, in name order. A table that is
+   * not the procedures one - the {@code mode} column is theirs - is returned as it is, in a list the stream may consume.
+   *
+   * @param fields the columns of the table
+   * @param rows   its rows, each aligned with {@code fields}
+   */
+  static List<List<Object>> withBoltProcedures(final List<String> fields, final List<List<Object>> rows) {
+    final List<List<Object>> all = new ArrayList<>(rows);
+    if (!fields.contains("mode"))
+      return all;
+
+    for (final BoltProcedure procedure : BOLT_PROCEDURES) {
+      final List<String> signatureColumns = new ArrayList<>(procedure.yields().size());
+      final List<Map<String, Object>> returned = new ArrayList<>(procedure.yields().size());
+      for (final String field : procedure.yields()) {
+        signatureColumns.add(field + " :: ANY");
+        returned.add(Map.of("name", field, "description", "", "isDeprecated", false, "type", "ANY"));
+      }
+      final Map<String, Object> values = new HashMap<>();
+      values.put("name", procedure.name());
+      values.put("description", procedure.description());
+      values.put("mode", procedure.mode());
+      values.put("worksOnSystem", true);
+      values.put("signature", procedure.name() + "() :: (" + String.join(", ", signatureColumns) + ")");
+      values.put("argumentDescription", List.of());
+      values.put("returnDescription", returned);
+      values.put("admin", false);
+      values.put("isDeprecated", false);
+      values.put("option", Map.of("deprecated", false));
+      final List<Object> row = new ArrayList<>(fields.size());
+      for (final String field : fields)
+        row.add(values.get(field));
+      all.add(row);
+    }
+    final int nameColumn = fields.indexOf("name");
+    all.sort(Comparator.comparing((List<Object> row) -> ((String) row.get(nameColumn)).toLowerCase(Locale.ROOT))
+        .thenComparing(row -> (String) row.get(nameColumn)));
+    return all;
+  }
+
+  /**
+   * Answers whether the normalized query is a {@code SHOW PROCEDURES} or a {@code SHOW [ALL | BUILT IN | USER DEFINED] FUNCTIONS}
+   * command. Anchored on the command itself: a {@code SHOW INDEXES WHERE name CONTAINS ' function'} only mentions the word and
+   * is the index listing's to serve.
+   *
+   * @param normalized a query normalized by {@link #normalize(String)}
+   */
+  static boolean isShowRoutinesQuery(final String normalized) {
+    return SHOW_ROUTINES.matcher(normalized).lookingAt();
+  }
+
+  /**
    * Normalizes a query for the Bolt executor's system-query matching: trimmed, lowercased and with every
-   * whitespace run collapsed to a single space.
+   * whitespace run collapsed to a single space, without the comments in front of the statement and without those
+   * between an opening {@code CALL} and what it calls.
    * <p>
    * The lowercasing is {@link Locale#ROOT}-bound on purpose: under a Turkish default locale {@code toLowerCase()}
    * maps {@code I} to {@code ı}, so an upper-case {@code CALL DB.RELATIONSHIPTYPES()} would stop matching.
@@ -102,28 +182,65 @@ final class BoltSystemProcedures {
    * @return the normalized form used by every anchored match
    */
   static String normalize(final String query) {
-    return WHITESPACE.matcher(stripLeadingComments(query.trim()).toLowerCase(Locale.ROOT)).replaceAll(" ");
+    return WHITESPACE.matcher(stripCommentsAfterCall(stripLeadingComments(query.trim())).toLowerCase(Locale.ROOT))
+        .replaceAll(" ");
   }
 
   /**
    * Drops the {@code //} and block comments a driver or tool may put in front of a statement, so that the anchored
-   * matching sees the statement itself. Done on the raw text, because normalizing collapses the newline that ends a
+   * matching sees the statement itself. Done on the raw text, because normalizing collapses the line break that ends a
    * line comment.
+   * <p>
+   * A comment ends exactly where the Cypher lexer ends it: a line comment at the first carriage return or line feed, a
+   * block comment at the first star-slash after its two-character opener (so {@code /*&#47;} opens one, it does not close
+   * it). Dropping more or less than the lexer hides would anchor the matching on a statement the engine does not see, and
+   * answer it with a canned row.
+   * </p>
    */
   private static String stripLeadingComments(final String trimmed) {
     String text = trimmed;
     while (text.startsWith("//") || text.startsWith("/*")) {
       final int end;
       if (text.startsWith("//")) {
-        final int newline = text.indexOf('\n');
-        end = newline < 0 ? text.length() : newline + 1;
+        int lineEnd = 2;
+        while (lineEnd < text.length() && text.charAt(lineEnd) != '\n' && text.charAt(lineEnd) != '\r')
+          ++lineEnd;
+        end = lineEnd;
       } else {
-        final int close = text.indexOf("*/");
+        final int close = text.indexOf("*/", 2);
         end = close < 0 ? text.length() : close + 2;
       }
       text = text.substring(end).trim();
     }
     return text;
+  }
+
+  /**
+   * Drops the comments between the {@code CALL} a statement opens with and what it calls, so that
+   * {@code CALL /*+ OGM READ_ONLY *&#47; dbms.components()} - the hint Neo4j-OGM tags every read-only statement with - anchors
+   * like the bare call (issue #13583). Neo4j skips such a comment, and so does the Cypher lexer; the procedures served only
+   * here have no engine to fall back on, so missing the call answered ProcedureNotFound. Done on the raw text, for the
+   * reason {@link #stripLeadingComments(String)} gives.
+   * <p>
+   * Only the comments are removed: what follows them is anchored and checked as it always was, so a commented call that
+   * goes on with a write is still the engine's.
+   * </p>
+   *
+   * @param statement the statement with its leading comments already dropped
+   *
+   * @return the statement as it was when no comment follows its {@code CALL}, else {@code call } and what the comments hid
+   */
+  private static String stripCommentsAfterCall(final String statement) {
+    final int keywordEnd = CALL_PREFIX.length() - 1;
+    if (!statement.regionMatches(true, 0, CALL_PREFIX, 0, keywordEnd))
+      return statement;
+    int pos = keywordEnd;
+    while (pos < statement.length() && Character.isWhitespace(statement.charAt(pos)))
+      ++pos;
+    // The common statement has no comment here and is returned as it came, without a copy
+    if (!statement.startsWith("//", pos) && !statement.startsWith("/*", pos))
+      return statement;
+    return CALL_PREFIX + stripLeadingComments(statement.substring(pos));
   }
 
   /**
@@ -176,8 +293,9 @@ final class BoltSystemProcedures {
    * required (plus no write or further-reading clause in the tail), which is what keeps a mere mention of the name
    * elsewhere in a larger statement out (issue #8908). The tail check is a deny-list on a family with no engine
    * fallback: quoted literals are blanked and a keyword after {@code $} or {@code .} is not a clause, so parameters
-   * and property names do not trip it. An {@code EXPLAIN} or
-   * {@code PROFILE} prefix, or a comment between {@code CALL} and the name, reaches the engine.
+   * and property names do not trip it. A comment between
+   * {@code CALL} and the name is gone by the time the query is normalized (issue #13583); an {@code EXPLAIN} or
+   * {@code PROFILE} prefix reaches the engine.
    */
   static boolean isSystemCall(final String normalized, final String procedureName) {
     final int end = endOfCallName(normalized, procedureName);
