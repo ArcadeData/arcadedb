@@ -29,6 +29,7 @@ import com.arcadedb.index.IndexKeyEquality;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.serializer.BinaryTypes;
 
 import java.lang.reflect.Array;
 import java.util.ArrayList;
@@ -284,10 +285,24 @@ public class DocumentIndexer {
 
     final Collection<?> source = expansion == KeyExpansion.MAP_KEY ? map.keySet() : map.values();
     final LinkedHashSet<Object> elements = new LinkedHashSet<>(source.size());
-    for (final Object element : source)
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      // THE SERIALIZER DROPS AN ENTRY WHOSE KEY IT CANNOT STORE AND STORES NULL FOR A VALUE IT CANNOT STORE: THE INDEX MUST NOT
+      // KEEP WHAT THE RECORD DOES NOT
+      if (storable(entry.getKey()) == null)
+        continue;
+      final Object element = storable(expansion == KeyExpansion.MAP_KEY ? entry.getKey() : entry.getValue());
       if (element != null)
         elements.add(element);
+    }
     return elements;
+  }
+
+  /**
+   * Returns the value as the record serializer stores it: {@code null} for a value of a class it cannot store (it logs a warning
+   * and writes a null, or drops the entry), so the key an index holds is the one a reload of the record yields.
+   */
+  private static Object storable(final Object value) {
+    return value != null && BinaryTypes.getTypeFromValue(value, null) == -1 ? null : value;
   }
 
   private static boolean isFullText(final Index entry) {
@@ -440,7 +455,7 @@ public class DocumentIndexer {
       else
         return null;
     }
-    return value;
+    return storable(value);
   }
 
   /**
