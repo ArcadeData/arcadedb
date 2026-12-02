@@ -28,6 +28,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -58,6 +59,8 @@ class SparseVectorInPlaceRebuildTest extends TestHelper {
   private static final int    BUCKETS = 2;
   private static final int    DIMS    = 64;
   private static final int    RECORDS = 400;
+
+  private final List<RID> rids = new ArrayList<>();
 
   @AfterEach
   void clearHook() {
@@ -200,6 +203,118 @@ class SparseVectorInPlaceRebuildTest extends TestHelper {
         40L, 1_000_000, 1L)) {
       assertContentOfRebuild(reopened);
     }
+  }
+
+  /**
+   * A record that holds a dimension twice is indexed at the last weight. A chunk sealed between the two postings must not hold the
+   * first: a process stopped before the swap reopens on the sealed chunks, which is what a second engine over the same files reads.
+   */
+  @Test
+  void aChunkSealedInTheMiddleOfARebuildNeverHoldsAnEarlierWeightOfARepeatedDimension() throws Exception {
+    final LSMSparseVectorIndex bucketIndex = indexWithOneRecord(new int[] { 0, 7, 0 }, new float[] { 1f, 3f, 2f }, "FP32");
+    final RID rid = onlyRecord();
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final List<Float> weightsReopenedMidRebuild = new ArrayList<>();
+
+    // chunks of 2 postings: the three postings of the record, as the sink received them, would seal after the second
+    bucketIndex.rebuildInPlace(database.getSchema().getBucketById(rid.getBucketId()), (document, total) -> {
+      try (final PaginatedSparseVectorEngine reopened = new PaginatedSparseVectorEngine(db, bucketIndex.getName(),
+          bucketIndex.getEngine().parameters())) {
+        for (final RidScore hit : reopened.topK(new int[] { 0 }, new float[] { 1f }, 10))
+          weightsReopenedMidRebuild.add(hit.score());
+      } catch (final Exception e) {
+        throw new IllegalStateException(e);
+      }
+    }, 2L);
+
+    assertThat(weightsReopenedMidRebuild).as("what a reopen finds before the swap").containsExactly(2f);
+    assertThat(bucketIndex.getEngine().topK(new int[] { 0 }, new float[] { 1f }, 10)).extracting(RidScore::score).containsExactly(2f);
+  }
+
+  /** A same-thread query from a callback of the rebuild answers from the previous content, and does not adopt the chunks written. */
+  @Test
+  void aQueryFromTheRebuildItselfDoesNotAdoptTheChunksNotPublishedYet() throws Exception {
+    final DatabaseInternal db = (DatabaseInternal) database;
+    final String name = "RebuildReentrant";
+    try (final PaginatedSparseVectorEngine engine = new PaginatedSparseVectorEngine(db, name, SegmentParameters.defaults(), 40L,
+        1_000_000, 1L)) {
+      for (int i = 0; i < 30; i++)
+        engine.put(0, new RID(1, 500 + i), 1f);
+      engine.flush();
+      final long[] previousIds = engine.segmentIds();
+
+      final List<Long> positionsMidRebuild = new ArrayList<>();
+      engine.rebuildFrom(sink -> {
+        for (int i = 0; i < 100; i++) {
+          sink.put(i % 3, new RID(1, i), 2f);
+          if (i == 60)
+            // two chunks are sealed by now
+            try {
+              for (final RidScore hit : engine.topK(new int[] { 0 }, new float[] { 1f }, 1000))
+                positionsMidRebuild.add(hit.rid().getPosition());
+            } catch (final Exception e) {
+              throw new IllegalStateException(e);
+            }
+        }
+      }, SegmentParameters.defaults().weightQuantization(), 40L);
+
+      assertThat(positionsMidRebuild).as("the previous content, before the swap").hasSize(30).allMatch(position -> position >= 500L);
+      assertThat(engine.segmentIds()).doesNotContain(previousIds);
+      assertThat(engine.segmentCount()).isEqualTo(3);
+      assertContentOfRebuild(engine);
+      assertThat(componentsOf(db, name)).isEqualTo(3L);
+    }
+  }
+
+  /** The new segments are encoded as the metadata says now, which the engine opened without. */
+  @Test
+  void aRebuildEncodesTheWeightsAsTheCurrentMetadataSays() throws Exception {
+    final float weight = 1.37f;
+    // three postings of the dimension in one bucket: INT8 quantizes the weights of a block between its smallest and its largest,
+    // which it keeps exactly, so the weight under test is the one between them
+    final LSMSparseVectorIndex bucketIndex = indexWithRecords(1, "INT8", new int[] { 0 }, new float[] { weight }, new int[] { 0 },
+        new float[] { 1f }, new int[] { 0 }, new float[] { 5f });
+    final RID rid = onlyRecord();
+    assertThat(bucketIndex.getEngine().topK(new int[] { 0 }, new float[] { 1f }, 10)).as("INT8 does not keep the weight")
+        .extracting(RidScore::score).doesNotContain(weight);
+
+    bucketIndex.setMetadata(new JSONObject().put("dimensions", DIMS).put("weightQuantization", "FP32"));
+    bucketIndex.rebuildInPlace(database.getSchema().getBucketById(rid.getBucketId()), null);
+
+    assertThat(bucketIndex.getEngine().topK(new int[] { 0 }, new float[] { 1f }, 10)).extracting(RidScore::score)
+        .containsExactlyInAnyOrder(weight, 1f, 5f);
+  }
+
+  /** {@link #indexWithRecords} of one record, in a type of {@link #BUCKETS} buckets. */
+  private LSMSparseVectorIndex indexWithOneRecord(final int[] tokens, final float[] weights, final String quantization) {
+    return indexWithRecords(BUCKETS, quantization, tokens, weights);
+  }
+
+  /**
+   * The index of the bucket of the first record of a type of {@code buckets} buckets, with its postings sealed. The records given
+   * are {@code tokens, weights} pairs; their rids are left in {@link #rids}.
+   */
+  private LSMSparseVectorIndex indexWithRecords(final int buckets, final String quantization, final Object... tokensAndWeights) {
+    database.getSchema().buildDocumentType().withName(TYPE).withTotalBuckets(buckets).create();
+    database.command("sql", "CREATE PROPERTY " + TYPE + ".tokens ARRAY_OF_INTEGERS").close();
+    database.command("sql", "CREATE PROPERTY " + TYPE + ".weights ARRAY_OF_FLOATS").close();
+    database.command("sql", "CREATE INDEX ON " + TYPE + " (tokens, weights) LSM_SPARSE_VECTOR METADATA {dimensions: " + DIMS
+        + ", weightQuantization: '" + quantization + "'}").close();
+    database.transaction(() -> {
+      for (int i = 0; i < tokensAndWeights.length; i += 2)
+        rids.add(database.newDocument(TYPE).set("tokens", tokensAndWeights[i]).set("weights", tokensAndWeights[i + 1]).save()
+            .getIdentity());
+    });
+    flushEveryBucketIndex();
+    final int bucketId = rids.getFirst().getBucketId();
+    for (final IndexInternal bucketIndex : ((TypeIndex) database.getSchema().getIndexByName(INDEX)).getIndexesOnBuckets())
+      if (bucketIndex.getAssociatedBucketId() == bucketId)
+        return (LSMSparseVectorIndex) bucketIndex;
+    throw new IllegalStateException("no index on the bucket of the record");
+  }
+
+  private RID onlyRecord() {
+    return rids.getFirst();
   }
 
   private static void assertContentOfRebuild(final PaginatedSparseVectorEngine engine) throws Exception {

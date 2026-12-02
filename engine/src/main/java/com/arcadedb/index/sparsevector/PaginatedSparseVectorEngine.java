@@ -31,6 +31,7 @@ import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.index.sparsevector.SegmentFormat.WeightQuantization;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.LongHashSet;
 
@@ -335,6 +336,10 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
   // registered, merge not started), both under mutatorLock.
   private volatile Runnable mutationHookForTest;
 
+  // The ids of the segments a rebuild has written and not published yet, under mutatorLock. A refresh of this thread's own query
+  // (a callback of the rebuild) must not take them for segments of the index: the swap publishes them, and retires the others
+  private final LongHashSet stagedRebuildSegments = new LongHashSet(8);
+
   private volatile boolean closed;
 
   /**
@@ -410,6 +415,11 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     this.tierBasePostings = tierBasePostings;
     loadExistingSegments();
     discoverPostingLogs();
+  }
+
+  /** The postings a memtable holds before it is sealed, and a chunk of a rebuild. */
+  long memtableFlushThreshold() {
+    return memtableFlushThreshold;
   }
 
   /**
@@ -1806,6 +1816,18 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
    * @return the number of postings the rebuilt index holds
    */
   public long rebuildFrom(final Consumer<PostingSink> fill) {
+    return rebuildFrom(fill, params.weightQuantization(), memtableFlushThreshold);
+  }
+
+  /**
+   * {@link #rebuildFrom(Consumer)} with the weight quantization the new segments are encoded with, which the caller reads from the
+   * current metadata of the index (the engine's own parameters are fixed when it opens), and the postings a chunk holds.
+   */
+  long rebuildFrom(final Consumer<PostingSink> fill, final WeightQuantization quantization, final long chunkPostings) {
+    final SegmentParameters encoding = quantization == params.weightQuantization() ?
+        params :
+        SegmentParameters.builder().pageSize(params.pageSize()).blockSize(params.blockSize()).skipStride(params.skipStride())
+            .ridCompression(params.ridCompression()).weightQuantization(quantization).build();
     ensureOpen();
     ensurePostingLogReplayed();
     localMutations.incrementAndGet();
@@ -1827,13 +1849,13 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
             fill.accept((dim, rid, weight) -> {
               chunk[0].put(dim, rid, weight);
               ++postings[0];
-              if (chunk[0].totalPostings() >= memtableFlushThreshold) {
-                rebuilt.add(sealRebuildChunk(chunk[0]));
+              if (chunk[0].totalPostings() >= chunkPostings) {
+                rebuilt.add(sealRebuildChunk(chunk[0], encoding));
                 chunk[0] = new Memtable();
               }
             });
             if (!chunk[0].isEmpty())
-              rebuilt.add(sealRebuildChunk(chunk[0]));
+              rebuilt.add(sealRebuildChunk(chunk[0], encoding));
           } catch (final RuntimeException failure) {
             // Nothing was published: the segments written so far are not part of the index, and would be taken for it at the next open
             for (final PaginatedSegmentReader reader : rebuilt)
@@ -1843,6 +1865,8 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
                 failure.addSuppressed(dropFailure);
               }
             throw failure;
+          } finally {
+            stagedRebuildSegments.clear();
           }
           // The swap: one publication of the new segments with the retirement of every previous one
           replaceSegmentsWith(segments.get(), rebuilt);
@@ -1867,9 +1891,10 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
   }
 
   /** Writes {@code chunk}, a part of what a rebuild produces, as a segment of its own and opens it; not published yet. */
-  private PaginatedSegmentReader sealRebuildChunk(final Memtable chunk) {
+  private PaginatedSegmentReader sealRebuildChunk(final Memtable chunk, final SegmentParameters encoding) {
     final long segmentId = nextSegmentId.getAndIncrement();
-    final SparseSegmentComponent component = buildSegmentComponent(segmentId, chunk);
+    stagedRebuildSegments.add(segmentId);
+    final SparseSegmentComponent component = buildSegmentComponent(segmentId, chunk, encoding);
     try {
       return new PaginatedSegmentReader(component);
     } catch (final IOException e) {
@@ -2725,13 +2750,17 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
   }
 
   private SparseSegmentComponent buildSegmentComponent(final long segmentId, final Memtable old) {
+    return buildSegmentComponent(segmentId, old, params);
+  }
+
+  private SparseSegmentComponent buildSegmentComponent(final long segmentId, final Memtable old, final SegmentParameters encoding) {
     final SparseSegmentComponent component = createComponent(segmentId);
     try {
       // No enclosing database.transaction(): the builder streams pages straight to disk in
       // RAM-bounded chunks (issue #5189), so a segment larger than the WALFile 2 GB per-transaction
       // ceiling - or larger than heap - builds fine. HA still replicates it via
       // serializeFilePagesAsWal reading the finished on-disk file.
-      try (final SparseSegmentBuilder b = new SparseSegmentBuilder(component, params, segmentBuildChunkBytes())) {
+      try (final SparseSegmentBuilder b = new SparseSegmentBuilder(component, encoding, segmentBuildChunkBytes())) {
         b.setSegmentId(segmentId);
         for (final int dim : old.sortedDims()) {
           final Iterator<MemtablePosting> it = old.iterateDim(dim);
@@ -2764,8 +2793,17 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
     // Drain the page cache so the synthetic WAL HA's runWithCompactionReplication ships in this
     // recording session sees on-disk pages instead of zeros from the async writer. If the bounded wait
     // gives up (#4928), shipping would send zeros to followers: abort, compaction retries later.
-    if (!database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database))
-      throw new IndexException("Sparse-vector compaction aborted: pages are still pending flush after the no-progress timeout");
+    if (!database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database)) {
+      // The component is registered and no caller has it yet: left, the pages that finish later would make a refresh admit it
+      final IndexException aborted = new IndexException(
+          "Sparse-vector compaction aborted: pages are still pending flush after the no-progress timeout");
+      try {
+        dropComponent(component);
+      } catch (final RuntimeException dropFailure) {
+        aborted.addSuppressed(dropFailure);
+      }
+      throw aborted;
+    }
     return component;
   }
 
@@ -2853,6 +2891,9 @@ public final class PaginatedSparseVectorEngine implements AutoCloseable {
 
       for (final var componentFile : database.getFileManager().getFiles()) {
         if (!isOurSegmentFile(componentFile))
+          continue;
+        // Written by the rebuild this thread is running, and published by its swap, not before
+        if (!stagedRebuildSegments.isEmpty() && stagedRebuildSegments.contains(parseSegmentId(componentFile.getComponentName())))
           continue;
         final var component = database.getSchema().getFileByIdIfExists(componentFile.getFileId());
         if (!(component instanceof SparseSegmentComponent ssc))
