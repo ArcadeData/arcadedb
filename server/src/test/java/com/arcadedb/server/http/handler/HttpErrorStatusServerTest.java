@@ -475,6 +475,17 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       assertThat(database.getSchema().getType(D).getProperty("p").getMin()).isNull();
     }
 
+    /** Issue #14109: a typed constraint the stored values refuse is the 400 of the other declarations the data refuses, with its kind. */
+    @Test
+    void aTypedConstraintTheStoredValuesRefuseIs400WithItsKind() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.transaction(() -> database.command("opencypher", "CREATE (:Issue14109C {a: 1})"));
+
+      final JSONObject answer = post("opencypher", "CREATE CONSTRAINT FOR (n:Issue14109C) REQUIRE n.a IS :: STRING", 400);
+      assertThat(answer.getString("exceptionArgs", "")).isEqualTo(ValidationException.Kind.TYPE.name());
+      assertThat(answer.getString("detail", "")).contains("Cannot require Issue14109C.a IS :: STRING");
+    }
+
     @Test
     void aUniqueIndexOverDuplicateKeysIs409() throws Exception {
       final Database database = getServerDatabase(0, getDatabaseName());

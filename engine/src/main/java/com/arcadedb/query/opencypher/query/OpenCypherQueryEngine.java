@@ -39,8 +39,10 @@ import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.IndexDropFailedException;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphTraversalProviderRegistry.ViewsPassedOver;
 import com.arcadedb.log.LogManager;
@@ -1197,9 +1199,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
 
   private static final String NUMERIC_MEASURE = DocumentValidator.boundMeasure(Type.LONG);
 
-  private static CommandExecutionException refuseRetype(final String typeName, final Property existing, final Type newType,
+  private static ObjectInUseException refuseRetype(final String typeName, final Property existing, final Type newType,
       final List<String> notCarried, final Throwable cause) {
-    return new CommandExecutionException(
+    return new ObjectInUseException(
         "Cannot change the type of property '" + typeName + "." + existing.getName() + "' from "
             + existing.getType() + " to " + newType + ": " + String.join(", ", notCarried)
             + " cannot be carried over to the new type. Change or remove them with ALTER PROPERTY first", cause);
@@ -1250,7 +1252,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         final Property existing = schema.getType(typeName).getPropertyIfExists(propName);
         if (existing != null && (existing.getMin() != null || existing.getMax() != null) && !hasDimensionBounds(existing,
             explicitPropertyType.dimension()))
-          throw new CommandExecutionException("Cannot require " + typeName + "." + propName + " IS :: " + ddl.getTypedName()
+          throw new ObjectInUseException("Cannot require " + typeName + "." + propName + " IS :: " + ddl.getTypedName()
               + ": the property already carries MIN " + existing.getMin() + " and MAX " + existing.getMax()
               + ", and a vector's dimension is enforced through them. Change or remove them with ALTER PROPERTY first");
       }
@@ -1543,9 +1545,12 @@ public class OpenCypherQueryEngine implements QueryEngine {
           continue;
 
         // the refusal is what the caller has to see: an undo step that fails is attached to it, never thrown in its place
-        final CommandExecutionException refusal = new CommandExecutionException(
-            "Cannot require " + typeName + "." + propertyName + " IS :: " + cypherType + ": record " + document.getIdentity()
-                + " holds " + describeStoredValue(value));
+        final String reason = "Cannot require " + typeName + "." + propertyName + " IS :: " + cypherType + ": record " + document.getIdentity()
+            + " holds " + describeStoredValue(value);
+        // a declaration the stored data refuses is a 400 with its kind, as the existence and value constraints are (#12037); the
+        // CommandExecutionException on top keeps the message through command()'s rewrap, as missingUser does
+        final CommandExecutionException refusal = new CommandExecutionException(reason,
+            new ValidationException(ValidationException.Kind.TYPE, reason));
         final DocumentType type = schema.getType(typeName);
         for (final String bounded : ownedBounds)
           try {

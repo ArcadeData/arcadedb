@@ -26,7 +26,8 @@ package com.arcadedb.exception;
  * <p>
  * A {@link CommandExecutionException}, which these refusals were raised as, so every caller that catches them keeps catching
  * them. As that plain type no rule classified them, and every protocol answered them as a server fault (HTTP 500, issue
- * #11803). Classified {@link ErrorCategory#VALIDATION}; HTTP answers it {@code 409 Conflict}, the state of the target resource
+ * #11803), as did {@code CREATE CONSTRAINT ... IS :: <type>} over stored values or a property declaration that cannot take the
+ * type. Classified {@link ErrorCategory#VALIDATION}; HTTP answers it {@code 409 Conflict}, the state of the target resource
  * conflicting with the request (RFC 9110 15.5.10), and Postgres {@code 55006} object_in_use.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
@@ -34,5 +35,9 @@ package com.arcadedb.exception;
 public class ObjectInUseException extends CommandExecutionException {
   public ObjectInUseException(final String message) {
     super(message);
+  }
+
+  public ObjectInUseException(final String message, final Throwable cause) {
+    super(message, cause);
   }
 }
