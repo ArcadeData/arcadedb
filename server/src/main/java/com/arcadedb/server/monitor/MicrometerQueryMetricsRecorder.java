@@ -91,6 +91,24 @@ public final class MicrometerQueryMetricsRecorder implements QueryMetricsRecorde
     QUERY_TIMERS.clear();
   }
 
+  /**
+   * Removes the timers of a database that no longer exists, from the cache and from the registries. They are never removed
+   * otherwise: a server that creates and drops databases kept every one of their {@code db} series (two histograms of 69 buckets
+   * each) for the life of the JVM, so each scrape listed all the databases it ever had - 17.8 MB after 1,100 create, query and drop
+   * cycles. The name keeps its place in the {@code db} tag budget, which the registry filter does not give back either; a
+   * database created again under the name registers its timers again.
+   */
+  public static void removeDatabase(final String database) {
+    if (OVERFLOW_DB_TAG.equals(database))
+      return;
+    QUERY_TIMERS.values().removeIf(timer -> {
+      if (!database.equals(timer.getId().getTag("db")))
+        return false;
+      Metrics.globalRegistry.remove(timer);
+      return true;
+    });
+  }
+
   /** Number of tuples currently cached. Package-private for direct unit testing of the ceiling. */
   static int cachedTimerCount() {
     return QUERY_TIMERS.size();
