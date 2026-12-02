@@ -477,10 +477,20 @@ public class RefactorMergeNodes implements CypherProcedure {
       for (final Map.Entry<String, List<Edge>> entry : lightweightLoops.entrySet()) {
         final List<Edge> loops = entry.getValue();
         final int created = createdLoops.lightweightByType.getOrDefault(entry.getKey(), 0);
+        // preserveExistingSelfRels false makes the loops of a type one group whichever way they are stored: a record-backed loop of the
+        // type that stays (its properties survive) takes every lightweight one with it, as the lightweight loops are the same triple
+        final boolean recordBackedLoopStays = !selfRelationships.preserveExisting
+            && groups.containsKey(new EdgeGroupKey(entry.getKey(), EdgeGroupKey.LOOP, null));
         // produceSelfRel false drops every loop the merge created; otherwise they become one, together with the loops the survivor
-        // already had when preserveExistingSelfRels is false
-        final int toDelete = !selfRelationships.produce ? Math.min(created, loops.size())
-            : selfRelationships.preserveExisting ? Math.min(created, loops.size()) - 1 : loops.size() - 1;
+        // already had when preserveExistingSelfRels is false. With both false the loops the survivor had are one too: the created ones
+        // go, and one of the others stays
+        final int toDelete;
+        if (recordBackedLoopStays)
+          toDelete = loops.size();
+        else if (!selfRelationships.preserveExisting)
+          toDelete = loops.size() - (selfRelationships.produce || loops.size() > created ? 1 : 0);
+        else
+          toDelete = !selfRelationships.produce ? Math.min(created, loops.size()) : Math.min(created, loops.size()) - 1;
         // Last first, as in collapse()
         for (int i = loops.size() - 1, deleted = 0; deleted < toDelete; i--, deleted++)
           deleteOrRefuse(database, loops.get(i));

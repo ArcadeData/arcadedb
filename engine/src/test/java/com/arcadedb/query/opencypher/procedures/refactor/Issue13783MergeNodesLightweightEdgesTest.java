@@ -282,6 +282,73 @@ class Issue13783MergeNodesLightweightEdgesTest {
     assertThat(database.countType("R", true)).isZero();
   }
 
+  private Vertex vertex(final String k) {
+    return database.query("opencypher", "MATCH (x:P {k:'" + k + "'}) RETURN x").next().<Vertex>getProperty("x");
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  void aRecordBackedAndALightweightLoopBecomeOneWhenTheLoopsOfTheSurvivorAreNotPreserved() {
+    database.command("sql", "CREATE EDGE TYPE R");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (a)-[:R {w:1}]->(a)");
+    database.transaction(() -> vertex("b").newLightEdge("R", vertex("a")));
+
+    merge("{properties:'discard', mergeRels:true, preserveExistingSelfRels:false}");
+
+    assertNoAbsorbedNodeLeft();
+    assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).as("one loop of the type, whichever way each was stored").isEqualTo(1L);
+    assertThat(count("MATCH (x:P)-[r:R {w:1}]->(y:P) WHERE x = y")).as("the record-backed one stays, with its properties").isEqualTo(1L);
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  void theLightweightLoopsOfTheSurvivorBecomeOneWhenNeitherOptionKeepsThem() {
+    database.command("sql", "CREATE EDGE TYPE R");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'})");
+    database.transaction(() -> {
+      vertex("a").newLightEdge("R", vertex("a"));
+      vertex("a").newLightEdge("R", vertex("a"));
+    });
+
+    merge("{properties:'discard', mergeRels:true, preserveExistingSelfRels:false, produceSelfRel:false}");
+
+    assertNoAbsorbedNodeLeft();
+    assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isEqualTo(1L);
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  void aLoopTheMergeCreatedIsDroppedAndTheLightweightLoopsTheSurvivorHadBecomeOne() {
+    database.command("sql", "CREATE EDGE TYPE R");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'})");
+    database.transaction(() -> {
+      vertex("a").newLightEdge("R", vertex("a"));
+      vertex("a").newLightEdge("R", vertex("a"));
+      vertex("b").newLightEdge("R", vertex("a"));
+    });
+
+    merge("{properties:'discard', mergeRels:true, preserveExistingSelfRels:false, produceSelfRel:false}");
+
+    assertNoAbsorbedNodeLeft();
+    assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isEqualTo(1L);
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  void theLightweightLoopsOfTheSurvivorStayWhenTheyArePreserved() {
+    database.command("sql", "CREATE EDGE TYPE R");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'})");
+    database.transaction(() -> {
+      vertex("a").newLightEdge("R", vertex("a"));
+      vertex("a").newLightEdge("R", vertex("a"));
+      vertex("b").newLightEdge("R", vertex("a"));
+    });
+
+    merge("{properties:'discard', mergeRels:true, produceSelfRel:false}");
+
+    assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isEqualTo(2L);
+  }
+
   @Test
   void aVetoedDeleteOfAParallelRelationshipRefusesTheMerge() {
     database.command("sql", "CREATE EDGE TYPE R");
