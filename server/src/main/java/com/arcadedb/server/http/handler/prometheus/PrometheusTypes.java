@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler.prometheus;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * POJOs for Prometheus remote_write / remote_read protobuf messages.
@@ -109,6 +110,26 @@ public final class PrometheusTypes {
       return new WriteRequest(series, metadata || !series.isEmpty());
     }
 
+    /**
+     * Hands {@code consumer} the metric name of each series of the encoded request, in order, {@code null} for a series with no
+     * {@code __name__} label, without building the series: the samples are skipped and the labels are read only as far as the name.
+     * Decoding the whole request holds every series, label and sample of it at once, several times the size of the message, which
+     * is what this is for avoiding when only the names are asked, before the request is allowed to be decoded.
+     *
+     * @throws IllegalStateException for a message {@link #decode} would refuse
+     */
+    public static void forEachMetricName(final byte[] data, final Consumer<String> consumer) {
+      final ProtobufDecoder decoder = new ProtobufDecoder(data);
+      while (decoder.hasRemaining()) {
+        final int tag = decoder.readTag();
+        final int wire = ProtobufDecoder.wireType(tag);
+        if (ProtobufDecoder.fieldNumber(tag) == 1 && wire == ProtobufDecoder.WIRETYPE_LENGTH_DELIMITED)
+          consumer.accept(TimeSeries.metricNameOf(decoder.readLengthDelimited()));
+        else
+          decoder.skipField(wire);
+      }
+    }
+
     public byte[] encode() {
       final ProtobufEncoder enc = new ProtobufEncoder();
       for (final TimeSeries ts : timeSeries)
@@ -140,6 +161,27 @@ public final class PrometheusTypes {
       for (final Label l : labels)
         if ("__name__".equals(l.name()))
           return l.value();
+      return null;
+    }
+
+    /**
+     * What {@link #getMetricName()} answers for the encoded series, reading its labels only as far as the first {@code __name__}
+     * and none of its samples.
+     *
+     * @throws IllegalStateException for a series {@link #decode} would refuse, as far as the name is read
+     */
+    static String metricNameOf(final byte[] data) {
+      final ProtobufDecoder decoder = new ProtobufDecoder(data);
+      while (decoder.hasRemaining()) {
+        final int tag = decoder.readTag();
+        final int wire = ProtobufDecoder.wireType(tag);
+        if (ProtobufDecoder.fieldNumber(tag) == 1 && wire == ProtobufDecoder.WIRETYPE_LENGTH_DELIMITED) {
+          final Label label = Label.decode(decoder.readLengthDelimited());
+          if ("__name__".equals(label.name()))
+            return label.value();
+        } else
+          decoder.skipField(wire);
+      }
       return null;
     }
 
