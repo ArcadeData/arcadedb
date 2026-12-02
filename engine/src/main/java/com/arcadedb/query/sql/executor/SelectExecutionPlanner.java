@@ -393,6 +393,22 @@ public class SelectExecutionPlanner {
   }
 
   /**
+   * The LIMIT a fetch sub-plan may stop at, as a number: 0 (no limit) when there is none, or when its value is known only at run
+   * time. A script plans each statement before its LET statements run, so {@code LIMIT $y} reads null here (issue #14675). The
+   * LIMIT step reads the value again when the statement runs.
+   */
+  private int fetchLimitValue(final CommandContext context) {
+    final Limit limit = fetchLimit();
+    if (limit == null)
+      return 0;
+    try {
+      return limit.getValue(context);
+    } catch (final Exception e) {
+      return 0;
+    }
+  }
+
+  /**
    * Plans the read side of an UPDATE or DELETE: {@code SELECT FROM <target> WHERE <where>}. The synthetic SELECT is its own
    * original statement, so the plan lands in the execution plan cache under its text and the next execution of the same
    * UPDATE/DELETE (or of the identical SELECT) takes a copy instead of planning again (issue #9207). Honors the cache
@@ -465,18 +481,7 @@ public class SelectExecutionPlanner {
 
     info.buckets = calculateTargetBuckets(info, context);
 
-    // Try to get the limit value for the fetch execution plan
-    // If it depends on runtime context (e.g., LET variables), use 0 for now
-    int fetchLimitValue = 0;
-    try {
-      if (fetchLimit() != null)
-        fetchLimitValue = fetchLimit().getValue(context);
-    } catch (final Exception e) {
-      // Limit value depends on runtime context, use 0 for now
-      fetchLimitValue = 0;
-    }
-
-    info.fetchExecutionPlan = new SelectExecutionPlan(context, fetchLimitValue);
+    info.fetchExecutionPlan = new SelectExecutionPlan(context, fetchLimitValue(context));
 
     handleFetchFromTarget(selectExecutionPlan, info, context);
 
@@ -2088,7 +2093,7 @@ public class SelectExecutionPlanner {
       final List<InternalExecutionPlan> plans = new ArrayList<>();
       for (final InputParameter param : target.getInputParams()) {
         final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-            fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+            fetchLimitValue(context));
         handleInputParamAsTarget(subPlan, info.buckets, info, param, context);
         plans.add(subPlan);
       }
@@ -4951,7 +4956,7 @@ public class SelectExecutionPlanner {
               bestIndex.additionalRangeCondition, true, context);
 
           SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-              fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+              fetchLimitValue(context));
           subPlan.chain(step);
           List<Integer> filterClusterIds = null;
           if (filterClusters != null)
@@ -4979,7 +4984,7 @@ public class SelectExecutionPlanner {
         } else {
           FetchFromTypeExecutionStep step = new FetchFromTypeExecutionStep(typez.getName(), filterClusters, context, true);
           SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-              fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+              fetchLimitValue(context));
           subPlan.chain(step);
           if (!block.getSubBlocks().isEmpty()) {
             if (refersToLet(block.getSubBlocks(), info.perRecordLetClause)) {
@@ -5077,7 +5082,7 @@ public class SelectExecutionPlanner {
           }
         } else {
           SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-              fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+              fetchLimitValue(context));
           subPlan.chain(step);
           if (!block.getSubBlocks().isEmpty()) {
             // Same guard as every sibling branch: a residual that reads a per-record LET variable has to be filtered
@@ -6117,7 +6122,7 @@ public class SelectExecutionPlanner {
         return false;
 
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-          fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+          fetchLimitValue(context));
       subSteps.forEach(x -> subPlan.chain(x));
       subTypePlans.add(subPlan);
     }
@@ -6172,7 +6177,7 @@ public class SelectExecutionPlanner {
           return null;
         }
         final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-            fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+            fetchLimitValue(context));
         subSteps.forEach(subPlan::chain);
         subTypePlans.add(subPlan);
       }
@@ -6732,7 +6737,7 @@ public class SelectExecutionPlanner {
     final List<InternalExecutionPlan> subPlans = new ArrayList<>();
     for (final IndexSearchDescriptor desc : indexSearchDescriptors) {
       final SelectExecutionPlan subPlan = new SelectExecutionPlan(context,
-          fetchLimit() != null ? fetchLimit().getValue(context) : 0);
+          fetchLimitValue(context));
       subPlan.chain(new FetchFromIndexStep(desc.index, desc.keyCondition, desc.additionalRangeCondition, context));
       List<Integer> filterClusterIds = null;
       if (filterClusters != null)
