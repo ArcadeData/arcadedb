@@ -24,12 +24,11 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TypeMismatchException;
-import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
-import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
+import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.index.fulltext.MoreLikeThisConfig;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -168,27 +167,24 @@ public class SQLFunctionSearchFieldsMore extends SQLFunctionAbstract {
           throw new RecordNotFoundException("Record " + rid + " not found", rid);
       }
 
-      // Execute MLT search across all bucket indexes, stopping when the statement is terminated or past its deadline (#9894)
+      // Execute MLT search on the index, its terms selected once from the statistics of all its buckets (#14748), stopping when the
+      // statement is terminated or past its deadline (#9894)
       final WorkGuard guard = WorkGuard.forCommandDeadline(iContext);
       float maxScore = 0f;
 
-      for (final Index bucketIndex : matchingIndex.getIndexesOnBuckets()) {
-        if (bucketIndex instanceof final LSMTreeFullTextIndex ftIndex) {
-          try (final IndexCursor cursor = ftIndex.searchMoreLikeThis(sourceRids, config, guard)) {
-            while (cursor.hasNext()) {
-              final Identifiable match = cursor.next();
-              final float score = (float) cursor.getScore();
+      try (final IndexCursor cursor = FullTextSearch.searchMoreLikeThis(matchingIndex, sourceRids, config, guard)) {
+        while (cursor.hasNext()) {
+          final Identifiable match = cursor.next();
+          final float score = (float) cursor.getScore();
 
-              allResults.compute(match.getIdentity(), (k, v) -> {
-                if (v == null) return new float[] { score, 0f };
-                v[0] += score;
-                return v;
-              });
+          allResults.compute(match.getIdentity(), (k, v) -> {
+            if (v == null) return new float[] { score, 0f };
+            v[0] += score;
+            return v;
+          });
 
-              if (score > maxScore)
-                maxScore = score;
-            }
-          }
+          if (score > maxScore)
+            maxScore = score;
         }
       }
 
