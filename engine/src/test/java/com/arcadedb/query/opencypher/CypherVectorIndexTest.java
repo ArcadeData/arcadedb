@@ -791,6 +791,21 @@ class CypherVectorIndexTest {
       }
     }
 
+    @Test
+    void aStringIsReadAtThePrecisionOfItsCoordinateType() {
+      // a FLOAT string is parsed as doubles, not through float: 1e39 fits a double and 0.1 is kept exactly
+      try (final ResultSet rs = database.query("opencypher",
+          "RETURN vector('[1e39, 0.1]', 2, FLOAT64) AS d, vector('[1e39]', 1, FLOAT) AS f")) {
+        final Result r = rs.next();
+        assertThat((double[]) r.getProperty("d")).containsExactly(1e39, 0.1);
+        assertThat((double[]) r.getProperty("f")).containsExactly(1e39);
+      }
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN vector('[1e39]', 1, FLOAT32) AS v").next())
+          .hasMessageContaining("1e39 is not a finite number that fits FLOAT32");
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN vector('[1e309]', 1, FLOAT64) AS v").next())
+          .hasMessageContaining("1e309 is not a finite number of FLOAT");
+    }
+
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = { "vector([], 0, FLOAT32)", "vector([], 0, INT8)", "vector([1], -1, FLOAT)" })
     void aDimensionBelowOneIsRefused(final String call) {

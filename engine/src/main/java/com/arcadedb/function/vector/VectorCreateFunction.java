@@ -125,6 +125,17 @@ public class VectorCreateFunction implements StatelessFunction {
   }
 
   private static double[] toDoubles(final Object values) {
+    if (values instanceof String s) {
+      // read at double precision, not through float: '[1e39]' fits a double (issue #14997)
+      final String[] parts = VectorUtils.splitVectorString(s);
+      final double[] result = new double[parts.length];
+      for (int i = 0; i < parts.length; i++) {
+        result[i] = Double.parseDouble(parts[i]);
+        if (!Double.isFinite(result[i]))
+          throw new InvalidArgumentException("Vector coordinate " + parts[i] + " is not a finite number of FLOAT");
+      }
+      return result;
+    }
     final List<?> source = elements(values);
     final double[] result = new double[source.size()];
     for (int i = 0; i < result.length; i++) {
@@ -146,7 +157,8 @@ public class VectorCreateFunction implements StatelessFunction {
     for (int i = 0; i < result.length; i++)
       if (!Float.isFinite(result[i]))
         throw new InvalidArgumentException("Vector coordinate " + (values instanceof List<?> list ? list.get(i) :
-            values.getClass().isArray() ? Array.get(values, i) : result[i]) + " is not a finite number that fits FLOAT32");
+            values.getClass().isArray() ? Array.get(values, i) :
+                values instanceof String s ? VectorUtils.splitVectorString(s)[i] : result[i]) + " is not a finite number that fits FLOAT32");
     return result;
   }
 
