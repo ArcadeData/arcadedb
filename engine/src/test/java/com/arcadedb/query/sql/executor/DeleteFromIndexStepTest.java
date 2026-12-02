@@ -19,7 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.schema.Schema;
@@ -420,7 +420,7 @@ class DeleteFromIndexStepTest extends TestHelper {
       final DeleteFromIndexStep step = new DeleteFromIndexStep(index, new AndBlock(), null, null, context);
 
       assertThatThrownBy(() -> step.syncPull(context, 1))
-          .isInstanceOf(CommandExecutionException.class)
+          .isInstanceOf(CommandSemanticException.class)
           .hasMessageContaining("not supported yet");
     });
   }

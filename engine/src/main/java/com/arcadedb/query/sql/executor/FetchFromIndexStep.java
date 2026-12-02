@@ -23,7 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
@@ -649,7 +649,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         processIsNullCondition();
       } else {
         //TODO process containsAny
-        throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+        throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
       }
     } finally {
       if (context.isProfiling()) {
@@ -670,7 +670,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
     final Expression left = inCondition.getLeft();
     if (!"key".equalsIgnoreCase(left.toString())) {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
     final Object rightValue = inCondition.evaluateRight((Result) null, context);
     final EqualsCompareOperator equals = new EqualsCompareOperator();
@@ -1719,7 +1719,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private void processBetweenCondition() {
     final Expression key = ((BetweenCondition) condition).getFirst();
     if (!"key".equalsIgnoreCase(key.toString()))
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
 
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
@@ -1747,7 +1747,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final BinaryCompareOperator operator = ((BinaryCondition) condition).getOperator();
     final Expression left = ((BinaryCondition) condition).getLeft();
     if (!"key".equalsIgnoreCase(left.toString())) {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
     final Object rightValue = ((BinaryCondition) condition).getRight().execute((Result) null, context);
     cursor = createCursor(operator, rightValue, context);
@@ -1825,7 +1825,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     } else if (operator instanceof LtOperator) {
       return index.iterator(false, key, boundMapped);
     } else {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
   }
 

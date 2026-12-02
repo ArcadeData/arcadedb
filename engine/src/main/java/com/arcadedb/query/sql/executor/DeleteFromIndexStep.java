@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.index.EmptyIndexCursor;
 import com.arcadedb.index.IndexCursor;
@@ -199,7 +200,7 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     } else if (condition instanceof BetweenCondition) {
       processBetweenCondition();
     } else {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
   }
 
@@ -210,7 +211,7 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
   private void processBetweenCondition() {
     final Expression key = ((BetweenCondition) condition).getFirst();
     if (!"key".equalsIgnoreCase(key.toString())) {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
@@ -243,7 +244,7 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     final BinaryCompareOperator operator = ((BinaryCondition) condition).getOperator();
     final Expression left = ((BinaryCondition) condition).getLeft();
     if (!"key".equalsIgnoreCase(left.toString())) {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
     final Object rightValue = ((BinaryCondition) condition).getRight().execute((Result) null, context);
     cursor = createCursor(operator, rightValue);
@@ -281,7 +282,7 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     } else if (operator instanceof LtOperator) {
       return index.iterator(false, new Object[]{value}, inexact);
     } else {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      throw new CommandSemanticException("search for index for " + condition + " is not supported yet");
     }
   }
 

@@ -26,6 +26,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DefaultDataEncryption;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.TransactionManager;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.NeighborView;
@@ -4926,7 +4927,7 @@ class GraphAnalyticalViewTest extends TestHelper {
   // --- Bug 17: UpdateMode.valueOf() throws IllegalArgumentException for invalid mode strings ---
 
   @Test
-  void createWithInvalidUpdateModeThrowsCommandExecutionException() {
+  void createWithInvalidUpdateModeThrowsCommandSemanticException() {
     database.getSchema().createVertexType("Person");
     database.getSchema().createEdgeType("FOLLOWS");
     database.begin();
@@ -4937,12 +4938,13 @@ class GraphAnalyticalViewTest extends TestHelper {
         database.command("sql", """
             CREATE GRAPH ANALYTICAL VIEW invalidMode \
             VERTEX TYPES (Person) EDGE TYPES (FOLLOWS) UPDATE MODE BANANA"""))
+        .isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("Unknown update mode")
         .hasMessageContaining("BANANA");
   }
 
   @Test
-  void alterWithInvalidUpdateModeThrowsCommandExecutionException() {
+  void alterWithInvalidUpdateModeThrowsCommandSemanticException() {
     database.getSchema().createVertexType("Person");
     database.getSchema().createEdgeType("FOLLOWS");
     database.begin();
@@ -4959,6 +4961,7 @@ class GraphAnalyticalViewTest extends TestHelper {
 
     assertThatThrownBy(() ->
         database.command("sql", "ALTER GRAPH ANALYTICAL VIEW modeTest UPDATE MODE INVALID"))
+        .isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("Unknown update mode")
         .hasMessageContaining("INVALID");
 

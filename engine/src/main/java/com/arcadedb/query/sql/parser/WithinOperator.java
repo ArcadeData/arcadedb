@@ -21,6 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandSemanticException;
 
 public class WithinOperator extends SimpleNode implements BinaryCompareOperator {
   public WithinOperator() {
@@ -28,7 +29,7 @@ public class WithinOperator extends SimpleNode implements BinaryCompareOperator 
 
   @Override
   public boolean execute(final DatabaseInternal database, final Object left, final Object right) {
-    throw new UnsupportedOperationException(this + " operator cannot be evaluated in this context");
+    throw new CommandSemanticException(this + " operator cannot be evaluated in this context");
   }
 
   @Override

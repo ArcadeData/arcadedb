@@ -23,6 +23,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.AggregationContext;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -154,7 +155,7 @@ public class ValueExpression extends Expression {
   }
 
   public void applyRemove(final ResultInternal result, final CommandContext context) {
-    throw new CommandExecutionException("Cannot apply REMOVE " + this);
+    throw new CommandSemanticException("Cannot apply REMOVE " + this);
   }
 
   public boolean isCount() {

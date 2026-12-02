@@ -22,7 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.CorrelatedSubQueryCache;
 import com.arcadedb.query.sql.executor.FilterVerdictCache;
@@ -302,12 +302,11 @@ public class Modifier extends SimpleNode {
     else if (arrayRange != null)
       arrayRange.setValue(target, value, context);
     else if (condition != null)
-      //TODO
-      throw new UnsupportedOperationException("SET value on conditional filtering will be supported soon");
+      throw new CommandSemanticException("Cannot SET a value through the conditional filter " + this + ": not supported");
     else if (arraySingleValues != null)
       arraySingleValues.setValue(currentRecord, target, value, context);
     else if (rightBinaryCondition != null)
-      throw new UnsupportedOperationException("SET value on conditional filtering will be supported soon");
+      throw new CommandSemanticException("Cannot SET a value through the conditional filter " + this + ": not supported");
   }
 
   private Object calculateLocal(final Result currentRecord, final Object target, final CommandContext context) {
@@ -359,16 +358,15 @@ public class Modifier extends SimpleNode {
       if (arrayRange != null)
         arrayRange.applyRemove(currentValue, originalRecord, context);
       else if (condition != null)
-        //TODO
-        throw new UnsupportedOperationException("Remove on conditional filtering will be supported soon");
+        throw new CommandSemanticException("Cannot REMOVE through the conditional filter " + this + ": not supported");
       else if (arraySingleValues != null)
         arraySingleValues.applyRemove(currentValue, originalRecord, context);
       else if (rightBinaryCondition != null)
-        throw new UnsupportedOperationException("Remove on conditional filtering will be supported soon");
+        throw new CommandSemanticException("Cannot REMOVE through the conditional filter " + this + ": not supported");
       else if (suffix != null)
         suffix.applyRemove(currentValue, context);
       else
-        throw new CommandExecutionException("cannot apply REMOVE " + this);
+        throw new CommandSemanticException("cannot apply REMOVE " + this);
     }
   }
 

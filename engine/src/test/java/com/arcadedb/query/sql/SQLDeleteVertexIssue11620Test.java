@@ -21,6 +21,7 @@ package com.arcadedb.query.sql;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.antlr.SQLAntlrParser;
 import com.arcadedb.query.sql.executor.Result;
@@ -127,7 +128,7 @@ class SQLDeleteVertexIssue11620Test extends TestHelper {
     database.transaction(() -> database.getSchema().createDocumentType("Empty"));
     for (final String type : List.of("Note", "Knows", "Empty"))
       assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "DELETE VERTEX FROM " + type).close()))//
-          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("is not a vertex type");
+          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("is not a vertex type");
     assertThat(count("SELECT count() AS c FROM Note")).isEqualTo(1L);
     assertThat(count("SELECT count() AS c FROM Knows")).isEqualTo(1L);
   }
@@ -180,7 +181,7 @@ class SQLDeleteVertexIssue11620Test extends TestHelper {
   void anIndexTargetIsRefused() {
     assertThatThrownBy(() -> database.transaction(
         () -> database.command("sql", "DELETE VERTEX FROM INDEX:`Person[name]` WHERE key = 'a'").close()))//
-        .isInstanceOf(CommandExecutionException.class).hasMessageContaining("Cannot apply VERTEX on a delete from index");
+        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("Cannot apply VERTEX on a delete from index");
     assertThat(count("SELECT count() AS c FROM Person WHERE name = 'a'")).isEqualTo(1L);
   }
 

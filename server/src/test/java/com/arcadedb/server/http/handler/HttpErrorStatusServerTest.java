@@ -26,6 +26,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
@@ -274,6 +275,23 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       // any other setting ALTER PROPERTY does not have names the ones it does
       assertAnswer("ALTER PROPERTY " + V + ".s NOSUCH 1", 400, CommandSQLParsingException.class, "MANDATORY");
       assertThat(getServerDatabase(0, getDatabaseName()).getSchema().getType(V).getProperty("s").getType().name()).isEqualTo("STRING");
+    }
+
+    @Test
+    void aStatementRefusedForWhatItSaysIs400() throws Exception {
+      // issues #15032 and #15033: these answered 500, as a CommandExecutionException or a raw UnsupportedOperationException
+      final String index = "index:`" + V + "[id]`";
+      assertAnswer("DELETE VERTEX FROM " + E, 400, CommandSemanticException.class, "is not a vertex type");
+      assertAnswer("DELETE FROM " + index + " WHERE key > 1 OR key < 0", 400, CommandSemanticException.class, "not supported yet");
+      assertAnswer("SELECT FROM " + index + " WHERE key MATCHES 'x'", 400, CommandSemanticException.class, "not supported yet");
+      assertAnswer("TRAVERSE out() FROM first([1])", 400, CommandSemanticException.class, "function call as target");
+      assertAnswer("SELECT expand(out()) + 1 FROM " + V, 400, CommandSemanticException.class, "expand()");
+      assertAnswer("UPDATE " + V + " REMOVE id + 1", 400, CommandSemanticException.class, "REMOVE");
+      assertAnswer("DELETE FROM (SELECT 5)", 400, CommandSemanticException.class, "not a record");
+      assertAnswer("UPDATE " + V + " SET s[@this = 1] = 5", 400, CommandSemanticException.class, "conditional filter");
+      assertAnswer("SELECT FROM " + V + " WHERE id NEAR 1", 400, CommandSemanticException.class, "NEAR");
+      assertAnswer("SELECT FROM " + V + " WHERE id WITHIN [[1, 2]]", 400, CommandSemanticException.class, "WITHIN");
+      assertThat(getServerDatabase(0, getDatabaseName()).countType(V, false)).isEqualTo(2);
     }
 
     @Test

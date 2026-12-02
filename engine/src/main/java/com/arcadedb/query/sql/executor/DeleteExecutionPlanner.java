@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.AndBlock;
@@ -79,13 +80,13 @@ public class DeleteExecutionPlanner {
 
     if (handleIndexAsTarget(result, fromClause.getItem().getIndex(), whereClause, context)) {
       if (limit != null)
-        throw new CommandExecutionException("Cannot apply a LIMIT on a delete from index");
+        throw new CommandSemanticException("Cannot apply a LIMIT on a delete from index");
 
       if (unsafe)
-        throw new CommandExecutionException("Cannot apply a UNSAFE on a delete from index");
+        throw new CommandSemanticException("Cannot apply a UNSAFE on a delete from index");
 
       if (returnBefore)
-        throw new CommandExecutionException("Cannot apply a RETURN BEFORE or a RETURNING on a delete from index");
+        throw new CommandSemanticException("Cannot apply a RETURN BEFORE or a RETURNING on a delete from index");
 
       handleReturn(result, context, this.returnBefore);
     } else {
@@ -107,13 +108,13 @@ public class DeleteExecutionPlanner {
    */
   private void checkVertexTarget(final CommandContext context) {
     if (fromClause.getItem().getIndex() != null)
-      throw new CommandExecutionException("Cannot apply VERTEX on a delete from index: it removes index entries, not vertices");
+      throw new CommandSemanticException("Cannot apply VERTEX on a delete from index: it removes index entries, not vertices");
     final Identifier identifier = fromClause.getItem().getIdentifier();
     if (identifier == null)
       return;
     final DocumentType type = context.getDatabase().getSchema().getTypeOrNull(identifier.getStringValue());
     if (type != null && !(type instanceof VertexType))
-      throw new CommandExecutionException(
+      throw new CommandSemanticException(
           "DELETE VERTEX cannot delete from the type '" + type.getName() + "': it is not a vertex type. Use DELETE FROM to delete its records");
   }
 
@@ -170,26 +171,26 @@ public class DeleteExecutionPlanner {
       if (flattenedWhereClause == null || flattenedWhereClause.size() == 0) {
         //TODO
 //        if (!index.supportsOrderedIterations()) {
-        throw new CommandExecutionException("Index " + indexName + " does not allow iteration without a condition");
+        throw new CommandSemanticException("Index " + indexName + " does not allow iteration without a condition");
 //        }
       } else if (flattenedWhereClause.size() > 1) {
-        throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
+        throw new CommandSemanticException("Index queries with this kind of condition are not supported yet: " + whereClause);
       } else {
         final AndBlock andBlock = flattenedWhereClause.getFirst();
         // the index does all the filtering and this branch returns: the WHERE clause is kept only to name it in a refusal
         if (andBlock.getSubBlocks().size() == 1) {
           keyCondition = getKeyCondition(andBlock);
           if (keyCondition == null) {
-            throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
+            throw new CommandSemanticException("Index queries with this kind of condition are not supported yet: " + whereClause);
           }
         } else if (andBlock.getSubBlocks().size() == 2) {
           keyCondition = getKeyCondition(andBlock);
           ridCondition = getRidCondition(andBlock);
           if (keyCondition == null || ridCondition == null) {
-            throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
+            throw new CommandSemanticException("Index queries with this kind of condition are not supported yet: " + whereClause);
           }
         } else {
-          throw new CommandExecutionException("Index queries with this kind of condition are not supported yet: " + whereClause);
+          throw new CommandSemanticException("Index queries with this kind of condition are not supported yet: " + whereClause);
         }
       }
       // The rid condition is applied by the step itself, to the entries it removes: its rows carry no "rid", so a filter after it
