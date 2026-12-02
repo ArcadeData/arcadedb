@@ -20,6 +20,7 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.IndexSearchInfo;
@@ -52,7 +53,7 @@ public class ContainsValueCondition extends BooleanExpression {
         return false;
       } else {
         final Object rightValue = expression.execute(currentRecord, context);
-        return containsValue(map, rightValue);
+        return containsValue(map, rightValue, context.getDatabase());
       }
 
     }
@@ -72,7 +73,7 @@ public class ContainsValueCondition extends BooleanExpression {
         return false;
       } else {
         final Object rightValue = expression.execute(currentRecord, context);
-        return containsValue(map, rightValue);
+        return containsValue(map, rightValue, context.getDatabase());
       }
 
     }
@@ -84,9 +85,9 @@ public class ContainsValueCondition extends BooleanExpression {
    * over the declared {@code OF} type does (issue #8890); {@link Map#containsValue} answered by plain
    * {@code equals()}, where an Integer never equals a Double.
    */
-  private static boolean containsValue(final Map<?, ?> map, final Object rightValue) {
+  private static boolean containsValue(final Map<?, ?> map, final Object rightValue, final Database database) {
     for (final Object value : map.values()) {
-      if (value == null ? rightValue == null : QueryOperatorEquals.equals(value, rightValue))
+      if (value == null ? rightValue == null : QueryOperatorEquals.equals(database, value, rightValue, null))
         return true;
     }
     return false;

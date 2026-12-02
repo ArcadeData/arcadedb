@@ -47,14 +47,14 @@ public class NullSafeEqualsCompareOperator extends SimpleNode implements BinaryC
       Iterator<?> valueIterator = MultiValue.getMultiValueIterator(iLeft);
       while (valueIterator.hasNext()) {
         Object val = valueIterator.next();
-        if ((val == null && iRight == null) || QueryOperatorEquals.equals(val, iRight, rightConversion)) {
+        if ((val == null && iRight == null) || QueryOperatorEquals.equals(database, val, iRight, rightConversion)) {
           return true;
         }
       }
       return false;
     }
 
-    return QueryOperatorEquals.equals(iLeft, iRight, rightConversion);
+    return QueryOperatorEquals.equals(database, iLeft, iRight, rightConversion);
   }
 
   /**

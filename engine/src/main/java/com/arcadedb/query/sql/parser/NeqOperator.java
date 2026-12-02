@@ -29,13 +29,13 @@ public class NeqOperator extends SimpleNode implements BinaryCompareOperator {
 
   @Override
   public boolean execute(final DatabaseInternal database, final Object left, final Object right) {
-    return !QueryOperatorEquals.equals(left, right);
+    return !QueryOperatorEquals.equals(database, left, right, null);
   }
 
   @Override
   public boolean execute(final DatabaseInternal database, final Object left, final Object right,
       final ConstantOperandConversion rightConversion) {
-    return !QueryOperatorEquals.equals(left, right, rightConversion);
+    return !QueryOperatorEquals.equals(database, left, right, rightConversion);
   }
 
   @Override

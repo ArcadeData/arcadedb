@@ -302,7 +302,7 @@ class ConstantOperandConversionIssue12713Test extends TestHelper {
   void anInListConvertsEachItemOncePerExecution() {
     final LocalDateTime first = LocalDateTime.of(2024, 6, 1, 0, 0);
     final LocalDateTime second = LocalDateTime.of(2024, 6, 2, 0, 0);
-    final InListMembership membership = InListMembership.build(List.of(LITERAL, "2024-06-02 00:00:00"), false);
+    final InListMembership membership = InListMembership.build(List.of(LITERAL, "2024-06-02 00:00:00"), false, null);
     for (int i = 0; i < ROWS; i++) {
       final LocalDateTime ts = first.plusHours(i - ROWS / 2);
       assertThat(membership.evaluate(ts)).as("%s", ts).isEqualTo(ts.equals(first) || ts.equals(second));
