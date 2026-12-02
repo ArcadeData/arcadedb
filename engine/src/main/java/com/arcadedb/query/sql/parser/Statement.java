@@ -44,6 +44,7 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntFunction;
@@ -337,8 +338,14 @@ public class Statement extends SimpleNode {
     throw new UnsupportedOperationException("IMPLEMENT copy() ON " + getClass().getSimpleName());
   }
 
+  /**
+   * Whether this statement, used as a sub-query, reads the record of the enclosing query ({@code $parent}). SELECT, MATCH, TRAVERSE,
+   * INSERT and the statements that wrap another one answer from their own parts; every other kind (UPDATE, DELETE, CREATE VERTEX,
+   * CREATE EDGE, DDL, script statements) is correlated when its text names {@code $parent}. A kind that answered nothing used to
+   * end a {@code LET $x = (...)}, a projection or a WHERE that holds it in an {@code UnsupportedOperationException}.
+   */
   public boolean refersToParent() {
-    throw new UnsupportedOperationException("Implement " + getClass().getSimpleName() + ".refersToParent()");
+    return toString().toLowerCase(Locale.ROOT).contains("$parent");
   }
 
   /**

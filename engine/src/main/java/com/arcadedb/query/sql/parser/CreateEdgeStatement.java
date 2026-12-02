@@ -210,6 +210,11 @@ public class CreateEdgeStatement extends Statement {
 
   @Override
   public boolean executingPlanCanBeCached() {
+    // a CREATE EDGE nested in another statement ((CREATE EDGE ...) as a LET or in a projection) never went through the cache lookup
+    // that sets it, and the plan cache is keyed by it
+    if (originalStatement == null)
+      setOriginalStatement(this);
+
     if (this.leftExpression != null && !this.leftExpression.isCacheable())
       return false;
 
