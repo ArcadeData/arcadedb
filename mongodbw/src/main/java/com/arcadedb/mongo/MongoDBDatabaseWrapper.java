@@ -586,11 +586,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       }
       stream = split ? runSegment(segment, stream, collection, oplog) : aggregation.runStagesAsStream(stream);
 
+      final boolean computes = computesValues(pipeline);
       final List<Document> result = new ArrayList<>();
       stream.forEach(document -> {
         if (quota < 0 || result.size() < quota) {
-          result.add(document);
-          MongoResultHeap.add(heap, result.size(), document);
+          final Document answered = computes ? MongoMissingValues.withoutMissing(document) : document;
+          result.add(answered);
+          MongoResultHeap.add(heap, result.size(), answered);
         }
       });
       return result;
@@ -613,6 +615,14 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * answer are counted against the same limit by their own count: the cap on elements applies to each of the two, the budget of bytes to
    * both.
    */
+  /** Whether a stage of the pipeline computes the values it answers, which is where the library leaves a missing value in them. */
+  private static boolean computesValues(final List<Document> pipeline) {
+    for (final Document stage : pipeline)
+      if (!stage.containsKey("$match") && !stage.containsKey("$sort") && !stage.containsKey("$limit") && !stage.containsKey("$skip"))
+        return true;
+    return false;
+  }
+
   private static Stream<Document> heldBy(final Stream<Document> stream, final OperationHeapLimit heap) {
     final long[] held = { 0L };
     return stream.peek(document -> MongoResultHeap.add(heap, ++held[0], document));
