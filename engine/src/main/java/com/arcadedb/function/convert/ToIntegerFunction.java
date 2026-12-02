@@ -23,6 +23,7 @@ import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 
 /**
  * toInteger() function - converts a value to an integer.
@@ -64,31 +65,81 @@ public class ToIntegerFunction implements StatelessFunction {
   }
 
   /**
-   * Parses a text as an integer, as Neo4j 5 does (issue #12400): the whole text must be the number, so a text with
-   * surrounding whitespace is not a number at all, a fraction is truncated towards zero and a number out of the 64-bit
-   * range is a client error instead of a value that does not fit anymore.
+   * Parses a text as an integer, as the reference implementation does (issue #14084): the surrounding whitespace is not
+   * part of the number, so it is trimmed away, a fraction is truncated towards zero and a number out of the 64-bit range
+   * is a client error instead of a value that does not fit anymore.
    * <p>
    * The range is checked on the value as it is written, before the truncation: {@code '9223372036854775807.9'} does not
    * fit a long even though its truncation would.
+   * <p>
+   * A text written with surrounding whitespace is read the lenient way, the way {@link ToFloatFunction} reads it: a
+   * plain integer that does not fit is not a number at all ({@code null}) and any other value saturates at the long
+   * range ({@code ' 1e19 '} is {@link Long#MAX_VALUE}).
    *
    * @return the integer, or {@code null} when the text is not a number
    *
    * @throws CommandSemanticException when the number does not fit in a long
    */
   private static Object parseInteger(final String text) {
+    final String trimmed = text.trim();
+
+    final Long hexadecimal = parseHexadecimal(trimmed);
+    if (hexadecimal != null)
+      return hexadecimal;
+
     final BigDecimal value;
     try {
-      value = new BigDecimal(text);
+      value = new BigDecimal(trimmed);
     } catch (final NumberFormatException e) {
       return null;
     }
 
-    if (value.compareTo(LONG_MAX) > 0 || value.compareTo(LONG_MIN) < 0)
+    if (value.compareTo(LONG_MAX) > 0 || value.compareTo(LONG_MIN) < 0) {
+      if (trimmed.length() != text.length())
+        // the text had surrounding whitespace: read the lenient way
+        return value.scale() == 0 ? null : (value.signum() > 0 ? Long.MAX_VALUE : Long.MIN_VALUE);
       throw new CommandSemanticException("TypeError: integer, " + text + ", is too large");
+    }
 
     // longValue(), not toBigInteger().longValue(): a text like '1e-1000000000' passes the range check above, and toBigInteger()
     // would build 10^1000000000 to divide by. longValue() truncates towards zero as well and answers 0 for a fraction-only value
     // without building it
     return value.longValue();
+  }
+
+  /**
+   * Reads the hexadecimal form of a number, the way the reference implementation reads it: {@code '0x10'} is 16 and
+   * {@code '-0x10'} is -16. The prefix is the lower case {@code 0x} only, and a value that does not fit a long is not a
+   * number at all.
+   *
+   * @return the number, or {@code null} when the text is not written in hexadecimal
+   */
+  static Long parseHexadecimal(final String text) {
+    int index = 0;
+    final int length = text.length();
+    boolean negative = false;
+    if (length > 0 && (text.charAt(0) == '-' || text.charAt(0) == '+')) {
+      negative = text.charAt(0) == '-';
+      index = 1;
+    }
+    if (index + 2 > length || text.charAt(index) != '0' || text.charAt(index + 1) != 'x')
+      return null;
+    index += 2;
+    if (index >= length)
+      return null;
+
+    final StringBuilder digits = new StringBuilder(length - index);
+    for (; index < length; index++) {
+      if (Character.digit(text.charAt(index), 16) < 0)
+        return null;
+      digits.append(text.charAt(index));
+    }
+
+    final BigInteger value = new BigInteger(digits.toString(), 16);
+    if (value.bitLength() > 63)
+      // the value does not fit a long
+      return null;
+    final long result = value.longValue();
+    return negative ? -result : result;
   }
 }
