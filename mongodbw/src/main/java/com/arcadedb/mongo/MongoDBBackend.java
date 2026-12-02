@@ -77,6 +77,7 @@ public class MongoDBBackend extends AbstractMongoBackend {
   private static final int    EXCEEDED_TIME_LIMIT   = 262;
   private static final int    MECHANISM_UNAVAILABLE = 334;
   private static final int    NOT_IMPLEMENTED       = 238;
+  private static final int    COMMAND_NOT_FOUND     = 59;
 
   // The only SASL mechanism ArcadeDB can support: ArcadeDB stores passwords as one-way PBKDF2 hashes, so
   // challenge-response mechanisms (SCRAM-SHA-1/256) that require the clear-text password server-side are not feasible.
@@ -281,6 +282,13 @@ public class MongoDBBackend extends AbstractMongoBackend {
 
   private Document handleClientCommand(final Channel channel, final String databaseName, final String command,
       final Document query) {
+    // The checks below lower-case the name and compare it, and the library finds a command with String.equalsIgnoreCase: the two agree
+    // on ASCII and only there (the dotless i U+0131 and the dotted capital U+0130 are an "i" to the library and no "i" here, the long
+    // s U+017F an "s"), so a name that passed these checks as another command could still be one the library runs. No command of the
+    // server has a name that is not ASCII, so such a name is refused before it is looked at by anyone.
+    if (!isAscii(command))
+      throw new Refusal(COMMAND_NOT_FOUND, "CommandNotFound", "no such command: '" + MongoWireText.clean(command) + "'");
+
     if ("saslStart".equalsIgnoreCase(command))
       return handleSaslStart(channel, databaseName, query);
     else if ("saslContinue".equalsIgnoreCase(command))
@@ -554,6 +562,13 @@ public class MongoDBBackend extends AbstractMongoBackend {
    */
   private static boolean isAdminDatabase(final String databaseName) {
     return databaseName == null || ADMIN_DATABASE.equals(databaseName);
+  }
+
+  private static boolean isAscii(final String text) {
+    for (int i = 0; i < text.length(); i++)
+      if (text.charAt(i) > 0x7F)
+        return false;
+    return true;
   }
 
   /**

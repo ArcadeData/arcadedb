@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.fail;
 
 /**
@@ -53,14 +54,14 @@ import static org.assertj.core.api.Assertions.fail;
  * @author lvca (l.garulli@arcadedata.com)
  */
 class MongoCommandAccessOnCollectionTest {
-  private static final String PATH                = "target/databases/MongoCommandAccessOnCollectionTest";
-  private static final int    UNAUTHORIZED        = 13;
-  private static final int    BAD_VALUE           = 2;
-  private static final int    MISSING_FIELD       = 40414;
-  private static final String FILLED              = "Filled";
-  private static final String EMPTY               = "Empty";
-  private static final String INDEXED             = "Indexed";
-  private static final String MISSING             = "Missing";
+  private static final String PATH          = "target/databases/MongoCommandAccessOnCollectionTest";
+  private static final int    UNAUTHORIZED  = 13;
+  private static final int    BAD_VALUE     = 2;
+  private static final int    MISSING_FIELD = 40414;
+  private static final String FILLED        = "Filled";
+  private static final String EMPTY         = "Empty";
+  private static final String INDEXED       = "Indexed";
+  private static final String MISSING       = "Missing";
 
   private DatabaseFactory        factory;
   private Database               database;
@@ -173,6 +174,21 @@ class MongoCommandAccessOnCollectionTest {
 
     final List<Document> joined = firstBatch(as(readsFilledOnly, () -> command("aggregate", lookup(FILLED, FILLED))));
     assertThat(joined).hasSize(3).allSatisfy(row -> assertThat((List<?>) row.get("j")).hasSize(1));
+  }
+
+  /** The library asks for a collection of the database it joins and takes the answer {@code null} for one that is not there. */
+  @Test
+  void aCollectionIsResolvedByItsNameAndOneThatIsMissingOnlyWhenTheLibraryDoesNotAskForIt() {
+    assertThat(wrapper.resolveCollection(FILLED, false)).isNotNull().extracting(collection -> collection.getCollectionName())
+        .isEqualTo(FILLED);
+    assertThat(wrapper.resolveCollection(FILLED, true)).isNotNull();
+    assertThat(wrapper.resolveCollection(MISSING, false)).isNull();
+
+    assertThatThrownBy(() -> wrapper.resolveCollection(MISSING, true)).isInstanceOfSatisfying(MongoServerError.class, e -> {
+      assertThat(e.getCode()).isEqualTo(26);
+      assertThat(e.getCodeName()).isEqualTo("NamespaceNotFound");
+    });
+    assertThat(database.getSchema().existsType(MISSING)).as("resolving a collection creates none").isFalse();
   }
 
   @Test

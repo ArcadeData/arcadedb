@@ -33,20 +33,21 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 /**
- * The stages of an aggregation that name another collection ({@code $lookup}, {@code $graphLookup}) read it through the database
- * wrapper. Every expectation is the answer of a MongoDB 7.0 server to the same data and the same pipeline.
+ * The {@code $lookup} stage of an aggregation reads the collection it names through the database wrapper. Every expectation is the
+ * answer of a MongoDB 7.0 server to the same data and the same pipeline.
  * <p>
- * The stages that would write a collection ({@code $out}, {@code $merge}) and the {@code renameCollection} command are refused with
- * the code {@code mongod} gives what it does not have, and change nothing.
+ * The stages that would write a collection ({@code $out}, {@code $merge}), the one that walks a graph ({@code $graphLookup}, which the
+ * bundled library runs without a {@code startWith} and without a visited set) and the {@code renameCollection} command are refused
+ * with the code {@code mongod} gives what it does not have, and change nothing.
  */
 class MongoLookupStageTest extends BaseMongoServerTest {
-  private static final int NOT_IMPLEMENTED = 238;
+  private static final int NOT_IMPLEMENTED   = 238;
+  private static final int COMMAND_NOT_FOUND = 59;
 
   private MongoClient   client;
   private MongoDatabase mongoDatabase;
@@ -115,41 +116,94 @@ class MongoLookupStageTest extends BaseMongoServerTest {
     assertThat(joined).hasSize(5).allSatisfy(document -> assertThat(document.get("j", List.class)).isEmpty());
   }
 
+  /**
+   * The walk of the bundled stage reads the field it follows from the document and not the {@code startWith} the pipeline gives, and
+   * remembers no document it has visited: a document that names itself as its parent, or any cycle, would recurse until the stack of
+   * the server ran out. The stage is refused, wherever it stands in the pipeline, whatever the data.
+   */
   @Test
-  void graphLookupWalksTheCollectionItNames() {
-    final List<Document> walked = aggregate("tree", "{$match: {name: 'b'}}",
-        "{$graphLookup: {from: 'tree', startWith: '$parent', connectFromField: 'parent', connectToField: 'name', as: 'chain'}}");
+  void aStageThatWalksAGraphIsRefusedAndNeverRecurses() {
+    mongoDatabase.getCollection("tree").insertOne(Document.parse("{_id: 5, name: 'loop', parent: 'loop'}"));
+    final String graphLookup = "$graphLookup: {from: 'tree', startWith: '$parent', connectFromField: 'parent', connectToField: 'name', as: 'chain'}";
 
-    assertThat(walked).hasSize(1);
-    final List<String> names = walked.getFirst().getList("chain", Document.class).stream().map(d -> d.getString("name")).sorted()
-        .collect(Collectors.toList());
-    assertThat(names).containsExactly("a", "root");
+    for (final String[] pipeline : List.of(//
+        new String[] { "{$match: {name: 'loop'}}", "{" + graphLookup + "}" }, //
+        new String[] { "{$match: {name: 'b'}}", "{" + graphLookup + "}" }, //
+        new String[] { "{$facet: {f: [{" + graphLookup + "}]}}" }, //
+        new String[] { "{$lookup: {from: 'tree', as: 'j', pipeline: [{" + graphLookup + "}]}}" })) {
+      assertThat(refusedWith("tree", pipeline)).as(String.join(", ", pipeline)).isEqualTo(NOT_IMPLEMENTED);
+    }
+    assertThat(mongoDatabase.getCollection("tree").countDocuments()).isEqualTo(5);
   }
 
   @Test
   void aStageThatWritesACollectionIsRefusedAndChangesNothing() {
     for (final String stage : List.of("{$out: 'copy'}", "{$merge: {into: 'copy'}}")) {
-      final MongoCommandException refused = catchThrowableOfType(MongoCommandException.class, () -> aggregate("orders", stage));
-
-      assertThat(refused).as(stage).isNotNull();
-      assertThat(refused.getErrorCode()).as(stage).isEqualTo(NOT_IMPLEMENTED);
+      assertThat(refusedWith("orders", stage)).as(stage).isEqualTo(NOT_IMPLEMENTED);
     }
     assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsType("copy")).isFalse();
     assertThat(mongoDatabase.getCollection("orders").countDocuments()).isEqualTo(5);
   }
 
+  /** A stage nested in a {@code $facet} or in the pipeline of a {@code $lookup} is a stage of the pipeline as well. */
+  @Test
+  void aStageThatWritesACollectionIsRefusedInASubPipelineToo() {
+    for (final String stage : List.of("{$facet: {f: [{$out: 'copy'}]}}", "{$facet: {f: [{$match: {_id: 1}}], g: [{$merge: {into: 'copy'}}]}}",
+        "{$lookup: {from: 'inventory', as: 'j', pipeline: [{$out: 'copy'}]}}",
+        "{$lookup: {from: 'inventory', as: 'j', pipeline: [{$match: {_id: 1}}, {$merge: {into: 'copy'}}]}}")) {
+      assertThat(refusedWith("orders", stage)).as(stage).isEqualTo(NOT_IMPLEMENTED);
+    }
+    assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsType("copy")).isFalse();
+    assertThat(mongoDatabase.getCollection("orders").countDocuments()).isEqualTo(5);
+  }
+
+  /** The refusal does not depend on the collection the pipeline runs over: a missing one is answered as an existing one is. */
+  @Test
+  void aStageThatIsNotSupportedIsRefusedTheSameOverAMissingCollection() {
+    for (final String stage : List.of("{$out: 'copy'}", "{$merge: {into: 'copy'}}", "{$facet: {f: [{$out: 'copy'}]}}",
+        "{$graphLookup: {from: 'tree', startWith: '$parent', connectFromField: 'parent', connectToField: 'name', as: 'chain'}}")) {
+      assertThat(refusedWith("never_there", stage)).as(stage).isEqualTo(NOT_IMPLEMENTED);
+    }
+    assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsType("copy")).isFalse();
+    assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsType("never_there")).isFalse();
+  }
+
   @Test
   void renameCollectionIsRefusedWithoutDroppingTheTarget() {
-    final Document rename = new Document("renameCollection", getDatabaseName() + ".orders").append("to", getDatabaseName() + ".inventory")
-        .append("dropTarget", true);
+    // the name of a command is not case sensitive
+    for (final String name : List.of("renameCollection", "renamecollection", "RENAMECOLLECTION")) {
+      assertThat(renameCode(name)).as(name).isEqualTo(NOT_IMPLEMENTED);
+      assertThat(mongoDatabase.getCollection("orders").countDocuments()).as(name).isEqualTo(5);
+      assertThat(mongoDatabase.getCollection("inventory").countDocuments()).as(name).isEqualTo(5);
+    }
+  }
 
-    final MongoCommandException refused = catchThrowableOfType(MongoCommandException.class,
-        () -> client.getDatabase("admin").runCommand(rename));
+  /**
+   * The library finds a command by {@code String.equalsIgnoreCase}, which reads the dotless {@code i} (U+0131) and the dotted capital
+   * (U+0130) as an {@code i}, and the long {@code s} (U+017F) as an {@code s}. A guard that lowercases the name and compares it does
+   * not: the command passed it and reached the library, which dropped the target of a {@code renameCollection} before it failed to move
+   * the source. A name that is not ASCII is no command of the server, and is refused before any command is looked for.
+   */
+  @Test
+  void aCommandNameThatOnlyTheLibraryReadsAsACommandIsNotOne() {
+    for (final String name : List.of("renameCollectıon", "renameCollectİon")) {
+      assertThat(renameCode(name)).as(name).isEqualTo(COMMAND_NOT_FOUND);
+      assertThat(mongoDatabase.getCollection("orders").countDocuments()).as(name).isEqualTo(5);
+      assertThat(mongoDatabase.getCollection("inventory").countDocuments()).as(name).isEqualTo(5);
+    }
 
-    assertThat(refused).isNotNull();
-    assertThat(refused.getErrorCode()).isEqualTo(NOT_IMPLEMENTED);
+    // the listing of the databases of the user, which the library answers for every database it holds when the guard lets it through
+    final MongoCommandException listing = catchThrowableOfType(MongoCommandException.class,
+        () -> client.getDatabase("admin").runCommand(new Document("listDatabaseſ", 1)));
+    assertThat(listing).isNotNull();
+    assertThat(listing.getErrorCode()).isEqualTo(COMMAND_NOT_FOUND);
+
+    // and the same name on a database, where the command is looked for by the database
+    final MongoCommandException insert = catchThrowableOfType(MongoCommandException.class,
+        () -> mongoDatabase.runCommand(new Document("ınsert", "orders").append("documents", List.of(Document.parse("{_id: 99}")))));
+    assertThat(insert).isNotNull();
+    assertThat(insert.getErrorCode()).isEqualTo(COMMAND_NOT_FOUND);
     assertThat(mongoDatabase.getCollection("orders").countDocuments()).isEqualTo(5);
-    assertThat(mongoDatabase.getCollection("inventory").countDocuments()).isEqualTo(5);
   }
 
   private void insert(final String collection, final String... documents) {
@@ -157,6 +211,21 @@ class MongoLookupStageTest extends BaseMongoServerTest {
     final MongoCollection<Document> target = mongoDatabase.getCollection(collection);
     for (final String document : documents)
       target.insertOne(Document.parse(document));
+  }
+
+  /** The code a {@code renameCollection} of {@code orders} onto {@code inventory}, with the target dropped, is refused with: 0 when it ran. */
+  private int renameCode(final String command) {
+    final Document rename = new Document(command, getDatabaseName() + ".orders").append("to", getDatabaseName() + ".inventory")
+        .append("dropTarget", true);
+    final MongoCommandException refused = catchThrowableOfType(MongoCommandException.class,
+        () -> client.getDatabase("admin").runCommand(rename));
+    return refused == null ? 0 : refused.getErrorCode();
+  }
+
+  /** The code the pipeline is refused with, or 0 when it answered. */
+  private int refusedWith(final String collection, final String... stages) {
+    final MongoCommandException refused = catchThrowableOfType(MongoCommandException.class, () -> aggregate(collection, stages));
+    return refused == null ? 0 : refused.getErrorCode();
   }
 
   private List<Document> aggregate(final String collection, final String... stages) {
