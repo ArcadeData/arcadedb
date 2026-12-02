@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.ValidationException;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -43,9 +44,23 @@ class Issue14765OrderBySubTypeConstraintTest extends TestHelper {
       database.command("sql", "CREATE INDEX ON Q (r) NOTUNIQUE");
       database.command("sql", "CREATE VERTEX TYPE C EXTENDS P, Q");
       database.command("sql", "INSERT INTO Q SET r = 'a'");
-      database.command("sql", "INSERT INTO C SET k = 1");
     });
-    assertOrderedReadsReturnEveryRecord();
+    // C resolves r to P.r first, so the planner cannot count on the index holding C's records
+    assertThat(SelectExecutionPlanner.everyRecordHoldsAValue(database.getSchema().getType("Q"), "r")).isFalse();
+
+    // Whether C's record without r is stored depends on whether the write path also holds C to Q.r (#14766): if it is, the ordered
+    // reads must return it, if it is not, there is nothing to drop
+    boolean stored;
+    try {
+      database.transaction(() -> database.command("sql", "INSERT INTO C SET k = 1"));
+      stored = true;
+    } catch (final ValidationException e) {
+      stored = false;
+    }
+    if (stored)
+      assertOrderedReadsReturnEveryRecord();
+    else
+      assertThat(rs(database.query("sql", "SELECT r FROM Q ORDER BY r"))).containsExactly("a");
   }
 
   @Test
@@ -82,7 +97,7 @@ class Issue14765OrderBySubTypeConstraintTest extends TestHelper {
 
     assertThat(rs(database.query("sql", "SELECT r FROM Q ORDER BY r"))).containsExactly("a", "b", "c");
     assertThat(rs(database.query("sql", "SELECT r FROM Q ORDER BY r DESC"))).containsExactly("c", "b", "a");
-    final String plan = database.query("sql", "EXPLAIN SELECT FROM Q ORDER BY r").getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    final String plan = database.query("sql", "SELECT FROM Q ORDER BY r").getExecutionPlan().orElseThrow().prettyPrint(0, 2);
     assertThat(plan).contains("FETCH FROM INDEX VALUES ASC").doesNotContain("FETCH FROM BUCKET").doesNotContain("ORDER BY");
     assertThat(SelectExecutionPlanner.everyRecordHoldsAValue(database.getSchema().getType("Q"), "r")).isTrue();
   }

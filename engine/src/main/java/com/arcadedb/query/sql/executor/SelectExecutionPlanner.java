@@ -154,6 +154,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -5932,7 +5933,7 @@ public class SelectExecutionPlanner {
    * inherits it first from another super type (#14765). A sub type that inherits the queried type's declaration (#11701) passes.
    */
   public static boolean everyRecordHoldsAValue(final DocumentType type, final String propertyName) {
-    return everyRecordHoldsAValue(type, propertyName, new HashSet<>());
+    return everyRecordHoldsAValue(type, propertyName, Collections.newSetFromMap(new IdentityHashMap<>()));
   }
 
   private static boolean everyRecordHoldsAValue(final DocumentType type, final String propertyName, final Set<DocumentType> visited) {
