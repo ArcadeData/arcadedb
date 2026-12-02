@@ -108,8 +108,13 @@ public class BetweenCondition extends BooleanExpression {
     // A number against a datetime is compared as epoch milliseconds, exactly, as >= and <= compare it (issue #10560)
     final int lowerOrder = secondValue == null ? DateUtils.NOT_NUMBER_AND_TEMPORAL : DateUtils.compareNumberAndTemporal(firstValue, secondValue);
     final int upperOrder = thirdValue == null ? DateUtils.NOT_NUMBER_AND_TEMPORAL : DateUtils.compareNumberAndTemporal(firstValue, thirdValue);
+    // A value equal to a bound is on its right side, as >= and <= read it: a FLOAT that a double bound narrows to, a DECIMAL that a
+    // double bound reads as (issues #8919, #14700). Converted to the class of the value, the bound would be compared exactly
+    final boolean equalsLower = equalsLooserThanOrder(firstValue, secondValue);
+    final boolean equalsUpper = equalsLooserThanOrder(firstValue, thirdValue);
     Object lowerValue = firstValue;
-    if (secondValue != null && lowerOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL && !comparedAsNumbers(firstValue, integralValue, secondValue)) {
+    if (secondValue != null && !equalsLower && lowerOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL && !comparedAsNumbers(firstValue, integralValue,
+        secondValue)) {
       lowerValue = DateUtils.dateAsMidnightAgainst(firstValue, secondValue);
       secondValue = ConstantOperandConversion.convertOrNull(
           ConstantOperandConversion.isStringToConvert(firstValue, secondValue) && isBoundConstant(true) ? boundConversion(context, true) : null,
@@ -118,7 +123,8 @@ public class BetweenCondition extends BooleanExpression {
         return false;
     }
     Object upperValue = firstValue;
-    if (thirdValue != null && upperOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL && !comparedAsNumbers(firstValue, integralValue, thirdValue)) {
+    if (thirdValue != null && !equalsUpper && upperOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL && !comparedAsNumbers(firstValue, integralValue,
+        thirdValue)) {
       upperValue = DateUtils.dateAsMidnightAgainst(firstValue, thirdValue);
       thirdValue = ConstantOperandConversion.convertOrNull(
           ConstantOperandConversion.isStringToConvert(firstValue, thirdValue) && isBoundConstant(false) ? boundConversion(context, false) : null,
@@ -128,12 +134,16 @@ public class BetweenCondition extends BooleanExpression {
     }
 
     final Boolean lower = secondValue == null ? null :
-        lowerOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? lowerOrder >= 0 : isOnTheRightSide(lowerValue, secondValue, 1);
+        equalsLower || (lowerOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? lowerOrder >= 0 : isOnTheRightSide(lowerValue, secondValue, 1));
     final Boolean upper = thirdValue == null ? null :
-        upperOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? upperOrder <= 0 : isOnTheRightSide(upperValue, thirdValue, -1);
+        equalsUpper || (upperOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? upperOrder <= 0 : isOnTheRightSide(upperValue, thirdValue, -1));
     if (Boolean.FALSE.equals(lower) || Boolean.FALSE.equals(upper))
       return false;
     return lower == null || upper == null ? null : Boolean.TRUE;
+  }
+
+  private static boolean equalsLooserThanOrder(final Object value, final Object bound) {
+    return value instanceof Number number && bound instanceof Number boundNumber && Type.equalsLooserThanOrder(number, boundNumber);
   }
 
   /**

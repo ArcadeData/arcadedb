@@ -2302,7 +2302,8 @@ public enum Type {
    * equals the double 0.10000000149011612 ({@code (double) f}, what a client reading the FLOAT back hands in) and a
    * DOUBLE holding 0.1 equals the BigDecimal 0.10000000000000001. That is the rule an index applies to its key
    * ({@code Type.convert} to the key type), so a lookup answers the same with and without the index (issue #8882).
-   * Ordering is untouched: it keeps the decimal reading of {@link #widenFloat}.
+   * Ordering keeps the decimal reading of {@link #widenFloat}, but a pair this method calls equal is neither below nor above the
+   * other ({@link #equalsLooserThanOrder}).
    * <p>
    * The relation is not transitive (0.1f equals both 0.1 and 0.10000000149011612, which differ) and the Double/BigDecimal
    * rule is as loose as the double's ulp, as the index's is, for a decimal of at most 17 significant digits; a longer one
@@ -2335,15 +2336,7 @@ public enum Type {
     if (pair[0] instanceof Float a && pair[1] instanceof Float b && a == 0.0f && b == 0.0f)
       return true;
 
-    if (left instanceof Float f)
-      return narrowsTo(f, right);
-    if (right instanceof Float f)
-      return narrowsTo(f, left);
-    if (left instanceof Double d && right instanceof BigDecimal bd)
-      return doubleEqualsDecimal(d, bd);
-    if (left instanceof BigDecimal bd && right instanceof Double d)
-      return doubleEqualsDecimal(d, bd);
-    return false;
+    return equalsLooserThanOrder(left, right);
   }
 
   /**
@@ -2369,17 +2362,22 @@ public enum Type {
   }
 
   /**
-   * True when one operand is a {@code Float} and the other a {@code Double} or {@code BigDecimal} that narrows to it: the pair
-   * {@link #numbersEqual} calls equal and the index, which converts a bound to its FLOAT key, finds together (issue #8882).
-   * The ordering operators ask it first, so a value is never equal to a bound and less than it at once (issue #8919). Allocates
-   * nothing. Equality through narrowing is not transitive (0.1f equals the double 0.1 but is below 0.10000000149011612), so this
-   * is for comparing a value with a bound, never for sorting.
+   * True for the pairs {@link #numbersEqual} calls equal although their exact values differ: a {@code Float} and a {@code Double}
+   * or {@code BigDecimal} that narrows to it (issue #8882), and a {@code Double} and a {@code BigDecimal} that
+   * {@link #doubleEqualsDecimal} reads as it. The ordering operators ask it first, so a value is never equal to a bound and less
+   * than it at once (issues #8919, #14700). Allocates nothing, except for a decimal of more than {@link #MAX_DOUBLE_DIGITS}
+   * digits against a double. Equality through narrowing is not transitive (0.1f equals the double 0.1 but is below
+   * 0.10000000149011612), so this is for comparing a value with a bound, never for sorting.
    */
-  public static boolean floatNarrowsToOperand(final Number left, final Number right) {
+  public static boolean equalsLooserThanOrder(final Number left, final Number right) {
     if (left instanceof Float f)
       return narrowsTo(f, right);
     if (right instanceof Float f)
       return narrowsTo(f, left);
+    if (left instanceof Double d && right instanceof BigDecimal bd)
+      return doubleEqualsDecimal(d, bd);
+    if (left instanceof BigDecimal bd && right instanceof Double d)
+      return doubleEqualsDecimal(d, bd);
     return false;
   }
 
