@@ -38,7 +38,8 @@ import java.util.Set;
  * generator chooses it, and the keys are compared with the BSON order of {@link MongoQueryMatcher#compareValues}:
  * <ul>
  *   <li>a dotted path enters embedded documents; through an array it enters each element, a scalar element (and a missing field)
- *   giving null; a numeric segment reads the element at that position;</li>
+ *   giving null; a numeric segment reads the element at that position, which is the key when it is an array and the path ends
+ *   there;</li>
  *   <li>an array at the end of a path offers its elements, an empty one a key below null (but above MinKey);</li>
  *   <li>the candidate keys of a document are tuples, one value per sort field: fields whose paths go through the same array take
  *   their values from the same element, and the document's key is the tuple that sorts first under the whole sort (the smallest
@@ -129,6 +130,13 @@ final class MongoSortOrder implements Comparator<Object[]> {
           final int position = position(segment);
           values[i] = position < list.size() ? list.get(position) : null;
           ++depths[i];
+          // an array reached by its position at the end of the path is the key itself, as mongod keys it: it is not expanded
+          if (depths[i] == path.length && values[i] instanceof List<?> array) {
+            // ... and an empty one is the key below null, as an empty array that ends a path is
+            if (array.isEmpty())
+              values[i] = EMPTY_ARRAY;
+            expanded[i] = true;
+          }
         } else if (value instanceof List)
           break;
         else {
