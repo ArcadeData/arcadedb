@@ -612,7 +612,8 @@ public class MatchExecutionPlanner {
       // Start a new depth-first pass, adding all nodes with satisfied dependencies.
       // 1. Find a starting vertex for the depth-first pass. A node that an edge walked only forward leads to waits for that
       //    edge's source when the source can be a root itself: started from, the node would have to walk the edge backwards
-      //    (issue #10216). It is taken anyway when nothing else can start
+      //    (issue #10216). So does an untyped node an outE()/inE()/bothE() hop leads to: it only ever binds an edge, and an
+      //    untyped root scans the vertices (issue #14712). Both are taken anyway when nothing else can start
       PatternNode startingNode = null;
       for (int pass = 0; pass < 2 && startingNode == null; pass++) {
         final List<String> startsToRemove = new ArrayList<>();
@@ -626,7 +627,7 @@ public class MatchExecutionPlanner {
             // If a previous traversal already visited this alias, remove it from further consideration.
             startsToRemove.add(currentAlias);
           } else if ((remainingDependencies.get(currentAlias) == null || remainingDependencies.get(currentAlias).isEmpty())
-              && (pass > 0 || !waitsForAForwardOnlySource(currentNode, visitedNodes, rootCandidates))) {
+              && (pass > 0 || (!waitsForAForwardOnlySource(currentNode, visitedNodes, rootCandidates) && !isUntypedEdgeNode(currentNode)))) {
             // If it hasn't been visited, and has all dependencies satisfied, visit it.
             startsToRemove.add(currentAlias);
             startingNode = currentNode;
@@ -903,6 +904,24 @@ public class MatchExecutionPlanner {
     for (final PatternEdge edge : node.in)
       if (!visitedNodes.contains(edge.out) && rootCandidates.contains(edge.out.alias) && walksOnlyForward(edge))
         return true;
+    return false;
+  }
+
+  /**
+   * Whether {@code node} has no {@code rid:}, {@code type:} or {@code bucket:} and an {@code outE()}/{@code inE()}/{@code bothE()}
+   * hop leads to it: it binds an edge, which the vertex scan of an untyped root never finds (issue #14712). A node that is only the
+   * source of an {@code inV()}-like hop is not one: written first, an untyped node is a vertex (issue #12743).
+   */
+  private boolean isUntypedEdgeNode(final PatternNode node) {
+    if (aliasRids.get(node.alias) != null || aliasTypes.get(node.alias) != null || aliasBuckets.get(node.alias) != null)
+      return false;
+    for (final PatternEdge edge : node.in) {
+      if (edge.item instanceof MultiMatchPathItem || edge.item instanceof FieldMatchPathItem || edge.item.getMethod() == null)
+        continue;
+      final String methodName = edge.item.getMethod().methodName.getStringValue().toLowerCase(Locale.ENGLISH);
+      if ("oute".equals(methodName) || "ine".equals(methodName) || "bothe".equals(methodName))
+        return true;
+    }
     return false;
   }
 
