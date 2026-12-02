@@ -20,6 +20,7 @@ package com.arcadedb.bench.runner;
 
 import com.arcadedb.bench.model.CaseResult;
 import com.arcadedb.bench.model.Metric;
+import com.arcadedb.bench.workload.Scale;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -46,7 +47,8 @@ import java.util.function.Predicate;
 
 /**
  * Runs the cases of a workload: prepare, warm-ups (discarded), then the measured repetitions. A failing or timed-out case is
- * recorded and the run goes on with the next case.
+ * recorded and the run goes on with the next case. A workload that declares its own repetitions or warm-ups
+ * ({@link Workload#reps()}, {@link Workload#warmup()}) runs those instead of the run's, and its cases record them.
  * <p>
  * Each step has its own timeout: {@code prepare} (which may load the data set) is bounded by the prepare timeout, and every
  * warm-up and repetition by the step timeout. An optional case cap bounds the whole case, as a hang detector over the sum. A
@@ -203,7 +205,7 @@ public final class BenchRunner {
     int deaths = 0;
     // why the remaining cases are not run; null while the workload goes on
     String stopped = null;
-    for (final String caseName : w.cases()) {
+    for (final String caseName : w.cases(ctx.scale())) {
       if (caseFilter != null && !caseFilter.test(caseName))
         continue;
       boolean restarted = false;
@@ -286,18 +288,23 @@ public final class BenchRunner {
       return t;
     });
     final long caseStart = System.nanoTime();
-    final long caseTimeoutNanos = caseTimeout.toNanos();
-    final AtomicReference<Step> step = new AtomicReference<>(new Step("prepare", caseStart, prepareTimeout.toNanos()));
+    final long caseTimeoutNanos = caseLimitOf(w, ctx.scale()).toNanos();
+    final AtomicReference<Step> step = new AtomicReference<>(new Step("prepare", caseStart, prepareLimitOf(w, ctx.scale()).toNanos()));
     // a flag of its own: a measure() that swallows the interrupt must not let the worker start another repetition
     final AtomicBoolean cancelled = new AtomicBoolean();
+    // what the worker ended with, read after a timeout once the worker has stopped: a cancelled future gives no value
+    final AtomicReference<CaseResult> outcome = new AtomicReference<>();
     final Future<CaseResult> future = executor.submit(() -> {
+      CaseResult r;
       try {
-        return execute(w, ctx, caseName, cancelled, step);
+        r = execute(w, ctx, caseName, cancelled, step);
       } catch (final CaseFailedWithMetrics e) {
-        return result(w, ctx, caseName, e.metrics(), CaseResult.Status.FAILED, e.getMessage());
+        r = result(w, ctx, caseName, e.metrics(), CaseResult.Status.FAILED, e.getMessage());
       } catch (final Throwable t) {
-        return result(w, ctx, caseName, List.of(), CaseResult.Status.FAILED, describe(t));
+        r = result(w, ctx, caseName, List.of(), CaseResult.Status.FAILED, describe(t));
       }
+      outcome.set(r);
+      return r;
     });
     final int dumpsBefore = watchdog.dumpsTaken();
     final int undumpedBefore = watchdog.stallsWithoutDump();
@@ -311,8 +318,13 @@ public final class BenchRunner {
       future.cancel(true);
       executor.shutdownNow();
       workerStopped = awaitStopped(executor);
-      result = result(w, ctx, caseName, List.of(), CaseResult.Status.TIMEOUT,
-          e.getMessage() + (workerStopped ? "" : "; " + WORKER_STILL_RUNNING));
+      final String error = e.getMessage() + (workerStopped ? "" : "; " + WORKER_STILL_RUNNING);
+      // a worker that stopped in the grace keeps what it measured (a soak cut short publishes its slopes); the status stays
+      // TIMEOUT, so the gate neither judges these metrics nor takes them as a baseline. A worker still running publishes none
+      final CaseResult measured = workerStopped ? outcome.get() : null;
+      result = measured != null && !measured.metrics().isEmpty() ?
+          measured.withStatus(CaseResult.Status.TIMEOUT, error) :
+          result(w, ctx, caseName, List.of(), CaseResult.Status.TIMEOUT, error);
     } catch (final InterruptedException e) {
       cancelled.set(true);
       future.cancel(true);
@@ -426,8 +438,14 @@ public final class BenchRunner {
 
   private CaseResult execute(final Workload w, final WorkloadContext ctx, final String caseName, final AtomicBoolean cancelled,
       final AtomicReference<Step> step) throws Exception {
+    final int reps = repsOf(w);
+    final int warmup = warmupOf(w);
+    if (reps < 1)
+      throw new IllegalArgumentException("workload '" + w.name() + "' declares reps " + reps + ", must be at least 1");
+    if (warmup < 0)
+      throw new IllegalArgumentException("workload '" + w.name() + "' declares warmup " + warmup + ", must not be negative");
     w.prepare(ctx, caseName);
-    final long stepNanos = stepTimeout.toNanos();
+    final long stepNanos = stepLimitOf(w).toNanos();
     for (int i = 0; i < warmup; i++) {
       stopIfCancelled(cancelled);
       step.set(new Step("warm-up " + (i + 1) + "/" + warmup, System.nanoTime(), stepNanos));
@@ -484,6 +502,39 @@ public final class BenchRunner {
   private CaseResult result(final Workload w, final WorkloadContext ctx, final String caseName, final List<Metric> metrics,
       final CaseResult.Status status, final String error) {
     final JSONObject params = ctx.params() == null ? new JSONObject() : ctx.params();
-    return new CaseResult(w.name(), caseName, ctx.scale().name(), params, reps, warmup, metrics, status, error);
+    return new CaseResult(w.name(), caseName, ctx.scale().name(), params, repsOf(w), warmupOf(w), metrics, status, error);
+  }
+
+  /** The repetitions a case of the workload runs: its own when it declares them, the run's otherwise. */
+  public int repsOf(final Workload w) {
+    return w.reps().orElse(reps);
+  }
+
+  /** The warm-ups a case of the workload runs: its own when it declares them, the run's otherwise. */
+  public int warmupOf(final Workload w) {
+    return w.warmup().orElse(warmup);
+  }
+
+  /** The limit of each warm-up and repetition of a case of the workload: its own when it declares one, the run's otherwise. */
+  public Duration stepLimitOf(final Workload w) {
+    return w.stepLimit().orElse(stepTimeout);
+  }
+
+  /** The limit of the load of a case of the workload at this scale: the larger of its own, when it declares one, and the run's. */
+  public Duration prepareLimitOf(final Workload w, final Scale scale) {
+    final Duration declared = w.prepareLimit(scale).orElse(prepareTimeout);
+    return declared.compareTo(prepareTimeout) > 0 ? declared : prepareTimeout;
+  }
+
+  /**
+   * The cap over a whole case of the workload at this scale. A workload that declares its own step limit or prepare limit gets at
+   * least its load plus its warm-ups and repetitions at their limit, so the run's cap does not cut it; the run's cap otherwise,
+   * and none (zero) stays none.
+   */
+  public Duration caseLimitOf(final Workload w, final Scale scale) {
+    if (caseTimeout.isZero() || (w.stepLimit().isEmpty() && w.prepareLimit(scale).isEmpty()))
+      return caseTimeout;
+    final Duration needed = prepareLimitOf(w, scale).plus(stepLimitOf(w).multipliedBy((long) repsOf(w) + warmupOf(w)));
+    return needed.compareTo(caseTimeout) > 0 ? needed : caseTimeout;
   }
 }

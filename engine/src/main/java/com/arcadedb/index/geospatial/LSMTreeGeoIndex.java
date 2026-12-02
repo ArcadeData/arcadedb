@@ -52,9 +52,9 @@ import org.apache.lucene.spatial.prefix.tree.CellIterator;
 import org.apache.lucene.spatial.prefix.tree.GeohashPrefixTree;
 import org.apache.lucene.spatial.prefix.tree.SpatialPrefixTree;
 import org.apache.lucene.spatial.query.SpatialArgs;
-import org.apache.lucene.spatial.query.SpatialOperation;
 import org.apache.lucene.util.BytesRef;
 import org.locationtech.spatial4j.shape.Point;
+import org.locationtech.spatial4j.shape.Rectangle;
 import org.locationtech.spatial4j.shape.Shape;
 
 import java.io.IOException;
@@ -105,8 +105,19 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
   private final GeoIndexMetadata.TOKENIZATION    tokenization;
   /** See {@link GeoIndexMetadata#isPlanar()}: false for an index written before 26.11.1, which no query uses (issue #10210). */
   private final boolean                          planar;
-  /** Built once at construction, see {@link #getUpgradeWarning()}. Null on an index already in the current layout. */
-  private final String                           upgradeWarning;
+  /**
+   * Whether the cells of a shape are cut at the level {@link #detailLevel} gives, which is never finer than half the diagonal of the
+   * shape's box in degrees. An index written before that bound (a persisted definition without {@code boundedDetail}) holds the cells
+   * of the level Lucene sizes from the great-circle diagonal, which a shape along a pole makes far finer: removing the record has to
+   * derive the same cells, or the postings the old level wrote stay behind for its RID. Such an index keeps its level until it is
+   * rebuilt ({@link #isUpgradedByRebuild}). A new index is bounded.
+   */
+  private volatile boolean                       boundedDetail = true;
+  /**
+   * Built at construction and again when the schema load sets {@link #boundedDetail}, see {@link #getUpgradeWarning()}. Null on an
+   * index already in the current layout.
+   */
+  private volatile String                        upgradeWarning;
   private final GeohashPrefixTree                grid;
   private final RecursivePrefixTreeStrategy      strategy;
   private       TypeIndex                        typeIndex;
@@ -148,9 +159,12 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
         planar = geoMeta.isPlanar();
       }
 
-      return new LSMTreeGeoIndex(builder.getDatabase(), builder.getIndexName(),
+      final LSMTreeGeoIndex index = new LSMTreeGeoIndex(builder.getDatabase(), builder.getIndexName(),
           builder.getFilePath(), ComponentFile.MODE.READ_WRITE,
           builder.getPageSize(), builder.getNullStrategy(), precision, tokenization, planar);
+      if (builder.getMetadata() instanceof GeoIndexMetadata geoMeta)
+        index.setBoundedDetail(geoMeta.isBoundedDetail());
+      return index;
     }
   }
 
@@ -178,7 +192,9 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     this.precision = precision;
     this.tokenization = tokenization;
     this.planar = planar;
-    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar);
+    // read back from a definition: bounded only when it says so (LocalSchema), an index written before the bound is not
+    this.boundedDetail = false;
+    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar, boundedDetail);
     this.grid = new GeohashPrefixTree(GeoUtils.getSpatialContext(), precision);
     this.strategy = new RecursivePrefixTreeStrategy(grid, "geo");
   }
@@ -210,7 +226,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     this.precision = precision;
     this.tokenization = tokenization;
     this.planar = planar;
-    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar);
+    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar, boundedDetail);
     this.grid = new GeohashPrefixTree(GeoUtils.getSpatialContext(), precision);
     this.strategy = new RecursivePrefixTreeStrategy(grid, "geo");
     this.underlyingIndex = new LSMTreeIndex(database, name, false, filePath, mode, new Type[]{Type.STRING}, pageSize, nullStrategy);
@@ -224,7 +240,8 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     this.precision = GeoIndexMetadata.DEFAULT_PRECISION;
     this.tokenization = GeoIndexMetadata.LEGACY_TOKENIZATION;
     this.planar = false;
-    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar);
+    this.boundedDetail = false;
+    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar, boundedDetail);
     this.grid = new GeohashPrefixTree(GeoUtils.getSpatialContext(), precision);
     this.strategy = new RecursivePrefixTreeStrategy(grid, "geo");
     try {
@@ -306,7 +323,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
    * place, keeping this index and its settings, cannot do.
    */
   public boolean isUpgradedByRebuild() {
-    return tokenization == GeoIndexMetadata.TOKENIZATION.FULL || !planar;
+    return tokenization == GeoIndexMetadata.TOKENIZATION.FULL || !planar || !boundedDetail;
   }
 
   @Override
@@ -333,10 +350,8 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     if (searchShape == null)
       return new EmptyIndexCursor();
 
-    // Determine the detail level for the query (same heuristic as RecursivePrefixTreeStrategy)
-    final SpatialArgs args = new SpatialArgs(SpatialOperation.Intersects, searchShape);
-    final double distErr = args.resolveDistErr(GeoUtils.getSpatialContext(), strategy.getDistErrPct());
-    final int detailLevel = grid.getLevelForDistance(distErr);
+    // The detail level of the query is the one an indexed shape of the same extent is cut at
+    final int detailLevel = detailLevel(searchShape);
 
     // #5601: the covering cells are walked LAZILY, one underlying scan open at a time, instead of draining every cell
     // into a candidate set before the caller sees the first row. A wide-area query resolves into thousands of cells,
@@ -435,7 +450,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     // Unlike the full-text and sparse-vector wrappers, there is no stored GeoIndexMetadata to hand back: this class
     // holds the two settings as plain fields. GeoIndexMetadata.from() reassembles the definition, keeping the
     // base-field copy inside the metadata hierarchy where copyCommonTo() lives.
-    return GeoIndexMetadata.from(underlyingIndex.getMetadata(), precision, tokenization, planar);
+    return GeoIndexMetadata.from(underlyingIndex.getMetadata(), precision, tokenization, planar, boundedDetail);
   }
 
   @Override
@@ -645,6 +660,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     json.put("precision", precision);
     json.put("tokenization", tokenization.name());
     json.put("planar", planar);
+    json.put("boundedDetail", boundedDetail);
     json.put("nullStrategy", getNullStrategy());
     json.put("unique", isUnique());
     return json;
@@ -672,6 +688,17 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     return planar;
   }
 
+  /** Whether the index cuts shapes at the bounded level, see {@link #boundedDetail}. */
+  public boolean isBoundedDetail() {
+    return boundedDetail;
+  }
+
+  /** Called by the schema load with what the persisted definition says, before the index serves anything. */
+  public void setBoundedDetail(final boolean boundedDetail) {
+    this.boundedDetail = boundedDetail;
+    this.upgradeWarning = buildUpgradeWarning(tokenization, precision, planar, boundedDetail);
+  }
+
   @Override
   public String getUpgradeWarning() {
     // Built once in the constructor: this is called per index on every schema:indexes / schema:types listing, and the
@@ -691,20 +718,28 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
   // ---- Private helpers ----
 
   private static String buildUpgradeWarning(final GeoIndexMetadata.TOKENIZATION tokenization, final int precision,
-      final boolean planar) {
+      final boolean planar, final boolean boundedDetail) {
+    final String bounded = boundedDetail ? null :
+        "This geospatial index was built before the cells of a shape were sized from its box in degrees: a thin shape near a "
+            + "pole is cut into cells thousands of times narrower than it is long, so writing or querying one can take millions of "
+            + "entries. It keeps working as it did, and rebuilding it bounds the cells (issue #14329)";
     final String layout = tokenization != GeoIndexMetadata.TOKENIZATION.FULL ? null :
         ("This geospatial index uses the legacy %s cell layout: it stores one entry per GeoHash level, so every "
             + "indexed point costs %d entries instead of 1, and a query has to read the coarse cells shared by the whole "
             + "dataset. It keeps working as it always did, and rebuilding it switches it to the compact %s layout "
             + "(issue #5478)").formatted(GeoIndexMetadata.TOKENIZATION.FULL, precision,
             GeoIndexMetadata.TOKENIZATION.FRONTIER);
-    if (planar)
-      return layout;
+    final String geometry = planar ? null :
+        "This geospatial index was built before shapes were read as written on the longitude/latitude "
+            + "plane: a polygon wider than 180 degrees was tokenized as its complement, so it can miss such a record. Queries "
+            + "do not use it, they scan the type instead, until it is rebuilt (issue #10210)";
+    return join(join(geometry, layout), bounded);
+  }
 
-    final String geometry = "This geospatial index was built before shapes were read as written on the longitude/latitude "
-        + "plane: a polygon wider than 180 degrees was tokenized as its complement, so it can miss such a record. Queries "
-        + "do not use it, they scan the type instead, until it is rebuilt (issue #10210)";
-    return layout == null ? geometry : geometry + ". " + layout;
+  private static String join(final String first, final String second) {
+    if (first == null)
+      return second;
+    return second == null ? first : first + ". " + second;
   }
 
   /**
@@ -737,6 +772,26 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
     }
   }
 
+  /**
+   * The level of the grid a shape is cut at, for the cells written for it and for the cells a search with it reads. Lucene sizes the
+   * error it tolerates from the great-circle length of the diagonal of the bounding box, but a GeoHash cell is a box of longitude and
+   * latitude: near a pole a few degrees of longitude are a few metres, so a thin shape that runs along a parallel got a level of cells
+   * thousands of times narrower than the shape is long, and tens of thousands to millions of cells (a line along the parallel of 90
+   * degrees: no end, the heap). The error is never taken below half the diagonal of the box in degrees, which is what it already is
+   * wherever a degree of longitude is at least half a degree of arc, that is up to the parallel of 60 degrees.
+   */
+  private int detailLevel(final Shape shape) {
+    final double distErrPct = strategy.getDistErrPct();
+    double distErr = SpatialArgs.calcDistanceFromErrPct(shape, distErrPct, GeoUtils.getSpatialContext());
+    if (!boundedDetail)
+      return grid.getLevelForDistance(distErr);
+    final Rectangle box = shape.getBoundingBox();
+    final double floor = Math.hypot(box.getWidth(), box.getHeight()) * 0.5 * distErrPct * 0.5;
+    if (floor > distErr)
+      distErr = floor;
+    return grid.getLevelForDistance(distErr);
+  }
+
   private List<String> extractTokens(final Object wktOrShape) {
     final Shape shape = toShape(wktOrShape);
     if (shape == null)
@@ -747,8 +802,7 @@ public class LSMTreeGeoIndex implements Index, IndexInternal {
 
     // FRONTIER: only the cells the decomposition stops at. A point yields exactly one token instead of `precision` of
     // them (issue #5478), and no continent-sized cell collects a posting per indexed record.
-    final int detailLevel = grid.getLevelForDistance(
-        SpatialArgs.calcDistanceFromErrPct(shape, strategy.getDistErrPct(), GeoUtils.getSpatialContext()));
+    final int detailLevel = detailLevel(shape);
 
     final List<String> tokens = new ArrayList<>();
     forEachPrunedFrontierCell(grid, shape, detailLevel, token -> {

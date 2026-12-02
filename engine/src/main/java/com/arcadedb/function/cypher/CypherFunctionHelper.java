@@ -887,8 +887,10 @@ public final class CypherFunctionHelper {
 
   /** {@link #cypherTypeRank(Object)} of a path, and of any value Cypher has no type for. */
   public static final int TYPE_RANK_PATH_OR_OTHER = 4;
+  /** {@link #cypherTypeRank(Object)} of a point, the map point() returns (issue #11949). */
+  public static final int TYPE_RANK_POINT          = TYPE_RANK_PATH_OR_OTHER + 1;
   /** {@link #cypherTypeRank(Object)} of the first temporal type, DATETIME: the six follow in {@link #temporalTypeRank(Object)} order. */
-  public static final int TYPE_RANK_FIRST_TEMPORAL = 5;
+  public static final int TYPE_RANK_FIRST_TEMPORAL = TYPE_RANK_POINT + 1;
   /** {@link #cypherTypeRank(Object)} of the last temporal type, DURATION. */
   public static final int TYPE_RANK_LAST_TEMPORAL  = TYPE_RANK_FIRST_TEMPORAL + 5;
   public static final int TYPE_RANK_STRING         = TYPE_RANK_LAST_TEMPORAL + 1;
@@ -899,8 +901,8 @@ public final class CypherFunctionHelper {
 
   /**
    * Returns the Cypher type order rank for mixed-type comparison.
-   * Order: MAP(0) < NODE(1) < RELATIONSHIP(2) < LIST(3) < PATH(4) < the six temporal types (5-10, see
-   * {@link #temporalTypeRank(Object)}) < STRING(11) < BOOLEAN(12) < NUMBER(13) < NaN(14) < NULL(15)
+   * Order: MAP(0) < NODE(1) < RELATIONSHIP(2) < LIST(3) < PATH(4) < POINT(5) < the six temporal types (6-11, see
+   * {@link #temporalTypeRank(Object)}) < STRING(12) < BOOLEAN(13) < NUMBER(14) < NaN(15) < NULL(16)
    */
   public static int cypherTypeRank(final Object value) {
     if (value == null)
@@ -919,8 +921,10 @@ public final class CypherFunctionHelper {
       return 1;
     if (value instanceof Edge)
       return 2;
-    if (value instanceof Map)
-      return 0;
+    // A point is the map point() returns, ordered after LIST and PATH and before the temporal types, not among the maps
+    // (issue #11949)
+    if (value instanceof Map<?, ?> map)
+      return CypherValues.isPointShaped(map) ? TYPE_RANK_POINT : 0;
     // An array that is not a BINARY value is a sequence, ordered with the lists (issue #10380)
     if (MultiValue.isSequenceArray(value))
       return 3;
@@ -1121,18 +1125,54 @@ public final class CypherFunctionHelper {
     private Map<String, Object> values() {
       if (values == null) {
         // One clock reading, every entry derived from it.
-        final ZonedDateTime now = ZonedDateTime.now();
+        final ZonedDateTime now = readWallClock();
         final Map<String, Object> frozen = new HashMap<>();
         frozen.put(TIMESTAMP, now.toInstant().toEpochMilli());
-        frozen.put("date", new CypherDate(now.toLocalDate()));
-        frozen.put("localtime", new CypherLocalTime(now.toLocalTime()));
-        frozen.put("time", new CypherTime(now.toInstant().atOffset(ZoneOffset.UTC).toOffsetTime()));
-        frozen.put("localdatetime", new CypherLocalDateTime(now.toLocalDateTime()));
-        frozen.put("datetime", new CypherDateTime(now));
+        for (final String type : CLOCK_TYPES)
+          frozen.put(type, clockValue(now, type));
         values = frozen;
       }
       return values;
     }
+  }
+
+  /** The temporal types with a clock: the no-argument constructors and their {@code .statement/.transaction/.realtime} forms. */
+  private static final String[] CLOCK_TYPES = { "date", "localtime", "time", "localdatetime", "datetime" };
+
+  /**
+   * The single wall-clock reading every Cypher clock is taken from: the statement clock once per statement, and
+   * {@code X.realtime()} at each evaluation. One source keeps the two clocks in the same zone, so
+   * {@code localdatetime.realtime()} and {@code localdatetime()} never differ by a zone offset, and {@code datetime.realtime()}
+   * carries the zone {@code datetime()} carries (issue #13853).
+   */
+  private static ZonedDateTime readWallClock() {
+    return ZonedDateTime.now();
+  }
+
+  /**
+   * The value the no-argument constructor of the temporal {@code type} answers for the instant {@code now}. Shared by the
+   * statement clock and the realtime clock, so both derive each type the same way: {@code time} has always reported the
+   * time of day at UTC.
+   */
+  private static Object clockValue(final ZonedDateTime now, final String type) {
+    return switch (type) {
+      case "date" -> new CypherDate(now.toLocalDate());
+      case "localtime" -> new CypherLocalTime(now.toLocalTime());
+      case "time" -> new CypherTime(now.toInstant().atOffset(ZoneOffset.UTC).toOffsetTime());
+      case "localdatetime" -> new CypherLocalDateTime(now.toLocalDateTime());
+      case "datetime" -> new CypherDateTime(now);
+      default -> throw new IllegalArgumentException("Not a clock type: " + type);
+    };
+  }
+
+  /**
+   * What {@code X.realtime()} answers with no argument: the wall clock read at this very evaluation, derived exactly as the
+   * statement clock derives {@code X()} (issue #13853).
+   *
+   * @param type one of {@code date}, {@code localtime}, {@code time}, {@code localdatetime}, {@code datetime}
+   */
+  public static Object getRealtimeValue(final String type) {
+    return clockValue(readWallClock(), type);
   }
 
   /**
@@ -1165,6 +1205,17 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * The instant a clock function given a timezone answers, seen from {@code zone}: the statement's pinned instant
+   * ({@link #getStatementTime(CommandContext, ZoneId)}) for {@code X()}, {@code X.statement()} and {@code X.transaction()},
+   * and the wall clock at this very evaluation for {@code X.realtime()}, which exists to move inside a statement
+   * (issue #13853).
+   */
+  public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final boolean realtime) {
+    // An explicit zone fixes the zone, so only the instant comes from the clock: the same instant readWallClock() reads.
+    return realtime ? ZonedDateTime.now(zone) : getStatementTime(context, zone);
+  }
+
+  /**
    * Makes a nested plan share the enclosing statement's clock instead of freezing one of its own.
    * <p>
    * A {@code CALL { }} body and every UNION branch run on a {@link CommandContext} built for them, so without
@@ -1191,17 +1242,13 @@ public final class CypherFunctionHelper {
   }
 
   /**
-   * Wrap a java.time value from ArcadeDB storage into the corresponding CypherTemporalValue.
+   * Wrap a native temporal (a java.time value from ArcadeDB storage or sent as a parameter, a java.util.Date) into the
+   * corresponding CypherTemporalValue. A {@code LocalTime}, {@code OffsetTime}, {@code OffsetDateTime} or {@code Instant} used to
+   * be refused, so {@code duration.between($t1, $t2)} failed for a time a Bolt driver sent (issue #13569).
    */
   public static CypherTemporalValue wrapTemporal(final Object val) {
-    if (val instanceof CypherTemporalValue)
-      return (CypherTemporalValue) val;
-    if (val instanceof LocalDate)
-      return new CypherDate((LocalDate) val);
-    if (val instanceof LocalDateTime)
-      return new CypherLocalDateTime((LocalDateTime) val);
-    if (val instanceof ZonedDateTime)
-      return new CypherDateTime((ZonedDateTime) val);
+    if (TemporalUtil.fromCoreJavaType(val) instanceof CypherTemporalValue temporal)
+      return temporal;
     throw new TypeMismatchException("Expected temporal value but got: " + (val == null ? "null" : val.getClass().getSimpleName()));
   }
 

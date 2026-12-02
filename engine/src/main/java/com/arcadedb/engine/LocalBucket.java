@@ -3456,8 +3456,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           if (createNewPage)
             break;
 
+          // A record bigger than any page is written as a chain whose head chunk takes the whole free tail of its page
+          // (writeMultiPageRecord), so the tail is what the page has to promise: the size of the whole record is more than a
+          // page can ever promise, and claiming it refused every page, dropped it from the free-space map and opened a new one.
+          final int claimedSpace = spaceNeeded > foundPage.getMaxContentSize() - contentHeaderSize ?
+                  Math.min(spaceNeeded, foundPage.getMaxContentSize() - newRecordPositionInPage) :
+                  spaceNeeded;
           final int reservedSlot = claimInsertSlot(foundPage, pageAnalysis, availablePositionIndex,
-                  newRecordPositionInPage, spaceNeeded);
+                  newRecordPositionInPage, claimedSpace);
           if (reservedSlot >= 0) {
             availablePositionIndex = reservedSlot;
             break;
@@ -5660,6 +5666,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // replay writes the negative size marker back.
         final boolean slotTracked = slotCandidate && !(isPlaceHolder && slotInsertedHere)//
                 && !slotTx.isSlotRebasePagePoisoned(fileId, pageId);
+        // The bytes the slot held, when the pre-image below copied them: what a same-size overwrite is diffed against
+        byte[] storedBody = null;
         if (slotCandidate) {
           // Skip the pre-image + final-image copies on a page that is already poisoned (they would be discarded).
           if (slotTracked) {
@@ -5673,6 +5681,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                       buffer.getContentBeginOffset() + bufferSize);
               final byte[] baseBody = new byte[(int) recordSize[0]];
               page.readByteArray((int) (recordPositionInPage + recordSize[1]), baseBody, 0, baseBody.length);
+              storedBody = baseBody;
               slotTx.trackRebasableUpdate(fileId, pageId, positionInPage, baseBody, finalBody,
                       isPlaceHolder ? TransactionContext.SLOT_KIND_PLACEHOLDER_CONTENT : TransactionContext.SLOT_KIND_RECORD);
             }
@@ -5695,9 +5704,31 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         final boolean packedOverwrite = bufferSize + Binary.getNumberSpace(sizeMarker) == footprintBefore;
         final boolean previousPackedWrite = packedOverwrite && page.beginPackedWrite();
         try {
-          recordSize[1] = page.writeNumber(recordPositionInPage, sizeMarker);
+          // An overwrite of the same footprint that the pre-image above can be compared with writes only the bytes that differ: the
+          // first edge of a vertex changes the 12 bytes of one head pointer of a 4.5 KB record, and the page, the write-ahead log and
+          // the replicas had all been handed the whole record. The size marker is the same value (equal footprints mean equal sizes),
+          // so it is not written either. The page ends up byte for byte what the whole write left, and a record that differs nowhere
+          // is written whole as before.
+          int writeFrom = 0;
+          int writeTo = bufferSize;
+          final byte[] bodyBytes = buffer.getContent();
+          final int bodyBegin = buffer.getContentBeginOffset();
+          if (packedOverwrite && storedBody != null && storedBody.length == bufferSize) {
+            final int first = Arrays.mismatch(storedBody, 0, bufferSize, bodyBytes, bodyBegin, bodyBegin + bufferSize);
+            if (first >= 0) {
+              int last = bufferSize - 1;
+              while (storedBody[last] == bodyBytes[bodyBegin + last])
+                --last;
+              writeFrom = first;
+              writeTo = last + 1;
+            }
+          }
+          if (writeFrom > 0 || writeTo < bufferSize)
+            recordSize[1] = Binary.getNumberSpace(sizeMarker);
+          else
+            recordSize[1] = page.writeNumber(recordPositionInPage, sizeMarker);
           final int recordContentPositionInPage = (int) (recordPositionInPage + recordSize[1]);
-          page.writeByteArray(recordContentPositionInPage, buffer.getContent(), buffer.getContentBeginOffset(), bufferSize);
+          page.writeByteArray(recordContentPositionInPage + writeFrom, bodyBytes, bodyBegin + writeFrom, writeTo - writeFrom);
         } finally {
           if (packedOverwrite)
             page.endPackedWrite(previousPackedWrite);
@@ -9539,9 +9570,20 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    *                        page that is already loaded; the poisoning costs every OTHER record of that page its
    *                        merge for the whole transaction.
    */
-  private PageAnalysis findAvailableSpace(final int currentPageId, final int spaceNeeded, final int txPageCounter,
+  private PageAnalysis findAvailableSpace(final int currentPageId, final int requestedSpace, final int txPageCounter,
                                           final boolean multiPageRecord, final int avoidPageNumber)
           throws IOException {
+    // No page offers more than an empty one does. A request for more is a chain of chunks - the head chunk of a record bigger
+    // than a page, or what is left of one - and each chunk takes whatever room its page has, so the room asked for is what a
+    // page can give, not the size of the whole chain. Searched with its full size, a chain of more than about two pages
+    // matched no page at all (the retry below asks for half of it), so every one of its chunks opened a new page and the pages
+    // a delete had emptied stayed empty for ever: a bucket whose big records are deleted and inserted again grew without bound.
+    final int emptyPageRoom = pageSize - BasePage.PAGE_HEADER_SIZE - contentHeaderSize;
+    final int spaceNeeded = requestedSpace > emptyPageRoom ? emptyPageRoom - SPARE_SPACE_FOR_GROWTH : requestedSpace;
+    // The head chunk of such a record seals the page it lands on, so it only takes an empty one: the half-size retry below,
+    // which lets a record that is going to be split anyway use the tail of a page that holds other records, is for the
+    // chunks that follow
+    final boolean headOfChain = requestedSpace > emptyPageRoom && !multiPageRecord;
     // #10547: a transaction that asked to append skips the search, which runs under the bucket-wide monitor below
     if (reuseSpaceMode.ordinal() >= REUSE_SPACE_MODE.MEDIUM.ordinal() && !database.getTransaction().isAppendOnlyInserts()) {
       synchronized (freeSpaceInPages) {
@@ -9566,7 +9608,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           if (!freeSpaceInPages.isEmpty()) {
             bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded, multiPageRecord,
                     avoidPageNumber);
-            if (bestPageAnalysis == null)
+            if (bestPageAnalysis == null && !headOfChain)
               // TRY AGAIN WITH HALF SIZE, THE RECORD WILL BE SPLIT IN MULTIPLE CHUNKS
               bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded / 2, multiPageRecord,
                       avoidPageNumber);
@@ -9579,7 +9621,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             gatherPageStatistics();
             if (!freeSpaceInPages.isEmpty()) {
               bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded, multiPageRecord, avoidPageNumber);
-              if (bestPageAnalysis == null)
+              if (bestPageAnalysis == null && !headOfChain)
                 bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded / 2, multiPageRecord, avoidPageNumber);
             }
           }

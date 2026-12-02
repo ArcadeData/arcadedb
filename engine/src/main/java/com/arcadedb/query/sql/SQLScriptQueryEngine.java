@@ -65,7 +65,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
     final int rowCap = ResultRowCapScope.take();
     final List<Statement> statements = parseScript(query, database);
     for (final Statement statement : statements)
-      if (!statement.isIdempotent())
+      if (!statement.isIdempotent() || !libraryFunctionWrites(statement).isEmpty())
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
     Statement.checkParametersBound(statements, parameters);
 
@@ -81,7 +81,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
     final int rowCap = ResultRowCapScope.take();
     final List<Statement> statements = parseScript(query, database);
     for (final Statement statement : statements)
-      if (!statement.isIdempotent())
+      if (!statement.isIdempotent() || !libraryFunctionWrites(statement).isEmpty())
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
     Statement.checkPositionalParameterCount(statements, parameters == null ? 0 : parameters.length);
 
@@ -122,9 +122,15 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
   @Override
   public AnalyzedQuery analyze(final String query) {
     final List<Statement> statements = parseScript(query, database);
+    // What the library functions called by the script do besides reading: their bodies are not in the statements
+    final EnumSet<OperationType> libraryWrites = EnumSet.noneOf(OperationType.class);
+    for (final Statement s : statements)
+      libraryWrites.addAll(libraryFunctionWrites(s));
     return new AnalyzedQuery() {
       @Override
       public boolean isIdempotent() {
+        if (!libraryWrites.isEmpty())
+          return false;
         for (Statement s : statements)
           if (!s.isIdempotent())
             return false;
@@ -133,6 +139,8 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
 
       @Override
       public boolean isDDL() {
+        if (libraryWrites.contains(OperationType.SCHEMA))
+          return true;
         for (Statement s : statements)
           if (s.isDDL())
             return true;
@@ -149,7 +157,7 @@ public class SQLScriptQueryEngine extends SQLQueryEngine {
        */
       @Override
       public Set<OperationType> getOperationTypes() {
-        final EnumSet<OperationType> all = EnumSet.noneOf(OperationType.class);
+        final EnumSet<OperationType> all = EnumSet.copyOf(libraryWrites);
         for (final Statement s : statements)
           all.addAll(s.getOperationTypes());
         // getOperationTypes() is documented to return a non-empty set. A script with zero statements is vacuously

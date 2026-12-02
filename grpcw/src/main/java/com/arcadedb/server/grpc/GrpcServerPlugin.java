@@ -25,6 +25,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.utility.StringUtils;
+import com.arcadedb.server.http.ClusterAuthSessionResolver;
 import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.network.MultiAddressServerSocket;
@@ -259,8 +260,8 @@ public class GrpcServerPlugin implements ServerPlugin {
     // Create the Admin service
     ArcadeDbGrpcAdminService adminService = new ArcadeDbGrpcAdminService(arcadeServer, new DefaultCredentialsValidator());
 
-    // Add the Admin service
-    serverBuilder.addService(adminService);
+    // Add the Admin service. The size of a decoded request is limited for it and for the health and reflection services below
+    serverBuilder.addService(GrpcRequestSizeLimit.limit(adminService.bindService(), GrpcRequestSizeLimit.MAX_REQUEST_BYTES));
 
     // Add health service if enabled. Reuse a single manager across both server builders (issue #5050).
     if (getConfigBoolean(config, GlobalConfiguration.GRPC_HEALTH_ENABLED)) {
@@ -273,12 +274,14 @@ public class GrpcServerPlugin implements ServerPlugin {
             HealthCheckResponse.ServingStatus.SERVING
         );
       }
-      serverBuilder.addService(healthManager.getHealthService());
+      serverBuilder.addService(GrpcRequestSizeLimit.limit(healthManager.getHealthService().bindService(),
+          GrpcRequestSizeLimit.MAX_REQUEST_BYTES));
     }
 
     // Add reflection service if enabled
     if (getConfigBoolean(config, GlobalConfiguration.GRPC_REFLECTION_ENABLED)) {
-      serverBuilder.addService(ProtoReflectionService.newInstance());
+      serverBuilder.addService(GrpcRequestSizeLimit.limit(ProtoReflectionService.newInstance().bindService(),
+          GrpcRequestSizeLimit.MAX_REQUEST_BYTES));
     }
 
     // Issue #9782: arcadedb.grpc.compression.enabled decides what the endpoint understands and offers. Off, both registries are
@@ -321,6 +324,10 @@ public class GrpcServerPlugin implements ServerPlugin {
     // Read-your-writes on a cluster (issue #11948): the x-arcadedb-commit-index bookmark on every response, and the
     // x-arcadedb-read-after / x-arcadedb-read-consistency a read sends back, as X-ArcadeDB-* do over HTTP
     serverBuilder.intercept(new GrpcReadConsistencyInterceptor());
+    // The packed array negotiation (issue #11714): every response announces that this server decodes float_array_value /
+    // double_array_value, and a call's consent decides whether its float[] / double[] results are sent packed or as list_value,
+    // which every client decodes. On this shared path, so the standard and the xDS builder answer alike.
+    serverBuilder.intercept(new GrpcPackedArraysInterceptor());
     // The query admission gate (issue #9518). Added after the interceptors above so it runs outside them and inside the
     // authentication one added below: an unauthenticated call is refused before it can take a slot or wait for one.
     serverBuilder.intercept(new GrpcAdmissionInterceptor(arcadeServer));
@@ -341,15 +348,25 @@ public class GrpcServerPlugin implements ServerPlugin {
     final ServerSecurity serverSecurity = arcadeServer.getSecurity();
     if (serverSecurity != null) {
       HttpAuthSessionManager authSessionManager = null;
+      ClusterAuthSessionResolver clusterResolver = null;
       final HttpServer httpServer = arcadeServer.getHttpServer();
       if (httpServer != null) {
         authSessionManager = httpServer.getAuthSessionManager();
+        clusterResolver = httpServer.getClusterAuthSessionResolver();
       } else {
         LogManager.instance().log(this, Level.INFO,
             "HTTP server not available - token authentication disabled for gRPC");
       }
-      serverBuilder.intercept(new GrpcAuthInterceptor(serverSecurity, authSessionManager));
+      serverBuilder.intercept(new GrpcAuthInterceptor(serverSecurity, authSessionManager, clusterResolver));
     }
+
+    // Answers a request refused by the size limit of the admin, health and reflection services above. Added after the authentication
+    // interceptor, so that it runs before it
+    serverBuilder.intercept(GrpcRequestSizeLimit.interceptor());
+
+    // Bounds the description of every status to what a client's metadata limit lets through (issue #13440). LAST, so it runs
+    // outside every interceptor above and sees the status whichever of them, or the handler, closed the call with
+    serverBuilder.intercept(new GrpcDescriptionBoundInterceptor());
   }
 
   /** What the endpoint can compress its responses with: everything gRPC ships with, or nothing when compression is disabled (#9782). */
