@@ -127,6 +127,11 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         }
       } catch (final Error e) {
         async.notifyPendingBatchCommandsAndAbandon(e);
+        // An Error ends this task, which the rethrow below hands to the worker loop (it rolls back and tells the executor-wide
+        // callback): its own callback is told here, as the retry loop does for an Error of the block (#9575), or its submitter
+        // takes a transaction that never ran for one that committed
+        if (onErrorCallback != null)
+          onErrorCallback.call(e);
         throw e;
       }
     }

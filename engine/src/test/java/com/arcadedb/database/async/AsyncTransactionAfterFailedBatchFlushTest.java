@@ -22,7 +22,9 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -36,6 +38,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class AsyncTransactionAfterFailedBatchFlushTest extends TestHelper {
 
   @Test
+  @Timeout(60)
   void transactionBlockRunsWhenTheBatchCommittedBeforeItFails() throws Exception {
     database.getSchema().createDocumentType("T").createProperty("id", Type.INTEGER);
     database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "T", "id");
@@ -62,7 +65,8 @@ class AsyncTransactionAfterFailedBatchFlushTest extends TestHelper {
       });
       competitor.start();
       try {
-        competitor.join();
+        // a hang detector: a competitor that never ends leaves the key uncommitted, and the assertions below say so
+        competitor.join(30_000);
       } catch (final InterruptedException e) {
         Thread.currentThread().interrupt();
       }
@@ -88,5 +92,53 @@ class AsyncTransactionAfterFailedBatchFlushTest extends TestHelper {
     // only the competitor's record of the abandoned batch's key is there
     // count(@rid) scans the records: countType() would answer from the bucket counter without looking at them
     assertThat(database.query("sql", "select count(@rid) as c from T").next().<Long>getProperty("c")).isEqualTo(2L);
+  }
+
+  /**
+   * An {@link Error} out of that same flush is not an {@link Exception} the task can carry on after: it ends the task, as it
+   * always did. It must still tell the transaction's own error callback, as the retry loop below it does for an Error of the
+   * block (#9575): a caller that waits for completion and then asks the callback what failed would otherwise take a
+   * transaction that never ran for one that committed.
+   * <p>
+   * The commit cannot raise one itself, {@code LocalDatabase.executeInReadLock()} wraps whatever is not a runtime exception
+   * into a {@code DatabaseOperationException}. What reaches the Error branch is what runs right after a commit that went
+   * through: the executor-wide ok callback, which the executor guards against an {@link Exception} only.
+   */
+  @Test
+  @Timeout(60)
+  void anErrorAfterTheFlushOfTheBatchStillReachesTheErrorCallbackOfTheTransaction() {
+    database.getSchema().createDocumentType("T");
+
+    database.async().setParallelLevel(1);
+
+    final AtomicBoolean okFailed = new AtomicBoolean();
+    final AtomicInteger executorErrors = new AtomicInteger();
+    final AtomicInteger blockRuns = new AtomicInteger();
+    final AtomicInteger txOk = new AtomicInteger();
+    final AtomicReference<Throwable> txError = new AtomicReference<>();
+    // the first durable commit of the worker is the flush the transaction below starts with: the callback fails that one only
+    database.async().onOk(() -> {
+      if (okFailed.compareAndSet(false, true))
+        throw new AssertionError("simulated");
+    });
+    database.async().onError(e -> executorErrors.incrementAndGet());
+
+    // a record in the worker's batch, so the transaction below has a batch to flush
+    database.async().createRecord(database.newDocument("T").set("id", 1), record -> {
+    }, error -> {
+    });
+
+    // queued behind the create, on the same worker
+    database.async().transaction(blockRuns::incrementAndGet, 3, txOk::incrementAndGet, txError::set);
+
+    database.async().waitCompletion();
+
+    assertThat(okFailed.get()).isTrue();
+    // the Error ends the transaction task before its block: its submitter is told it did not run, and never that it did
+    assertThat(blockRuns.get()).isZero();
+    assertThat(txOk.get()).isZero();
+    assertThat(txError.get()).isInstanceOf(AssertionError.class).hasMessage("simulated");
+    // and the executor-wide callback hears of it once
+    assertThat(executorErrors.get()).isEqualTo(1);
   }
 }
