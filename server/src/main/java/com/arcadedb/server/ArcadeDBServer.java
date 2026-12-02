@@ -1236,8 +1236,8 @@ public class ArcadeDBServer {
             + MicrometerQueryMetricsRecorder.RESERVED_LANGUAGE_TAG_VALUES,
         MeterFilter.deny()));
     // arcadedb.query.duration / db: same reasoning as the HTTP timer's "db" tag - the value is a real database
-    // name, so only create/drop churn can grow it, and the recorder's own cache ceiling collapses it far later
-    // than this bound does (issue #7122).
+    // name, so only create/drop churn can grow it. The recorder collapses the names past this many onto "other" itself
+    // (DatabaseTagBudget), so what this denies is only what a path around it would register (issue #7122).
     config.meterFilter(MeterFilter.maximumAllowableTags("arcadedb.query.duration", "db",
         MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES + MicrometerQueryMetricsRecorder.RESERVED_DB_TAG_VALUES,
         MeterFilter.deny()));

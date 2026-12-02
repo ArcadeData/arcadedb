@@ -22,17 +22,23 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.server.FakeArcadeDBServer;
 import com.arcadedb.server.ServerDatabase;
+import io.micrometer.core.instrument.Meter;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.config.MeterFilter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.PathTemplateMatch;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -115,6 +121,48 @@ class AbstractServerHttpHandlerMetricsTest {
       assertThat(AbstractServerHttpHandler.httpRequestTimerCacheSize()).isEqualTo(3);
     } finally {
       AbstractServerHttpHandler.invalidateTimerCache();
+    }
+  }
+
+  /**
+   * The registry filter DENIES a meter whose db would be one name too many, and a denied meter records nothing: the handler has to
+   * collapse the names past the budget onto "other" before it gets there, or every request on the 1,002nd database and on every one
+   * after it is left out of the series, the "other" one included. The registry here carries the same filter the server installs.
+   */
+  @Test
+  void requestsOnDatabasesPastTheBudgetAreRecordedOnTheOverflowSeriesNotDropped() {
+    final String path = "/db-budget-test/{database}";
+    final MeterRegistry registry = new SimpleMeterRegistry();
+    registry.config().meterFilter(MeterFilter.maximumAllowableTags("arcadedb.http.requests", "db",
+        AbstractServerHttpHandler.MAX_DB_TAG_VALUES + AbstractServerHttpHandler.RESERVED_DB_TAG_VALUES, MeterFilter.deny()));
+    AbstractServerHttpHandler.resetDatabaseBudget();
+    AbstractServerHttpHandler.invalidateTimerCache();
+    Metrics.addRegistry(registry);
+    try {
+      final int extra = 50;
+      final int databases = AbstractServerHttpHandler.MAX_DB_TAG_VALUES + extra;
+      for (int i = 0; i < databases; i++)
+        AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "db" + i).record(1_000L, TimeUnit.NANOSECONDS);
+
+      long recorded = 0;
+      for (final Timer timer : registry.find("arcadedb.http.requests").tag("path", path).timers())
+        recorded += timer.count();
+      assertThat(recorded).as("every request is counted on some series").isEqualTo(databases);
+
+      final Timer overflow = registry.find("arcadedb.http.requests").tag("path", path).tag("db", "other").timer();
+      assertThat(overflow).as("the names past the budget share the overflow series").isNotNull();
+      assertThat(overflow.count()).isEqualTo(extra);
+      assertThat(registry.find("arcadedb.http.requests").tag("path", path).tag("db", "db0").timer()).isNotNull();
+
+      // The constants for a route with no database cost no budget: they are still tagged as they are once the budget is full
+      assertThat(AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "none").getId().getTag("db")).isEqualTo("none");
+      assertThat(AbstractServerHttpHandler.httpRequestTimer("GET", path, "200", "unknown").getId().getTag("db")).isEqualTo("unknown");
+    } finally {
+      Metrics.removeRegistry(registry);
+      AbstractServerHttpHandler.invalidateTimerCache();
+      AbstractServerHttpHandler.resetDatabaseBudget();
+      for (final Meter meter : new ArrayList<>(Metrics.globalRegistry.find("arcadedb.http.requests").tag("path", path).meters()))
+        Metrics.globalRegistry.remove(meter);
     }
   }
 
