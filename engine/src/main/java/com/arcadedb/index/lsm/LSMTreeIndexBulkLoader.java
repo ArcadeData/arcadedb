@@ -184,7 +184,7 @@ public final class LSMTreeIndexBulkLoader implements AutoCloseable {
   public void addEntry(final LSMTreeIndex index, final Object[] rawKeys, final RID rid) {
     if (rid == null)
       throw new IndexException("Cannot bulk-index a non-persistent record in '" + indexName + "'");
-    final Object[] normalizedKeys = index.normalizeKeysForBulkBuild(rawKeys);
+    final Object[] normalizedKeys = index.normalizeKeysForBulkBuild(rawKeys, rid);
     index.getMutableIndex().checkForNulls(normalizedKeys);
     final boolean containsNull = LSMTreeIndexAbstract.isKeyNull(normalizedKeys);
     if (containsNull && index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.SKIP)

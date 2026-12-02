@@ -33,6 +33,7 @@ import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexBuildTestHooks;
 import com.arcadedb.index.IndexCursor;
@@ -772,9 +773,10 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         builtInCallerTransaction = sharesCallerTransaction && !sortedBuild;
       } else
         created = null;
-    } catch (final NeedRetryException | DatabaseIsReadOnlyException e) {
+    } catch (final NeedRetryException | DatabaseIsReadOnlyException | ValidationException e) {
       // The refusal of a database open in read-only mode reaches the caller as it is, like the one of every other schema
-      // change (issue #14360): wrapped in an IndexException below, a caller could not tell it from a failed build
+      // change (issue #14360): wrapped in an IndexException below, a caller could not tell it from a failed build. So does a build
+      // refused over a stored value the declared type cannot read (issue #15035), which HTTP answers 400 only unwrapped
       if (cleanedUp(cleanedInSession[0], schema, indexes, e)
           && (recoveryMarker[0] == null || recoveryMarker[0].baselineRestored(database)))
         clearRecoveryMarker(recoveryMarker[0], e);
