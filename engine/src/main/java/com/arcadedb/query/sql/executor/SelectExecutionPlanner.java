@@ -7977,6 +7977,10 @@ public class SelectExecutionPlanner {
       return subQuery;
     if (info.whereClause == null || info.whereClause.getBaseExpression() == null)
       return subQuery;
+    // The TRAVERSE plan chains its SKIP and LIMIT after the traverse step, so a filter pushed into that step would make them count matching rows only
+    // (issue #14762): the outer WHERE must filter what the LIMIT left, not the other way round.
+    if (traverse.getLimit() != null || traverse.getSkip() != null)
+      return subQuery;
     // Conservative: skip if WHERE references parent scope, LET variables, or $current/$parent - any variable at all.
     if (info.whereClause.refersToParent())
       return subQuery;
