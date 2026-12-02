@@ -157,6 +157,14 @@ class CypherCallBodyWritesReadByOuterMatchTest extends TestHelper {
     assertThat(explain(prefix + "CALL { WITH n MATCH (m:A) SET m:C } RETURN before")).as("another variable").contains("EAGER");
     assertThat(explain(prefix + "CALL (n) { SET n:C } RETURN before")).as("the imported variable of the row").doesNotContain("EAGER");
     assertThat(explain(prefix + "CALL { WITH n SET n:C } RETURN before")).as("imported by its WITH").doesNotContain("EAGER");
+    // the pattern of a MERGE binds its names before its actions run, and an imported one is still the node of the row
+    assertThat(explain(prefix + "CALL (n) { MERGE (n)-[:R]->(:B) ON CREATE SET n:C } RETURN before")).as("the imported end of a MERGE")
+        .doesNotContain("EAGER");
+    assertThat(explain(prefix + "CALL { WITH n MERGE (m:A {p: 1500}) ON MATCH SET m:C } RETURN before")).as("a variable of the MERGE")
+        .contains("EAGER");
+    // an UNWIND replaces the value of a name the body already holds
+    assertThat(explain(prefix + "CALL (n) { MATCH (m:A) UNWIND [m] AS n SET n:C } RETURN before")).as("a name an UNWIND rebinds")
+        .contains("EAGER");
   }
 
   @Test

@@ -796,8 +796,13 @@ public final class CypherEagernessAnalyzer {
             && pathPatternsConflict(((CreateClause) clause.getClause()).getPathPatterns(), bound, true);
         case MERGE -> {
           final MergeClause merge = clause.getTypedClause();
-          yield (anyRead && merge.getPathPattern() != null && pathPatternsConflict(List.of(merge.getPathPattern()), bound, true))
-              || mergeWritesConflictingLabel(merge, own, true);
+          final PathPattern merged = merge.getPathPattern();
+          // the pattern is weighed against the names bound before the MERGE: a node it names that is bound already is a reference
+          final boolean patternConflicts = anyRead && merged != null && pathPatternsConflict(List.of(merged), bound, true);
+          // its actions run after the pattern bound its names, so a name the pattern introduces is the body's own by then
+          if (merged != null)
+            bindNames(List.of(merged), bound, own);
+          yield patternConflicts || mergeWritesConflictingLabel(merge, own, true);
         }
         case SET -> setWritesConflictingLabel(clause.getTypedClause(), own, true);
         case REMOVE -> removeWritesConflictingLabel(clause.getTypedClause(), own, true);
@@ -811,12 +816,13 @@ public final class CypherEagernessAnalyzer {
       switch (clause.getType()) {
       case MATCH -> bindNames(((MatchClause) clause.getClause()).getPathPatterns(), bound, own);
       case CREATE -> bindNames(((CreateClause) clause.getClause()).getPathPatterns(), bound, own);
-      case MERGE -> {
-        final PathPattern merged = ((MergeClause) clause.getClause()).getPathPattern();
-        if (merged != null)
-          bindNames(List.of(merged), bound, own);
+      case UNWIND -> {
+        final String unwound = ((UnwindClause) clause.getClause()).getVariable();
+        bindName(unwound, bound, own);
+        // an UNWIND replaces the value of a name the body already holds, so the name holds a value of its own from here on
+        if (unwound != null)
+          own.add(unwound);
       }
-      case UNWIND -> bindName(((UnwindClause) clause.getClause()).getVariable(), bound, own);
       case WITH -> projectBodyScope(((WithClause) clause.getClause()).getItems(), bound, own);
       default -> {
       }
