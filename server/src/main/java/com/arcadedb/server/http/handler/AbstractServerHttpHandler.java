@@ -32,6 +32,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.CommandTimeoutOverride;
+import com.arcadedb.schema.trigger.TriggerExecutionException;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -1180,7 +1181,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // as itself or under a single planner/commit wrapper. That is a coupling, not a coincidence - a change that
     // reintroduces double-wrapping has to deepen the walk here too, or the mapping it buries silently degrades to
     // the generic 500 this method exists to stop producing.
-    final Throwable cause = e.getCause() != null && isGenericWrapper(e) ? e.getCause() : e;
+    //
+    // A trigger failure is looked through as well, every level of it (a trigger whose body fires another trigger): it says only
+    // that a trigger failed, and the failure that matters is what its body hit. Answered as itself it was a 500 for a body that
+    // named a type that does not exist, while the same statement run directly is a 400.
+    Throwable cause = e.getCause() != null && isGenericWrapper(e) ? e.getCause() : e;
+    for (int depth = 0; cause instanceof TriggerExecutionException && cause.getCause() != null && depth < 16; depth++)
+      cause = cause.getCause();
 
     final Throwable security = isSecurityFailure(e) ? e : isSecurityFailure(cause) ? cause : null;
     if (security != null) {
