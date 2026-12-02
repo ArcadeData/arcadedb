@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -136,8 +137,14 @@ public class UpdateItem extends SimpleNode {
       final Object newValue = operator == OPERATOR_EQ ? rightValue : compoundNewValue(doc, context, rightValue);
       if (newValue == LEAVE_AS_IS)
         return;
-      final Object val = doc.getProperty(left.getStringValue());
-      leftModifier.setValue(doc, val, newValue, context);
+      final String propName = left.getStringValue();
+      final Object val = doc.getProperty(propName);
+      // SET l[0] = v / SET m.k = v writes one element of the collection the record holds: it is converted to the declared
+      // LIST OF / MAP OF type here, as the same element of a whole-value write is, since this write never reaches
+      // MutableDocument.set() (issue #14979)
+      final Object element = leftModifier.next == null && (val instanceof List || val instanceof Map) && doc.isElement()
+          && doc.toElement() instanceof MutableDocument record ? record.convertCollectionElement(propName, newValue) : newValue;
+      leftModifier.setValue(doc, val, element, context);
       // SET m.k = v / SET l[0] = v reach into the Map or List the record already holds and write into it, without
       // ever going through MutableDocument.set() - so the owner never learns it changed and SaveElementStep skips
       // a record it believes clean, losing the write while the statement still reports count 1 and RETURN AFTER
