@@ -44,11 +44,12 @@ import java.util.zip.ZipOutputStream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A schema entry the installed copy already carries must not be applied over it, whatever else this node has in flight. A schema
- * document is written whole: applying an entry older than the copy rolls its schema back (seen after a targeted resync: schema.json
- * went from version 33 to 31 and the type created in between disappeared while its files were there). The skip of issue #8579 was
- * switched off by ANY pending local commit of this node, for every entry type, on the argument that applying again can only redo
- * what the copy carries. That holds for a transaction, not for a schema document.
+ * Regression tests for issue #14422: a schema entry or a configuration entry the installed copy already carries must not be applied
+ * over it, whatever else this node has in flight. A schema document is written whole: applying an entry older than the copy rolls
+ * its schema back, and a type created in between disappears from the schema while its files are there. The skip of issue #8579
+ * was switched off by ANY pending local commit of this node, for every entry type, on the argument that applying again can only
+ * redo what the copy carries. That holds for a transaction, whose apply is also what claims a pending local commit, and not for
+ * a schema document or a configuration, which claim nothing.
  */
 class ServedCopyKeepsNewerSchemaTest {
   private static final String DB = "chaos";
@@ -81,25 +82,51 @@ class ServedCopyKeepsNewerSchemaTest {
 
   @Test
   void aSchemaEntryTheServedCopyCarriesIsNotAppliedWhileALocalCommitIsPending() throws Exception {
-    final ArcadeStateMachine sm = new ArcadeStateMachine();
-    sm.runUnderInstallGate(DB, this::downloadFromLeader);
-    // A transaction this node originated for ANOTHER database, whose entry the apply thread has not reached yet
-    assertThat(sm.registerLocalCommit(new LocalCommit("other", 1L, null, null, new byte[0]))).isTrue();
+    final ArcadeStateMachine sm = installedCopyWithAPendingLocalCommit();
 
     final CompletableFuture<Message> carried = sm.applyTransaction(schemaEntry(sm, 30L));
 
     assertThat(carried.isCompletedExceptionally()).as("an older schema document must not be written over the installed copy").isFalse();
     assertThat(sm.readAppliedIndexCounter()).as("the entry still advances the applied position").isEqualTo(30L);
+    assertThat(sm.pendingLocalCommits()).as("a schema entry claims no local commit: the pending one is left alone").isEqualTo(1);
+  }
+
+  @Test
+  void aConfigurationEntryTheServedCopyCarriesIsNotAppliedWhileALocalCommitIsPending() throws Exception {
+    final ArcadeStateMachine sm = installedCopyWithAPendingLocalCommit();
+
+    final CompletableFuture<Message> carried = sm.applyTransaction(configurationEntry(sm, 30L));
+
+    assertThat(carried.isCompletedExceptionally()).as("an older configuration must not be written over the installed copy").isFalse();
+    assertThat(sm.readAppliedIndexCounter()).as("the entry still advances the applied position").isEqualTo(30L);
+    assertThat(sm.pendingLocalCommits()).as("a configuration entry claims no local commit: the pending one is left alone").isEqualTo(1);
   }
 
   @Test
   void aTransactionEntryIsStillAppliedWhileALocalCommitIsPending() throws Exception {
+    final ArcadeStateMachine sm = installedCopyWithAPendingLocalCommit();
+
+    // The empty payload is refused by the transaction apply, and the failure is raised by applyWithRetry only for an entry that
+    // reached the apply of its database: it names the index, so a failure from anywhere else cannot satisfy this
+    assertThat(failureOf(sm.applyTransaction(txEntry(sm, 30L))))
+        .as("a transaction entry below the served index must still reach the apply while a commit is pending, "
+            + "which is what claims it and releases the page-version reservations")
+        .isInstanceOf(ReplicationException.class).hasMessageContaining("Apply error on database '" + DB + "' at index 30");
+  }
+
+  /** The state machine of a node that installed the leader's copy served at index 40 while a commit of another database is pending. */
+  private ArcadeStateMachine installedCopyWithAPendingLocalCommit() throws IOException {
     final ArcadeStateMachine sm = new ArcadeStateMachine();
     sm.runUnderInstallGate(DB, this::downloadFromLeader);
+    // A transaction this node originated for ANOTHER database, whose entry the apply thread has not reached yet
     assertThat(sm.registerLocalCommit(new LocalCommit("other", 1L, null, null, new byte[0]))).isTrue();
+    assertThat(sm.pendingLocalCommits()).isEqualTo(1);
+    return sm;
+  }
 
-    assertThat(sm.applyTransaction(txEntry(sm, 30L)).isCompletedExceptionally())
-        .as("the page-version reservations of a pending commit are released by applying transaction entries").isTrue();
+  private static Throwable failureOf(final CompletableFuture<Message> applied) {
+    assertThat(applied.isCompletedExceptionally()).as("the entry must fail in the apply of this database-less harness").isTrue();
+    return applied.handle((message, failure) -> failure).join();
   }
 
   private void downloadFromLeader() throws IOException {
@@ -115,6 +142,10 @@ class ServedCopyKeepsNewerSchemaTest {
   private static TransactionContext schemaEntry(final ArcadeStateMachine sm, final long index) {
     return entry(sm, RaftLogEntryCodec.encodeSchemaEntry(DB, "{}", Collections.emptyMap(), Collections.emptyMap(),
         Collections.emptyList(), Collections.emptyList()), index);
+  }
+
+  private static TransactionContext configurationEntry(final ArcadeStateMachine sm, final long index) {
+    return entry(sm, RaftLogEntryCodec.encodeDatabaseConfigurationEntry(DB, "{\"configuration\":{}}"), index);
   }
 
   private static TransactionContext entry(final ArcadeStateMachine sm, final ByteString payload, final long index) {
