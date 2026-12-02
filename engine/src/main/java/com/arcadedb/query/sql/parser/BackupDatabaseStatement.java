@@ -32,6 +32,7 @@ import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.OperationType;
@@ -160,7 +161,7 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
               // ABOVE AND JUST AS DANGEROUS: 'WITH encryptionkey = ...' (WRONG CASE, OR ANY TYPO) WOULD HAVE WRITTEN A
               // CLEARTEXT ARCHIVE WHILE LOOKING LIKE IT ASKED FOR AN ENCRYPTED ONE. NOTHING IS LOST BY REFUSING: UNTIL
               // THE FIX ABOVE, EVERY SETTING WAS IGNORED, SO NO WORKING STATEMENT DEPENDS ON ONE BEING ACCEPTED
-              default -> throw new CommandExecutionException(
+              default -> throw new CommandSemanticException(
                   "Unsupported backup setting '%s'. Supported settings are: compressionLevel, compressionThreads, encryptionAlgorithm, encryptionKey, maxMBPerSecond".formatted(
                       settingName));
               }
@@ -168,7 +169,7 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
               // A SETTER REJECTING ITS VALUE IS A MISTAKE IN THE STATEMENT, SO SAY WHAT IT WAS. WITHOUT THIS THE OUTER
               // HANDLER REPORTS THE USELESS 'Error on backing up database' AND BURIES THE REASON IN THE CAUSE CHAIN
               final String reason = e.getTargetException().getMessage();
-              throw new CommandExecutionException(
+              throw new CommandSemanticException(
                   reason != null ? reason : "Invalid value for backup setting '%s'".formatted(settingName),
                   e.getTargetException());
             }
@@ -226,14 +227,14 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
   }
 
   /**
-   * A non-numeric value here is a client mistake in the statement, so it must surface as a plain
-   * {@link CommandExecutionException} rather than as an opaque reflection failure from the integration module.
+   * A non-numeric value here is a client mistake in the statement, so it must surface as a
+   * {@link CommandSemanticException} (a client error) rather than as an opaque reflection failure from the integration module.
    */
   private static int parseIntSetting(final String name, final String value) {
     try {
       return Integer.parseInt(value.trim());
     } catch (final NumberFormatException e) {
-      throw new CommandExecutionException(
+      throw new CommandSemanticException(
           "Backup setting '%s' requires an integer, found '%s'".formatted(name, value), e);
     }
   }

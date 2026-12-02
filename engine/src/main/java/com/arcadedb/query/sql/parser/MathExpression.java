@@ -24,6 +24,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.*;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.DateUtils;
@@ -1291,7 +1292,7 @@ public class MathExpression extends SimpleNode {
     for (final MathExpression expr : this.childExpressions) {
       if (expr.isExpand()) {
         if (this.childExpressions.size() > 1) {
-          throw new CommandExecutionException("Cannot calculate expand() with other expressions");
+          throw new CommandSemanticException("Cannot calculate expand() with other expressions");
         }
         return true;
       }
@@ -1425,7 +1426,7 @@ public class MathExpression extends SimpleNode {
 
   public void applyRemove(final ResultInternal result, final CommandContext context) {
     if (childExpressions.size() != 1)
-      throw new CommandExecutionException("cannot apply REMOVE " + this);
+      throw new CommandSemanticException("cannot apply REMOVE " + this);
 
     childExpressions.getFirst().applyRemove(result, context);
   }

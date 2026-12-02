@@ -24,6 +24,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.parser.Projection;
@@ -141,7 +142,7 @@ public class DeleteStep extends AbstractExecutionStep {
               return database.deleteRecordReportingVeto(record) ? answer : null;
             }
           }
-          throw new CommandExecutionException(ConvertToUpdatableResultStep.NOT_A_RECORD);
+          throw new CommandSemanticException(ConvertToUpdatableResultStep.NOT_A_RECORD);
         } finally {
           if (context.isProfiling())
             cost += System.nanoTime() - begin;

@@ -20,7 +20,7 @@ package com.arcadedb.query.sql;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.Result;
@@ -240,7 +240,7 @@ class DeleteSubqueryDuplicateRowsIssue12256Test extends TestHelper {
   @Test
   void rowThatIsNotARecordIsStillRefused() {
     createGraph();
-    assertThatThrownBy(() -> deleted("DELETE FROM (SELECT k FROM V WHERE k > 0)")).isInstanceOf(CommandExecutionException.class)
+    assertThatThrownBy(() -> deleted("DELETE FROM (SELECT k FROM V WHERE k > 0)")).isInstanceOf(CommandSemanticException.class)
         .hasMessageContaining("not a record");
     assertThat(count("SELECT count(*) AS n FROM V")).isEqualTo(3L);
   }

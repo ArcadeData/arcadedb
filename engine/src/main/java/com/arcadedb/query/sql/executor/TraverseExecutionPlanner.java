@@ -20,7 +20,6 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.RangeIndex;
@@ -122,7 +121,7 @@ public class TraverseExecutionPlanner {
       handleSubqueryAsTarget(result, target.getStatement(), context);
     } else if (target.getFunctionCall() != null) {
       //        handleFunctionCallAsTarget(result, target.getFunctionCall(), context);//TODO
-      throw new CommandExecutionException("function call as target is not supported yet");
+      throw new CommandSemanticException("function call as target is not supported yet");
     } else if (target.getInputParam() != null) {
       handleInputParamAsTarget(result, target.getInputParam(), context);
     } else if (target.getIndex() != null) {
@@ -208,7 +207,7 @@ public class TraverseExecutionPlanner {
     switch (indexIdentifier.getType()) {
       case INDEX:
         if (!index.supportsOrderedIterations()) {
-          throw new CommandExecutionException("Index " + indexName + " does not allow iteration without a condition");
+          throw new CommandSemanticException("Index " + indexName + " does not allow iteration without a condition");
         }
         result.chain(new FetchFromIndexStep(index, null, null, context));
         result.chain(new GetValueFromIndexEntryStep(context, null));
@@ -216,14 +215,14 @@ public class TraverseExecutionPlanner {
       case VALUES:
       case VALUESASC:
         if (!index.supportsOrderedIterations()) {
-          throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
+          throw new CommandSemanticException("Index " + indexName + " does not allow iteration on values");
         }
         result.chain(new FetchFromIndexValuesStep(index, true, context));
         result.chain(new GetValueFromIndexEntryStep(context, null));
         break;
       case VALUESDESC:
         if (!index.supportsOrderedIterations()) {
-          throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
+          throw new CommandSemanticException("Index " + indexName + " does not allow iteration on values");
         }
         result.chain(new FetchFromIndexValuesStep(index, false, context));
         result.chain(new GetValueFromIndexEntryStep(context, null));

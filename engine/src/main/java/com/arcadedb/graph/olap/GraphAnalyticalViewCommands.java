@@ -21,7 +21,7 @@ package com.arcadedb.graph.olap;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.AlreadyExistsException;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
@@ -174,13 +174,13 @@ public final class GraphAnalyticalViewCommands {
   /**
    * Parses an update mode name, ignoring its case.
    *
-   * @throws CommandExecutionException naming the value and the valid ones
+   * @throws CommandSemanticException naming the value and the valid ones
    */
   public static GraphAnalyticalView.UpdateMode parseUpdateMode(final String updateMode) {
     try {
       return GraphAnalyticalView.UpdateMode.valueOf(updateMode.toUpperCase(Locale.ROOT));
     } catch (final IllegalArgumentException e) {
-      throw new CommandExecutionException("Unknown update mode: '" + updateMode + "'. Valid values: OFF, SYNCHRONOUS, ASYNCHRONOUS");
+      throw new CommandSemanticException("Unknown update mode: '" + updateMode + "'. Valid values: OFF, SYNCHRONOUS, ASYNCHRONOUS");
     }
   }
 

@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.timeseries.LineProtocolParser.Sample;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.WriteReport;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.sql.executor.Result;
@@ -796,7 +797,7 @@ class TimeSeriesColumnConstraintsTest extends TestHelper {
     void deleteFromASubqueryOfSamplesDoesNotCountWhatItCannotDelete() {
       // THE ROWS OF A TIMESERIES SCAN ARE NOT RECORDS: NOTHING TO DELETE, SO NOTHING MAY BE REPORTED DELETED
       assertThatThrownBy(() -> database.command("sql", "DELETE FROM (SELECT FROM D1)").close())
-          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("not a record");
+          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("not a record");
       assertThat(rows("D1")).isEqualTo(SAMPLES);
     }
 
@@ -806,7 +807,7 @@ class TimeSeriesColumnConstraintsTest extends TestHelper {
       database.command("sql", "CREATE DOCUMENT TYPE Doc");
       database.transaction(() -> database.command("sql", "INSERT INTO Doc SET name = 'a'"));
       assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "DELETE FROM (SELECT name FROM Doc)").close()))
-          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("not a record");
+          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("not a record");
       try (final ResultSet rs = database.query("sql", "SELECT count() AS c FROM Doc")) {
         assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(1L);
       }
@@ -823,13 +824,13 @@ class TimeSeriesColumnConstraintsTest extends TestHelper {
     void updateOverASubqueryOfRowsThatAreNotRecordsIsRefused() {
       // THE ROWS OF A TIMESERIES SCAN: NOTHING TO WRITE TO, WHICH USED TO BE REPORTED AS count 0
       assertThatThrownBy(() -> database.command("sql", "UPDATE (SELECT FROM D1) SET i = 6").close())
-          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("not a record");
+          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("not a record");
       assertThat(rows("D1")).isEqualTo(SAMPLES);
 
       database.command("sql", "CREATE DOCUMENT TYPE Doc");
       database.transaction(() -> database.command("sql", "INSERT INTO Doc SET name = 'a'"));
       assertThatThrownBy(() -> database.transaction(() -> database.command("sql", "UPDATE (SELECT name FROM Doc) SET x = 1").close()))
-          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("not a record");
+          .isInstanceOf(CommandSemanticException.class).hasMessageContaining("not a record");
       // A PROJECTION THAT CARRIES THE @rid OF A RECORD WRITES TO THAT RECORD, AS BEFORE
       database.transaction(() -> {
         try (final ResultSet rs = database.command("sql", "UPDATE (SELECT @rid FROM Doc) SET x = 1")) {
