@@ -750,10 +750,28 @@ public enum Type {
       }
       // the declared property is carried so a number out of the element range is refused instead of clamped; a date
       // conversion expects a date property, not the collection one
-      return convert(database, item, ofClass, ofType.isDateOrDateTime() ? null : property);
+      final Object converted = convert(database, item, ofClass, ofType.isDateOrDateTime() ? null : property);
+      if (ofType == DATETIME_SECOND || ofType == DATETIME || ofType == DATETIME_MICROS)
+        return narrowDateTime(database, converted, ofClass, ofType);
+      return converted;
     }
 
     return item;
+  }
+
+  /**
+   * Narrows an element of a LIST / MAP OF DATETIME_SECOND, DATETIME or DATETIME_MICROS to the declared precision, the value a
+   * scalar of that type reads back: the serializer stores an element at its own precision, and the BY ITEM index keys it at
+   * the declared one (#15003). The same epoch round trip as the scalar serializer, so an instant before 1970 is floored too.
+   */
+  private static Object narrowDateTime(final Database database, final Object value, final Class<?> ofClass, final Type ofType) {
+    if (value == null || !ofClass.isInstance(value))
+      return value;
+    final ChronoUnit precision = DateUtils.getPrecisionFromType(ofType);
+    final Long timestamp = DateUtils.dateTimeToTimestampExact(database, value, precision);
+    if (timestamp == null)
+      return value;
+    return DateUtils.dateTime(database, timestamp, precision, ofClass, precision);
   }
 
   /**
