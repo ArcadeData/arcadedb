@@ -20,6 +20,7 @@ package com.arcadedb.integration.importer;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.univocity.parsers.common.TextParsingException;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -189,15 +190,38 @@ public class Importer extends AbstractImporter {
 
     final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
     visited.add(e);
-    for (Throwable current = e.getCause(); current != null && visited.add(current); current = current.getCause())
+    // univocity's message is its dump of the parser settings (about 40 lines) and of the text it had read, and its cause is an
+    // ArrayIndexOutOfBoundsException of its own buffer: neither says what to do
+    Throwable last = e;
+    for (Throwable current = e.getCause(); current != null && !(last instanceof TextParsingException) && visited.add(current);
+        current = current.getCause()) {
       buffer.append(" -> ").append(describe(current));
+      last = current;
+    }
 
     return buffer.toString();
   }
 
   /** A throwable's message, or its simple class name when it has none - a link in the chain is never blank. */
   private static String describe(final Throwable e) {
+    if (e instanceof TextParsingException parsing)
+      return describeParsingFailure(parsing);
     return e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+  }
+
+  /**
+   * The first line of what univocity says (what went wrong), the line of the source it stopped at and, for a value longer than the
+   * limit of 4096 characters per value, the setting that raises it.
+   */
+  private static String describeParsingFailure(final TextParsingException e) {
+    final String message = e.getMessage();
+    final String reason = message == null ? "the text cannot be parsed" : message.lines().findFirst().orElse("").trim();
+    final StringBuilder text = new StringBuilder(reason);
+    if (e.getLineIndex() >= 0)
+      text.append(" (line ").append(e.getLineIndex() + 1).append(" of the source)");
+    if (reason.contains("exceeds the maximum number of characters"))
+      text.append(". A value longer than that is refused: raise the limit with -maxPropertySize (WITH maxPropertySize = <characters>)");
+    return text.toString();
   }
 
   protected void loadFromSource(final String url, AnalyzedEntity.EntityType entityType, final AnalyzedSchema analyzedSchema)
