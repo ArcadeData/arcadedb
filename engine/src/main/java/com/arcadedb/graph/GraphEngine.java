@@ -3889,14 +3889,14 @@ public class GraphEngine {
         if (!oldIdentity.equals(edge.getOut()))
           inEdges.add(edge.asEdge(true));
 
-      // DELETE THE OLD RECORD FIRST TO AVOID ISSUES WITH UNIQUE CONSTRAINTS
-      vertex.delete();
+      // DELETE THE OLD RECORD FIRST TO AVOID ISSUES WITH UNIQUE CONSTRAINTS. A STEP A LISTENER OR A TRIGGER REFUSES FAILS THE MOVE
+      // (ISSUE #14975): A REFUSED DELETE WOULD OTHERWISE LEAVE THE ORIGINAL BESIDE ITS COPY, A REFUSED CREATE WOULD LOSE THE VERTEX
+      if (!((DatabaseInternal) db).deleteRecordReportingVeto(vertex))
+        throw RecordVetoedException.ofDelete(oldIdentity);
 
       final MutableVertex newVertex = (MutableVertex) db.newVertex(typeName).set(properties);
-      if (bucketName != null)
-        newVertex.save(bucketName);
-      else
-        newVertex.save();
+      if (!newVertex.saveReportingVeto(bucketName))
+        throw RecordVetoedException.ofCreate(typeName);
       final RID newIdentity = newVertex.getIdentity();
 
       for (Edge oe : outEdges) {
