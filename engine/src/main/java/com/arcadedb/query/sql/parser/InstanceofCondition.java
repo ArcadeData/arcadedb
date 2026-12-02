@@ -35,46 +35,60 @@ public class InstanceofCondition extends BooleanExpression {
   public Expression left;
   public Identifier right;
   public String     rightString;
-  /** Whether {@link #left} is {@code $this}: 0 not known yet, 1 yes, 2 no. Worked out once, so a row does not print the operand. */
-  private byte       thisOperand;
+  /**
+   * Whether {@link #left} stands for the current record itself ({@code @this}, {@code $this} or {@code @type}): 0 not known yet,
+   * 1 yes, 2 no. Worked out once, so a row neither prints nor evaluates the operand. The unsynchronized lazy write is benign: every
+   * thread computes the same value from the same operand, and a byte is written atomically.
+   */
+  private byte       currentRecordOperand;
 
   public InstanceofCondition() {
   }
 
   /**
    * Whether the LEFT operand is an instance of the type: a record, or a row holding one, whose type is the type or one of its
-   * sub-types (an alias included), on every path. A string is read as a type name, so {@code @type INSTANCEOF 'E'} keeps its
-   * meaning. Any other value is not an instance of a type. Both overloads used to test the current record, whatever the left
-   * operand was, and the record path compared the type name exactly (issue #14532). {@code $this} is not a bound variable (it
-   * evaluates to null) but has always meant the current record here, as {@code @this} does, so it keeps that meaning.
+   * sub-types (an alias included), on every path. Any other value is not an instance of a type, a string included, even a string
+   * that names an existing type (a property holding {@code 'V'} is not a {@code V}). No current record is an instance of nothing.
+   * <p>
+   * Both overloads used to test the current record, whatever the left operand was, and the record path compared the type name
+   * exactly (issue #14532). The operands that ARE the current record keep that meaning without being evaluated: {@code @this},
+   * {@code @type} (the documented {@code @type INSTANCEOF 'Provider'} tests the type of the current record) and {@code $this},
+   * which is not a bound variable (it evaluates to null) but has always meant the current record here.
    */
   @Override
   public Boolean evaluate(final Identifiable currentRecord, final CommandContext context) {
-    return isInstance(left == null || isThisOperand() ? currentRecord : left.execute(currentRecord, context), context);
+    if (currentRecord == null)
+      return false;
+    return isInstance(left == null || isCurrentRecordOperand() ? currentRecord : left.execute(currentRecord, context));
   }
 
   @Override
   public Boolean evaluate(final Result currentRecord, final CommandContext context) {
-    return isInstance(left == null || isThisOperand() ? currentRecord : left.execute(currentRecord, context), context);
-  }
-
-  private boolean isThisOperand() {
-    if (thisOperand == 0)
-      thisOperand = (byte) ("$this".equalsIgnoreCase(left.toString().trim()) ? 1 : 2);
-    return thisOperand == 1;
-  }
-
-  private boolean isInstance(final Object value, final CommandContext context) {
-    final String typeName = right != null ? right.getStringValue() : decode(rightString);
-    if (typeName == null)
+    if (currentRecord == null)
       return false;
-    final DocumentType type = typeOf(value, context);
-    return type != null && type.isSubTypeOf(typeName);
+    return isInstance(left == null || isCurrentRecordOperand() ? currentRecord : left.execute(currentRecord, context));
   }
 
-  private static DocumentType typeOf(final Object value, final CommandContext context) {
+  private boolean isCurrentRecordOperand() {
+    if (currentRecordOperand == 0) {
+      final String operand = left.toString().trim();
+      final boolean isCurrentRecord = "@this".equalsIgnoreCase(operand) || "$this".equalsIgnoreCase(operand) || "@type".equalsIgnoreCase(operand);
+      currentRecordOperand = (byte) (isCurrentRecord ? 1 : 2);
+    }
+    return currentRecordOperand == 1;
+  }
+
+  private boolean isInstance(final Object value) {
+    final DocumentType type = typeOf(value);
+    if (type == null)
+      return false;
+    final String typeName = right != null ? right.getStringValue() : decode(rightString);
+    return typeName != null && type.isSubTypeOf(typeName);
+  }
+
+  private static DocumentType typeOf(final Object value) {
     if (value instanceof Result result)
-      return result.isElement() ? typeOf(result.getElement().get(), context) : null;
+      return result.isElement() ? typeOf(result.getElement().get()) : null;
     if (value instanceof Identifiable identifiable) {
       try {
         return identifiable.getRecord() instanceof Document doc ? doc.getType() : null;
@@ -83,9 +97,6 @@ public class InstanceofCondition extends BooleanExpression {
         return null;
       }
     }
-    if (value instanceof String name && context != null && context.getDatabase() != null
-        && context.getDatabase().getSchema().existsType(name))
-      return context.getDatabase().getSchema().getType(name);
     return null;
   }
 
