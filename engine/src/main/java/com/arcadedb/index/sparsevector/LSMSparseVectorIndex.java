@@ -1143,8 +1143,12 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     final WorkGuard countGuard = guard.withoutInterrupt();
     final List<LSMSparseVectorIndex> typeIndexes = bucketIndexesOfType();
     final List<Callable<long[]>> counts = new ArrayList<>(typeIndexes.size());
-    for (final LSMSparseVectorIndex bucketIndex : typeIndexes)
-      counts.add(() -> bucketIndex.countPostings(queryIndices, queryValues, countGuard));
+    for (final LSMSparseVectorIndex bucketIndex : typeIndexes) {
+      // Resolved here, on the caller's thread, for the reason the searches resolve theirs here: a pool worker sees no transaction.
+      // N counts the transaction's rows, so df has to count them too (issue #14709)
+      final SparseTransactionOverlay overlay = bucketIndex.transactionOverlay();
+      counts.add(() -> bucketIndex.countPostings(queryIndices, queryValues, overlay, countGuard));
+    }
     final DatabaseInternal database = underlyingIndex.getMutableIndex().getDatabase();
     final boolean serial = SparseVectorScoringPool.callerHoldsUncommittedChanges(database.getDatabasePath());
 
@@ -1176,9 +1180,11 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   /**
    * The live postings of THIS bucket index under each query dim, aligned with {@code queryIndices}: the part of a document
    * frequency one bucket index holds. A dim with a zero weight is not scored and is not counted (0), and a dim repeated in
-   * the query is counted once. O(df) per distinct dim.
+   * the query is counted once. O(df) per distinct dim. With an {@code overlay}, the count is the transaction's view: the rows
+   * it touched are counted by the vector it leaves them with rather than by their committed postings.
    */
-  private long[] countPostings(final int[] queryIndices, final float[] queryValues, final WorkGuard guard) {
+  private long[] countPostings(final int[] queryIndices, final float[] queryValues, final SparseTransactionOverlay overlay,
+      final WorkGuard guard) {
     final long[] counts = new long[queryIndices.length];
     final HashMap<Integer, Long> dfCache = new HashMap<>();
     for (int i = 0; i < queryIndices.length; i++) {
@@ -1191,6 +1197,8 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       if (df == null) {
         guard.check();
         df = countPostings(qDim, guard);
+        if (overlay != null)
+          df += overlay.countWithDim(qDim) - countLivePostings(qDim, overlay.touchedRIDsInPostingOrder(), guard);
         dfCache.put(qDim, df);
       }
       counts[i] = df;
@@ -1202,6 +1210,15 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   private long countPostings(final int dim, final WorkGuard guard) {
     try {
       return engine.countDim(dim, guard);
+    } catch (final IOException e) {
+      throw new IndexException("Failed to count postings for dim " + dim, e);
+    }
+  }
+
+  /** How many of {@code sortedRids} hold a committed live posting under one dimension. */
+  private long countLivePostings(final int dim, final RID[] sortedRids, final WorkGuard guard) {
+    try {
+      return engine.countLive(dim, sortedRids, guard);
     } catch (final IOException e) {
       throw new IndexException("Failed to count postings for dim " + dim, e);
     }
