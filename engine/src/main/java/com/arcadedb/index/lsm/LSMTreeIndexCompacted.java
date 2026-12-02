@@ -434,21 +434,26 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
   public List<LSMTreeIndexUnderlyingCompactedSeriesCursor> newIterators(final boolean ascendingOrder, final Object[] fromKeys,
       final Object[] toKeys)
       throws IOException {
-    return newIterators(ascendingOrder, fromKeys, toKeys, false);
+    return seriesIterators(ascendingOrder, fromKeys, false);
   }
 
   /**
-   * The cursors of every series of the file, ascending, for a full compaction: one that meets a page of a series that reads as
-   * blank fails instead of skipping it as an empty page, because the compaction rewrites what the cursors return and drops the
-   * series, so the entries of that page would be lost for good (issue #14428).
+   * The cursors of every series of the file, ascending, for a full compaction: a page of the file that reads as blank fails the
+   * walk instead of being skipped as an empty page, because the compaction rewrites what the cursors return and drops the series,
+   * so the entries of that page would be lost for good (issue #14428). The pages that decide which pages are walked are checked
+   * too: the header (a blank one reads as "no series", and the compaction would drop them all) and the last page of each series
+   * (a blank one reads as "no page of a series" and is skipped, with the series it closes). The root page of a series is not read
+   * by this walk, and the compaction writes a new one, so a blank root fails nothing here.
    */
   List<LSMTreeIndexUnderlyingCompactedSeriesCursor> newIteratorsForCompaction() throws IOException {
-    return newIterators(true, null, null, true);
+    return seriesIterators(true, null, true);
   }
 
-  private List<LSMTreeIndexUnderlyingCompactedSeriesCursor> newIterators(final boolean ascendingOrder, final Object[] fromKeys,
-      final Object[] toKeys, final boolean requireWrittenPages) throws IOException {
+  private List<LSMTreeIndexUnderlyingCompactedSeriesCursor> seriesIterators(final boolean ascendingOrder, final Object[] fromKeys,
+      final boolean requireWrittenPages) throws IOException {
     final BasePage mainPage = getHeaderPage();
+    if (requireWrittenPages)
+      LSMTreeIndexCompactor.requireWrittenPage(this, mainPage);
     final int mainPageCount = getCompactedPageNumberOfSeries(mainPage);
 
     final int totalPages = getTotalPages();
@@ -480,6 +485,8 @@ public class LSMTreeIndexCompacted extends LSMTreeIndexAbstract {
 
     for (int rootPageNumber = effectivePageCount - 1; rootPageNumber > 0; ) {
       final BasePage lastPage = database.getTransaction().getPage(new PageId(database, file.getFileId(), rootPageNumber), pageSize);
+      if (requireWrittenPages)
+        LSMTreeIndexCompactor.requireWrittenPage(this, lastPage);
 
       final int rootPageCount = getCompactedPageNumberOfSeries(lastPage);
 

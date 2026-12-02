@@ -231,6 +231,39 @@ class Issue14428BlankPageCompactionTest extends TestHelper {
     assertThat(tempFilesOnDisk()).as("the aborted new compacted file must not stay on disk").isNullOrEmpty();
   }
 
+  @Test
+  void aBlankLastPageOfACompactedSeriesFailsTheFullCompaction() throws Exception {
+    createTypeAndIndex();
+    insert(0, KEYS);
+    compact(index());
+
+    final LSMTreeIndexCompacted before = index().getMutableIndex().getSubIndex();
+    final int compactedFileId = before.getFileId();
+    final int lastPage = before.getTotalPages() - 1;
+    assertThat(lastPage).as("a data page of the series").isGreaterThan(2);
+
+    blankPageOnDisk(compactedFileId, lastPage);
+
+    insert(KEYS, KEYS + 1_000);
+
+    final LSMTreeIndex index = index();
+    final LSMTreeIndexMutable mutable = index.getMutableIndex();
+    final LSMTreeIndexCompacted compacted = mutable.getSubIndex();
+    final int pagesBefore = compacted.getTotalPages();
+    final int fileId = mutable.getFileId();
+    final long filesBefore = registeredFiles();
+
+    // a blank last page of a series reads as "no page of a series": it is skipped, with the series it closes, and the compaction
+    // completes without that series
+    compactExpectingBlankPage(index, lastPage);
+
+    assertOldFilesAreKept(index, mutable, fileId, filesBefore);
+    assertThat(mutable.getSubIndex()).isSameAs(compacted);
+    assertThat(compacted.getFileId()).isEqualTo(compactedFileId);
+    assertThat(compacted.getTotalPages()).isEqualTo(pagesBefore);
+    assertThat(tempFilesOnDisk()).as("no new compacted file may be left on disk").isNullOrEmpty();
+  }
+
   // ---------------------------------------------------------------------------------------------
 
   /**
