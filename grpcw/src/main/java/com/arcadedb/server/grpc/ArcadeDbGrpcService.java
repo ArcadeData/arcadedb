@@ -5339,12 +5339,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             }
             entry.close();
             // The call ends here too, or a client without a deadline waited forever (issue #14529). A session still open is
-            // answered with what became of what it wrote, which the client has to know; a COMMIT or a failure already ended the
-            // call and SynchronizedStreamObserver drops a second terminal
+            // answered with what the half-close did, which the client has to know (it commits nothing; a client transaction is
+            // left to its owner, and nothing is said of its outcome, which the owner may have changed since); a COMMIT or a
+            // failure already ended the call and SynchronizedStreamObserver drops a second terminal
             if (ctx != null)
               out.onError(Status.FAILED_PRECONDITION.withDescription(extTxCtxRef.get() != null ?
-                  "insertBidirectional: the stream was half-closed without COMMIT, the rows it wrote stay in the client transaction, "
-                      + "which its owner commits or rolls back" :
+                  "insertBidirectional: the stream was half-closed without COMMIT, the half-close neither commits nor rolls back "
+                      + "the client transaction it wrote into, its owner ends it" :
                   "insertBidirectional: the stream was half-closed without COMMIT, so what it had not committed yet was rolled back")
                   .asRuntimeException());
             else

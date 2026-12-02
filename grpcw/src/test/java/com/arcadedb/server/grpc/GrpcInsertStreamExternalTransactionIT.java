@@ -357,7 +357,8 @@ class GrpcInsertStreamExternalTransactionIT extends BaseGraphServerTest {
   // Regression: #14529
   /**
    * A stream that wrote into a client transaction ({@code Start.transaction}) rolls nothing back on a half-close without
-   * COMMIT: the transaction is the client's, and the rows stay in it. The status says so, it does not claim a rollback.
+   * COMMIT: the transaction is the client's, and its owner ends it. The status says that, it neither claims a rollback nor
+   * what became of the rows, which the owner may have changed since.
    */
   @Test
   void bidirectionalHalfCloseWithoutCommitUnderExternalTransactionLeavesTheRowsToTheTransaction() throws Exception {
@@ -394,7 +395,8 @@ class GrpcInsertStreamExternalTransactionIT extends BaseGraphServerTest {
       assertThat(resp.terminalLatch.await(30, TimeUnit.SECONDS)).as("a terminal status on half-close").isTrue();
       final Status status = Status.fromThrowable(resp.error.get());
       assertThat(status.getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
-      assertThat(status.getDescription()).contains("without COMMIT").contains("client transaction").doesNotContain("rolled back");
+      assertThat(status.getDescription()).contains("without COMMIT").contains("neither commits nor rolls back the client transaction")
+          .doesNotContain("had not committed yet");
       assertThat(resp.committed.get()).isFalse();
 
       // The transaction is still the client's: committing it publishes what the stream wrote into it

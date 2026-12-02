@@ -247,8 +247,8 @@ service ArcadeDbService {
   rpc InsertStream        (stream InsertChunk)      returns (InsertSummary);
   // InsertBidirectional: Start, then the Chunks (numbered 1, 2, 3, ...), then Commit. A chunk_seq below 1 ends the call with
   // INVALID_ARGUMENT. A half-close without Commit ends the call with FAILED_PRECONDITION when a session was open (what it had
-  // not committed yet is rolled back; the rows written into a client transaction stay in it, for its owner to commit or roll
-  // back) and with OK when none was
+  // not committed yet is rolled back; a client transaction the stream wrote into is neither committed nor rolled back by the
+  // half-close, its owner ends it) and with OK when none was
   rpc InsertBidirectional (stream InsertRequest)    returns (stream InsertResponse);
 
   // Transaction operations
