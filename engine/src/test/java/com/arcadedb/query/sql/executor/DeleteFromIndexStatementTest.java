@@ -113,11 +113,27 @@ class DeleteFromIndexStatementTest extends TestHelper {
   }
 
   @Test
-  void aRangeRemovesTheEntriesInIt() {
+  void aGreaterThanRemovesTheEntriesAboveTheKey() {
     assertKeyCondition("T_gt", "key > 3", k -> k > 3);
+  }
+
+  @Test
+  void aGreaterOrEqualRemovesTheEntriesFromTheKey() {
     assertKeyCondition("T_ge", "key >= 3", k -> k >= 3);
+  }
+
+  @Test
+  void aLessThanRemovesTheEntriesBelowTheKey() {
     assertKeyCondition("T_lt", "key < 3", k -> k < 3);
+  }
+
+  @Test
+  void aLessOrEqualRemovesTheEntriesUpToTheKey() {
     assertKeyCondition("T_le", "key <= 3", k -> k <= 3);
+  }
+
+  @Test
+  void aBetweenRemovesTheEntriesInBothBounds() {
     assertKeyCondition("T_between", "key BETWEEN 2 AND 5", k -> k >= 2 && k <= 5);
   }
 

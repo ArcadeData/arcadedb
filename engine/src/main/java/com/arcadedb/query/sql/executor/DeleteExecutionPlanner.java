@@ -148,7 +148,7 @@ public class DeleteExecutionPlanner {
   }
 
   private boolean handleIndexAsTarget(final DeleteExecutionPlan result, final IndexIdentifier indexIdentifier,
-      WhereClause whereClause,
+      final WhereClause whereClause,
       final CommandContext context) {
     if (indexIdentifier == null) {
       return false;
@@ -158,7 +158,7 @@ public class DeleteExecutionPlanner {
     if (index == null) {
       throw new SchemaException("Index not found: " + indexName);
     }
-    List<AndBlock> flattenedWhereClause = whereClause == null ? null : whereClause.flatten();
+    final List<AndBlock> flattenedWhereClause = whereClause == null ? null : whereClause.flatten();
 
     switch (indexIdentifier.getType()) {
     case INDEX:
