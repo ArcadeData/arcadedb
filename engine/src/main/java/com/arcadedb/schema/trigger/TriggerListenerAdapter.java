@@ -109,7 +109,7 @@ public class TriggerListenerAdapter implements
     if (trigger.getTiming() == Trigger.TriggerTiming.BEFORE &&
         trigger.getEvent() == Trigger.TriggerEvent.UPDATE &&
         matchesType(record)) {
-      // NOTHING IS WRITTEN YET: THE RECORD STILL HOLDS THE CONTENT IT WAS READ AS
+      // Nothing is written yet: the record still holds the content it was read as
       return executor.execute(database, record, contentBeforeUpdateOf(record, false));
     }
     return true;
@@ -177,17 +177,20 @@ public class TriggerListenerAdapter implements
     if (!(record instanceof BaseRecord base) || !(record instanceof Document document) || !(database instanceof DatabaseInternal internal))
       return null;
 
+    // The record's buffer, not its stored image (getStoredBuffer()): oldRecord is read the way record is. The two differ only for
+    // content an after-read listener rewrote, where the buffer is what the record answers and the stored image is what the bucket holds
     Binary content = base.getBuffer();
     if (afterWrite) {
       final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
       final DatabaseContext.ContentBeforeUpdate announced = context != null ? context.getContentBeforeUpdate() : null;
+      // The announced content answers even when it is none: the buffer now is the one the write has just given the record
       if (announced != null && announced.record() == record)
         content = announced.content();
     }
     if (content == null)
       return null;
 
-    // A VIEW WITH ITS OWN POSITION: READING THE OLD RECORD NEVER MOVES THE POSITION THE RECORD ITSELF READS ITS BUFFER FROM
+    // A view with its own position: reading the old record never moves the position the record itself reads its buffer from
     return internal.getRecordFactory()
         .newImmutableRecord(database, document.getType(), record.getIdentity(), content.slice(), null);
   }

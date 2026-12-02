@@ -22,7 +22,9 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.database.RecordInternal;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.BeforeEach;
@@ -249,6 +251,41 @@ class UpdateTriggerOldRecordTest extends TestHelper {
     }
 
     assertThat(SEEN).containsExactly("q1<-q0", "b<-a");
+  }
+
+  /** A record that holds no content (built over an identity, to overwrite what is stored) has no record before the update. */
+  @Test
+  void aRecordOverwrittenByItsIdentityHasNoRecordBeforeTheUpdateInATransaction() {
+    database.command("sql", "CREATE TRIGGER tb BEFORE UPDATE ON TYPE P EXECUTE JAVA '" + RecordingTrigger.class.getName() + "'");
+    database.command("sql", "CREATE TRIGGER ta AFTER UPDATE ON TYPE P EXECUTE JAVA '" + RecordingTrigger.class.getName() + "'");
+    final RID rid = readP().getIdentity();
+
+    database.transaction(() -> overwrite(rid, "z"));
+
+    assertThat(SEEN).containsExactly("z<-null", "z<-null");
+  }
+
+  /** The write that is made at once has just given such a record its new content: it is not the old one either. */
+  @Test
+  void aRecordOverwrittenByItsIdentityHasNoRecordBeforeTheUpdateWithoutATransaction() {
+    database.command("sql", "CREATE TRIGGER tb BEFORE UPDATE ON TYPE P EXECUTE JAVA '" + RecordingTrigger.class.getName() + "'");
+    database.command("sql", "CREATE TRIGGER ta AFTER UPDATE ON TYPE P EXECUTE JAVA '" + RecordingTrigger.class.getName() + "'");
+    final RID rid = readP().getIdentity();
+
+    database.setAutoTransaction(true);
+    try {
+      overwrite(rid, "z");
+    } finally {
+      database.setAutoTransaction(false);
+    }
+
+    assertThat(SEEN).containsExactly("z<-null", "z<-null");
+  }
+
+  private void overwrite(final RID rid, final String name) {
+    final MutableDocument overwritten = database.newDocument("P");
+    ((RecordInternal) overwritten).setIdentity(rid);
+    overwritten.set("name", name).save();
   }
 
   private MutableDocument readP() {
