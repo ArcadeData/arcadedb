@@ -78,10 +78,24 @@ class Issue14966ScriptStringVariableTargetTest extends TestHelper {
   }
 
   @Test
+  void lightweightEdgeTypeNameReadsTheEdges() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX TYPE V");
+      database.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT");
+      database.command("sql", "CREATE VERTEX V SET k = 1");
+      database.command("sql", "CREATE VERTEX V SET k = 2");
+      database.command("sql", "CREATE EDGE L FROM (SELECT FROM V WHERE k = 1) TO (SELECT FROM V WHERE k = 2)");
+    });
+    assertThat(script("LET x = 'L'; SELECT count(*) AS c FROM $x")).containsExactly(1L);
+  }
+
+  @Test
   void unknownTypeNameFailsAsInsideABlock() {
     assertThatThrownBy(() -> script("LET x = 'Nope'; IF (1 = 1) { LET q = SELECT FROM $x; RETURN $q; }"))
         .isInstanceOf(SchemaException.class);
     assertThatThrownBy(() -> script("LET x = 'Nope'; SELECT FROM $x")).isInstanceOf(SchemaException.class);
+    // a name read as a variable again must not resolve itself forever
+    assertThatThrownBy(() -> script("LET x = '$x'; SELECT FROM $x")).isInstanceOf(SchemaException.class);
   }
 
   private List<Object> script(final String text) {
