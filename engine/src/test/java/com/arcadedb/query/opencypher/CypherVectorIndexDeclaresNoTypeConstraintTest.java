@@ -200,6 +200,30 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
   }
 
   @Test
+  void aDeclarationWithACompressionSettingIsListedAndKeptWhenTheIndexIsDropped() {
+    cypher("CREATE VECTOR INDEX vz FOR (n:VCZ) ON n.embedding" + OPTIONS);
+    assertThat(constraintNames()).isEmpty();
+
+    // something besides its type was set on it: no type constraint shows that, so the declaration is listed, and it is not the index's to take away
+    database.getSchema().getType("VCZ").getProperty("embedding").setCompression("fast");
+    assertThat(constraintNames()).containsExactly("constraint_VCZ_embedding_type");
+
+    cypher("DROP INDEX vz");
+    assertThat(database.getSchema().getType("VCZ").existsProperty("embedding")).isTrue();
+    assertThat(database.getSchema().getType("VCZ").getProperty("embedding").getCompression()).isEqualTo("fast");
+  }
+
+  @Test
+  void aDeclarationStoredExternallyIsKeptWhenTheIndexIsDropped() {
+    cypher("CREATE VECTOR INDEX vy FOR (n:VCY) ON n.embedding" + OPTIONS);
+    database.getSchema().getType("VCY").getProperty("embedding").setExternal(true);
+
+    cypher("DROP INDEX vy");
+    assertThat(database.getSchema().getType("VCY").existsProperty("embedding")).isTrue();
+    assertThat(database.getSchema().getType("VCY").getProperty("embedding").isExternal()).isTrue();
+  }
+
+  @Test
   void aPropertyTypeConstraintOnAnIndexFreePropertyIsListedAsBefore() {
     database.command("sql", "CREATE VERTEX TYPE VCS").close();
     database.command("sql", "CREATE PROPERTY VCS.name STRING").close();

@@ -596,8 +596,9 @@ final class CypherConstraintRegistry {
 
   /** The existence flags are listed by SHOW CONSTRAINTS as the existence constraint they are, apart from the declaration. */
   private static boolean carriesNoAttributeBeyondExistence(final Property property) {
-    return !property.isReadonly() && !property.isHidden() && property.getDefaultValueDefinition() == null && property.getMin() == null
-        && property.getMax() == null && property.getRegexp() == null;
+    return !property.isReadonly() && !property.isHidden() && !property.isExternal() && "none".equals(property.getCompression())
+        && property.getDefaultValueDefinition() == null && property.getMin() == null && property.getMax() == null
+        && property.getRegexp() == null;
   }
 
   /**
