@@ -175,6 +175,8 @@ public class BoltNetworkExecutor extends Thread {
    */
   private final PreAuthConnectionGate.Ticket preAuthTicket;
   private       BoltChunkedInput    input;
+  // The WebSocket framing under input, when the client upgraded: its frame limit follows the one of input
+  private       BoltWebSocketInputStream webSocketInput;
   private       BoltChunkedOutput   output;
   private final boolean             debug;
   private final BoltNetworkListener listener; // For notifying when connection closes
@@ -483,6 +485,7 @@ public class BoltNetworkExecutor extends Thread {
           : connectionSocket.getInputStream();
       this.input = new BoltChunkedInput(inputStream, server.getConfiguration());
       this.output = new BoltChunkedOutput(connectionSocket.getOutputStream());
+      applyReadLimits(true);
       return true;
 
     } catch (final Exception e) {
@@ -512,11 +515,11 @@ public class BoltNetworkExecutor extends Thread {
         completeWebSocketUpgrade(headers);
 
         // Reinitialize I/O with WebSocket framing and read Bolt magic from WebSocket stream
-        input = new BoltChunkedInput(
-            new BoltWebSocketInputStream(socket.getInputStream(),
-                server.getConfiguration().getValueAsInteger(GlobalConfiguration.BOLT_WEBSOCKET_MAX_FRAME_SIZE)),
-            server.getConfiguration());
+        webSocketInput = new BoltWebSocketInputStream(socket.getInputStream(),
+            server.getConfiguration().getValueAsInteger(GlobalConfiguration.BOLT_WEBSOCKET_MAX_FRAME_SIZE));
+        input = new BoltChunkedInput(webSocketInput, server.getConfiguration());
         output = new BoltChunkedOutput(new BoltWebSocketOutputStream(socket.getOutputStream()));
+        applyReadLimits(true);
         try {
           magic = input.readRaw(4);
         } catch (final EOFException e) {
@@ -2506,6 +2509,7 @@ public class BoltNetworkExecutor extends Thread {
    */
   private void markAuthenticated() {
     releasePreAuthTicket();
+    applyReadLimits(false);
     try {
       socket.setSoTimeout(0);
     } catch (final SocketException e) {
@@ -2514,6 +2518,18 @@ public class BoltNetworkExecutor extends Thread {
       // connection dies on its next read/write either way.
       LogManager.instance().log(this, Level.FINE, "BOLT unable to lift the idle read timeout after authentication", e);
     }
+  }
+
+  /**
+   * Bounds what the next messages are read against: the configured limits once the connection has authenticated, and the smaller
+   * one of {@link BoltChunkedInput#PRE_AUTH_MAX_MESSAGE_SIZE} and them until it has - which is also what a LOGOFF takes it back to.
+   * Both layers follow the same rule, the WebSocket frames under the chunked messages included.
+   */
+  private void applyReadLimits(final boolean preAuthentication) {
+    if (input != null)
+      input.setPreAuthentication(preAuthentication);
+    if (webSocketInput != null)
+      webSocketInput.setPreAuthentication(preAuthentication);
   }
 
   /**
@@ -2541,6 +2557,7 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   private void markUnauthenticated() {
+    applyReadLimits(true);
     final int handshakeTimeout = server.getConfiguration().getValueAsInteger(GlobalConfiguration.NETWORK_SOCKET_TIMEOUT);
     try {
       socket.setSoTimeout(Math.max(handshakeTimeout, 0));
