@@ -73,6 +73,27 @@ class Issue14476ForeachAfterForeachRowOrderTest extends TestHelper {
   }
 
   @Test
+  void anUnwindAndAWithBetweenTheTwoForeachClausesKeepTheRowOrder() {
+    // the WITH asks the UNWIND before it whether it has another row once it holds the current one, which pulled the next row
+    // through the first FOREACH before the second FOREACH had seen the current row
+    assertThat(valueAfter("MATCH (n:T) UNWIND [1, 2] AS i " + FIRST_ON_ROW_2 + " UNWIND [1] AS j WITH n, i, j " + SECOND_ON_ROW_1))
+        .isEqualTo("first");
+  }
+
+  @Test
+  void twoWithClausesBetweenTheTwoForeachClausesKeepTheRowOrder() {
+    assertThat(valueAfter("MATCH (n:T) UNWIND [1, 2] AS i " + FIRST_ON_ROW_2 + " WITH n, i WITH n, i " + SECOND_ON_ROW_1))
+        .isEqualTo("first");
+  }
+
+  @Test
+  void aSetThenAnUnwindAndAWithThenAForeachKeepTheRowOrder() {
+    // the shape of #13120: the SET reads nothing, so the rows run in order whatever stands between it and the FOREACH
+    assertThat(valueAfter("MATCH (n:T) UNWIND [1, 2] AS i SET n.v = CASE WHEN i = 2 THEN 'first' ELSE 'x' END "
+        + "UNWIND [1] AS j WITH n, i, j " + SECOND_ON_ROW_1)).isEqualTo("first");
+  }
+
+  @Test
   void aSetBeforeTheTwoForeachClausesKeepsTheRowOrder() {
     assertThat(valueAfter("MATCH (n:T) UNWIND [1, 2] AS i SET n.z = i " + FIRST_ON_ROW_2 + " " + SECOND_ON_ROW_1)).isEqualTo("first");
   }

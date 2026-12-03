@@ -209,5 +209,6 @@ and is not migrated; a constraint written with `IS :: INT32` declares that width
   the last one: `MATCH (b:B {id: 1, id: 2})` matches nothing, where it answered the node with `id = 2`. `CREATE` and `MERGE` keep
   the last value of a repeated key, as before.
 - **#14476** openCypher: a `FOREACH` whose body only runs `SET` and `REMOVE`, followed by a clause that writes and with no clause
-  after it reading what it writes, runs the rows in order, as a `SET` does since #13120. A second `FOREACH` of an earlier row no
-  longer runs before the first `FOREACH` of a later row.
+  after it reading what it writes, runs the rows in order, as a `SET` does since #13120. The first `FOREACH` of a later row no
+  longer runs before the second `FOREACH` of an earlier row, and the same holds with a `WITH` or an `UNWIND` between the two
+  clauses, or between a `SET` and the `FOREACH` after it.
