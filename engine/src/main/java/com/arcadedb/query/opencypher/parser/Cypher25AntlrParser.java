@@ -285,6 +285,68 @@ public class Cypher25AntlrParser {
   }
 
   /**
+   * The database a {@code SHOW DATABASE[S]} command selects.
+   *
+   * @param name      the name as written, without its backticks, or the name of the parameter it is read from
+   * @param parameter whether {@code name} is the name of a parameter ({@code $name}) rather than of a database
+   */
+  public record ShowDatabaseTarget(String name, boolean parameter) {
+  }
+
+  /**
+   * Checks that {@code head} is exactly {@code SHOW DATABASE[S]} followed by at most one database name or parameter, which is what the
+   * grammar allows in front of the {@code YIELD}/{@code WHERE} tail of that command, and nothing else.
+   *
+   * @param head the command without its tail
+   *
+   * @return the database the command selects, or null when it selects none and lists them all
+   *
+   * @throws CommandParsingException if the text is not that command
+   */
+  public ShowDatabaseTarget parseShowDatabaseHead(final String head) {
+    final int maxExpressionDepth = ExpressionRewriter.maxExpressionDepth(database);
+    final int maxClauses = maxClauses(database);
+
+    try {
+      final CypherErrorListener errorListener = new CypherErrorListener();
+      final Cypher25Lexer lexer = new Cypher25Lexer(CharStreams.fromString(head));
+      lexer.removeErrorListeners();
+      lexer.addErrorListener(errorListener);
+
+      final CommonTokenStream tokens = new CommonTokenStream(lexer);
+      final Cypher25Parser parser = new Cypher25Parser(tokens);
+      final Cypher25Parser.ShowCommandContext command = parseInTwoStages(parser, tokens, errorListener, maxExpressionDepth, maxClauses,
+          Cypher25Parser::showCommand);
+
+      final Token next = tokens.LT(1);
+      if (next.getType() != Token.EOF)
+        throw new CommandParsingException(String.format(Locale.ROOT,
+            "Unexpected input '%s' at line %d, column %d: SHOW DATABASES takes one database name, then YIELD or WHERE", next.getText(),
+            next.getLine(), next.getCharPositionInLine()));
+
+      final Cypher25Parser.ShowDatabaseContext show = command.showDatabase();
+      if (show == null)
+        throw new CommandParsingException("Not a SHOW DATABASES command: " + head);
+
+      final Cypher25Parser.SymbolicAliasNameOrParameterContext selected = show.symbolicAliasNameOrParameter();
+      if (selected == null)
+        return null;
+      if (selected.parameter() != null)
+        return new ShowDatabaseTarget(ParserUtils.stripBackticks(selected.parameter().parameterName().getText()), true);
+
+      final StringBuilder name = new StringBuilder();
+      for (final Cypher25Parser.SymbolicNameStringContext segment : selected.symbolicAliasName().symbolicNameString()) {
+        if (!name.isEmpty())
+          name.append('.');
+        name.append(ParserUtils.stripBackticks(segment.getText()));
+      }
+      return new ShowDatabaseTarget(name.toString(), false);
+    } catch (final StackOverflowError e) {
+      throw new CommandParsingException("Query is too deeply nested to be parsed (stack exhausted); simplify the query", e);
+    }
+  }
+
+  /**
    * Runs {@code rule} the way ANTLR recommends for a grammar whose prediction can need the whole input: first in SLL mode with a
    * bail-out error strategy and no error listener, which is linear in the input, then, only when that fails, in full LL mode with the
    * listener that words the error. The generated parser's own default (full LL) takes time that grows with the square of the depth on

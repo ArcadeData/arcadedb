@@ -218,6 +218,131 @@ class CypherIndexSeekAclTest {
     assertThat(drain("MATCH (q)-[e:K]->(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 3)).isEqualTo(1);
   }
 
+  /*
+   * A node or a relationship the WHERE clause pins by elementId() / id() is fetched by RID (issue #12134), where the plan walked the
+   * label, every vertex, or the edge lists. The walk opens the buckets of the type and is refused whatever the id is; a lookup by RID
+   * loads only the records the ids name, and binds the endpoints of an edge from the RIDs it carries. Left to themselves the seeks
+   * would refuse only for an id of the denied type, answer for the id of another type or of a readable supertype, and return the
+   * rows of the relationships that end in a type the user may not read. The plan is cached for the database, so it is built here by
+   * a user who may read everything and run by one who may not.
+   */
+
+  // Regression: #12134
+  @Test
+  void aTypeTheUserMayNotReadRefusesTheLookupByIdWhateverTheIdIs() {
+    final String secret = ridOf("Secret", 3);
+    final String open = ridOf("Open", 1);
+    final String absent = "#" + database.getSchema().getType("Secret").getBuckets(false).getFirst().getFileId() + ":999";
+    final String[] statements = { "MATCH (p:Secret) WHERE elementId(p) = $v RETURN id(p) AS r",
+        "MATCH (p:Secret) WHERE elementId(p) IN [$v] RETURN id(p) AS r", "WITH 1 AS one MATCH (p:Secret) WHERE elementId(p) = $v RETURN id(p) AS r",
+        "MATCH (q)-[:K]->(p:Secret) WHERE elementId(p) = $v RETURN id(q) AS r" };
+
+    assertDeniedWhateverTheId(statements, new String[] { secret, absent, open, "#9999:0" }, "Secret");
+  }
+
+  // Regression: #12134
+  @Test
+  void aRelationshipLookedUpByIdIsRefusedWhenAnEndpointTypeOrItsTypeIsNotReadable() {
+    final String toSecret = ridOfEdge(3);
+    final String fromSecret = ridOfEdge(13);
+    final String absent = "#" + database.getSchema().getType("K").getBuckets(false).getFirst().getFileId() + ":999";
+    final String[] values = { toSecret, fromSecret, absent };
+
+    assertDeniedWhateverTheId(new String[] { "MATCH (q)-[e:K]->(p:Secret) WHERE elementId(e) = $v RETURN id(q) AS r",
+        "MATCH (p:Secret)-[e:K]->(q) WHERE elementId(e) = $v RETURN id(q) AS r",
+        "MATCH (q:Open)-[e:K]->(p:Secret) WHERE elementId(e) IN [$v] RETURN id(q) AS r" }, values, "Secret");
+    assertDeniedWhateverTheId(new String[] { "MATCH (q)-[e:K]->(p) WHERE elementId(e) = $v RETURN id(q) AS r",
+        "MATCH (q:Open)-[e:K]->(p:Secret) WHERE elementId(e) IN [$v] RETURN id(q) AS r" }, values, "K");
+  }
+
+  // Regression: #12134
+  @Test
+  void anUnlabelledEndpointOfATypeTheUserMayNotReadIsNeverBound() {
+    // no label names the type of an endpoint, so no type is asked up front: the endpoint is asked when it is bound, as loading it
+    // would ask it, for the seek by id and for the seek of an index alike
+    final String toSecret = ridOfEdge(3);
+    final String fromSecret = ridOfEdge(13);
+    deny("Secret");
+
+    for (final String statement : new String[] { "MATCH (q)-[e]->(p) WHERE elementId(e) = $v RETURN id(q) AS r",
+        "MATCH (q)-[e:K]->(p) WHERE elementId(e) IN [$v] RETURN id(q) AS r", "MATCH (p)<-[e:K]-(q) WHERE elementId(e) = $v RETURN id(q) AS r" })
+      for (final String id : new String[] { toSecret, fromSecret })
+        assertThat(catchThrowable(() -> drainWith(statement, id))).as(statement + " with $v = " + id).isInstanceOf(SecurityException.class);
+    for (final int key : new int[] { 3, 13 })
+      assertThat(refused("MATCH (q)-[e:K]->(p) WHERE e.w = $v RETURN id(q) AS r", key)).as("e.w = " + key).isTrue();
+
+    deny();
+    assertThat(drainWith("MATCH (q)-[e]->(p) WHERE elementId(e) = $v RETURN id(q) AS r", toSecret)).isEqualTo(1);
+  }
+
+  // Regression: #12134
+  @Test
+  void aSubTypeTheUserMayNotReadRefusesTheLookupByIdOfItsSuperType() {
+    // the walk of Base opens the buckets of Sub: an id only Base holds is refused too
+    assertDeniedWhateverTheId(new String[] { "MATCH (p:Base) WHERE elementId(p) = $v RETURN id(p) AS r",
+            "WITH 1 AS one MATCH (p:Base) WHERE elementId(p) IN [$v] RETURN id(p) AS r" },
+        new String[] { ridOf("Base", 3), ridOf("Sub", 8) }, "Sub");
+  }
+
+  // Regression: #12134
+  @Test
+  void aLookupByIdOfAReadableTypeIsAnsweredWhileAnotherIsDenied() {
+    final String open = ridOf("Open", 1);
+    final String secret = ridOf("Secret", 3);
+    deny("Secret");
+
+    assertThat(drainWith("MATCH (p:Open) WHERE elementId(p) = $v RETURN id(p) AS r", open)).isEqualTo(1);
+    // the id of a Secret names no Open: it is not loaded, as the walk of Open never meets it
+    assertThat(drainWith("MATCH (p:Open) WHERE elementId(p) = $v RETURN id(p) AS r", secret)).isZero();
+    assertThat(drainWith("WITH 1 AS one MATCH (p:Open) WHERE elementId(p) IN [$v] RETURN id(p) AS r", secret)).isZero();
+
+    deny();
+    assertThat(drainWith("MATCH (p:Secret) WHERE elementId(p) = $v RETURN id(p) AS r", secret)).isEqualTo(1);
+    assertThat(drainWith("MATCH (q:Open)-[e:K]->(p:Secret) WHERE elementId(e) IN [$v] RETURN id(q) AS r", ridOfEdge(3))).isEqualTo(1);
+  }
+
+  /** Every statement, planned by a user who may read everything, is refused to one who may not read the types, for every id. */
+  private void assertDeniedWhateverTheId(final String[] statements, final String[] ids, final String... deniedTypes) {
+    final List<String> notRefused = new ArrayList<>();
+    for (final String statement : statements) {
+      deny();
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + statement, Map.of("v", ids[0]))) {
+        assertThat(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).as(statement)
+            .containsAnyOf("NodeByIdSeek", "[id: ", "BY ID", "EdgeIdSeek");
+      }
+      drainWith(statement, ids[0]);
+
+      deny(deniedTypes);
+      for (final String id : ids)
+        if (!(catchThrowable(() -> drainWith(statement, id)) instanceof SecurityException))
+          notRefused.add(statement + " with $v = " + id);
+    }
+    assertThat(notRefused).as("a denied type refuses the lookup by id, it does not tell whether it holds the id").isEmpty();
+  }
+
+  private String ridOf(final String type, final int id) {
+    try (final ResultSet rs = database.query("sql", "SELECT @rid AS r FROM " + type + " WHERE id = ?", id)) {
+      return rs.next().getProperty("r").toString();
+    }
+  }
+
+  private String ridOfEdge(final int w) {
+    try (final ResultSet rs = database.query("sql", "SELECT @rid AS r FROM K WHERE w = ?", w)) {
+      return rs.next().getProperty("r").toString();
+    }
+  }
+
+  private long drainWith(final String cypher, final Object value) {
+    long rows = 0;
+    try (final ResultSet rs = database.query("opencypher", cypher, Map.of("v", value))) {
+      while (rs.hasNext()) {
+        rs.next();
+        rows++;
+      }
+    }
+    return rows;
+  }
+
   private boolean refused(final String statement, final int value) {
     return catchThrowable(() -> drain(statement, value)) instanceof SecurityException;
   }
