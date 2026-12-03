@@ -167,6 +167,8 @@ final class CypherStepBuilder {
       set.streamRowsOneAtATime();
     else if (write instanceof RemoveStep remove)
       remove.streamRowsOneAtATime();
+    else if (write instanceof ForeachStep foreach)
+      foreach.streamRowsOneAtATime();
     else if (write instanceof MergeStep merge) {
       // A MERGE writes a row when the step after it asks whether there is one, and a WITH or an UNWIND asks for the next row
       // before it hands the current one on: with one of them before the next write, the MERGE keeps draining
@@ -350,6 +352,9 @@ final class CypherStepBuilder {
         case DELETE: {
           final DeleteClause deleteClause = entry.getTypedClause();
           if (!deleteClause.isEmpty()) {
+            // A MERGE before it runs for every row before the DELETE removes what it looks up for the next one (issue #14502)
+            if (currentStep != null && eagerness.needsBarrierAfterMerge(deleteClause))
+              currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             // A MATCH here is never preceded by a WITH, an UNWIND, a LOAD CSV or a CALL (see
             // CypherExecutionPlanner.shouldUseOptimizer()), so neither the walk of an earlier segment (issue #12254) nor a row
             // source reaches this DELETE (issue #12521): what is left of the second is more than one relationship in the MATCH
@@ -360,6 +365,7 @@ final class CypherStepBuilder {
             deleteStep.setPrevious(currentStep);
             currentStep = deleteStep;
             eagerness.observeWriteClause();
+            eagerness.observeDeletion(deleteClause);
             eagerness.observeClause(entry, false, optimizerBoundVariables);
           }
           break;
@@ -384,8 +390,10 @@ final class CypherStepBuilder {
 
         case MERGE: {
           final MergeClause mergeClause = entry.getTypedClause();
+          // A MERGE before it that hands its rows out while it writes creates what this one looks up for the rows after them (issue #14569)
           if (eagerness.needsBarrier(mergeClause, optimizerBoundVariables) || eagerness.needsBarrierAfterMerge(mergeClause)
-              || eagerness.needsBarrierForPropertyWrites(mergeClause) || eagerness.needsBarrierForLabelWrites(mergeClause))
+              || eagerness.needsBarrierForPropertyWrites(mergeClause) || eagerness.needsBarrierForLabelWrites(mergeClause)
+              || eagerness.needsBarrierForCreatedReads(mergeClause, optimizerBoundVariables))
             currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final MergeStep mergeStep = new MergeStep(mergeClause, context, functionFactory, selectionThrough(clausesInOrder, mergeClause));
           if (streamsOneRowAtATime(mergeStep, clausesInOrder, entryIndex))
@@ -394,6 +402,7 @@ final class CypherStepBuilder {
           currentStep = mergeStep;
           eagerness.observeWriteClause();
           eagerness.observeMergeRead(mergeClause);
+          eagerness.observeMergeCreation(mergeClause, optimizerBoundVariables);
           eagerness.observeClause(entry, false, optimizerBoundVariables);
           EagerBarriers.collectPatternVariables(List.of(mergeClause.getPathPattern()), optimizerBoundVariables);
           break;
@@ -806,8 +815,9 @@ final class CypherStepBuilder {
       case MATCH:
         final MatchClause matchClause = entry.getTypedClause();
         currentSegmentMatchClauses.add(matchClause);
-        // A property an earlier clause writes must be fully written before this one reads it (issue #8733)
-        if (currentStep != null && eagerness.needsBarrier(matchClause))
+        // A property an earlier clause writes must be fully written before this one reads it (issue #8733), and a DELETE before it
+        // must have deleted every row before this one scans what is left (issue #14502)
+        if (currentStep != null && (eagerness.needsBarrier(matchClause) || eagerness.needsBarrierForDeletedReads(matchClause, boundVariables)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         eagerness.observeRead(matchClause);
         eagerness.observeClause(entry, currentStep == singleRowSource, boundVariables);
@@ -893,9 +903,10 @@ final class CypherStepBuilder {
 
       case MERGE:
         final MergeClause mergeClause = entry.getTypedClause();
+        // A MERGE before it that hands its rows out while it writes creates what this one looks up for the rows after them (issue #14569)
         if (currentStep != null && (eagerness.needsBarrier(mergeClause, boundVariables)
             || eagerness.needsBarrierAfterMerge(mergeClause) || eagerness.needsBarrierForPropertyWrites(mergeClause)
-            || eagerness.needsBarrierForLabelWrites(mergeClause)))
+            || eagerness.needsBarrierForLabelWrites(mergeClause) || eagerness.needsBarrierForCreatedReads(mergeClause, boundVariables)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         // A MERGE that starts the statement runs its lookup once: no later write can change what it finds (issue #10889)
         final boolean mergeRunsPerRow = currentStep != null && currentStep != singleRowSource;
@@ -908,8 +919,10 @@ final class CypherStepBuilder {
         }
         currentStep = mergeStep;
         eagerness.observeWrite(mergeClause);
-        if (mergeRunsPerRow)
+        if (mergeRunsPerRow) {
           eagerness.observeMergeRead(mergeClause);
+          eagerness.observeMergeCreation(mergeClause, boundVariables);
+        }
         eagerness.observeClause(entry, false, boundVariables);
         // What the MERGE binds is as much a bound name as what a MATCH binds: a MATCH after it that ends at one of them
         // starts from that entity instead of scanning the side it leaves open (issue #10515)
@@ -977,6 +990,9 @@ final class CypherStepBuilder {
       case DELETE:
         final DeleteClause deleteClause = entry.getTypedClause();
         if (!deleteClause.isEmpty() && currentStep != null) {
+          // A MERGE before it runs for every row before the DELETE removes what it looks up for the next one (issue #14502)
+          if (eagerness.needsBarrierAfterMerge(deleteClause))
+            currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final boolean eagerMaterialize = EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses)
               || EagerBarriers.deleteMayTargetTaintedVariable(deleteClause, disconnectedTaintedVariables)
               || EagerBarriers.detachDeleteNeedsEagerRead(deleteClause, currentSegmentMatchClauses, relationshipsWalkedBefore)
@@ -988,6 +1004,7 @@ final class CypherStepBuilder {
           deleteStep.setPrevious(currentStep);
           currentStep = deleteStep;
           eagerness.observeWriteClause();
+          eagerness.observeDeletion(deleteClause);
           eagerness.observeClause(entry, false, boundVariables);
         }
         break;
@@ -1052,6 +1069,9 @@ final class CypherStepBuilder {
         final ForeachStep foreachStep =
             new ForeachStep(foreachClause, context, functionFactory, foreachEagerMaterialize, foreachEagerExecution,
                 selectionBefore(clausesInOrder, foreachClause));
+        // A body of property writes that no clause after it reads runs the rows in order, as a SET does (issue #14476)
+        if (currentStep != null && !foreachEagerMaterialize && streamsOneRowAtATime(foreachStep, clausesInOrder, entryIndex))
+          rowOrderWrite = foreachStep;
         if (currentStep != null) {
           foreachStep.setPrevious(currentStep);
         }

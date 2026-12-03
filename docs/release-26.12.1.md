@@ -157,6 +157,21 @@ argument. A query that relied on the case-sensitive order of `map.sortedProperti
 **Who sees a different answer.** A user other than root that reads local files with these two statements: list the
 directories it may read in `arcadedb.server.security.importAllowedLocalPaths` (a list holding `/` restores every path).
 
+### openCypher: `INT` is the 64-bit `INTEGER` in a type predicate and a property type constraint (#14314)
+
+`x IS :: INT`, `x IS TYPED INT` and `LIST<INT>` read the unsuffixed `INT` as a synonym of `INTEGER`, the 64-bit integer, as Neo4j
+5.26 and 2025.10 do. `INT` was read as `INT32`, so `1 IS :: INT` answered `false` for every integer an expression produces
+(they are all 64-bit), `WHERE n.age IS :: INT` matched nothing and `IS NOT :: INT` matched everything. `INT32` and `INTEGER32`
+still name the 32-bit integer, and so does the coordinate type of a vector: `VECTOR<INT>(n)` and `vector(list, n, INT)` stay the
+32-bit `INT32` vector.
+
+A property type constraint follows: `REQUIRE n.age IS :: INT` declares a LONG property and `LIST<INT>` a list of LONG, where
+they declared an INTEGER (32-bit) one.
+
+**Who sees a different answer.** A query that filtered on `IS :: INT` and relied on it being false for every integer: write
+`IS :: INT32` for the 32-bit integer. A schema created by an earlier release with `IS :: INT` holds a 32-bit INTEGER property
+and is not migrated; a constraint written with `IS :: INT32` declares that width explicitly in every release.
+
 ## Fixes
 
 - **#11956** A DATE parameter reaches the engine as the `LocalDate` it names, as a Bolt date does, over gRPC (a
@@ -204,3 +219,11 @@ directories it may read in `arcadedb.server.security.importAllowedLocalPaths` (a
   release keeps those few tokens (a token that reads `<property>:...`) unescaped until `REBUILD INDEX <name>`: until then
   `title:java` can still match a record that holds that text in another field, and an unqualified search for that literal
   token misses it. The wrong prefix, wildcard, fuzzy and regexp answers are fixed at once, with no rebuild.
+- **#14038** openCypher: a node or relationship pattern of a read clause (`MATCH`, `OPTIONAL MATCH`, a pattern predicate or a
+  pattern comprehension) whose property map repeats a key reads every entry as a predicate, as Neo4j does, instead of keeping
+  the last one: `MATCH (b:B {id: 1, id: 2})` matches nothing, where it answered the node with `id = 2`. `CREATE` and `MERGE` keep
+  the last value of a repeated key, as before.
+- **#14476** openCypher: a `FOREACH` whose body only runs `SET` and `REMOVE`, followed by a clause that writes and with no clause
+  after it reading what it writes, runs the rows in order, as a `SET` does since #13120. The first `FOREACH` of a later row no
+  longer runs before the second `FOREACH` of an earlier row, and the same holds with a `WITH` or an `UNWIND` between the two
+  clauses, or between a `SET` and the `FOREACH` after it.

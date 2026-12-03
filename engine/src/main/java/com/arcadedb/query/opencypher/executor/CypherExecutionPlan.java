@@ -1844,7 +1844,10 @@ public class CypherExecutionPlan {
       final PhysicalOperator root = physicalPlan.getRootOperator();
       if (root instanceof NodeByLabelScan scan)
         return scan.planParallelRows(ctx, filters);
-      return root instanceof NodeIndexRangeScan rangeScan ? rangeScan.planParallelRows(ctx, filters) : null;
+      // A range read to decide and then served sequentially hands this step the rows that serve it, so the range is read
+      // once (issue #13761); close() closes them whether or not they were pulled
+      return root instanceof NodeIndexRangeScan rangeScan ?
+          rangeScan.planParallelRows(ctx, filters, skipInScan, rows -> operatorResults = rows) : null;
     }
   }
 

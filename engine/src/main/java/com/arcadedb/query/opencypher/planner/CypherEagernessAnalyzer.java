@@ -25,6 +25,7 @@ import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.DeleteClause;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
@@ -102,11 +103,14 @@ import java.util.Set;
  * aggregates genuinely drains its input, and that is the one boundary {@link #observeAggregationBoundary()}
  * resets on.
  * <p>
- * <b>Deletions are out of scope on purpose.</b> This barrier is about entities appearing under a running
- * enumeration, not disappearing from one: a DELETE can only take away rows a forward scan has usually
+ * <b>A deletion is not weighed against the enumeration it runs under.</b> This barrier is about entities appearing under a
+ * running enumeration, not disappearing from one: a DELETE can only take away rows a forward scan has usually
  * already passed, it carries its own dangling-reference guard for the shapes where that is not true
  * (issues #6491 and #7023, see {@code DeleteStep}), and making {@code MATCH (n:Big) DETACH DELETE n}
- * eager would hold every matched vertex in memory to buy nothing this issue can demonstrate.
+ * eager would hold every matched vertex in memory to buy nothing this issue can demonstrate. What it is weighed against is
+ * the clause that comes after it (issue #14502): a read that starts after the DELETE ({@link #needsBarrierForDeletedReads}) must
+ * not see the nodes the rows not pulled yet had not deleted, and a DELETE after a MERGE ({@link #needsBarrierAfterMerge(DeleteClause)})
+ * must not remove what the MERGE of the next row looks up.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -137,6 +141,18 @@ public final class CypherEagernessAnalyzer {
   // the entity variable, the key and the other variable. A SET n = row or SET n += row writes each such key with the value
   // the MERGE matched it by, so it changes no lookup: on every row the key already holds that value (issue #12640).
   private final Set<PropertyReadSite> mergeKeyPairs;
+  // Whether a MERGE that runs once per row has been planned since the last barrier: a DELETE after it removes what the MERGE
+  // of a later row looks up, which the MERGE of every row has to see first (issue #14502)
+  private       boolean     mergePending           = false;
+  // Whether a DELETE has been planned since the last barrier: a read that starts after it scans the entities the rows not pulled
+  // yet had not deleted (issue #14502)
+  private       boolean     deletePending          = false;
+  // What the MERGE clauses that hand their rows out while they write planned since the last barrier create: one entry per node
+  // pattern that is not a reference to a bound variable, and the relationship types. A MERGE after them looks the entities of its
+  // pattern up once per row, so it finds only what the rows before it created (issue #14569)
+  private final List<MergedNode>     mergedNodes;
+  private final Set<String>          mergedRelationshipTypes;
+  private       boolean              mergesAnyRelationshipType = false;
   // The property reads of the clauses planned since the last barrier that evaluate an expression per row (a WITH, an UNWIND,
   // the right-hand side of a SET, ...): a later write of one of those keys runs for one row before the read of the next row
   // (issue #11005). A MATCH's own pattern and WHERE are not among them, see observeClause()
@@ -185,6 +201,8 @@ public final class CypherEagernessAnalyzer {
       nonRecordVariables = new HashSet<>();
       projectedProperties = new HashMap<>();
       mergeKeyPairs = new HashSet<>();
+      mergedNodes = new ArrayList<>();
+      mergedRelationshipTypes = new HashSet<>();
     } else {
       pendingPropertyReads = Collections.emptySet();
       pendingMatchReads = Collections.emptySet();
@@ -193,6 +211,8 @@ public final class CypherEagernessAnalyzer {
       nonRecordVariables = Collections.emptySet();
       projectedProperties = Collections.emptyMap();
       mergeKeyPairs = Collections.emptySet();
+      mergedNodes = Collections.emptyList();
+      mergedRelationshipTypes = Collections.emptySet();
     }
   }
 
@@ -217,6 +237,14 @@ public final class CypherEagernessAnalyzer {
     private PropertyReadSite(final String variable, final String key) {
       this(variable, key, null);
     }
+  }
+
+  /**
+   * A node pattern a MERGE creates when it finds no match: its labels (null when it has none or computes them per row, which a
+   * lookup of any label can find) and the property keys it is merged by when the MERGE is a single node pattern, or null when the
+   * node is one of a longer pattern or its map is a parameter.
+   */
+  private record MergedNode(Set<String> labels, Set<String> upsertKeys) {
   }
 
   /**
@@ -375,6 +403,11 @@ public final class CypherEagernessAnalyzer {
     mergeReadsAnyKey = false;
     mergeReadsAnyLabel = false;
     mergeKeyPairs.clear();
+    mergePending = false;
+    deletePending = false;
+    mergedNodes.clear();
+    mergedRelationshipTypes.clear();
+    mergesAnyRelationshipType = false;
     pendingPropertyReads.clear();
     pendingMatchReads.clear();
     pendingLabelReads.clear();
@@ -389,6 +422,7 @@ public final class CypherEagernessAnalyzer {
   public void observeMergeRead(final MergeClause mergeClause) {
     if (mergeClause == null || mergeClause.getPathPattern() == null)
       return;
+    mergePending = true;
     final PathPattern pathPattern = mergeClause.getPathPattern();
     // The keys the MERGE's own ON CREATE SET / ON MATCH SET writes between the lookup and a SET after the MERGE: such a key no
     // longer holds the value it was matched by when that SET runs, so it pairs with nothing. Null when an action writes keys
@@ -555,6 +589,154 @@ public final class CypherEagernessAnalyzer {
   public boolean needsBarrierAfterMerge(final MergeClause mergeClause) {
     return mergeClause != null && (needsBarrierAfterMerge(mergeClause.getOnCreateSet(), false)
         || needsBarrierAfterMerge(mergeClause.getOnMatchSet(), false));
+  }
+
+  /**
+   * True when a DELETE needs the barrier in FRONT of it: a MERGE that runs once per row stands before it, with no barrier since.
+   * Cypher runs the MERGE for every row before the DELETE runs for any of them, and the pull model hands the rows over in
+   * batches. Streamed, the MERGE of a later row looks up what the DELETE of an earlier one removed and creates it again
+   * ({@code UNWIND [1, 2, 3] AS i MERGE (a:A)-[r:R]->(b:B) DELETE r} left 6 nodes where Neo4j leaves 2), or binds a node the row
+   * before deleted and fails (issue #14502). What a DELETE removes is not named by a label the planner can compare, so any
+   * DELETE that deletes something conflicts with the MERGE it follows.
+   */
+  public boolean needsBarrierAfterMerge(final DeleteClause deleteClause) {
+    return mergePending && deleteClause != null && !deleteClause.isEmpty();
+  }
+
+  /**
+   * Records that a DELETE has been planned and no barrier has drained it since, for {@link #needsBarrierForDeletedReads}.
+   */
+  public void observeDeletion(final DeleteClause deleteClause) {
+    if (deleteClause != null && !deleteClause.isEmpty())
+      deletePending = true;
+  }
+
+  /**
+   * True when a MATCH needs the barrier in FRONT of it: a DELETE stands before it, with no barrier since, and the MATCH starts a
+   * read of its own. It opens its scan for the first row it receives and keeps that candidate list for every other row, so
+   * streamed, it still reads the entities the rows not pulled yet had not deleted: {@code MATCH (a:A) DETACH DELETE a WITH a
+   * MATCH (b:A) RETURN count(*)} answered 12500 rows over 250 nodes where Neo4j answers none (issue #14502). A MATCH that names
+   * nothing but nodes already bound reads no more than the rows carry, and conflicts with nothing.
+   *
+   * @param boundVariables the names already bound when this clause runs
+   */
+  public boolean needsBarrierForDeletedReads(final MatchClause matchClause, final Set<String> boundVariables) {
+    if (!deletePending || matchClause == null)
+      return false;
+    for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
+      if (pathPattern.getRelationshipCount() > 0)
+        return true;
+      for (final NodePattern node : pathPattern.getNodes())
+        if (!isBound(node.getVariable(), boundVariables))
+          return true;
+    }
+    return false;
+  }
+
+  /**
+   * Folds into the footprint {@link #needsBarrierForCreatedReads} weighs a later MERGE against what a MERGE creates when it finds
+   * no match: the labels of its nodes and the types of its relationships, the ones its pattern names as a reference to an entity
+   * bound before excepted. Called only for a MERGE that can receive more than one row, and that hands its rows out while it
+   * writes: a MERGE with an {@code ON CREATE SET} or an {@code ON MATCH SET} followed by another clause runs for its whole input
+   * before it hands out a row ({@code MergeStep.drainsBeforeHandingOut}), so what it created is there before the next one starts.
+   */
+  public void observeMergeCreation(final MergeClause mergeClause, final Set<String> boundVariables) {
+    if (!tracksPropertyReads || mergeClause == null || mergeClause.getPathPattern() == null || mergeClause.hasOnCreateSet()
+        || mergeClause.hasOnMatchSet())
+      return;
+    final PathPattern pathPattern = mergeClause.getPathPattern();
+    final boolean singleNode = pathPattern.isSingleNode();
+    for (final NodePattern node : pathPattern.getNodes()) {
+      if (isBound(node.getVariable(), boundVariables))
+        continue;
+      final boolean labelled = node.hasLabels() && !node.hasDynamicLabels();
+      mergedNodes.add(new MergedNode(labelled ? new HashSet<>(node.getLabels()) : null, singleNode ? upsertKeysOf(node) : null));
+    }
+    for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+      if (isBound(relationship.getVariable(), boundVariables))
+        continue;
+      if (relationship.hasTypes())
+        mergedRelationshipTypes.addAll(relationship.getTypes());
+      else
+        mergesAnyRelationshipType = true;
+    }
+  }
+
+  /**
+   * True when a MERGE needs the barrier in FRONT of it: its pattern looks up a label or a relationship type that a MERGE before it
+   * creates for the rows it has handed over, with no barrier since. Cypher runs a clause for every row before the next one
+   * starts, so the lookup of each row finds every entity the MERGE before it created. The pull model streams the rows in batches
+   * of 100: the lookup of the first rows runs while the MERGE is still creating the entities of the later ones, and finds only
+   * the ones created so far. {@code UNWIND range(1, 250) AS i MERGE (:C {id: i, g: i % 4}) WITH i MERGE (c:C {g: i % 4}) RETURN
+   * count(*)} answered 14376 rows where Neo4j answers 15626 (issue #14569).
+   * <p>
+   * A pattern element that names a bound variable is a reference to an entity that exists, and conflicts with nothing. A node
+   * with no label is found by a scan when it starts the pattern, and by walking the relationship it hangs on otherwise: the
+   * relationship is weighed by its type. One exception keeps the bulk load streaming: a MERGE of one node by the very labels and
+   * property keys a single-node MERGE before it merges by ({@code MERGE (a:P {id: row.src}) MERGE (b:P {id: row.dst})}), neither of
+   * them with an action. A node is created there only when none with the key exists, so each key finds the one node whichever
+   * of the two created it, and the graph left is the same.
+   *
+   * @param boundVariables the names already bound when this clause runs
+   */
+  public boolean needsBarrierForCreatedReads(final MergeClause mergeClause, final Set<String> boundVariables) {
+    if (mergeClause == null || mergeClause.getPathPattern() == null
+        || (mergedNodes.isEmpty() && mergedRelationshipTypes.isEmpty() && !mergesAnyRelationshipType))
+      return false;
+    final PathPattern pathPattern = mergeClause.getPathPattern();
+    final boolean upsert = pathPattern.isSingleNode() && !mergeClause.hasOnCreateSet() && !mergeClause.hasOnMatchSet();
+    boolean startsPattern = true;
+    for (final NodePattern node : pathPattern.getNodes()) {
+      final boolean starts = startsPattern;
+      startsPattern = false;
+      if (isBound(node.getVariable(), boundVariables))
+        continue;
+      if (node.hasDynamicLabels() || !node.hasLabels()) {
+        if (starts && !mergedNodes.isEmpty())
+          return true;
+        continue;
+      }
+      if (mergedNodes.isEmpty())
+        continue;
+      final Set<String> labels = new HashSet<>(node.getLabels());
+      final Set<String> upsertKeys = upsert ? upsertKeysOf(node) : null;
+      for (final MergedNode merged : mergedNodes) {
+        if (merged.labels() == null)
+          return true;
+        if (Collections.disjoint(merged.labels(), labels))
+          continue;
+        if (upsertKeys != null && upsertKeys.equals(merged.upsertKeys()) && labels.equals(merged.labels()))
+          continue;
+        return true;
+      }
+    }
+    for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+      if (isBound(relationship.getVariable(), boundVariables))
+        continue;
+      if (mergesAnyRelationshipType)
+        return true;
+      if (!relationship.hasTypes()) {
+        if (!mergedRelationshipTypes.isEmpty())
+          return true;
+        continue;
+      }
+      for (final String type : relationship.getTypes())
+        if (mergedRelationshipTypes.contains(type))
+          return true;
+    }
+    return false;
+  }
+
+  /** The property keys a node pattern is merged by, or null when a parameter map names keys the planner cannot know. */
+  private static Set<String> upsertKeysOf(final NodePattern node) {
+    if (node.getPropertiesParameterName() != null)
+      return null;
+    final Map<String, Object> properties = node.getProperties();
+    return properties == null ? Set.of() : new HashSet<>(properties.keySet());
+  }
+
+  private static boolean isBound(final String variable, final Set<String> boundVariables) {
+    return variable != null && boundVariables != null && boundVariables.contains(variable);
   }
 
   /** A FOREACH whose body, at any nesting depth, writes what a MERGE before it matches on. */
@@ -1206,8 +1388,32 @@ public final class CypherEagernessAnalyzer {
             || reads.setIsRead(mergeClause.getOnCreateSet()) || reads.setIsRead(mergeClause.getOnMatchSet())
             || (next != null && next.getType() == ClauseEntry.ClauseType.SET && reads.setIsRead(next.getTypedClause()));
       }
+      case FOREACH -> {
+        // only a body of property writes is run row by row (issue #14476): any other body keeps the drain
+        final ForeachClause foreachClause = write.getTypedClause();
+        if (!bodyOnlySetsAndRemoves(foreachClause))
+          yield true;
+        // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
+        // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them
+        reads.rowUniqueVariables.clear();
+        yield reads.needsBarrierForPropertyWrites(foreachClause) || reads.needsBarrier(foreachClause, EVERY_NAME_BOUND);
+      }
       default -> true;
     };
+  }
+
+  /** Whether the body of a FOREACH, at any nesting depth, holds nothing but SET and REMOVE clauses. */
+  private static boolean bodyOnlySetsAndRemoves(final ForeachClause foreachClause) {
+    for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
+      final boolean propertyWrite = switch (innerClause.getType()) {
+        case SET, REMOVE -> true;
+        case FOREACH -> bodyOnlySetsAndRemoves(innerClause.getTypedClause());
+        default -> false;
+      };
+      if (!propertyWrite)
+        return false;
+    }
+    return true;
   }
 
   private boolean setIsRead(final SetClause setClause) {

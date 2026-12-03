@@ -6281,7 +6281,8 @@ public class SelectExecutionPlanner {
    * <p>
    * The current plan is kept without a LIMIT, with several sort keys or a sort on an expression, with an aggregation, when the search
    * already returns the rows in order (a composite index on (e, k)), when no index leads with the sort key, and when the matches
-   * of the search cannot be counted from the statement (anything but equalities, or one IN, on literals and bound parameters).
+   * of the search cannot be counted from the statement (anything but equalities, or one IN, on literals and bound parameters, or a
+   * range of the one property of the index, issue #12283).
    *
    * @return the search on the sort key's index, {@link #WALK_WHOLE_ORDER_INDEX} when no condition on the sort key reaches its
    * index, or null to keep {@code chosen}
@@ -6341,8 +6342,11 @@ public class SelectExecutionPlanner {
         logSkippedIndex(index, e);
       }
     }
-    // A walk of the whole index also scans the type for the records the index does not hold, unless none can be returned
-    if (walk == null && (!leadingIndexFound || expandedLeadingIndex || !(nullsIndexed || cannotHoldNull(type, sortKey, info))))
+    // A walk of the whole index also scans the type for the records the index does not hold, unless none can be returned. Sorted
+    // descending, those records come last (handleClassWithIndexForSortOnly): the scan runs only once the walk has run out, and the
+    // walk that stops at the LIMIT never reaches it (issue #12283)
+    if (walk == null && (!leadingIndexFound || expandedLeadingIndex
+        || !(nullsIndexed || cannotHoldNull(type, sortKey, info) || OrderByItem.DESC.equals(info.orderBy.getItems().getFirst().getType()))))
       return null;
 
     // The choice reads the size of the data and the values bound to the statement: like rewriteDistinctAsGroupBy(), the plan is
@@ -6393,10 +6397,25 @@ public class SelectExecutionPlanner {
 
   /**
    * How many entries the index search reads, counted up to {@code cap}, or -1 when the statement does not tell: its key has to be
-   * made of equalities on literals and bound parameters, or of one IN on a literal list or a bound parameter.
+   * made of equalities on literals and bound parameters, of one IN on a literal list or a bound parameter, or of a range of the one
+   * property of the index (issue #12283).
    */
   private static long countMatchingEntries(final IndexSearchDescriptor search, final long cap, final CommandContext context) {
-    if (search.additionalRangeCondition != null || !(search.getIndex() instanceof TypeIndex index))
+    if (!(search.getIndex() instanceof TypeIndex index))
+      return -1;
+    if (isRangeSearch(search)) {
+      try {
+        return countRangeEntries(search, index, cap, context);
+      } catch (final IndexException e) {
+        // dropped or rebuilt while counting: no estimate
+        return -1;
+      } catch (final RuntimeException e) {
+        if (TypeIndex.isStaleRead(index, e))
+          return -1;
+        throw e;
+      }
+    }
+    if (search.additionalRangeCondition != null)
       return -1;
 
     final List<BooleanExpression> blocks = search.getSubBlocks();
@@ -6405,6 +6424,10 @@ public class SelectExecutionPlanner {
       final List<String> properties = index.getPropertyNames();
       if (hasExpandedProperty(properties))
         return -1;
+
+      // p IS NOT NULL reads the whole index (issue #12285)
+      if (blocks.size() == 1 && blocks.getFirst() instanceof IsNotNullCondition)
+        return countAllEntries(index, cap);
 
       if (blocks.size() == 1 && properties.size() == 1 && blocks.getFirst() instanceof InCondition in) {
         if (in.getRightParam() == null && (in.getRightMathExpression() == null || !in.getRightMathExpression().isLiteral(true)))
@@ -6474,6 +6497,103 @@ public class SelectExecutionPlanner {
         return -1;
       throw e;
     }
+  }
+
+  /** Whether {@code search} reads a range of one property: a comparison or a BETWEEN, with the other bound when there is one. */
+  private static boolean isRangeSearch(final IndexSearchDescriptor search) {
+    final List<BooleanExpression> blocks = search.getSubBlocks();
+    return blocks.size() == 1 && (blocks.getFirst() instanceof BetweenCondition
+        || blocks.getFirst() instanceof BinaryCondition condition && condition.getOperator().isRangeOperator());
+  }
+
+  /**
+   * The entries between the bounds of a range search, counted up to {@code cap}, or -1 when they are not known at planning time:
+   * the index has to hold that one property, and every bound has to be a literal or a bound parameter of a type the index compares.
+   */
+  private static long countRangeEntries(final IndexSearchDescriptor search, final TypeIndex index, final long cap,
+      final CommandContext context) {
+    final List<String> properties = index.getPropertyNames();
+    if (properties.size() != 1 || hasExpandedProperty(properties))
+      return -1;
+
+    final List<BooleanExpression> conditions = new ArrayList<>(2);
+    conditions.add(search.getSubBlocks().getFirst());
+    if (search.additionalRangeCondition != null)
+      conditions.add(search.additionalRangeCondition);
+
+    Object lower = null;
+    Object upper = null;
+    boolean lowerInclusive = false;
+    boolean upperInclusive = false;
+    for (final BooleanExpression condition : conditions) {
+      if (condition instanceof BetweenCondition between) {
+        if (lower != null || upper != null)
+          return -1;
+        lower = rangeBoundValue(between.getSecond(), context);
+        upper = rangeBoundValue(between.getThird(), context);
+        lowerInclusive = upperInclusive = true;
+      } else if (condition instanceof BinaryCondition comparison) {
+        final Object value = rangeBoundValue(comparison.getRight(), context);
+        switch (comparison.getOperator()) {
+          case GtOperator ignored -> {
+            if (lower != null)
+              return -1;
+            lower = value;
+          }
+          case GeOperator ignored -> {
+            if (lower != null)
+              return -1;
+            lower = value;
+            lowerInclusive = true;
+          }
+          case LtOperator ignored -> {
+            if (upper != null)
+              return -1;
+            upper = value;
+          }
+          case LeOperator ignored -> {
+            if (upper != null)
+              return -1;
+            upper = value;
+            upperInclusive = true;
+          }
+          default -> {
+            return -1;
+          }
+        }
+      } else
+        return -1;
+      if (lower == NO_BOUND || upper == NO_BOUND)
+        return -1;
+    }
+
+    final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
+    final byte[] keyTypes = index.getBinaryKeyTypes();
+    try {
+      final Object[] from = lower == null ? null : FetchFromIndexStep.normaliseToIndexKey(database, new Object[] { lower }, keyTypes,
+          index.getMetadata());
+      final Object[] to = upper == null ? null : FetchFromIndexStep.normaliseToIndexKey(database, new Object[] { upper }, keyTypes,
+          index.getMetadata());
+      if (from == null && to == null)
+        return countUpTo(index.iterator(true), cap);
+      if (to == null)
+        return countUpTo(index.iterator(true, from, lowerInclusive), cap);
+      return countUpTo(index.range(true, from, lowerInclusive, to, upperInclusive), cap);
+    } catch (final IllegalArgumentException | ClassCastException e) {
+      // a bound of a type the index cannot compare: no estimate
+      return -1;
+    }
+  }
+
+  /** What {@link #rangeBoundValue} answers for a bound not known at planning time. */
+  private static final Object NO_BOUND = new Object();
+
+  /** The value of a range bound written as a literal or a bound parameter, or {@link #NO_BOUND}. */
+  private static Object rangeBoundValue(final Expression bound, final CommandContext context) {
+    if (bound == null || !bound.isLiteral() && !isBareInputParameter(bound))
+      return NO_BOUND;
+    final Object value = bound.execute((Result) null, context);
+    return value == null || MultiValue.isMultiValue(value) ? NO_BOUND : value;
   }
 
   /** Whether an index property is a BY ITEM, BY KEY or BY VALUE expansion of a collection, which holds one entry per element. */
@@ -7025,6 +7145,104 @@ public class SelectExecutionPlanner {
   }
 
   /**
+   * The property whose {@code IS NOT NULL} a whole iteration of {@code index} answers exactly, or null (issue #12285). That is an
+   * index on that one property whose null strategy is not INDEX: it holds exactly one entry for each record whose property is not
+   * null and none for the others. Not a composite index (it keeps a record whose first property is null when another one is
+   * not), a BY ITEM/KEY/VALUE property or a collection-typed one (one entry per element, none for an empty collection), nor an
+   * index that does not answer keys by value (FULL_TEXT, vector, geospatial). Shared by SQL and openCypher.
+   *
+   * @throws IndexException when the index was dropped or rebuilt while being read
+   */
+  public static String isNotNullIndexProperty(final TypeIndex index, final DocumentType type) {
+    final Schema.INDEX_TYPE indexType = index.getType();
+    if (indexType == null || !indexType.isExactKeyLookup() || indexType == FULL_TEXT || !index.supportsOrderedIterations()
+        || index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX)
+      return null;
+    final List<String> properties = index.getPropertyNames();
+    if (properties.size() != 1 || hasExpandedProperty(properties))
+      return null;
+    final String propertyName = properties.getFirst();
+
+    final Property property = type.getPolymorphicPropertyIfExists(propertyName);
+    if (property == null)
+      return null;
+    final Type propertyType = property.getType();
+    if (propertyType == null || propertyType.isMultiValue() || propertyType == Type.EMBEDDED || propertyType == Type.ARRAY_OF_SHORTS
+        || propertyType == Type.ARRAY_OF_INTEGERS || propertyType == Type.ARRAY_OF_LONGS || propertyType == Type.ARRAY_OF_FLOATS
+        || propertyType == Type.ARRAY_OF_DOUBLES)
+      return null;
+    return propertyName;
+  }
+
+  /**
+   * An index search for {@code property IS NOT NULL}: the whole iteration of an index {@link #isNotNullIndexProperty} accepts.
+   *
+   * @return null when the block has no such condition or the index cannot answer it
+   */
+  private IndexSearchDescriptor buildIsNotNullDescriptor(final CommandContext context, final TypeIndex index,
+      final AndBlock block, final DocumentType clazz) {
+    final String propertyName;
+    try {
+      propertyName = isNotNullIndexProperty(index, clazz);
+    } catch (final IndexException e) {
+      logSkippedIndex(index, e);
+      return null;
+    }
+    if (propertyName == null)
+      return null;
+
+    final AndBlock remaining = block.copy();
+    for (final Iterator<BooleanExpression> it = remaining.getSubBlocks().iterator(); it.hasNext(); ) {
+      final BooleanExpression conjunct = it.next();
+      if (conjunct instanceof IsNotNullCondition notNull && isPropertyReference(notNull.expression, propertyName)) {
+        if (!isSparseInType(context, index, clazz))
+          return null;
+        it.remove();
+        final AndBlock key = new AndBlock();
+        key.getSubBlocks().add(conjunct.copy());
+        return new IndexSearchDescriptor((RangeIndex) index, key, null, remaining);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * How much smaller than its type the entries of an index must be for {@code p IS NOT NULL} to walk the index rather than scan the
+   * type (issue #12285). The walk loads each record in key order, the scan reads the pages in physical order, so a walk of most of
+   * the type costs more than the scan it replaces. The same share bounds the range seek of openCypher's count push-down
+   * ({@code CypherExecutionPlan.RANGE_ANCHOR_LABEL_SHARE}), measured there against a scan of the label.
+   */
+  private static final int IS_NOT_NULL_INDEX_TYPE_SHARE = 4;
+
+  /**
+   * Whether the index of a {@code p IS NOT NULL} holds fewer entries than {@link #IS_NOT_NULL_INDEX_TYPE_SHARE} of the records of
+   * the type. The entries are counted up to that share, and no record is loaded. The answer reads the size of the data, so the plan
+   * is made again for every execution, as {@link #cheaperOrderedWalk} does.
+   */
+  private boolean isSparseInType(final CommandContext context, final TypeIndex index, final DocumentType type) {
+    planDependsOnInputParameters = true;
+    final long cap = context.getDatabase().countType(type.getName(), true) / IS_NOT_NULL_INDEX_TYPE_SHARE;
+    if (cap <= 0)
+      return false;
+    final long entries = countAllEntries(index, cap);
+    return entries >= 0 && entries < cap;
+  }
+
+  /** The entries of the whole index, counted up to {@code cap}, or -1 when it was dropped or rebuilt while counting. */
+  private static long countAllEntries(final TypeIndex index, final long cap) {
+    try {
+      return countUpTo(index.iterator(true), cap);
+    } catch (final IndexException e) {
+      return -1;
+    } catch (final RuntimeException e) {
+      // the same, read as the page manager's "File with id n was not found" when a drop deletes the files under the cursor
+      if (TypeIndex.isStaleRead(index, e))
+        return -1;
+      throw e;
+    }
+  }
+
+  /**
    * Snapshot of the indexes of a type that can be planned on, see {@link TypeIndex#isReadyForQueries()}: neither an index being
    * created nor one being dropped by a concurrent DDL is a candidate for a query that does not name it. The check is a best
    * effort: the callers read an index's metadata under a try/catch of IndexException, and any new planner path that reads
@@ -7066,6 +7284,14 @@ public class SelectExecutionPlanner {
         .toList();
 
     descriptors.addAll(fullTextIndexDescriptors);
+
+    // Only when no key condition reaches an index: walking a whole index for IS NOT NULL never beats a lookup (issue #12285)
+    if (descriptors.isEmpty())
+      for (final TypeIndex index : indexes) {
+        final IndexSearchDescriptor notNull = buildIsNotNullDescriptor(context, index, block, clazz);
+        if (notNull != null)
+          return notNull;
+      }
 
     // remove the redundant descriptors (eg. if I have one on [a] and one on [a, b], the first one
     // is redundant, just discard it)
