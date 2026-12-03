@@ -52,6 +52,7 @@ import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
+import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.AggregationStep;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.CallStep;
@@ -1847,6 +1848,13 @@ final class CypherStepBuilder {
                   nextStep.setPrevious(currentStep);
                   currentStep = nextStep;
                 }
+              }
+
+              // ACYCLIC over the whole path, which no hop of it sees (issue #14826)
+              if (pathPattern.needsAcyclicPathCheck() && currentStep != null) {
+                final AcyclicPathCheckStep acyclic = new AcyclicPathCheckStep(pathVariable, context);
+                acyclic.setPrevious(currentStep);
+                currentStep = acyclic;
               }
             }
           }

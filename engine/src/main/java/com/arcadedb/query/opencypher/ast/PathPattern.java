@@ -144,6 +144,18 @@ public class PathPattern {
   }
 
   /**
+   * Whether {@code ACYCLIC} has to be checked over the whole assembled path (issue #14826). A lone variable-length hop checks it
+   * while it walks; every other shape - a fixed hop, a quantified group, several segments - is bound one part at a time, and no
+   * part sees the vertices of the others.
+   */
+  public boolean needsAcyclicPathCheck() {
+    if (pathMode != PathMode.ACYCLIC || relationships.isEmpty())
+      return false;
+    final RelationshipPattern only = relationships.size() == 1 ? relationships.getFirst() : null;
+    return only == null || !only.isVariableLength() || only instanceof QuantifiedPathPattern;
+  }
+
+  /**
    * Returns true if this path has a variable name.
    *
    * @return true if path is named

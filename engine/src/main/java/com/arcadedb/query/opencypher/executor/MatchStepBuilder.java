@@ -37,6 +37,7 @@ import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
+import com.arcadedb.query.opencypher.executor.steps.AcyclicPathCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
 import com.arcadedb.query.opencypher.executor.steps.ExpandPathStep;
 import com.arcadedb.query.opencypher.executor.steps.FilterPropertiesStep;
@@ -584,6 +585,13 @@ final class MatchStepBuilder {
             nextStep.setPrevious(currentStep);
             currentStep = nextStep;
           }
+        }
+
+        // ACYCLIC over the whole path, which no hop of it sees (issue #14826)
+        if (pathPattern.needsAcyclicPathCheck() && currentStep != null) {
+          final AcyclicPathCheckStep acyclic = new AcyclicPathCheckStep(pathVariable, context);
+          acyclic.setPrevious(currentStep);
+          currentStep = acyclic;
         }
       }
     }
