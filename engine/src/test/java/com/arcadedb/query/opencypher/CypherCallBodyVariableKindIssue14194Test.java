@@ -90,6 +90,21 @@ class CypherCallBodyVariableKindIssue14194Test extends TestHelper {
 
   // Regression: #14194
   @Test
+  void aCallBodyInsideACallBodyImportsOnlyWhatItNames() {
+    // the inner body imports nothing, whatever the outer one imports or declares
+    assertThat(count("MATCH (x:P) CALL (x) { CALL { MATCH (a:P) RETURN [()-[x:R]->() | 1] AS m } RETURN m } RETURN count(*) AS c"))
+        .isEqualTo(9);
+    assertThat(count("MATCH (x:P) CALL { CALL { MATCH (a:P) RETURN [()-[x:R]->() | 1] AS m } RETURN m } RETURN count(*) AS c"))
+        .isEqualTo(9);
+    assertThat(count("MATCH (n:P) CALL { MATCH (x:P) CALL { MATCH (a:P) RETURN [()-[x:R]->() | 1] AS m } RETURN m } "
+        + "RETURN count(*) AS c")).isEqualTo(27);
+    // a name the inner body imports from the outer one keeps its kind
+    assertThatThrownBy(() -> count("MATCH (x:P) CALL (x) { CALL (x) { MATCH (a:P) RETURN [()-[x:R]->() | 1] AS m } RETURN m } "
+        + "RETURN count(*) AS c")).isInstanceOf(CommandParsingException.class).hasMessageContaining("VariableTypeConflict");
+  }
+
+  // Regression: #14194
+  @Test
   void theSubqueryExpressionsStillSeeTheWholeOuterRow() {
     for (final String query : new String[] {
         "MATCH (x:P) WHERE EXISTS { MATCH (a:P) WHERE size([()-[x:R]->() | 1]) > 0 } RETURN count(*) AS c",
