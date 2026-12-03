@@ -39,6 +39,8 @@ import java.util.function.Supplier;
  * The attempts are separated by the randomized backoff the engine's own retry loops use ({@link GlobalConfiguration#TX_RETRY_DELAY}),
  * and are bounded so that a conflict that does not go away, a lock held for good by a writer of another protocol, is still answered
  * to the client as the {@code WriteConflict} it is.
+ * With the defaults a wait is a random time up to 100 ms, so a command that conflicts on every attempt is answered after 5 seconds on
+ * average and 10 at most, the time of its own attempts aside.
  * <p>
  * What a retried command pays again, and what it does not get back: the record listeners are called again for the records of the
  * attempt that was rolled back (what they wrote in the transaction went with it, only state they keep outside it sees the call
@@ -68,25 +70,36 @@ final class MongoWriteConflicts {
    *                    transaction the caller holds would not be undone, and must not be passed here
    */
   static <T> T retry(final Database database, final Lock held, final boolean upserts, final Supplier<T> transaction) {
-    final ContextConfiguration configuration = database.getConfiguration();
     final TransactionRetryPolicy policy = TransactionRetryPolicy.onThisNode();
     for (int attempt = 1; ; attempt++)
       try {
         return transaction.get();
-      } catch (final NeedRetryException | DuplicatedKeyException e) {
-        if (e instanceof DuplicatedKeyException && !upserts)
-          throw e;
+      } catch (final NeedRetryException e) {
         if (attempt >= MAX_ATTEMPTS || !policy.mayRetry(e))
           throw e;
-        if (held != null)
-          held.unlock();
-        try {
-          RetryBackoff.sleep(attempt - 1, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY_BASE),
-              configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY));
-        } finally {
-          if (held != null)
-            held.lock();
-        }
+        backoff(database, held, attempt);
+      } catch (final DuplicatedKeyException e) {
+        // ONE more attempt for the whole loop, however many conflicts it also goes through: the policy remembers it has given it
+        if (!upserts || attempt >= MAX_ATTEMPTS || !policy.mayRetry(e))
+          throw e;
+        backoff(database, held, attempt);
       }
+  }
+
+  /**
+   * Waits before the attempt that follows the {@code attempt}-th, without the caller's lock. Every caller holds it once: were it held
+   * twice by the thread, giving it back once would release nothing, and the wait would only be as it was before, under the lock.
+   */
+  private static void backoff(final Database database, final Lock held, final int attempt) {
+    final ContextConfiguration configuration = database.getConfiguration();
+    if (held != null)
+      held.unlock();
+    try {
+      RetryBackoff.sleep(attempt - 1, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY_BASE),
+          configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY));
+    } finally {
+      if (held != null)
+        held.lock();
+    }
   }
 }

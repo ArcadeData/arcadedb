@@ -31,6 +31,7 @@ import com.mongodb.MongoClient;
 import com.mongodb.MongoClientOptions;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoCredential;
+import com.mongodb.MongoWriteException;
 import com.mongodb.ServerAddress;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.client.MongoCollection;
@@ -221,6 +222,27 @@ class MongoWriteConflictTest extends BaseMongoServerTest {
 
     assertThat(result.getUpserts()).hasSize(2);
     assertThat(collection.countDocuments(eq("v", 1))).isEqualTo(2L);
+  }
+
+  /**
+   * A duplicated key that is no lost race fails again the same way: it is given one more attempt, not the attempts of a conflict, and
+   * is reported. The update runs as one transaction and then statement by statement, each with its one more attempt.
+   */
+  @Test
+  void aGenuineDuplicatedKeyOfAnUpsertIsReportedAfterOneMoreAttempt() {
+    final AtomicInteger attempts = new AtomicInteger();
+    serverType().getEvents().registerListener((BeforeRecordCreateListener) record -> {
+      attempts.incrementAndGet();
+      throw new DuplicatedKeyException("writes[other]", "taken", null);
+    });
+
+    final MongoWriteException failure = catchThrowableOfType(MongoWriteException.class,
+        () -> collection.updateOne(eq("_id", "new"), new Document("$set", new Document("v", 1)), new UpdateOptions().upsert(true)));
+
+    assertThat(failure).isNotNull();
+    assertThat(failure.getError().getCode()).as("DuplicateKey").isEqualTo(11000);
+    assertThat(attempts.get()).as("two attempts of the command, two of its statement").isEqualTo(4);
+    assertThat(collection.countDocuments()).isZero();
   }
 
   @Test
