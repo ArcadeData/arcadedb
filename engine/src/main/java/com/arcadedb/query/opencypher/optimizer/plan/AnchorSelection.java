@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.optimizer.plan;
 
+import com.arcadedb.query.opencypher.ast.Expression;
+import com.arcadedb.query.opencypher.ast.StringMatchExpression;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.optimizer.RangePredicate;
 import com.arcadedb.query.opencypher.optimizer.statistics.IndexStatistics;
@@ -46,6 +48,7 @@ public class AnchorSelection {
   private final List<RangePredicate> rangePredicates;  // For range scan
   private final List<DisjunctionIndexSeek> disjunctionIndexSeeks;  // For a label-disjunction equality index seek
   private final List<UnionIndexSeek> unionIndexSeeks;  // For an OR of index-served predicates (issue #8723)
+  private final TextSearch textSearch;  // For a search of a Cypher TEXT index (issue #13472)
   private final InListValues ids;  // For a lookup by id, elementId(n) = $id or IN $ids (issue #12134)
   private final double estimatedCost;
   private final long estimatedCardinality;
@@ -69,6 +72,15 @@ public class AnchorSelection {
    * for several values), {@code keyValues} the equality values covering a leading prefix of the index's key.
    */
   public record UnionIndexSeek(String propertyName, Object value, IndexStatistics index, List<Object> keyValues) {
+  }
+
+  /**
+   * A {@code CONTAINS}, {@code STARTS WITH} or {@code ENDS WITH} a TEXT index answers by the trigrams of its pattern (issue
+   * #13472).
+   *
+   * @param pattern the right side, a string literal or a parameter, resolved when the query runs
+   */
+  public record TextSearch(StringMatchExpression.MatchType matchType, Expression pattern) {
   }
 
   // Constructor for full scan (no index)
@@ -121,10 +133,17 @@ public class AnchorSelection {
     this(variable, node, true, null, null, null, null, null, null, unionIndexSeeks, estimatedCost, estimatedCardinality);
   }
 
+  // Constructor for a search of a TEXT index (issue #13472)
+  public AnchorSelection(final String variable, final LogicalNode node, final IndexStatistics index, final String propertyName,
+                        final TextSearch textSearch, final double estimatedCost, final long estimatedCardinality) {
+    this(variable, node, true, index, propertyName, null, null, null, null, null, textSearch, null, estimatedCost,
+        estimatedCardinality);
+  }
+
   // Constructor for a lookup by id: the records are fetched by RID (issue #12134)
   public AnchorSelection(final String variable, final LogicalNode node, final InListValues ids,
                         final double estimatedCost, final long estimatedCardinality) {
-    this(variable, node, true, null, null, null, null, null, null, null, ids, estimatedCost, estimatedCardinality);
+    this(variable, node, true, null, null, null, null, null, null, null, null, ids, estimatedCost, estimatedCardinality);
   }
 
   private AnchorSelection(final String variable, final LogicalNode node, final boolean useIndex,
@@ -133,7 +152,7 @@ public class AnchorSelection {
                          final List<DisjunctionIndexSeek> disjunctionIndexSeeks, final List<UnionIndexSeek> unionIndexSeeks,
                          final double estimatedCost, final long estimatedCardinality) {
     this(variable, node, useIndex, index, propertyName, propertyValue, keyValues, rangePredicates, disjunctionIndexSeeks,
-        unionIndexSeeks, null, estimatedCost, estimatedCardinality);
+        unionIndexSeeks, null, null, estimatedCost, estimatedCardinality);
   }
 
   // Main constructor
@@ -141,7 +160,9 @@ public class AnchorSelection {
                          final IndexStatistics index, final String propertyName, final Object propertyValue,
                          final List<Object> keyValues, final List<RangePredicate> rangePredicates,
                          final List<DisjunctionIndexSeek> disjunctionIndexSeeks, final List<UnionIndexSeek> unionIndexSeeks,
-                         final InListValues ids, final double estimatedCost, final long estimatedCardinality) {
+                         final TextSearch textSearch, final InListValues ids, final double estimatedCost,
+                         final long estimatedCardinality) {
+    this.textSearch = textSearch;
     this.variable = variable;
     this.node = node;
     this.useIndex = useIndex;
@@ -251,6 +272,18 @@ public class AnchorSelection {
     return !unionIndexSeeks.isEmpty();
   }
 
+  /**
+   * Whether the anchor is a search of a TEXT index (issue #13472): an index anchor that is neither an equality seek nor a range,
+   * which every reader of {@link #useIndex()} that takes a non-range index anchor for an equality has to tell apart.
+   */
+  public boolean isTextSearch() {
+    return textSearch != null;
+  }
+
+  public TextSearch getTextSearch() {
+    return textSearch;
+  }
+
   public List<UnionIndexSeek> getUnionIndexSeeks() {
     return unionIndexSeeks;
   }
@@ -305,6 +338,8 @@ public class AnchorSelection {
         sb.append(", property=").append(propertyName);
         if (isRangeScan) {
           sb.append(", rangeScan=").append(rangePredicates);
+        } else if (textSearch != null) {
+          sb.append(", textSearch=").append(textSearch.matchType()).append(' ').append(textSearch.pattern().getText());
         } else {
           sb.append(", value=").append(propertyValue);
         }

@@ -21,6 +21,7 @@ package com.arcadedb.server.network;
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.server.ErrorConcealment;
 
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Metrics;
@@ -149,11 +150,11 @@ public class PreAuthConnectionGate {
     /**
      * Logs a protocol error of the connection holding this ticket: before it authenticates through the listener's bounded
      * log (see the class javadoc), after it as a WARNING, as any other error of an authenticated client. {@code message} is
-     * a {@link String#format} pattern.
+     * a {@link String#format} pattern, and each text among {@code args} is written on one line.
      */
     public void logProtocolError(final Object source, final String message, final Object... args) {
       if (released.get())
-        LogManager.instance().log(source, Level.WARNING, message, args);
+        LogManager.instance().log(source, Level.WARNING, message, singleLineTexts(args));
       else
         gate.logPreAuthProtocolError(source, message, args);
     }
@@ -336,9 +337,28 @@ public class PreAuthConnectionGate {
     }
 
     final long held = suppressedErrors.getAndSet(0);
-    final String text = args == null || args.length == 0 ? message : String.format(message, args);
+    final String text = args == null || args.length == 0 ? message : String.format(message, singleLineTexts(args));
     LogManager.instance().log(source, Level.WARNING, "%s (connection not authenticated; %d similar errors not logged since the last one)",
         text, held);
+  }
+
+  /** {@code args} with each text among them on one line. The same array when none of them has to change. */
+  private static Object[] singleLineTexts(final Object[] args) {
+    if (args == null)
+      return null;
+
+    Object[] copy = null;
+    for (int i = 0; i < args.length; i++)
+      if (args[i] instanceof String text) {
+        final String shown = ErrorConcealment.singleLine(text);
+        // singleLine() hands back the same instance when nothing changed, which equals() answers without reading the text
+        if (!shown.equals(text)) {
+          if (copy == null)
+            copy = args.clone();
+          copy[i] = shown;
+        }
+      }
+    return copy == null ? args : copy;
   }
 
   /** Whether the caller may write the record a throttled log is about, claiming the slot of this interval if so. */

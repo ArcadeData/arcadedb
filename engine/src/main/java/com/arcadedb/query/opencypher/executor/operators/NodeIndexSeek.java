@@ -21,11 +21,13 @@ package com.arcadedb.query.opencypher.executor.operators;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -37,14 +39,18 @@ import com.arcadedb.schema.VertexType;
 
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.InExpression;
+import com.arcadedb.query.opencypher.ast.LiteralExpression;
+import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.executor.RidTextKeys;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.utility.RidHashSet;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
@@ -74,6 +80,11 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
   private final List<Object> keyValues;
   /** Predicates reading only {@link #variable}, evaluated once per seeked vertex instead of once per expanded row. */
   private BooleanExpression whereFilter;
+  /**
+   * Whether the last execution read the label in place of the seek, see {@link Seek#scan}: shown by {@link #explain}, so that a
+   * PROFILE does not report a seek where the label was scanned (issue #11890).
+   */
+  private volatile boolean answeredByLabelScan;
   /** Whether the statement can write a key of the index, see {@link #setStatementWritesKey}. */
   private boolean statementWritesKey;
 
@@ -140,6 +151,8 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
       private int seekIndex = 0;
       private boolean wholeKey = false;        // the key covers every index property: single-entry lookup
       private IndexCursor cursor = null;
+      /** The scan of the label that answers in place of the seek, see {@link Seek#scan}. */
+      private ResultSet scan = null;
       private RidHashSet seen = null;          // de-duplicate RIDs across multiple seek values (IN-list set semantics)
       // The RIDs seen are charged to the heap budget all queries share (issue #9792)
       private OperationHeapLimit seenHeapLimit = null;
@@ -174,8 +187,14 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
         initialized = true;
 
         final Seek seek = resolveSeek(context);
+        answeredByLabelScan = seek != null && seek.scan();
         if (seek == null) {
           finished = true;
+          return;
+        }
+        if (seek.scan()) {
+          scan = new NodeByLabelScan(variable, label, estimatedCost, estimatedCardinality, scanFilter(seek.scanTrailing())).execute(context,
+              nRecords);
           return;
         }
         index = seek.index();
@@ -215,6 +234,14 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
           initialize();
           if (finished)
             return;
+        }
+
+        if (scan != null) {
+          while (buffer.size() < n && scan.hasNext())
+            buffer.add(scan.next());
+          if (!scan.hasNext())
+            finished = true;
+          return;
         }
 
         while (buffer.size() < n) {
@@ -262,7 +289,14 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
             continue;
 
           // Load the actual record from the identifiable (may be RID)
-          final Vertex vertex = identifiable.asVertex();
+          final Vertex vertex;
+          try {
+            vertex = identifiable.asVertex();
+          } catch (final RecordNotFoundException e) {
+            // DELETED BY A CONCURRENT COMMIT SINCE THE INDEX ANSWERED: NOTHING TO MATCH (ISSUE #14058)
+            continue;
+          }
+          // OUTSIDE THE CATCH: A RECORD THE PUSHED PREDICATE READS AND FINDS GONE FAILS THE QUERY, AS IN A FILTER (ISSUE #11873)
 
           // Create result with vertex bound to variable
           final ResultInternal result = new ResultInternal();
@@ -284,6 +318,10 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
           cursor.close();
           cursor = null;
         }
+        if (scan != null) {
+          scan.close();
+          scan = null;
+        }
         releaseSeen();
       }
     };
@@ -295,11 +333,20 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    * @param inherited whether the index is declared on a supertype, so its cursor carries records that are not of the label
    * @param keys      one key per value to seek: an IN-list yields one per element
    * @param wholeKey  whether the keys cover every index property, a single-entry lookup each
+   * @param scan      whether a scan of the label answers in place of the seek: a constant list expression on the right side of the
+   *                  IN ({@code x IN range(0, $max)}) resolved to more values than the label holds vertices, so one seek per value
+   *                  costs more than reading them all, and the keys are not built (issue #11890)
+   * @param scanTrailing how many trailing key values of a composite index the scan checks as equalities, the prefix the seek
+   *                     resolved
    */
-  private record Seek(TypeIndex index, boolean inherited, List<Object[]> keys, boolean wholeKey) {
+  private record Seek(TypeIndex index, boolean inherited, List<Object[]> keys, boolean wholeKey, boolean scan, int scanTrailing) {
+    private static Seek ofScan(final TypeIndex index, final boolean inherited, final int scanTrailing) {
+      return new Seek(index, inherited, List.of(), false, true, scanTrailing);
+    }
+
     /** Whether there is anything to read: a hash index answers a whole key only. */
     boolean readable() {
-      return !keys.isEmpty() && (wholeKey || index.supportsOrderedIterations());
+      return scan || !keys.isEmpty() && (wholeKey || index.supportsOrderedIterations());
     }
   }
 
@@ -341,16 +388,34 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
     // yields one key; an IN-list (issue #5306) yields one key per list element.
     final List<Object[]> keys = new ArrayList<>();
     if (propertyValue instanceof InListValues inList) {
+      final boolean inherited = Labels.isInheritedIndex(index, label);
+      long labelCount = -1L;
       for (final Expression element : inList.getValues()) {
         final Object resolved = RowIndependentValues.resolve(element, context);
         if (inList.isScalar(element) || resolved == null)
           addSeekKey(keys, keyTypes, resolved, trailing);
-        else if (inList.isWholeList(element))
+        else if (inList.isWholeList(element)) {
           // The whole right side, x IN $ids: a list, or the refusal the scan gives a value that is not one (issue #10541). It used
           // to be taken for one key, which answered no rows where the scan refuses
-          for (final Object v : InExpression.listOperand(resolved))
+          // A part of a parameter ($m.k, $ids[0]) is typed at run time only, and a scalar there
+          // is one key, as the scan compares it as a one-element list (issue #13563)
+          final Iterable<?> items = InExpression.listOperand(resolved, InExpression.isTypedAtRunTime(element));
+          // A list the statement computes (x IN range(0, $max)) can be far longer than the label, where the filter of a scan
+          // answers it in constant time per vertex (a range is never materialized): read the label then, rather than seek each
+          // value. A list the caller passed is already in memory, and seeks as it always did (issue #11890)
+          // A prefix of a composite index too: one key per item there as well (WHERE p.id IN range(0, $max) AND p.k = 1)
+          if (items instanceof Collection<?> collection && !RowIndependentValues.isParameterDerived(element)) {
+            if (labelCount < 0L)
+              labelCount = context.getDatabase().countType(label, true);
+            // Only when the filter answers every list of the IN in constant time, this one and those an OR merged beside it: one it
+            // walks would cost the label times the list (issue #13966)
+            if (keys.size() + (long) collection.size() > labelCount && everyListAnsweredInConstantTime(inList, element, collection,
+                context, keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null))
+              return Seek.ofScan(index, inherited, trailing.size());
+          }
+          for (final Object v : items)
             addSeekKey(keys, keyTypes, v, trailing);
-        else
+        } else
           // One item of a list literal, x IN [$a, $b]: one key, whatever it resolves to (issue #10541). A list or a map is a key no
           // property holds, and the index answers it with no row, as the comparison of the scan does
           addSeekKey(keys, keyTypes, resolved, trailing);
@@ -361,7 +426,67 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
     // An index inherited from a supertype spans every bucket in the hierarchy, so its cursor also yields
     // the parent's own records and every sibling child's. Those are not answers to (n:label) and are
     // dropped by the seek - the same thing the SQL plan for this query spells as FILTER ITEMS BY TYPE (#7021).
-    return new Seek(index, Labels.isInheritedIndex(index, label), keys, 1 + trailing.size() == index.getPropertyNames().size());
+    return new Seek(index, Labels.isInheritedIndex(index, label), keys, 1 + trailing.size() == index.getPropertyNames().size(),
+        false, 0);
+  }
+
+  /**
+   * Whether the filter of a scan answers each whole list of {@code inList} in constant time per vertex, see
+   * {@link InExpression#isAnsweredInConstantTime}: the computed one that asks for the scan, already resolved, and every other one an
+   * OR merged beside it ({@code p.id IN range(0, 99999) OR p.id IN $ids}), a parameter included, whatever its position. A value
+   * that is no list is left to the seek, which raises the refusal the scan would.
+   */
+  private static boolean everyListAnsweredInConstantTime(final InListValues inList, final Expression resolvedElement,
+      final Object resolvedList, final CommandContext context, final Type keyType) {
+    for (final Expression element : inList.getValues()) {
+      if (element == resolvedElement) {
+        if (!InExpression.isAnsweredInConstantTime(element, resolvedList, keyType))
+          return false;
+        continue;
+      }
+      if (inList.isScalar(element) || !inList.isWholeList(element))
+        continue;
+      final Object value = RowIndependentValues.resolve(element, context);
+      if (value == null)
+        continue; // x IN null is null, without a walk
+      if (!(value instanceof Collection<?>) && !MultiValue.isSequenceArray(value)) {
+        // A scalar the right side reads at run time is compared as a one-element list (issue #13563)
+        if (InExpression.isTypedAtRunTime(element) && !(value instanceof byte[]))
+          continue;
+        return false;
+      }
+      if (!InExpression.isAnsweredInConstantTime(element, value, keyType))
+        return false;
+    }
+    return true;
+  }
+
+  /**
+   * What a vertex of the label has to satisfy when a {@link Seek#scan scan} answers in place of the seek: the IN-list the seek was
+   * built from, in Cypher's own terms (an equality per value of an OR, a membership per IN), and the predicates pushed to the seek.
+   * The seek's keys only narrow the candidates the filters above it decide on; read without them, the label needs the predicate
+   * that chose the keys, so that the scan answers no more than the seek would (issue #11890). The trailing values of a composite
+   * index the seek resolved ({@code p.k = 1}, {@code (p:P {k: 1})}) are checked as equalities too, so the scan answers no more than
+   * the prefix seek whatever filter runs above it.
+   */
+  private BooleanExpression scanFilter(final int trailing) {
+    final InListValues inList = (InListValues) propertyValue;
+    final PropertyAccessExpression property = new PropertyAccessExpression(variable, propertyName);
+    BooleanExpression filter = null;
+    for (final Expression element : inList.getValues()) {
+      final BooleanExpression match = inList.isWholeList(element) ?
+          new InExpression(property, List.of(element)) :
+          new ComparisonExpression(property, ComparisonExpression.Operator.EQUALS, element);
+      filter = filter == null ? match : new LogicalExpression(LogicalExpression.Operator.OR, filter, match);
+    }
+    for (int i = 1; i <= trailing; i++) {
+      final Object value = keyValues.get(i);
+      final Expression right = value instanceof Expression expression ? expression : new LiteralExpression(value, String.valueOf(value));
+      filter = new LogicalExpression(LogicalExpression.Operator.AND, filter,
+          new ComparisonExpression(new PropertyAccessExpression(variable, indexProperties.get(i)), ComparisonExpression.Operator.EQUALS,
+              right));
+    }
+    return whereFilter == null ? filter : new LogicalExpression(LogicalExpression.Operator.AND, filter, whereFilter);
   }
 
   private static void addSeekKey(final List<Object[]> keys, final Type[] keyTypes, final Object leadingValue, final List<Object> trailing) {
@@ -404,8 +529,12 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
     if (cap < 1L)
       return cap;
     final Seek seek = resolveSeek(context);
+    answeredByLabelScan = seek != null && seek.scan();
     if (seek == null || !seek.readable())
       return 0L;
+    // A scan reads the whole label, which is at least as many entries as a seek that would read the cap
+    if (seek.scan())
+      return cap;
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     long read = 0L;
     long counted = 0L;
@@ -450,6 +579,8 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
           .append("=").append(keyValues.get(i) instanceof Expression expression ? expression.getText() : keyValues.get(i));
     if (whereFilter != null)
       sb.append(", filter: ").append(whereFilter.getText());
+    if (answeredByLabelScan)
+      sb.append(", read by NodeByLabelScan: the computed IN list is longer than the label");
     sb.append(", cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("]\n");

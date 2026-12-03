@@ -460,6 +460,9 @@ public class TransactionContext implements Transaction {
   // or rebases onto, so a commit that a vertex-page apply overlapped is refused once phase 1 read every page it builds on
   private       long                                 vertexPageAppliesAtChecks;
   private       boolean                              vertexDeleteChecked;
+  // #15007: vertices this transaction named by a RID it read and wrote a relationship to, which must still be the vertex it read at the
+  // commit: a vertex deleted since the transaction began can have left its RID to another one, and the relationship would join that
+  private       RidHashSet                           verticesReadByRid;
   // #10588: TransactionManager.getIndexRegistrationSequence() when this transaction began. An index bound to a type after it owes
   // this transaction's writes to the buckets it covers an entry each, made up at the commit
   private       long                                 indexRegistrationSequenceAtBegin;
@@ -586,6 +589,8 @@ public class TransactionContext implements Transaction {
   private       boolean                              clientManaged               = false;
   // #11588: a server opened this transaction around one request, as its auto-commit, see setImplicit()
   private       boolean                              implicit                    = false;
+  // #13760: a server ends this transaction as one block of several statements, see setEndedAsOneBlock()
+  private       boolean                              endedAsOneBlock             = false;
 
   // #5279: above this many tracked insert reservations the parallel arrays are dropped instead of being reused, so a
   // one-off bulk insert does not keep its (per-record) tracking arrays alive on a long-lived transaction context.
@@ -1779,6 +1784,19 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #setAttachment(String, Object)} for state that is the same whichever way the statement that attached it ends, so that
+   * attaching it does not make the statement one that cannot be taken back (see {@link StatementSavepoint}): a failed statement is
+   * rolled back to its savepoint and the attachment stays, which is what the next statement of the transaction has to find. The
+   * Cypher transaction clock ({@code datetime.transaction()}) is the case: an instant pinned for the whole transaction (issue
+   * #13852). State a statement's failure should undo does not belong here.
+   */
+  public void setAttachmentOutsideStatements(final String key, final Object value) {
+    if (attachments == null)
+      attachments = new HashMap<>(4);
+    attachments.put(key, value);
+  }
+
+  /**
    * Whether the CLIENT opened this transaction - a Postgres {@code BEGIN}, an HTTP {@code /begin}, a Bolt {@code BEGIN},
    * a gRPC {@code BeginTransaction} - and so decides with its own {@code COMMIT} or {@code ROLLBACK} what becomes of every
    * statement it sends meanwhile, as opposed to a transaction a server opened around one request on the client's behalf
@@ -1811,6 +1829,23 @@ public class TransactionContext implements Transaction {
   /** Declares this transaction opened by a server around one request. See {@link #isImplicit()}. */
   public void setImplicit(final boolean implicit) {
     this.implicit = implicit;
+  }
+
+  /**
+   * Whether the statements sent inside this transaction are committed or discarded together, as one block, by whoever ends it: a
+   * transaction the client opened ({@link #isClientManaged()}), or one a server opened on the client's behalf around several
+   * statements its protocol ends as a whole, the implicit block of a Postgres pipeline up to its Sync (issue #13760). An HA replica
+   * runs a write sent inside such a transaction in it, instead of forwarding it to the leader as a request of its own that the
+   * block's rollback could not undo. Unlike {@link #setClientManaged(boolean)}, declaring a server's block so leaves it
+   * {@link #isImplicit() implicit}. Released by {@link #reset()}.
+   */
+  public boolean isEndedAsOneBlock() {
+    return clientManaged || endedAsOneBlock;
+  }
+
+  /** Declares a transaction a server opened to end as one block of several statements. See {@link #isEndedAsOneBlock()}. */
+  public void setEndedAsOneBlock(final boolean endedAsOneBlock) {
+    this.endedAsOneBlock = endedAsOneBlock;
   }
 
   public boolean hasCallbackKey(final String key) {
@@ -4849,6 +4884,8 @@ public class TransactionContext implements Transaction {
       // #11498: BEFORE the deferred writes below, so a vertex whose edge-list head a concurrent transaction moved is written as
       // the merge of the two, and a write that cannot be merged fails here rather than after the work that follows
       vertexPageAppliesAtChecks = database.getTransactionManager().getVertexPageAppliesStarted();
+      if (verticesReadByRid != null)
+        verticesReadByRid.forEach((bucketId, position) -> refuseVertexChangedSinceBegin(new RID(bucketId, position), isLeader));
       if (updatedRecords != null) {
         overflowFilledEdgeChunks(isLeader);
         mergeEdgeListHeads(isLeader);
@@ -5897,6 +5934,7 @@ public class TransactionContext implements Transaction {
     outHeadsReadFromOwnImage = null;
     inHeadsReadFromOwnImage = null;
     mergedEdgeListBases = null;
+    verticesReadByRid = null;
     vertexDeleteChecked = false;
     edgeListHeadMergeRefused = false;
     newRecords.clear();
@@ -5916,6 +5954,7 @@ public class TransactionContext implements Transaction {
     attachments = null;
     clientManaged = false;
     implicit = false;
+    endedAsOneBlock = false;
     commitLockTimeout = null;
     useWALOverride = null;
     appendOnlyInserts = false;
@@ -7441,6 +7480,19 @@ public class TransactionContext implements Transaction {
   /** How many lightweight edge entries this transaction appended to the edge list {@code entry} names (#10315). */
   public int getLightEdgeEntriesAppended(final LightEdgeEntry entry) {
     return lightEdgeEntryCounter(entry, APPENDED);
+  }
+
+  /**
+   * #15007: the commit is refused, with a retryable {@link ConcurrentModificationException}, when the vertex at {@code rid} was
+   * deleted by a commit after this transaction began, unless this transaction created the vertex there. For a write that names a
+   * vertex by a RID it read (the other end of a relationship it re-creates): once that vertex is deleted, its RID can be taken by a
+   * vertex created since, and the commit would join the relationship to it. Checked under the commit lock, with the deletes
+   * {@code mergeEdgeListHeads} checks, so a delete committed between the read and the commit is seen too.
+   */
+  public void requireVertexNotDeletedSinceBegin(final RID rid) {
+    if (verticesReadByRid == null)
+      verticesReadByRid = new RidHashSet(16);
+    verticesReadByRid.add(rid);
   }
 
   /**

@@ -22,9 +22,11 @@ import com.arcadedb.database.BaseRecord;
 import com.arcadedb.database.Binary;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Edge;
@@ -130,10 +132,12 @@ public final class SetClauseApplier {
 
   /**
    * A {@code MERGE} action ({@code ON CREATE SET} / {@code ON MATCH SET}): the record is already the one this
-   * transaction matched or created, and an unchanged property value is not re-written.
+   * transaction matched or created, and an unchanged property value is not re-written. A target reloaded with content a
+   * concurrent commit changed so that one of {@code selection} no longer holds is refused, as for a SET (issue #12593).
    */
-  public static SetClauseApplier forMergeAction(final CommandContext context, final ExpressionEvaluator evaluator) {
-    return new SetClauseApplier(context, evaluator, false, true, SelectionPredicates.NONE);
+  public static SetClauseApplier forMergeAction(final CommandContext context, final ExpressionEvaluator evaluator,
+      final SelectionPredicates selection) {
+    return new SetClauseApplier(context, evaluator, false, true, selection);
   }
 
   /**
@@ -163,33 +167,48 @@ public final class SetClauseApplier {
     if (reloadedRids != null)
       reloadedRids.clear();
 
+    // #13228: a plain variable target that holds no node or relationship refuses the WHOLE clause, before its first group
+    // writes anything (not even in memory), and once per row rather than on every #8538 reload round. No write of the
+    // clause can change what kind of value a variable of the row holds, so this is the answer every group would give.
+    requirePlainTargetsAreGraphElements(items, result);
+
     // The items are applied in order, and each group of them sees the effect of every earlier group (issue #12832): a run of
     // consecutive property items on the same variable is one simultaneous assignment (issue #5190), and a map item, a label
     // item or a property item on another variable starts the next group. "SET a.x = a.y, a.y = a.x" swaps, while
     // "SET m.a = 5, n.l = m.a", "SET n += {b: 1}, n += {c: n.b}" and "SET n.b = 5, n:L, n.c = n.b" read the value written
     // before them. Every observed answer of the reference implementation follows this rule, which is how it plans the
     // clause: consecutive property writes on one entity in one operator, every other item in an operator of its own.
-    // A value is refused (a type mismatch, a NOTNULL null, a target that is not an entity) before any item of ITS group is
+    // A value is refused (a type mismatch, a NOTNULL null, an expression target that is not an entity) before any item of ITS group is
     // written, but after the earlier groups were, exactly as between two SET clauses of one statement: the statement fails,
     // and the rollback of its transaction (its own, or the caller's that the failure leads to) undoes the earlier groups too.
-    int from = 0;
-    // The variable the current run of property items writes: the first one a plain item of the run names
-    String runVariable = items.get(0).getVariable();
-    for (int i = 1; i < items.size(); i++) {
-      final SetClause.SetItem item = items.get(i);
-      if (continuesRun(items.get(i - 1), item, runVariable)) {
-        if (runVariable == null)
-          runVariable = item.getVariable();
-        continue;
+    //
+    // A record is saved once, after the LAST group (issue #12824, #13722): saving it at the end of each group fired its
+    // BEFORE/AFTER UPDATE triggers once per group, the first time on a half-applied record. A later group reads the unsaved
+    // copy an earlier one wrote through writtenDocs and the row's aliases, which is what keeps the #12832 semantics.
+    try {
+      int from = 0;
+      // The variable the current run of property items writes: the first one a plain item of the run names
+      String runVariable = items.get(0).getVariable();
+      for (int i = 1; i < items.size(); i++) {
+        final SetClause.SetItem item = items.get(i);
+        if (continuesRun(items.get(i - 1), item, runVariable)) {
+          if (runVariable == null)
+            runVariable = item.getVariable();
+          continue;
+        }
+        applyGroup(items.subList(from, i), result, writtenDocs, labelReplacements);
+        // The next group reads what this one wrote, through the row's lists and maps and through a moved vertex too
+        heldCollections.refresh(result);
+        labelReplacements.redirect(result);
+        from = i;
+        runVariable = item.getVariable();
       }
-      applyGroup(items.subList(from, i), result, writtenDocs, labelReplacements);
-      // The next group reads what this one wrote, through the row's lists and maps and through a moved vertex too
-      heldCollections.refresh(result);
-      labelReplacements.redirect(result);
-      from = i;
-      runVariable = item.getVariable();
+      applyGroup(from == 0 ? items : items.subList(from, items.size()), result, writtenDocs, labelReplacements);
+      savePending();
+    } finally {
+      // A refused group or save leaves nothing behind for the next row: the statement fails and its transaction rolls back
+      pendingSaves.clear();
     }
-    applyGroup(from == 0 ? items : items.subList(from, items.size()), result, writtenDocs, labelReplacements);
 
     // The row's own aliases follow each write as it lands (RowAliases.propagateUpdate); a node the row holds in a list or
     // a map, such as the collect() the target was read from, follows it here, once per row (issue #11754). A label write
@@ -252,31 +271,26 @@ public final class SetClauseApplier {
     // A null written to a NOTNULL property is refused here, before any item of the group is written (issue #13227)
     refuseNullsOnNotNullProperties(items, result, writtenDocs, values, targets, keys, keyIsNull);
 
-    // Phase 2: apply the writes using the pre-computed snapshot values. A record is saved once, after every item of the
-    // clause has been applied to it (issue #12824): saving it per item fired its BEFORE/AFTER UPDATE triggers once per item,
-    // each time on a half-applied record, while SQL UPDATE with the same assignments saves it once
-    try {
-      for (int i = 0; i < items.size(); i++) {
-        final SetClause.SetItem item = items.get(i);
-        switch (item.getType()) {
-        case PROPERTY:
-          applyPropertySet(item, result, writtenDocs, labelReplacements, values[i], targets[i], keys[i], keyIsNull[i]);
-          break;
-        case REPLACE_MAP:
-          applyReplaceMap(item, result, writtenDocs, asPropertyMap(values[i]));
-          break;
-        case MERGE_MAP:
-          applyMergeMap(item, result, writtenDocs, asPropertyMap(values[i]));
-          break;
-        case LABELS:
-          applyLabels(item, result, writtenDocs, labelReplacements, asLabelList(values[i]));
-          break;
-        }
+    // Phase 2: apply the writes using the pre-computed snapshot values. The records written are queued, not saved: apply()
+    // saves each one once, after every group of the clause has been applied to it (issue #12824): saving it per item, or per
+    // group (#13722), fired its BEFORE/AFTER UPDATE triggers more than once, on a half-applied record, while SQL UPDATE with
+    // the same assignments saves it once
+    for (int i = 0; i < items.size(); i++) {
+      final SetClause.SetItem item = items.get(i);
+      switch (item.getType()) {
+      case PROPERTY:
+        applyPropertySet(item, result, writtenDocs, labelReplacements, values[i], targets[i], keys[i], keyIsNull[i]);
+        break;
+      case REPLACE_MAP:
+        applyReplaceMap(item, result, writtenDocs, asPropertyMap(values[i]));
+        break;
+      case MERGE_MAP:
+        applyMergeMap(item, result, writtenDocs, asPropertyMap(values[i]));
+        break;
+      case LABELS:
+        applyLabels(item, result, writtenDocs, labelReplacements, asLabelList(values[i]));
+        break;
       }
-      savePending();
-    } finally {
-      // A refused save leaves nothing behind for the next row
-      pendingSaves.clear();
     }
   }
 
@@ -391,6 +405,52 @@ public final class SetClauseApplier {
         break;
       }
     }
+  }
+
+  /**
+   * #13228: refuses the clause when one of its plain variable targets (a property item with no target expression, a map
+   * item, a label item) holds a value that is not a node or a relationship (a label item: not a node), see
+   * {@link #requireGraphElement}. Called by {@link #apply} before the first group, so a refused clause writes nothing.
+   */
+  private static void requirePlainTargetsAreGraphElements(final List<SetClause.SetItem> items, final Result result) {
+    for (int i = 0; i < items.size(); i++) {
+      final SetClause.SetItem item = items.get(i);
+      final String variable = item.getVariable();
+      if (variable == null)
+        continue;
+      switch (item.getType()) {
+      case PROPERTY:
+        if (item.getTargetExpression() == null)
+          requireGraphElement(result.getProperty(variable), false);
+        break;
+      case REPLACE_MAP:
+      case MERGE_MAP:
+        requireGraphElement(result.getProperty(variable), false);
+        break;
+      case LABELS:
+        requireGraphElement(result.getProperty(variable), true);
+        break;
+      }
+    }
+  }
+
+  /**
+   * #13228: a SET or REMOVE whose target is a plain variable writes to a node or a relationship (a label, to a node). A map, a list,
+   * a scalar or a path in that variable is refused with the type error Neo4j raises, before any item of its SET (or REMOVE) clause
+   * is written, as {@code SET (expr).p} is since #11693, instead of being skipped as if the write had happened.
+   * A null (an OPTIONAL MATCH that found nothing), a record that a DELETE of the statement replaced with its marker (refused
+   * where it is read, #5795) and what the row holds as a record identity or a result row are left to the write.
+   *
+   * @param label true for a label write, which only a node takes
+   */
+  static void requireGraphElement(final Object bound, final boolean label) {
+    if (bound == null || bound instanceof Result || bound instanceof DeletedEntityMarker)
+      return;
+    // an unresolved record identity is left to the write; a record is a node or a relationship, and only a node takes a label
+    if (bound instanceof Document ? !label || bound instanceof Vertex : bound instanceof Identifiable)
+      return;
+    throw new TypeMismatchException("TypeError: Type mismatch: expected " + (label ? "Node" : "Node or Relationship") + " but was "
+        + CypherFunctionHelper.cypherTypeName(bound));
   }
 
   /**
@@ -519,6 +579,44 @@ public final class SetClauseApplier {
       return true;
     final Binary current = doc instanceof BaseRecord record ? record.getBuffer() : null;
     return current != readImage && !sameContent(readImage, current);
+  }
+
+  /**
+   * Takes {@code doc}, the write target a row binds, for update: {@code modify()} pins its page and reloads it when the page moved
+   * on, and every alias of the row that binds the record follows the copy. When the reload brought content a concurrent commit
+   * changed since the row read it (not the transaction's own copy), the predicates that selected the record are evaluated again on
+   * it, and the write is refused as a retryable conflict when one no longer holds (issues #11818, #12593). Shared by the writes
+   * that do not go through {@link #reloadDocument}: a REMOVE, and a label write of either clause.
+   *
+   * @return the copy to write, which the row binds now
+   */
+  static MutableDocument takeForUpdate(final Document doc, final Result row, final SelectionPredicates selection,
+      final CommandContext context) {
+    final Binary readImage = doc instanceof BaseRecord record ? record.getBuffer() : null;
+    final MutableDocument mutable = doc.modify();
+    if (mutable == doc)
+      return mutable;
+    RowAliases.propagateUpdate(row, doc, mutable);
+    final RID rid = doc.getIdentity();
+    if (rid != null && context.getDatabase().getTransaction().getRecordFromCache(rid) != mutable && holdsOtherContent(doc, readImage))
+      selection.requireStillSelected(rid, row, context);
+    return mutable;
+  }
+
+  /**
+   * {@link #takeForUpdate} for the vertex a label write rewrites ({@link LabelReplacements#replace}), which reloads it itself when
+   * no predicate selected it. A vertex a concurrent transaction deleted is left to the rewrite, which refuses it as a retryable
+   * conflict.
+   */
+  static Vertex takeForLabelWrite(final Vertex vertex, final Result row, final SelectionPredicates selection,
+      final CommandContext context) {
+    if (selection == SelectionPredicates.NONE)
+      return vertex;
+    try {
+      return (Vertex) takeForUpdate(vertex, row, selection, context);
+    } catch (final RecordNotFoundException e) {
+      return vertex;
+    }
   }
 
   private static boolean sameContent(final Binary a, final Binary b) {
@@ -678,10 +776,11 @@ public final class SetClauseApplier {
     if (mutableDoc != doc)
       ((ResultInternal) result).setProperty(item.getVariable(), mutableDoc);
 
-    // Remove all existing properties except internal ones
+    // Remove all existing properties. Only a reserved metadata name (@rid, @type, ...) is not one: any other @-prefixed name is an
+    // ordinary property, written and read back like the rest (MutableDocument.isReservedName), so it goes with the others
     final Set<String> existingProps = new HashSet<>(mutableDoc.getPropertyNames());
     for (final String prop : existingProps) {
-      if (!prop.startsWith("@"))
+      if (!MutableDocument.isReservedName(prop))
         mutableDoc.remove(prop);
     }
 
@@ -982,6 +1081,10 @@ public final class SetClauseApplier {
     // If the type hasn't changed, nothing to do (all labels already present)
     if (vertex.getTypeName().equals(newTypeName))
       return;
+
+    // The rewrite copies the latest committed content (#8538): what the predicates that selected the vertex read is checked on it
+    // first, as a property write checks it (issue #12593)
+    vertex = takeForLabelWrite(vertex, result, selection, context);
 
     // Rewrite the vertex under the composite type: the record moves, and the replacement is recorded so this row and
     // every later one follow it. The move copies what the clause wrote to the vertex so far (issue #12824).
