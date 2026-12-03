@@ -79,6 +79,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 /**
  * Execution step for matching node patterns.
@@ -1133,7 +1134,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     for (final InListSeek seek : inListSeeks) {
       // no key type here: a RID spelled as text is not keyable by a numeric column (MultiTypeNodeIndexPlan), so the walk answers it
       // with the same reading of = (issue #11933)
-      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult, null);
+      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult, null, () -> countOfLabels(labels));
       if (keys == null) {
         // a list this row cannot resolve (an element that is a list, a value that is not one): the walk answers this row, and the
         // list of the next row may be one a seek answers
@@ -1497,7 +1498,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
       if (index == null)
         continue;
 
-      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult, index.getKeyTypes());
+      final List<Object[]> keys = resolveInListKeys(seek.in(), currentInputResult, index.getKeyTypes(),
+          () -> context.getDatabase().countType(type.getName(), true));
       if (keys != null && (bestKeys == null || keys.size() < bestKeys.size())) {
         bestIndex = index;
         bestProperty = seek.propertyName();
@@ -1515,6 +1517,26 @@ public class MatchNodeStep extends AbstractExecutionStep {
     return seek;
   }
 
+  /**
+   * The records a walk of the types the labels select reads at most: the sum of their counts, subtypes included, or of every vertex
+   * type for a node with no label. A type selected by two labels is counted twice, which only keeps a seek that a tighter count would have traded for the walk.
+   */
+  private long countOfLabels(final List<String> labels) {
+    final Schema schema = context.getDatabase().getSchema();
+    long total = 0L;
+    if (labels.isEmpty()) {
+      // No label: the walk reads the vertices of every type
+      for (final DocumentType type : schema.getTypes())
+        if (type instanceof VertexType)
+          total += context.getDatabase().countType(type.getName(), false);
+      return total;
+    }
+    for (final String label : labels)
+      if (schema.existsType(label))
+        total += context.getDatabase().countType(label, true);
+    return total;
+  }
+
   private TypeIndex singlePropertyIndex(final DocumentType type, final String propertyName) {
     for (final TypeIndex index : polymorphicIndexesOf(type)) {
       final List<String> indexProperties = index.getPropertyNamesIfExactKeyLookup();
@@ -1529,15 +1551,32 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * dropped because they equal nothing. A RID spelled as text is the id it stands for in a numeric column (issue #11933). Null
    * when the list cannot be resolved here or holds an element that is not a plain scalar, so the scan and the WHERE filter answer
    * it (and raise the error a non-list right side deserves).
+   * <p>
+   * Null as well when the whole right side is a list the statement computes ({@code range(0, $max)}, a variable a WITH bound to
+   * one) that holds more items than the scan reads records, and that the WHERE filter answers in constant time per record (a range
+   * from its bounds, a list it does not build again per record, of texts or of numbers and booleans of the kind of the indexed
+   * property, from a hash built once, see {@link InExpression#isAnsweredInConstantTime}), where the seek would build one key per item
+   * and look each up. A list the filter would walk or build for every record (one holding a null, a fraction, a temporal, one of
+   * another kind than the property, a comprehension that reads the row) is still sought, and so is any list but a range when no key
+   * type is known (issue #13966, as {@code NodeIndexSeek} since #11890). A list the caller passed is already in memory, and seeks as
+   * it always did.
+   *
+   * @param scanned the number of records the scan that answers in place of the seek reads, asked only for such a list
    */
-  private List<Object[]> resolveInListKeys(final InExpression in, final Result currentInputResult, final Type[] keyTypes) {
+  private List<Object[]> resolveInListKeys(final InExpression in, final Result currentInputResult, final Type[] keyTypes,
+      final LongSupplier scanned) {
     final List<Expression> list = in.getList();
     final List<Object> elements = new ArrayList<>();
     try {
       if (list.size() == 1) {
         final Object listValue = evaluator.evaluate(list.getFirst(), currentInputResult, context);
-        if (listValue instanceof Collection<?> collection)
+        if (listValue instanceof Collection<?> collection) {
+          if (RowIndependentValues.isComputedList(list.getFirst()) && collection.size() > scanned.getAsLong()
+              && InExpression.isAnsweredInConstantTime(list.getFirst(), collection,
+              keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null))
+            return null;
           elements.addAll(collection);
+        }
         else if (MultiValue.isSequenceArray(listValue))
           elements.addAll(MultiValue.getMultiValueAsList(listValue));
         else
