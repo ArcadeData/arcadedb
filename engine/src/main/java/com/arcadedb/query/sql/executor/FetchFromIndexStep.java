@@ -1080,8 +1080,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   }
 
   /**
-   * Widens the bounds of one seek that a DOUBLE or FLOAT key cannot hold (issue #8970), see {@link FloatingKeyBound}: the index
-   * rounds such a bound to the nearest key, which is not the bound a scan compares with. The lower side becomes the key below the
+   * Widens the bounds of one seek that a DOUBLE or FLOAT key cannot hold (issue #8970), or a DOUBLE or FLOAT bound of a DECIMAL key
+   * (issue #14700), see {@link FloatingKeyBound}: the index rounds such a bound to the nearest key, which is not the bound a scan
+   * compares with. The lower side becomes the key below the
    * rounded one and the upper side the key above it, both inclusive, so the seek holds every key the exact comparison can select;
    * {@link #keysSatisfyCondition} drops the others. An index with no key order (a hash one) cannot be widened, it keeps the rounded
    * key and its entries are checked all the same.
@@ -1209,7 +1210,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
   private static boolean hasFloatingKeyType(final byte[] keyTypes) {
     for (final byte keyType : keyTypes)
-      if (FloatingKeyBound.isFloating(keyType))
+      // a DECIMAL key reads a DOUBLE or FLOAT bound as every decimal that narrows to it (#14700)
+      if (FloatingKeyBound.isFloating(keyType) || keyType == BinaryTypes.TYPE_DECIMAL)
         return true;
     return false;
   }

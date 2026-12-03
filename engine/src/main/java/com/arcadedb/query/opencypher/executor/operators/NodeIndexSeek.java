@@ -24,6 +24,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -35,6 +36,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.serializer.BinaryTypes;
 
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -422,8 +424,26 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
     // An index inherited from a supertype spans every bucket in the hierarchy, so its cursor also yields
     // the parent's own records and every sibling child's. Those are not answers to (n:label) and are
     // dropped by the seek - the same thing the SQL plan for this query spells as FILTER ITEMS BY TYPE (#7021).
-    return new Seek(index, Labels.isInheritedIndex(index, label), keys, 1 + trailing.size() == index.getPropertyNames().size(),
-        false, 0);
+    return new Seek(index, Labels.isInheritedIndex(index, label), keys, 1 + trailing.size() == index.getPropertyNames().size()
+        && !widensDecimalKey(index, keys), false, 0);
+  }
+
+  private static boolean widensDecimalKey(final TypeIndex index, final List<Object[]> keys) {
+    for (final Object[] key : keys)
+      if (widensDecimalKey(index, key))
+        return true;
+    return false;
+  }
+
+  /**
+   * True when the key has a DOUBLE or FLOAT value on the leading DECIMAL key of an ordered index. The equality reads it as equal to
+   * every decimal that narrows to it, not to one key, so the seek reads the range around it and the equality, evaluated again on
+   * each vertex, decides (issue #14700).
+   */
+  private static boolean widensDecimalKey(final TypeIndex index, final Object[] key) {
+    final Type[] keyTypes = index.getKeyTypes();
+    return keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DECIMAL && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL,
+        key[0]) && index.supportsOrderedIterations();
   }
 
   /**
@@ -470,7 +490,12 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
    * ordered index, which only the range cursor can walk.
    */
   private static IndexCursor openCursor(final TypeIndex index, final boolean wholeKey, final Object[] key) {
-    return wholeKey ? index.get(key) : index.range(true, key, true, key, true);
+    if (wholeKey)
+      return index.get(key);
+    if (widensDecimalKey(index, key))
+      return index.range(true, new Object[] { FloatingKeyBound.below(BinaryTypes.TYPE_DECIMAL, key[0]) }, true,
+          new Object[] { FloatingKeyBound.above(BinaryTypes.TYPE_DECIMAL, key[0]) }, true);
+    return index.range(true, key, true, key, true);
   }
 
   /**
@@ -508,7 +533,7 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
       guard.check();
       final IndexCursor cursor = seek.wholeKey() ?
           seek.index().get(key, (int) Math.min(cap - read, Integer.MAX_VALUE)) :
-          seek.index().range(true, key, true, key, true);
+          openCursor(seek.index(), false, key);
       try {
         while (read < cap && cursor.hasNext()) {
           guard.checkPeriodically((int) ++read);

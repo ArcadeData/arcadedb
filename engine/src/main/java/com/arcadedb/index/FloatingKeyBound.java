@@ -58,9 +58,13 @@ public final class FloatingKeyBound {
    * True when {@code bound} is a number the floating point key type {@code keyType} cannot hold: an integer past the range a
    * double (2^53) or a float (2^24) holds exactly, or a {@code BigDecimal} that is not exactly a double (a float). A {@code Double}
    * or {@code Float} bound is not: it is read as the key it narrows to, on both sides (issue #8882). Allocates nothing for an
-   * integer or a floating point bound; a {@code BigDecimal} bound allocates its decimal reading of the key.
+   * integer or a floating point bound; a {@code BigDecimal} bound allocates its decimal reading of the key. On a DECIMAL key a
+   * finite {@code Double} or {@code Float} bound is lossy: the scan reads every decimal that narrows to it as equal (issue #14700).
    */
   public static boolean isLossy(final byte keyType, final Object bound) {
+    if (keyType == BinaryTypes.TYPE_DECIMAL)
+      // The scan reads a decimal as equal to a DOUBLE or FLOAT bound it narrows to (Type.numbersEqual): many keys, not one (#14700)
+      return (bound instanceof Double || bound instanceof Float) && Double.isFinite(((Number) bound).doubleValue());
     if (!isFloating(keyType))
       return false;
     final boolean isDouble = keyType == BinaryTypes.TYPE_DOUBLE;
@@ -87,6 +91,8 @@ public final class FloatingKeyBound {
   /** The key {@code bound} rounds to, in the key type: what the index stores, and what a lookup of an unordered index reports back. */
   public static Number rounded(final byte keyType, final Object bound) {
     final Number number = (Number) bound;
+    if (keyType == BinaryTypes.TYPE_DECIMAL)
+      return number;
     if (keyType == BinaryTypes.TYPE_DOUBLE)
       return number.doubleValue();
     return number.floatValue();
@@ -95,6 +101,8 @@ public final class FloatingKeyBound {
   /** The key one step below the one {@code bound} rounds to: the lower end of a seek that holds every key the bound can select. */
   public static Number below(final byte keyType, final Object bound) {
     final Number number = (Number) bound;
+    if (keyType == BinaryTypes.TYPE_DECIMAL)
+      return decimalStep(number, false);
     // not a ternary: the two branches would be promoted to one double type
     if (keyType == BinaryTypes.TYPE_DOUBLE)
       return Math.nextDown(number.doubleValue());
@@ -104,8 +112,21 @@ public final class FloatingKeyBound {
   /** The key one step above the one {@code bound} rounds to: the upper end of a seek that holds every key the bound can select. */
   public static Number above(final byte keyType, final Object bound) {
     final Number number = (Number) bound;
+    if (keyType == BinaryTypes.TYPE_DECIMAL)
+      return decimalStep(number, true);
     if (keyType == BinaryTypes.TYPE_DOUBLE)
       return Math.nextUp(number.doubleValue());
     return Math.nextUp(number.floatValue());
+  }
+
+  /**
+   * The exact value of a DOUBLE or FLOAT bound, one ulp of its own type up or down. Every decimal that narrows to the bound lies
+   * between the two. Computed in decimal, so the largest double does not step to an infinity.
+   */
+  private static BigDecimal decimalStep(final Number bound, final boolean up) {
+    // a float widens to double exactly
+    final BigDecimal exact = new BigDecimal(bound.doubleValue());
+    final BigDecimal ulp = new BigDecimal(bound instanceof Float f ? Math.ulp(f) : Math.ulp(bound.doubleValue()));
+    return up ? exact.add(ulp) : exact.subtract(ulp);
   }
 }
