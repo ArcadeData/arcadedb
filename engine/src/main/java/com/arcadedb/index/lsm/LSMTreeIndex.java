@@ -31,6 +31,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
@@ -670,11 +671,16 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * this instance (issue #12358). That is an {@link IndexReplacedException}, an {@link IndexException} as for an index dropped
    * or rebuilt under a statement, which plans the statement again on the current generation, and retryable on every wire; not
    * the {@link IllegalArgumentException} a missing or closed file is reported with, which a client takes for a bad request.
+   * <p>
+   * Nor the {@link ConcurrentModificationException} the page manager raises for a page of a file caught in the middle of its
+   * drop (issue #12139): marked dropped and closed, but still registered. A replica retiring the superseded files of a
+   * compaction leaves them in that state for a moment, and a read resolving them then failed the statement instead of planning
+   * it again (issue #13728).
    */
   private IndexCursor readLive(final Callable<IndexCursor> read) {
     try {
       return lock.executeInReadLock(read);
-    } catch (final IllegalArgumentException e) {
+    } catch (final IllegalArgumentException | ConcurrentModificationException e) {
       throw replacedOrSelf(mutable, getName(), e);
     }
   }
@@ -686,8 +692,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * created: on an HA replica the files a replicated compaction supersedes are deleted as soon as the generation that no
    * longer reads them is published, while a query of the previous generation may still be iterating (issue #12358).
    */
-  static RuntimeException replacedOrSelf(final LSMTreeIndexMutable read, final String indexName,
-      final IllegalArgumentException e) {
+  static RuntimeException replacedOrSelf(final LSMTreeIndexMutable read, final String indexName, final RuntimeException e) {
     final LSMTreeIndexCompacted subIndex = read.getSubIndex();
     if (!isRetired(read, read.getFileId()) && (subIndex == null || !isRetired(read, subIndex.getFileId())))
       return e;

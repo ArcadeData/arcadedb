@@ -106,6 +106,15 @@ public final class MixedPhase {
      * clock starts.
      */
     OperationLoop.Operation open(String loop, int thread, List<AutoCloseable> resources, AtomicLong answered) throws Exception;
+
+    /** The documents the ingest loops removed so far, across every window: none unless the corpus is kept steady. */
+    default long removed() {
+      return 0L;
+    }
+
+    /** Called after a lost window, before the counts are read back: what the loops held for removal can no longer be vouched for. */
+    default void forget() {
+    }
   }
 
   /** What the check reads from the database; the seam that lets a test hand it a wrong answer. */
@@ -120,6 +129,9 @@ public final class MixedPhase {
 
       /** The names of every type of the database. */
       List<String> types();
+
+      /** Drops {@code type} when it exists. */
+      void dropType(String type);
 
       @Override
       void close();
@@ -145,7 +157,24 @@ public final class MixedPhase {
   private String         lostReason;
 
   public MixedPhase(final ServerUnderTest server, final long seed, final Scale scale) {
-    this(baseDocs(scale), new RemoteLoops(server, seed, baseDocs(scale)), new RemoteProbe(server), joinBound(scale), CHECK_WAIT);
+    this(server, seed, scale, false);
+  }
+
+  /**
+   * @param steadyCorpus true to keep the documents at the base plus a tenth of it: once an ingest thread holds its share, each of
+   *                     its batches also removes its oldest one ({@link SteadyCorpus}). A soak needs it to tell a leak from the
+   *                     growth of the data (#13737).
+   */
+  public MixedPhase(final ServerUnderTest server, final long seed, final Scale scale, final boolean steadyCorpus) {
+    this(baseDocs(scale), new RemoteLoops(server, seed, baseDocs(scale), corpus(baseDocs(scale), steadyCorpus)), new RemoteProbe(server),
+        joinBound(scale), CHECK_WAIT);
+  }
+
+  private static SteadyCorpus corpus(final int baseDocs, final boolean steady) {
+    final int threads = THREADS[INGEST];
+    return steady ?
+        new SteadyCorpus(threads, SteadyCorpus.retainedBatches(baseDocs, threads, INGEST_BATCH)) :
+        SteadyCorpus.growing(threads);
   }
 
   MixedPhase(final long baseDocs, final Loops loops, final Probe probe, final Duration joinBound, final Duration checkWait) {
@@ -247,6 +276,7 @@ public final class MixedPhase {
     long searches = 0;
     long docs = 0;
     long points = 0;
+    final long removedBefore = loops.removed();
     boolean interrupted = false;
     final long start;
     final long end;
@@ -327,7 +357,7 @@ public final class MixedPhase {
         failures.add(LOOPS.get(SEARCH) + ": every one of the " + searches + " answers of the window was empty");
 
       if (failures.isEmpty()) {
-        expectedDocs += docs;
+        expectedDocs += docs - (loops.removed() - removedBefore);
         expectedPoints += points;
       } else
         lostReason = String.join("; ", failures);
@@ -367,7 +397,10 @@ public final class MixedPhase {
 
   /**
    * After a failed repetition: the threads it left alive get one more interrupt and the join bound, then the expectations
-   * become what the database holds. A thread alive even then keeps them lost: the window that follows fails too.
+   * become what the database holds. The scratch types the failed window left are dropped first, and the counts are read until
+   * two reads in a row agree, for at most {@link #CHECK_WAIT}: the server may still be committing a batch whose client was
+   * interrupted. A thread alive even then (nothing is dropped then), a drop that fails or counts still moving keep the expectations
+   * lost: the window that follows fails too.
    */
   private void rebaseline() throws InterruptedException {
     for (final Thread thread : stragglers)
@@ -377,15 +410,43 @@ public final class MixedPhase {
       if (joinUntil(thread, deadline))
         throw new InterruptedException("interrupted while joining the threads of an earlier window");
     stragglers.removeIf(t -> !t.isAlive());
-    try (final Probe.Reader reader = probe.open()) {
-      expectedDocs = reader.count(DOC_TYPE);
-      expectedPoints = reader.count(SENSOR_TYPE);
+    if (!stragglers.isEmpty()) {
+      // a live ddl thread may still be using a scratch type: nothing is dropped, and the expectations stay lost
+      lostReason = stragglers.size() + " loop thread(s) of an earlier window still alive";
+      return;
     }
-    if (stragglers.isEmpty()) {
+    loops.forget();
+    boolean settled = false;
+    try (final Probe.Reader reader = probe.open()) {
+      for (final String type : reader.types())
+        if (type.startsWith(SCRATCH_PREFIX))
+          try {
+            reader.dropType(type);
+          } catch (final RuntimeException e) {
+            LOGGER.warn("Dropping the leftover scratch type {} failed", type, e);
+            lostReason = "dropping the leftover scratch type " + type + " failed: " + e;
+            return;
+          }
+      final long settleBy = System.nanoTime() + checkWait.toNanos();
+      long docs = reader.count(DOC_TYPE);
+      long points = reader.count(SENSOR_TYPE);
+      do {
+        Thread.sleep(CHECK_POLL_MS);
+        final long nextDocs = reader.count(DOC_TYPE);
+        final long nextPoints = reader.count(SENSOR_TYPE);
+        settled = nextDocs == docs && nextPoints == points;
+        docs = nextDocs;
+        points = nextPoints;
+      } while (!settled && System.nanoTime() < settleBy);
+      expectedDocs = docs;
+      expectedPoints = points;
+    }
+    if (!settled)
+      lostReason = "the counts were still moving " + checkWait.toSeconds() + " s after an earlier failed window";
+    else {
       LOGGER.info("Mixed expectations read back after a failed window: {} documents, {} points", expectedDocs, expectedPoints);
       lostReason = null;
-    } else
-      lostReason = stragglers.size() + " loop thread(s) of an earlier window still alive";
+    }
   }
 
   /**
@@ -425,6 +486,7 @@ public final class MixedPhase {
     private final long            seed;
     private final int             baseDocs;
     private final AtomicLong      nextId;
+    private final SteadyCorpus    corpus;
     private final AtomicLong      nextScratch = new AtomicLong();
     private final AtomicLong      nextPoint   = new AtomicLong();
     // built once, outside every window: the operations only pick from them
@@ -433,8 +495,9 @@ public final class MixedPhase {
     private final String[]        bodies      = new String[POOL];
     private final String[]        embeddings  = new String[POOL];
 
-    private RemoteLoops(final ServerUnderTest server, final long seed, final int baseDocs) {
+    private RemoteLoops(final ServerUnderTest server, final long seed, final int baseDocs, final SteadyCorpus corpus) {
       this.server = server;
+      this.corpus = corpus;
       this.seed = seed;
       this.baseDocs = baseDocs;
       this.nextId = new AtomicLong(baseDocs);
@@ -472,7 +535,7 @@ public final class MixedPhase {
       final RemoteDatabase db = RemoteClients.open(server, DATABASE);
       resources.add(db);
       return switch (loop) {
-        case "ingest" -> ingest(db, random);
+        case "ingest" -> ingest(db, random, thread);
         case "search" -> search(db, random, thread, answered);
         case "compaction" -> compaction(db);
         case "ddl" -> ddl(db);
@@ -481,7 +544,7 @@ public final class MixedPhase {
       };
     }
 
-    private OperationLoop.Operation ingest(final RemoteDatabase db, final SplittableRandom random) {
+    private OperationLoop.Operation ingest(final RemoteDatabase db, final SplittableRandom random, final int thread) {
       final StringBuilder script = new StringBuilder(INGEST_BATCH * (WORDS_PER_DOC * 10 + DIM * 12));
       return () -> {
         script.setLength(0);
@@ -492,9 +555,44 @@ public final class MixedPhase {
           script.append("INSERT INTO ").append(DOC_TYPE).append(" SET id = ").append(first + i).append(", body = '").append(bodies[p])
               .append("', embedding = ").append(embeddings[p]).append(";\n");
         }
+        // a batch this thread saw commit, so the removal never races its insert
+        final long oldest = corpus.oldestToRemove(thread);
+        if (oldest != SteadyCorpus.NONE)
+          script.append("LET $removed = DELETE FROM ").append(DOC_TYPE).append(" WHERE id >= ").append(oldest).append(" AND id < ")
+              .append(oldest + INGEST_BATCH).append(";\n");
         script.append("COMMIT;");
-        db.command("sqlscript", script.toString()).close();
+        if (oldest == SteadyCorpus.NONE) {
+          db.command("sqlscript", script.toString()).close();
+          corpus.committed(thread, first, SteadyCorpus.NONE, 0L);
+          return;
+        }
+        script.append("\nRETURN $removed;");
+        final long removed;
+        try (final ResultSet rs = db.command("sqlscript", script.toString())) {
+          removed = removedCount(rs);
+        }
+        corpus.committed(thread, first, oldest, removed);
       };
+    }
+
+    // the count a DELETE answers; a script whose delete answered nothing readable fails the loop rather than guess
+    private static long removedCount(final ResultSet rs) {
+      if (!rs.hasNext())
+        throw new IllegalStateException("the delete of the steady corpus answered no count");
+      final Object count = rs.next().getProperty("count");
+      if (!(count instanceof Number n))
+        throw new IllegalStateException("the delete of the steady corpus answered no count: " + count);
+      return n.longValue();
+    }
+
+    @Override
+    public long removed() {
+      return corpus.removed();
+    }
+
+    @Override
+    public void forget() {
+      corpus.forget();
     }
 
     private OperationLoop.Operation search(final RemoteDatabase db, final SplittableRandom random, final int thread,
@@ -587,6 +685,11 @@ public final class MixedPhase {
               names.add(rs.next().getProperty("name"));
           }
           return names;
+        }
+
+        @Override
+        public void dropType(final String type) {
+          db.command("sql", "DROP TYPE " + type + " IF EXISTS UNSAFE").close();
         }
 
         @Override

@@ -1983,9 +1983,9 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // Note: For array concat expressions (||), nested projections are handled directly
     // on the ArrayConcatExpressionElement objects in visitArrayConcat, not here.
 
-    // Alias (AS identifier)
+    // Alias (AS? identifier)
     if (ctx.identifier() != null)
-      item.alias = (Identifier) visit(ctx.identifier());
+      item.alias = optionalAsAlias(ctx.identifier(), ctx.AS());
 
     return item;
   }
@@ -2185,13 +2185,78 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     if (ctx.identifier() != null && !ctx.identifier().isEmpty()) {
       fromItem.identifier = (Identifier) visit(ctx.identifier(0));
       if (ctx.identifier().size() > 1)
-        fromItem.alias = (Identifier) visit(ctx.identifier(1));
+        fromItem.alias = optionalAsAlias(ctx.identifier(1), ctx.AS());
     }
 
     // Handle modifiers if present - chain them using modifier.next
     fromItem.modifier = buildModifierChain(ctx.modifier());
 
     return fromItem;
+  }
+
+  /**
+   * Builds the alias of an {@code AS? identifier} position (a FROM target, a projection item, an UNWIND item), refusing a
+   * clause keyword written without {@code AS} (issue #13439).
+   * <p>
+   * The {@code identifier} rule accepts WHERE, LIMIT, SKIP, OFFSET, FETCH, WHILE, RETURNING and AS as names, and a lone ORDER or GROUP
+   * is a plain identifier because only "ORDER BY" and "GROUP BY" are tokens. So a clause that lost its body was read as the
+   * alias of what precedes it and the statement ran without the clause: {@code DELETE FROM person WHERE} deleted every record,
+   * {@code DELETE FROM person WHERE LIMIT 1} an arbitrary one, {@code UPDATE person SET a = 1 RETURN AFTER a WHERE} updated
+   * them all. Refused here, before anything executes, those statements are the syntax error they are in standard SQL, where
+   * these words are reserved. With AS, or quoted with backticks, they are aliases as before; the price is the statement that
+   * really meant one as a bare alias ({@code SELECT FROM person where WHERE age = 20}), which now needs either.
+   */
+  private Identifier optionalAsAlias(final SQLParser.IdentifierContext alias, final TerminalNode as) {
+    if (as == null && isBareClauseKeyword(alias.getStart()))
+      throw new CommandSQLParsingException(
+          "Syntax error: '" + alias.getText() + "' is a clause keyword, so written without AS it is read as an alias of what precedes it and the clause it stands for is lost. "
+              + "Complete the clause, or to use it as an alias write AS " + alias.getText() + " or quote it with backticks");
+    return (Identifier) visit(alias);
+  }
+
+  /**
+   * Refuses a projection item of an UPDATE or DELETE RETURN or RETURNING that is a clause keyword written without {@code AS}
+   * (issue #13439). The RETURN BEFORE|AFTER|COUNT projection is optional and the clauses come right after it, and RETURNING is
+   * the last clause of the statement, so in {@code UPDATE person SET a = 1 RETURN AFTER WHERE} or {@code DELETE FROM person
+   * RETURNING WHERE} the dangling WHERE is not an alias: it is read as the property to return, and the statement runs on every
+   * record. The same reading wins over the clause when the condition is a bare property, {@code RETURN AFTER WHERE active}: the
+   * item is the property WHERE aliased {@code active}, and the clause is dropped. With AS, with backticks, or as part of a longer
+   * expression, the word is a property as before.
+   */
+  private static void refuseBareClauseKeywordAsReturnItem(final SQLParser.ProjectionContext projection) {
+    for (final SQLParser.ProjectionItemContext item : projection.projectionItem()) {
+      final SQLParser.ExpressionContext expression = item.expression();
+      if (item.BANG() != null || item.AS() != null || item.nestedProjection() != null || expression.getStart() != expression.getStop()
+          || !isBareClauseKeyword(expression.getStart()))
+        continue;
+
+      final String keyword = expression.getText();
+      if (item.identifier() == null)
+        throw new CommandSQLParsingException("Syntax error: '" + keyword
+            + "' is a clause keyword and nothing valid follows it, so it would be read as the property to return and the clause ignored. "
+            + "Complete the clause, or to return a property with that name quote it with backticks");
+
+      final String name = item.identifier().getText();
+      throw new CommandSQLParsingException("Syntax error: '" + keyword + "' is a clause keyword followed by '" + name
+          + "', so it would be read as the property to return under the name '" + name + "' and the clause ignored. "
+          + "If it starts a clause, write a condition that is more than a bare name (for example " + keyword + " " + name
+          + " = true); to return a property with that name quote it with backticks or write AS");
+    }
+  }
+
+  /**
+   * The words that start a clause after a FROM target or a projection and that the {@code identifier} rule accepts as a name too.
+   * Every such clause start of the grammar belongs here: FETCH is the LIMIT spelling of issue #13772.
+   */
+  private static boolean isBareClauseKeyword(final Token token) {
+    return switch (token.getType()) {
+      case SQLParser.WHERE, SQLParser.LIMIT, SQLParser.SKIP_KW, SQLParser.OFFSET, SQLParser.FETCH, SQLParser.WHILE, SQLParser.RETURNING,
+           SQLParser.AS -> true;
+      // ORDER and GROUP are keywords only together with BY (ORDER_BY, GROUP_BY): alone they are plain identifiers. A quoted
+      // one is a QUOTED_IDENTIFIER and never gets here
+      case SQLParser.IDENTIFIER -> "ORDER".equalsIgnoreCase(token.getText()) || "GROUP".equalsIgnoreCase(token.getText());
+      default -> false;
+    };
   }
 
   /**
@@ -2357,7 +2422,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
 
     // Handle alias if present
     if (ctx.identifier() != null) {
-      fromItem.alias = (Identifier) visit(ctx.identifier());
+      fromItem.alias = optionalAsAlias(ctx.identifier(), ctx.AS());
     }
 
     return fromItem;
@@ -2373,7 +2438,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     fromItem.functionCall = (FunctionCall) visit(ctx.functionCall());
 
     if (ctx.identifier() != null)
-      fromItem.alias = (Identifier) visit(ctx.identifier());
+      fromItem.alias = optionalAsAlias(ctx.identifier(), ctx.AS());
 
     return fromItem;
   }
@@ -4870,11 +4935,17 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   }
 
   /**
-   * Visit LIMIT clause.
+   * Visit LIMIT clause. {@code LIMIT ALL} is no limit, so it builds none: the statement reads exactly as if it had no LIMIT.
+   * {@code FETCH FIRST|NEXT [n] ROW|ROWS ONLY} is {@code LIMIT n}, with {@code n} defaulting to 1 (issue #13772).
    */
   @Override
   public Limit visitLimit(final SQLParser.LimitContext ctx) {
+    if (ctx.ALL() != null)
+      return null;
+
     final Limit limit = new Limit();
+    if (ctx.expression() == null)
+      return limit.setValue(1);
 
     // The limit expression can be a number or an input parameter
     final Expression expr = (Expression) visit(ctx.expression());
@@ -5126,15 +5197,18 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // UNWIND expr1 [AS] alias1, expr2 [AS] alias2, ...: walk the children in order, since an alias belongs to the expression
     // right before it and any of them may be missing
     Expression pendingOperand = null;
+    TerminalNode pendingAs = null;
     for (final ParseTree child : ctx.children) {
       if (child instanceof final SQLParser.ExpressionContext exprCtx) {
         if (pendingOperand != null)
           addUnwindItem(unwind, pendingOperand, null);
         pendingOperand = (Expression) visit(exprCtx);
       } else if (child instanceof final SQLParser.IdentifierContext aliasCtx) {
-        addUnwindItem(unwind, pendingOperand, (Identifier) visit(aliasCtx));
+        addUnwindItem(unwind, pendingOperand, optionalAsAlias(aliasCtx, pendingAs));
         pendingOperand = null;
-      }
+        pendingAs = null;
+      } else if (child instanceof final TerminalNode terminal && terminal.getSymbol().getType() == SQLParser.AS)
+        pendingAs = terminal;
     }
     if (pendingOperand != null)
       addUnwindItem(unwind, pendingOperand, null);
@@ -5456,6 +5530,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       stmt.returnAfter = updateCtx.AFTER() != null;
       stmt.returnCount = updateCtx.COUNT() != null;
       if (updateCtx.projection() != null) {
+        refuseBareClauseKeywordAsReturnItem(updateCtx.projection());
         stmt.returnProjection = (Projection) visit(updateCtx.projection());
       }
     }
@@ -5464,6 +5539,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       if (updateCtx.RETURN() != null)
         throw new CommandSQLParsingException("UPDATE cannot have both RETURN and RETURNING: use one of them");
       stmt.returnAfter = true;
+      refuseBareClauseKeywordAsReturnItem(updateCtx.returningClause().projection());
       stmt.returnProjection = (Projection) visit(updateCtx.returningClause().projection());
     }
 
@@ -5685,6 +5761,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       if (stmt.returnBefore)
         throw new CommandSQLParsingException("DELETE cannot have both RETURN BEFORE and RETURNING: use one of them");
       stmt.returnBefore = true;
+      refuseBareClauseKeywordAsReturnItem(deleteCtx.returningClause().projection());
       stmt.returnProjection = (Projection) visit(deleteCtx.returningClause().projection());
     }
 

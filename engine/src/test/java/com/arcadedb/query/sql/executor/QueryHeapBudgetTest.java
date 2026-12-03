@@ -354,15 +354,18 @@ class QueryHeapBudgetTest {
   void aRidBitmapReportsWhatItsWordsTake() {
     final RidSet rids = new RidSet();
     rids.add(new RID(0, 1));
-    assertThat(rids.getAllocatedBytes()).as("the first block").isEqualTo(4096L * Long.BYTES);
+    final long onePage = rids.getAllocatedBytes();
+    assertThat(onePage).as("one page and its directory").isBetween(512L, 1024L);
 
-    // ONE RID FAR AWAY GROWS THE BITMAP OF ITS BUCKET UP TO ITS POSITION
+    // ONE RID FAR AWAY TAKES ITS OWN PAGE, NOT EVERY WORD UP TO ITS POSITION: ONLY THE DIRECTORY GROWS WITH THE POSITION
     rids.add(new RID(0, 1L << 24));
-    assertThat(rids.getAllocatedBytes()).isGreaterThanOrEqualTo((1L << 24) / 64 * Long.BYTES);
+    final long twoPages = rids.getAllocatedBytes();
+    assertThat(twoPages).isBetween(onePage + 512L, 128L * 1024);
     rids.add(new RID(1, 1));
     final long twoBuckets = rids.getAllocatedBytes();
+    assertThat(twoBuckets).isGreaterThan(twoPages);
     rids.add(new RID(1, 2));
-    assertThat(rids.getAllocatedBytes()).as("a RID in an allocated word takes nothing more").isEqualTo(twoBuckets);
+    assertThat(rids.getAllocatedBytes()).as("a RID in an allocated page takes nothing more").isEqualTo(twoBuckets);
 
     rids.clear();
     assertThat(rids.getAllocatedBytes()).isZero();
@@ -411,16 +414,15 @@ class QueryHeapBudgetTest {
     row.setProperty("age", 42);
     assertThat(HeapEstimator.estimate(row)).isEqualTo(HeapEstimator.RESULT_BYTES + 2L * HeapEstimator.HASH_ENTRY_BYTES + 50 + 16);
 
-    // Nested values count, down to a depth
-    final List<Object> deep = new ArrayList<>();
-    List<Object> level = deep;
+    // Nested values count at every level: a string of 1000 characters held by ten lists, one inside the other
+    final String text = "x".repeat(1000);
+    Object deep = text;
     for (int i = 0; i < 10; i++) {
-      final List<Object> next = new ArrayList<>();
-      next.add("x".repeat(1000));
-      level.add(next);
-      level = next;
+      final List<Object> list = new ArrayList<>();
+      list.add(deep);
+      deep = list;
     }
-    assertThat(HeapEstimator.estimate(deep)).isLessThan(10_000);
+    assertThat(HeapEstimator.estimate(deep)).isGreaterThanOrEqualTo(HeapEstimator.estimate(text));
   }
 
   private static void abandonTrackerHolding(final long bytes) {
@@ -989,6 +991,247 @@ class QueryHeapBudgetTest {
         }
       });
       return result[0];
+    }
+  }
+
+  /**
+   * Issue #10115: a TRAVERSE charged the heap budget ({@code arcadedb.queryMaxHeapRAM}) 24 bytes or so per record visited and
+   * nothing for its frontier, on the ground that the frontier never holds a record the visited set does not. That holds in count,
+   * not in bytes: a frontier entry is a row holding its record and its own {@code $path} and {@code $stack} lists, one identity per
+   * hop, so a wide frontier at the end of long paths held megabytes the budget never saw.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class TraverseFrontierHeap extends TestHelper {
+    private static final List<String> STRATEGIES = List.of("DEPTH_FIRST", "BREADTH_FIRST");
+
+    @AfterEach
+    void resetBudget() {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+    }
+
+    // Regression: #10115
+    /**
+     * A chain of 500 vertices ending on a hub of 5,000 leaves: once the hub is expanded the frontier holds 5,000 rows, each with its
+     * record and its metadata, some 3MB. Under a 1MB budget the traversal used to run; it now fails on the budget, and gives back
+     * what it took. The rows share the hops of their {@code $path} and {@code $stack} with the hub's (#14292), so it is the width of
+     * the frontier that is charged here, not the length of the paths.
+     */
+    @Test
+    void aWideFrontierAtTheEndOfLongPathsIsChargedToTheBudget() {
+      final int chain = 500;
+      final int leaves = 5_000;
+      createChain(chain, leaves);
+
+      QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+      final long baseline = QueryHeapBudget.getReservedBytes();
+
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+      for (final String strategy : STRATEGIES) {
+        assertThatThrownBy(() -> drain(traverse(strategy))).as(strategy)
+            .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
+        assertThat(QueryHeapBudget.getReservedBytes()).as(strategy).isLessThanOrEqualTo(baseline);
+      }
+
+      // with room, the same traversal answers what it always did, and gives everything back once closed
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(256L);
+      for (final String strategy : STRATEGIES) {
+        assertThat(drain(traverse(strategy))).as(strategy).isEqualTo(chain + leaves);
+        assertThat(QueryHeapBudget.getReservedBytes()).as(strategy).isLessThanOrEqualTo(baseline);
+      }
+    }
+
+    // Regression: #10115
+    /**
+     * The frontier gives back what an entry took as soon as the entry leaves it: a chain of 2,000 vertices holds one or two entries
+     * at a time, each with a path of up to 2,000 identities. Charged and never released, the entries would add up to some 30MB; the
+     * traversal fits a 1MB budget because the frontier is charged for what it holds, not for what went through it.
+     */
+    @Test
+    void theFrontierIsChargedForWhatItHoldsNotForWhatWentThroughIt() {
+      final int chain = 2_000;
+      createChain(chain, 0);
+
+      QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+      final long baseline = QueryHeapBudget.getReservedBytes();
+
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+      for (final String strategy : STRATEGIES) {
+        assertThat(drain(traverse(strategy))).as(strategy).isEqualTo(chain);
+        assertThat(QueryHeapBudget.getReservedBytes()).as(strategy).isLessThanOrEqualTo(baseline);
+      }
+    }
+
+    // Regression: #10115
+    /**
+     * A row handed downstream leaves the frontier: a client reading the rows one by one does not hold the traversal's charge for
+     * the rows it already read, and closing the result set before the end gives back what the frontier still holds.
+     */
+    @Test
+    void aResultSetClosedBeforeTheEndGivesTheFrontierBack() {
+      createChain(500, 5_000);
+
+      QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+      final long baseline = QueryHeapBudget.getReservedBytes();
+
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(256L);
+      for (final String strategy : STRATEGIES) {
+        try (final ResultSet rs = database.query("sql", "TRAVERSE out('Next') FROM (SELECT FROM Link WHERE k = 0) STRATEGY " + strategy)) {
+          for (int i = 0; i < 600; i++) {
+            assertThat(rs.hasNext()).as(strategy).isTrue();
+            rs.next();
+          }
+          // past the hub, its leaves fill the frontier: about 3MB, beyond what a query holds before reserving
+          assertThat(QueryHeapBudget.getReservedBytes()).as(strategy).isGreaterThan(baseline + QueryHeapTracker.UNRESERVED_BYTES);
+        }
+        assertThat(QueryHeapBudget.getReservedBytes()).as(strategy).isLessThanOrEqualTo(baseline);
+      }
+    }
+
+    // Regression: #10115
+    /**
+     * A row the post filter drops (the {@code WHERE} of the outer SELECT, pushed into the TRAVERSE) is never handed downstream, so
+     * only the filter gives its bytes back: a chain of 2,000 vertices none of which passes it would hold some 30MB if every row
+     * stayed charged until the step closes, against a 1MB budget. The rows that pass are charged and given back as any other.
+     */
+    @Test
+    void rowsAPostFilterDropsLeaveTheFrontierAtOnce() {
+      final int chain = 2_000;
+      createChain(chain, 0);
+
+      QueryHeapBudgetTestSupport.awaitNoReservationLeft();
+      final long baseline = QueryHeapBudget.getReservedBytes();
+
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(1L);
+      for (final String strategy : STRATEGIES) {
+        assertThat(drainFiltered(strategy, "@type = 'Leaf'")).as(strategy).isZero();
+        assertThat(QueryHeapBudget.getReservedBytes()).as(strategy).isLessThanOrEqualTo(baseline);
+
+        assertThat(drainFiltered(strategy, "k >= " + (chain - 10))).as(strategy).isEqualTo(10);
+        assertThat(QueryHeapBudget.getReservedBytes()).as(strategy).isLessThanOrEqualTo(baseline);
+      }
+    }
+
+    // Regression: #10115
+    /**
+     * The identities a {@code $path} or a {@code $stack} lists are the records' own, shared by every entry whose path runs through
+     * them: a frontier entry is charged a slot per hop for each list, not the identity in it, which the general estimate of a row
+     * would count again for every entry.
+     */
+    @Test
+    void aFrontierEntryCountsItsPathBySlots() {
+      final List<Object> shortPath = new ArrayList<>();
+      final List<Object> longPath = new ArrayList<>();
+      for (int i = 0; i < 1_000; i++) {
+        final RID rid = new RID(3, i);
+        if (i < 10)
+          shortPath.add(rid);
+        longPath.add(rid);
+      }
+      final long shortEntry = HeapEstimator.estimateTraverseEntry(entry(shortPath));
+      final long longEntry = HeapEstimator.estimateTraverseEntry(entry(longPath));
+      assertThat(longEntry - shortEntry).isEqualTo(2L * HeapEstimator.REFERENCE_BYTES * (longPath.size() - shortPath.size()));
+      // the general estimate counts every identity in full
+      assertThat(HeapEstimator.estimate(entry(longPath))).isGreaterThan(longEntry);
+      // what is not a path is counted as any other metadata
+      final TraverseResult withOther = entry(shortPath);
+      withOther.setMetadata("other", longPath);
+      assertThat(HeapEstimator.estimateTraverseEntry(withOther)).isGreaterThan(longEntry);
+    }
+
+    // Regression: #10115
+    /**
+     * A TRAVERSE row shares every hop of its {@code $path} and {@code $stack} but the last with the row it was reached from
+     * (#14292): it is charged one hop per list whatever its depth, or a deep traversal is charged the n squared slots the sharing
+     * no longer allocates and trips the budget long before the heap holds that much. An array kept for a read by position is
+     * charged once the list holds one.
+     */
+    @Test
+    void aFrontierEntryOfSharedHopsIsChargedItsOwnHopOnly() {
+      TraverseHops shortPath = TraverseHops.emptyPath();
+      TraverseHops longPath = TraverseHops.emptyPath();
+      for (int i = 0; i < 1_000; i++) {
+        final RID rid = new RID(3, i);
+        if (i < 10)
+          shortPath = shortPath.with(rid);
+        longPath = longPath.with(rid);
+      }
+      final long shortEntry = HeapEstimator.estimateTraverseEntry(entry(shortPath, shortPath.reversed()));
+      final long longEntry = HeapEstimator.estimateTraverseEntry(entry(longPath, longPath.reversed()));
+      assertThat(longEntry).isEqualTo(shortEntry);
+
+      // ITERATING THE PATH (A PROJECTION, A SERIALIZER) KEEPS NO ARRAY, A READ BY POSITION DOES AND IS CHARGED FOR IT
+      int iterated = 0;
+      for (final Object hop : longPath)
+        assertThat(hop).isEqualTo(new RID(3, iterated++));
+      assertThat(iterated).isEqualTo(1_000);
+      assertThat(longPath.cachedSlots()).isZero();
+      assertThat(longPath.get(999)).isEqualTo(new RID(3, 999));
+      assertThat(longPath.cachedSlots()).isEqualTo(1_000);
+      assertThat(HeapEstimator.estimateTraverseEntry(entry(longPath, longPath.reversed())) - longEntry).isEqualTo(
+          // AN ARRAY'S HEADER AND ITS SLOTS
+          16L + HeapEstimator.REFERENCE_BYTES * 1_000L);
+    }
+
+    private static TraverseResult entry(final List<Object> path, final List<Object> stack) {
+      final TraverseResult entry = new TraverseResult();
+      entry.setMetadata("$depth", path.size() - 1);
+      entry.setMetadata("$path", path);
+      entry.setMetadata("$stack", stack);
+      return entry;
+    }
+
+    private static TraverseResult entry(final List<Object> path) {
+      final TraverseResult entry = new TraverseResult();
+      entry.setMetadata("$depth", path.size() - 1);
+      entry.setMetadata("$path", new ArrayList<>(path));
+      final List<Object> stack = new ArrayList<>(path);
+      Collections.reverse(stack);
+      entry.setMetadata("$stack", stack);
+      return entry;
+    }
+
+    private static String traverse(final String strategy) {
+      return "SELECT count() AS c FROM (TRAVERSE out('Next') FROM (SELECT FROM Link WHERE k = 0) STRATEGY " + strategy + ")";
+    }
+
+    /**
+     * The rows of the traversal that pass {@code where}, which the planner pushes into the TRAVERSE step as its post filter. The
+     * plan is checked for it: with a filter step of its own after the traversal, every row would leave the TRAVERSE by being
+     * handed downstream and the test would say nothing about the filter.
+     */
+    private long drainFiltered(final String strategy, final String where) {
+      final String sql = "SELECT count() AS c FROM (TRAVERSE out('Next') FROM (SELECT FROM Link WHERE k = 0) STRATEGY " + strategy
+          + ") WHERE " + where;
+      try (final ResultSet rs = database.query("sql", sql)) {
+        assertThat(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).as(sql).doesNotContain("FILTER ITEMS WHERE");
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+
+    /** {@code chain} vertices linked one after the other, the last one linked to {@code leaves} leaves. */
+    private void createChain(final int chain, final int leaves) {
+      database.command("sql", "CREATE VERTEX TYPE Link");
+      database.command("sql", "CREATE VERTEX TYPE Leaf");
+      database.command("sql", "CREATE EDGE TYPE Next");
+      database.transaction(() -> {
+        MutableVertex previous = null;
+        for (int i = 0; i < chain; i++) {
+          final MutableVertex v = database.newVertex("Link").set("k", i).save();
+          if (previous != null)
+            previous.newEdge("Next", v);
+          previous = v;
+        }
+        for (int i = 0; i < leaves; i++)
+          previous.newEdge("Next", database.newVertex("Leaf").set("k", i).save());
+      });
+    }
+
+    private long drain(final String sql) {
+      try (final ResultSet rs = database.query("sql", sql)) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
     }
   }
 }

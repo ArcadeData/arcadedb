@@ -545,6 +545,11 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     return type.getName();
   }
 
+  /** The type this index belongs to. */
+  public DocumentType getDocumentType() {
+    return type;
+  }
+
   @Override
   public List<String> getPropertyNames() {
     checkIsValid();
@@ -1132,6 +1137,15 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    */
   public List<Bucket> getBucketsWithoutIndex() {
     return type == null ? List.of() : findBucketsWithoutIndex(type.getBuckets(true), false, false);
+  }
+
+  /**
+   * The buckets the index covers that have no FILLED bucket index in this index, the ones {@link #isComplete()} counts as missing: a
+   * bucket index created and not filled yet ({@link IndexInternal#isAwaitingFill()}) does not cover its bucket. Empty when the index
+   * is complete. This answers which buckets a read through the index would miss.
+   */
+  public List<Bucket> getBucketsWithoutFilledIndex() {
+    return type == null ? List.of() : findBucketsWithoutIndex(type.getBuckets(true), false, true);
   }
 
   /** A type index is never filled itself: its bucket indexes are, each one flagged on its own. */

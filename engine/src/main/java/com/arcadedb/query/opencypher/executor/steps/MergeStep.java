@@ -34,6 +34,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
@@ -54,6 +55,7 @@ import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.CypherVertexReload;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
@@ -116,6 +118,7 @@ public class MergeStep extends AbstractExecutionStep {
   private final MergeClause        mergeClause;
   private final ExpressionEvaluator evaluator;
   private final SetClauseApplier    setApplier;
+  private final SelectionPredicates selection;
   // The SET clause that follows this MERGE and that this step applies itself (issue #8735), and what that takes
   private       SetClause           absorbedSet;
   private       SetClauseApplier    absorbedSetApplier;
@@ -130,6 +133,8 @@ public class MergeStep extends AbstractExecutionStep {
   private       OperationHeapLimit  heapLimit;
   // No clause after this one reads the rows: they are handed out as they are written, one pull batch at a time (issue #12656)
   private       boolean             streamsRows;
+  // A clause after this one writes too: each row is handed out once written, so the rows reach it in their order (#13120)
+  private       boolean             oneRowAtATime;
   // The index the last call of tryFindByIndex read, null when it read none. Set by every call, read right after it (issue #12483)
   private       TypeIndex           lastLookupIndex;
   // The index that answered the existence check of the path the last findAllMatchingPaths looked for, null when a walk did. Set by
@@ -147,10 +152,20 @@ public class MergeStep extends AbstractExecutionStep {
 
   public MergeStep(final MergeClause mergeClause, final CommandContext context,
                    final CypherFunctionFactory functionFactory) {
+    this(mergeClause, context, functionFactory, SelectionPredicates.NONE);
+  }
+
+  /**
+   * @param selection the predicates that selected the records the actions of the MERGE (and a SET it absorbs) write: those of the
+   *                  clauses before it and of its own pattern, evaluated again on a target reloaded with changed content (#12593)
+   */
+  public MergeStep(final MergeClause mergeClause, final CommandContext context,
+                   final CypherFunctionFactory functionFactory, final SelectionPredicates selection) {
     super(context);
     this.mergeClause = mergeClause;
     this.evaluator = new ExpressionEvaluator(functionFactory);
-    this.setApplier = SetClauseApplier.forMergeAction(context, this.evaluator);
+    this.selection = selection;
+    this.setApplier = SetClauseApplier.forMergeAction(context, this.evaluator, selection);
   }
 
   @Override
@@ -219,7 +234,7 @@ public class MergeStep extends AbstractExecutionStep {
           if (writesForEveryRowFirst)
             heapLimit = OperationHeapLimit.of(context, "MERGE read/write barrier");
           try {
-            while ((writesForEveryRowFirst || buffer.size() < n) && prevResults.hasNext()) {
+            while ((writesForEveryRowFirst || buffer.size() < (oneRowAtATime ? 1 : n)) && prevResults.hasNext()) {
               if (guard != null)
                 guard.check();
               final Result inputResult = prevResults.next();
@@ -228,6 +243,10 @@ public class MergeStep extends AbstractExecutionStep {
                 if (context.isProfiling())
                   rowCount++;
 
+                // An earlier row's ON CREATE / ON MATCH label write may have replaced a node this row is bound to, which a
+                // pattern of the MERGE then starts from: merged against the live record, not the deleted one (issue #13655).
+                // Free while the statement replaced nothing
+                labelReplacements.redirect(inputResult);
                 final List<Result> mergedResults = executeMerge(inputResult, labelReplacements);
                 buffer.addAll(mergedResults);
                 if (heapLimit != null)
@@ -1010,6 +1029,8 @@ public class MergeStep extends AbstractExecutionStep {
       final boolean skipSelfLoops, final ResultInternal current, final Object[] trace, final List<TracedResult> rightResults) {
     for (final Edge edge : edgesOf(currentVertex, edgeDir, relType, nextPattern, current)) {
       matchStep();
+      if (tookEdge(trace, edge))
+        continue;
       if (skipSelfLoops && isSelfLoop(edge))
         continue;
       if (relProps != null && !matchesProperties(edge, relProps))
@@ -1078,6 +1099,8 @@ public class MergeStep extends AbstractExecutionStep {
       final boolean skipSelfLoops, final ResultInternal current, final Object[] trace, final List<Result> results) {
     for (final Edge edge : edgesOf(currentVertex, edgeDir, relType, prevPattern, current)) {
       matchStep();
+      if (tookEdge(trace, edge))
+        continue;
       if (skipSelfLoops && isSelfLoop(edge))
         continue;
       if (relProps != null && !matchesProperties(edge, relProps))
@@ -1270,6 +1293,8 @@ public class MergeStep extends AbstractExecutionStep {
     final NodePattern nextPattern = pathPattern.getNode(nodeIndex + 1);
     for (final Edge edge : edgesOf(vertex, edgeDir, relType, nextPattern, currentResult)) {
       matchStep();
+      if (tookEdge(trace, edge))
+        continue;
       try {
         if (relProps != null && !matchesProperties(edge, relProps))
           continue;
@@ -1294,6 +1319,8 @@ public class MergeStep extends AbstractExecutionStep {
     if (relPattern.getDirection() == Direction.BOTH) {
       for (final Edge edge : edgesOf(vertex, Vertex.DIRECTION.IN, relType, nextPattern, currentResult)) {
         matchStep();
+        if (tookEdge(trace, edge))
+          continue;
         try {
           if (isSelfLoop(edge) || (relProps != null && !matchesProperties(edge, relProps)))
             continue;
@@ -1447,9 +1474,31 @@ public class MergeStep extends AbstractExecutionStep {
    * from the row's variable bindings alone (issue #7169).
    */
   private static Object[] newPathTrace(final PathPattern pathPattern) {
-    // No path variable, nothing to reconstruct: the walk carries a null trace and every step below is a no-op,
-    // so an ordinary MERGE - the overwhelmingly common one, and a bulk-load hot path - allocates nothing extra.
-    return pathPattern.hasPathVariable() ? new Object[2 * pathPattern.getRelationshipCount() + 1] : null;
+    // The walk carries the elements it took when the pattern names a path to rebuild, and when it has several relationships, which
+    // must be told apart from the ones already taken (issue #14096). An ordinary single-hop MERGE - the overwhelmingly common one, and
+    // a bulk-load hot path - carries a null trace, and every step below is a no-op, so it allocates nothing extra.
+    return pathPattern.hasPathVariable() || pathPattern.getRelationshipCount() > 1 ? new Object[2 * pathPattern.getRelationshipCount() + 1]
+        : null;
+  }
+
+  /**
+   * Whether the walk already bound {@code edge} to another relationship of the pattern: a relationship is bound once per pattern, so
+   * the pattern is not found through one edge used for two of its relationships, and MERGE creates what is missing (issue #14096).
+   * Edges are told apart as {@link LightEdgeRID#isSameEdge} does: parallel lightweight twins are two edges.
+   * <p>
+   * Relies on the slot layout of {@link #newPathTrace}: the relationships are the odd slots (the nodes are the even ones), and an
+   * odd slot not filled yet is null. A change to that layout has to change this scan too.
+   */
+  private static boolean tookEdge(final Object[] trace, final Edge edge) {
+    if (trace == null)
+      return false;
+    final RID rid = edge.getIdentity();
+    if (rid == null)
+      return false;
+    for (int slot = 1; slot < trace.length; slot += 2)
+      if (trace[slot] instanceof Edge taken && taken.getIdentity() != null && LightEdgeRID.isSameEdge(taken.getIdentity(), rid))
+        return true;
+    return false;
   }
 
   /** Branches the trace so a sibling walk of the same prefix cannot see this branch's later steps. */
@@ -1812,7 +1861,8 @@ public class MergeStep extends AbstractExecutionStep {
     } else if (!isRelationshipSetFoldable(pathPattern, setClause))
       return false;
     absorbedSet = setClause;
-    absorbedSetApplier = SetClauseApplier.forSetClause(context, evaluator);
+    // The SET follows the MERGE directly, so the predicates in force at it are the MERGE's own
+    absorbedSetApplier = SetClauseApplier.forSetClause(context, evaluator, selection);
     return true;
   }
 
@@ -2203,6 +2253,16 @@ public class MergeStep extends AbstractExecutionStep {
   /** Called when this step ends the statement: nothing reads its rows, so it does not hold them until every row has written. */
   public void streamRows() {
     streamsRows = true;
+  }
+
+  /**
+   * Called when no clause after this one reads what it writes but one of them writes too: the rows are handed out one at a time
+   * as they are written, so the write of a row and the writes the clauses after it make for that row run before the next row,
+   * in the order of the rows, as in Neo4j (issue #13120).
+   */
+  public void streamRowsOneAtATime() {
+    streamsRows = true;
+    oneRowAtATime = true;
   }
 
   private void releaseHeap() {

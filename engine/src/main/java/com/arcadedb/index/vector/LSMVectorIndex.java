@@ -580,6 +580,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private volatile Runnable afterPagesParsedForTest;
   // Run by a storeVectorsInGraph build between publishing the on-heap graph and swapping in the on-disk one (issue #12380)
   private volatile Runnable beforeOnDiskGraphSwapForTest;
+  // Run by a search before it takes the database and index read locks, after it has read the counts it bounds its allow-list with, so
+  // a test can commit in between (issue #13262)
+  private volatile Runnable beforeSearchLocksForTest;
   // Run by the load of a persisted graph between its "nothing was deleted" check and the walk that derives the ordinal map, so a
   // test can commit a re-embed in between (issue #13343)
   private volatile Runnable beforeOrdinalWalkForTest;
@@ -10317,6 +10320,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   private <T> T underSearchLocks(final String failure, final ImmutableGraphIndex fromMemory, final Callable<T> search) {
     failIfFileRetired(fromMemory);
+    final Runnable beforeLocks = beforeSearchLocksForTest;
+    if (beforeLocks != null)
+      beforeLocks.run();
     final T answered = getDatabase().executeInReadLock(() -> {
       lock.readLock().lock();
       try {
@@ -10404,6 +10410,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return cause == null ? new ConcurrentModificationException(message) : new ConcurrentModificationException(message, cause);
   }
 
+  /**
+   * The most rows a search can ask of this index: {@code requested} bounded by the candidates it can address, the persisted vectors
+   * plus the delta buffer plus the rows of the calling transaction (issue #5924). Read under the index read lock it is exact, because
+   * a commit applies its vectors under the write lock. Read without it, as the allow-list's bound is, a commit can land afterwards, and
+   * a search run with the stale value answers only the nearest rows it names, cutting the farthest live ones off an exhaustive
+   * answer (issue #13262).
+   */
+  private int addressableRows(final int requested, final TransactionVectorOverlay overlay) {
+    return Math.min(requested, Math.max(vectorIndex().size(), 0) + deltaVectors.size() + pendingCount(overlay));
+  }
+
   private List<Pair<RID, Float>> searchNeighbors(final float[] queryVector, final int requestedK, final int efSearch,
       final Set<RID> allowList, final WorkGuard guard) {
     // Track search metrics
@@ -10457,9 +10474,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // of trusting the caller's raw value. Several call sites below treat k as an eager allocation size
       // - the ArrayList results buffers, and mergeWithDeltaScan's own `new PriorityQueue<>(k, ...)` - so a
       // caller-controlled k near Integer.MAX_VALUE (reachable once an overflowing Cypher/SQL argument
-      // saturates instead of wrapping) would otherwise attempt a multi-GB allocation. A stale read of
-      // vectorIndex.size()/deltaVectors.size() here only makes the clamp slightly conservative, never
-      // unsafe, so it deliberately isn't taken under the read lock below.
+      // saturates instead of wrapping) would otherwise attempt a multi-GB allocation.
+      //
+      // Issue #13262: this value is read before the read lock and is only the bound of the allow-list's copy below. A commit can land
+      // between here and the lock, so as the k of the search it was short of the live count, and an exhaustive search (k at or above
+      // the live count) answered the nearest k rows and silently left the farthest live ones out. The search takes its k again under
+      // the read lock, where no writer can move the counts. The bound of the allow-list's copy may then be lower than the live count
+      // (the count grew since): allowListShare keeps a list with more members here than the bound as it is instead of copying it,
+      // so a lower bound costs a copy, never a row of the answer.
       // The overlay's rows count toward the addressable candidates too: without them a search inside a transaction
       // that wrote the only rows there are would clamp k to zero and return nothing.
       //
@@ -10469,15 +10491,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // Integer.MAX_VALUE, not a k one larger than the live count. Subtracting would cost a pass over the
       // superseded set on every search to tighten an allocation by a handful of entries, and an under-estimate
       // here would drop rows the caller asked for.
-      final int k = Math.min(requestedK, Math.max(vectorIndex().size(), 0) + deltaVectors.size() + pendingCount(overlay));
+      final int rowsBound = addressableRows(requestedK, overlay);
 
       // The members of the allow-list in this bucket (issue #11765), taken before the read lock: a list with none answers here
       // with nothing, where an empty one would be no filter at all
-      final Set<RID> allowedRIDs = allowListShare(allowList, k, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, guard);
+      final Set<RID> allowedRIDs = allowListShare(allowList, rowsBound, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, guard);
       if (allowedRIDs != null && allowedRIDs.isEmpty() && !allowList.isEmpty())
         return Collections.emptyList();
 
       return underSearchLocks("Error performing vector search", fromMemory, () -> {
+        // The counts of this index cannot change under the read lock, so the k of the search is exact here (issue #13262)
+        final int k = addressableRows(requestedK, overlay);
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph yet — still return delta-only results if available, and the calling transaction's own
           // uncommitted rows are such results too (issue #7378): an empty index written to inside one transaction
@@ -10631,8 +10655,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
           requested = Math.min(k, availableVectors);
           expectedResults = capByAllowList(requested, allowedRIDs);
         }
+        // Issue #13149: a member of a plain allow-list that has no vector here (a sparse property, which only some records carry)
+        // can never be answered, so the list's size is a budget no complete answer meets. Still short, the budget is capped by the
+        // members the index can answer, counted only up to the budget itself
+        int answerableMembers = -1;
+        if (results.size() < expectedResults && isPlainAllowList(allowedRIDs)) {
+          answerableMembers = countAnswerableMembers(allowedRIDs, overlay, expectedResults, guard);
+          expectedResults = Math.min(expectedResults, answerableMembers);
+        }
         if (results.size() < expectedResults) {
-          logShortfallCompletion(results.size(), expectedResults, availableVectors, allowedRIDs, requested);
+          logShortfallCompletion(results.size(), expectedResults, availableVectors, allowedRIDs, requested, answerableMembers);
           metrics.incrementBruteForceScans();
           bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
         }
@@ -10653,10 +10685,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
   /**
    * The log line of the issue #3722 shortfall fallback, before the scan that completes the answer. Issue #6502: see
    * {@link #shortfallIsAllowListDriven}'s javadoc for why it is split. {@code requested} is the rows asked of this index
-   * before the allow-list's size capped them (issue #11765).
+   * before the allow-list's size capped them (issue #11765). {@code answerableMembers} is how many members of a plain allow-list
+   * this index can answer, counted up to the budget, or -1 when they were not counted (issue #13149): a list whose members with a
+   * vector here are fewer than requested is as narrow as a list that short, whatever its size.
    */
   private void logShortfallCompletion(final int found, final int expectedResults, final int availableVectors,
-      final Set<RID> allowedRIDs, final int requested) {
+      final Set<RID> allowedRIDs, final int requested, final int answerableMembers) {
     if (allowedRIDs instanceof PredicateRidSet)
       LogManager.instance().log(this, Level.FINE, """
               Graph search returned only %d results (expected %d, available %d) for index %s - the allow-list is a \
@@ -10669,6 +10703,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
               allow-list has only %d entries for this index, which is fewer than requested, so completing the answer \
               with a brute-force scan of the allow-list is expected, not a sign the graph needs rebuilding""", found,
           expectedResults, availableVectors, indexName, allowedRIDs.size());
+    else if (answerableMembers >= 0 && answerableMembers < requested)
+      LogManager.instance().log(this, Level.FINE, """
+              Graph search returned only %d results (expected %d, available %d) for index %s - only %d of the %d \
+              entries of the RID allow-list have a vector in this index, which is fewer than requested, so completing the \
+              answer with a brute-force scan of the allow-list is expected, not a sign the graph needs rebuilding""", found,
+          expectedResults, availableVectors, indexName, answerableMembers, allowedRIDs.size());
     else
       LogManager.instance().log(this, Level.WARNING, """
               Graph search returned only %d results (expected %d, available %d) for index %s - \
@@ -11804,18 +11844,20 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final TransactionVectorOverlay overlay = transactionOverlay();
 
       // Issue #5924: see findNeighborsFromVector's matching clamp - k drives the same eager
-      // ArrayList/PriorityQueue allocation sizes below, so it needs the same bound.
-      final int k = Math.min(requestedK, Math.max(vectorIndex().size(), 0) + deltaVectors.size() + pendingCount(overlay));
+      // ArrayList/PriorityQueue allocation sizes below, so it needs the same bound. Read before the read lock it only bounds the
+      // allow-list's copy: the k of the search is taken again under the lock (issue #13262).
+      final int rowsBound = addressableRows(requestedK, overlay);
 
       // The members of the allow-list in this bucket (issue #11765); see searchNeighbors. The setting is the one the pre-filter
       // plan below is gated by
-      final Set<RID> allowedRIDs = allowListShare(allowList, k, rerank ?
+      final Set<RID> allowedRIDs = allowListShare(allowList, rowsBound, rerank ?
           GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY :
           GlobalConfiguration.VECTOR_INDEX_PREFILTER_APPROXIMATE_MAX_SELECTIVITY, guard);
       if (allowedRIDs != null && allowedRIDs.isEmpty() && !allowList.isEmpty())
         return Collections.emptyList();
 
       final List<Pair<RID, Float>> answered = underSearchLocks("Error performing PQ approximate search", fromMemory, () -> {
+        final int k = addressableRows(requestedK, overlay);
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph yet - still return delta-only results if available.
           //
@@ -11987,7 +12029,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // Reached only when the guard above refused the graph/PQ pair - every other path returns from inside the
       // block. Outside the locks on purpose: this can rebuild, which takes the write lock.
-      return findNeighborsFromVector(queryVector, k, efSearch, allowedRIDs, guard);
+      return findNeighborsFromVector(queryVector, requestedK, efSearch, allowedRIDs, guard);
     } finally {
       if (!handedOffToExactSearch) {
         // Track search latency (convert nanos to ms for consistency)
@@ -12350,9 +12392,44 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * nothing about how many rows it accepts, so it caps nothing.
    */
   private static int capByAllowList(final int expectedResults, final Set<RID> allowedRIDs) {
-    if (allowedRIDs != null && !allowedRIDs.isEmpty() && !(allowedRIDs instanceof PredicateRidSet))
+    if (isPlainAllowList(allowedRIDs))
       return Math.min(expectedResults, allowedRIDs.size());
     return expectedResults;
+  }
+
+  /** An allow-list that names its members, which a predicate does not: the only kind whose members can be counted. */
+  private static boolean isPlainAllowList(final Set<RID> allowedRIDs) {
+    return allowedRIDs != null && !allowedRIDs.isEmpty() && !(allowedRIDs instanceof PredicateRidSet);
+  }
+
+  /**
+   * Issue #13149: how many rows a search restricted to the plain allow-list {@code allowedRIDs} can return from this index,
+   * counted up to {@code cap}: the live vectors of its members, without the ones the calling transaction superseded, plus the rows
+   * of its members the transaction wrote. A member with no vector here (a sparse property: the record does not carry it) is never
+   * answered, so a list mostly made of such members left every search short of the list's size, paying a completion scan that
+   * found nothing and logging a WARNING about a healthy graph.
+   * <p>
+   * The pending rows are counted, not left out: the answer holds them, so a budget without them would let each one hide a
+   * committed member the walk did not reach (the issue #13128 trap). Linear in the list, and asked only of a search already
+   * short, whose completion scan is linear in the list as well. Called under the search's read lock.
+   *
+   * @param guard the bound of the search
+   */
+  private int countAnswerableMembers(final Set<RID> allowedRIDs, final TransactionVectorOverlay overlay, final int cap,
+      final WorkGuard guard) {
+    int count = overlay == null ? 0 : overlay.pendingCountIn(allowedRIDs, cap);
+    final VectorLocationIndex locations = vectorIndex();
+    int examined = 0;
+    for (final RID rid : allowedRIDs) {
+      if (count >= cap)
+        break;
+      if (guard != null)
+        guard.checkPeriodically(++examined);
+      if (overlay != null && overlay.supersedes(rid))
+        continue;
+      count += locations.getVectorIdsForRid(rid).length;
+    }
+    return count;
   }
 
   /** {@code overlay.supersededRIDs()}, or {@code null} when there is no overlay. */
@@ -13323,7 +13400,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // scheduleCompaction() inside async().compact() flips AVAILABLE -> COMPACTION_SCHEDULED, so a second commit
       // arriving while one is still pending is a no-op instead of a queue of redundant rewrites.
-      ((DatabaseAsyncExecutorImpl) getDatabase().async()).compact(this);
+      DatabaseAsyncExecutorImpl.compactUnlessClosing(getDatabase(), this);
     } catch (final Exception e) {
       // Scheduling must never fail the commit that just succeeded - the file simply stays as it is and the next
       // commit, or an explicit COMPACT INDEX, picks it up. On a closing database (the async executor is already
@@ -15186,6 +15263,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
     beforeOnDiskGraphSwapForTest = hook;
   }
 
+  void setBeforeSearchLocksForTest(final Runnable hook) {
+    beforeSearchLocksForTest = hook;
+  }
+
   /** Whether the resident graph has a node for {@code vectorId}. */
   private boolean graphHolds(final int vectorId) {
     final int[] ordinalMap = ordinalToVectorId;
@@ -15260,6 +15341,42 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * Applies the pages of this index that one replicated or recovered transaction wrote, in the order a parse of the files
+   * reads them: the compacted file first, then the mutable one, each by ascending page number (issue #13216).
+   * <p>
+   * The order matters because the location index applies an entry over whatever it holds, and a live entry read after a
+   * tombstone of the same id lifts it (LSM merge-on-read, see {@link VectorLocationIndex#addOrUpdate}). A transaction lists
+   * its pages in no particular order, so a page holding the live entry of an id applied after the later page holding its
+   * tombstone brought the superseded vector back. Ids are only ever appended, so page order is write order.
+   *
+   * @param pages    the pages of this index the transaction wrote; reordered in place
+   * @param fromPeer see {@link #applyReplicatedPageUpdate(MutablePage, boolean)}
+   */
+  public void applyReplicatedPageUpdates(final List<MutablePage> pages, final boolean fromPeer) {
+    if (pages.size() > 1) {
+      final LSMVectorIndexCompacted compacted = compactedSubIndex;
+      sortInParseOrder(pages, compacted != null ? compacted.getFileId() : -1);
+    }
+    for (int i = 0; i < pages.size(); i++)
+      applyReplicatedPageUpdate(pages.get(i), fromPeer);
+  }
+
+  /**
+   * Sorts the pages of one index in the order a parse of its files reads them: the pages of the compacted file first, then the
+   * others, each by ascending page number.
+   *
+   * @param compactedFileId the file id of the compacted sub-index, or -1 when the index has none
+   */
+  static void sortInParseOrder(final List<MutablePage> pages, final int compactedFileId) {
+    pages.sort((a, b) -> {
+      final boolean aCompacted = a.getPageId().getFileId() == compactedFileId;
+      if (aCompacted != (b.getPageId().getFileId() == compactedFileId))
+        return aCompacted ? -1 : 1;
+      return Integer.compare(a.getPageId().getPageNumber(), b.getPageId().getPageNumber());
+    });
+  }
+
+  /**
    * @param page     The page that was just replicated or recovered and written
    * @param fromPeer true for a page written on another node, false for this database's own WAL replayed while it opens.
    *                 Recovery rebuilds the locations only: no graph is resident yet, and the first search reconciles the
@@ -15267,6 +15384,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
    *                 counting them here would charge them twice
    */
   public void applyReplicatedPageUpdate(final MutablePage page, final boolean fromPeer) {
+    // The WAL replay of an open runs before anything has read the locations, and the deferred parse of issue #6722 reads
+    // every page once the replay is over, in page order, which is what the entries mean (issue #13216). Materialising them
+    // here instead parsed pages the replay had not reached yet, and patching that map page by page in the order the WAL
+    // entries list their pages let a page holding the live entry of an id, applied after the page holding its tombstone,
+    // bring the superseded vector back: the first open counted it as live, the next one did not. The parse also derives the
+    // id allocator from every id it reads, so nothing is owed here.
+    if (!fromPeer && !locationsMaterialized)
+      return;
+
     try {
       final int pageNum = page.getPageId().getPageNumber();
       final int fileId = page.getPageId().getFileId();
