@@ -434,15 +434,21 @@ public class TransactionIndexContext {
   }
 
   /**
-   * Whether {@code rid} is a record and no dangling index entry, as the commit tells them apart (issues #4501 and #5279): it loads, or
-   * it is there in the committed state this transaction's older image of the page does not show. A dangling entry is no holder, and
-   * is left for the commit to repair under the locks the repair needs.
+   * Whether {@code rid} is a record and no dangling index entry (issues #4501 and #5279): it loads, or it is there in the committed
+   * state this transaction's older image of the page does not show. The one test of both unique checks: the commit repairs a
+   * dangling entry under its locks, the early check only reads and leaves the entry to it.
    */
   private boolean isLiveRecord(final RID rid) {
     try {
       database.lookupByRID(rid, true);
       return true;
     } catch (final RecordNotFoundException e) {
+      // #5279: "not found" is only evidence of a dirty index when the record is missing from the COMMITTED
+      // state too. This transaction reads through its OWN image of the record's page, which can be older
+      // than the committed one - since concurrent inserts into the same bucket now take different slots of
+      // the same page, a transaction that already modified that page cannot see a record a concurrent
+      // transaction committed into it. Repairing then would silently delete a HEALTHY index entry and let a
+      // duplicate key through: the key is really taken, so fail like any other duplicate.
       return existsInCommittedState(rid);
     }
   }
@@ -1356,32 +1362,19 @@ public class TransactionIndexContext {
             // DELETED IN TX
             return false;
 
-          try {
-            // PROBE THE EXISTING RECORD: IF IT LOADS, THE KEY IS A REAL DUPLICATE; OTHERWISE THE INDEX ENTRY IS DANGLING (e.g. it
-            // points to a record or bucket that no longer exists - see issue #4501) AND MUST BE REPAIRED INSTEAD OF FAILING THE WRITE.
-            database.lookupByRID(firstEntry.getIdentity(), true);
-            // NO EXCEPTION = RECORD EXISTS = REAL DUPLICATED KEY
+          // PROBE THE EXISTING RECORD: IF IT IS THERE, THE KEY IS A REAL DUPLICATE; OTHERWISE THE INDEX ENTRY IS DANGLING (e.g. it
+          // points to a record or bucket that no longer exists - see issue #4501) AND MUST BE REPAIRED INSTEAD OF FAILING THE WRITE.
+          if (isLiveRecord(firstEntry.getIdentity()))
             throw new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
 
-          } catch (final RecordNotFoundException e) {
-            // #5279: "not found" is only evidence of a dirty index when the record is missing from the COMMITTED
-            // state too. This transaction reads through its OWN image of the record's page, which can be older
-            // than the committed one - since concurrent inserts into the same bucket now take different slots of
-            // the same page, a transaction that already modified that page cannot see a record a concurrent
-            // transaction committed into it. Repairing then would silently delete a HEALTHY index entry and let a
-            // duplicate key through: the key is really taken, so fail like any other duplicate.
-            if (existsInCommittedState(firstEntry.getIdentity()))
-              throw new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
+          // INDEX DIRTY: THE RECORD WAS DELETED OR ITS BUCKET IS GONE, REMOVE THE DANGLING ENTRY TO FIX THE INDEX
+          LogManager.instance()
+              .log(this, Level.WARNING,
+                  "Found entry in index '%s' with key %s pointing to the missing record %s. Removing the dangling entry to repair the index.",
+                  idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
 
-            // INDEX DIRTY: THE RECORD WAS DELETED OR ITS BUCKET IS GONE, REMOVE THE DANGLING ENTRY TO FIX THE INDEX
-            LogManager.instance()
-                .log(this, Level.WARNING,
-                    "Found entry in index '%s' with key %s pointing to the missing record %s. Removing the dangling entry to repair the index.",
-                    idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
-
-            idx.remove(key.keyValues, firstEntry.getIdentity());
-            return true;
-          }
+          idx.remove(key.keyValues, firstEntry.getIdentity());
+          return true;
         }
       }
     }

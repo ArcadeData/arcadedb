@@ -1352,12 +1352,7 @@ public class BoltNetworkExecutor extends Thread {
       tx.setEndedAsOneBlock(true);
     } else
       tx.setClientManaged(true);
-    // Neo4j refuses a write of a key a UNIQUE constraint holds when the statement writes it, not at COMMIT: a driver turns the
-    // failure of a statement into the client's unique-constraint error and cannot tell the failure of a COMMIT from any other, and
-    // later statements of the transaction would answer rows that are about to be rolled back (issue #13573). The engine asks its own
-    // transaction for a key at the write and the committed index only at commit, unless the transaction is told to ask it at the
-    // write too. A CALL { ... } IN TRANSACTIONS, which a BEGIN of tx_type IMPLICIT may run, commits on its own and leaves a
-    // transaction that asks at commit again, where its failure is the statement's anyway
+    // A key a committed node holds in a UNIQUE index is refused by the statement that writes it, as in Neo4j, not by COMMIT (#13573)
     tx.armEarlyUniqueCheck();
   }
 
