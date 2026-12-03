@@ -579,6 +579,7 @@ public class LocalSchema implements Schema {
    */
   private             boolean                                recordingSavePending          = false;
   private final       AtomicLong                             versionSerial                 = new AtomicLong();
+  private final       AtomicLong                             saveRequests                  = new AtomicLong();
   private volatile    UnidirectionalFlag                     unidirectionalFlag;
   private final       AtomicLong                             typesChangeSerial             = new AtomicLong();
   private final       Map<String, FunctionLibraryDefinition> functionLibraries             = new ConcurrentHashMap<>();
@@ -6075,6 +6076,16 @@ public class LocalSchema implements Schema {
 
           final JSONObject funcsJSON = libraryJSON.getJSONObject("functions");
           for (final String funcName : funcsJSON.keySet()) {
+            // A function named like a built-in is never the one a call runs: the schema still loads, without it
+            if (FunctionLibraryFactory.isBuiltInName(libraryName, funcName)) {
+              if (source == SchemaMemberSource.IMPORTED_FILE)
+                ++failures;
+              LogManager.instance().log(this, Level.WARNING,
+                  "Skipped function '%s.%s' of the loaded schema: the name is already used by a built-in function", null, libraryName,
+                  funcName);
+              continue;
+            }
+
             final JSONObject funcJSON = funcsJSON.getJSONObject(funcName);
             final String[] params = funcJSON.getJSONArray("parameters").toListOfStrings().toArray(new String[0]);
             library.registerFunction(FunctionLibraryFactory.createFunction(database, language, funcName,
@@ -6381,6 +6392,7 @@ public class LocalSchema implements Schema {
    * @throws IOException when the file could not be written
    */
   private synchronized boolean writeConfiguration(final boolean ignoreOpenTransaction) throws IOException {
+    saveRequests.incrementAndGet();
     refreshBucketTypeMap();
 
     // A SCHEMA CHANGE MADE THROUGH THE JAVA API NEVER GOES THROUGH A COMMAND: MOVE THE MODIFICATION COUNTER HERE TOO, SO
@@ -6678,6 +6690,13 @@ public class LocalSchema implements Schema {
     if (library instanceof PolyglotFunctionLibraryDefinition)
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
 
+    // Only a library written to the schema file (the early return above took every library of native Java code) holds functions
+    // with the names DEFINE FUNCTION may take. A native Java library is the application's own, and a name of it that a built-in
+    // answers is simply answered by the built-in. The typed reference reads the elements of the raw type as functions
+    final FunctionLibraryDefinition<?> typedLibrary = library;
+    for (final FunctionDefinition function : typedLibrary.getFunctions())
+      FunctionLibraryFactory.checkNotBuiltInName(library.getName(), function.getName());
+
     recordFileChanges(() -> {
       if (functionLibraries.putIfAbsent(library.getName(), library) != null)
         throw new AlreadyExistsException(AlreadyExistsException.Kind.FUNCTION_LIBRARY,
@@ -6739,6 +6758,8 @@ public class LocalSchema implements Schema {
     // call to this public method is no way around it.
     if (function instanceof PolyglotFunctionDefinition)
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+    // A call by the name of a built-in always runs the built-in, so a function defined under it would never be called
+    FunctionLibraryFactory.checkNotBuiltInName(libraryName, function.getName());
     recordFileChanges(() -> {
       final FunctionLibraryDefinition existing = functionLibraries.get(libraryName);
       if (existing != null) {
@@ -6980,6 +7001,16 @@ public class LocalSchema implements Schema {
 
   public long getVersion() {
     return versionSerial.get();
+  }
+
+  /**
+   * How many times a change of this schema asked for it to be saved, whether the file was written or not. {@link #getVersion()} moves
+   * only when the file is written, which a transaction in progress postpones to its commit, so inside a transaction the version cannot
+   * tell that a statement changed the schema and this can (issue #14550). A change that asks for no save (a statement that finds the
+   * schema as it wants it) leaves it where it was.
+   */
+  public long getSaveRequests() {
+    return saveRequests.get();
   }
 
   public synchronized void update(final JSONObject newSchema) throws IOException {

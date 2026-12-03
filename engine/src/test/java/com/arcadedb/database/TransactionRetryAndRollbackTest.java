@@ -2019,4 +2019,122 @@ public class TransactionRetryAndRollbackTest {
       DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath()).reportWriteCommittedByAnotherNode();
     }
   }
+
+  /**
+   * Regression for issue #14550: a schema statement is not part of the transaction, so the rollback between two attempts does not
+   * undo it, and a script that changed the schema and then failed on a duplicated key was run again by the retry loop. The second
+   * attempt failed on the schema statement ("Type already exists") and the caller was told that instead of the duplicated key.
+   * The loop already refuses to replay a block that published part of its work (#7916, #13251); a schema change is such a part.
+   */
+  @Nested
+  class RetryDoesNotReplayASchemaChange extends TestHelper {
+
+    private static final String SCRIPT_TAIL = " INSERT INTO Keyed SET k = 1; INSERT INTO Keyed SET k = 1;";
+
+    @Override
+    protected void beginTest() {
+      database.getSchema().createDocumentType("Keyed").createProperty("k", Type.INTEGER);
+      database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "Keyed", "k");
+    }
+
+    /** The reported shape: the schema statement runs, the duplicate fails, and the caller is told about the duplicate. */
+    @Test
+    void aScriptThatCreatedATypeIsNotReplayedAfterADuplicatedKey() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", "CREATE DOCUMENT TYPE Created;" + SCRIPT_TAIL);
+      }, false, 3)).isInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(attempts.get()).as("a block that changed the schema cannot be run again").isEqualTo(1);
+      assertThat(database.getSchema().existsType("Created")).as("the schema change is not transactional, it stays").isTrue();
+      assertThat(database.countType("Keyed", true)).isZero();
+    }
+
+    @Test
+    void aScriptThatCreatedAPropertyIsNotReplayedAfterADuplicatedKey() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", "CREATE PROPERTY Keyed.z STRING;" + SCRIPT_TAIL);
+      }, false, 3)).isInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().getType("Keyed").existsProperty("z")).isTrue();
+    }
+
+    /** The statement alone is enough, it does not have to come from a script. */
+    @Test
+    void aSchemaStatementOfASingleCommandIsNotReplayedEither() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sql", "CREATE DOCUMENT TYPE CreatedByCommand");
+        throw new ConcurrentModificationException("a conflict after the schema change");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+    }
+
+    /** A script of nothing but schema statements runs in one schema frame that publishes when it ends: the frame has to report it. */
+    @Test
+    void aBatchedScriptOfSchemaStatementsIsNotReplayedEither() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", "CREATE DOCUMENT TYPE Batched; CREATE PROPERTY Batched.x STRING; CREATE PROPERTY Batched.y STRING;");
+        throw new ConcurrentModificationException("a conflict after the schema script");
+      }, false, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
+
+      assertThat(attempts.get()).isEqualTo(1);
+      assertThat(database.getSchema().getType("Batched").existsProperty("y")).isTrue();
+    }
+
+    /** A statement that finds the schema as it wants it changes nothing, so a replay is as safe as before and stays available. */
+    @Test
+    void aSchemaStatementThatChangedNothingIsStillRetried() {
+      database.command("sql", "CREATE DOCUMENT TYPE Existing");
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", "CREATE DOCUMENT TYPE Existing IF NOT EXISTS; INSERT INTO Existing SET a = 1;");
+        throw new ConcurrentModificationException("a conflict after a schema statement that did nothing");
+      }, false, 3)).isInstanceOf(NeedRetryException.class);
+
+      assertThat(attempts.get()).isEqualTo(3);
+      assertThat(database.countType("Existing", true)).isZero();
+    }
+
+    @Test
+    void aBlockWithoutAnySchemaStatementIsStillRetried() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      database.transaction(() -> {
+        if (attempts.incrementAndGet() < 3)
+          throw new ConcurrentModificationException("forced retry");
+        database.command("sql", "INSERT INTO Keyed SET k = 7");
+      }, false, 3);
+
+      assertThat(attempts.get()).isEqualTo(3);
+      assertThat(database.countType("Keyed", true)).isEqualTo(1);
+    }
+
+    /** A duplicate that a retry cures (a racing commit between two attempts) is still retried when the script touched no schema. */
+    @Test
+    void aDuplicatedKeyOfAScriptWithoutSchemaStatementsGetsItsRetry() {
+      final AtomicInteger attempts = new AtomicInteger();
+
+      assertThatThrownBy(() -> database.transaction(() -> {
+        attempts.incrementAndGet();
+        database.command("sqlscript", SCRIPT_TAIL);
+      }, false, 3)).isInstanceOf(DuplicatedKeyException.class);
+
+      assertThat(attempts.get()).as("a duplicated key is retried once").isEqualTo(2);
+    }
+  }
 }
