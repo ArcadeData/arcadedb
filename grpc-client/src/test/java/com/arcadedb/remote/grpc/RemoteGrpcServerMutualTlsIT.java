@@ -18,6 +18,7 @@
  */
 package com.arcadedb.remote.grpc;
 
+import com.arcadedb.exception.NeedRetryException;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -59,11 +60,17 @@ class RemoteGrpcServerMutualTlsIT extends MutualTlsServerFixture {
   /**
    * An authority named like the trusted one passes the client's issuer filter, so this certificate IS presented: only the
    * server's trust manager, checking the signature against the configured bundle, refuses it.
+   * <p>
+   * Asserted loosely, unlike the other refusals: the server answers this one with the generic {@code internal_error} alert
+   * rather than a certificate alert (issue #15221), which a client cannot tell from a server fault. Tighten it to
+   * {@link #assertRefusedByTheTlsLayer} once the server names the certificate.
    */
   @Test
   void aPresentedCertificateFromAnAuthorityImpersonatingTheTrustedOneIsRefused() {
     final RemoteGrpcServer server = connect(forgedClient);
-    assertRefusedByTheTlsLayer(server);
+    assertThatThrownBy(server::listDatabases).isInstanceOf(RuntimeException.class)
+        .hasMessageMatching("(?is).*\\b(ssl|tls)\\b.*")
+        .hasMessageNotContaining("Authentication");
   }
 
   @Test
@@ -79,10 +86,15 @@ class RemoteGrpcServerMutualTlsIT extends MutualTlsServerFixture {
     assertThatThrownBy(server::listDatabases).isInstanceOf(SecurityException.class).hasMessageContaining("Authentication");
   }
 
-  /** Refused by the TLS layer, not by authentication: the failure names SSL/TLS, and the server ran no call to refuse. */
+  /**
+   * Refused by the TLS layer, not by authentication, and not as a failure worth repeating (issue #15161): the same permanent
+   * {@link SecurityException} a refused server certificate gets, where a retryable {@code NeedRetryException("ssl exception")}
+   * had {@code transaction()} spend its whole retry budget on a certificate the server will refuse every time.
+   */
   private static void assertRefusedByTheTlsLayer(final RemoteGrpcServer server) {
-    assertThatThrownBy(server::listDatabases).isInstanceOf(RuntimeException.class)
-        .hasMessageMatching("(?is).*\\b(ssl|tls)\\b.*")
+    assertThatThrownBy(server::listDatabases).isInstanceOf(SecurityException.class)
+        .isNotInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("client certificate").hasMessageContaining("mutual TLS")
         .hasMessageNotContaining("Authentication");
   }
 }
