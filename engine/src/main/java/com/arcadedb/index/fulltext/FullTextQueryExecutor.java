@@ -1416,7 +1416,9 @@ public class FullTextQueryExecutor {
       perBucket.clear();
       final Map<String, FuzzyExpansion> union = new HashMap<>();
       for (int i = 0; i < executors.size(); i++) {
-        final List<FuzzyExpansion> expansions = clausesByBucket.get(i).contains(fuzzy) ? executors.get(i).fuzzyExpansions(fuzzy, max) : null;
+        final List<FuzzyExpansion> expansions = clausesByBucket.get(i).contains(fuzzy) ?
+            executors.get(i).fuzzyExpansions(fuzzy, max) :
+            null;
         perBucket.add(expansions);
         if (expansions != null)
           for (final FuzzyExpansion expansion : expansions)

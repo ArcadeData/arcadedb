@@ -58,6 +58,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  *   <li>#12478: a logical index over several types chose the best {@code fuzzyMaxExpansions} terms of each type, so a fuzzy term over
  *   k types expanded to up to k times as many terms as one Lucene (Neo4j) index over those labels does.</li>
  * </ul>
+ * The postings read are counted by a JVM-wide test counter of {@link FullTextQueryExecutor}: asserting on it is safe only because
+ * this module's tests run sequentially in one fork, as for {@link FullTextSearch}'s own test counter.
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
