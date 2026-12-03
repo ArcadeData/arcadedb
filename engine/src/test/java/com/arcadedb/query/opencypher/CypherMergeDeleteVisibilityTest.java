@@ -38,12 +38,44 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author lvca (l.garulli@arcadedata.com)
  */
 class CypherMergeDeleteVisibilityTest {
+  /** The database of a test, and the statements the nested classes run on it: each in a transaction of its own, and the plan it gets. */
+  private abstract static class StatementRunner extends TestHelper {
+    /** Runs a statement and answers the last {@code c} column it returned. */
+    protected long single(final String cypher) {
+      return inTransaction(cypher, true);
+    }
+
+    protected void drain(final String cypher) {
+      inTransaction(cypher, false);
+    }
+
+    private long inTransaction(final String cypher, final boolean readCount) {
+      final long[] value = { -1L };
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", cypher)) {
+          while (rs.hasNext()) {
+            final Object c = rs.next().getProperty("c");
+            if (readCount && c instanceof Number number)
+              value[0] = number.longValue();
+          }
+        }
+      });
+      return value[0];
+    }
+
+    protected String explain(final String cypher) {
+      try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + cypher)) {
+        return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      }
+    }
+  }
+
   /**
    * Issue #14502: a MERGE directly followed by a DELETE let the MERGE of a later row see the DELETE of an earlier one, and a MATCH
    * after a DELETE of more than 200 rows still read the nodes the first rows had not deleted yet.
    */
   @Nested
-  class Issue14502MergeThenDelete extends TestHelper {
+  class Issue14502MergeThenDelete extends StatementRunner {
     @Test
     void mergeThenDeleteOfTheRelationshipMergesEveryRowFirst() {
       final String statement = "UNWIND [1, 2, 3] AS i MERGE (a:A {k: 1})-[r:R]->(b:B {k: 2}) DELETE r RETURN count(*) AS c";
@@ -136,34 +168,6 @@ class CypherMergeDeleteVisibilityTest {
     void aMatchOfNothingButBoundNodesAfterADeleteNeedsNoBarrier() {
       assertThat(explain("MATCH (a:A) DELETE a WITH a MATCH (a) RETURN count(*) AS c")).doesNotContain(EAGER);
     }
-
-    private long single(final String cypher) {
-      return inTransaction(cypher, true);
-    }
-
-    private void drain(final String cypher) {
-      inTransaction(cypher, false);
-    }
-
-    private long inTransaction(final String cypher, final boolean readCount) {
-      final long[] value = { -1L };
-      database.transaction(() -> {
-        try (final ResultSet rs = database.command("opencypher", cypher)) {
-          while (rs.hasNext()) {
-            final Object c = rs.next().getProperty("c");
-            if (readCount && c instanceof Number number)
-              value[0] = number.longValue();
-          }
-        }
-      });
-      return value[0];
-    }
-
-    private String explain(final String cypher) {
-      try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + cypher)) {
-        return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
-      }
-    }
   }
 
   /**
@@ -171,7 +175,7 @@ class CypherMergeDeleteVisibilityTest {
    * far, so past 200 rows (two pull batches) the answer depended on how many rows the statement carried.
    */
   @Nested
-  class Issue14569MergeReadsWhatAnEarlierMergeCreated extends TestHelper {
+  class Issue14569MergeReadsWhatAnEarlierMergeCreated extends StatementRunner {
     private static final String LOOKUP_OF_MERGED_LABEL =
         "UNWIND range(1, %d) AS i MERGE (:C {id: i, g: i %% 4}) WITH i MERGE (c:C {g: i %% 4}) RETURN count(*) AS c";
 
@@ -265,34 +269,6 @@ class CypherMergeDeleteVisibilityTest {
       for (int i = 1; i <= rows; i++)
         expected += perGroup[i % 4];
       return expected;
-    }
-
-    private long single(final String cypher) {
-      return inTransaction(cypher, true);
-    }
-
-    private void drain(final String cypher) {
-      inTransaction(cypher, false);
-    }
-
-    private long inTransaction(final String cypher, final boolean readCount) {
-      final long[] value = { -1L };
-      database.transaction(() -> {
-        try (final ResultSet rs = database.command("opencypher", cypher)) {
-          while (rs.hasNext()) {
-            final Object c = rs.next().getProperty("c");
-            if (readCount && c instanceof Number number)
-              value[0] = number.longValue();
-          }
-        }
-      });
-      return value[0];
-    }
-
-    private String explain(final String cypher) {
-      try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + cypher)) {
-        return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
-      }
     }
   }
 
