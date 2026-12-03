@@ -249,7 +249,8 @@ class CypherListRegressionTest {
         "apoc.map.removeKeys({a: 1, `3`: 5}, $l)", //
         "apoc.map.submap({a: 1, `3`: 5}, $l, [], false)", //
         "apoc.map.values({a: 1, `3`: 5}, $l)", //
-        "apoc.text.join($l, '-')", //
+        // a list of numbers is no list of strings to join (issue #13812): the strings of it are
+        "apoc.text.join(toStringList($l), '-')", //
         "apoc.util.validate(true, 'values %s %s %s', $l)" };
 
     static Stream<Arguments> cases() {
