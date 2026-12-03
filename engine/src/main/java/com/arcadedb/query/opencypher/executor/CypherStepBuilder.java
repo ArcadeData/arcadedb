@@ -384,7 +384,8 @@ final class CypherStepBuilder {
         case MERGE: {
           final MergeClause mergeClause = entry.getTypedClause();
           if (eagerness.needsBarrier(mergeClause, optimizerBoundVariables) || eagerness.needsBarrierAfterMerge(mergeClause)
-              || eagerness.needsBarrierForPropertyWrites(mergeClause) || eagerness.needsBarrierForLabelWrites(mergeClause))
+              || eagerness.needsBarrierForPropertyWrites(mergeClause) || eagerness.needsBarrierForLabelWrites(mergeClause)
+              || eagerness.needsBarrierForCreatedReads(mergeClause, optimizerBoundVariables))
             currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final MergeStep mergeStep = new MergeStep(mergeClause, context, functionFactory, selectionThrough(clausesInOrder, mergeClause));
           if (streamsOneRowAtATime(mergeStep, clausesInOrder, entryIndex))
@@ -808,6 +809,9 @@ final class CypherStepBuilder {
         // A property an earlier clause writes must be fully written before this one reads it (issue #8733)
         if (currentStep != null && eagerness.needsBarrier(matchClause))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
+        // A label or relationship type an earlier CREATE, MERGE or subquery adds to must be fully written before this one reads it
+        if (currentStep != null && eagerness.needsBarrierForCreatedReads(matchClause, boundVariables))
+          currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         eagerness.observeRead(matchClause);
         eagerness.observeClause(entry, currentStep == singleRowSource, boundVariables);
         if (matchClause.isOptional()) {
@@ -894,7 +898,7 @@ final class CypherStepBuilder {
         final MergeClause mergeClause = entry.getTypedClause();
         if (currentStep != null && (eagerness.needsBarrier(mergeClause, boundVariables)
             || eagerness.needsBarrierAfterMerge(mergeClause) || eagerness.needsBarrierForPropertyWrites(mergeClause)
-            || eagerness.needsBarrierForLabelWrites(mergeClause)))
+            || eagerness.needsBarrierForLabelWrites(mergeClause) || eagerness.needsBarrierForCreatedReads(mergeClause, boundVariables)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         // A MERGE that starts the statement runs its lookup once: no later write can change what it finds (issue #10889)
         final boolean mergeRunsPerRow = currentStep != null && currentStep != singleRowSource;
@@ -907,6 +911,7 @@ final class CypherStepBuilder {
         }
         currentStep = mergeStep;
         eagerness.observeWrite(mergeClause);
+        eagerness.observeMergeCreation(mergeClause, boundVariables);
         if (mergeRunsPerRow)
           eagerness.observeMergeRead(mergeClause);
         eagerness.observeClause(entry, false, boundVariables);
@@ -926,6 +931,7 @@ final class CypherStepBuilder {
           }
           currentStep = createStep;
           eagerness.observeWriteClause();
+          eagerness.observeCreation(createClause.getPathPatterns(), boundVariables);
           eagerness.observeClause(entry, false, boundVariables);
           EagerBarriers.collectPatternVariables(createClause.getPathPatterns(), boundVariables);
         }
@@ -983,10 +989,14 @@ final class CypherStepBuilder {
                   rowsMayRepeatBefore)
               // a subquery before it reads the graph again for the rows that follow (issue #13653)
               || subqueryReadsPerRow;
+          // The MERGE of every row runs before the DELETE of any of them
+          if (eagerness.needsBarrierAfterMerge(deleteClause))
+            currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final DeleteStep deleteStep = new DeleteStep(deleteClause, context, eagerMaterialize);
           deleteStep.setPrevious(currentStep);
           currentStep = deleteStep;
           eagerness.observeWriteClause();
+          eagerness.observeDeletion();
           eagerness.observeClause(entry, false, boundVariables);
         }
         break;
@@ -1094,8 +1104,10 @@ final class CypherStepBuilder {
           subqueryStep.setPrevious(currentStep);
         }
         currentStep = subqueryStep;
-        if (!subqueryClause.getInnerStatement().isReadOnly())
+        if (!subqueryClause.getInnerStatement().isReadOnly()) {
           eagerness.observeWriteClause();
+          eagerness.observeCreation(subqueryClause);
+        }
         eagerness.observeClause(entry, false, boundVariables);
         // What the subquery returns joins the outer scope, exactly as a CALL's YIELD names do, so a following
         // MATCH can push a predicate that reads one of them into its scan instead of filtering behind it.
