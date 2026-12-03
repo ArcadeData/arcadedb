@@ -1837,7 +1837,7 @@ public class MergeStep extends AbstractExecutionStep {
 
   private boolean isOnCreateSetFoldable(final String variable) {
     return mergeClause.hasOnCreateSet()
-        && NewNodeSetFolding.isFoldable(mergeClause.getOnCreateSet(), variable::equals, List.of(variable));
+        && NewNodeSetFolding.isFoldable(mergeClause.getOnCreateSet(), variable::equals, List.of(variable), true);
   }
 
   /**
@@ -1853,7 +1853,7 @@ public class MergeStep extends AbstractExecutionStep {
     final PathPattern pathPattern = mergeClause.getPathPattern();
     if (pathPattern.isSingleNode()) {
       final String variable = pathPattern.getFirstNode().getVariable();
-      if (variable == null || !NewNodeSetFolding.isFoldable(setClause, variable::equals, List.of(variable)))
+      if (variable == null || !NewNodeSetFolding.isFoldable(setClause, variable::equals, List.of(variable), true))
         return false;
       // Folded after ON CREATE SET, so that one has to fold as well: a created node takes both in one write or neither
       if (mergeClause.hasOnCreateSet() && !isOnCreateSetFoldable(variable))
@@ -1891,7 +1891,7 @@ public class MergeStep extends AbstractExecutionStep {
         patternVariables.add(node.getVariable());
     if (pathPattern.getPathVariable() != null)
       patternVariables.add(pathPattern.getPathVariable());
-    if (!NewNodeSetFolding.isFoldable(setClause, variable::equals, patternVariables))
+    if (!NewNodeSetFolding.isFoldable(setClause, variable::equals, patternVariables, false))
       return false;
 
     final Map<String, Object> keys = relationship.hasProperties() ? relationship.getProperties() : Map.of();
@@ -1942,7 +1942,7 @@ public class MergeStep extends AbstractExecutionStep {
       final List<SetClause.SetItem> foldedSet) {
     // No label written: land in the reserved sentinel directly, bypassing ensureCompositeType - see
     // CreateStep.createVertex for why (issue #6395 review).
-    final String typeName;
+    String typeName;
     if (nodePattern.hasLabels()) {
       // Introduced labels, validated here - see CreateStep.createVertex (issue #8100).
       Labels.requireUsableLabelNames(nodePattern.getLabels(), "a label in MERGE");
@@ -1950,6 +1950,13 @@ public class MergeStep extends AbstractExecutionStep {
     } else {
       typeName = Labels.NO_LABEL_TYPE;
       context.getDatabase().getSchema().getOrCreateVertexType(Labels.NO_LABEL_TYPE);
+    }
+    // The labels the folded SET adds are part of the type the node is created with (issue #13481)
+    int labelsAddedBySet = 0;
+    if (foldedSet != null) {
+      final NewNodeSetFolding.FoldedType folded = NewNodeSetFolding.withLabels(context.getDatabase().getSchema(), typeName, foldedSet);
+      typeName = folded.typeName();
+      labelsAddedBySet = folded.labelsAdded();
     }
 
     final MutableVertex vertex = context.getDatabase().newVertex(typeName);
@@ -1974,6 +1981,8 @@ public class MergeStep extends AbstractExecutionStep {
       // ArcadeDB dedups labels (Labels.ensureCompositeType), so count distinct labels only,
       // matching the actual number of labels added to the vertex.
       stats.addLabelsAdded((int) nodePattern.getLabels().stream().distinct().count());
+    if (labelsAddedBySet > 0)
+      stats.addLabelsAdded(labelsAddedBySet);
     stats.addPropertiesSet(patternProperties + assignedBySet);
 
     return vertex;

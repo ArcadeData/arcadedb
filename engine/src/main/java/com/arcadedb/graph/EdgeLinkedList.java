@@ -51,6 +51,16 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class EdgeLinkedList {
+  /**
+   * How many chunks a removal walk passes before it records the chunks it reads in the transaction's
+   * {@link EdgeEntryLocator} (issue #13490). The first chunks of a list are its smallest (they double in size up to
+   * {@code LocalDatabase.MAX_RECOMMENDED_EDGE_LIST_CHUNK_SIZE}), so a list this short costs little to walk and nothing is
+   * recorded for the common vertex of a few edges.
+   */
+  static final int LOCATE_FROM_DEPTH = 3;
+  /** The most bytes one entry takes in a chunk: its four numbers (edge and vertex bucket and position), at most 10 bytes each. */
+  private static final int MAX_ENTRY_SIZE = 4 * 10;
+
   protected final Vertex vertex;
   protected final Vertex.DIRECTION direction;
   private EdgeSegment lastSegment;
@@ -620,9 +630,15 @@ public class EdgeLinkedList {
     final int edgeTypeBucketId = rid.getBucketId();
     final RID targetVertexRID = byEdgeRID ? null : (direction == Vertex.DIRECTION.OUT ? edge.getIn() : edge.getOut());
 
+    // #13490: a removal from a long list goes straight to the chunk an earlier walk of this transaction found the entry in
+    final TransactionContext tx = byEdgeRID ? ((DatabaseInternal) vertex.getDatabase()).getTransactionIfExists() : null;
+    if (tx != null && removeFromLocatedChunk(tx, rid))
+      return 1;
+
     RID prevBrowsedRID = null;
     EdgeSegment current = lastSegment;
     final ChainCycleGuard guard = newCycleGuard();
+    int depth = 0;
     while (current != null) {
       // #5155: walk the chain with unanchored reads. A chunk that does not hold the target is read-only, so
       // anchoring it (loadChunkForWrite -> fetchPageInTransaction -> page.modify()) would copy its whole page
@@ -639,16 +655,88 @@ public class EdgeLinkedList {
             modifiable.removeEdge(rid) :
             modifiable.removeLightEdge(edgeTypeBucketId, targetVertexRID);
         if (deleted > 0) {
+          // What is left of the chunk is recorded too: in a list emptied oldest first, the next removals are its own entries
+          if (tx != null && depth >= LOCATE_FROM_DEPTH)
+            tx.getEdgeEntryLocator(true).record(vertex.getIdentity(), direction, modifiable);
           updateSegment(modifiable, prevBrowsedRID);
           return 1;
         }
       }
+
+      // #13490: a chunk this deep into the list is recorded, so that the next removal of one of its entries does not walk here
+      if (tx != null && depth >= LOCATE_FROM_DEPTH)
+        tx.getEdgeEntryLocator(true).record(vertex.getIdentity(), direction, current);
+      ++depth;
 
       prevBrowsedRID = current.getIdentity();
       final RID prevRID = previousRIDOf(current, guard);
       current = prevRID == null ? null : readChunk(prevRID);
     }
     return 0;
+  }
+
+  /**
+   * Takes the entry of the edge {@code rid} out of the chunk an earlier removal walk of the transaction found it in (issue
+   * #13490), without walking the list to it.
+   * <p>
+   * The chunk is only a candidate ({@link EdgeEntryLocator}): it is read and must still hold the entry, or the removal walks as
+   * it always did.
+   *
+   * @return true when the entry was taken out
+   */
+  private boolean removeFromLocatedChunk(final TransactionContext tx, final RID rid) {
+    final EdgeEntryLocator locator = tx.getEdgeEntryLocator(false);
+    if (locator == null || lastSegment == null)
+      return false;
+    final RID chunkRID = locator.chunkOf(vertex.getIdentity(), direction, rid);
+    if (chunkRID == null || tx.isDeletedInTransaction(chunkRID))
+      return false;
+
+    final EdgeSegment chunk;
+    try {
+      if (!(((DatabaseInternal) vertex.getDatabase()).lookupByRID(chunkRID, true) instanceof EdgeSegment segment))
+        return false;
+      chunk = segment;
+    } catch (final RecordNotFoundException e) {
+      // Deleted since it was recorded: the walk answers
+      return false;
+    }
+    if (!chunk.containsEdge(rid))
+      return false;
+
+    // A chunk the removal empties is deleted and the chain relinked around it, from the chunk in front of it (see updateSegment),
+    // which has to be found in THIS chain: a striped list keeps several chains for one vertex, and the located chunk can be in
+    // another one, whose own removal then takes the entry out. Counted only when the content is small enough to be one entry
+    RID inFront = null;
+    if (!chunkRID.equals(lastSegment.getIdentity()) && chunk.getUsed() - MutableEdgeSegment.CONTENT_START_POSITION <= MAX_ENTRY_SIZE
+        && chunk.count(null) < 2) {
+      inFront = chunkInFrontOf(chunkRID);
+      if (inFront == null)
+        return false;
+    }
+
+    // Read-only probe above, anchored write below: the same two steps as the walk (#5155)
+    final EdgeSegment modifiable = loadChunkForWrite(chunkRID);
+    if (modifiable.removeEdge(rid) == 0)
+      return false;
+    updateSegment(modifiable, inFront);
+    return true;
+  }
+
+  /**
+   * The chunk of this chain whose previous pointer names {@code chunkRID}, found by following the pointers from the head without
+   * reading any entry, or {@code null} when the chain does not reach it.
+   */
+  private RID chunkInFrontOf(final RID chunkRID) {
+    EdgeSegment current = lastSegment;
+    final ChainCycleGuard guard = newCycleGuard();
+    while (current != null) {
+      final RID prevRID = previousRIDOf(current, guard);
+      if (chunkRID.equals(prevRID))
+        return current.getIdentity();
+      current = prevRID == null ? null : readChunk(prevRID);
+    }
+    return null;
   }
 
   public void removeEdgeRID(final RID edge) {

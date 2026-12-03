@@ -330,8 +330,10 @@ final class CypherStepBuilder {
           // A SET of what a MERGE before it matches on runs after the MERGE of every row (issue #10889), and one of a key a
           // clause before it read for another row after that read of every row (issue #11005): it gets the barrier, so the
           // MERGE step must not absorb it
+          // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481)
           final boolean barrierFirst = !setClause.isEmpty()
-              && (eagerness.needsBarrierAfterMerge(setClause) || eagerness.needsBarrierForPropertyWrites(setClause));
+              && (eagerness.needsBarrierAfterMerge(setClause) || eagerness.needsBarrierForPropertyWrites(setClause)
+              || eagerness.needsBarrier(setClause));
           if (!setClause.isEmpty() && (barrierFirst || !EagerBarriers.absorbsSet(currentStep, setClause))) {
             if (currentStep != null && (barrierFirst || eagerness.needsBarrier(setClause)))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
@@ -941,7 +943,9 @@ final class CypherStepBuilder {
           // barrier, so the MERGE step must not absorb it.
           // A SET of a key a clause before it read for another row runs after that read of every row (issue #11005): the same
           // barrier, so the step before it must not absorb it either.
-          final boolean barrierFirst = eagerness.needsBarrierAfterMerge(setClause) || eagerness.needsBarrierForPropertyWrites(setClause);
+          // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481)
+          final boolean barrierFirst = eagerness.needsBarrierAfterMerge(setClause) || eagerness.needsBarrierForPropertyWrites(setClause)
+              || eagerness.needsBarrier(setClause);
           if (barrierFirst || !EagerBarriers.absorbsSet(currentStep, setClause)) {
             if (barrierFirst || eagerness.needsBarrier(setClause))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
@@ -2009,7 +2013,9 @@ final class CypherStepBuilder {
     }
 
     // Step 5: SET clause - update properties
-    final boolean setAfterMerge = eagerness.needsBarrierAfterMerge(statement.getSetClause());
+    // A label write that needs the barrier keeps it as well: it is folded into a node the step creates otherwise (#13481)
+    final boolean setAfterMerge = eagerness.needsBarrierAfterMerge(statement.getSetClause())
+        || statement.getSetClause() != null && eagerness.needsBarrier(statement.getSetClause());
     if (statement.getSetClause() != null && !statement.getSetClause().isEmpty() && currentStep != null
         && (setAfterMerge || !EagerBarriers.absorbsSet(currentStep, statement.getSetClause()))) {
       if (setAfterMerge || eagerness.needsBarrier(statement.getSetClause()))

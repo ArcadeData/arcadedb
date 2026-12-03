@@ -120,7 +120,7 @@ public class CreateStep extends AbstractExecutionStep {
           created.add(pattern.getRelationship(i).getVariable());
     }
 
-    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created))
+    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created, true))
       return false;
 
     final Map<String, List<SetClause.SetItem>> byVariable = new HashMap<>();
@@ -439,7 +439,7 @@ public class CreateStep extends AbstractExecutionStep {
     // (issue #6395 review: CREATE (:`~NO_LABEL~`) must not be able to land a vertex on the same type an
     // unlabelled CREATE does). Passing the sentinel through it as though it were a written label would collide
     // with that guard on every unlabelled CREATE.
-    final String typeName;
+    String typeName;
     if (nodePattern.hasLabels()) {
       // Every label here is one this statement introduces, so this is where a label that cannot become a type
       // name is refused - ensureCompositeType sees resulting label sets, which may legitimately contain a
@@ -449,6 +449,16 @@ public class CreateStep extends AbstractExecutionStep {
     } else {
       typeName = Labels.NO_LABEL_TYPE;
       context.getDatabase().getSchema().getOrCreateVertexType(Labels.NO_LABEL_TYPE);
+    }
+
+    final List<SetClause.SetItem> folded =
+        absorbedSetItems != null && nodePattern.getVariable() != null ? absorbedSetItems.get(nodePattern.getVariable()) : null;
+    // The labels the folded SET adds are part of the type the node is created with (issue #13481)
+    int labelsAddedBySet = 0;
+    if (folded != null) {
+      final NewNodeSetFolding.FoldedType foldedType = NewNodeSetFolding.withLabels(context.getDatabase().getSchema(), typeName, folded);
+      typeName = foldedType.typeName();
+      labelsAddedBySet = foldedType.labelsAdded();
     }
 
     final MutableVertex vertex = context.getDatabase().newVertex(typeName);
@@ -465,8 +475,6 @@ public class CreateStep extends AbstractExecutionStep {
     }
 
     final int patternProperties = vertex.getPropertyNames().size();
-    final List<SetClause.SetItem> folded =
-        absorbedSetItems != null && nodePattern.getVariable() != null ? absorbedSetItems.get(nodePattern.getVariable()) : null;
 
     final long startSave = context.isProfiling() ? System.nanoTime() : 0;
     final int assignedBySet;
@@ -483,6 +491,8 @@ public class CreateStep extends AbstractExecutionStep {
       // ArcadeDB dedups labels (Labels.ensureCompositeType), so count distinct labels only,
       // matching the actual number of labels added to the vertex.
       stats.addLabelsAdded((int) nodePattern.getLabels().stream().distinct().count());
+    if (labelsAddedBySet > 0)
+      stats.addLabelsAdded(labelsAddedBySet);
     // getPropertyNames() on a freshly created record is exactly the user-set properties (labels/type are not properties).
     stats.addPropertiesSet(patternProperties + assignedBySet);
 
