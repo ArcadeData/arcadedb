@@ -1123,6 +1123,8 @@ public final class CypherFunctionHelper {
    */
   private static final class StatementClock {
     private Map<String, Object> values;
+    // Whether the transaction the statement runs in has been offered this clock as its own (see offerToTransaction)
+    private boolean             transactionOffered;
 
     private Map<String, Object> values() {
       if (values == null) {
@@ -1193,7 +1195,12 @@ public final class CypherFunctionHelper {
    * always reported the time of day at UTC.
    */
   public static Map<String, Object> getStatementTime(final CommandContext context) {
-    return statementClock(context).values();
+    final StatementClock clock = statementClock(context);
+    final Map<String, Object> values = clock.values();
+    // The first statement of a transaction to read a clock gives the transaction its instant, whichever clock it read (issue #15230)
+    if (!clock.transactionOffered)
+      offerToTransaction(context, clock);
+    return values;
   }
 
   /**
@@ -1224,10 +1231,12 @@ public final class CypherFunctionHelper {
    * transaction: Neo4j answers the same {@code datetime.transaction()} in every statement of a transaction, where
    * {@code datetime()} and {@code datetime.statement()} move from one statement to the next (issue #13852).
    * <p>
-   * The first call of the transaction attaches the clock of its own statement to the transaction, so that statement's {@code X()}
-   * and {@code X.transaction()} agree and every later statement reads the same instant until the transaction ends, by commit or
-   * by rollback ({@code TransactionContext.reset()} releases it). Without a transaction the statement is its own: the statement
-   * clock answers.
+   * The first statement of the transaction that reads any clock ({@code datetime()}, {@code date.statement()}, {@code timestamp()},
+   * {@code X.transaction()}...) attaches its own statement clock to the transaction, so that statement's {@code X()} and
+   * {@code X.transaction()} agree, the instant is never later than the statement clock of any statement of the transaction (the
+   * rows a statement stamped with {@code datetime()} are inside a later {@code WHERE e.at >= datetime.transaction()}, issue #15230),
+   * and every later statement reads the same instant until the transaction ends, by commit or by rollback
+   * ({@code TransactionContext.reset()} releases it). Without a transaction the statement is its own: the statement clock answers.
    * <p>
    * The outermost active transaction holds it, the one the client sees begin and end, not a nested one a statement opened.
    */
@@ -1237,8 +1246,7 @@ public final class CypherFunctionHelper {
 
   private static StatementClock transactionClock(final CommandContext context) {
     final StatementClock statementClock = statementClock(context);
-    final DatabaseInternal database = context.getDatabase();
-    final TransactionContext transaction = database != null ? database.outermostActiveTransaction() : null;
+    final TransactionContext transaction = outermostActiveTransaction(context);
     if (transaction == null)
       return statementClock;
     if (transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) instanceof StatementClock clock)
@@ -1247,6 +1255,23 @@ public final class CypherFunctionHelper {
     // clock behind, which is what the next statement of the transaction has to see
     transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, statementClock);
     return statementClock;
+  }
+
+  /**
+   * Gives the transaction the clock of a statement that has just read its instant, unless an earlier statement gave it one. Done
+   * once per statement clock, on its first reading, so a row-by-row evaluation of {@code datetime()} pays for a flag and nothing
+   * else. A statement outside a transaction has nothing to offer it to.
+   */
+  private static void offerToTransaction(final CommandContext context, final StatementClock clock) {
+    clock.transactionOffered = true;
+    final TransactionContext transaction = outermostActiveTransaction(context);
+    if (transaction != null && transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) == null)
+      transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, clock);
+  }
+
+  private static TransactionContext outermostActiveTransaction(final CommandContext context) {
+    final DatabaseInternal database = context.getDatabase();
+    return database != null ? database.outermostActiveTransaction() : null;
   }
 
   /**
