@@ -20,6 +20,7 @@ package com.arcadedb.index.vector;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
+import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -198,8 +199,22 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
   void euclideanRecallAtSmallCoordinateScales() {
     // Recall@5 against brute force on 2000 2-D gaussian points, at coordinate scales 1, 1e-3 and 1e-4:
     // before the fix it was 1.000, 0.212 and 0.000
+    assertRecallAtSmallCoordinateScales("S", false);
+  }
+
+  /**
+   * The same recall, measured on a graph built from every row: the rows of the test above may still sit in the delta
+   * buffer, which is scanned exactly, so only a built graph proves that the build scores (and diversifies its edges) on the
+   * engine's EUCLIDEAN score rather than on jvector's saturating one (issue #14155).
+   */
+  @Test
+  void euclideanRecallAtSmallCoordinateScalesOnABuiltGraph() {
+    assertRecallAtSmallCoordinateScales("G", true);
+  }
+
+  private void assertRecallAtSmallCoordinateScales(final String prefix, final boolean buildGraph) {
     for (final double scale : new double[] { 1.0, 1e-3, 1e-4 }) {
-      final String type = "S" + (int) (-Math.log10(scale) + 1);
+      final String type = prefix + (int) (-Math.log10(scale) + 1);
       database.transaction(() -> {
         database.command("sql", "CREATE VERTEX TYPE " + type);
         database.command("sql", "CREATE PROPERTY " + type + ".v ARRAY_OF_FLOATS");
@@ -221,6 +236,19 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
         }
       }
       database.commit();
+      if (buildGraph) {
+        // One index per bucket of the type: build each, and the graphs together hold every row
+        int graphNodes = 0;
+        final TypeIndex typeIndex = (TypeIndex) database.getSchema().getIndexByName(type + "[v]");
+        for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets()) {
+          final LSMVectorIndex index = (LSMVectorIndex) bucketIndex;
+          index.buildVectorGraphNow();
+          graphNodes += ((Number) index.getStats().get("graphNodeCount")).intValue();
+          assertThat(((Number) index.getStats().get("deltaVectorsCount")).intValue())
+              .as("no row is left to the exact delta scan at coordinate scale %s", scale).isZero();
+        }
+        assertThat(graphNodes).as("the graphs hold every row at coordinate scale %s", scale).isEqualTo(n);
+      }
       double recall = 0;
       final int queries = 50;
       for (int qi = 0; qi < queries; qi++) {

@@ -334,6 +334,18 @@ final class FlatVectorCache {
   }
 
   /**
+   * The distance {@code LSMVectorIndex.scoreToDistance} makes of {@link #similarity(VectorSimilarityFunction, VectorFloat,
+   * VectorFloat)}, for the callers that report the distance of a stored vector they hold. EUCLIDEAN is the squared distance
+   * itself rather than the reciprocal of its reciprocal, which in float does not always give the squared distance back
+   * (issue #14155).
+   */
+  static float distance(final VectorSimilarityFunction function, final VectorFloat<?> query, final VectorFloat<?> vector) {
+    if (function == VectorSimilarityFunction.EUCLIDEAN)
+      return UTIL.squareDistance(query, 0, vector, 0, vector.length());
+    return LSMVectorIndex.scoreToDistance(function, similarity(function, query, vector));
+  }
+
+  /**
    * The chunk that holds {@code slot}'s components, allocated on its first use. Allocated under a lock, so the searches that
    * all miss on a cold chunk at once wait for one allocation instead of each making a chunk that all but one throw away.
    * Taken once per chunk over the life of the cache.

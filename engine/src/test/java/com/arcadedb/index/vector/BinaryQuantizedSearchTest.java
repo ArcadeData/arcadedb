@@ -96,9 +96,24 @@ class BinaryQuantizedSearchTest {
             final long[] codeB = code(b);
             final int hamming = BinaryCodeCache.hammingDistance(codeA, codeB, BinaryCodeCache.wordsFor(dimensions));
 
-            final float expected = function.compare(VTS.createFloatVector(reconstruct(a)), VTS.createFloatVector(reconstruct(b)));
-            assertThat(BinaryCodeCache.similarity(function, hamming, dimensions)).as("%s at %d dimensions", function, dimensions)
-                .isCloseTo(expected, within(1e-5f));
+            final float[] ra = reconstruct(a);
+            final float[] rb = reconstruct(b);
+            final float actual = BinaryCodeCache.similarity(function, hamming, dimensions);
+            if (function == VectorSimilarityFunction.EUCLIDEAN) {
+              // The engine scores EUCLIDEAN as the reciprocal squared distance (issue #14155), computed here in double
+              // from the reconstructions rather than through the engine
+              double squared = 0;
+              for (int i = 0; i < dimensions; i++)
+                squared += ((double) ra[i] - rb[i]) * ((double) ra[i] - rb[i]);
+              if (hamming == 0)
+                assertThat(actual).as("identical codes at %d dimensions", dimensions).isEqualTo(Float.POSITIVE_INFINITY);
+              else
+                assertThat((double) actual).as("%s at %d dimensions", function, dimensions)
+                    .isCloseTo(1.0 / squared, within(1e-4 / squared));
+            } else {
+              final float expected = function.compare(VTS.createFloatVector(ra), VTS.createFloatVector(rb));
+              assertThat(actual).as("%s at %d dimensions", function, dimensions).isCloseTo(expected, within(1e-5f));
+            }
           }
     }
 

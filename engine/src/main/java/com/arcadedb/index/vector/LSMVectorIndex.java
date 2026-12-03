@@ -8922,9 +8922,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * vector and score that.
    * <p>
    * The query is quantized by the same rule as the rows, so the number is exactly what the configured similarity gives
-   * the two reconstructions ({@link BinaryCodeCache#similarity}), except EUCLIDEAN, which scores the reciprocal squared
-   * distance between them (issue #14155): every path that still scores reconstructions (a delta
-   * row read back from its page, {@link #scoreOrdinalForTest}) agrees with it, and the graph walk, the scans and the delta
+   * the two reconstructions ({@link BinaryCodeCache#similarity}, the engine's scale, so the reciprocal squared distance
+   * for EUCLIDEAN, issue #14155): every path that still scores reconstructions (a delta row read back from its page, {@link #scoreOrdinalForTest}) agrees with it, and the graph walk, the scans and the delta
    * buffer rank their rows on one scale. The scale is the codes', not the vectors': {@link #findNeighborsFromVector}
    * reranks what this scorer selected on the stored vectors, and that rerank is the answer.
    * <p>
@@ -9004,19 +9003,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
       return BinaryCodeCache.hammingDistance(query, code, words);
     }
 
-    /**
-     * @return the engine's score of two reconstructions {@code distance} Hamming bits apart. EUCLIDEAN scores as the
-     * reciprocal squared distance between the reconstructions (issue #14155): their squared distance is
-     * {@code 4 * hamming / dimensions}, so the score is {@code dimensions / (4 * hamming)}, {@code +Infinity} for
-     * identical codes. The other functions score as {@link BinaryCodeCache#similarity} has it, which is the number the
-     * configured similarity gives the reconstructions.
-     */
     private float similarity(final int distance) {
-      if (distance < 0)
-        return Float.NaN;
-      if (metadata.similarityFunction == VectorSimilarityFunction.EUCLIDEAN)
-        return distance == 0 ? Float.POSITIVE_INFINITY : (float) metadata.dimensions / (4.0f * distance);
-      return BinaryCodeCache.similarity(metadata.similarityFunction, distance, metadata.dimensions);
+      return distance < 0 ? Float.NaN : BinaryCodeCache.similarity(metadata.similarityFunction, distance, metadata.dimensions);
     }
 
     /** The code of a float vector: {@link #quantizeToBinary}, the rule the pages are written with, packed. */
@@ -10368,8 +10356,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         if (stored == null || isUnscorable(stored))
           continue;
         reranked.add(new Pair<>(candidate.getFirst(),
-            scoreToDistance(metadata.similarityFunction, FlatVectorCache.similarity(metadata.similarityFunction, query,
-                vts.createFloatVector(stored)))));
+            FlatVectorCache.distance(metadata.similarityFunction, query, vts.createFloatVector(stored))));
       }
       return null;
     });
@@ -11059,8 +11046,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // cannot be ranked against the exact ones
           if (stored == null || isUnscorable(stored))
             continue;
-          distances[scored] = scoreToDistance(metadata.similarityFunction,
-              FlatVectorCache.similarity(metadata.similarityFunction, query, vts.createFloatVector(stored)));
+          distances[scored] = FlatVectorCache.distance(metadata.similarityFunction, query, vts.createFloatVector(stored));
           positions[scored] = i;
           scored++;
         }

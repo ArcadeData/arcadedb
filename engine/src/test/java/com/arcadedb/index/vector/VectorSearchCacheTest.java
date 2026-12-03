@@ -220,7 +220,7 @@ class VectorSearchCacheTest {
 
     /**
      * The distance the search reports for {@code query} against {@code stored}, computed in double precision
-     * straight from the raw vectors — deliberately not through {@link FlatVectorCache#similarity} or
+     * straight from the raw vectors - deliberately not through {@link FlatVectorCache#similarity} or
      * {@link LSMVectorIndex#scoreToDistance}, so a range-dependent conversion error in those helpers cannot
      * pass the assertion that uses it. The 1e-5f tolerance on that assertion covers the float rounding of the
      * search's own pipeline, not a formula error, which would be orders of magnitude larger.
