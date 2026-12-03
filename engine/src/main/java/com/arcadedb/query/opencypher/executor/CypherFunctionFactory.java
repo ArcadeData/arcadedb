@@ -50,6 +50,7 @@ import com.arcadedb.function.convert.ToStringListFunction;
 import com.arcadedb.function.convert.ValueTypeFunction;
 import com.arcadedb.function.cypher.CustomFunctionAdapter;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.cypher.CypherFunctionHelper.Clock;
 import com.arcadedb.function.cypher.CypherNumericAggregateBridge;
 import com.arcadedb.function.cypher.LoadCSVFileFunction;
 import com.arcadedb.function.cypher.LoadCSVLineNumberFunction;
@@ -668,18 +669,23 @@ public class CypherFunctionFactory {
       case "duration.inmonths" -> new DurationInMonthsFunction();
       case "duration.indays" -> new DurationInDaysFunction();
       case "duration.inseconds" -> new DurationInSecondsFunction();
-      // Temporal clock functions (aliases for no-arg constructors). X.statement and X.transaction answer the statement's pinned
-      // instant; X.realtime reads the wall clock at each evaluation (issue #13853)
-      case "date.statement", "date.transaction" -> new DateConstructorFunction();
-      case "date.realtime" -> new DateConstructorFunction(true);
-      case "localtime.statement", "localtime.transaction" -> new LocalTimeConstructorFunction();
-      case "localtime.realtime" -> new LocalTimeConstructorFunction(true);
-      case "time.statement", "time.transaction" -> new TimeConstructorFunction();
-      case "time.realtime" -> new TimeConstructorFunction(true);
-      case "localdatetime.statement", "localdatetime.transaction" -> new LocalDateTimeConstructorFunction();
-      case "localdatetime.realtime" -> new LocalDateTimeConstructorFunction(true);
-      case "datetime.statement", "datetime.transaction" -> new DateTimeConstructorFunction();
-      case "datetime.realtime" -> new DateTimeConstructorFunction(true);
+      // Temporal clock functions (aliases for no-arg constructors). X.statement answers the statement's pinned instant,
+      // X.transaction the transaction's (issue #13852), X.realtime reads the wall clock at each evaluation (issue #13853)
+      case "date.statement" -> new DateConstructorFunction();
+      case "date.transaction" -> new DateConstructorFunction(Clock.TRANSACTION);
+      case "date.realtime" -> new DateConstructorFunction(Clock.REALTIME);
+      case "localtime.statement" -> new LocalTimeConstructorFunction();
+      case "localtime.transaction" -> new LocalTimeConstructorFunction(Clock.TRANSACTION);
+      case "localtime.realtime" -> new LocalTimeConstructorFunction(Clock.REALTIME);
+      case "time.statement" -> new TimeConstructorFunction();
+      case "time.transaction" -> new TimeConstructorFunction(Clock.TRANSACTION);
+      case "time.realtime" -> new TimeConstructorFunction(Clock.REALTIME);
+      case "localdatetime.statement" -> new LocalDateTimeConstructorFunction();
+      case "localdatetime.transaction" -> new LocalDateTimeConstructorFunction(Clock.TRANSACTION);
+      case "localdatetime.realtime" -> new LocalDateTimeConstructorFunction(Clock.REALTIME);
+      case "datetime.statement" -> new DateTimeConstructorFunction();
+      case "datetime.transaction" -> new DateTimeConstructorFunction(Clock.TRANSACTION);
+      case "datetime.realtime" -> new DateTimeConstructorFunction(Clock.REALTIME);
       default -> throw new CommandExecutionException("Cypher function not implemented: " + functionName);
     };
   }

@@ -18,7 +18,9 @@
  */
 package com.arcadedb.function.cypher;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
@@ -1205,14 +1207,73 @@ public final class CypherFunctionHelper {
   }
 
   /**
-   * The instant a clock function given a timezone answers, seen from {@code zone}: the statement's pinned instant
-   * ({@link #getStatementTime(CommandContext, ZoneId)}) for {@code X()}, {@code X.statement()} and {@code X.transaction()},
-   * and the wall clock at this very evaluation for {@code X.realtime()}, which exists to move inside a statement
-   * (issue #13853).
+   * The three clocks of the temporal functions: {@code X()} and {@code X.statement()} answer the instant frozen for the statement,
+   * {@code X.transaction()} the one frozen for the whole transaction, and {@code X.realtime()} the wall clock at each evaluation.
    */
-  public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final boolean realtime) {
+  public enum Clock {
+    STATEMENT, TRANSACTION, REALTIME
+  }
+
+  /**
+   * Name under which the transaction clock is attached to the transaction (see {@link #getTransactionTime(CommandContext)}).
+   */
+  private static final String TRANSACTION_CLOCK_ATTACHMENT = "cypher.transactionClock";
+
+  /**
+   * The transaction clock, read like the statement clock ({@link #getStatementTime(CommandContext)}) but pinned for the whole
+   * transaction: Neo4j answers the same {@code datetime.transaction()} in every statement of a transaction, where
+   * {@code datetime()} and {@code datetime.statement()} move from one statement to the next (issue #13852).
+   * <p>
+   * The first call of the transaction attaches the clock of its own statement to the transaction, so that statement's {@code X()}
+   * and {@code X.transaction()} agree and every later statement reads the same instant until the transaction ends, by commit or
+   * by rollback ({@code TransactionContext.reset()} releases it). Without a transaction the statement is its own: the statement
+   * clock answers.
+   * <p>
+   * The outermost active transaction holds it, the one the client sees begin and end, not a nested one a statement opened.
+   */
+  public static Map<String, Object> getTransactionTime(final CommandContext context) {
+    return transactionClock(context).values();
+  }
+
+  private static StatementClock transactionClock(final CommandContext context) {
+    final StatementClock statementClock = statementClock(context);
+    final DatabaseInternal database = context.getDatabase();
+    final TransactionContext transaction = database != null ? database.outermostActiveTransaction() : null;
+    if (transaction == null)
+      return statementClock;
+    if (transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) instanceof StatementClock clock)
+      return clock;
+    // The instant a statement reads is not state it can take back: a failed statement that read it leaves the same transaction
+    // clock behind, which is what the next statement of the transaction has to see
+    transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, statementClock);
+    return statementClock;
+  }
+
+  /**
+   * What the no-argument constructor of the temporal {@code type} answers from {@code clock}: {@code X()} and
+   * {@code X.statement()}, {@code X.transaction()}, {@code X.realtime()}.
+   */
+  public static Object getClockValue(final CommandContext context, final String type, final Clock clock) {
+    return switch (clock) {
+      case REALTIME -> getRealtimeValue(type);
+      case TRANSACTION -> getTransactionTime(context).get(type);
+      case STATEMENT -> getStatementTime(context).get(type);
+    };
+  }
+
+  /**
+   * The instant a clock function given a timezone answers, seen from {@code zone}: the statement's pinned instant
+   * ({@link #getStatementTime(CommandContext, ZoneId)}) for {@code X()} and {@code X.statement()}, the transaction's
+   * ({@link #getTransactionTime(CommandContext)}) for {@code X.transaction()}, and the wall clock at this very evaluation for
+   * {@code X.realtime()}, which exists to move inside a statement (issues #13853, #13852).
+   */
+  public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final Clock clock) {
     // An explicit zone fixes the zone, so only the instant comes from the clock: the same instant readWallClock() reads.
-    return realtime ? ZonedDateTime.now(zone) : getStatementTime(context, zone);
+    return switch (clock) {
+      case REALTIME -> ZonedDateTime.now(zone);
+      case TRANSACTION -> ((CypherDateTime) getTransactionTime(context).get("datetime")).getValue().withZoneSameInstant(zone);
+      case STATEMENT -> getStatementTime(context, zone);
+    };
   }
 
   /**

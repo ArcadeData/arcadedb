@@ -19,6 +19,7 @@
 package com.arcadedb.function.temporal;
 
 import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.cypher.CypherFunctionHelper.Clock;
 
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.StatelessFunction;
@@ -41,16 +42,20 @@ import java.util.Map;
  */
 @SuppressWarnings("unchecked")
 public class LocalDateTimeConstructorFunction implements StatelessFunction {
-  private final boolean realtime;
+  private final Clock clock;
 
-  /** The statement clock: {@code localdatetime()}, {@code localdatetime.statement()} and {@code localdatetime.transaction()}. */
+  /** The statement clock: {@code localdatetime()} and {@code localdatetime.statement()}. */
   public LocalDateTimeConstructorFunction() {
-    this(false);
+    this(Clock.STATEMENT);
   }
 
-  /** @param realtime true for {@code localdatetime.realtime()}, which reads the wall clock at each evaluation (issue #13853) */
-  public LocalDateTimeConstructorFunction(final boolean realtime) {
-    this.realtime = realtime;
+  /**
+   * @param clock {@code Clock.TRANSACTION} for {@code localdatetime.transaction()}, which answers the same instant in every statement of a transaction
+   *              (issue #13852), {@code Clock.REALTIME} for {@code localdatetime.realtime()}, which reads the wall clock at each evaluation
+   *              (issue #13853)
+   */
+  public LocalDateTimeConstructorFunction(final Clock clock) {
+    this.clock = clock;
   }
 
   @Override
@@ -74,7 +79,7 @@ public class LocalDateTimeConstructorFunction implements StatelessFunction {
     // No argument means "now". checkArity() lets a null array through for a zero-minimum function, so treat it as empty
     // rather than dereferencing it (issue #5602).
     if (args == null || args.length == 0)
-      return realtime ? CypherFunctionHelper.getRealtimeValue("localdatetime") : CypherFunctionHelper.getStatementTime(context).get("localdatetime");
+      return CypherFunctionHelper.getClockValue(context, "localdatetime", clock);
     if (args[0] == null)
       return null;
     if (args[0] instanceof String) {
@@ -83,7 +88,7 @@ public class LocalDateTimeConstructorFunction implements StatelessFunction {
         return CypherLocalDateTime.parse(str);
       } catch (final Exception e) {
         try {
-          return new CypherLocalDateTime(CypherFunctionHelper.getClockTime(context, ZoneId.of(str), realtime).toLocalDateTime());
+          return new CypherLocalDateTime(CypherFunctionHelper.getClockTime(context, ZoneId.of(str), clock).toLocalDateTime());
         } catch (final Exception e2) {
           // Neither a valid local datetime nor a valid timezone: determined entirely by the supplied string, so
           // it is a client error (HTTP 400) rather than a CommandExecutionException (HTTP 500). See issue #5910.
@@ -97,7 +102,7 @@ public class LocalDateTimeConstructorFunction implements StatelessFunction {
       // with no year, which defaulted to January 1 of the current year
       try {
         if (map.size() == 1 && map.containsKey("timezone") && map.get("timezone") != null) {
-          final ZonedDateTime now = CypherFunctionHelper.getClockTime(context, TemporalUtil.parseZone(map.get("timezone").toString()), realtime);
+          final ZonedDateTime now = CypherFunctionHelper.getClockTime(context, TemporalUtil.parseZone(map.get("timezone").toString()), clock);
           return new CypherLocalDateTime(now.toLocalDateTime());
         }
         return CypherLocalDateTime.fromMap(map);
