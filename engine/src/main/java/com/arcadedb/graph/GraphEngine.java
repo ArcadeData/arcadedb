@@ -3122,13 +3122,17 @@ public class GraphEngine {
    * walks alone first so that the common short list answers without loading the far vertex or its list at all. Every
    * entry counts, whatever its type: the type filter of the walk that follows reads them all the same.
    * <p>
-   * A striped list is the exception to stepping (issue #13147): opening its iterator loads the head chunk of every stripe, a
-   * cost of the whole super-node before the first entry is read, paid per probe. A list is striped only once it is past the
-   * promotion threshold (an append that fills a chunk promotes it, {@code EdgeLinkedList.tryPromoteToSuperNode}), so when exactly
-   * one of the two ends is striped the other is the shorter and the race is not run: no stripe is opened, only the head record
-   * of each list is read. The unstriped list is about the threshold long at most (promotion is tried at the next append that fills
-   * a chunk), so the cost of that answer is bounded by the threshold, not by the degree of the super-node, which is all the race
-   * was there to guarantee. Two striped ends, or none, are still raced.
+   * A striped list is not stepped at first (issue #13147): opening its iterator loads the head chunk of every stripe, a cost of
+   * the whole super-node before the first entry is read, paid per probe. A list is striped only once it is past the promotion
+   * threshold (an append that fills a chunk promotes it, {@code EdgeLinkedList.tryPromoteToSuperNode}), so an unstriped list is
+   * expected to be the shorter and, when exactly one of the two ends is striped, only that one is stepped, up to the threshold
+   * (never less than the head start): if it runs out first it is the shorter and no stripe was opened, only the head record of
+   * each list was read. That is a heuristic and not a guarantee: a bulk load through {@link GraphBatch} never promotes, nor does a
+   * database with promotion off or one whose stripe pool is not ready, so a classic list can be far longer than a striped one. The
+   * bound is what keeps such a list from being walked on the strength of the layout alone: an unstriped list that reaches it is not
+   * known to be the shorter, the striped one is opened and the two are raced from the same position, as before. A wrong guess
+   * therefore costs at most the bound, not the degree of the longer end, which is all the race was there to guarantee. Two striped
+   * ends, or none, are raced as ever.
    * <p>
    * The far vertex is read again through the database rather than taken from the caller's handle: a handle loaded before
    * another transaction appended to its list would hide the newest edges, and a MERGE deciding on that would create a
@@ -3148,18 +3152,15 @@ public class GraphEngine {
     if (nearLists == null)
       return null;
 
-    // A STRIPED NEAR LIST IS NOT STEPPED: ITS ITERATOR LOADS EVERY STRIPE HEAD, SEE ABOVE (#13147)
+    // A STRIPED NEAR LIST IS NOT OPENED YET: ITS ITERATOR LOADS EVERY STRIPE HEAD, SEE ABOVE (#13147)
     final boolean nearStriped = anyStriped(nearLists);
     Iterator<RID> nearEntries = null;
     if (!nearStriped) {
       nearEntries = entriesOf(nearLists);
       if (nearEntries == null)
         return null;
-      for (int i = 0; i < BOUND_PAIR_HEAD_START; i++) {
-        if (!nearEntries.hasNext())
-          return null;
-        nearEntries.next();
-      }
+      if (!skipEntries(nearEntries, BOUND_PAIR_HEAD_START))
+        return null;
     }
 
     final VertexInternal far;
@@ -3175,19 +3176,46 @@ public class GraphEngine {
     if (farLists == null)
       return null;
 
-    // EXACTLY ONE STRIPED END: THE OTHER IS THE SHORTER, NO STRIPE IS OPENED (#13147)
-    final boolean farStriped = anyStriped(farLists);
-    if (nearStriped != farStriped)
-      return nearStriped ? far : null;
+    Iterator<RID> farEntries = null;
+    if (nearStriped != anyStriped(farLists)) {
+      // EXACTLY ONE STRIPED END: THE UNSTRIPED ONE IS THE SHORTER UNLESS IT REACHES THE BOUND, AND THEN NO STRIPE WAS OPENED (#13147)
+      final int bound = Math.max(BOUND_PAIR_HEAD_START,
+          database.getConfiguration().getValueAsInteger(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD));
+      if (nearStriped) {
+        farEntries = entriesOf(farLists);
+        if (farEntries == null)
+          return null;
+        if (!skipEntries(farEntries, bound))
+          return far;
+
+        // THE FAR LIST HAS `bound` ENTRIES, NOT KNOWN TO BE THE SHORTER: THE RACE OF TWO ENDS AT THE SAME POSITION DECIDES
+        nearEntries = entriesOf(nearLists);
+        if (nearEntries == null)
+          return null;
+        if (!skipEntries(nearEntries, bound))
+          return null;
+      } else {
+        if (!skipEntries(nearEntries, bound - BOUND_PAIR_HEAD_START))
+          return null;
+
+        farEntries = entriesOf(farLists);
+        if (farEntries == null)
+          return null;
+        if (!skipEntries(farEntries, bound))
+          return far;
+      }
+    }
 
     if (nearEntries == null) {
       nearEntries = entriesOf(nearLists);
       if (nearEntries == null)
         return null;
     }
-    final Iterator<RID> farEntries = entriesOf(farLists);
-    if (farEntries == null)
-      return null;
+    if (farEntries == null) {
+      farEntries = entriesOf(farLists);
+      if (farEntries == null)
+        return null;
+    }
     while (true) {
       if (!nearEntries.hasNext())
         return null;
@@ -3196,6 +3224,16 @@ public class GraphEngine {
         return far;
       farEntries.next();
     }
+  }
+
+  /** Steps {@code entries} {@code count} times: false when it runs out first, so it holds fewer than {@code count} entries. */
+  private static boolean skipEntries(final Iterator<RID> entries, final int count) {
+    for (int i = 0; i < count; i++) {
+      if (!entries.hasNext())
+        return false;
+      entries.next();
+    }
+    return true;
   }
 
   /**
@@ -3226,6 +3264,13 @@ public class GraphEngine {
    * stripe of one, whose head the vertex names cannot be loaded, which is not the same answer as a vertex with no list.
    */
   private Iterator<RID> entriesOf(final VertexInternal vertex, final Vertex.DIRECTION direction) {
+    if (direction != Vertex.DIRECTION.BOTH) {
+      // ONE LIST: NO ARRAY TO ALLOCATE, THIS RUNS PER ROW OF hasMoreEdgeEntriesThan
+      final EdgeLinkedList edges = getEdgeHeadChunk(vertex, direction);
+      if (edges != null)
+        return edges.wholeEntryRidIterator();
+      return hasNoEdgeList(vertex, direction) ? Collections.emptyIterator() : null;
+    }
     final EdgeLinkedList[] lists = edgeListsOf(vertex, direction);
     return lists != null ? entriesOf(lists) : null;
   }
