@@ -23,6 +23,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.lang.reflect.Array;
+import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
@@ -451,9 +452,13 @@ public class RemoteGraphBatch implements AutoCloseable {
       sb.append("null");
     else if (value instanceof String)
       appendJsonString(sb, (String) value);
-    else if (value instanceof Number || value instanceof Boolean)
-      sb.append(value);
-    else if (value instanceof Map<?, ?> map)
+    else if (value instanceof Number || value instanceof Boolean) {
+      // A BigDecimal as a bare JSON number is read back by the server as a double: it goes as a typed marker
+      if (value instanceof BigDecimal)
+        appendJsonTypedValue(sb, value);
+      else
+        sb.append(value);
+    } else if (value instanceof Map<?, ?> map)
       // JSONObject implements Map<String, Object>, so it (and any nested JSONObject reached
       // through recursion) is already covered here.
       appendJsonMap(sb, map);
@@ -482,7 +487,19 @@ public class RemoteGraphBatch implements AutoCloseable {
     else if (value.getClass().isArray())
       appendJsonArray(sb, value);
     else
+      appendJsonTypedValue(sb, value);
+  }
+
+  // A value JSON cannot carry with its type (a date-time, a time of day, a decimal, a link) goes as the typed marker the parameter and
+  // save() routes send for it, which PostBatchHandler decodes: written as its toString() a java.util.Date was refused by a DATETIME
+  // property, failing the whole load, and a LocalDateTime, an Instant or a LocalDate was stored as a STRING (issue #13936). The
+  // marker map is built by the encoder those routes share, so the three routes cannot drift apart. Any other value stays its text.
+  private static void appendJsonTypedValue(final StringBuilder sb, final Object value) {
+    final Object encoded = RemoteHttpComponent.encodeParameter(value);
+    if (encoded == value)
       appendJsonString(sb, value.toString());
+    else
+      appendJsonValue(sb, encoded);
   }
 
   // MAP-typed properties must be sent as a real JSON object (not `value.toString()`, which

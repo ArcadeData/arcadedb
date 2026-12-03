@@ -868,6 +868,16 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     return result != null ? result : paramMap;
   }
 
+  /**
+   * {@link #decodeTypedJsonMarkers(Map)} for one value that is not a request parameter: a marker, or a map or a list holding
+   * markers, is decoded into the Java value it stands for, and anything else is returned as it is. It is how a property of a line
+   * of the batch endpoint reads the markers the remote client writes there (issue #13936). A malformed marker is refused with a
+   * {@link RequestRefusedBeforeExecutionException}.
+   */
+  public static Object decodeTypedJsonValue(final Object value) {
+    return decodeTypedJsonMarker(value, 0);
+  }
+
   private static Object decodeTypedJsonMarker(final Object value, final int depth) {
     if (depth > MAX_TYPED_MARKER_DEPTH)
       throw new RequestRefusedBeforeExecutionException(
