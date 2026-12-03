@@ -54,6 +54,7 @@ import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.Pair;
@@ -158,13 +159,22 @@ public class GraphEngine {
   private static final EdgeWriteListener[] NO_EDGE_WRITE_LISTENERS = new EdgeWriteListener[0];
   private static final Object[]            NO_PROPERTIES           = new Object[0];
 
-  private final    DatabaseInternal    database;
+  private final    LocalDatabase       database;
   // COPY-ON-WRITE: READ ON EVERY LIGHTWEIGHT EDGE CREATED, WRITTEN ONLY WHEN A GRAPH ANALYTICAL VIEW STARTS OR STOPS
   // TRACKING CHANGES
   private volatile EdgeWriteListener[] edgeWriteListeners = NO_EDGE_WRITE_LISTENERS;
 
-  public GraphEngine(final DatabaseInternal database) {
+  // The graph engine of one LocalDatabase, which is the only one that builds it: the removal of an edge-list record is a method of that class
+  public GraphEngine(final LocalDatabase database) {
     this.database = database;
+  }
+
+  /**
+   * Deletes a record that stores an edge list - a segment, a stripe directory - when the vertex or the list that owns it goes. The one
+   * way to remove such a record: a caller that names it by its RID is refused by the database.
+   */
+  public void deleteEdgeListRecord(final Record record) {
+    database.deleteEdgeListRecord(record);
   }
 
   /** Internal: public only because the graph analytical views live in another package. */
@@ -310,6 +320,7 @@ public class GraphEngine {
     checkEndpointsNotDeletedInTransaction(database, fromVertexRID, toVertex.getIdentity());
 
     final EdgeType edgeType = getEdgeType(database, edgeTypeName);
+    checkCreateGrant(database, edgeType);
     if (!edgeType.isBidirectional())
       checkUnidirectionalDestinationExists(database.getTransactionIfExists(), toVertex.getIdentity());
 
@@ -486,6 +497,11 @@ public class GraphEngine {
     if (toVertex instanceof MutableDocument && toVertex.getIdentity() == null)
       throw new IllegalArgumentException("Target vertex is not persistent. Call save() on vertex first");
 
+    // A virtual node (create.vNode, meta.graph) is never stored: an edge to it would name a record that does not exist (issue
+    // #12109)
+    if (toVertex instanceof VirtualElement virtual)
+      throw virtual.unsupported("connected by a stored relationship");
+
     final DatabaseInternal database = (DatabaseInternal) fromVertex.getDatabase();
     checkEndpointsNotDeletedInTransaction(database, fromVertexRID, toVertex.getIdentity());
 
@@ -501,6 +517,7 @@ public class GraphEngine {
       bucketName = null;
 
     final EdgeType type = getEdgeType(database, edgeTypeName);
+    checkCreateGrant(database, type);
     if (!type.isBidirectional())
       checkUnidirectionalDestinationExists(database.getTransactionIfExists(), toVertex.getIdentity());
 
@@ -508,9 +525,7 @@ public class GraphEngine {
       // The storage shape is a property of the type, not of the call: on a LIGHTWEIGHT type every edge is stored
       // inside the two vertices, so there is no record to create, save or place in a bucket.
       if (describesProperties(edgeProperties))
-        throw new IllegalArgumentException("Edge type '" + type.getName()
-            + "' is declared LIGHTWEIGHT, so its edges cannot have properties. Use a regular edge type if the edge "
-            + "needs to carry data");
+        throw lightweightEdgeCannotHaveProperties(type.getName());
       if (bucketName != null)
         throw new IllegalArgumentException("Edge type '" + type.getName()
             + "' is declared LIGHTWEIGHT, so its edges have no record and cannot be targeted at bucket '" + bucketName
@@ -582,6 +597,16 @@ public class GraphEngine {
     if (!(record instanceof Vertex vertex))
       throw new IllegalArgumentException("Cannot create an edge whose " + side + " is " + named + ": it is not a vertex");
     return getMostUpdatedVertex(asVertexInternal(vertex));
+  }
+
+  /**
+   * Checks the create grant of an edge type before anything is looked up for the edge (its destination, an edge that exists
+   * already), the order a record follows through {@code LocalDatabase.createRecordNoLock}. A lightweight edge owns no record, so
+   * this is the first point its grant is asked. Every bucket of a type carries the same access array, so the first one answers
+   * for the type.
+   */
+  private static void checkCreateGrant(final DatabaseInternal database, final EdgeType edgeType) {
+    SecurityHelper.checkAccessOnType(database, edgeType, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
   }
 
   /**
@@ -660,6 +685,7 @@ public class GraphEngine {
     for (int i = 0; i < size; ++i) {
       final CreateEdgeOperation connection = connections.get(i);
       final EdgeType edgeType = getEdgeType(database, connection.edgeTypeName);
+      checkCreateGrant(database, edgeType);
       if (!bidirectional && edgeType.isBidirectional())
         throw new IllegalArgumentException(unidirectionalEdgeOnBidirectionalTypeMessage(edgeType.getName()));
       final RID destinationRID = connection.destinationVertex.getIdentity();
@@ -3564,6 +3590,16 @@ public class GraphEngine {
       return InternalBucketNaming.inEdgesBucketName(vertexBucket.getName());
 
     throw new IllegalArgumentException("Invalid direction");
+  }
+
+  /**
+   * The refusal of a property on an edge of a type declared LIGHTWEIGHT, whatever path writes it: the edge is stored inside
+   * its two vertices and has nowhere to keep one. An {@link IllegalArgumentException}, because the statement asks for something
+   * the type rules out, which is a caller mistake (400 over HTTP) on every path alike (issue #12871).
+   */
+  public static IllegalArgumentException lightweightEdgeCannotHaveProperties(final String edgeTypeName) {
+    return new IllegalArgumentException("Edge type '" + edgeTypeName
+        + "' is declared LIGHTWEIGHT, so its edges cannot have properties. Use a regular edge type if the edge needs to carry data");
   }
 
   /**

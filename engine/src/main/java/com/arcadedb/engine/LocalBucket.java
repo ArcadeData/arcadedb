@@ -226,6 +226,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    * anything more.
    */
   private static final   int                       CHAIN_TRACE_STRIDE               = 5;
+  /** Chunks of a chain the walk of {@link #loadMultiPageRecord} keeps as views of their pages instead of copying them out. */
+  private static final   int                       UNCOPIED_CHUNK_VIEWS             = 4;
   private static final   int                       CHAIN_TRACE_PAGE_NUMBER          = 0;
   private static final   int                       CHAIN_TRACE_PAGE_VERSION         = 1;
   private static final   int                       CHAIN_TRACE_SLOT                 = 2;
@@ -1279,6 +1281,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         final TransactionContext transaction = database.getTransaction();
         final BasePage page = transaction.getPage(new PageId(database, file.getFileId(), pageId), pageSize);
         final boolean ownImage = transaction.trackScanOfPage(page);
+        // #12575: THE TRANSACTION THAT READ THE PAGE, HANDED TO EVERY RECORD OF IT AS ITS READ MARKER. A CALLBACK THAT COMMITS
+        // MID-PAGE LEAVES THE REST OF THE PAGE MARKED WITH THE TRANSACTION THAT READ IT, WHICH IS WHAT THE MARKER SAYS
+        final long readInTransaction = transaction.getBeginSequence();
         final short recordCountInPage = page.readShort(PAGE_RECORD_COUNT_IN_PAGE_OFFSET);
 
         if (recordCountInPage > 0) {
@@ -1301,7 +1306,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
 
                 final Binary view = page.getImmutableView(recordContentPositionInPage, (int) recordSize);
 
-                if (!callback.onRecord(rid, view, ownImage))
+                if (!callback.onRecord(rid, view, ownImage, readInTransaction))
                   return;
 
               } else if (recordSize == RECORD_PLACEHOLDER_POINTER) {
@@ -1309,14 +1314,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                 final RID placeHolderPointer = new RID(fileId,
                         page.readLong(recordPositionInPage + recordHeaderSize));
                 final Binary view = getRecordInternal(placeHolderPointer, true, false);
-                if (view != null && !callback.onRecord(rid, view, ownImage))
+                if (view != null && !callback.onRecord(rid, view, ownImage, readInTransaction))
                   return;
               } else if (recordSize == FIRST_CHUNK) {
                 // LOAD THE ENTIRE RECORD IN CHUNKS. #6196: FIRST_CHUNK and not isChunkHead() - a scan hands out
                 // records, and the head chunk of a placeholder's CONTENT is not one. Its bytes reach the caller
                 // through the pointer branch above, under the RID the user knows, and exactly once.
                 final Binary view = loadMultiPageRecord(rid, page, recordPositionInPage, recordSize, recordHeaderSize);
-                if (!callback.onRecord(rid, view, ownImage))
+                if (!callback.onRecord(rid, view, ownImage, readInTransaction))
                   return;
               }
 
@@ -3453,8 +3458,14 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           if (createNewPage)
             break;
 
+          // A record bigger than any page is written as a chain whose head chunk takes the whole free tail of its page
+          // (writeMultiPageRecord), so the tail is what the page has to promise: the size of the whole record is more than a
+          // page can ever promise, and claiming it refused every page, dropped it from the free-space map and opened a new one.
+          final int claimedSpace = spaceNeeded > foundPage.getMaxContentSize() - contentHeaderSize ?
+                  Math.min(spaceNeeded, foundPage.getMaxContentSize() - newRecordPositionInPage) :
+                  spaceNeeded;
           final int reservedSlot = claimInsertSlot(foundPage, pageAnalysis, availablePositionIndex,
-                  newRecordPositionInPage, spaceNeeded);
+                  newRecordPositionInPage, claimedSpace);
           if (reservedSlot >= 0) {
             availablePositionIndex = reservedSlot;
             break;
@@ -5657,6 +5668,8 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         // replay writes the negative size marker back.
         final boolean slotTracked = slotCandidate && !(isPlaceHolder && slotInsertedHere)//
                 && !slotTx.isSlotRebasePagePoisoned(fileId, pageId);
+        // The bytes the slot held, when the pre-image below copied them: what a same-size overwrite is diffed against
+        byte[] storedBody = null;
         if (slotCandidate) {
           // Skip the pre-image + final-image copies on a page that is already poisoned (they would be discarded).
           if (slotTracked) {
@@ -5670,6 +5683,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
                       buffer.getContentBeginOffset() + bufferSize);
               final byte[] baseBody = new byte[(int) recordSize[0]];
               page.readByteArray((int) (recordPositionInPage + recordSize[1]), baseBody, 0, baseBody.length);
+              storedBody = baseBody;
               slotTx.trackRebasableUpdate(fileId, pageId, positionInPage, baseBody, finalBody,
                       isPlaceHolder ? TransactionContext.SLOT_KIND_PLACEHOLDER_CONTENT : TransactionContext.SLOT_KIND_RECORD);
             }
@@ -5692,9 +5706,31 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
         final boolean packedOverwrite = bufferSize + Binary.getNumberSpace(sizeMarker) == footprintBefore;
         final boolean previousPackedWrite = packedOverwrite && page.beginPackedWrite();
         try {
-          recordSize[1] = page.writeNumber(recordPositionInPage, sizeMarker);
+          // An overwrite of the same footprint that the pre-image above can be compared with writes only the bytes that differ: the
+          // first edge of a vertex changes the 12 bytes of one head pointer of a 4.5 KB record, and the page, the write-ahead log and
+          // the replicas had all been handed the whole record. The size marker is the same value (equal footprints mean equal sizes),
+          // so it is not written either. The page ends up byte for byte what the whole write left, and a record that differs nowhere
+          // is written whole as before.
+          int writeFrom = 0;
+          int writeTo = bufferSize;
+          final byte[] bodyBytes = buffer.getContent();
+          final int bodyBegin = buffer.getContentBeginOffset();
+          if (packedOverwrite && storedBody != null && storedBody.length == bufferSize) {
+            final int first = Arrays.mismatch(storedBody, 0, bufferSize, bodyBytes, bodyBegin, bodyBegin + bufferSize);
+            if (first >= 0) {
+              int last = bufferSize - 1;
+              while (storedBody[last] == bodyBytes[bodyBegin + last])
+                --last;
+              writeFrom = first;
+              writeTo = last + 1;
+            }
+          }
+          if (writeFrom > 0 || writeTo < bufferSize)
+            recordSize[1] = Binary.getNumberSpace(sizeMarker);
+          else
+            recordSize[1] = page.writeNumber(recordPositionInPage, sizeMarker);
           final int recordContentPositionInPage = (int) (recordPositionInPage + recordSize[1]);
-          page.writeByteArray(recordContentPositionInPage, buffer.getContent(), buffer.getContentBeginOffset(), bufferSize);
+          page.writeByteArray(recordContentPositionInPage + writeFrom, bodyBytes, bodyBegin + writeFrom, writeTo - writeFrom);
         } finally {
           if (packedOverwrite)
             page.endPackedWrite(previousPackedWrite);
@@ -6763,11 +6799,13 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
   }
 
   /**
-   * What the walk of a multi-page record keeps of a chunk until it assembles the record (issue #12370): the chunk's view as it
-   * is, or a copy of its bytes when the view holds an array more than twice the chunk's size. A view of an
-   * {@link ImmutablePage} shares the whole page array, which the walk would keep reachable until it ends, even once the page
-   * cache has evicted the page: a chain of small chunks on many pages would hold far more memory than the record itself. A
-   * chunk filling at least half of its page, the common case, is kept as a view and copied only once, into the record.
+   * What the walk of a multi-page record keeps of a chunk past the first {@link #UNCOPIED_CHUNK_VIEWS} of its chain, until it
+   * assembles the record (issue #12370): the chunk's view as it is, or a copy of its bytes when the view holds an array more than
+   * twice the chunk's size. A view of an {@link ImmutablePage} shares the whole page array, which the walk would keep reachable
+   * until it ends, even once the page cache has evicted the page: a chain of small chunks on many pages would hold far more
+   * memory than the record itself. A chunk filling at least half of its page is kept as a view and copied only once, into the
+   * record. The first chunks of a chain skip this copy (issue #13244): a chain that short pins few pages, and a small tail copied
+   * here would be copied a second time into the record.
    */
   static Binary keptChunk(final Binary view) {
     return view.getContent().length > 2L * view.size() ? view.copyOfContent() : view;
@@ -6847,7 +6885,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
     for (int retry = 0; retry <= maxRetries; retry++) {
       // Trace of the chunks this attempt consumed, in chain order: where each one was, at which version of its page,
       // and how long it was. Sized for the chains that exist in practice and grown only by a record that has more.
-      long[] chainTrace = new long[CHAIN_TRACE_STRIDE * 8];
+      long[] chainTrace = new long[CHAIN_TRACE_STRIDE * 2];
       int chunks = 0;
       // The continuation pointer the LAST traced chunk carried, so a chain the walk could not finish can be validated
       // too: for a chain walked to its end this is NO_NEXT_CHUNK, which is what the last chunk really holds.
@@ -6881,7 +6919,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
       // The chunks are kept as views of their pages and copied once, into a buffer of the record's exact size, when the walk
       // is over (issue #12370). Appended one at a time, the buffer grew half again at each overflow, so a record of a few
       // pages was allocated and copied about three times over.
-      Binary[] chunkViews = new Binary[8];
+      Binary[] chunkViews = new Binary[2];
       long recordSize = 0;
       try {
         BasePage page = firstPage;
@@ -6902,7 +6940,10 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             throw new IllegalArgumentException("Binary objects cannot be larger than 2GB");
           if (chunks == chunkViews.length)
             chunkViews = Arrays.copyOf(chunkViews, chunks * 2);
-          chunkViews[chunks] = keptChunk(chunk);
+          // The first UNCOPIED_CHUNK_VIEWS chunks stay views: they are copied once, into the record, when the walk is over, and the
+          // pages they pin are those of a chain this short. keptChunk copies each chunk past them, which a long chain needs (#12370)
+          // and a chain of a head and a tail, the shape a record that outgrew its page takes, does not: it was copied twice
+          chunkViews[chunks] = chunks < UNCOPIED_CHUNK_VIEWS ? chunk : keptChunk(chunk);
           recordSize += chunkSize;
 
           if (chunks * CHAIN_TRACE_STRIDE == chainTrace.length)
@@ -9536,9 +9577,20 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    *                        page that is already loaded; the poisoning costs every OTHER record of that page its
    *                        merge for the whole transaction.
    */
-  private PageAnalysis findAvailableSpace(final int currentPageId, final int spaceNeeded, final int txPageCounter,
+  private PageAnalysis findAvailableSpace(final int currentPageId, final int requestedSpace, final int txPageCounter,
                                           final boolean multiPageRecord, final int avoidPageNumber)
           throws IOException {
+    // No page offers more than an empty one does. A request for more is a chain of chunks - the head chunk of a record bigger
+    // than a page, or what is left of one - and each chunk takes whatever room its page has, so the room asked for is what a
+    // page can give, not the size of the whole chain. Searched with its full size, a chain of more than about two pages
+    // matched no page at all (the retry below asks for half of it), so every one of its chunks opened a new page and the pages
+    // a delete had emptied stayed empty for ever: a bucket whose big records are deleted and inserted again grew without bound.
+    final int emptyPageRoom = pageSize - BasePage.PAGE_HEADER_SIZE - contentHeaderSize;
+    final int spaceNeeded = requestedSpace > emptyPageRoom ? emptyPageRoom - SPARE_SPACE_FOR_GROWTH : requestedSpace;
+    // The head chunk of such a record seals the page it lands on, so it only takes an empty one: the half-size retry below,
+    // which lets a record that is going to be split anyway use the tail of a page that holds other records, is for the
+    // chunks that follow
+    final boolean headOfChain = requestedSpace > emptyPageRoom && !multiPageRecord;
     // #10547: a transaction that asked to append skips the search, which runs under the bucket-wide monitor below
     if (reuseSpaceMode.ordinal() >= REUSE_SPACE_MODE.MEDIUM.ordinal() && !database.getTransaction().isAppendOnlyInserts()) {
       synchronized (freeSpaceInPages) {
@@ -9563,7 +9615,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
           if (!freeSpaceInPages.isEmpty()) {
             bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded, multiPageRecord,
                     avoidPageNumber);
-            if (bestPageAnalysis == null)
+            if (bestPageAnalysis == null && !headOfChain)
               // TRY AGAIN WITH HALF SIZE, THE RECORD WILL BE SPLIT IN MULTIPLE CHUNKS
               bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded / 2, multiPageRecord,
                       avoidPageNumber);
@@ -9576,7 +9628,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
             gatherPageStatistics();
             if (!freeSpaceInPages.isEmpty()) {
               bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded, multiPageRecord, avoidPageNumber);
-              if (bestPageAnalysis == null)
+              if (bestPageAnalysis == null && !headOfChain)
                 bestPageAnalysis = findAvailableSpaceFromStatistics(currentPageId, spaceNeeded / 2, multiPageRecord, avoidPageNumber);
             }
           }

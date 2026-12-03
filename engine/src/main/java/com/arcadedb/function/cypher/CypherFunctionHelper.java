@@ -18,7 +18,9 @@
  */
 package com.arcadedb.function.cypher;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
@@ -887,8 +889,10 @@ public final class CypherFunctionHelper {
 
   /** {@link #cypherTypeRank(Object)} of a path, and of any value Cypher has no type for. */
   public static final int TYPE_RANK_PATH_OR_OTHER = 4;
+  /** {@link #cypherTypeRank(Object)} of a point, the map point() returns (issue #11949). */
+  public static final int TYPE_RANK_POINT          = TYPE_RANK_PATH_OR_OTHER + 1;
   /** {@link #cypherTypeRank(Object)} of the first temporal type, DATETIME: the six follow in {@link #temporalTypeRank(Object)} order. */
-  public static final int TYPE_RANK_FIRST_TEMPORAL = 5;
+  public static final int TYPE_RANK_FIRST_TEMPORAL = TYPE_RANK_POINT + 1;
   /** {@link #cypherTypeRank(Object)} of the last temporal type, DURATION. */
   public static final int TYPE_RANK_LAST_TEMPORAL  = TYPE_RANK_FIRST_TEMPORAL + 5;
   public static final int TYPE_RANK_STRING         = TYPE_RANK_LAST_TEMPORAL + 1;
@@ -899,8 +903,8 @@ public final class CypherFunctionHelper {
 
   /**
    * Returns the Cypher type order rank for mixed-type comparison.
-   * Order: MAP(0) < NODE(1) < RELATIONSHIP(2) < LIST(3) < PATH(4) < the six temporal types (5-10, see
-   * {@link #temporalTypeRank(Object)}) < STRING(11) < BOOLEAN(12) < NUMBER(13) < NaN(14) < NULL(15)
+   * Order: MAP(0) < NODE(1) < RELATIONSHIP(2) < LIST(3) < PATH(4) < POINT(5) < the six temporal types (6-11, see
+   * {@link #temporalTypeRank(Object)}) < STRING(12) < BOOLEAN(13) < NUMBER(14) < NaN(15) < NULL(16)
    */
   public static int cypherTypeRank(final Object value) {
     if (value == null)
@@ -919,8 +923,10 @@ public final class CypherFunctionHelper {
       return 1;
     if (value instanceof Edge)
       return 2;
-    if (value instanceof Map)
-      return 0;
+    // A point is the map point() returns, ordered after LIST and PATH and before the temporal types, not among the maps
+    // (issue #11949)
+    if (value instanceof Map<?, ?> map)
+      return CypherValues.isPointShaped(map) ? TYPE_RANK_POINT : 0;
     // An array that is not a BINARY value is a sequence, ordered with the lists (issue #10380)
     if (MultiValue.isSequenceArray(value))
       return 3;
@@ -1061,9 +1067,11 @@ public final class CypherFunctionHelper {
     // by the Cypher class fromCoreJavaType wraps it in, so one rank is one class and the cast holds
     if (isTemporalTypeRank(rankA))
       return ((CypherTemporalValue) TemporalUtil.fromCoreJavaType(a)).compareTo((CypherTemporalValue) TemporalUtil.fromCoreJavaType(b));
-    // Same type category - compare within type
-    if (a instanceof Number && b instanceof Number)
-      return BinaryComparator.compareDoubles(((Number) a).doubleValue(), ((Number) b).doubleValue());
+    // Numbers by value: an INTEGER past 2^53 is not the double it rounds to, so reading both as double made 1500000000000000001 and
+    // 1500000000000000003 equal and min() / max() answered the first row (issue #12673). The numeric entry point, not compareTo:
+    // this runs once per row of every min() / max(), and compareTo tests a dozen other kinds before it reaches the numbers
+    if (a instanceof Number numberA && b instanceof Number numberB)
+      return BinaryComparator.compareNumbers(numberA, numberB);
     if (a instanceof String && b instanceof String)
       return BinaryComparator.compareStrings((String) a, (String) b);
     if (a instanceof Boolean && b instanceof Boolean)
@@ -1119,18 +1127,54 @@ public final class CypherFunctionHelper {
     private Map<String, Object> values() {
       if (values == null) {
         // One clock reading, every entry derived from it.
-        final ZonedDateTime now = ZonedDateTime.now();
+        final ZonedDateTime now = readWallClock();
         final Map<String, Object> frozen = new HashMap<>();
         frozen.put(TIMESTAMP, now.toInstant().toEpochMilli());
-        frozen.put("date", new CypherDate(now.toLocalDate()));
-        frozen.put("localtime", new CypherLocalTime(now.toLocalTime()));
-        frozen.put("time", new CypherTime(now.toInstant().atOffset(ZoneOffset.UTC).toOffsetTime()));
-        frozen.put("localdatetime", new CypherLocalDateTime(now.toLocalDateTime()));
-        frozen.put("datetime", new CypherDateTime(now));
+        for (final String type : CLOCK_TYPES)
+          frozen.put(type, clockValue(now, type));
         values = frozen;
       }
       return values;
     }
+  }
+
+  /** The temporal types with a clock: the no-argument constructors and their {@code .statement/.transaction/.realtime} forms. */
+  private static final String[] CLOCK_TYPES = { "date", "localtime", "time", "localdatetime", "datetime" };
+
+  /**
+   * The single wall-clock reading every Cypher clock is taken from: the statement clock once per statement, and
+   * {@code X.realtime()} at each evaluation. One source keeps the two clocks in the same zone, so
+   * {@code localdatetime.realtime()} and {@code localdatetime()} never differ by a zone offset, and {@code datetime.realtime()}
+   * carries the zone {@code datetime()} carries (issue #13853).
+   */
+  private static ZonedDateTime readWallClock() {
+    return ZonedDateTime.now();
+  }
+
+  /**
+   * The value the no-argument constructor of the temporal {@code type} answers for the instant {@code now}. Shared by the
+   * statement clock and the realtime clock, so both derive each type the same way: {@code time} has always reported the
+   * time of day at UTC.
+   */
+  private static Object clockValue(final ZonedDateTime now, final String type) {
+    return switch (type) {
+      case "date" -> new CypherDate(now.toLocalDate());
+      case "localtime" -> new CypherLocalTime(now.toLocalTime());
+      case "time" -> new CypherTime(now.toInstant().atOffset(ZoneOffset.UTC).toOffsetTime());
+      case "localdatetime" -> new CypherLocalDateTime(now.toLocalDateTime());
+      case "datetime" -> new CypherDateTime(now);
+      default -> throw new IllegalArgumentException("Not a clock type: " + type);
+    };
+  }
+
+  /**
+   * What {@code X.realtime()} answers with no argument: the wall clock read at this very evaluation, derived exactly as the
+   * statement clock derives {@code X()} (issue #13853).
+   *
+   * @param type one of {@code date}, {@code localtime}, {@code time}, {@code localdatetime}, {@code datetime}
+   */
+  public static Object getRealtimeValue(final String type) {
+    return clockValue(readWallClock(), type);
   }
 
   /**
@@ -1163,6 +1207,76 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * The three clocks of the temporal functions: {@code X()} and {@code X.statement()} answer the instant frozen for the statement,
+   * {@code X.transaction()} the one frozen for the whole transaction, and {@code X.realtime()} the wall clock at each evaluation.
+   */
+  public enum Clock {
+    STATEMENT, TRANSACTION, REALTIME
+  }
+
+  /**
+   * Name under which the transaction clock is attached to the transaction (see {@link #getTransactionTime(CommandContext)}).
+   */
+  private static final String TRANSACTION_CLOCK_ATTACHMENT = "cypher.transactionClock";
+
+  /**
+   * The transaction clock, read like the statement clock ({@link #getStatementTime(CommandContext)}) but pinned for the whole
+   * transaction: Neo4j answers the same {@code datetime.transaction()} in every statement of a transaction, where
+   * {@code datetime()} and {@code datetime.statement()} move from one statement to the next (issue #13852).
+   * <p>
+   * The first call of the transaction attaches the clock of its own statement to the transaction, so that statement's {@code X()}
+   * and {@code X.transaction()} agree and every later statement reads the same instant until the transaction ends, by commit or
+   * by rollback ({@code TransactionContext.reset()} releases it). Without a transaction the statement is its own: the statement
+   * clock answers.
+   * <p>
+   * The outermost active transaction holds it, the one the client sees begin and end, not a nested one a statement opened.
+   */
+  public static Map<String, Object> getTransactionTime(final CommandContext context) {
+    return transactionClock(context).values();
+  }
+
+  private static StatementClock transactionClock(final CommandContext context) {
+    final StatementClock statementClock = statementClock(context);
+    final DatabaseInternal database = context.getDatabase();
+    final TransactionContext transaction = database != null ? database.outermostActiveTransaction() : null;
+    if (transaction == null)
+      return statementClock;
+    if (transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) instanceof StatementClock clock)
+      return clock;
+    // The instant a statement reads is not state it can take back: a failed statement that read it leaves the same transaction
+    // clock behind, which is what the next statement of the transaction has to see
+    transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, statementClock);
+    return statementClock;
+  }
+
+  /**
+   * What the no-argument constructor of the temporal {@code type} answers from {@code clock}: {@code X()} and
+   * {@code X.statement()}, {@code X.transaction()}, {@code X.realtime()}.
+   */
+  public static Object getClockValue(final CommandContext context, final String type, final Clock clock) {
+    return switch (clock) {
+      case REALTIME -> getRealtimeValue(type);
+      case TRANSACTION -> getTransactionTime(context).get(type);
+      case STATEMENT -> getStatementTime(context).get(type);
+    };
+  }
+
+  /**
+   * The instant a clock function given a timezone answers, seen from {@code zone}: the statement's pinned instant
+   * ({@link #getStatementTime(CommandContext, ZoneId)}) for {@code X()} and {@code X.statement()}, the transaction's
+   * ({@link #getTransactionTime(CommandContext)}) for {@code X.transaction()}, and the wall clock at this very evaluation for
+   * {@code X.realtime()}, which exists to move inside a statement (issues #13853, #13852).
+   */
+  public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final Clock clock) {
+    // An explicit zone fixes the zone, so only the instant comes from the clock: the same instant readWallClock() reads.
+    return switch (clock) {
+      case REALTIME -> ZonedDateTime.now(zone);
+      case TRANSACTION -> ((CypherDateTime) getTransactionTime(context).get("datetime")).getValue().withZoneSameInstant(zone);
+      case STATEMENT -> getStatementTime(context, zone);
+    };
+  }
+
+  /**
    * Makes a nested plan share the enclosing statement's clock instead of freezing one of its own.
    * <p>
    * A {@code CALL { }} body and every UNION branch run on a {@link CommandContext} built for them, so without
@@ -1189,17 +1303,13 @@ public final class CypherFunctionHelper {
   }
 
   /**
-   * Wrap a java.time value from ArcadeDB storage into the corresponding CypherTemporalValue.
+   * Wrap a native temporal (a java.time value from ArcadeDB storage or sent as a parameter, a java.util.Date) into the
+   * corresponding CypherTemporalValue. A {@code LocalTime}, {@code OffsetTime}, {@code OffsetDateTime} or {@code Instant} used to
+   * be refused, so {@code duration.between($t1, $t2)} failed for a time a Bolt driver sent (issue #13569).
    */
   public static CypherTemporalValue wrapTemporal(final Object val) {
-    if (val instanceof CypherTemporalValue)
-      return (CypherTemporalValue) val;
-    if (val instanceof LocalDate)
-      return new CypherDate((LocalDate) val);
-    if (val instanceof LocalDateTime)
-      return new CypherLocalDateTime((LocalDateTime) val);
-    if (val instanceof ZonedDateTime)
-      return new CypherDateTime((ZonedDateTime) val);
+    if (TemporalUtil.fromCoreJavaType(val) instanceof CypherTemporalValue temporal)
+      return temporal;
     throw new TypeMismatchException("Expected temporal value but got: " + (val == null ? "null" : val.getClass().getSimpleName()));
   }
 
@@ -1208,9 +1318,10 @@ public final class CypherFunctionHelper {
    * as a selection on the truncated value applies them ({@link TemporalMapFields}). Only the calendar fields and
    * {@code dayOfWeek} used to apply, the rest were dropped (issue #12297).
    */
-  public static LocalDate applyDateMap(final LocalDate date, final Map<String, Object> map) {
-    if (map == null || map.isEmpty())
+  public static LocalDate applyDateMap(final LocalDate date, final Map<String, Object> adjustments) {
+    if (adjustments == null || adjustments.isEmpty())
       return date;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, false, false);
     return TemporalMapFields.resolveDate(map, date, false);
   }
@@ -1220,9 +1331,10 @@ public final class CypherFunctionHelper {
    *
    * @param zoned whether the truncated value has a zone, which the map's {@code timezone} then replaces
    */
-  public static LocalTime applyTimeMap(final LocalTime time, final Map<String, Object> map, final boolean zoned) {
-    if (map == null || map.isEmpty())
+  public static LocalTime applyTimeMap(final LocalTime time, final Map<String, Object> adjustments, final boolean zoned) {
+    if (adjustments == null || adjustments.isEmpty())
       return time;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, false, true, zoned);
     return TemporalMapFields.adjustTruncatedTime(time, map);
   }
@@ -1232,9 +1344,10 @@ public final class CypherFunctionHelper {
    *
    * @param zoned whether the truncated value has a zone, which the map's {@code timezone} then replaces
    */
-  public static LocalDateTime applyDateTimeMap(final LocalDateTime dt, final Map<String, Object> map, final boolean zoned) {
-    if (map == null || map.isEmpty())
+  public static LocalDateTime applyDateTimeMap(final LocalDateTime dt, final Map<String, Object> adjustments, final boolean zoned) {
+    if (adjustments == null || adjustments.isEmpty())
       return dt;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, true, zoned);
     return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
         TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));

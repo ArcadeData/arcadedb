@@ -125,6 +125,22 @@ public class CSVImporterFormat extends AbstractImporterFormat {
   }
 
   /**
+   * Switches off univocity's comment handling. Its default comment character is '#', so every row whose first value is
+   * not quoted and starts with '#' (a hex colour, a "#1" ticket id, a hashtag) was dropped without a word, anywhere
+   * below the header, in the analysis and in the load alike (issue #14238). The only comment block the importer
+   * supports is the leading one, which {@code Parser} removes before any format reads the source.
+   * <p>
+   * Both switches on purpose. {@code setCommentProcessingEnabled(false)} is the one the row loop obeys: it lives on the
+   * settings rather than on the format, so a later {@code setFormat()} cannot undo it, and it does not depend on a NUL
+   * never opening a row. The comment character is cleared too because the format detector reads it straight from the
+   * format and would otherwise still leave '#' rows out of its sample.
+   */
+  private static void disableComments(final CommonParserSettings<?> parserSettings) {
+    parserSettings.setCommentProcessingEnabled(false);
+    parserSettings.getFormat().setComment('\0');
+  }
+
+  /**
    * Configures {@code parserSettings} with the delimiter in force, the ONE way, so the schema analysis and the row
    * load cannot split the same file into different columns.
    * <p>
@@ -249,16 +265,12 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       // (issue #7782).
       final List<AnalyzedProperty> properties = new ArrayList<>();
       if (entity != null) {
-        if (!"*".equalsIgnoreCase(settings.documentPropertiesInclude)) {
-          final String[] includes = settings.documentPropertiesInclude.split(",");
-
-          final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
-
-          for (final AnalyzedProperty p : entity.getProperties()) {
-            if (propertiesSet.contains(p.getName())) {
+        // PARSED BY THE SAME HELPER AS THE JSON AND XML IMPORTERS, SO " a, b" KEEPS b HERE TOO (ISSUE #14277)
+        final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.documentPropertiesInclude);
+        if (propertiesSet != null) {
+          for (final AnalyzedProperty p : entity.getProperties())
+            if (propertiesSet.contains(p.getName()))
               properties.add(p);
-            }
-          }
         } else {
           // INCLUDE ALL THE PROPERTIES
           properties.addAll(entity.getProperties());
@@ -438,6 +450,50 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           "Row at line " + line + " has " + columns + " column(s) while the header has " + headerColumns
               + ": the extra value(s) have no field name to be stored under (use -onRowError skip to skip such rows"
               + " and continue)");
+  }
+
+  /**
+   * Refuses a header that has no name for one of its columns, which the parser reads as {@code null} (an empty or blank cell: a
+   * trailing comma, a spreadsheet column with no title, the unnamed index column of a pandas export). It used to reach the schema
+   * as a null property name and die with a bare {@code NullPointerException} out of {@code existsProperty} (issue #12781). The column
+   * cannot be dropped or named on the user's behalf without changing what the data means, so the message names it and the way out.
+   * <p>
+   * The way out depends on where the header came from, so the message does too: a header read from the file can be fixed in the
+   * file or replaced with the one setting this route reads, while a header that already came from that setting can only be fixed
+   * there - telling its author to "supply the column names" would describe what they just did.
+   * <p>
+   * It also refuses a header that names a column twice (issue #14230). The comparison is case-sensitive, like property names, so
+   * {@code a} and {@code A} are two distinct columns.
+   *
+   * @param names          the header's column names, in order
+   * @param headerSetting  the route's own header setting ({@code documentsHeader}, {@code verticesHeader} or
+   *                       {@code edgesHeader})
+   * @param fromTheSetting true when the names came from that setting, false when they are the first line of the file
+   */
+  private static void checkHeaderNames(final List<String> names, final String headerSetting, final boolean fromTheSetting) {
+    final Set<String> seen = new HashSet<>();
+    for (int i = 0; i < names.size(); i++) {
+      final String name = names.get(i);
+      if (name == null || name.isBlank()) {
+        final String column = "column " + (i + 1) + " of " + names.size();
+        throw new ImportException(fromTheSetting ?
+            "The header supplied with the -" + headerSetting + " setting has no name for " + column + ": give every column a name" :
+            "The header on the first line of the file has no name for " + column
+                + ": name it in the file, or supply the column names with the -" + headerSetting + " setting together with -"
+                // A SUPPLIED HEADER TURNS THE DEFAULT ONE-ROW SKIP OFF (ISSUE #7499), SO WITHOUT THIS THE FILE'S OWN HEADER
+                // LINE WOULD BE IMPORTED AS THE FIRST RECORD
+                + headerSetting.replace("Header", "SkipEntries") + " 1, so that the header line of the file is not read as data");
+      }
+
+      // A NAME TWICE IS ONE PROPERTY, SO ONE OF THE TWO COLUMNS WOULD BE DROPPED WITHOUT A WORD (BEFORE ISSUE #14230 THE ANALYSIS
+      // ALSO INDEXED A NEW PROPERTY BY HOW MANY EXISTED, SO EVERY LATER COLUMN WAS STORED UNDER THE NEXT NAME). WHICH OF THE TWO
+      // COLUMNS KEEPS THE NAME IS THE USER'S CALL
+      if (!seen.add(name))
+        throw new ImportException((fromTheSetting ?
+            "The header supplied with the -" + headerSetting + " setting" :
+            "The header on the first line of the file") + " names '" + name + "' more than once (column " + (i + 1) + " of "
+            + names.size() + " repeats an earlier column): give every column a distinct name");
+    }
   }
 
   /**
@@ -699,9 +755,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       }
 
       final List<AnalyzedProperty> properties = new ArrayList<>();
-      if (!settings.vertexPropertiesInclude.isEmpty() && !"*".equalsIgnoreCase(settings.vertexPropertiesInclude)) {
-        final String[] includes = settings.vertexPropertiesInclude.split(",");
-        final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
+      final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.vertexPropertiesInclude);
+      if (propertiesSet != null) {
         for (final AnalyzedProperty p : entity.getProperties())
           if (propertiesSet.contains(p.getName()))
             properties.add(p);
@@ -892,16 +947,11 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       csvParser.beginParsing(inputFileReader);
 
       final List<AnalyzedProperty> properties = new ArrayList<>();
-      if (!settings.edgePropertiesInclude.isEmpty() && !"*".equalsIgnoreCase(settings.edgePropertiesInclude)) {
-        final String[] includes = settings.edgePropertiesInclude.split(",");
-
-        final Set<String> propertiesSet = new HashSet<>(Arrays.asList(includes));
-
-        for (final AnalyzedProperty p : entity.getProperties()) {
-          if (propertiesSet.contains(p.getName())) {
+      final Set<String> propertiesSet = ImporterSettings.includedProperties(settings.edgePropertiesInclude);
+      if (propertiesSet != null) {
+        for (final AnalyzedProperty p : entity.getProperties())
+          if (propertiesSet.contains(p.getName()))
             properties.add(p);
-          }
-        }
       } else {
         // INCLUDE ALL THE PROPERTIES
         properties.addAll(entity.getProperties());
@@ -1303,6 +1353,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
     parserSettings.setReadInputOnSeparateThread(false);
 
+    disableComments(parserSettings);
+
     final int maxProperties = settings.getIntValue("maxProperties", 0);
     if (maxProperties > 0)
       parserSettings.setMaxColumns(maxProperties);
@@ -1337,13 +1389,23 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       case DOCUMENT, DATABASE -> settings.documentsHeader;
     };
 
+    // THE ONE HEADER SETTING THIS ROUTE READS, WHICH IS THE ONE A MESSAGE ABOUT ITS HEADER HAS TO NAME
+    final String headerSetting = switch (entityType) {
+      case VERTEX -> "verticesHeader";
+      case EDGE -> "edgesHeader";
+      case DOCUMENT, DATABASE -> "documentsHeader";
+    };
+
     if (header != null) {
       if (delimiter == null)
         fieldNames.add(header);
-      else {
-        final String[] headerColumns = header.split(Pattern.quote(headerSeparator(delimiter)));
-        fieldNames.addAll(Arrays.asList(headerColumns));
-      }
+      else
+        // LIMIT -1 KEEPS THE TRAILING EMPTY NAMES split() WOULD OTHERWISE DROP, SO "a,b," IS THE THREE COLUMNS THE SAME
+        // LINE IS WHEN IT IS READ FROM THE FILE, AND IS REFUSED BELOW THE SAME WAY (ISSUE #12781)
+        fieldNames.addAll(Arrays.asList(header.split(Pattern.quote(headerSeparator(delimiter)), -1)));
+
+      // AFTER BOTH BRANCHES: A BLANK HEADER TAKEN WHOLE AS THE ONE COLUMN NAME IS AS NAMELESS AS A BLANK CELL
+      checkHeaderNames(fieldNames, headerSetting, true);
       LogManager.instance().log(this, Level.INFO, "Parsing with custom header: %s", null, fieldNames);
     }
 
@@ -1377,6 +1439,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         if (line == 0 && header == null) {
           // READ THE HEADER FROM FILE
           fieldNames.addAll(Arrays.asList(row));
+          checkHeaderNames(fieldNames, headerSetting, false);
           LogManager.instance().log(this, Level.INFO, "Reading header from 1st line in data file: %s", null, Arrays.toString(row));
         } else {
           // DATA LINE
@@ -1403,7 +1466,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
           entity.setRowSize(row);
           for (int i = 0; i < row.length; ++i) {
-            entity.getOrCreateProperty(fieldNames.get(i), row[i]);
+            entity.getOrCreateProperty(fieldNames.get(i), row[i], i);
           }
         }
       }
@@ -1432,6 +1495,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       final TsvParserSettings tsvParserSettings = new TsvParserSettings();
       tsvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", tsvParserSettings.getMaxColumns()));
       tsvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", tsvParserSettings.getMaxCharsPerColumn()));
+      disableComments(tsvParserSettings);
       return new TsvParser(tsvParserSettings);
     } else {
       final CsvParserSettings csvParserSettings = new CsvParserSettings();
@@ -1448,6 +1512,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         applyDelimiter(csvParserSettings, delimiter);
       csvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", csvParserSettings.getMaxColumns()));
       csvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", csvParserSettings.getMaxCharsPerColumn()));
+      // After setFormat() above, which brings the comment character of the detected format along.
+      disableComments(csvParserSettings);
       return new CsvParser(csvParserSettings);
     }
 

@@ -32,6 +32,7 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.utility.NumberUtils;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
@@ -67,6 +68,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -113,7 +115,7 @@ public enum PostgresType {
   // path (lossy for a BigDecimal outside float64's range/precision) and as VARCHAR by the value path (forces a
   // client to treat the column as text) - neither was right, and the two disagreeing meant a column's OID also
   // depended on whether the result set was empty. NUMERIC is the honest answer PostgreSQL already has for this.
-  NUMERIC(1700, "numeric", 0, 1231, BigDecimal.class, -1, BigDecimal::new),
+  NUMERIC(1700, "numeric", 0, 1231, BigDecimal.class, -1, NumberUtils::parseBoundedDecimal),
   // Adding array types with PostgreSQL array type codes
   ARRAY_INT(1007, "_int4", 23, 0, Collection.class, -1, value -> parseArrayFromString(value, Integer::parseInt)),
   // 1002 is "char"[], the array of the single-byte CHAR (OID 18) this enum pairs it with. It used to be
@@ -127,7 +129,7 @@ public enum PostgresType {
   ARRAY_JSON(199, "_json", 114, 0, Collection.class, -1, value -> parseArrayFromString(value, s -> s)),
   ARRAY_BOOLEAN(1000, "_bool", 16, 0, Collection.class, -1, value -> parseArrayFromString(value, PostgresType::parseBooleanText)),
   // numeric[]: the one array type that holds every integer, long, float, double and BigDecimal exactly (issue #9008)
-  ARRAY_NUMERIC(1231, "_numeric", 1700, 0, Collection.class, -1, value -> parseArrayFromString(value, BigDecimal::new)),
+  ARRAY_NUMERIC(1231, "_numeric", 1700, 0, Collection.class, -1, value -> parseArrayFromString(value, NumberUtils::parseBoundedDecimal)),
   // The array types of the scalars above that had none (issue #10592): each scalar's typarray named one of these OIDs, and a client
   // resolving it - pgjdbc's createArrayOf("varchar", ...) binds a parameter of type 1015 - found no type behind it. This protocol
   // never announces them for a column, it reads them as parameters and lists them in pg_type.
@@ -219,6 +221,8 @@ public enum PostgresType {
       .appendOffset("+HH:mm", "+00").toFormatter();
   private static final DateTimeFormatter POSTGRES_TIMESTAMPTZ_OUTPUT = new DateTimeFormatterBuilder().appendPattern("uuuu-MM-dd ")
       .append(POSTGRES_TIMETZ_OUTPUT).toFormatter();
+  // PostgreSQL's uuid, which only a bound parameter carries here: no column is announced under it (issue #11838)
+  private static final int               UUID_CODE                   = 2950;
 
   /**
    * Renders a record, a row, a map or a path of a json column as the HTTP API does (issue #11958), vertex edge counts left out as
@@ -1522,6 +1526,10 @@ public enum PostgresType {
       } else if (element instanceof BigDecimal bd) {
         // as the scalar is written: toString() switches to scientific notation, which a numeric[] element is never written in
         sb.append(bd.toPlainString());
+      } else if (element instanceof Boolean b && pgType == ARRAY_BOOLEAN) {
+        // PostgreSQL writes a bool[] as {t,f}, as the scalar is written: a client that reads the element by its first character
+        // (lib/pq's BoolArray wants exactly one) refuses "true" (issue #12994)
+        sb.append(b ? 't' : 'f');
       } else if (element instanceof Number || element instanceof Boolean) {
         sb.append(element);
       } else if (pgType == ARRAY_BYTEA && byteaValueOf(element) != null) {
@@ -1849,6 +1857,40 @@ public enum PostgresType {
   }
 
   /**
+   * A parameter bound under a type OID this protocol does not decode (issue #12312): a type the server does not implement, which
+   * PostgreSQL answers {@code 0A000} feature_not_supported, not a server fault ({@code XX000} internal_error, what it was answered
+   * with before). The message names only the OID the client sent: every built-in type pg_type lists here is one of this enum's
+   * constants, which this method decodes, so a built-in type refused here has no pg_type row to take a name from. The row type of a
+   * relation (issue #10873) is the exception: pg_type names it, but this method has no database to resolve it from, so the Bind
+   * that has one names it through {@link #withRowType} (issue #13978). Text the protocol layer wrote, with no stored value in it -
+   * at most the name of a relation the session's user may read, which pg_type would answer that user with anyway - so production
+   * mode does not conceal it.
+   */
+  public static final class UnsupportedTypeException extends PostgresProtocolException {
+    public static final String SQLSTATE = "0A000";
+
+    private final long code;
+
+    UnsupportedTypeException(final long code) {
+      super("Parameter type with OID " + code + " is not supported");
+      this.code = code;
+    }
+
+    private UnsupportedTypeException(final long code, final String rowTypeName) {
+      super("Parameter type with OID " + code + " (row type " + rowTypeName + ") is not supported");
+      this.code = code;
+    }
+
+    /**
+     * The same refusal naming the relation row type the OID is, as {@code format_type} prints it (issue #13978), or this one
+     * when {@code rowTypeName} is null: an OID that is no row type the session may see.
+     */
+    public UnsupportedTypeException withRowType(final String rowTypeName) {
+      return rowTypeName == null ? this : new UnsupportedTypeException(code, rowTypeName);
+    }
+  }
+
+  /**
    * Deserializes a value based on the PostgreSQL type code and format code.
    *
    * @param code         The PostgreSQL type code
@@ -1881,21 +1923,78 @@ public enum PostgresType {
       return str;
     }
 
-    PostgresType type = CODE_MAP.get((int) code);
-    if (type == null) {
-      throw new PostgresProtocolException("Type with code " + code + " not supported for deserializing");
-    }
+    if (code == UUID_CODE)
+      return parseUuidText(str);
+
+    final PostgresType type = CODE_MAP.get((int) code);
+    if (type == null)
+      throw new UnsupportedTypeException(code);
 
     return type.textParser.apply(str);
   }
 
+  /**
+   * A uuid parameter (issue #11838), which psycopg binds for a {@code uuid.UUID} and pgjdbc for a {@code java.util.UUID}. ArcadeDB
+   * has no uuid type and stores one as its text, so the parameter is read as the canonical text PostgreSQL itself prints, lower
+   * case with hyphens, from exactly the spellings PostgreSQL's uuid input accepts (string_to_uuid() in
+   * src/backend/utils/adt/uuid.c, documented in "UUID Type"): 32 hex digits of either case, an optional hyphen after any group of
+   * four digits but the last ({@code a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11} is valid), the whole optionally between a MATCHED
+   * pair of braces, and nothing else, no surrounding blank either. Parsed in place, without a copy of the text.
+   */
+  static String parseUuidText(final String value) {
+    final int length = value.length();
+    final boolean braces = length > 0 && value.charAt(0) == '{';
+    int position = braces ? 1 : 0;
+    long mostSignificant = 0;
+    long leastSignificant = 0;
+    for (int digit = 0; digit < 32; digit++) {
+      final int nibble = position < length ? hexDigit(value.charAt(position++)) : -1;
+      if (nibble < 0)
+        throw invalidUuid(value);
+      if (digit < 16)
+        mostSignificant = mostSignificant << 4 | nibble;
+      else
+        leastSignificant = leastSignificant << 4 | nibble;
+      if ((digit & 3) == 3 && digit < 31 && position < length && value.charAt(position) == '-')
+        position++;
+    }
+    if (braces) {
+      if (position >= length || value.charAt(position) != '}')
+        throw invalidUuid(value);
+      position++;
+    }
+    if (position != length)
+      throw invalidUuid(value);
+    return new UUID(mostSignificant, leastSignificant).toString();
+  }
+
+  /** An ASCII hex digit's value, or -1: PostgreSQL reads uuid digits with isxdigit(), so no other script's digits count. */
+  private static int hexDigit(final char c) {
+    if (c >= '0' && c <= '9')
+      return c - '0';
+    if (c >= 'a' && c <= 'f')
+      return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+      return c - 'A' + 10;
+    return -1;
+  }
+
+  private static PostgresProtocolException invalidUuid(final String value) {
+    return new PostgresProtocolException("Invalid input syntax for type uuid: '" + value + "'");
+  }
+
   private static Object deserializeBinary(final long code, final byte[] valueAsBytes) {
     ByteBuffer buffer = ByteBuffer.wrap(valueAsBytes);
-    PostgresType type = CODE_MAP.get((int) code);
-
-    if (type == null) {
-      throw new PostgresProtocolException("Type with code " + code + " not supported for deserializing");
+    if (code == UUID_CODE) {
+      // the 16 bytes of the uuid, most significant first
+      if (valueAsBytes.length != 16)
+        throw new PostgresProtocolException("Invalid binary uuid of " + valueAsBytes.length + " bytes");
+      return new UUID(buffer.getLong(), buffer.getLong()).toString();
     }
+
+    final PostgresType type = CODE_MAP.get((int) code);
+    if (type == null)
+      throw new UnsupportedTypeException(code);
 
     return switch (type) {
       case VARCHAR, TEXT, BPCHAR -> {
@@ -1998,6 +2097,9 @@ public enum PostgresType {
       if (elemLen == -1) {
         result.add(null);
       } else {
+        // The element is read out of the bytes this value holds: a length past them, or below the null marker, is no element
+        if (elemLen < -1 || elemLen > buffer.remaining())
+          throw new PostgresProtocolException("Invalid array element length: " + elemLen);
         final byte[] elemBytes = new byte[elemLen];
         buffer.get(elemBytes);
         result.add(deserializeBinaryElement(elemOid, elemBytes));
