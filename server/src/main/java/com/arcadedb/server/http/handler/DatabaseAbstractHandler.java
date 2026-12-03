@@ -39,6 +39,7 @@ import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionEndedException;
 import com.arcadedb.server.http.HttpSessionException;
 import com.arcadedb.server.http.HttpSessionManager;
+import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.HeaderMap;
@@ -258,11 +259,13 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
       // A server that is configured for HA but whose HA plugin has not wrapped the databases yet serves them as plain instances, from
       // what the crash recovery left on disk and before the Raft log was replayed over it: a read that needs the Raft log to be
       // answered correctly (LINEARIZABLE, or READ_YOUR_WRITES with a bookmark) would be answered from a copy that misses acknowledged
-      // writes. The configuration is read only inside the window, so a request outside it pays two volatile reads
+      // writes. The configuration is read only inside the window, so a request outside it pays two volatile reads. The refusal is a
+      // RetryLaterException, like the ReadIndex one of the Raft layer: the 503 asks the client to wait a second instead of retrying at
+      // once, because the window lasts until the HA plugin has started Raft
       if (database != null && haDbForRead == null && haWrapperPending
           && asksForAConsistentRead(exchange.getRequestHeaders(), httpServer.getServer().getConfiguration()))
-        throw new NeedRetryException("This server is starting: its database is not part of the Raft cluster yet, so a read that asks for "
-            + "LINEARIZABLE or READ_YOUR_WRITES consistency cannot be answered. Retry in a moment");
+        throw new RetryLaterException("This server is starting: its database is not part of the Raft cluster yet, so a read that asks for "
+            + "LINEARIZABLE or READ_YOUR_WRITES consistency cannot be answered. Retry in a moment", 1L);
       // Set read consistency context for HA follower reads.
       // Must be inside the try block so the finally always clears the ThreadLocal.
       if (haDbForRead != null) {

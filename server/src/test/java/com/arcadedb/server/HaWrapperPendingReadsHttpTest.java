@@ -47,24 +47,39 @@ class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
   private static final String READ_AFTER  = "X-ArcadeDB-Read-After";
 
   private int query(final String... headers) throws Exception {
-    final HttpURLConnection connection = (HttpURLConnection) URI.create(getServerHttpUrl(0, "/api/v1/query/" + getDatabaseName()))
-        .toURL().openConnection();
+    final HttpURLConnection connection = send(headers);
     try {
-      connection.setRequestMethod("POST");
-      connection.setRequestProperty("Authorization",
-          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)));
-      connection.setRequestProperty("Content-Type", "application/json");
-      for (int i = 0; i < headers.length; i += 2)
-        connection.setRequestProperty(headers[i], headers[i + 1]);
-      connection.setDoOutput(true);
-      try (final OutputStream out = connection.getOutputStream()) {
-        out.write(new JSONObject().put("language", "sql").put("command", "select count(*) as total from " + VERTEX1_TYPE_NAME)
-            .toString().getBytes(StandardCharsets.UTF_8));
-      }
       return connection.getResponseCode();
     } finally {
       connection.disconnect();
     }
+  }
+
+  /** The Retry-After header of the answer, null when it carries none. */
+  private String retryAfterOf(final String... headers) throws Exception {
+    final HttpURLConnection connection = send(headers);
+    try {
+      return connection.getHeaderField("Retry-After");
+    } finally {
+      connection.disconnect();
+    }
+  }
+
+  private HttpURLConnection send(final String... headers) throws Exception {
+    final HttpURLConnection connection = (HttpURLConnection) URI.create(getServerHttpUrl(0, "/api/v1/query/" + getDatabaseName()))
+        .toURL().openConnection();
+    connection.setRequestMethod("POST");
+    connection.setRequestProperty("Authorization",
+        "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)));
+    connection.setRequestProperty("Content-Type", "application/json");
+    for (int i = 0; i < headers.length; i += 2)
+      connection.setRequestProperty(headers[i], headers[i + 1]);
+    connection.setDoOutput(true);
+    try (final OutputStream out = connection.getOutputStream()) {
+      out.write(new JSONObject().put("language", "sql").put("command", "select count(*) as total from " + VERTEX1_TYPE_NAME)
+          .toString().getBytes(StandardCharsets.UTF_8));
+    }
+    return connection;
   }
 
   @Test
@@ -100,6 +115,19 @@ class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
 
       assertThat(query(CONSISTENCY, "linearizable")).as("LINEARIZABLE once every database is wrapped").isEqualTo(200);
       assertThat(query(READ_AFTER, "5")).as("a bookmark once every database is wrapped").isEqualTo(200);
+    } finally {
+      server.setDatabaseWrapper(null);
+    }
+  }
+
+  /** The window lasts until the HA plugin has started Raft: the 503 asks the client to wait, not to retry at once (Retry-After: 0). */
+  @Test
+  void theRefusalAsksTheClientToWaitASecond() throws Exception {
+    final ArcadeDBServer server = getServer(0);
+    server.setDatabaseWrapper(db -> db);
+    try {
+      assertThat(query(CONSISTENCY, "linearizable")).isEqualTo(503);
+      assertThat(retryAfterOf(CONSISTENCY, "linearizable")).isEqualTo("1");
     } finally {
       server.setDatabaseWrapper(null);
     }
