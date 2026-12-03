@@ -85,6 +85,7 @@ import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.HAServerPlugin;
 import com.arcadedb.server.StandaloneTransactionControl;
+import com.arcadedb.server.grpc.GrpcAdmissionInterceptor.CallAdmission;
 import com.arcadedb.server.grpc.InsertOptions.ConflictMode;
 import com.arcadedb.server.grpc.InsertOptions.TransactionMode;
 import com.arcadedb.server.grpc.ProjectionSettings.ProjectionEncoding;
@@ -2514,6 +2515,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     String profileLanguage = null;
     // Set before every terminal in the try; `cancelled` is set asynchronously and cannot guard a throwing terminal.
     boolean terminated = false;
+    // The slot the call was admitted with, read here: the stream may run on the thread of a client-managed transaction, which has
+    // no Context of the call. The stream gives it back while it waits for its client (issue #9518)
+    final CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
 
     ProtocolContext.set("grpc");
     try {
@@ -2552,10 +2556,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       if (txCtx != null) {
         db = txCtx.db;
         final Database streamDb = db;
+        // Work queued behind the stream on the transaction's thread belongs to calls that hold a slot and wait for the stream
+        admission.waitedForBy(() -> !txCtx.executor.getQueue().isEmpty());
         // The transaction lifecycle (begin/commit/rollback) stays with the Begin/Commit/Rollback RPCs, exactly
         // like executeQuery - do NOT begin or commit a throwaway read tx here.
         final Future<?> future = submitToActiveTransaction(txCtx, () -> {
-          dispatchStream(streamDb, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
+          dispatchStream(streamDb, request, batchSize, scso, cancelled, serverTimedOut, admission, projectionConfig, language);
           return null;
         });
         try {
@@ -2589,8 +2595,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (serverTimedOut.get()) {
             terminated = true;
             sendStreamWriteTimeout(scso);
+          } else if (admission.refusal() != null) {
+            terminated = true;
+            sendFinalError(responseObserver, mapError(admission.refusal(), "Stream query failed"), "Stream query");
           }
-          return; // terminal already sent (DEADLINE_EXCEEDED) or intentionally omitted (client cancel)
+          return; // terminal already sent (DEADLINE_EXCEEDED, ABORTED) or intentionally omitted (client cancel)
         }
         terminated = true;
         scso.onCompleted();
@@ -2607,7 +2616,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       }
 
       // --- Dispatch on mode (helpers do NOT manage transactions) ---
-      dispatchStream(db, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
+      dispatchStream(db, request, batchSize, scso, cancelled, serverTimedOut, admission, projectionConfig, language);
 
       // If the client cancelled mid-stream, choose rollback unless caller explicitly
       // asked to commit/rollback.
@@ -2620,6 +2629,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           terminated = true;
           // Never throws, so the transaction outcome below is still applied.
           sendStreamWriteTimeout(scso);
+        } else if (admission.refusal() != null) {
+          terminated = true;
+          sendFinalError(responseObserver, mapError(admission.refusal(), "Stream query failed"), "Stream query");
         }
         if (hasTx) {
           if (tx.getRollback()) {
@@ -2697,10 +2709,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private void dispatchStream(final Database db, final StreamQueryRequest request, final int batchSize,
       final ServerCallStreamObserver<QueryResult> scso, final AtomicBoolean cancelled,
-      final AtomicBoolean serverTimedOut, final ProjectionConfig projectionConfig, final String language) {
+      final AtomicBoolean serverTimedOut, final CallAdmission admission, final ProjectionConfig projectionConfig,
+      final String language) {
     switch (request.getRetrievalMode()) {
-      case MATERIALIZE_ALL -> streamMaterialized(db, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
-      default -> streamCursor(db, request, batchSize, scso, cancelled, serverTimedOut, projectionConfig, language);
+      case MATERIALIZE_ALL ->
+          streamMaterialized(db, request, batchSize, scso, cancelled, serverTimedOut, admission, projectionConfig, language);
+      default -> streamCursor(db, request, batchSize, scso, cancelled, serverTimedOut, admission, projectionConfig, language);
     }
   }
 
@@ -2710,7 +2724,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private void streamCursor(Database db, StreamQueryRequest request, int batchSize,
                             ServerCallStreamObserver<QueryResult> scso,
-                            AtomicBoolean cancelled, AtomicBoolean serverTimedOut, ProjectionConfig projectionConfig, String language) {
+                            AtomicBoolean cancelled, AtomicBoolean serverTimedOut, CallAdmission admission,
+                            ProjectionConfig projectionConfig, String language) {
 
     long running = 0L;
 
@@ -2734,7 +2749,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
         if (cancelled.get())
           return;
-        waitUntilReady(scso, cancelled, serverTimedOut);
+        // Another row follows: the slot is given back for a wait, and taken again for the row
+        waitUntilReady(scso, cancelled, serverTimedOut, admission, true);
         // The wait may have just flagged a server timeout (or observed a client cancel); bail out before
         // converting/emitting another row against an aborted stream.
         if (cancelled.get())
@@ -2810,7 +2826,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private void streamMaterialized(Database db, StreamQueryRequest request, int batchSize,
                                   ServerCallStreamObserver<QueryResult> scso,
-                                  AtomicBoolean cancelled, AtomicBoolean serverTimedOut, ProjectionConfig projectionConfig, String language) {
+                                  AtomicBoolean cancelled, AtomicBoolean serverTimedOut, CallAdmission admission,
+                                  ProjectionConfig projectionConfig, String language) {
 
     final List<GrpcRecord> all = new ArrayList<>();
     // the whole result is held in memory before it goes out: it shares what one message may encode
@@ -2860,7 +2877,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     for (int i = 0; i < all.size(); i += batchSize) {
       if (cancelled.get())
         return;
-      waitUntilReady(scso, cancelled, serverTimedOut);
+      // The query has run, under the slot the call was admitted with, which is held until the first wait for the client: the rows
+      // are all here, and handing them out is no work for the admission gate, so the slot given back for a wait is not taken again
+      waitUntilReady(scso, cancelled, serverTimedOut, admission, false);
       // The wait may have just flagged a server timeout (or observed a client cancel); bail out before
       // building/emitting another batch against an aborted stream.
       if (cancelled.get())
@@ -2913,7 +2932,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     Context.current().addListener(context -> cancelled.set(true), Runnable::run);
   }
 
-  private void waitUntilReady(ServerCallStreamObserver<?> scso, AtomicBoolean cancelled, AtomicBoolean serverTimedOut) {
+  /**
+   * Waits for the client to be ready for the next message, giving the call's slot of the admission gate back for as long as it
+   * waits: the slot covers the work of producing a batch, not the time the client takes to read it.
+   *
+   * @param producesMore true when the stream has more to compute once the client reads on: it takes a slot again before it does,
+   *                     and stops, flagging {@code cancelled}, when none can be had: the call ends with the status of any other
+   *                     refused request, whatever its transaction holds untouched; a statement terminated meanwhile fails as
+   *                     terminated. False when only what is already in hand is left to send
+   */
+  private void waitUntilReady(final ServerCallStreamObserver<?> scso, final AtomicBoolean cancelled,
+      final AtomicBoolean serverTimedOut, final CallAdmission admission, final boolean producesMore) {
+    // A client that reads as fast as the stream writes is never waited for
+    if (scso.isReady())
+      return;
+
+    admission.giveBack();
+
     // Honor transport readiness, but bound the wait: a slow or abandoned client must not pin this worker
     // thread (and the open ResultSet/transaction) indefinitely.
     final long timeoutMs = serverConfiguration().getValueAsLong(GlobalConfiguration.SERVER_GRPC_STREAM_WRITE_TIMEOUT_MS);
@@ -2927,6 +2962,20 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         cancelled.set(true);
         LogManager.instance().log(this, Level.WARNING,
             "gRPC stream aborted: client transport not ready within %d ms (slow or abandoned consumer)", timeoutMs);
+      }
+      return;
+    }
+
+    if (producesMore && !cancelled.get()) {
+      // The wait for a slot ends when the client cancels, and when the statement is terminated: this thread runs the stream, so
+      // its entry is the one the statement was listed with
+      final RunningQuery running = RunningQuery.current();
+      final BooleanSupplier abandoned = running != null ? () -> cancelled.get() || running.isTerminated() : cancelled::get;
+      if (!admission.admitAgain(abandoned)) {
+        // A terminated statement fails as it does when the engine notices it
+        if (running != null)
+          running.checkNotTerminated("the stream");
+        cancelled.set(true);
       }
     }
   }
@@ -4229,6 +4278,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     onCancel(call, cancelled);
     // Set before every terminal in the try; `cancelled` is set asynchronously and cannot guard a throwing terminal.
     boolean terminated = false;
+    // The slot the call was admitted with, read here as in streamQuery: the stream gives it back while it waits for its client
+    final CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
 
     Future<?> streamFuture = null;
 
@@ -4240,12 +4291,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         throw unknownTransactionStatus(incomingTxId).asRuntimeException();
 
       if (txCtx == null)
-        streamTimeSeries(call, cancelled, serverTimedOut, req,
+        streamTimeSeries(call, cancelled, serverTimedOut, admission, req,
             (DatabaseInternal) getDatabase(req.getDatabase(), req.getCredentials()));
       else
         try {
+          // Work queued behind the stream on the transaction's thread belongs to calls that hold a slot and wait for the stream
+          admission.waitedForBy(() -> !txCtx.executor.getQueue().isEmpty());
           streamFuture = submitToActiveTransaction(txCtx, () -> {
-            streamTimeSeries(call, cancelled, serverTimedOut, req, (DatabaseInternal) txCtx.db);
+            streamTimeSeries(call, cancelled, serverTimedOut, admission, req, (DatabaseInternal) txCtx.db);
             return null;
           });
           streamFuture.get();
@@ -4278,6 +4331,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         resp.onError(Status.DEADLINE_EXCEEDED
             .withDescription("TimeSeriesQuery aborted: the client transport was not ready in time")
             .asRuntimeException());
+        return;
+      }
+      if (admission.refusal() != null) {
+        // No slot for the next batch: ended like any other refused request
+        terminated = true;
+        resp.onError(mapError(admission.refusal(), "TimeSeriesQuery"));
         return;
       }
       terminated = true;
@@ -4346,8 +4405,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * transaction's executor thread, against whichever database handle that choice implies.
    */
   private void streamTimeSeries(final ServerCallStreamObserver<TimeSeriesQueryResult> call,
-      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final TimeSeriesQueryRequest req,
-      final DatabaseInternal db) throws Exception {
+      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final CallAdmission admission,
+      final TimeSeriesQueryRequest req, final DatabaseInternal db) throws Exception {
 
     final TypeResolution resolved = TimeSeriesGateway.resolveForRead(db, req.getType());
     if (!resolved.isSuccess())
@@ -4368,10 +4427,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (req.hasAggregation())
       // The names the read counters are filed under are the resolved ones: the database field of a request that
       // names a transaction is not what the read ran against.
-      streamTimeSeriesBuckets(call, cancelled, serverTimedOut, req, db.getName(), resolved.type().getName(), engine,
+      streamTimeSeriesBuckets(call, cancelled, serverTimedOut, admission, req, db.getName(), resolved.type().getName(), engine,
           columns, fromTs, toTs, tagFilter, batchSize);
     else
-      streamTimeSeriesRows(call, cancelled, serverTimedOut, req, engine, columns, fromTs, toTs, tagFilter,
+      streamTimeSeriesRows(call, cancelled, serverTimedOut, admission, req, engine, columns, fromTs, toTs, tagFilter,
           batchSize);
   }
 
@@ -4392,9 +4451,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * consumption - which was the next bug report rather than a description of the code.
    */
   private void streamTimeSeriesRows(final ServerCallStreamObserver<TimeSeriesQueryResult> call,
-      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final TimeSeriesQueryRequest req,
-      final TimeSeriesEngine engine, final List<ColumnDefinition> columns, final long fromTs, final long toTs,
-      final TagFilter tagFilter, final int batchSize) throws Exception {
+      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final CallAdmission admission,
+      final TimeSeriesQueryRequest req, final TimeSeriesEngine engine, final List<ColumnDefinition> columns, final long fromTs,
+      final long toTs, final TagFilter tagFilter, final int batchSize) throws Exception {
 
     // requireColumnIndices, not resolveColumnIndices: a 'fields' name that matches no column is refused rather
     // than dropped (issue #7675), so a typo cannot silently narrow the projection - or, when NO name resolves,
@@ -4462,7 +4521,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       emitted++;
 
       if (timeSeriesBatchIsFull(batch.size(), batchBytes, batchSize)) {
-        emitTimeSeriesBatch(call, cancelled, serverTimedOut, TimeSeriesQueryResult.newBuilder()
+        // More rows follow when they are read lazily, which a stream with no limit of its own does, and one is left to read: they
+        // are read from the engine under a slot, taken again once the client reads on. Asked here, with the slot still held. A
+        // stream with a limit holds its rows already
+        final boolean readsMore = !clientLimited && rows.hasNext();
+        emitTimeSeriesBatch(call, cancelled, serverTimedOut, admission, readsMore, TimeSeriesQueryResult.newBuilder()
             .setType(req.getType())
             .addAllColumns(columnNames)
             .addAllRows(batch)
@@ -4477,7 +4540,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     // Always emit a terminal message, even with no rows left over: `last` is what tells the client the stream
     // ended by exhausting the answer, and `truncated` only means anything on it.
-    emitTimeSeriesBatch(call, cancelled, serverTimedOut, TimeSeriesQueryResult.newBuilder()
+    emitTimeSeriesBatch(call, cancelled, serverTimedOut, admission, false, TimeSeriesQueryResult.newBuilder()
         .setType(req.getType())
         .addAllColumns(columnNames)
         .addAllRows(batch)
@@ -4512,8 +4575,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * bucketInterval over a wide range produces one row per bucket.
    */
   private void streamTimeSeriesBuckets(final ServerCallStreamObserver<TimeSeriesQueryResult> call,
-      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final TimeSeriesQueryRequest req,
-      final String databaseName, final String typeName, final TimeSeriesEngine engine,
+      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final CallAdmission admission,
+      final TimeSeriesQueryRequest req, final String databaseName, final String typeName, final TimeSeriesEngine engine,
       final List<ColumnDefinition> columns, final long fromTs, final long toTs, final TagFilter tagFilter,
       final int batchSize) throws Exception {
 
@@ -4596,7 +4659,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       emitted++;
 
       if (timeSeriesBatchIsFull(batch.size(), batchBytes, batchSize)) {
-        emitTimeSeriesBatch(call, cancelled, serverTimedOut, TimeSeriesQueryResult.newBuilder()
+        // The aggregation has run: the buckets are all here, and handing them out is no work for the admission gate
+        emitTimeSeriesBatch(call, cancelled, serverTimedOut, admission, false, TimeSeriesQueryResult.newBuilder()
             .setType(req.getType())
             .addAllAggregations(aliases)
             .addAllBuckets(batch)
@@ -4609,7 +4673,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       }
     }
 
-    emitTimeSeriesBatch(call, cancelled, serverTimedOut, TimeSeriesQueryResult.newBuilder()
+    emitTimeSeriesBatch(call, cancelled, serverTimedOut, admission, false, TimeSeriesQueryResult.newBuilder()
         .setType(req.getType())
         .addAllAggregations(aliases)
         .addAllBuckets(batch)
@@ -4621,12 +4685,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * Sends one message, first waiting - with a bound - for the transport to be ready, so a slow or abandoned
    * consumer cannot make this server buffer the whole answer on its behalf. A cancel racing the send is
    * absorbed into {@code cancelled} rather than escaping as an exception, exactly as {@code safeOnNext} does
-   * for {@code streamQuery}.
+   * for {@code streamQuery}. The call's slot of the admission gate is given back for the wait, and taken again when
+   * {@code producesMore} says rows are still to be read from the engine ({@link #waitUntilReady}).
    */
   private void emitTimeSeriesBatch(final ServerCallStreamObserver<TimeSeriesQueryResult> call,
-      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut,
-      final TimeSeriesQueryResult.Builder payload) {
-    waitUntilReady(call, cancelled, serverTimedOut);
+      final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final CallAdmission admission,
+      final boolean producesMore, final TimeSeriesQueryResult.Builder payload) {
+    waitUntilReady(call, cancelled, serverTimedOut, admission, producesMore);
     final TimeSeriesQueryResult message = payload.build();
     // Same monitor as the interruption terminal in timeSeriesQuery (issue #8752)
     synchronized (call) {
