@@ -257,6 +257,26 @@ class CypherIndexSeekAclTest {
 
   // Regression: #12134
   @Test
+  void anUnlabelledEndpointOfATypeTheUserMayNotReadIsNeverBound() {
+    // no label names the type of an endpoint, so no type is asked up front: the endpoint is asked when it is bound, as loading it
+    // would ask it, for the seek by id and for the seek of an index alike
+    final String toSecret = ridOfEdge(3);
+    final String fromSecret = ridOfEdge(13);
+    deny("Secret");
+
+    for (final String statement : new String[] { "MATCH (q)-[e]->(p) WHERE elementId(e) = $v RETURN id(q) AS r",
+        "MATCH (q)-[e:K]->(p) WHERE elementId(e) IN [$v] RETURN id(q) AS r", "MATCH (p)<-[e:K]-(q) WHERE elementId(e) = $v RETURN id(q) AS r" })
+      for (final String id : new String[] { toSecret, fromSecret })
+        assertThat(catchThrowable(() -> drainWith(statement, id))).as(statement + " with $v = " + id).isInstanceOf(SecurityException.class);
+    for (final int key : new int[] { 3, 13 })
+      assertThat(refused("MATCH (q)-[e:K]->(p) WHERE e.w = $v RETURN id(q) AS r", key)).as("e.w = " + key).isTrue();
+
+    deny();
+    assertThat(drainWith("MATCH (q)-[e]->(p) WHERE elementId(e) = $v RETURN id(q) AS r", toSecret)).isEqualTo(1);
+  }
+
+  // Regression: #12134
+  @Test
   void aSubTypeTheUserMayNotReadRefusesTheLookupByIdOfItsSuperType() {
     // the walk of Base opens the buckets of Sub: an id only Base holds is refused too
     assertDeniedWhateverTheId(new String[] { "MATCH (p:Base) WHERE elementId(p) = $v RETURN id(p) AS r",

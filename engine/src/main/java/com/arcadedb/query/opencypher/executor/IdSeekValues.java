@@ -35,6 +35,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -133,7 +134,8 @@ public final class IdSeekValues {
       if (value == null)
         continue;
       if (ids.isWholeList(element)) {
-        for (final Object item : InExpression.listOperand(value))
+        // A field read ($input.rid, $ids[0]) holding a single id is the singleton list the predicate reads it as
+        for (final Object item : InExpression.listOperand(value, InExpression.isTypedAtRunTime(element)))
           addRid(rids, item, context);
       } else
         addRid(rids, value, context);
@@ -146,8 +148,9 @@ public final class IdSeekValues {
     if (value instanceof Identifiable identifiable)
       rid = identifiable.getIdentity();
     else if (value instanceof Number number) {
-      // id() packs a RID into a non-negative long; a fraction can still equal it (1.0 = 1), a negative number never does
-      final long encoded = number.longValue();
+      // id() packs a RID into a non-negative long; a fraction can still equal it (1.0 = 1), a negative number never does. A Float is
+      // compared with the long by the decimal it reads as, so the id it names is derived from that same widened value
+      final long encoded = number instanceof Float f ? (long) Type.widenFloat(f) : number.longValue();
       if (encoded < 0)
         return;
       rid = IdFunction.decodeLongToRid(context.getDatabase(), encoded);

@@ -158,12 +158,19 @@ public class AnchorSelector {
    * @return anchor selection with cost estimate
    */
   private AnchorSelection evaluateNode(final LogicalNode node, final LogicalPlan plan) {
-    // A node the WHERE clause pins by id is fetched by RID: one lookup per id, whatever the label holds (issue #12134). Nothing an
-    // index or a scan offers reads fewer records, so it is taken before any of them
+    // A node the WHERE clause pins by id is fetched by RID: one lookup per id, whatever the label holds (issue #12134). One id reads
+    // one record at most, which nothing else beats. A list is compared with the other access paths by the records each reads: a
+    // unique key the WHERE clause also pins finds one record where the list may name thousands
     final AnchorSelection byId = evaluateIdSeek(node, plan);
-    if (byId != null)
+    if (byId != null && byId.getEstimatedCardinality() <= 1)
       return byId;
+    final AnchorSelection other = evaluateNodeAccess(node, plan);
+    if (byId == null)
+      return other;
+    return other != null && other.useIndex() && other.getEstimatedCardinality() < byId.getEstimatedCardinality() ? other : byId;
+  }
 
+  private AnchorSelection evaluateNodeAccess(final LogicalNode node, final LogicalPlan plan) {
     // A label disjunction with no per-root index (issue #6397) is served by NodeByLabelDisjunctionScan, which
     // visits every type any alternative accepts. Costing it here from the first label alone described a scan
     // that never runs (issue #6363), so the estimate is summed over exactly the types that scan will walk.

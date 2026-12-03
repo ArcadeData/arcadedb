@@ -989,13 +989,11 @@ public class CypherOptimizer {
       if (pattern != null && (pattern instanceof QuantifiedPathPattern || pattern.hasProperties() || pattern.hasWhereExpression()))
         continue;
 
-      // A relationship the WHERE clause pins by id is fetched by RID with its endpoints (issue #12134): fewer reads than any index
+      // A relationship the WHERE clause pins by id is fetched by RID with its endpoints (issue #12134). It is costed against the index
+      // of the relationship's type below rather than taken outright: a list of ids can name more edges than a unique key finds
       final EdgeSeedPlan byId = edgeIdSeedFor(logicalPlan, rel);
-      if (byId != null) {
-        if (best == null || byId.operator().getEstimatedCost() < best.operator().getEstimatedCost())
-          best = byId;
-        continue;
-      }
+      if (byId != null && (best == null || byId.operator().getEstimatedCost() < best.operator().getEstimatedCost()))
+        best = byId;
       if (!rel.hasTypes())
         continue;
 

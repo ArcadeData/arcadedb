@@ -172,7 +172,9 @@ class CypherAnchoredCountPushDownRegressionTest {
       assertAnchored("MATCH (r:Record)<-[:OF_RECORD]-(s:Section) WHERE id(r) = $rid OPTIONAL MATCH (p:Section)-[:PARENT_OF]->(s) "
           + "RETURN count(*) AS c", params, 10);
       // so does the optimizer's plan, which fetches the record by id (issue #12134) where it used to filter a scan of the label
-      assertAnchored("MATCH (r:Record)<-[:OF_RECORD]-(s:Section) WHERE id(r) = $rid RETURN count(*) AS c", params, 10);
+      final String byId = "MATCH (r:Record)<-[:OF_RECORD]-(s:Section) WHERE id(r) = $rid RETURN count(*) AS c";
+      assertAnchored(byId, params, 10);
+      assertThat(explainOf(byId, params)).contains("NodeByIdSeek(r:Record)").doesNotContain("NodeByLabelScan(r");
     }
 
     // Regression: #11680

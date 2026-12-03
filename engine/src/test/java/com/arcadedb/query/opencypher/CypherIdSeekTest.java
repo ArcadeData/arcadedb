@@ -254,6 +254,66 @@ class CypherIdSeekTest {
   }
 
   @Test
+  void anInOverAFieldReadHoldingOneIdReadsItAsASingletonList() {
+    final Map<String, Object> params = Map.of("input", Map.of("rid", nodeIds.get(3)));
+    for (final String query : new String[] { "MATCH (a:N) WHERE elementId(a) IN $input.rid RETURN a.i AS i",
+        "WITH 1 AS seed MATCH (a:N) WHERE elementId(a) IN $input.rid RETURN a.i AS i" }) {
+      assertThat(ints(query, params)).as(query).containsExactly(3);
+      assertSameAnswer(query, query.replace("elementId(a) IN $input.rid", "(elementId(a) IN $input.rid) = true"), params);
+    }
+  }
+
+  @Test
+  void aFloatIdNamesTheRecordTheComparisonReadsItAs() {
+    // a packed id is far past 2^24: as a Float it is compared by the decimal it reads as, which the seek must look up too
+    final List<Float> floats = new ArrayList<>();
+    for (final String id : nodeIds)
+      floats.add((float) numericId(id));
+    assertSameAnswer("MATCH (a:N) WHERE id(a) IN $v RETURN a.i AS i", "MATCH (a:N) WHERE (id(a) IN $v) = true RETURN a.i AS i",
+        Map.of("v", floats));
+    for (final Float value : floats.subList(0, 5))
+      assertSameAnswer("MATCH (a:N) WHERE id(a) = $v RETURN a.i AS i", "MATCH (a:N) WHERE (id(a) = $v) = true RETURN a.i AS i",
+          Map.of("v", value));
+  }
+
+  @Test
+  void aRelationshipMapThatReadsTheSourceKeepsTheHopForward() {
+    // r's inline map reads a: a hop started from the pinned target would read it before a is bound and reject every match
+    final Map<String, Object> params = Map.of("id", nodeIds.get(12));
+    final String query = "WITH 1 AS seed MATCH (a:N)-[r:R {j: a.i}]->(b) WHERE elementId(b) = $id RETURN a.i AS i";
+
+    assertThat(ints(query, params)).containsExactly(11);
+    assertSameAnswer(query, "WITH 1 AS seed MATCH (a:N)-[r:R {j: a.i}]->(b) WHERE (elementId(b) = $id) = true RETURN a.i AS i",
+        params);
+  }
+
+  @Test
+  void aListOfIdsGivesWayToAUniqueKeyTheWhereClauseAlsoPins() {
+    database.command("sql", "CREATE PROPERTY N.i INTEGER");
+    database.command("sql", "CREATE INDEX ON N (i) UNIQUE");
+    database.command("sql", "CREATE PROPERTY R.j INTEGER");
+    database.command("sql", "CREATE INDEX ON R (j) UNIQUE");
+
+    // a list may name every vertex: the unique key finds one, and the ids are checked on it
+    final String nodes = "MATCH (a:N) WHERE a.i = $k AND elementId(a) IN $ids RETURN a.i AS i";
+    final Map<String, Object> nodeParams = Map.of("k", 7, "ids", nodeIds);
+    assertThat(plan(nodes, nodeParams)).doesNotContain("NodeByIdSeek").contains("NodeIndexSeek");
+    assertThat(ints(nodes, nodeParams)).containsExactly(7);
+    // one id reads one record at most: it stays the anchor
+    final String oneNode = "MATCH (a:N) WHERE a.i = $k AND elementId(a) = $id RETURN a.i AS i";
+    assertThat(plan(oneNode, Map.of("k", 7, "id", nodeIds.get(7)))).contains("NodeByIdSeek(a:N)");
+    assertThat(ints(oneNode, Map.of("k", 7, "id", nodeIds.get(7)))).containsExactly(7);
+
+    final String edges = "MATCH (a:N)-[r:R]->(b:N) WHERE r.j = $k AND elementId(r) IN $ids RETURN a.i AS a, r.j AS j, b.i AS b";
+    final Map<String, Object> edgeParams = Map.of("k", 4, "ids", edgeIds);
+    assertThat(plan(edges, edgeParams)).doesNotContain("EdgeIdSeek").contains("EdgeIndexSeek");
+    assertThat(rows(edges, edgeParams)).containsExactly("4-4-5");
+    final String oneEdge = "MATCH (a:N)-[r:R]->(b:N) WHERE r.j = $k AND elementId(r) = $id RETURN a.i AS a, r.j AS j, b.i AS b";
+    assertThat(plan(oneEdge, Map.of("k", 4, "id", edgeIds.get(4)))).contains("EdgeIdSeek");
+    assertThat(rows(oneEdge, Map.of("k", 4, "id", edgeIds.get(4)))).containsExactly("4-4-5");
+  }
+
+  @Test
   void anInOverAValueThatIsNotAListIsRefusedAsThePredicateRefusesIt() {
     final Map<String, Object> params = Map.of("v", nodeIds.get(3));
     for (final String query : new String[] { "MATCH (a:N) WHERE elementId(a) IN $v RETURN a.i AS i",

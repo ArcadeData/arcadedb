@@ -56,6 +56,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.ScanPressureReporter;
 
@@ -419,6 +420,17 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       final ResultInternal result = new ResultInternal();
       if (relationshipVariable != null && !relationshipVariable.isEmpty())
         result.setProperty(relationshipVariable, edge);
+
+      // An endpoint the pattern does not label is checked by no type up front (requireReadable asks the labels only), and it is bound
+      // without its record being read through its bucket: its bucket is asked here, as loading it would, so a row never hands out a
+      // vertex of a type the user may not read (issue #12134)
+      final DatabaseInternal database = context.getDatabase();
+      if (sourceFilter.isEmpty())
+        database.checkPermissionsOnFile((direction == Direction.IN ? edge.getIn() : edge.getOut()).getBucketId(),
+            SecurityDatabaseUser.ACCESS.READ_RECORD);
+      if (targetFilter.isEmpty())
+        database.checkPermissionsOnFile((direction == Direction.IN ? edge.getOut() : edge.getIn()).getBucketId(),
+            SecurityDatabaseUser.ACCESS.READ_RECORD);
 
       // Bind the endpoints from the edge, honouring the written direction. For OUT the source is the edge's OUT vertex; for IN
       // the pattern is written (a)<-[t]-(b), so the source (a) is the edge's IN vertex.

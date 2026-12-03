@@ -395,11 +395,12 @@ final class MatchStepBuilder {
 
         // Issue #12134: a single hop whose target the WHERE clause pins by id, and whose source it does not, starts from the target:
         // one lookup by RID and a walk of its edges, instead of a scan of every source vertex and a filter on what it reaches.
-        // Not when the target's own pattern reads a row value (an inline map such as {x: a.x}, a dynamic label, an inline WHERE):
-        // matched first, it would read the source before the source is bound and reject the match
+        // Not when the target's own pattern or the relationship reads a row value (an inline map such as {x: a.x}, a dynamic label,
+        // an inline WHERE): matched first, it would read the source before the source is bound and reject the match
         if (!reversed && !sourceAlreadyBound && seedRelationshipVar == null && !isOptional && !pathPattern.hasPathVariable()
             && pathPattern.getRelationshipCount() == 1 && !pathPattern.getRelationship(0).isVariableLength()
-            && !(pathPattern.getRelationship(0) instanceof QuantifiedPathPattern)) {
+            && !(pathPattern.getRelationship(0) instanceof QuantifiedPathPattern)
+            && isRowIndependentRelationship(pathPattern.getRelationship(0))) {
           final NodePattern targetNode = pathPattern.getLastNode();
           final String targetVar = targetNode.getVariable();
           if (targetVar != null && !targetVar.equals(sourceVar) && !boundVariables.contains(targetVar)
@@ -852,6 +853,13 @@ final class MatchStepBuilder {
     if (node.hasDynamicLabels() || node.hasWhereExpression() || node.getPropertiesParameterName() != null)
       return false;
     return !node.hasProperties() || EdgeIndexSeedPlanner.isRowIndependent(node.getProperties());
+  }
+
+  /** The same for a relationship pattern: no inline {@code WHERE}, no whole-parameter map, no inline value that reads a variable. */
+  private static boolean isRowIndependentRelationship(final RelationshipPattern relationship) {
+    if (relationship.hasWhereExpression() || relationship.getPropertiesParameterName() != null)
+      return false;
+    return !relationship.hasProperties() || EdgeIndexSeedPlanner.isRowIndependent(relationship.getProperties());
   }
 
   /**
