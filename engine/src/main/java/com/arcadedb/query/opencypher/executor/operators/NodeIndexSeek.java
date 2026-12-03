@@ -21,11 +21,13 @@ package com.arcadedb.query.opencypher.executor.operators;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -287,7 +289,14 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
             continue;
 
           // Load the actual record from the identifiable (may be RID)
-          final Vertex vertex = identifiable.asVertex();
+          final Vertex vertex;
+          try {
+            vertex = identifiable.asVertex();
+          } catch (final RecordNotFoundException e) {
+            // DELETED BY A CONCURRENT COMMIT SINCE THE INDEX ANSWERED: NOTHING TO MATCH (ISSUE #14058)
+            continue;
+          }
+          // OUTSIDE THE CATCH: A RECORD THE PUSHED PREDICATE READS AND FINDS GONE FAILS THE QUERY, AS IN A FILTER (ISSUE #11873)
 
           // Create result with vertex bound to variable
           final ResultInternal result = new ResultInternal();
@@ -398,7 +407,10 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
           if (items instanceof Collection<?> collection && !RowIndependentValues.isParameterDerived(element)) {
             if (labelCount < 0L)
               labelCount = context.getDatabase().countType(label, true);
-            if (keys.size() + (long) collection.size() > labelCount)
+            // Only when the filter answers every list of the IN in constant time, this one and those an OR merged beside it: one it
+            // walks would cost the label times the list (issue #13966)
+            if (keys.size() + (long) collection.size() > labelCount && everyListAnsweredInConstantTime(inList, element, collection,
+                context, keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null))
               return Seek.ofScan(index, inherited, trailing.size());
           }
           for (final Object v : items)
@@ -416,6 +428,37 @@ public class NodeIndexSeek extends AbstractPhysicalOperator {
     // dropped by the seek - the same thing the SQL plan for this query spells as FILTER ITEMS BY TYPE (#7021).
     return new Seek(index, Labels.isInheritedIndex(index, label), keys, 1 + trailing.size() == index.getPropertyNames().size(),
         false, 0);
+  }
+
+  /**
+   * Whether the filter of a scan answers each whole list of {@code inList} in constant time per vertex, see
+   * {@link InExpression#isAnsweredInConstantTime}: the computed one that asks for the scan, already resolved, and every other one an
+   * OR merged beside it ({@code p.id IN range(0, 99999) OR p.id IN $ids}), a parameter included, whatever its position. A value
+   * that is no list is left to the seek, which raises the refusal the scan would.
+   */
+  private static boolean everyListAnsweredInConstantTime(final InListValues inList, final Expression resolvedElement,
+      final Object resolvedList, final CommandContext context, final Type keyType) {
+    for (final Expression element : inList.getValues()) {
+      if (element == resolvedElement) {
+        if (!InExpression.isAnsweredInConstantTime(element, resolvedList, keyType))
+          return false;
+        continue;
+      }
+      if (inList.isScalar(element) || !inList.isWholeList(element))
+        continue;
+      final Object value = RowIndependentValues.resolve(element, context);
+      if (value == null)
+        continue; // x IN null is null, without a walk
+      if (!(value instanceof Collection<?>) && !MultiValue.isSequenceArray(value)) {
+        // A scalar the right side reads at run time is compared as a one-element list (issue #13563)
+        if (InExpression.isTypedAtRunTime(element) && !(value instanceof byte[]))
+          continue;
+        return false;
+      }
+      if (!InExpression.isAnsweredInConstantTime(element, value, keyType))
+        return false;
+    }
+    return true;
   }
 
   /**

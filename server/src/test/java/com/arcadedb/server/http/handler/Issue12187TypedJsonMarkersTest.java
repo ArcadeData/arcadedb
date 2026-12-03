@@ -83,7 +83,10 @@ class Issue12187TypedJsonMarkersTest {
    */
   @Test
   void aDecimalBeyondTheJsonNumberLimitsIsRefused() {
-    for (final String text : List.of("1E+999999999", "1E-999999999", "-1.5E999999999", "1".repeat(1001), "0." + "0".repeat(1000) + "1"))
+    // the exponent is measured on its value whatever script its digits are written in (Arabic-Indic nines)
+    final String nines = "٩٩٩٩٩٩٩٩٩";
+    for (final String text : List.of("1E+999999999", "1E-999999999", "-1.5E999999999", "1".repeat(1001), "0." + "0".repeat(1000) + "1",
+        "1E" + nines, "1E-" + nines))
       assertThatThrownBy(() -> AbstractQueryHandler.decodeTypedJsonMarkers(new LinkedHashMap<>(Map.of("p", Map.of("$decimal", text)))))
           .as(text.length() > 40 ? text.length() + " characters" : text)
           .isInstanceOf(RequestRefusedBeforeExecutionException.class)
@@ -92,7 +95,8 @@ class Issue12187TypedJsonMarkersTest {
 
   @Test
   void aDecimalWithinTheJsonNumberLimitsIsKept() {
-    for (final String text : List.of("1E+1000", "1.2345E-30", "-0.10", "12345678901234567890.123456789", "1".repeat(1000))) {
+    for (final String text : List.of("1E+1000", "1.2345E-30", "-0.10", "12345678901234567890.123456789", "1".repeat(1000),
+        "1E١٠٠٠")) {
       final Object decoded = AbstractQueryHandler.decodeTypedJsonMarkers(new LinkedHashMap<>(Map.of("p", Map.of("$decimal", text)))).get("p");
       assertThat(decoded).isEqualTo(new BigDecimal(text));
     }

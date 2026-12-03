@@ -20,8 +20,12 @@ package com.arcadedb.query.opencypher.procedures.refactor;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
@@ -31,6 +35,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -884,5 +889,507 @@ class RefactorMergeNodesTest {
 
     assertThat(tag).isEqualTo("x");
     assertThat(n).isEqualTo(5L);
+  }
+
+  // apoc.refactor.mergeNodes(nodes, {mergeRels: true}) collapses the relationships that are the same after the merge (same type,
+  // same direction, same node at the other end) into one, as APOC does. neo4j-graphrag's SinglePropertyExactMatchResolver relies on
+  // it: two entities extracted from the same chunk must leave the merged entity with one FROM_CHUNK edge to that chunk. Every
+  // expectation of these mergeRels tests was read from a live Neo4j 5.26.33 with APOC.
+  // Regression: #13720
+  @Test
+  void parallelRelationshipsOfTwoMergedNodesBecomeOneWithTheProperties() {
+    run("CREATE (a1:P {k:'a1'}), (a2:P {k:'a2'}), (c:C {id:'c'}), (a1)-[:FROM_CHUNK {w1:1}]->(c), (a2)-[:FROM_CHUNK {w2:2}]->(c), "
+        + "(c)-[:BACK {b1:1}]->(a1), (c)-[:BACK {b2:2}]->(a2)");
+
+    merge("{properties:'discard', mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:FROM_CHUNK]->(:C)")).isEqualTo(1L);
+    assertThat(count("MATCH (:P)<-[r:BACK]-(:C)")).isEqualTo(1L);
+    final Result from = database.query("opencypher", "MATCH (:P)-[r:FROM_CHUNK]->(:C) RETURN r.w1 AS w1, r.w2 AS w2").next();
+    assertThat(num(from, "w1")).isEqualTo(1L);
+    assertThat(num(from, "w2")).isEqualTo(2L);
+    final Result back = database.query("opencypher", "MATCH (:P)<-[r:BACK]-(:C) RETURN r.b1 AS b1, r.b2 AS b2").next();
+    assertThat(num(back, "b1")).isEqualTo(1L);
+    assertThat(num(back, "b2")).isEqualTo(2L);
+  }
+
+  // Regression: #13720
+  @Test
+  void relationshipsWithoutPropertiesCollapseToo() {
+    run("CREATE (a1:P {k:'a1'}), (a2:P {k:'a2'}), (c:C), (a1)-[:LINK]->(c), (a2)-[:LINK]->(c), (a2)-[:LINK]->(c)");
+
+    merge("{mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:LINK]->(:C)")).isEqualTo(1L);
+  }
+
+  // Regression: #13720
+  @Test
+  void withoutMergeRelsEveryRelationshipIsKept() {
+    run("CREATE (a1:P {k:'a1'}), (a2:P {k:'a2'}), (c:C), (a1)-[:FROM_CHUNK {w:1}]->(c), (a2)-[:FROM_CHUNK {w:2}]->(c)");
+    merge("{properties:'discard'}");
+    assertThat(count("MATCH (:P)-[r:FROM_CHUNK]->(:C)")).isEqualTo(2L);
+
+    run("MATCH (n) DETACH DELETE n");
+    run("CREATE (a1:P {k:'a1'}), (a2:P {k:'a2'}), (c:C), (a1)-[:FROM_CHUNK {w:1}]->(c), (a2)-[:FROM_CHUNK {w:2}]->(c)");
+    merge("{properties:'discard', mergeRels:false}");
+    assertThat(count("MATCH (:P)-[r:FROM_CHUNK]->(:C)")).isEqualTo(2L);
+  }
+
+  // Regression: #13720
+  @Test
+  void parallelRelationshipsAlreadyOnTheSurvivorCollapse() {
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:R {p:1}]->(c), (a)-[:R {q:2}]->(c)");
+
+    merge("{properties:'discard', mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:R]->(:C)")).isEqualTo(1L);
+    final Result r = database.query("opencypher", "MATCH (:P)-[r:R]->(:C) RETURN r.p AS p, r.q AS q").next();
+    assertThat(num(r, "p")).isEqualTo(1L);
+    assertThat(num(r, "q")).isEqualTo(2L);
+  }
+
+  // Regression: #13720
+  @Test
+  void differentTypesAndOppositeDirectionsStayApart() {
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:R]->(c), (b)-[:Q]->(c), (c)-[:R]->(b)");
+
+    merge("{mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:R]->(:C)")).isEqualTo(1L);
+    assertThat(count("MATCH (:P)-[r:Q]->(:C)")).isEqualTo(1L);
+    assertThat(count("MATCH (:P)<-[r:R]-(:C)")).isEqualTo(1L);
+  }
+
+  // Regression: #13720
+  @Test
+  void onlyRelationshipsToTheSameNodeCollapse() {
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (e:P {k:'e'}), (c:C {id:1}), (d:C {id:2}), (a)-[:R {p:1}]->(c), (b)-[:R {q:2}]->(c), "
+        + "(e)-[:R {r:3}]->(d), (e)-[:R {s:4}]->(c)");
+
+    merge("{properties:'discard', mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:R]->(:C {id:1})")).isEqualTo(1L);
+    assertThat(count("MATCH (:P)-[r:R]->(:C {id:2})")).isEqualTo(1L);
+    final Result r = database.query("opencypher", "MATCH (:P)-[r:R]->(:C {id:1}) RETURN r.p AS p, r.q AS q, r.s AS s").next();
+    assertThat(num(r, "p")).isEqualTo(1L);
+    assertThat(num(r, "q")).isEqualTo(2L);
+    assertThat(num(r, "s")).isEqualTo(4L);
+  }
+
+  // Regression: #13720
+  @Test
+  void relationshipsBetweenTheMergedNodesBecomeOneSelfRelationship() {
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (a)-[:L {p:1}]->(b), (b)-[:L {q:2}]->(a), (a)-[:L {r:3}]->(b)");
+
+    merge("{properties:'discard', mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:L]->(:P)")).isEqualTo(1L);
+  }
+
+  // Regression: #13720
+  @Test
+  void theSurvivorsOwnLoopStaysAndTheLoopOfAnAbsorbedNodeMergesWithTheRest() {
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (a)-[:L {p:1}]->(a), (a)-[:L {q:2}]->(b)");
+    merge("{properties:'discard', mergeRels:true}");
+    // the survivor's loop is not merged with the loop the merge creates
+    assertThat(count("MATCH (:P)-[r:L]->(:P)")).isEqualTo(2L);
+
+    run("MATCH (n:P) DETACH DELETE n");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (b)-[:L {p:1}]->(b), (a)-[:L {q:2}]->(b)");
+    merge("{properties:'discard', mergeRels:true}");
+    assertThat(count("MATCH (:P)-[r:L]->(:P)")).isEqualTo(1L);
+  }
+
+  // Regression: #13720
+  @Test
+  void loopsCreatedAcrossThreeMergedNodesBecomeOneAndTheSurvivorsLoopStays() {
+    // b->c becomes a loop only once c is absorbed too, after its first rewiring onto a
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:P {k:'c'}), (a)-[:L {own:1}]->(a), (b)-[:L {p:1}]->(c), (c)-[:L {q:2}]->(a), "
+        + "(b)-[:L {r:3}]->(b)");
+
+    merge("{properties:'discard', mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:L]->(:P)")).isEqualTo(2L);
+    assertThat(count("MATCH (:P)-[r:L]->(:P) WHERE r.own = 1")).isEqualTo(1L);
+    final Result merged = database.query("opencypher", "MATCH (:P)-[r:L]->(:P) WHERE r.own IS NULL RETURN r.p AS p, r.q AS q, r.r AS r")
+        .next();
+    assertThat(num(merged, "p")).isEqualTo(1L);
+    assertThat(num(merged, "q")).isEqualTo(2L);
+    assertThat(num(merged, "r")).isEqualTo(3L);
+  }
+
+  // Regression: #13720
+  @Test
+  void mergeRelsIsReadAsApocReadsABooleanOption() {
+    for (final String value : List.of("'true'", "'TRUE'", "1")) {
+      run("MATCH (n) DETACH DELETE n");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:R]->(c), (b)-[:R]->(c)");
+      merge("{mergeRels:" + value + "}");
+      assertThat(count("MATCH (:P)-[r:R]->(:C)")).as(value).isEqualTo(1L);
+    }
+    for (final String value : List.of("'false'", "0", "null")) {
+      run("MATCH (n) DETACH DELETE n");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:R]->(c), (b)-[:R]->(c)");
+      merge("{mergeRels:" + value + "}");
+      assertThat(count("MATCH (:P)-[r:R]->(:C)")).as(value).isEqualTo(2L);
+    }
+  }
+
+  // Regression: #13720
+  /** A unidirectional type keeps no incoming list: the survivor's incoming relationships of it come from the lookup only. */
+  @Test
+  void unidirectionalRelationshipsCollapseInBothDirections() {
+    database.command("sql", "CREATE EDGE TYPE U UNIDIRECTIONAL");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:U {p:1}]->(c), (b)-[:U {q:2}]->(c), (c)-[:U {x:1}]->(a), "
+        + "(c)-[:U {y:2}]->(b)");
+
+    merge("{properties:'discard', mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:U]->(:C)")).isEqualTo(1L);
+    assertThat(count("MATCH (:P)<-[r:U]-(:C)")).isEqualTo(1L);
+    final Result in = database.query("opencypher", "MATCH (:P)<-[r:U]-(:C) RETURN r.x AS x, r.y AS y").next();
+    assertThat(num(in, "x")).isEqualTo(1L);
+    assertThat(num(in, "y")).isEqualTo(2L);
+  }
+
+  // Regression: #13720
+  /** A lightweight relationship has no record: the parallel ones on the survivor collapse by deleting all but one. */
+  @Test
+  void parallelLightweightRelationshipsOfTheSurvivorCollapse() {
+    database.command("sql", "CREATE EDGE TYPE LW LIGHTWEIGHT");
+    run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (d:C), (a)-[:LW]->(c), (a)-[:LW]->(c), (a)-[:LW]->(c), (a)-[:LW]->(d)");
+
+    merge("{mergeRels:true}");
+
+    assertThat(count("MATCH (:P)-[r:LW]->(:C)")).isEqualTo(2L);
+    assertThat(database.query("opencypher", "MATCH (c:C)<-[:LW]-(:P) RETURN count(DISTINCT c) AS c").next().<Long>getProperty("c"))
+        .isEqualTo(2L);
+  }
+
+  // Regression: #13720
+  @Test
+  void thePropertiesPolicyResolvesConflictingRelationshipValues() {
+    for (final String policy : List.of("discard", "overwrite", "combine")) {
+      run("MATCH (n) DETACH DELETE n");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:R {w:1}]->(c), (b)-[:R {w:2}]->(c)");
+
+      merge("{properties:'" + policy + "', mergeRels:true}");
+
+      assertThat(count("MATCH (:P)-[r:R]->(:C)")).as(policy).isEqualTo(1L);
+      final Object w = database.query("opencypher", "MATCH (:P)-[r:R]->(:C) RETURN r.w AS w").next().getProperty("w");
+      switch (policy) {
+      // which of two conflicting values APOC keeps is not defined (it follows Neo4j's relationship order): one of the two
+      case "discard", "overwrite" -> assertThat(((Number) w).longValue()).as(policy).isIn(1L, 2L);
+      default -> assertThat(((List<?>) w).stream().map(Number.class::cast).map(Number::longValue).toList()).as(policy)
+          .containsExactlyInAnyOrder(1L, 2L);
+      }
+    }
+  }
+
+  // Regression: #13720
+  /** neo4j-graphrag's SinglePropertyExactMatchResolver: the merged entity keeps one edge to the chunk, and the others it had. */
+  @Test
+  void entityResolverShape() {
+    run("CREATE (d:Document {id:'0', path:'path'}), (c:Chunk {id:'0:0'}), (c)-[:FROM_DOCUMENT]->(d), "
+        + "(alice1:__Entity__:P {k:'0:0:1', name:'Alice'}), (alice2:__Entity__:P {k:'0:0:2', name:'Alice'}), "
+        + "(sweden:__Entity__:Country {id:'0:0:3', name:'Sweden'}), (alice1)-[:LIVES_IN]->(sweden), "
+        + "(alice1)-[:FROM_CHUNK]->(c), (alice2)-[:FROM_CHUNK]->(c), (sweden)-[:FROM_CHUNK]->(c)");
+
+    final List<Result> rows = run("MATCH (n:__Entity__) WITH n.name AS name, n UNWIND labels(n) AS lab WITH name, lab, n "
+        + "WHERE NOT lab IN ['__Entity__'] WITH name, lab, collect(n) AS entities "
+        + "CALL apoc.refactor.mergeNodes(entities, {properties:'discard', mergeRels:true}) YIELD node RETURN count(node) AS c");
+    assertThat(rows).hasSize(1);
+    assertThat(num(rows.getFirst(), "c")).isEqualTo(2L);
+
+    assertThat(count("MATCH (:P {name:'Alice'})-[r:FROM_CHUNK]->(:Chunk)")).isEqualTo(1L);
+    assertThat(count("MATCH (:P {name:'Alice'})-[r:LIVES_IN]->(:Country {name:'Sweden'})")).isEqualTo(1L);
+    assertThat(count("MATCH (:Country {name:'Sweden'})-[r:FROM_CHUNK]->(:Chunk)")).isEqualTo(1L);
+    assertThat(database.query("opencypher", "MATCH (n:__Entity__) RETURN count(n) AS c").next().<Long>getProperty("c")).isEqualTo(2L);
+  }
+
+  /**
+   * Issue #13783: {@code apoc.refactor.mergeNodes} refused to merge a node that carried an edge of a LIGHTWEIGHT type ("Lightweight
+   * edges cannot be modified") and rolled the whole merge back. A lightweight edge has no record to re-point, so it is rewired by
+   * replacing it with one between the new endpoints, as Neo4j moves the relationship onto the survivor.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class LightweightEdges {
+    @BeforeEach
+    void createLightweightType() {
+      database.command("sql", "CREATE EDGE TYPE LW LIGHTWEIGHT");
+    }
+
+    private long countRows(final String match) {
+      // the matched rows themselves, not a count(*) a fused operator could answer from the adjacency
+      return database.query("opencypher", match + " RETURN 1 AS one").stream().count();
+    }
+
+    private List<String> keys(final String match) {
+      return database.query("opencypher", match + " RETURN x.k AS k ORDER BY k").stream().map(r -> r.<String>getProperty("k")).toList();
+    }
+
+    private void assertNoAbsorbedNodeLeft() {
+      assertThat(keys("MATCH (x:P)")).containsExactly("a");
+      // no adjacency entry is left pointing at a deleted node or edge
+      try (final ResultSet rs = database.command("sql", "CHECK DATABASE")) {
+        final Result check = rs.next();
+        assertThat(check.<Number>getProperty("totalErrors").longValue()).as("CHECK DATABASE: %s", check.toJSON()).isZero();
+      }
+    }
+
+    // Regression: #13783
+    @Test
+    void outgoingLightweightEdgeOfTheAbsorbedNodeMovesToTheSurvivor() {
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (b)-[:LW]->(c)");
+
+      merge("{properties:'discard'}");
+
+      assertNoAbsorbedNodeLeft();
+      // read from both ends: the survivor's outgoing list and the far node's incoming list agree
+      assertThat(keys("MATCH (x:P)-[:LW]->(:C)")).containsExactly("a");
+      assertThat(keys("MATCH (:C)<-[:LW]-(x)")).containsExactly("a");
+      assertThat(countRows("MATCH ()-[r:LW]->()")).isEqualTo(1L);
+    }
+
+    // Regression: #13783
+    @Test
+    void incomingLightweightEdgeOfTheAbsorbedNodeMovesToTheSurvivor() {
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (c)-[:LW]->(b)");
+
+      merge("{properties:'discard'}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(keys("MATCH (:C)-[:LW]->(x)")).containsExactly("a");
+      assertThat(keys("MATCH (x:P)<-[:LW]-(:C)")).containsExactly("a");
+      assertThat(countRows("MATCH ()-[r:LW]->()")).isEqualTo(1L);
+    }
+
+    // Regression: #13783
+    @Test
+    void unidirectionalLightweightEdgesMoveBothWays() {
+      database.command("sql", "CREATE EDGE TYPE LU UNIDIRECTIONAL LIGHTWEIGHT");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C {id:1}), (d:C {id:2}), (b)-[:LU]->(c), (d)-[:LU]->(b)");
+
+      merge("{properties:'discard'}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(keys("MATCH (x:P)-[:LU]->(:C {id:1})")).containsExactly("a");
+      assertThat(keys("MATCH (:C {id:2})-[:LU]->(x)")).containsExactly("a");
+      assertThat(keys("MATCH (x:P)<-[:LU]-(:C)")).containsExactly("a");
+      assertThat(countRows("MATCH ()-[r:LU]->()")).isEqualTo(2L);
+    }
+
+    // Regression: #13783
+    @Test
+    void twinLightweightEdgesAreAllKeptWithoutMergeRels() {
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:LW]->(c), (b)-[:LW]->(c), (b)-[:LW]->(c)");
+
+      merge("{properties:'discard'}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(countRows("MATCH (:P)-[r:LW]->(:C)")).isEqualTo(3L);
+      assertThat(countRows("MATCH (:C)<-[r:LW]-(:P)")).isEqualTo(3L);
+    }
+
+    // Regression: #13783
+    @Test
+    void parallelLightweightEdgesCollapseWithMergeRels() {
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:LW]->(c), (b)-[:LW]->(c), (b)-[:LW]->(c), (c)-[:LW]->(b)");
+
+      merge("{properties:'discard', mergeRels:true}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(countRows("MATCH (:P)-[r:LW]->(:C)")).isEqualTo(1L);
+      assertThat(countRows("MATCH (:C)<-[r:LW]-(:P)")).isEqualTo(1L);
+      assertThat(countRows("MATCH (:C)-[r:LW]->(:P)")).isEqualTo(1L);
+    }
+
+    // Regression: #13783
+    @Test
+    void lightweightEdgeBetweenMergedNodesBecomesALoop() {
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (a)-[:LW]->(b), (b)-[:LW]->(a), (b)-[:LW]->(b)");
+
+      merge("{properties:'discard'}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(countRows("MATCH (x:P)-[r:LW]->(y:P) WHERE x = y")).isEqualTo(3L);
+      assertThat(countRows("MATCH ()-[r:LW]->()")).isEqualTo(3L);
+    }
+
+    // Regression: #13783
+    @Test
+    void createdLightweightLoopsBecomeOneWithMergeRelsAndTheSurvivorsOwnLoopStays() {
+      // as theSurvivorsOwnLoopStaysAndTheLoopOfAnAbsorbedNodeMergesWithTheRest of #13720 for record-backed edges: the loop the
+      // survivor had is not merged with the loops the merge creates, and those become one
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (a)-[:LW]->(a), (a)-[:LW]->(b), (b)-[:LW]->(a), (b)-[:LW]->(b)");
+
+      merge("{properties:'discard', mergeRels:true}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(countRows("MATCH ()-[r:LW]->()")).isEqualTo(2L);
+
+      run("MATCH (n) DETACH DELETE n");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (a)-[:LW]->(b), (b)-[:LW]->(a), (b)-[:LW]->(b)");
+
+      merge("{properties:'discard', mergeRels:true}");
+
+      assertThat(countRows("MATCH ()-[r:LW]->()")).isEqualTo(1L);
+    }
+
+    // Regression: #13783
+    @Test
+    void loopsCreatedAcrossThreeMergedNodesBecomeOne() {
+      // b->c becomes a loop only once c is absorbed too, after b's edges were rewired onto a
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:P {k:'c'}), (a)-[:LW]->(a), (b)-[:LW]->(c), (c)-[:LW]->(a), (b)-[:LW]->(b)");
+
+      merge("{properties:'discard', mergeRels:true}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(countRows("MATCH ()-[r:LW]->()")).isEqualTo(2L);
+    }
+
+    // Regression: #13783
+    @Test
+    void threeNodesWithMixedEdgesAndPropertiesMergeIntoOne() {
+      database.command("sql", "CREATE EDGE TYPE R");
+      run("CREATE (a:P {k:'a', x:1}), (b:P {k:'b', y:2}), (c:P {k:'c', z:3}), (d:C {id:1}), (e:C {id:2}), "
+          + "(a)-[:LW]->(d), (b)-[:LW]->(d), (b)-[:R {w:1}]->(e), (e)-[:LW]->(c), (c)-[:R {w:2}]->(d)");
+
+      merge("{properties:'discard'}");
+
+      assertNoAbsorbedNodeLeft();
+      final Result survivor = database.query("opencypher", "MATCH (x:P) RETURN x.x AS x, x.y AS y, x.z AS z").next();
+      assertThat(survivor.<Number>getProperty("x").longValue()).isEqualTo(1L);
+      assertThat(survivor.<Number>getProperty("y").longValue()).isEqualTo(2L);
+      assertThat(survivor.<Number>getProperty("z").longValue()).isEqualTo(3L);
+      assertThat(countRows("MATCH (:P)-[r:LW]->(:C {id:1})")).isEqualTo(2L);
+      assertThat(countRows("MATCH (:C {id:2})-[r:LW]->(:P)")).isEqualTo(1L);
+      assertThat(countRows("MATCH (:P)-[r:R]->(:C)")).isEqualTo(2L);
+      assertThat(countRows("MATCH ()-[r]->()")).isEqualTo(5L);
+    }
+
+    // Regression: #13783
+    @Test
+    void aUniqueLightweightTypeCollapsesWithMergeRelsAndStillRefusesTheDuplicateWithout() {
+      database.command("sql", "CREATE EDGE TYPE LU LIGHTWEIGHT UNIQUE");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:LU]->(c), (b)-[:LU]->(c), (c)-[:LU]->(b), (a)-[:LU]->(a), (b)-[:LU]->(b)");
+
+      merge("{properties:'discard', mergeRels:true}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(countRows("MATCH (:P)-[r:LU]->(:C)")).isEqualTo(1L);
+      assertThat(countRows("MATCH (:C)-[r:LU]->(:P)")).isEqualTo(1L);
+      assertThat(countRows("MATCH (x:P)-[r:LU]->(y:P) WHERE x = y")).isEqualTo(1L);
+
+      run("MATCH (n) DETACH DELETE n");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:LU]->(c), (b)-[:LU]->(c)");
+
+      // without mergeRels the merge would hold the pair the type forbids, as a record-backed UNIQUE type refuses it too
+      assertThatThrownBy(() -> merge("{properties:'discard'}")).hasStackTraceContaining(DuplicatedKeyException.class.getSimpleName());
+      if (database.isTransactionActive())
+        database.rollback();
+      assertThat(keys("MATCH (x:P)")).containsExactly("a", "b");
+      assertThat(countRows("MATCH (:P)-[r:LU]->(:C)")).isEqualTo(2L);
+    }
+
+    // Regression: #13783
+    @Test
+    void aVetoedDeleteOfALightweightEdgeRefusesTheMergeInsteadOfDoublingTheEdge() {
+      final BeforeRecordDeleteListener veto = record -> !(record instanceof Edge edge) || !"LW".equals(edge.getTypeName());
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (b)-[:LW]->(c)");
+
+      database.getEvents().registerListener(veto);
+      try {
+        assertThatThrownBy(() -> merge("{properties:'discard'}")).hasStackTraceContaining(RecordVetoedException.class.getSimpleName());
+        if (database.isTransactionActive())
+          database.rollback();
+      } finally {
+        database.getEvents().unregisterListener(veto);
+      }
+
+      // rolled back: nothing merged, the edge is where it was and is there once
+      assertThat(keys("MATCH (x:P)")).containsExactly("a", "b");
+      assertThat(keys("MATCH (x:P)-[:LW]->(:C)")).containsExactly("b");
+      assertThat(countRows("MATCH ()-[r:LW]->()")).isEqualTo(1L);
+    }
+
+    // Regression: #13783
+    @Test
+    @SuppressWarnings("deprecation")
+    void aLightweightEdgeOfARegularTypeStaysLightweight() {
+      // Vertex.newLightEdge still creates a lightweight edge of a type that does not declare LIGHTWEIGHT
+      database.command("sql", "CREATE EDGE TYPE R");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C)");
+      database.transaction(() -> {
+        final Vertex b = database.query("opencypher", "MATCH (x:P {k:'b'}) RETURN x").next().<Vertex>getProperty("x");
+        final Vertex c = database.query("opencypher", "MATCH (x:C) RETURN x").next().<Vertex>getProperty("x");
+        b.newLightEdge("R", c);
+        b.newLightEdge("R", b);
+        b.newLightEdge("R", b);
+      });
+
+      merge("{properties:'discard', mergeRels:true}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(countRows("MATCH (:P)-[r:R]->(:C)")).isEqualTo(1L);
+      // the two loops of the absorbed node are the loops the merge created: they become one
+      assertThat(countRows("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isEqualTo(1L);
+      // still lightweight: no record was created for any of them
+      assertThat(database.countType("R", true)).isZero();
+    }
+
+    // Regression: #13783
+    @Test
+    void aVetoedDeleteOfAParallelRelationshipRefusesTheMerge() {
+      database.command("sql", "CREATE EDGE TYPE R");
+      final BeforeRecordDeleteListener veto = record -> !(record instanceof Edge edge) || !"R".equals(edge.getTypeName());
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (c:C), (a)-[:R]->(c), (b)-[:R]->(c)");
+
+      database.getEvents().registerListener(veto);
+      try {
+        assertThatThrownBy(() -> merge("{properties:'discard', mergeRels:true}")).hasStackTraceContaining(
+            RecordVetoedException.class.getSimpleName());
+        if (database.isTransactionActive())
+          database.rollback();
+      } finally {
+        database.getEvents().unregisterListener(veto);
+      }
+
+      assertThat(keys("MATCH (x:P)")).containsExactly("a", "b");
+      assertThat(countRows("MATCH (:P)-[r:R]->(:C)")).isEqualTo(2L);
+    }
+
+    // Regression: #13783
+    @Test
+    void theReproducerOfTheIssue() {
+      run("CREATE (a:P {k:1}), (b:P {k:2}), (c:C), (b)-[:LW]->(c)");
+
+      merge("{properties:'discard'}");
+
+      assertThat(countRows("MATCH (:P {k:1})-[r:LW]->(:C)")).isEqualTo(1L);
+      assertThat(countRows("MATCH (x:P)")).isEqualTo(1L);
+    }
+  }
+
+  private List<Result> run(final String cypher) {
+    database.begin();
+    final List<Result> rows = database.command("opencypher", cypher).stream().toList();
+    database.commit();
+    return rows;
+  }
+
+  private void merge(final String config) {
+    run("MATCH (n:P) WITH n ORDER BY n.k WITH collect(n) AS ns CALL apoc.refactor.mergeNodes(ns, " + config + ") YIELD node RETURN node");
+  }
+
+  private long count(final String match) {
+    return database.query("opencypher", match + " RETURN count(r) AS c").next().<Long>getProperty("c");
+  }
+
+  private static long num(final Result row, final String name) {
+    return row.<Number>getProperty(name).longValue();
   }
 }
