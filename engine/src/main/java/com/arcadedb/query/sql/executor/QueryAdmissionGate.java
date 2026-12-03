@@ -48,7 +48,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p>
  * <b>A result read over several messages</b> - a Postgres cursor, a Bolt result stream - is admitted for each message that
  * reads it on, and holds no slot in between. A large Bolt PULL is admitted again for each batch of rows, and writes each
- * batch without a slot.
+ * batch without a slot. A gRPC stream does the same while it waits for its client to read on: it gives its slot back, and
+ * takes one again before it produces the next batch.
  * <p>
  * <b>Arrival order.</b> Only the head of the queue can be admitted, and a query that arrives while others wait queues
  * behind them even when it could start at once. Each waiter parks on its own condition, so a query that ends wakes the

@@ -19,8 +19,11 @@
 package com.arcadedb.server.grpc;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import io.grpc.Attributes;
+import io.grpc.Context;
+import io.grpc.Contexts;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.ServerCall;
@@ -29,12 +32,17 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 // Regression: #11061
 /**
@@ -138,6 +146,279 @@ class GrpcAdmissionInterceptorTest {
     }).get(30, TimeUnit.SECONDS);
     assertThat(next.status.getCode()).isEqualTo(Status.Code.OK);
     assertThat(gate.getRunning()).isZero();
+  }
+
+  /**
+   * A server-streaming handler gives its slot back while it waits for its client and takes one again to produce more: the
+   * slot is free for another thread in between, and is back once the call is closed.
+   */
+  @Test
+  void aStreamGivesItsSlotBackWhileItWaitsForItsClientAndTakesOneAgain() throws Exception {
+    final StreamCall call = new StreamCall();
+    final AtomicReference<String> observed = new AtomicReference<>();
+    CompletableFuture.runAsync(() -> {
+      final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
+          (c, h) -> new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+              final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
+              final int running = gate.getRunning();
+
+              admission.giveBack();
+              admission.giveBack();
+              final int waiting = gate.getRunning();
+              final boolean othersServed = anotherThreadIsAdmitted();
+
+              admission.admitAgain();
+              admission.admitAgain();
+              final int again = gate.getRunning();
+              final boolean othersRefused = !anotherThreadIsAdmitted();
+
+              admission.giveBack();
+              admission.admitAgain();
+              c.close(Status.OK, new Metadata());
+              observed.set(running + "," + waiting + "," + othersServed + "," + again + "," + othersRefused + "," + call.runningWhenClosed);
+            }
+          });
+      listener.onMessage(StreamQueryRequest.getDefaultInstance());
+      listener.onHalfClose();
+    }).get(30, TimeUnit.SECONDS);
+
+    assertThat(observed.get()).as("slots held: admitted, waiting, another thread served, again, another thread refused, closed")
+        .isEqualTo("1,0,true,1,true,0");
+    assertThat(call.status.getCode()).isEqualTo(Status.Code.OK);
+    assertThat(gate.getRunning()).isZero();
+  }
+
+  /** Another request holds the only slot when the stream asks for one again: it is refused, and holds nothing of its own. */
+  @Test
+  void aStreamRefusedItsSlotAgainFailsWithNothingHeld() throws Exception {
+    final StreamCall call = new StreamCall();
+    final AtomicReference<Throwable> refusal = new AtomicReference<>();
+    final AtomicInteger runningWhenRefused = new AtomicInteger(-1);
+    CompletableFuture.runAsync(() -> {
+      final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
+          (c, h) -> new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+              final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
+              admission.giveBack();
+              try (final QueryAdmissionGate.Ticket ignored = holdTheSlotOnAnotherThread()) {
+                try {
+                  admission.admitAgain();
+                } catch (final QueryAdmissionException e) {
+                  refusal.set(e);
+                }
+                runningWhenRefused.set(gate.getRunning());
+              }
+              c.close(Status.ABORTED, new Metadata());
+            }
+          });
+      listener.onMessage(StreamQueryRequest.getDefaultInstance());
+      listener.onHalfClose();
+    }).get(30, TimeUnit.SECONDS);
+
+    assertThat(refusal.get()).isInstanceOf(QueryAdmissionException.class);
+    assertThat(runningWhenRefused.get()).as("the slot of the other request only").isEqualTo(1);
+    assertThat(gate.getRunning()).isZero();
+  }
+
+  /**
+   * The call is closed while the stream waits in the queue for a slot: the slot it is given afterwards has nobody to close it
+   * but the stream itself, and goes straight back.
+   */
+  @Test
+  void aSlotGrantedToAStreamWhoseCallWasClosedGoesBack() throws Exception {
+    GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(30_000L);
+    final StreamCall call = new StreamCall();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    CompletableFuture.runAsync(() -> {
+      final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
+          (c, h) -> new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+              final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
+              admission.giveBack();
+              // Another request takes the slot, and the stream queues for it
+              final QueryAdmissionGate.Ticket occupant = holdTheSlotOnAnotherThread();
+              new Thread(() -> {
+                // The call is closed from another thread while the stream waits in the queue, and only then does the slot go to it
+                await().atMost(Duration.ofSeconds(20)).until(() -> gate.getQueued() == 1);
+                c.close(Status.CANCELLED, new Metadata());
+                occupant.close();
+              }, "closer").start();
+              try {
+                admission.admitAgain();
+              } catch (final RuntimeException e) {
+                failure.set(e);
+              }
+            }
+          });
+      listener.onMessage(StreamQueryRequest.getDefaultInstance());
+      listener.onHalfClose();
+    }).get(30, TimeUnit.SECONDS);
+
+    assertThat(failure.get()).isNull();
+    assertThat(call.status.getCode()).isEqualTo(Status.Code.CANCELLED);
+    assertThat(gate.getRunning()).as("a slot granted after the call was closed").isZero();
+  }
+
+  @Test
+  void aHandlerOutsideAnAdmittedStreamHoldsNothingAndTakesNothing() throws Exception {
+    // A thread of its own: a thread that holds a slot shares it with what it admits next
+    CompletableFuture.runAsync(() -> {
+      final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
+      assertThat(admission).isSameAs(GrpcAdmissionInterceptor.CallAdmission.NONE);
+      admission.giveBack();
+      admission.admitAgain();
+      assertThat(gate.getRunning()).isZero();
+    }).get(30, TimeUnit.SECONDS);
+  }
+
+  /**
+   * The interceptors after this one derive a Context of their own and attach it for every callback, over whatever was attached
+   * before: the admission has to be in the Context they derive from, not in one this interceptor attaches around its own callback.
+   */
+  @Test
+  void aStreamHandlerBehindAnotherInterceptorFindsItsAdmission() throws Exception {
+    final Context.Key<String> other = Context.key("another-interceptor");
+    final StreamCall call = new StreamCall();
+    final AtomicReference<GrpcAdmissionInterceptor.CallAdmission> found = new AtomicReference<>();
+    final AtomicReference<String> otherValue = new AtomicReference<>();
+    CompletableFuture.runAsync(() -> {
+      final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
+          (c, h) -> Contexts.interceptCall(Context.current().withValue(other, "derived"), c, h, (c2, h2) -> new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+              found.set(GrpcAdmissionInterceptor.currentAdmission());
+              otherValue.set(other.get());
+              GrpcAdmissionInterceptor.currentAdmission().giveBack();
+              c2.close(Status.OK, new Metadata());
+            }
+          }));
+      listener.onMessage(StreamQueryRequest.getDefaultInstance());
+      listener.onHalfClose();
+    }).get(30, TimeUnit.SECONDS);
+
+    assertThat(found.get()).as("the handler sees the admission of its call").isNotNull()
+        .isNotSameAs(GrpcAdmissionInterceptor.CallAdmission.NONE);
+    assertThat(otherValue.get()).isEqualTo("derived");
+    assertThat(call.runningWhenClosed).as("the slot given back before the call was closed").isZero();
+    assertThat(gate.getRunning()).isZero();
+  }
+
+  @Test
+  void theAdmissionIsPublishedOnlyToTheHandlerOfAStream() throws Exception {
+    final AtomicReference<GrpcAdmissionInterceptor.CallAdmission> unary = new AtomicReference<>();
+    final AtomicReference<GrpcAdmissionInterceptor.CallAdmission> afterwards = new AtomicReference<>();
+    final StreamCall call = new StreamCall();
+    CompletableFuture.runAsync(() -> {
+      final ServerCall.Listener<ExecuteQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(new RecordingCall(),
+          new Metadata(), (c, h) -> new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+              unary.set(GrpcAdmissionInterceptor.currentAdmission());
+              c.close(Status.OK, new Metadata());
+            }
+          });
+      listener.onMessage(ExecuteQueryRequest.getDefaultInstance());
+      listener.onHalfClose();
+
+      final ServerCall.Listener<StreamQueryRequest> stream = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
+          (c, h) -> new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+              c.close(Status.OK, new Metadata());
+            }
+          });
+      stream.onMessage(StreamQueryRequest.getDefaultInstance());
+      stream.onHalfClose();
+      afterwards.set(GrpcAdmissionInterceptor.currentAdmission());
+    }).get(30, TimeUnit.SECONDS);
+
+    assertThat(unary.get()).as("a unary handler has nothing to give back while it waits").isSameAs(
+        GrpcAdmissionInterceptor.CallAdmission.NONE);
+    assertThat(afterwards.get()).as("the admission does not outlive the handler on its thread").isSameAs(
+        GrpcAdmissionInterceptor.CallAdmission.NONE);
+  }
+
+  private boolean anotherThreadIsAdmitted() {
+    return onAnotherThread(() -> {
+      try (final QueryAdmissionGate.Ticket ignored = gate.admit(0)) {
+        return true;
+      } catch (final QueryAdmissionException e) {
+        return false;
+      }
+    });
+  }
+
+  /** Takes the slot as another request does, on a thread of its own: a thread that holds a slot shares it with what it admits. */
+  private QueryAdmissionGate.Ticket holdTheSlotOnAnotherThread() {
+    return onAnotherThread(() -> gate.admit(0));
+  }
+
+  /**
+   * On a new thread, not on one of the common pool: a thread of the pool that waits for the result runs the task itself, on
+   * the very thread whose slot the test looks at.
+   */
+  private static <T> T onAnotherThread(final Supplier<T> action) {
+    final AtomicReference<T> result = new AtomicReference<>();
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread thread = new Thread(() -> {
+      try {
+        result.set(action.get());
+      } catch (final Throwable t) {
+        failure.set(t);
+      }
+    }, "another-request");
+    thread.start();
+    try {
+      thread.join(30_000);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    }
+    if (failure.get() != null)
+      throw new IllegalStateException(failure.get());
+    return result.get();
+  }
+
+  private static final class StreamCall extends ServerCall<StreamQueryRequest, QueryResult> {
+    private volatile Status status;
+    private volatile int    runningWhenClosed = -1;
+
+    @Override
+    public void request(final int numMessages) {
+    }
+
+    @Override
+    public void sendHeaders(final Metadata headers) {
+    }
+
+    @Override
+    public void sendMessage(final QueryResult message) {
+    }
+
+    @Override
+    public void close(final Status status, final Metadata trailers) {
+      runningWhenClosed = QueryAdmissionGate.getInstance().getRunning();
+      this.status = status;
+    }
+
+    @Override
+    public boolean isCancelled() {
+      return false;
+    }
+
+    @Override
+    public MethodDescriptor<StreamQueryRequest, QueryResult> getMethodDescriptor() {
+      return ArcadeDbServiceGrpc.getStreamQueryMethod();
+    }
+
+    @Override
+    public Attributes getAttributes() {
+      return Attributes.EMPTY;
+    }
   }
 
   private static final class RecordingCall extends ServerCall<ExecuteQueryRequest, ExecuteQueryResponse> {

@@ -1217,7 +1217,8 @@ public enum GlobalConfiguration {
       or when the heap the running queries hold reserved is above arcadedb.queryAdmissionHeapWatermark, waits in a queue \
       and starts in arrival order (FIFO) as soon as both allow it, instead of running at once and risking a refusal from \
       arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it (except \
-      for a large Bolt PULL, which takes a slot for each batch of rows it reads), and a query started from inside a \
+      for a result read over several messages: a large Bolt PULL and a gRPC stream take a slot for each batch of rows they \
+      read, and hold none while they wait for the client), and a query started from inside a \
       running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
       or that finds arcadedb.queryQueueMaxSize requests already waiting, fails with a QueryAdmissionException, which is \
       transient (HTTP answers it with 503). Waiting requests park the thread that received them, so keep \
