@@ -26,12 +26,16 @@ import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Issue #13573: a transaction that is armed asks the committed UNIQUE index for the keys written since the last ask, so a client that
- * answers each statement can refuse a duplicate at the statement; one that is not armed pays nothing and is refused at commit.
+ * Issue #13573: a transaction that is armed asks the committed UNIQUE index for a key when it writes it, so a client that answers
+ * each statement can refuse a duplicate at the statement; one that is not armed pays nothing and is refused at commit.
  */
 class EarlyUniqueKeyCheckTest extends TestHelper {
   @BeforeEach
@@ -44,91 +48,158 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
   }
 
   @Test
-  void aKeyACommittedRecordHoldsIsRefusedWhenAsked() {
+  void aKeyACommittedRecordHoldsIsRefusedAtTheWrite() {
     database.begin();
     try {
-      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
-      tx.armEarlyUniqueCheck();
+      armedTransaction();
       database.newVertex("Euk").set("k", "b").save();
-      database.newVertex("Euk").set("k", "a").save();
-      assertThatThrownBy(tx::checkClaimedUniqueKeys).isInstanceOf(DuplicatedKeyException.class).hasMessageContaining("a");
-    } finally {
-      database.rollback();
-    }
-  }
-
-  @Test
-  void aKeyIsAskedForOnceAndNewAndNullKeysPass() {
-    database.begin();
-    try {
-      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
-      tx.armEarlyUniqueCheck();
-      database.newVertex("Euk").set("k", "b").save();
-      database.newVertex("Euk").save();
-      tx.checkClaimedUniqueKeys();
+      assertThatThrownBy(() -> database.newVertex("Euk").set("k", "a").save()).isInstanceOf(DuplicatedKeyException.class)
+          .hasMessageContaining("a");
+      // the refused record is taken back whole, as one refused for a key of the same transaction is: the rest commits
       database.newVertex("Euk").set("k", "c").save();
-      tx.checkClaimedUniqueKeys();
       database.commit();
     } finally {
       if (database.isTransactionActive())
         database.rollback();
     }
-    assertThat(database.countType("Euk", false)).isEqualTo(4L);
+    assertThat(keysOf("Euk")).containsExactly("a", "b", "c");
+  }
+
+  @Test
+  void newAndNullKeysPass() {
+    database.begin();
+    try {
+      armedTransaction();
+      database.newVertex("Euk").set("k", "b").save();
+      database.newVertex("Euk").save();
+      database.newVertex("Euk").save();
+      database.newVertex("Euk").set("k", "c").save();
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(database.countType("Euk", false)).isEqualTo(5L);
   }
 
   @Test
   void aKeyTheTransactionDeletedIsFree() {
     database.begin();
     try {
-      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
-      tx.armEarlyUniqueCheck();
+      armedTransaction();
       database.query("sql", "select from Euk where k = 'a'").stream().forEach(r -> r.getRecord().get().delete());
       database.newVertex("Euk").set("k", "a").save();
-      tx.checkClaimedUniqueKeys();
       database.commit();
     } finally {
       if (database.isTransactionActive())
         database.rollback();
     }
-    assertThat(database.countType("Euk", false)).isEqualTo(1L);
+    assertThat(keysOf("Euk")).containsExactly("a");
+  }
+
+  /** A record written back with the key it holds, and one that leaves its key and comes back to it, are no duplicates of themselves. */
+  @Test
+  void aRecordKeepsAndRetakesItsOwnKey() {
+    database.begin();
+    try {
+      armedTransaction();
+      final MutableVertex holder = holderOf("a");
+      holder.set("other", 1).save();
+      holder.set("k", "z").save();
+      holder.set("k", "a").save();
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(keysOf("Euk")).containsExactly("a");
+  }
+
+  /** The order of the writes decides, as in Neo4j: the key its committed holder gave up first is free for the next record. */
+  @Test
+  void aKeyItsHolderGaveUpFirstIsFreeAndOneItStillHoldsIsNot() {
+    database.transaction(() -> database.newVertex("Euk").set("k", "b").save());
+
+    database.begin();
+    try {
+      armedTransaction();
+      holderOf("a").set("k", "z").save();
+      holderOf("b").set("k", "a").save();
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(keysOf("Euk")).containsExactly("a", "z");
+
+    // two records swapping their keys, the taker written first: its committed holder still has the key
+    database.begin();
+    try {
+      armedTransaction();
+      final MutableVertex taker = holderOf("z");
+      assertThatThrownBy(() -> taker.set("k", "a").save()).isInstanceOf(DuplicatedKeyException.class);
+    } finally {
+      database.rollback();
+    }
+    assertThat(keysOf("Euk")).containsExactly("a", "z");
+  }
+
+  /** The index of a super type is one search space: a key held in a sub type is refused for the super type and the other way round. */
+  @Test
+  void aKeyHeldInAnotherTypeOfTheHierarchyIsRefused() {
+    database.transaction(() -> {
+      database.getSchema().createVertexType("EukSub").addSuperType("Euk");
+      database.newVertex("EukSub").set("k", "sub").save();
+    });
+    database.begin();
+    try {
+      armedTransaction();
+      assertThatThrownBy(() -> database.newVertex("Euk").set("k", "sub").save()).isInstanceOf(DuplicatedKeyException.class);
+      assertThatThrownBy(() -> database.newVertex("EukSub").set("k", "a").save()).isInstanceOf(DuplicatedKeyException.class);
+      // and a key two records of this transaction write in two types is refused as it always was
+      database.newVertex("Euk").set("k", "both").save();
+      assertThatThrownBy(() -> database.newVertex("EukSub").set("k", "both").save()).isInstanceOf(DuplicatedKeyException.class);
+    } finally {
+      database.rollback();
+    }
   }
 
   /**
-   * {@code SET n:Label} makes the node again under the type of the new label set and deletes the first one, which held its key a moment:
-   * the first write is no claim at the end of the statement (what langchain-neo4j's {@code MERGE (s:__Entity__ {id: row.id}) SET s:$(row.type)}
-   * does for every entity).
+   * {@code SET n:Label} makes the node again under the type of the new label set, after it deleted the first one: the key is free when
+   * the second record takes it (what langchain-neo4j's {@code MERGE (s:__Entity__ {id: row.id}) SET s:$(row.type)} does for every
+   * entity), for a node of this transaction and for a committed one.
    */
   @Test
   void aKeyTheStatementMovedToAnotherLabelSetIsNotADuplicateOfItself() {
     database.command("opencypher", "CREATE CONSTRAINT FOR (b:Eu) REQUIRE b.id IS UNIQUE").close();
+    database.command("opencypher", "CREATE (:Eu {id: 'committed'})").close();
     database.begin();
     try {
-      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
-      tx.armEarlyUniqueCheck();
+      armedTransaction();
       database.command("opencypher", "CREATE (n:Eu {id: 'foo'}) SET n:Ev").close();
-      tx.checkClaimedUniqueKeys();
       database.command("opencypher", "MERGE (n:Eu {id: 'bar'}) SET n:Ew").close();
       database.command("opencypher", "UNWIND ['x', 'y'] AS id MERGE (n:Eu {id: id}) SET n:$(id)").close();
-      tx.checkClaimedUniqueKeys();
+      database.command("opencypher", "MATCH (n:Eu {id: 'committed'}) SET n:Ez").close();
       database.commit();
     } finally {
       if (database.isTransactionActive())
         database.rollback();
     }
-    assertThat(database.query("opencypher", "MATCH (n:Eu) RETURN count(n) AS c").next().<Long>getProperty("c")).isEqualTo(4L);
+    assertThat(database.query("opencypher", "MATCH (n:Eu) RETURN count(n) AS c").next().<Long>getProperty("c")).isEqualTo(5L);
   }
 
-  /** The write is accepted, as any write of a key a committed node holds is until the end of the statement; the check refuses it. */
+  /** A node that takes the key of a committed node is refused whatever it does with its labels next, or did before. */
   @Test
-  void aKeyACommittedNodeHoldsIsStillRefusedAfterALabelChange() {
+  void aKeyACommittedNodeHoldsIsRefusedForANodeThatChangesItsLabels() {
     database.command("opencypher", "CREATE CONSTRAINT FOR (b:Eu) REQUIRE b.id IS UNIQUE").close();
     database.command("opencypher", "CREATE (:Eu {id: 'dup'})").close();
     database.begin();
     try {
-      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
-      tx.armEarlyUniqueCheck();
-      database.command("opencypher", "CREATE (n:Eu {id: 'dup'}) SET n:Ev").close();
-      assertThatThrownBy(tx::checkClaimedUniqueKeys).isInstanceOf(DuplicatedKeyException.class).hasMessageContaining("dup");
+      armedTransaction();
+      assertThatThrownBy(() -> database.command("opencypher", "CREATE (n:Eu {id: 'dup'}) SET n:Ev").close())
+          .hasRootCauseInstanceOf(DuplicatedKeyException.class).rootCause().hasMessageContaining("dup");
+      assertThatThrownBy(() -> database.command("opencypher", "CREATE (n:Eu {id: 'free'}) SET n:Ev SET n.id = 'dup'").close())
+          .hasRootCauseInstanceOf(DuplicatedKeyException.class).rootCause().hasMessageContaining("dup");
     } finally {
       database.rollback();
     }
@@ -143,11 +214,9 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
     });
     database.begin();
     try {
-      final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
-      tx.armEarlyUniqueCheck();
+      armedTransaction();
       database.newVertex("EukPlain").set("k", "a").save();
       database.newVertex("EukPlain").set("k", "a").save();
-      tx.checkClaimedUniqueKeys();
       database.commit();
     } finally {
       if (database.isTransactionActive())
@@ -159,10 +228,50 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
   @Test
   void aTransactionThatIsNotArmedIsRefusedAtCommit() {
     database.begin();
-    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
-    final MutableVertex duplicate = database.newVertex("Euk").set("k", "a");
-    duplicate.save();
-    tx.checkClaimedUniqueKeys();
+    database.newVertex("Euk").set("k", "a").save();
     assertThatThrownBy(database::commit).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /** The transaction object is used again by the next begin: what one transaction asked for must not be paid by the next. */
+  @Test
+  void theNextTransactionIsNotArmed() {
+    database.begin();
+    final TransactionContext tx = armedTransaction();
+    assertThat(tx.isEarlyUniqueCheckArmed()).isTrue();
+    database.newVertex("Euk").set("k", "b").save();
+    database.commit();
+
+    database.begin();
+    assertThat(((DatabaseInternal) database).getTransaction().isEarlyUniqueCheckArmed()).isFalse();
+    database.rollback();
+
+    database.begin();
+    armedTransaction();
+    database.rollback();
+    database.begin();
+    assertThat(((DatabaseInternal) database).getTransaction().isEarlyUniqueCheckArmed()).isFalse();
+    database.newVertex("Euk").set("k", "a").save();
+    assertThatThrownBy(database::commit).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  private TransactionContext armedTransaction() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    tx.armEarlyUniqueCheck();
+    return tx;
+  }
+
+  private MutableVertex holderOf(final String key) {
+    return database.query("sql", "select from Euk where k = ?", key).next().getVertex().get().modify();
+  }
+
+  private List<String> keysOf(final String typeName) {
+    final List<String> keys = new ArrayList<>();
+    database.transaction(() -> database.iterateType(typeName, true).forEachRemaining(r -> {
+      final String key = r.asVertex().getString("k");
+      if (key != null)
+        keys.add(key);
+    }));
+    Collections.sort(keys);
+    return keys;
   }
 }

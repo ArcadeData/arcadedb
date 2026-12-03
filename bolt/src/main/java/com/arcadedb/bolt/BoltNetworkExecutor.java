@@ -1099,9 +1099,6 @@ public class BoltNetworkExecutor extends Thread {
         // A CALL { ... } IN TRANSACTIONS commits its batches on their own: run again, it would apply them twice. A statement the
         // analysis could not read counts as one
         stream.resultSet = runWrite(query, params, typedStatement == null || typedStatement.hasSubqueryInTransactions());
-        // Neo4j refuses a write of a key a UNIQUE constraint holds when the statement writes it, not at COMMIT (issue #13573)
-        if (explicitTransaction)
-          checkUniqueKeysOfStatement();
       } else {
         stream.resultSet = database.query("opencypher", query, params);
       }
@@ -1355,15 +1352,13 @@ public class BoltNetworkExecutor extends Thread {
       tx.setEndedAsOneBlock(true);
     } else
       tx.setClientManaged(true);
-    // A key a statement writes to a UNIQUE index is asked of the committed index when the statement ends (issue #13573)
+    // Neo4j refuses a write of a key a UNIQUE constraint holds when the statement writes it, not at COMMIT: a driver turns the
+    // failure of a statement into the client's unique-constraint error and cannot tell the failure of a COMMIT from any other, and
+    // later statements of the transaction would answer rows that are about to be rolled back (issue #13573). The engine asks its own
+    // transaction for a key at the write and the committed index only at commit, unless the transaction is told to ask it at the
+    // write too. A CALL { ... } IN TRANSACTIONS, which a BEGIN of tx_type IMPLICIT may run, commits on its own and leaves a
+    // transaction that asks at commit again, where its failure is the statement's anyway
     tx.armEarlyUniqueCheck();
-  }
-
-  /** Asks the committed UNIQUE indexes for the keys the statement that has just run wrote into the explicit transaction. */
-  private void checkUniqueKeysOfStatement() {
-    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
-    if (tx != null)
-      tx.checkClaimedUniqueKeys();
   }
 
   /**

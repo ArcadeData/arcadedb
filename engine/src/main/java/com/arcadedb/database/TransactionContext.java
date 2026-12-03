@@ -1827,14 +1827,14 @@ public class TransactionContext implements Transaction {
     return clientManaged;
   }
 
-  /** Asks the committed UNIQUE indexes for each key written from now on at the end of every statement: see {@link TransactionIndexContext#armEarlyUniqueCheck()}. */
+  /** Makes each write of a UNIQUE key ask the committed index for it at once: see {@link TransactionIndexContext#armEarlyUniqueCheck()}. */
   public void armEarlyUniqueCheck() {
     indexChanges.armEarlyUniqueCheck();
   }
 
-  /** The end-of-statement check {@link #armEarlyUniqueCheck()} asks for: see {@link TransactionIndexContext#checkClaimedUniqueKeys()}. */
-  public void checkClaimedUniqueKeys() {
-    indexChanges.checkClaimedUniqueKeys();
+  /** Whether {@link #armEarlyUniqueCheck()} was called since this transaction began. Released by {@link #reset()}. */
+  public boolean isEarlyUniqueCheckArmed() {
+    return indexChanges.isEarlyUniqueCheckArmed();
   }
 
   /** Declares this transaction opened by the client. See {@link #isClientManaged()}. */

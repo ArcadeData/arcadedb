@@ -30,6 +30,8 @@ import org.neo4j.driver.SessionConfig;
 import org.neo4j.driver.Transaction;
 import org.neo4j.driver.exceptions.Neo4jException;
 
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -118,9 +120,9 @@ public class Issue13573BoltUniqueKeyAtStatementIT extends BaseBoltServerTest {
       session.run("CREATE CONSTRAINT uq7 FOR (n:UQSeven) REQUIRE n.id IS UNIQUE").consume();
       final String importRows = "UNWIND $data AS row MERGE (source:UQSeven {id: row.id}) SET source += row.properties "
           + "WITH source, row SET source:$(row.type) WITH source AS node RETURN DISTINCT 'done' AS result";
-      final java.util.Map<String, Object> parameters = java.util.Map.of("data", java.util.List.of(
-          java.util.Map.of("id", "foo", "type", "Foo", "properties", java.util.Map.of()),
-          java.util.Map.of("id", "bar", "type", "Bar", "properties", java.util.Map.of())));
+      final Map<String, Object> parameters = Map.of("data", List.of(
+          Map.of("id", "foo", "type", "Foo", "properties", Map.of()),
+          Map.of("id", "bar", "type", "Bar", "properties", Map.of())));
 
       session.executeWrite(tx -> tx.run(importRows, parameters).list());
       try (final Transaction tx = session.beginTransaction()) {
@@ -173,6 +175,30 @@ public class Issue13573BoltUniqueKeyAtStatementIT extends BaseBoltServerTest {
         assertThat(refused).isNotNull();
         assertThat(refused.code()).isEqualTo(CONSTRAINT_FAILED);
       }
+    }
+  }
+
+  /**
+   * The key is asked for when it is written, as Neo4j asks: a statement that takes a key while its committed holder still has it is
+   * refused, whatever a later clause of the same statement does - gives the key up again and frees the holder's, or swaps the two.
+   */
+  @Test
+  void aKeyTakenBeforeItsHolderGivesItUpIsRefused() {
+    try (final Driver driver = driver(); final Session session = session(driver)) {
+      session.run("CREATE CONSTRAINT uq8 FOR (n:UQEight) REQUIRE n.name IS UNIQUE").consume();
+      session.run("CREATE (:UQEight {name: 'Tim'}), (:UQEight {name: 'Bob'})").consume();
+
+      for (final String statement : List.of(
+          "MATCH (a:UQEight {name: 'Tim'}), (b:UQEight {name: 'Bob'}) SET b.name = 'Tim' SET b.name = 'Tom' SET a.name = 'Zed'",
+          "MATCH (a:UQEight {name: 'Tim'}), (b:UQEight {name: 'Bob'}) SET b.name = 'Tim' SET a.name = 'Bob'"))
+        try (final Transaction tx = session.beginTransaction()) {
+          final Neo4jException refused = catchThrowableOfType(Neo4jException.class, () -> tx.run(statement).consume());
+          assertThat(refused).as(statement).isNotNull();
+          assertThat(refused.code()).isEqualTo(CONSTRAINT_FAILED);
+        }
+
+      assertThat(session.run("MATCH (n:UQEight) RETURN n.name AS name ORDER BY name").list(r -> r.get("name").asString()))
+          .containsExactly("Bob", "Tim");
     }
   }
 

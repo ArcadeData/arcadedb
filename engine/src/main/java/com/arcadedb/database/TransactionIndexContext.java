@@ -383,47 +383,68 @@ public class TransactionIndexContext {
     this.database = database;
   }
 
-  /** A key a statement wrote to a UNIQUE index, kept until the statement's end to be asked of the committed index (see {@link #armEarlyUniqueCheck}). */
-  private record UniqueKeyClaim(IndexInternal index, IndexKey key) {
-  }
-
-  /** The unique keys written since the last {@link #checkClaimedUniqueKeys()}, or null while the transaction does not check early. */
-  private List<UniqueKeyClaim> uniqueKeyClaims;
+  /** Whether a write of a UNIQUE key asks the committed index for the key at once: see {@link #armEarlyUniqueCheck()}. */
+  private boolean earlyUniqueCheck;
 
   /**
-   * Makes the transaction remember the UNIQUE keys it writes, so that {@link #checkClaimedUniqueKeys()} can ask the committed index
-   * for them at the end of a statement instead of at commit. A key held by another record of this transaction is refused at the
-   * write already; one held by a committed record was refused only at commit, which a client that answers each statement of an explicit
-   * transaction (a Bolt client, whose driver turns the failure of a statement into a unique-constraint error, and whose COMMIT failure it
-   * cannot tell from any other) sees one step too late (issue #13573). Off by default: an embedded transaction pays nothing. Cleared by
-   * {@link #reset()}, so a transaction that begins again asks again.
+   * Makes every write of a UNIQUE key ask the committed index for the key when it is written, instead of leaving the question to the
+   * commit. A key held by another record of this transaction is refused at the write already; one held by a committed record was
+   * refused only at commit, which a client that answers each statement of an explicit transaction (a Bolt client, whose driver turns
+   * the failure of a statement into a unique-constraint error, and whose COMMIT failure it cannot tell from any other) sees one step
+   * too late (issue #13573). The write is refused where a duplicate inside the transaction is, so the record and the statement are
+   * undone the same way. Off by default: an embedded transaction pays nothing. Cleared by {@link #reset()}, so a transaction that
+   * begins again asks again.
+   * <p>
+   * The commit still makes its own check under its locks, which is the one that guards the index: this one only answers sooner, and
+   * reads without them. It never repairs a dangling entry, which the commit does.
    */
   public void armEarlyUniqueCheck() {
-    if (uniqueKeyClaims == null)
-      uniqueKeyClaims = new ArrayList<>();
+    earlyUniqueCheck = true;
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} was called since the transaction began. */
+  public boolean isEarlyUniqueCheckArmed() {
+    return earlyUniqueCheck;
   }
 
   /**
-   * Asks the committed index for each UNIQUE key written since the last call, as commit does, and forgets them. Reads only: a dangling
-   * index entry is left for the commit to repair, which holds the locks that repair needs.
+   * The check {@link #armEarlyUniqueCheck()} asks for, made right before {@code rid} is queued as the holder of {@code keyValues}.
+   * A lookup made inside a transaction already leaves out the holders the transaction has taken off the key, so whoever it answers
+   * besides {@code rid} is a committed holder still in place: the order is the one of the writes, as in Neo4j. A key freed first
+   * and taken next is accepted, within one statement too; a key taken while its committed holder still has it is refused, even
+   * when a later write of the statement would have freed it (two records swapping their keys, the taker written first).
    *
-   * @throws DuplicatedKeyException when a committed record, none this transaction deletes, holds a key
+   * @throws DuplicatedKeyException when a committed record this transaction has not taken off the key holds it
    */
-  public void checkClaimedUniqueKeys() {
-    if (uniqueKeyClaims == null || uniqueKeyClaims.isEmpty())
+  private void checkKeyIsFreeInCommittedIndex(final IndexInternal index, final IndexKey key) {
+    if (isUniqueCheckDeferred(index))
       return;
-    final List<UniqueKeyClaim> claims = uniqueKeyClaims;
-    uniqueKeyClaims = new ArrayList<>();
-    final TxDeletedKeys deletedKeys = new TxDeletedKeys();
-    for (final UniqueKeyClaim claim : claims) {
-      final IndexInternal index = claim.index();
-      if (isUniqueCheckDeferred(index))
-        continue;
-      final TypeIndex typeIndex = index.getTypeIndex();
-      checkUniqueIndexKeys(uniqueCheckIndexOf(index, typeIndex), null, claim.key(), typeIndex, deletedKeys, false);
-      final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
-      if (withLegacyKeys != null)
-        checkUniqueLegacyKeys((LSMTreeIndex) index, claim.key(), withLegacyKeys);
+    final Index searched = uniqueCheckIndexOf(index, index.getTypeIndex());
+    if (searched != null)
+      // two entries at most, as the commit asks: one of them can be the record itself, written back under a key it already holds
+      try (final IndexCursor found = searched.get(key.keyValues, 2)) {
+        while (found.hasNext()) {
+          final RID holder = found.next().getIdentity();
+          if (!holder.equals(key.rid) && isLiveRecord(holder))
+            throw new DuplicatedKeyException(searched.getName(), Arrays.toString(key.keyValues), holder);
+        }
+      }
+    final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
+    if (withLegacyKeys != null)
+      checkUniqueLegacyKeys((LSMTreeIndex) index, key, withLegacyKeys);
+  }
+
+  /**
+   * Whether {@code rid} is a record and no dangling index entry, as the commit tells them apart (issues #4501 and #5279): it loads, or
+   * it is there in the committed state this transaction's older image of the page does not show. A dangling entry is no holder, and
+   * is left for the commit to repair under the locks the repair needs.
+   */
+  private boolean isLiveRecord(final RID rid) {
+    try {
+      database.lookupByRID(rid, true);
+      return true;
+    } catch (final RecordNotFoundException e) {
+      return existsInCommittedState(rid);
     }
   }
 
@@ -978,9 +999,10 @@ public class TransactionIndexContext {
       }
     }
 
-    if (uniqueKeyClaims != null && index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)
+    // A REPLACE kept by a REMOVE is the ADD that was asked when it was queued
+    if (earlyUniqueCheck && !addKeptByRemove && index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)
         && (v.operation == IndexKey.IndexKeyOperation.ADD || v.operation == IndexKey.IndexKeyOperation.REPLACE))
-      uniqueKeyClaims.add(new UniqueKeyClaim(index, v));
+      checkKeyIsFreeInCommittedIndex(index, v);
 
     final IndexKey displaced = values.put(v, v);
     ++laneVersion;
@@ -1170,7 +1192,7 @@ public class TransactionIndexContext {
   }
 
   public void reset() {
-    uniqueKeyClaims = null;
+    earlyUniqueCheck = false;
     indexEntries.clear();
     unorderedEntries.clear();
     indexPerLane.clear();
@@ -1313,7 +1335,7 @@ public class TransactionIndexContext {
    * the commit runs: a {@link TypeIndex.KeyProbe} snapshot of them taken before or after that write no longer describes them
    */
   private boolean checkUniqueIndexKeys(final Index idx, final TypeIndex.KeyProbe probe, final IndexKey key, final TypeIndex typeIndex,
-      final TxDeletedKeys deletedKeys, final boolean repair) {
+      final TxDeletedKeys deletedKeys) {
     if (idx != null) {
       // NEARLY EVERY KEY IS NEW: ASK THE PAGES WHETHER ANY BUCKET INDEX HOLDS IT BEFORE BUILDING AN ANSWER FOR IT
       if (probe != null && probe.holdsNoEntryFor(key.keyValues))
@@ -1330,12 +1352,6 @@ public class TransactionIndexContext {
           ++totalEntries;
 
         if (found.hasNext() || (totalEntries == 1 && !firstEntry.equals(key.rid))) {
-          // An early check asks for the key a statement wrote, some of which the statement has taken back since: SET n:Label creates the
-          // node again under the type of its new label set and deletes the first record, so the key the first record claimed is held by
-          // the second, a record of this transaction that is queued for the index and no committed holder. Commit asks for what is
-          // queued, never for the first write, which is why it did not see it
-          if (!repair && totalEntries == 1 && isQueuedByThisTransaction(typeIndex, key.keyValues, firstEntry.getIdentity()))
-            return false;
           final Set<RID> deleted = deletedKeys.of(typeIndex, key.keyValues);
           if (deleted != null && deleted.contains(firstEntry.getIdentity()))
             // DELETED IN TX
@@ -1358,10 +1374,6 @@ public class TransactionIndexContext {
             if (existsInCommittedState(firstEntry.getIdentity()))
               throw new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
 
-            // A check made before the commit holds none of the locks the repair needs: the commit finds the entry again and repairs it
-            if (!repair)
-              return false;
-
             // INDEX DIRTY: THE RECORD WAS DELETED OR ITS BUCKET IS GONE, REMOVE THE DANGLING ENTRY TO FIX THE INDEX
             LogManager.instance()
                 .log(this, Level.WARNING,
@@ -1373,22 +1385,6 @@ public class TransactionIndexContext {
           }
         }
       }
-    }
-    return false;
-  }
-
-  /** Whether this transaction queues an ADD or a REPLACE of {@code keyValues} for {@code rid} in a bucket index of {@code typeIndex}. */
-  private boolean isQueuedByThisTransaction(final TypeIndex typeIndex, final Object[] keyValues, final RID rid) {
-    if (typeIndex == null)
-      return false;
-    final ComparableKey comparableKey = new ComparableKey(keyValues);
-    for (final Index bucketIndex : typeIndex.getIndexesByKeys(keyValues)) {
-      final TreeMap<ComparableKey, Map<IndexKey, IndexKey>> lane = indexEntries.get(bucketIndex.getName());
-      final Map<IndexKey, IndexKey> queued = lane != null ? lane.get(comparableKey) : null;
-      if (queued != null)
-        for (final IndexKey entry : queued.values())
-          if ((entry.operation == IndexKey.IndexKeyOperation.ADD || entry.operation == IndexKey.IndexKeyOperation.REPLACE) && rid.equals(entry.rid))
-            return true;
     }
     return false;
   }
@@ -1513,7 +1509,7 @@ public class TransactionIndexContext {
               // Skip uniqueness check for NULL keys - SQL standard: NULL != NULL (multiple NULLs allowed in unique index)
               if (LSMTreeIndexAbstract.isKeyNull(entry.keyValues))
                 continue;
-              if (checkUniqueIndexKeys(uniqueCheckIndex, probe, entry, typeIndex, deletedKeys, true) && probing) {
+              if (checkUniqueIndexKeys(uniqueCheckIndex, probe, entry, typeIndex, deletedKeys) && probing) {
                 probing = false;
                 probe = null;
                 probes.clear();
