@@ -411,8 +411,8 @@ public class CypherFunctionFactory {
    * Reads the statement's own calls, the ones of every statement nested in it ({@code CALL { ... }} subqueries and
    * {@code EXISTS}/{@code COUNT}/{@code COLLECT} subquery expressions, at any depth) and of the branches of a UNION or a
    * conditional query. The resolution is the chain of {@code CallStep.executeCall}: a
-   * registered procedure, a registered function, a user-defined function of {@code database}, then the SQL function the name
-   * spells in full or behind the {@code sql.} prefix.
+   * registered procedure, a registered function, the SQL function the name spells in full or behind the {@code sql.} prefix, then
+   * a user-defined function of {@code database}: a built-in is always the one a call by its name runs.
    */
   public void checkCalledProceduresResolve(final CypherStatement statement, final Database database) {
     if (statement instanceof UnionStatement union) {
@@ -468,11 +468,14 @@ public class CypherFunctionFactory {
     if (call.resolveProcedure() != null)
       return true;
     final String name = call.getProcedureName();
-    if (CypherFunctionRegistry.get(name) != null || CustomFunctionAdapter.exists(database.getSchema(), name))
+    if (CypherFunctionRegistry.get(name) != null)
       return true;
-    return sqlFunctionFactory.hasFunction(name.regionMatches(true, 0, SQL_PREFIX, 0, SQL_PREFIX.length()) ?
+    // in the order CallStep.executeCall resolves them: the SQL function before a user-defined one
+    if (sqlFunctionFactory.hasFunction(name.regionMatches(true, 0, SQL_PREFIX, 0, SQL_PREFIX.length()) ?
         name.substring(SQL_PREFIX.length()) :
-        name);
+        name))
+      return true;
+    return CustomFunctionAdapter.exists(database.getSchema(), name);
   }
 
   private StatelessFunction getOrCreateCustomFunctionAdapter(final String functionName) {
