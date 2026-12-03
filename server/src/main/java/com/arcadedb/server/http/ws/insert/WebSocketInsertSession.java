@@ -856,13 +856,25 @@ public class WebSocketInsertSession {
 
     if (type instanceof VertexType) {
       final MutableVertex vertex = database.newVertex(typeName);
-      vertex.set(properties);
+      setProperties(vertex, properties);
       return vertex.saveReportingVeto();
     }
 
     final MutableDocument document = database.newDocument(typeName);
-    document.set(properties);
+    setProperties(document, properties);
     return document.saveReportingVeto();
+  }
+
+  /**
+   * Sets the properties of a row on a new record. {@link MutableDocument#set(Map)} skips EVERY {@code @}-prefixed key as foreign
+   * metadata, but only the record's own metadata names ({@code @rid}, {@code @type}...) are: any other {@code @}-prefixed name
+   * ({@code @special}) is an ordinary property, as the gRPC inserts and the JSONL import keep it. Setting each name through the
+   * positional setter keeps those and still leaves the reserved ones out, which that setter would refuse (issue #15234).
+   */
+  private static void setProperties(final MutableDocument record, final Map<String, Object> properties) {
+    for (final Map.Entry<String, Object> property : properties.entrySet())
+      if (!MutableDocument.isReservedName(property.getKey()))
+        record.set(property.getKey(), property.getValue());
   }
 
   /**
@@ -894,7 +906,8 @@ public class WebSocketInsertSession {
       final boolean mergeAll = options.updateColumnsOnConflict.isEmpty();
       final Iterable<String> columns = mergeAll ? properties.keySet() : options.updateColumnsOnConflict;
       for (final String column : columns) {
-        if (column.startsWith("@"))
+        // The record's metadata is not a property; any other @-prefixed name is (issue #15234)
+        if (MutableDocument.isReservedName(column))
           continue;
         if (mergeAll && options.keyColumnSet.contains(column))
           continue;
