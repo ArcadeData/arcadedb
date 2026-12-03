@@ -24,6 +24,7 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,7 +39,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * A worker that has had nothing to run for a while commits its open batch. A worker that is kept busy is not affected: it
  * keeps batching, which is what the batch is for.
  *
- * @author Luca Garulli (l.garulli@arcadedata.com)
+ * @author lvca (l.garulli@arcadedata.com)
  */
 class AsyncIdleBatchFlushTest extends TestHelper {
   private static final String TYPE = "Issue14681Doc";
@@ -90,6 +91,61 @@ class AsyncIdleBatchFlushTest extends TestHelper {
     // Committing per command would be 3000; a pause of the producer and the waitCompletion() marker are all this may cost
     assertThat(commits.get()).as("a worker that always has a next command to run must not commit once per command")
         .isLessThan(commands / 10);
+  }
+
+  @Test
+  void theOkListenerHearsOfTheIdleCommit() {
+    final AtomicInteger commits = new AtomicInteger();
+    database.async().onOk(commits::incrementAndGet);
+
+    database.async().command("sql", "INSERT INTO " + TYPE + " SET x = 1", noCallback());
+
+    // onOk() is the durability signal of the batch: the idle commit is one of the points it is documented to fire at
+    Awaitility.await().atMost(Duration.ofSeconds(15)).pollInterval(Duration.ofMillis(100))
+        .untilAsserted(() -> assertThat(commits.get()).isPositive());
+    assertThat(countRecords()).isEqualTo(1);
+  }
+
+  @Test
+  void aFailedIdleCommitTellsTheCommandAndTheWorkerCarriesOn() {
+    database.async().setParallelLevel(1);
+    final AtomicInteger commandErrors = new AtomicInteger();
+    final AtomicInteger executorErrors = new AtomicInteger();
+    database.async().onError(e -> executorErrors.incrementAndGet());
+
+    // A failure no retry can cure, on the first commit only
+    final AtomicBoolean injected = new AtomicBoolean();
+    DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = callNumber -> {
+      if (injected.compareAndSet(false, true))
+        throw new IllegalStateException("injected failure of the idle commit");
+    };
+    try {
+      database.async().command("sql", "INSERT INTO " + TYPE + " SET x = 1", new AsyncResultsetCallback() {
+        @Override
+        public void onComplete(final ResultSet rs) {
+        }
+
+        @Override
+        public void onError(final Exception exception) {
+          commandErrors.incrementAndGet();
+        }
+      });
+
+      // The command is told first and the executor-wide listener right after it, on the worker: wait for both
+      Awaitility.await().atMost(Duration.ofSeconds(15)).pollInterval(Duration.ofMillis(100)).untilAsserted(() -> {
+        assertThat(commandErrors.get()).as("the buffered command hears that its batch was abandoned").isEqualTo(1);
+        assertThat(executorErrors.get()).as("and so does the executor-wide listener").isPositive();
+      });
+      assertThat(countRecords()).as("the abandoned batch was rolled back").isZero();
+
+      // The worker survived the failure, and its next batch is committed in turn
+      database.async().command("sql", "INSERT INTO " + TYPE + " SET x = 2", noCallback());
+      Awaitility.await().atMost(Duration.ofSeconds(15)).pollInterval(Duration.ofMillis(100))
+          .untilAsserted(() -> assertThat(countRecords()).isEqualTo(1));
+    } finally {
+      DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = null;
+    }
+    assertThat(commandErrors.get()).isEqualTo(1);
   }
 
   private static AsyncResultsetCallback noCallback() {

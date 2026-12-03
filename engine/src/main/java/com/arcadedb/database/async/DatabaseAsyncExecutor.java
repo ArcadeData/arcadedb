@@ -459,11 +459,13 @@ public interface DatabaseAsyncExecutor {
 
   /**
    * Sets the amount of operations contained in a batch to be automatically committed when the batch is full. The default value is defined in
-   * {@link com.arcadedb.GlobalConfiguration#ASYNC_TX_BATCH_SIZE}. If the size of the batch of operations is 0, then no automatic commit is performed.
-   * A worker that has had nothing to run for half a second commits the batch it holds open whatever its size, so the last operations of a
-   * load do not wait for the next one (issue #14681).
+   * {@link com.arcadedb.GlobalConfiguration#ASYNC_TX_BATCH_SIZE}. A size below 1 is refused: a batch is always committed, at the latest when
+   * the worker is told to complete or to close. A worker that has had nothing to run for half a second commits the batch it holds open
+   * whatever its size, so the last operations of a load do not wait for the next one (issue #14681).
    *
    * @param commitEvery Number of operations in a batch
+   *
+   * @throws IllegalArgumentException if {@code commitEvery} is below 1
    *
    * @see #getCommitEvery()
    */
