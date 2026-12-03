@@ -636,7 +636,7 @@ final class VariableScopeValidator {
     return imported;
   }
 
-  private static boolean startsWithImportingWith(final CypherStatement statement) {
+  static boolean startsWithImportingWith(final CypherStatement statement) {
     final List<ClauseEntry> clauses = statement.getClausesInOrder();
     if (clauses == null || clauses.isEmpty())
       return false;
