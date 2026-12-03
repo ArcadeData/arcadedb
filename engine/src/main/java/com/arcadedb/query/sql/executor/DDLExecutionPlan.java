@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.query.sql.parser.DDLStatement;
 
@@ -68,7 +70,15 @@ public class DDLExecutionPlan implements InternalExecutionPlan {
       throw new CommandExecutionException("Trying to execute a result-set twice. Please use reset()");
     }
     executed = true;
-    final ResultSet result = statement.executeDDL(this.context);
+    final DatabaseInternal database = context.getDatabase();
+    final long schemaChanges = schemaChangesOf(database);
+    final ResultSet result;
+    try {
+      result = statement.executeDDL(this.context);
+    } finally {
+      // Also when the statement failed half way: what it changed before failing stays
+      reportSchemaChangeSince(database, schemaChanges);
+    }
     if (result instanceof InternalResultSet set) {
       set.plan = this;
     }
@@ -77,6 +87,30 @@ public class DDLExecutionPlan implements InternalExecutionPlan {
       results.add(result.next());
     }
     return new IteratorResultSet(results.iterator());
+  }
+
+  /**
+   * How many times the schema of {@code database} was asked to be saved, or -1 when there is no database, to hand to
+   * {@link #reportSchemaChangeSince}. Not the version of the schema, which moves when the file is written and an open transaction
+   * postpones that to its commit.
+   */
+  static long schemaChangesOf(final DatabaseInternal database) {
+    return database != null ? database.getSchema().getEmbedded().getSaveRequests() : -1L;
+  }
+
+  /**
+   * Tells the transactions of this thread that a schema statement changed the schema since {@code changesBefore}, which no rollback
+   * takes back: a retry loop that replays the block would run the statement again on the schema it left (issue #14550). A statement
+   * that left the schema as it found it (a {@code CREATE ... IF NOT EXISTS} of what is there) reports nothing, and its block can still be
+   * replayed.
+   */
+  static void reportSchemaChangeSince(final DatabaseInternal database, final long changesBefore) {
+    if (database == null || database.getSchema().getEmbedded().getSaveRequests() == changesBefore)
+      return;
+
+    final DatabaseContext.DatabaseContextTL threadContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    if (threadContext != null)
+      threadContext.reportSchemaChange();
   }
 
   @Override
