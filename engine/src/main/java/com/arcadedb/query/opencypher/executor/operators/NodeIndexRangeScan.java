@@ -170,6 +170,15 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   }
 
   /**
+   * Drops the predicates pushed into this scan, once the walk of the scan itself guarantees what they test: the whole-index walk
+   * of {@code n.p IS NOT NULL} (issue #12285) holds only the vertices whose {@code p} is set, and evaluating the predicate would
+   * load every vertex the walk passes over, a SKIP's included.
+   */
+  public void clearPushedFilter() {
+    this.whereFilter = null;
+  }
+
+  /**
    * Whether an execution of this scan can be served by a parallel scan of the label (issue #11873): an adaptive scan, whose
    * rows come in no order the statement can see, that holds the predicates a vertex must pass.
    */
