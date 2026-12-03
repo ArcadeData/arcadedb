@@ -19,6 +19,8 @@
 package com.arcadedb.bolt;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.utility.FailPoints;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.neo4j.driver.AuthTokens;
@@ -33,6 +35,7 @@ import org.neo4j.driver.exceptions.Neo4jException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -55,6 +58,7 @@ public class Issue13573BoltUniqueKeyAtStatementIT extends BaseBoltServerTest {
   @AfterEach
   @Override
   public void endTest() {
+    FailPoints.disarmAll();
     GlobalConfiguration.SERVER_PLUGINS.setValue("");
     super.endTest();
   }
@@ -226,6 +230,35 @@ public class Issue13573BoltUniqueKeyAtStatementIT extends BaseBoltServerTest {
           () -> session.run("CREATE (:UQFive {name: 'Roger'})").consume());
       assertThat(refused).isNotNull();
       assertThat(refused.code()).isEqualTo(CONSTRAINT_FAILED);
+    }
+  }
+
+  /**
+   * A first write a concurrent transaction refuses is run again by the server in a fresh transaction (issue #12662), which has to
+   * ask at the write as the one BEGIN opened did: left unarmed, it would accept the duplicate and fail the COMMIT.
+   */
+  @Test
+  void theFreshTransactionOfARetriedFirstWriteStillRefusesAtTheStatement() {
+    try (final Driver driver = driver(); final Session session = session(driver)) {
+      session.run("CREATE CONSTRAINT uq6 FOR (n:UQSix) REQUIRE n.name IS UNIQUE").consume();
+      session.run("CREATE (:UQSix {name: 'Roger'})").consume();
+
+      try (final Transaction tx = session.beginTransaction()) {
+        final AtomicInteger refusals = new AtomicInteger();
+        FailPoints.arm(FailPoints.BUCKET_CREATE_RECORD, point -> {
+          if (refusals.getAndIncrement() == 0)
+            throw new ConcurrentModificationException("injected refusal");
+        });
+        tx.run("CREATE (:UQSix {name: 'Jim'})").consume();
+        // the statement was refused once and ran again: the transaction is the fresh one
+        assertThat(refusals.get()).isGreaterThan(1);
+        FailPoints.disarmAll();
+
+        final Neo4jException refused = catchThrowableOfType(Neo4jException.class,
+            () -> tx.run("CREATE (:UQSix {name: 'Roger'})").consume());
+        assertThat(refused).isNotNull();
+        assertThat(refused.code()).isEqualTo(CONSTRAINT_FAILED);
+      }
     }
   }
 
