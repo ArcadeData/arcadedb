@@ -79,6 +79,19 @@ class FlatVectorCacheTest {
     return function.compare(query, stored);
   }
 
+  /**
+   * A squared distance that overflows the float reads back as Float.MAX_VALUE, as a non-positive score does in
+   * scoreToDistance, so the exact path and the score path agree on the same pair (CodeRabbit review).
+   */
+  @Test
+  void anOverflowingEuclideanDistanceReadsBackAsFloatMaxValue() {
+    final VectorFloat<?> query = vector(0f);
+    final VectorFloat<?> vector = vector(2e19f);
+
+    assertThat(FlatVectorCache.distance(VectorSimilarityFunction.EUCLIDEAN, query, vector)).isEqualTo(Float.MAX_VALUE);
+    assertThat(FlatVectorCache.distance(VectorSimilarityFunction.EUCLIDEAN, query, query)).isZero();
+  }
+
   @Test
   void aMissIsNaNAndGetReturnsACopy() {
     final FlatVectorCache cache = new FlatVectorCache(4, 16);

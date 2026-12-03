@@ -340,8 +340,12 @@ final class FlatVectorCache {
    * (issue #14155).
    */
   static float distance(final VectorSimilarityFunction function, final VectorFloat<?> query, final VectorFloat<?> vector) {
-    if (function == VectorSimilarityFunction.EUCLIDEAN)
-      return UTIL.squareDistance(query, 0, vector, 0, vector.length());
+    if (function == VectorSimilarityFunction.EUCLIDEAN) {
+      // A squared distance that overflows the float reads back as Float.MAX_VALUE, as a non-positive score does in
+      // scoreToDistance, so the exact path and the score path agree on the same pair.
+      final float distance = UTIL.squareDistance(query, 0, vector, 0, vector.length());
+      return Float.isInfinite(distance) ? Float.MAX_VALUE : distance;
+    }
     return LSMVectorIndex.scoreToDistance(function, similarity(function, query, vector));
   }
 
