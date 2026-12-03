@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
@@ -592,6 +593,19 @@ public final class LabelReplacements {
    * @return the vertex that now holds the identity of the original
    */
   public MutableVertex replace(final Vertex matched, final String newTypeName) {
+    return replace(matched, newTypeName, false);
+  }
+
+  /**
+   * {@link #replace(Vertex, String)}, optionally writing the replacement before it satisfies the existence constraints ({@code
+   * MANDATORY}, {@code NOTNULL}) of the new type (issue #14509): a SET clause moves the node at its label item, and the items that
+   * follow it are what supplies the property the new label requires. The caller owes the check back on the vertex this returns, once
+   * the clause has applied every item ({@link DocumentValidator#requireExistenceConstraints}); every other constraint is checked at
+   * the write as always.
+   *
+   * @param deferExistenceChecks whether the replacement may be written without the properties the new type requires yet
+   */
+  public MutableVertex replace(final Vertex matched, final String newTypeName, final boolean deferExistenceChecks) {
     // #8538: the rewrite copies the vertex's properties and deletes it, so it must copy the LATEST committed record,
     // not the image the row read: a commit landing in between would otherwise vanish with the deleted original, and the
     // delete, taken on a page loaded fresh, has no older image left to refuse it against. modify() pins the page and
@@ -654,6 +668,35 @@ public final class LabelReplacements {
     // The delete also deletes every edge collected above, on both of its endpoints
     vertex.delete();
 
+    try (final DocumentValidator.ExistenceDeferral ignored = deferExistenceChecks ? DocumentValidator.deferExistenceChecks(newVertex) : null) {
+      writeReplacement(database, newVertex, originalRid, toMigrate);
+    }
+    final long migratedEdges = toMigrate.size();
+
+    if (put(vertices, originalRid, newVertex) == null)
+      holdPosition(database, originalRid);
+    final Identifiable vertexOrigin = originOf(vertex);
+    put(origins, newVertex.getIdentity(), vertexOrigin != null ? vertexOrigin : vertex);
+    ++replacements;
+
+    // Counted while migrating rather than measured up front: the count is exact and costs nothing, and a report of
+    // what the write actually did is what explains a stall that has already happened.
+    final int warnAbove = database.getConfiguration()
+        .getValueAsInteger(GlobalConfiguration.OPENCYPHER_LABEL_WRITE_DEGREE_WARNING);
+    if (warnAbove > 0 && migratedEdges >= warnAbove)
+      LogManager.instance().log(this, Level.WARNING,
+          "Cypher label write on %s (%s -> %s) rewrote the vertex and %d incident edges: a label change moves the record to "
+              + "a new type, so it is O(degree) and every RID involved (the vertex and all its edges) changed. Set "
+              + "arcadedb.opencypher.labelWriteDegreeWarning to 0 to silence this, or "
+              + "arcadedb.opencypher.labelWriteDegreeLimit to refuse it",
+          originalRid, originalTypeName, newTypeName, migratedEdges);
+
+    return newVertex;
+  }
+
+  /** Saves the replacement of a vertex that was just deleted and re-creates its edges on it, as {@link #replace} left them to do. */
+  private void writeReplacement(final Database database, final MutableVertex newVertex, final RID originalRid,
+      final List<EdgeToMigrate> toMigrate) {
     newVertex.save();
     // The vertex at the other end of each edge is named by the RID read from the edge list, before this vertex was created. When a
     // concurrent label write moved that vertex and committed, its RID is free, and the new vertex can have taken it: the edges
@@ -685,27 +728,6 @@ public final class LabelReplacements {
         replacement = edge.from.asVertex(true).newEdge(edge.typeName, newVertex, edge.properties);
       track(edge.original, replacement);
     }
-    final long migratedEdges = toMigrate.size();
-
-    if (put(vertices, originalRid, newVertex) == null)
-      holdPosition(database, originalRid);
-    final Identifiable vertexOrigin = originOf(vertex);
-    put(origins, newVertex.getIdentity(), vertexOrigin != null ? vertexOrigin : vertex);
-    ++replacements;
-
-    // Counted while migrating rather than measured up front: the count is exact and costs nothing, and a report of
-    // what the write actually did is what explains a stall that has already happened.
-    final int warnAbove = database.getConfiguration()
-        .getValueAsInteger(GlobalConfiguration.OPENCYPHER_LABEL_WRITE_DEGREE_WARNING);
-    if (warnAbove > 0 && migratedEdges >= warnAbove)
-      LogManager.instance().log(this, Level.WARNING,
-          "Cypher label write on %s (%s -> %s) rewrote the vertex and %d incident edges: a label change moves the record to "
-              + "a new type, so it is O(degree) and every RID involved (the vertex and all its edges) changed. Set "
-              + "arcadedb.opencypher.labelWriteDegreeWarning to 0 to silence this, or "
-              + "arcadedb.opencypher.labelWriteDegreeLimit to refuse it",
-          originalRid, originalTypeName, newTypeName, migratedEdges);
-
-    return newVertex;
   }
 
   /**

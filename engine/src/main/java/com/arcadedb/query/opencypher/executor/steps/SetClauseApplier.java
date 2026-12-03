@@ -30,6 +30,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.query.opencypher.Labels;
@@ -103,6 +104,9 @@ public final class SetClauseApplier {
   // saved once, after every item of the clause has been applied, so an UPDATE trigger fires once and sees the final state.
   // Reused across rows, and not thread-safe for the same reason as reloadedRids
   private final List<MutableDocument> pendingSaves = new ArrayList<>();
+  // The vertices the current clause moved to the type of a new label before the items that follow the label item were applied (issue
+  // #14509): each is written without the properties the new type requires, and checked once the clause has applied every item
+  private final List<MutableVertex>   movedVertices = new ArrayList<>();
 
   private SetClauseApplier(final CommandContext context, final ExpressionEvaluator evaluator,
       final boolean reloadLatestTarget, final boolean skipUnchangedPropertyWrites, final SelectionPredicates selection) {
@@ -205,9 +209,11 @@ public final class SetClauseApplier {
       }
       applyGroup(from == 0 ? items : items.subList(from, items.size()), result, writtenDocs, labelReplacements);
       savePending();
+      requireExistenceOfMovedVertices(labelReplacements);
     } finally {
       // A refused group or save leaves nothing behind for the next row: the statement fails and its transaction rolls back
       pendingSaves.clear();
+      movedVertices.clear();
     }
 
     // The row's own aliases follow each write as it lands (RowAliases.propagateUpdate); a node the row holds in a list or
@@ -920,6 +926,21 @@ public final class SetClauseApplier {
     return false;
   }
 
+  /**
+   * Refuses the clause when a vertex it moved to the type of a new label still does not satisfy that type's existence constraints
+   * (issue #14509). The move writes the vertex before the items that follow the label item are applied, so the constraints are asked
+   * of it here, on the record the clause leaves: the saves of {@link #savePending} already validate every record an item wrote, and
+   * a vertex that no item wrote after its move is asked here only. A vertex a later label item of the clause moved again is the
+   * replacement's business.
+   */
+  private void requireExistenceOfMovedVertices(final LabelReplacements labelReplacements) {
+    for (int i = 0; i < movedVertices.size(); i++) {
+      final MutableVertex moved = movedVertices.get(i);
+      if (labelReplacements.resolve(moved) == moved)
+        DocumentValidator.requireExistenceConstraints(moved);
+    }
+  }
+
   /** Saves every record the clause has written since the last call, once each, in the order the clause first wrote them. */
   private void savePending() {
     for (int i = 0; i < pendingSaves.size(); i++)
@@ -1088,7 +1109,8 @@ public final class SetClauseApplier {
 
     // Rewrite the vertex under the composite type: the record moves, and the replacement is recorded so this row and
     // every later one follow it. The move copies what the clause wrote to the vertex so far (issue #12824).
-    labelReplacements.replace(prepareForLabelMove(vertex), newTypeName);
+    // The new type may require a property that an item after this one supplies: asked once the clause has applied every item (#14509)
+    movedVertices.add(labelReplacements.replace(prepareForLabelMove(vertex), newTypeName, true));
     if (newLabelsCount > 0)
       context.getStatistics().addLabelsAdded(newLabelsCount);
 
