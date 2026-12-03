@@ -36,6 +36,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -545,6 +546,10 @@ public class SuffixIdentifier extends SimpleNode {
         map.remove(identifier.getStringValue());
       } else if (currentValue instanceof JSONObject json) {
         json.remove(identifier.getStringValue());
+      } else if (currentValue instanceof Collection<?> items) {
+        // REMOVE l.x, REMOVE l[0,1].x: the field goes from every item, as SELECT l.x reads it from every item (issue #14848)
+        for (final Object item : items)
+          applyRemove(item, context);
       }
     }
   }
