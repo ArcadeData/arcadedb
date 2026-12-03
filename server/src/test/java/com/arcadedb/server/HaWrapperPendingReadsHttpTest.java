@@ -19,14 +19,7 @@
 package com.arcadedb.server;
 
 import com.arcadedb.GlobalConfiguration;
-import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
-
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URI;
-import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -42,45 +35,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
-class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
-  private static final String CONSISTENCY = "X-ArcadeDB-Read-Consistency";
-  private static final String READ_AFTER  = "X-ArcadeDB-Read-After";
-
-  private int query(final String... headers) throws Exception {
-    final HttpURLConnection connection = send(headers);
-    try {
-      return connection.getResponseCode();
-    } finally {
-      connection.disconnect();
-    }
-  }
-
-  /** The Retry-After header of the answer, null when it carries none. */
-  private String retryAfterOf(final String... headers) throws Exception {
-    final HttpURLConnection connection = send(headers);
-    try {
-      return connection.getHeaderField("Retry-After");
-    } finally {
-      connection.disconnect();
-    }
-  }
-
-  private HttpURLConnection send(final String... headers) throws Exception {
-    final HttpURLConnection connection = (HttpURLConnection) URI.create(getServerHttpUrl(0, "/api/v1/query/" + getDatabaseName()))
-        .toURL().openConnection();
-    connection.setRequestMethod("POST");
-    connection.setRequestProperty("Authorization",
-        "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)));
-    connection.setRequestProperty("Content-Type", "application/json");
-    for (int i = 0; i < headers.length; i += 2)
-      connection.setRequestProperty(headers[i], headers[i + 1]);
-    connection.setDoOutput(true);
-    try (final OutputStream out = connection.getOutputStream()) {
-      out.write(new JSONObject().put("language", "sql").put("command", "select count(*) as total from " + VERTEX1_TYPE_NAME)
-          .toString().getBytes(StandardCharsets.UTF_8));
-    }
-    return connection;
-  }
+class HaWrapperPendingReadsHttpTest extends BaseHaReadConsistencyHttpTest {
 
   @Test
   void nothingIsRefusedWhileNoWrapperIsPending() throws Exception {
@@ -102,7 +57,7 @@ class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
       assertThat(query(CONSISTENCY, "LINEARIZABLE")).as("LINEARIZABLE, upper case").isEqualTo(503);
       assertThat(query(CONSISTENCY, "read_your_writes", READ_AFTER, "5")).as("READ_YOUR_WRITES with a bookmark").isEqualTo(503);
       assertThat(query(READ_AFTER, "5")).as("the default (READ_YOUR_WRITES) with a bookmark").isEqualTo(503);
-      assertThat(query("X-ArcadeDB-Commit-Index", "5")).as("the legacy bookmark header").isEqualTo(503);
+      assertThat(query(COMMIT_INDEX, "5")).as("the legacy bookmark header").isEqualTo(503);
 
       // What promises nothing about recency is served from the plain instance, as before
       assertThat(query(CONSISTENCY, "eventual")).as("EVENTUAL").isEqualTo(200);
@@ -154,8 +109,6 @@ class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
       assertThat(query()).isEqualTo(200);
     } finally {
       server.setDatabaseWrapper(null);
-      // Removes the value from the configuration of the server: it falls back to the process-wide one again
-      server.getConfiguration().setValue(GlobalConfiguration.HA_READ_CONSISTENCY, null);
     }
   }
 
@@ -171,8 +124,6 @@ class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
       assertThat(query(CONSISTENCY, "eventual")).as("an explicit EVENTUAL overrides the default").isEqualTo(200);
     } finally {
       server.setDatabaseWrapper(null);
-      // The process-wide value reaches every later test of the JVM
-      GlobalConfiguration.HA_READ_CONSISTENCY.reset();
     }
   }
 

@@ -21,18 +21,12 @@ package com.arcadedb.server;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
-import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.OutputStream;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
-import java.net.HttpURLConnection;
-import java.net.URI;
-import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -51,11 +45,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
-class HaWrappedReadConsistencyHttpTest extends BaseGraphServerTest {
-  private static final String CONSISTENCY  = "X-ArcadeDB-Read-Consistency";
-  private static final String READ_AFTER   = "X-ArcadeDB-Read-After";
-  private static final String COMMIT_INDEX = "X-ArcadeDB-Commit-Index";
-
+class HaWrappedReadConsistencyHttpTest extends BaseHaReadConsistencyHttpTest {
   /** The contexts the handler set on the wrapped database, as "LEVEL:bookmark" */
   private final List<String> contexts = new CopyOnWriteArrayList<>();
 
@@ -96,29 +86,6 @@ class HaWrappedReadConsistencyHttpTest extends BaseGraphServerTest {
     server.setDatabaseWrapper(db -> db);
     server.rewrapDatabases();
     server.setDatabaseWrapper(null);
-    server.getConfiguration().setValue(GlobalConfiguration.HA_READ_CONSISTENCY, null);
-    GlobalConfiguration.HA_READ_CONSISTENCY.reset();
-  }
-
-  private int query(final String... headers) throws Exception {
-    final HttpURLConnection connection = (HttpURLConnection) URI.create(getServerHttpUrl(0, "/api/v1/query/" + getDatabaseName()))
-        .toURL().openConnection();
-    try {
-      connection.setRequestMethod("POST");
-      connection.setRequestProperty("Authorization",
-          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes(StandardCharsets.UTF_8)));
-      connection.setRequestProperty("Content-Type", "application/json");
-      for (int i = 0; i < headers.length; i += 2)
-        connection.setRequestProperty(headers[i], headers[i + 1]);
-      connection.setDoOutput(true);
-      try (final OutputStream out = connection.getOutputStream()) {
-        out.write(new JSONObject().put("language", "sql").put("command", "select count(*) as total from " + VERTEX1_TYPE_NAME)
-            .toString().getBytes(StandardCharsets.UTF_8));
-      }
-      return connection.getResponseCode();
-    } finally {
-      connection.disconnect();
-    }
   }
 
   @Test
