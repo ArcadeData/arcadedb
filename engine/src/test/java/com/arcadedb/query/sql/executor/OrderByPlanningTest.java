@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.graph.MutableVertex;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -909,5 +910,116 @@ class OrderByPlanningTest extends TestHelper {
       assertThat(got).isEqualTo(expected);
       assertThat(plan(rs)).contains("FETCH FROM INDEX Chunk[graph_name]").contains("ORDER BY");
     }
+  }
+
+  // ---- #14745: an ORDER BY key that is a record attribute the SELECT does not project ----
+  // The planner projects such a key (@rid, @type, @cat, @in, @out) into a generated column and sorts on the column. The sort read the
+  // attribute off the projected row instead, which has no identity, so every row had a null key and the rows came back ordered by
+  // the other keys only (or in scan order). The single `ORDER BY @rid DESC` of a type is not a sort at all, it is a reversed scan,
+  // which is why it was right.
+
+  private void loadRidFixture() {
+    database.getSchema().createDocumentType("P");
+    database.transaction(() -> {
+      for (int k = 1; k <= 4; k++)
+        database.newDocument("P").set("k", k, "g", k % 2).save();
+    });
+  }
+
+  private List<Integer> ks(final String sql) {
+    final List<Integer> result = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", sql)) {
+      while (rs.hasNext())
+        result.add(rs.next().<Number>getProperty("k").intValue());
+    }
+    return result;
+  }
+
+  @Test
+  void ridDescendingThenAnotherKeyIsSortedByTheRid() {
+    loadRidFixture();
+    assertThat(ks("SELECT k FROM P ORDER BY @rid DESC, k")).containsExactly(4, 3, 2, 1);
+    assertThat(ks("SELECT k FROM P WHERE k > 0 ORDER BY @rid DESC, k")).containsExactly(4, 3, 2, 1);
+    assertThat(ks("SELECT k FROM P ORDER BY @rid DESC, k LIMIT 2")).containsExactly(4, 3);
+  }
+
+  @Test
+  void ridAsALaterKeyBreaksTheTiesOfTheEarlierOne() {
+    loadRidFixture();
+    assertThat(ks("SELECT k FROM P ORDER BY g, @rid DESC")).containsExactly(4, 2, 3, 1);
+  }
+
+  @Test
+  void anUnprojectedRidSortsLikeTheProjectedOne() {
+    loadRidFixture();
+    final List<Integer> expected = ks("SELECT k, @rid AS r FROM P ORDER BY r DESC, k");
+    assertThat(expected).containsExactly(4, 3, 2, 1);
+    assertThat(ks("SELECT k FROM P ORDER BY @rid DESC, k")).isEqualTo(expected);
+    assertThat(ks("SELECT FROM P ORDER BY @rid DESC, k")).isEqualTo(expected);
+  }
+
+  @Test
+  void ridDescendingOverASubQueryIsSorted() {
+    loadRidFixture();
+    // a sub-query is no type: there is no reversed scan to answer it, the rows are sorted
+    assertThat(ks("SELECT k FROM (SELECT FROM P) ORDER BY @rid DESC")).containsExactly(4, 3, 2, 1);
+  }
+
+  @Test
+  void ridDescendingOverAnIndexedWhereIsSorted() {
+    loadRidFixture();
+    database.command("sql", "CREATE PROPERTY P.g INTEGER");
+    database.command("sql", "CREATE INDEX ON P (g) NOTUNIQUE");
+    assertThat(ks("SELECT k FROM P WHERE g = 1 ORDER BY @rid DESC")).containsExactly(3, 1);
+    assertThat(ks("SELECT k FROM P WHERE g = 1 ORDER BY @rid DESC LIMIT 1")).containsExactly(3);
+  }
+
+  @Test
+  void aSingleRidKeyOfATypeStillUsesTheReversedScan() {
+    loadRidFixture();
+    try (final ResultSet rs = database.query("sql", "SELECT k FROM P ORDER BY @rid DESC")) {
+      final List<Integer> got = new ArrayList<>();
+      while (rs.hasNext())
+        got.add(rs.next().<Number>getProperty("k").intValue());
+      assertThat(got).containsExactly(4, 3, 2, 1);
+      assertThat(plan(rs)).doesNotContain("ORDER BY");
+    }
+  }
+
+  @Test
+  void theGeneratedColumnIsNotReturned() {
+    loadRidFixture();
+    try (final ResultSet rs = database.query("sql", "SELECT k FROM P ORDER BY @rid DESC, k")) {
+      assertThat(rs.next().getPropertyNames()).containsExactly("k");
+    }
+  }
+
+  @Test
+  void typeSortsTheSubTypeBeforeItsSuperType() {
+    database.getSchema().createDocumentType("Base");
+    database.getSchema().createDocumentType("Derived").addSuperType("Base");
+    database.transaction(() -> {
+      for (int k = 0; k <= 5; k++)
+        database.newDocument("Base").set("k", k).save();
+      database.newDocument("Derived").set("k", 6).save();
+    });
+    assertThat(ks("SELECT k FROM Base ORDER BY @type DESC, k")).containsExactly(6, 0, 1, 2, 3, 4, 5);
+    assertThat(ks("SELECT k FROM Base ORDER BY @type, k")).containsExactly(0, 1, 2, 3, 4, 5, 6);
+  }
+
+  @Test
+  void theEndpointsOfAnEdgeAreSortKeys() {
+    database.getSchema().createVertexType("PV");
+    database.getSchema().createEdgeType("PE");
+    database.transaction(() -> {
+      final MutableVertex v1 = database.newVertex("PV").set("n", 1).save();
+      final MutableVertex v2 = database.newVertex("PV").set("n", 2).save();
+      final MutableVertex v3 = database.newVertex("PV").set("n", 3).save();
+      v3.newEdge("PE", v2, "k", 0).save();
+      v1.newEdge("PE", v3, "k", 1).save();
+      v2.newEdge("PE", v1, "k", 2).save();
+    });
+    assertThat(ks("SELECT k FROM PE ORDER BY @out, k")).containsExactly(1, 2, 0);
+    assertThat(ks("SELECT k FROM PE ORDER BY @in DESC, k")).containsExactly(1, 0, 2);
   }
 }

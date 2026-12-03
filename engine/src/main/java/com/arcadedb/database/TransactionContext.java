@@ -41,6 +41,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.EdgeEntryLocator;
 import com.arcadedb.graph.EdgeSegment;
 import com.arcadedb.graph.MutableEdgeSegment;
 import com.arcadedb.graph.MutableVertex;
@@ -271,6 +272,9 @@ public class TransactionContext implements Transaction {
   // #11234: the edge-list segments this transaction deleted, each with the segment the chain was relinked to around it (null
   // when the whole list went), see edgeSegmentDeleted()
   private       Map<RID, RID>                        deletedEdgeSegments;
+  // #13490: where the removal walks of long edge lists found the entries, so the next removal from the same list does not walk it
+  // again, see EdgeEntryLocator
+  private       EdgeEntryLocator                     edgeEntryLocator;
   // TX_PAGE_SLOT_MERGE (#5381): the general form of the edge-append merge. Two transactions writing DIFFERENT record
   // slots on the same bucket page (logically-unrelated records that merely share a page) conflict at page
   // granularity even though their changes commute. On such a commit-time conflict we re-apply THIS transaction's
@@ -425,6 +429,9 @@ public class TransactionContext implements Transaction {
   // apart from commitCount because the two answer different questions: both make a block unsafe to replay, but only a local commit
   // publishes the writes buffered HERE, which the async worker's shared batch must otherwise keep tracking (see getLocalCommitCount)
   private       long                                 writesCommittedByAnotherNode = 0;
+  // Schema changes of this context's blocks (issue #14550): a schema statement is not part of the transaction, so no rollback takes it
+  // back and a block that made one is unsafe to replay. Kept apart from commitCount for the reason above: no buffered write was published
+  private       long                                 schemaChanges         = 0;
   // The edges of unidirectional types this context's transactions created or deleted, for the queries that read their
   // incoming side (issue #8625). Created on the first such change; outlives the transaction, like the context.
   private       UnidirectionalEdgeChanges            unidirectionalEdgeChanges;
@@ -706,12 +713,14 @@ public class TransactionContext implements Transaction {
    * a later commit hand back a value a stale snapshot could match.
    * <p>
    * It also counts the writes of the block another node committed (issue #12635, see
-   * {@link #reportWriteCommittedByAnotherNode()}): those are durable too, so the block must not be replayed either.
+   * {@link #reportWriteCommittedByAnotherNode()}): those are durable too, so the block must not be replayed either. And the
+   * schema changes the block made (issue #14550, see {@link #reportSchemaChange()}): the rollback does not take them back.
    *
-   * @return the number of transactions committed under this context so far, plus the writes another node committed for it
+   * @return the number of transactions committed under this context so far, plus the writes another node committed for it and the
+   * schema changes made under it
    */
   public long getCommitCount() {
-    return commitCount + writesCommittedByAnotherNode;
+    return commitCount + writesCommittedByAnotherNode + schemaChanges;
   }
 
   /**
@@ -763,6 +772,21 @@ public class TransactionContext implements Transaction {
    */
   public void reportWriteCommittedByAnotherNode() {
     ++writesCommittedByAnotherNode;
+  }
+
+  /**
+   * Records on THIS context a schema change a statement of the block made (issue #14550): a type, a property, an index or a setting
+   * created, altered or dropped. The schema is not part of the transaction, so a rollback takes none of it back, and a retry loop that
+   * replays the block runs the statement a second time against the schema the first one left, which fails on it ("Type already
+   * exists") and hides the failure that ended the first attempt.
+   * <p>
+   * The same witness as {@link #reportWriteCommittedByAnotherNode()}, for the same reason, and reported the same way (see
+   * {@link DatabaseContext.DatabaseContextTL#reportSchemaChange()}). Called by the SQL schema statements, and only when the statement
+   * asked for the schema to be saved: {@code CREATE ... IF NOT EXISTS} on a type that is there changes nothing, and replaying it is as
+   * safe as before.
+   */
+  public void reportSchemaChange() {
+    ++schemaChanges;
   }
 
   /**
@@ -2859,6 +2883,16 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * Where the removal walks of this transaction found the entries of long edge lists (issue #13490), or {@code null} when none
+   * recorded any and {@code create} is false.
+   */
+  public EdgeEntryLocator getEdgeEntryLocator(final boolean create) {
+    if (edgeEntryLocator == null && create)
+      edgeEntryLocator = new EdgeEntryLocator();
+    return edgeEntryLocator;
+  }
+
+  /**
    * Records that this transaction deleted the edge-list segment {@code segment}, and which segment the chain now goes on
    * with in its place: the one the segment in front of it was relinked to, or {@code null} when the whole list was deleted
    * (issue #11234).
@@ -4598,6 +4632,7 @@ public class TransactionContext implements Transaction {
     resetEdgeAppendReads();
     edgeAppendPoisonedPages = null;
     deletedEdgeSegments = null;
+    edgeEntryLocator = null;
     slotRebaseByPage = null;
     slotRebasePoisonedPages = null;
     slotRebaseTrackedBytes = 0;
@@ -5908,6 +5943,7 @@ public class TransactionContext implements Transaction {
     resetEdgeAppendReads();
     edgeAppendPoisonedPages = null;
     deletedEdgeSegments = null;
+    edgeEntryLocator = null;
     slotRebaseByPage = null;
     slotRebasePoisonedPages = null;
     slotRebaseTrackedBytes = 0;

@@ -49,6 +49,7 @@ import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.CypherVariableUsage;
 import com.arcadedb.query.opencypher.executor.EdgeIndexSeedPlanner;
 import com.arcadedb.query.opencypher.executor.EdgeTypeScanPlanner;
+import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.VariableLengthDistinctEndpoints;
 import com.arcadedb.query.opencypher.executor.operators.CartesianProduct;
 import com.arcadedb.query.opencypher.executor.operators.EdgeIndexSeek;
@@ -62,6 +63,7 @@ import com.arcadedb.query.opencypher.executor.operators.GAVExpandInto;
 import com.arcadedb.query.opencypher.executor.operators.GAVFusedChainOperator;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.IndexNestedLoopJoin;
+import com.arcadedb.query.opencypher.executor.operators.NodeByIdSeek;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelDisjunctionScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
@@ -354,6 +356,8 @@ public class CypherOptimizer {
                 return pushAnchorOnlyConjuncts(conjuncts, componentAnchorVariable, logicalPlan, scan::pushDownFilter);
               if (componentAnchorOperator instanceof NodeIndexSeek seek)
                 return pushAnchorOnlyConjuncts(conjuncts, componentAnchorVariable, logicalPlan, seek::pushDownFilter);
+              if (componentAnchorOperator instanceof NodeByIdSeek seek)
+                return pushAnchorOnlyConjuncts(conjuncts, componentAnchorVariable, logicalPlan, seek::pushDownFilter);
               return conjuncts;
             }));
       }
@@ -470,6 +474,21 @@ public class CypherOptimizer {
           || !rangeScan.getPropertyName().equals(indexProperties.getFirst()))
         return null;
       rangeScan.setIndexOrder(ascending, NodeIndexRangeScan.NullKeys.NONE);
+      // The scan with no bound is the walk that answers n.p IS NOT NULL (issue #12285): it holds exactly the vertices the filter
+      // above it keeps. Left there, the filter reads every vertex the walk passes over to test a property its index entry says is
+      // set, so a SKIP or a LIMIT loads the rows it drops (issue #11954)
+      if (rangeScan.getPredicates().isEmpty() && logicalPlan.getNodes().get(variable).getProperties().isEmpty()
+          && onlyExcludesNullKeys(logicalPlan, variable, rangeScan.getPropertyName())) {
+        // the filter the scan took, or the one above it: nothing else filters this node
+        if (rootOperator == rangeScan) {
+          rangeScan.clearPushedFilter();
+          return rangeScan;
+        }
+        if (rootOperator instanceof FilterOperator filter && filter.getChild() == rangeScan) {
+          rangeScan.clearPushedFilter();
+          return rangeScan;
+        }
+      }
       return rootOperator;
     }
 
@@ -977,12 +996,20 @@ public class CypherOptimizer {
     EdgeSeedPlan best = null;
     for (final LogicalRelationship rel : component.relationships()) {
       final String relVar = rel.getVariable();
-      if (rel.isVariableLength() || !rel.hasTypes() || relVar == null || relVar.isEmpty() || relVar.startsWith("  "))
+      if (rel.isVariableLength() || relVar == null || relVar.isEmpty() || relVar.startsWith("  "))
         continue;
       if (rel.getDirection() != Direction.OUT && rel.getDirection() != Direction.IN)
         continue;
       final RelationshipPattern pattern = rel.getPattern();
       if (pattern != null && (pattern instanceof QuantifiedPathPattern || pattern.hasProperties() || pattern.hasWhereExpression()))
+        continue;
+
+      // A relationship the WHERE clause pins by id is fetched by RID with its endpoints (issue #12134). It is costed against the index
+      // of the relationship's type below rather than taken outright: a list of ids can name more edges than a unique key finds
+      final EdgeSeedPlan byId = edgeIdSeedFor(logicalPlan, rel);
+      if (byId != null && (best == null || byId.operator().getEstimatedCost() < best.operator().getEstimatedCost()))
+        best = byId;
+      if (!rel.hasTypes())
         continue;
 
       final Map<String, Object> predicates = new LinkedHashMap<>();
@@ -1029,6 +1056,35 @@ public class CypherOptimizer {
         best = new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows));
     }
     return best;
+  }
+
+  /**
+   * The seek by id of a relationship the {@code WHERE} clause pins with {@code elementId(r)} or {@code id(r)} (issue #12134), or
+   * null: not when one of its types (any type, for an untyped relationship) holds lightweight edges, which no RID fetches.
+   */
+  private EdgeSeedPlan edgeIdSeedFor(final LogicalPlan logicalPlan, final LogicalRelationship rel) {
+    InListValues ids = null;
+    for (final WhereClause where : logicalPlan.getWhereFilters()) {
+      ids = IdSeekValues.find(where.getConditionExpression(), rel.getVariable());
+      if (ids != null)
+        break;
+    }
+    if (ids == null || !IdSeekValues.relationshipsHaveRecords(database.getSchema(), rel.getTypes()))
+      return null;
+
+    // A list parameter is costed as a handful of ids; each is a record read with its two endpoints
+    final long rows = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().getFirst()) ? 10 : ids.getValues().size();
+    final double cost = rows * (CostModel.INDEX_LOOKUP_COST_PER_ROW + CostModel.EXPAND_COST_PER_ROW);
+    final LogicalNode source = logicalPlan.getPatternNode(rel.getSourceVariable());
+    final LogicalNode target = logicalPlan.getPatternNode(rel.getTargetVariable());
+    final EdgeIndexSeek operator = EdgeIndexSeek.byIds(ids, rel.getTypes(), rel.getDirection(), rel.getSourceVariable(),
+        rel.getVariable(), rel.getTargetVariable(),
+        source != null ? EdgeIndexSeedPlanner.EndpointFilter.ofLabels(source.getLabels(), source.isLabelDisjunction()) :
+            EdgeIndexSeedPlanner.EndpointFilter.NONE,
+        target != null ? EdgeIndexSeedPlanner.EndpointFilter.ofLabels(target.getLabels(), target.isLabelDisjunction()) :
+            EdgeIndexSeedPlanner.EndpointFilter.NONE,
+        database.getSchema(), cost, rows);
+    return new EdgeSeedPlan(rel, operator, new AnchorSelection(rel.getSourceVariable(), source, cost, rows));
   }
 
   /**
@@ -1742,6 +1798,8 @@ public class CypherOptimizer {
         if (anchorOperator instanceof NodeByLabelScan scan)
           filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, scan::pushDownFilter);
         else if (anchorOperator instanceof NodeIndexSeek seek)
+          filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, seek::pushDownFilter);
+        else if (anchorOperator instanceof NodeByIdSeek seek)
           filterExpression = pushAnchorOnlyConjuncts(filterExpression, anchorVariable, logicalPlan, seek::pushDownFilter);
         // a TEXT index search evaluates them once per candidate, the CONTAINS it was built from included (issue #13472)
         else if (anchorOperator instanceof NodeTextIndexSearch search)

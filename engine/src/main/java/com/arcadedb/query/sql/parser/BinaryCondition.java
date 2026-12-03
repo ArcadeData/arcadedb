@@ -452,8 +452,13 @@ public class BinaryCondition extends BooleanExpression {
   public boolean isIndexAware(final IndexSearchInfo info) {
     if (left.isBaseIdentifier()) {
       if (info.getField().equals(left.getDefaultAlias().getStringValue())) {
-        if (right.isEarlyCalculated(info.getContext())) {
+        if (right.isIndexKeyResolvable(info.getContext())) {
           if (operator instanceof EqualsCompareOperator) {
+            // A key read from the outer row ($parent) takes another value on each outer row, and the subquery plan chosen
+            // for the first one is reused for the next ones (LetQueryStep's template), so the answer must not read the
+            // value: a BY ITEM index cannot serve a later row that holds a list, so it is not used at all (issue #12286)
+            if (info.isIndexByItem() && !right.isEarlyCalculated(info.getContext()))
+              return false;
             final Object vl = this.right.execute((Result) null, info.getContext());
             // an array but a byte[] (BINARY) is the list it holds, as "=" compares it (issue #10736)
             final boolean sequenceArray = MultiValue.isSequenceArray(vl);
@@ -483,7 +488,7 @@ public class BinaryCondition extends BooleanExpression {
     }
     // CI index optimization: match field.toLowerCase() = 'value' against a CI index on field
     if (info.isCaseInsensitive() && isFieldWithLowerCaseMethod(left, info.getField())) {
-      if (right.isEarlyCalculated(info.getContext())) {
+      if (right.isIndexKeyResolvable(info.getContext())) {
         if (operator instanceof EqualsCompareOperator)
           // a null value is skipped by the index step at execution, like the case sensitive one above (#9274)
           return true;

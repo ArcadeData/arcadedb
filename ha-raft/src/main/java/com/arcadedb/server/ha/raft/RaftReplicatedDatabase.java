@@ -107,6 +107,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.ExecutionPlanCache;
 import com.arcadedb.query.sql.parser.StatementCache;
 import com.arcadedb.remote.RemoteExceptionRebuilder;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
@@ -5346,7 +5347,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       return;
 
     try {
-      final JSONObject root = new JSONObject(schemaJson);
+      final JSONObject root = LocalSchema.parseSchemaJSON(schemaJson);
       final JSONObject types = root.has("types") ? root.getJSONObject("types") : null;
       if (types == null)
         return;
@@ -5843,6 +5844,34 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   /**
+   * The user a command is forwarded to the leader as: the one bound to this thread for the database, or the root user for an
+   * in-process caller that runs with none (an embedded application thread, a scheduler, an engine-internal task), which locally
+   * passes every permission check too. The forward itself is authenticated server-to-server with the cluster token.
+   * <p>
+   * Only an engine-internal caller of an OPEN database runs with no user. A close removes the context of every thread, the user a
+   * request bound included ({@code DatabaseContext.removeAllContexts}, after the open flag is cleared), and every wire listener binds
+   * a user and tags its thread with its protocol ({@link ProtocolContext}). A command that finds no user on a closed database, or on
+   * a thread serving a client, is therefore not forwarded: nothing was executed, so it is refused as retryable, and the retry
+   * resolves the database and binds its user again.
+   */
+  String resolveForwardedUser() {
+    final String user = proxied.getCurrentUserName();
+    if (user != null && !user.isBlank())
+      return user;
+
+    if (!proxied.isOpen() || !ProtocolContext.INTERNAL.equals(ProtocolContext.get()))
+      throw new NeedRetryException(
+          "Database '" + getName() + "' has no user bound to this request: the command was not executed, retry it");
+
+    if (forwardAsRootWarned.compareAndSet(false, true))
+      LogManager.instance().log(this, Level.WARNING,
+          "No authenticated user in the security context while forwarding a write to the leader (db=%s): "
+              + "this is expected for embedded/in-process callers and the command is forwarded as 'root'. "
+              + "This notice is logged only once.", getName());
+    return RaftHAServer.FORWARDED_ROOT_USER;
+  }
+
+  /**
    * @param clientRequest {@code true} when the forward IS the client's request (every statement a follower hands to the
    *                      leader), {@code false} for a command this node issues on its own account while it goes on running the
    *                      client's statement (the creation of a type that statement needs, issue #10067). The second kind
@@ -5857,6 +5886,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       final Map<String, Object> mapArgs, final Object[] positionalArgs, final boolean clientRequest, final boolean mayWrite,
       final AtomicLong commitIndexOut) {
     final RaftHAServer raft = requireRaftServer();
+
+    // Resolved first, before the statement leaves this node or takes anything (an ordinal, the admission slot back)
+    final String proxiedUser = resolveForwardedUser();
 
     // The request waits on the leader from here on and does no work on this node: its query admission slot goes back now
     // (issue #9518), so it is not held for as long as the leader takes, nor taken from a leader sharing this JVM
@@ -6080,23 +6112,6 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
     final long deadlineMs = Math.max(resolvedTimeoutMs, LeaderDial.MIN_FORWARD_TIMEOUT_MS);
 
-    String proxiedUser = proxied.getCurrentUserName();
-    if (proxiedUser == null || proxiedUser.isBlank()) {
-      // No per-thread security context: this is an in-process, embedded call (e.g. an embedded
-      // scripting engine or an application background/worker thread) that bypassed the HTTP layer
-      // where the request user is normally bound to the thread-local DatabaseContext. Such callers
-      // are fully trusted: locally a null security context already grants full access (permission
-      // checks are skipped), so we represent the operation to the leader as the root user. The
-      // forwarding itself remains authenticated server-to-server via the shared cluster token, so
-      // this is not a remote privilege-escalation vector. Mirrors BootstrapElection, which also
-      // forwards server-internal operations as "root".
-      proxiedUser = RaftHAServer.FORWARDED_ROOT_USER;
-      if (forwardAsRootWarned.compareAndSet(false, true))
-        LogManager.instance().log(this, Level.WARNING,
-            "No authenticated user in the security context while forwarding a write to the leader (db=%s): "
-                + "this is expected for embedded/in-process callers and the command is forwarded as 'root'. "
-                + "This notice is logged only once.", getName());
-    }
     // The cluster token and the user it is forwarded as, together or not at all (issue #9999); and the one notice a plain
     // dial on an SSL cluster owes the operator, since this forward carries every client write that lands on a follower.
     final boolean sslEnabled = server.getConfiguration().getValueAsBoolean(GlobalConfiguration.NETWORK_USE_SSL);

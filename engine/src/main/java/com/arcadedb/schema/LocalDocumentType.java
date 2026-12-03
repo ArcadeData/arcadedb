@@ -3935,6 +3935,8 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public Object setCustomValue(final String key, final Object value) {
     checkForSchemaMutation();
+    if (SchemaValueNesting.isTooDeep(value))
+      throw SchemaValueNesting.refusal("the custom value '" + key + "' of type '" + name + "'");
     return recordFileChanges(() -> {
       final Map<String, Object> copy = new HashMap<>(custom);
       final Object previous = value == null ? copy.remove(key) : copy.put(key, value);

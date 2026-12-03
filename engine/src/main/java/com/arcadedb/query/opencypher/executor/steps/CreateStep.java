@@ -124,7 +124,8 @@ public class CreateStep extends AbstractExecutionStep {
           created.add(pattern.getRelationship(i).getVariable());
     }
 
-    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created))
+    // A label is not folded into a CREATE, whose own pattern can name it: MERGE only (issue #13481)
+    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created, false))
       return false;
 
     final Map<String, List<SetClause.SetItem>> byVariable = new HashMap<>();
