@@ -50,6 +50,7 @@ import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
+import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.CypherVertexReload;
@@ -122,6 +123,9 @@ public class MergeStep extends AbstractExecutionStep {
   // The SET clause that follows this MERGE and that this step applies itself (issue #8735), and what that takes
   private       SetClause           absorbedSet;
   private       SetClauseApplier    absorbedSetApplier;
+  // The statement's record of the nodes and relationships it created whose type has a READONLY property (issue #14551), resolved on
+  // the first creation
+  private       CreatedReadonlyRecords createdRecords;
   // The ON CREATE SET (and absorbed SET) items written with a created node, resolved once, on the first creation
   private       boolean             createItemsResolved;
   private       List<SetClause.SetItem> createItems;
@@ -1938,6 +1942,12 @@ public class MergeStep extends AbstractExecutionStep {
     return schema.existsType(type) && NewNodeSetFolding.fillsDefaults(schema.getType(type));
   }
 
+  private CreatedReadonlyRecords createdRecords() {
+    if (createdRecords == null)
+      createdRecords = CreatedReadonlyRecords.of(context);
+    return createdRecords;
+  }
+
   private Vertex createPatternVertex(final NodePattern nodePattern, final Result result,
       final List<SetClause.SetItem> foldedSet) {
     // No label written: land in the reserved sentinel directly, bypassing ensureCompositeType - see
@@ -1967,6 +1977,7 @@ public class MergeStep extends AbstractExecutionStep {
       assignedBySet = 0;
       vertex.save();
     }
+    createdRecords().register(vertex);
 
     final QueryStatistics stats = context.getStatistics();
     stats.incNodesCreated();
@@ -2069,6 +2080,8 @@ public class MergeStep extends AbstractExecutionStep {
       }
       edge = fromVertex.newEdge(type, toVertex, keyValues);
     }
+
+    createdRecords().register(edge);
 
     if (betweenExistingNodes) {
       // The match that did not find it read an edge list a concurrent MERGE may be appending the same relationship to (#11482)

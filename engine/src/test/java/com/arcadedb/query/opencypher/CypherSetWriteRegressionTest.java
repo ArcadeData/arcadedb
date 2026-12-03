@@ -1414,4 +1414,167 @@ class CypherSetWriteRegressionTest {
       assertThat(afterCommit.next().<Object>getProperty("ok")).isNull();
     }
   }
+
+  /**
+   * Issue #14551: a {@code SET} of a {@code READONLY} property on the node or relationship that the same statement creates was accepted
+   * or refused depending on how the clause was executed: a SET whose value reads nothing the clause creates is written with the
+   * creation and accepted, any other (the value reads the new node, a second SET clause, a relationship, a type that fills defaults)
+   * updates a record the statement has already saved and was refused as an alteration. SQL {@code INSERT ... SET} and the map form
+   * of the pattern accept the same write. The record the statement created is still being created by it, whatever the clause is
+   * made of; the same write from another statement is an alteration and stays refused.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ReadonlyPropertyOfACreatedRecord extends TestHelper {
+    @Override
+    protected void beginTest() {
+      database.command("sql", "CREATE VERTEX TYPE V");
+      database.command("sql", "CREATE PROPERTY V.r STRING (READONLY)");
+      database.command("sql", "CREATE EDGE TYPE E");
+      database.command("sql", "CREATE PROPERTY E.r STRING (READONLY)");
+      database.command("sql", "CREATE VERTEX TYPE P");
+    }
+
+    // Regression: #14551
+    @Test
+    void theResultDoesNotDependOnHowTheSetIsExecuted() {
+      assertThat(readonlyOf("CREATE (v:V {k:'a'}) SET v.r = 'x' RETURN v.r AS r")).isEqualTo("x");
+      assertThat(readonlyOf("CREATE (v:V {k:'b'}) SET v.r = v.k RETURN v.r AS r")).isEqualTo("b");
+      assertThat(readonlyOf("MERGE (v:V {k:'c'}) ON CREATE SET v.r = 'x' RETURN v.r AS r")).isEqualTo("x");
+      assertThat(readonlyOf("MERGE (v:V {k:'d'}) ON CREATE SET v.r = v.k RETURN v.r AS r")).isEqualTo("d");
+      assertThat(readonlyOf("CREATE (v:V {k:'e'}) SET v.k = 'e2' SET v.r = 'x' RETURN v.r AS r")).isEqualTo("x");
+      assertThat(readonlyOf("CREATE (v:V {k:'f'}) SET v += {r: v.k} RETURN v.r AS r")).isEqualTo("f");
+      assertThat(readonlyOf("CREATE (v:V {k:'g'}) WITH v SET v.r = 'x' RETURN v.r AS r")).isEqualTo("x");
+      assertThat(readonlyOf("UNWIND [1, 2] AS i CREATE (v:V {k:'h' + i}) SET v.r = v.k + '!' RETURN v.r AS r ORDER BY r")).isEqualTo("h1!");
+      assertThat(stored("h2")).isEqualTo("h2!");
+      assertThat(stored("e2")).isEqualTo("x");
+      assertThat(stored("b")).isEqualTo("b");
+    }
+
+    // Regression: #14551
+    @Test
+    void aTypeThatFillsDefaultsAcceptsTheSameWrites() {
+      database.command("sql", "CREATE PROPERTY V.d STRING (DEFAULT 'dflt')");
+
+      assertThat(readonlyOf("CREATE (v:V {k:'a'}) SET v.r = 'x' RETURN v.r AS r")).isEqualTo("x");
+      assertThat(readonlyOf("CREATE (v:V {k:'b'}) SET v.r = v.k RETURN v.r AS r")).isEqualTo("b");
+      assertThat(readonlyOf("MERGE (v:V {k:'c'}) ON CREATE SET v.r = 'x' RETURN v.r AS r")).isEqualTo("x");
+      assertThat(readonlyOf("MERGE (v:V {k:'d'}) ON CREATE SET v.r = v.k RETURN v.r AS r")).isEqualTo("d");
+      assertThat(stored("a")).isEqualTo("x");
+      try (final ResultSet rs = database.query("opencypher", "MATCH (v:V {k:'a'}) RETURN v.d AS d")) {
+        assertThat(rs.next().<String>getProperty("d")).isEqualTo("dflt");
+      }
+    }
+
+    // Regression: #14551
+    @Test
+    void aRelationshipCreatedByTheStatementAcceptsTheSet() {
+      assertThat(readonlyOf("CREATE (a:P {k:1})-[e:E]->(b:P {k:2}) SET e.r = 'x' RETURN e.r AS r")).isEqualTo("x");
+      assertThat(readonlyOf("CREATE (a:P {k:3})-[e:E]->(b:P {k:4}) SET e.r = a.k + '-' + b.k RETURN e.r AS r")).isEqualTo("3-4");
+      assertThat(readonlyOf("CREATE (a:P {k:5})-[e:E {r:'y'}]->(b:P {k:6}) RETURN e.r AS r")).isEqualTo("y");
+      assertThat(readonlyOf("MATCH (a:P {k:1}), (b:P {k:2}) MERGE (a)-[e:E {k:'m'}]->(b) ON CREATE SET e.r = e.k RETURN e.r AS r"))
+          .isEqualTo("m");
+    }
+
+    // Regression: #14551
+    @Test
+    void sqlAndTheMapFormAcceptTheSameWrite() {
+      database.transaction(() -> database.command("sql", "INSERT INTO V SET k = 'sql', r = 'x'"));
+      assertThat(readonlyOf("CREATE (v:V {k:'map', r:'x'}) RETURN v.r AS r")).isEqualTo("x");
+    }
+
+    // Regression: #14551
+    @Test
+    void anotherStatementStillCannotAlterTheProperty() {
+      readonlyOf("CREATE (v:V {k:'a'}) SET v.r = v.k RETURN v.r AS r");
+      readonlyOf("CREATE (a:P {k:1})-[e:E]->(b:P {k:2}) SET e.r = a.k + '' RETURN e.r AS r");
+
+      for (final String statement : List.of("MATCH (v:V {k:'a'}) SET v.r = 'y'", "MATCH (v:V {k:'a'}) SET v.r = v.k + 'y'",
+          "MERGE (v:V {k:'a'}) ON MATCH SET v.r = 'y'", "MATCH (v:V {k:'a'}) SET v += {r: 'y'}", "MATCH ()-[e:E]->() SET e.r = 'y'",
+          "MATCH ()-[e:E]->() SET e.r = e.r + 'y'")) {
+        final Throwable thrown = catchThrowable(() -> database.transaction(() -> database.command("opencypher", statement).close()));
+
+        assertThat(rootValidation(thrown)).as("%s: %s", statement, thrown).isNotNull();
+        assertThat(rootValidation(thrown).getMessage()).as(statement).contains("immutable");
+      }
+      assertThat(stored("a")).isEqualTo("a");
+      try (final ResultSet rs = database.query("opencypher", "MATCH ()-[e:E]->() RETURN e.r AS r")) {
+        assertThat(rs.next().<String>getProperty("r")).isEqualTo("1");
+      }
+    }
+
+    // Regression: #14551
+    @Test
+    void aNodeTheStatementMovesToAnotherLabelIsStillBeingCreated() {
+      assertThat(readonlyOf("CREATE (v:V {k:'m'}) SET v:W, v.r = v.k RETURN v.r AS r")).isEqualTo("m");
+      assertThat(stored("m")).isEqualTo("m");
+    }
+
+    // Regression: #14551
+    @Test
+    void aNodeTheStatementCreatedIsCompletedByTheBodyOfACallToo() {
+      assertThat(readonlyOf("CREATE (v:V {k:'c'}) WITH v CALL { WITH v SET v.r = v.k + '!' RETURN 1 AS done } RETURN v.r AS r"))
+          .isEqualTo("c!");
+      assertThat(readonlyOf("CALL { CREATE (v:V {k:'d'}) RETURN v } SET v.r = v.k + '?' RETURN v.r AS r")).isEqualTo("d?");
+    }
+
+    // Regression: #14551
+    @Test
+    void aLaterStatementOfTheSameTransactionStillCannotAlterTheProperty() {
+      final Throwable thrown = catchThrowable(() -> database.transaction(() -> {
+        database.command("opencypher", "CREATE (v:V {k:'t'}) SET v.r = v.k").close();
+        database.command("opencypher", "MATCH (v:V {k:'t'}) SET v.r = 'y'").close();
+      }));
+
+      assertThat(rootValidation(thrown)).as("%s", thrown).isNotNull();
+      assertThat(count("MATCH (v:V {k:'t'}) RETURN count(v) AS c")).isZero();
+    }
+
+    // Regression: #14551
+    @Test
+    void aReadonlyPropertyOfARecordTheStatementDidNotCreateIsStillRefusedInTheSameStatement() {
+      database.transaction(() -> database.command("opencypher", "CREATE (v:V {k:'old', r:'x'})").close());
+
+      final Throwable thrown = catchThrowable(() -> database.transaction(
+          () -> database.command("opencypher", "MATCH (o:V {k:'old'}) CREATE (v:V {k:'new'}) SET v.r = 'y', o.r = v.k").close()));
+
+      assertThat(rootValidation(thrown)).as("%s", thrown).isNotNull();
+      assertThat(stored("old")).isEqualTo("x");
+      assertThat(count("MATCH (v:V {k:'new'}) RETURN count(v) AS c")).isZero();
+    }
+
+    private String readonlyOf(final String statement) {
+      final String[] value = new String[1];
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          value[0] = rs.next().getProperty("r");
+          while (rs.hasNext())
+            rs.next();
+        }
+      });
+      return value[0];
+    }
+
+    private String stored(final String key) {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (v:V {k:'" + key + "'}) RETURN v.r AS r")) {
+        return rs.next().getProperty("r");
+      }
+    }
+
+    private long count(final String statement) {
+      try (final ResultSet rs = database.query("opencypher", statement)) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+
+    private static ValidationException rootValidation(Throwable t) {
+      while (t != null) {
+        if (t instanceof ValidationException v)
+          return v;
+        t = t.getCause();
+      }
+      return null;
+    }
+  }
 }

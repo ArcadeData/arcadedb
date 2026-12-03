@@ -36,6 +36,7 @@ import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
@@ -100,6 +101,9 @@ public final class SetClauseApplier {
   // Lines up the records the row's lists and maps hold with what the statement wrote (issue #11754): the statement's own,
   // shared by every clause, resolved at the start of each apply()
   private       HeldCollectionRefresher heldCollections;
+  // The nodes and relationships the statement created whose type has a READONLY property, resolved at the start of each apply(): null
+  // when it created none (issue #14551)
+  private       CreatedReadonlyRecords  createdRecords;
   // The records the current clause has written and not saved yet, in the order it first wrote them (issue #12824): each is
   // saved once, after every item of the clause has been applied, so an UPDATE trigger fires once and sees the final state.
   // Reused across rows, and not thread-safe for the same reason as reloadedRids
@@ -166,6 +170,7 @@ public final class SetClauseApplier {
     // it: an UNWIND hands the same list to every row, and the copy an earlier row lined up is not that list (issue #11754)
     heldCollections = HeldCollectionRefresher.of(context);
     heldCollections.refresh(result);
+    createdRecords = CreatedReadonlyRecords.existing(context);
 
     final List<SetClause.SetItem> items = setClause.getItems();
     if (reloadedRids != null)
@@ -906,7 +911,7 @@ public final class SetClauseApplier {
       if (pending instanceof Vertex pendingVertex && rid.equals(pending.getIdentity()))
         toMove = pendingVertex;
       else if (isRewrittenByLabelMove(pending, vertex, rid))
-        pending.save();
+        save(pending);
       else
         pendingSaves.set(kept++, pending);
     }
@@ -944,8 +949,19 @@ public final class SetClauseApplier {
   /** Saves every record the clause has written since the last call, once each, in the order the clause first wrote them. */
   private void savePending() {
     for (int i = 0; i < pendingSaves.size(); i++)
-      pendingSaves.get(i).save();
+      save(pendingSaves.get(i));
     pendingSaves.clear();
+  }
+
+  /**
+   * Saves a record the clause wrote. A node or relationship the statement created is still being created by it, so a READONLY
+   * property it is given a value for here is part of the creation, as it is when the SET is written with the record (issue #14551);
+   * any other record is an alteration of what is stored and is refused as it always was.
+   */
+  private void save(final MutableDocument doc) {
+    try (final DocumentValidator.ReadonlyDeferral ignored = createdRecords != null ? createdRecords.completing(doc) : null) {
+      doc.save();
+    }
   }
 
   @SuppressWarnings("unchecked")
@@ -1110,7 +1126,11 @@ public final class SetClauseApplier {
     // Rewrite the vertex under the composite type: the record moves, and the replacement is recorded so this row and
     // every later one follow it. The move copies what the clause wrote to the vertex so far (issue #12824).
     // The new type may require a property that an item after this one supplies: asked once the clause has applied every item (#14509)
-    movedVertices.add(labelReplacements.replace(prepareForLabelMove(vertex), newTypeName, true));
+    final MutableVertex moved = labelReplacements.replace(prepareForLabelMove(vertex), newTypeName, true);
+    movedVertices.add(moved);
+    // A node the statement created keeps being one the statement is still creating when a label moves it to another record (#14551)
+    if (createdRecords != null)
+      createdRecords.moved(originalRid, moved);
     if (newLabelsCount > 0)
       context.getStatistics().addLabelsAdded(newLabelsCount);
 
