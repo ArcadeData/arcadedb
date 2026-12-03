@@ -1,0 +1,1109 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher;
+
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.executor.steps.DeleteStep;
+import com.arcadedb.query.opencypher.executor.steps.ForeachStep;
+import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
+import com.arcadedb.query.sql.executor.ExecutionPlan;
+import com.arcadedb.query.sql.executor.ExecutionStep;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Regression tests for when an openCypher DELETE reads its input rows to completion before it deletes (eager
+ * materialization) and when it stays on the streaming path: a DELETE fed by a subquery that reads the graph, a
+ * relationship deleted while a later expansion of the same edge list is still to run, and the scope of the eager gate
+ * in a multi-segment statement.
+ *
+ * Each nested class holds the regression tests of one GitHub issue, named in its Javadoc.
+ */
+class CypherDeleteEagerMaterializationRegressionTest {
+  /**
+   * Regression test for issue #13653: a DELETE fed by a {@code CALL { }} subquery whose body reads the graph ran on the streaming
+   * path. The delete pulls a batch of rows, which ran the body for the first input rows only, and deleted what they returned
+   * before the body ran for the next input row: that run then read a graph the earlier rows had already emptied, and the statement
+   * answered (and ran every following clause for) fewer rows than Neo4j, silently. On the report's graph (34 {@code :l10} nodes)
+   * {@code UNWIND [1,2,3,4] AS x CALL (x) { MATCH (n:l10) RETURN n } DETACH DELETE n RETURN x} answered 102 rows instead of 136.
+   * Neo4j reads the rows the body returns to completion before the first delete (its Eager operator).
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class DeleteAfterReadingSubquery extends TestHelper {
+    private static final int L10_NODES = 34;
+
+    @BeforeEach
+    void createGraph() {
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(1, 33) AS i CREATE (:l10 {i: i})");
+        database.command("opencypher",
+            "CREATE (:l10 {k2: true, k3: true, klist: ['r']})-[:rt4 {k0: -1981328940, k6: 1764292665}]->(:Target)");
+      });
+    }
+
+    // Regression: #13653
+    @Test
+    void reportedLeftQueryAnswersEveryRow() {
+      final List<String> rows = run("""
+          UNWIND [1,2] AS alias0
+          UNWIND [3,4] AS alias1
+          CALL (alias1, alias0) {
+            MATCH (n0:l10), (n1)-[:rt4]->()
+            RETURN n1 AS n2, n0 AS n3
+          }
+          DETACH DELETE n2, n3
+          RETURN alias1, alias0
+          ORDER BY alias1 DESC, alias0 DESC""", "alias1", "alias0");
+
+      assertThat(rows).hasSize(4 * L10_NODES);
+      assertThat(rows).isEqualTo(expectedReportRows());
+      assertOnlyTargetLeft();
+    }
+
+    // Regression: #13653
+    @Test
+    void reportedRightQueryAnswersTheSameRows() {
+      final List<String> rows = run("""
+          UNWIND [1,2] AS alias0
+          UNWIND [3,4] AS alias1
+          CALL (alias1, alias0) {
+            MATCH (n0:l10), (n1)-[:rt4]->()
+            RETURN n1 AS n2, n0 AS n3
+          }
+          CALL (alias1, alias0, n2, n3) {
+            CALL (alias1, alias0, n2, n3) {
+              OPTIONAL MATCH (leftNode)-[rel]-(rightNode)
+              WHERE leftNode = alias1 AND rightNode = alias0
+              RETURN count(rel) AS edgeCount
+            }
+            WITH edgeCount
+            WHERE edgeCount >= 0
+            RETURN 1 AS marker
+          }
+          WITH alias1, alias0, n2, n3
+          DETACH DELETE n2, n3
+          RETURN alias1, alias0
+          ORDER BY alias1 DESC, alias0 DESC""", "alias1", "alias0");
+
+      assertThat(rows).isEqualTo(expectedReportRows());
+      assertOnlyTargetLeft();
+    }
+
+    // Regression: #13653
+    @Test
+    void minimalUnwindCallDetachDelete() {
+      final List<String> rows = run("UNWIND [1,2,3,4] AS x CALL (x) { MATCH (n:l10) RETURN n } DETACH DELETE n RETURN x", "x");
+
+      assertThat(rows).hasSize(4 * L10_NODES);
+      assertOnlyTargetLeft();
+    }
+
+    // Regression: #13653
+    @Test
+    void importlessSubqueryRunsPerRowToo() {
+      final List<String> rows = run("UNWIND [1,2,3,4] AS x CALL { MATCH (n:l10) RETURN n } DETACH DELETE n RETURN x", "x");
+
+      assertThat(rows).hasSize(4 * L10_NODES);
+      assertOnlyTargetLeft();
+    }
+
+    // Regression: #13653
+    @Test
+    void forwardingWithBetweenSubqueryAndDelete() {
+      final List<String> rows = run("UNWIND range(1, 12) AS x CALL (x) { MATCH (n:l10) RETURN n } WITH x, n DETACH DELETE n RETURN x",
+          "x");
+
+      assertThat(rows).hasSize(12 * L10_NODES);
+      assertOnlyTargetLeft();
+    }
+
+    // Regression: #13653
+    @Test
+    void nestedSubqueryReadsTheGraph() {
+      final List<String> rows = run(
+          "UNWIND [1,2,3,4] AS x CALL (x) { CALL (x) { MATCH (n:l10) RETURN n } RETURN n } DETACH DELETE n RETURN x", "x");
+
+      assertThat(rows).hasSize(4 * L10_NODES);
+      assertOnlyTargetLeft();
+    }
+
+    // Regression: #13653
+    @Test
+    void unionBranchReadsTheGraph() {
+      final List<String> rows = run(
+          "UNWIND [1,2,3,4] AS x CALL (x) { RETURN null AS n UNION MATCH (n:l10) RETURN n } DETACH DELETE n RETURN x", "x");
+
+      assertThat(rows).hasSize(4 * (L10_NODES + 1));
+      assertOnlyTargetLeft();
+    }
+
+    // Regression: #13653
+    @Test
+    void foreachDeleteAfterReadingSubquery() {
+      final List<String> rows = run(
+          "UNWIND [1,2,3,4] AS x CALL (x) { MATCH (n:l10) RETURN n } FOREACH (m IN [n] | DETACH DELETE m) RETURN x", "x");
+
+      assertThat(rows).hasSize(4 * L10_NODES);
+      assertOnlyTargetLeft();
+    }
+
+    // Regression: #13653
+    @Test
+    void deletingSubqueryAfterReadingSubquery() {
+      final List<String> rows = run(
+          "UNWIND [1,2,3,4] AS x CALL (x) { MATCH (n:l10) RETURN n } CALL (n) { DETACH DELETE n } RETURN x", "x");
+
+      assertThat(rows).hasSize(4 * L10_NODES);
+      assertOnlyTargetLeft();
+    }
+
+    // Regression: #13653
+    @Test
+    void plainDeleteOfIsolatedNodes() {
+      final List<String> rows = run(
+          "UNWIND range(1, 10) AS x CALL (x) { MATCH (n:l10) WHERE n.i IS NOT NULL RETURN n } DELETE n RETURN x", "x");
+
+      assertThat(rows).hasSize(10 * (L10_NODES - 1));
+      assertThat(countNodes("l10")).isEqualTo(1L);
+    }
+
+    // Regression: #13653
+    @Test
+    void bulkDeleteWithoutSubqueryStillDeletesEverything() {
+      final List<String> rows = run("MATCH (n:l10) DETACH DELETE n RETURN n", "n");
+
+      assertThat(rows).hasSize(L10_NODES);
+      assertOnlyTargetLeft();
+    }
+
+    // Regression: #13653
+    @Test
+    void streamingIsKeptWhereNoSubqueryReadsAgain() {
+      // the body runs once, on the one row the statement starts from
+      assertThat(eagerMaterializeOf("CALL { MATCH (n:l10) RETURN n } DETACH DELETE n")).isFalse();
+      // the body runs per row, but reads nothing of the graph
+      assertThat(eagerMaterializeOf("UNWIND [1,2] AS x CALL (x) { RETURN x AS y } MATCH (n:l10 {i: y}) DELETE n")).isFalse();
+      // an aggregating WITH reads every run of the body before the delete
+      assertThat(eagerMaterializeOf(
+          "UNWIND [1,2] AS x CALL (x) { MATCH (n:l10) RETURN n } WITH count(n) AS c MATCH (m:l10) DETACH DELETE m")).isFalse();
+      // a bulk delete with no subquery
+      assertThat(eagerMaterializeOf("MATCH (n:l10) DETACH DELETE n")).isFalse();
+
+      assertThat(eagerMaterializeOf("UNWIND [1,2] AS x CALL (x) { MATCH (n:l10) RETURN n } DETACH DELETE n")).isTrue();
+      assertThat(eagerMaterializeOf("MATCH (t:Target) CALL (t) { MATCH (n:l10) RETURN n } DETACH DELETE n")).isTrue();
+      assertThat(eagerMaterializeOf("UNWIND [1,2] AS x CALL (x) { MATCH (n:l10) RETURN n } WITH x, n DETACH DELETE n")).isTrue();
+      assertThat(eagerMaterializeOf(
+          "UNWIND [1,2] AS x CALL (x) { RETURN COUNT { MATCH (m:l10) } AS c } MATCH (n:l10) DETACH DELETE n")).isTrue();
+    }
+
+    private List<String> expectedReportRows() {
+      final List<String> expected = new ArrayList<>();
+      for (final int alias1 : new int[] { 4, 3 })
+        for (final int alias0 : new int[] { 2, 1 })
+          for (int i = 0; i < L10_NODES; i++)
+            expected.add(alias1 + "," + alias0);
+      return expected;
+    }
+
+    /** The {@code eagerMaterialize} flag of the DELETE the statement is planned with, which no result shows by itself. */
+    private boolean eagerMaterializeOf(final String cypher) {
+      boolean eager = false;
+      database.begin();
+      try (final ResultSet rs = database.command("opencypher", "PROFILE " + cypher)) {
+        while (rs.hasNext())
+          rs.next();
+        final ExecutionPlan plan = rs.getExecutionPlan().orElseThrow();
+        boolean found = false;
+        for (final ExecutionStep step : plan.getSteps())
+          if (step instanceof DeleteStep deleteStep) {
+            eager = eagerMaterializeFlag(deleteStep);
+            found = true;
+          }
+        assertThat(found).as("a DELETE step in the plan of %s", cypher).isTrue();
+      } finally {
+        database.rollback();
+      }
+      return eager;
+    }
+
+    private static boolean eagerMaterializeFlag(final DeleteStep step) {
+      try {
+        final Field field = DeleteStep.class.getDeclaredField("eagerMaterialize");
+        field.setAccessible(true);
+        return field.getBoolean(step);
+      } catch (final ReflectiveOperationException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+
+    private List<String> run(final String query, final String... columns) {
+      final List<String> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          while (rs.hasNext()) {
+            final Result row = rs.next();
+            final StringBuilder line = new StringBuilder();
+            for (final String column : columns) {
+              if (!line.isEmpty())
+                line.append(',');
+              line.append((Object) row.getProperty(column));
+            }
+            rows.add(line.toString());
+          }
+        }
+      });
+      return rows;
+    }
+
+    private void assertOnlyTargetLeft() {
+      assertThat(countNodes("l10")).isZero();
+      assertThat(countNodes("Target")).isEqualTo(1L);
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM rt4")) {
+        assertThat(rs.next().<Number>getProperty("c").longValue()).isZero();
+      }
+    }
+
+    private long countNodes(final String label) {
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM " + label)) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+  }
+
+  /**
+   * Regression test for issue #12521: a {@code DELETE r} (or {@code DETACH DELETE r}) of a relationship ran on the streaming
+   * path, so the first pull batch deleted the relationship while a later MATCH expansion of the same edge list was still to
+   * start for the next rows. The expansions of those rows no longer found it, and the statement answered (and ran every
+   * following write clause for) fewer rows than Neo4j, silently: {@code MATCH (a:V {k:0}) UNWIND range(1, 500) AS i MATCH
+   * (a)-[r:F]->(b) DELETE r RETURN i} answered 100 rows. Neo4j reads the rows of the MATCH to completion first.
+   * <p>
+   * What reaches an edge list again is whatever starts another expansion after the delete of an earlier row: a row source
+   * ahead of the pattern (UNWIND, a CALL subquery, an earlier segment forwarded by a WITH) and a second relationship pattern
+   * of the same segment. A bulk delete of a segment that is one relationship pattern fed by one scan reaches every
+   * relationship once, so it stays on the streaming path, which holds no row in memory.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class DeleteRelationshipReExpansion extends TestHelper {
+    private static final int FAN_OUT = 500;
+    private static final int RING    = 300;
+
+    private void createTypes() {
+      database.getSchema().createVertexType("V");
+      database.getSchema().createEdgeType("F");
+    }
+
+    /** The graph of the report: one relationship, k = 0 to k = 1. */
+    private void createSingleRelationship() {
+      createTypes();
+      database.transaction(() -> database.command("opencypher", "CREATE (:V {k: 0})-[:F]->(:V {k: 1})"));
+    }
+
+    /** One vertex k = 0 with a relationship to each of the {@code fanOut} vertices k = 1..fanOut. */
+    private void createFan(final int fanOut) {
+      createTypes();
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(0, " + fanOut + ") AS i CREATE (:V {k: i})");
+        database.command("opencypher", "MATCH (a:V {k: 0}), (b:V) WHERE b.k > 0 CREATE (a)-[:F]->(b)");
+      });
+    }
+
+    /** {@link #RING} vertices k = 0..RING-1, each with one relationship to the vertex k + 1 (the last one to k = 0). */
+    private void createRing() {
+      createTypes();
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(0, " + (RING - 1) + ") AS i CREATE (:V {k: i})");
+        database.command("opencypher", "MATCH (a:V), (b:V) WHERE b.k = (a.k + 1) % " + RING + " CREATE (a)-[:F]->(b)");
+      });
+    }
+
+    private long countEdges() {
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM F")) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+
+    private long rowsOf(final String cypher) {
+      final long[] rows = { 0 };
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", cypher)) {
+          while (rs.hasNext()) {
+            rs.next();
+            rows[0]++;
+          }
+        }
+      });
+      return rows[0];
+    }
+
+    /** The single count {@code c} the statement answers. */
+    private long countedBy(final String cypher) {
+      final long[] count = { 0 };
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", cypher)) {
+          count[0] = rs.next().<Number>getProperty("c").longValue();
+        }
+      });
+      return count[0];
+    }
+
+    /** The {@code eagerMaterialize} flag of the DELETE the statement is planned with, which no result shows by itself. */
+    private boolean eagerMaterializeOf(final String cypher) {
+      final boolean[] eager = { false };
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", "PROFILE " + cypher)) {
+          while (rs.hasNext())
+            rs.next();
+          final ExecutionPlan plan = rs.getExecutionPlan().orElseThrow();
+          for (final ExecutionStep step : plan.getSteps())
+            if (step instanceof DeleteStep deleteStep) {
+              eager[0] = eagerMaterializeFlag(deleteStep);
+              return;
+            }
+          throw new IllegalStateException("No DeleteStep found in the execution plan of " + cypher);
+        }
+      });
+      return eager[0];
+    }
+
+    private static boolean eagerMaterializeFlag(final DeleteStep step) {
+      try {
+        final Field field = DeleteStep.class.getDeclaredField("eagerMaterialize");
+        field.setAccessible(true);
+        return field.getBoolean(step);
+      } catch (final ReflectiveOperationException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+
+    // THE REPORT
+
+    // Regression: #12521
+    @Test
+    void unwindBeforeTheExpansionKeepsEveryRow() {
+      createSingleRelationship();
+      assertThat(rowsOf("MATCH (a:V {k: 0}) UNWIND range(1, 500) AS i MATCH (a)-[r:F]->(b) DELETE r RETURN i")).isEqualTo(500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    @Test
+    void detachDeleteAfterUnwindKeepsEveryRow() {
+      createSingleRelationship();
+      assertThat(rowsOf("MATCH (a:V {k: 0}) UNWIND range(1, 500) AS i MATCH (a)-[r:F]->(b) DETACH DELETE r RETURN i")).isEqualTo(500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    @Test
+    void unlabelledEndsKeepEveryRow() {
+      createSingleRelationship();
+      assertThat(rowsOf("MATCH (a {k: 0}) UNWIND range(1, 500) AS i MATCH (a)-[r]->(b) DELETE r RETURN i")).isEqualTo(500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    /** The walk of an earlier relationship pattern forwarded by a WITH starts the expansion of the next one for every row. */
+    @Test
+    void expansionAfterAWithForwardingAWalkKeepsEveryRow() {
+      createFan(50);
+      assertThat(rowsOf("MATCH (a:V {k: 0})-[:F]->(b) WITH a MATCH (a)-[s:F]->(c) DELETE s RETURN 1 AS one")).isEqualTo(2500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    /** Rows that an UNWIND produced before a WITH reach the expansion after it. */
+    @Test
+    void expansionAfterAWithForwardingAnUnwindKeepsEveryRow() {
+      createSingleRelationship();
+      assertThat(rowsOf("UNWIND range(1, 500) AS i WITH i MATCH (a:V {k: 0})-[r:F]->(b) DELETE r RETURN i")).isEqualTo(500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    /** One line of the file per row, 500 of them: each row starts the expansion again. */
+    @Test
+    void expansionAfterALoadCsvKeepsEveryRow() throws IOException {
+      createSingleRelationship();
+      final Path dir = Files.createDirectories(Path.of("./target/test-data/cypher-delete-reexpansion-12521"));
+      final Path file = dir.resolve("rows.csv");
+      final StringBuilder csv = new StringBuilder("id\n");
+      for (int i = 1; i <= 500; i++)
+        csv.append(i).append('\n');
+      Files.writeString(file, csv.toString());
+      assertThat(rowsOf("LOAD CSV WITH HEADERS FROM '" + file.toAbsolutePath().toUri()
+          + "' AS row MATCH (a:V {k: 0})-[r:F]->(b) DELETE r RETURN row.id AS id")).isEqualTo(500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    @Test
+    void expansionAfterAProcedureCallIsPlannedEager() {
+      createFan(5);
+      assertThat(eagerMaterializeOf("CALL meta.stats() YIELD value MATCH (a:V {k: 0})-[r:F]->(b) DELETE r")).isTrue();
+    }
+
+    // Regression: #12521
+    @Test
+    void expansionAfterACallSubqueryKeepsEveryRow() {
+      createSingleRelationship();
+      assertThat(rowsOf(
+          "MATCH (a:V {k: 0}) CALL (a) { UNWIND range(1, 500) AS i RETURN i } MATCH (a)-[r:F]->(b) DELETE r RETURN i")).isEqualTo(500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    /** The body of a FOREACH deletes per row, behind the expansions of the rows before it: a row after the first finds none. */
+    @Test
+    void foreachBodyDeletingTheRelationshipAfterAnUnwindKeepsEveryRow() {
+      createSingleRelationship();
+      assertThat(rowsOf(
+          "MATCH (a:V {k: 0}) UNWIND range(1, 500) AS i MATCH (a)-[r:F]->(b) FOREACH (x IN [r] | DELETE x) RETURN i")).isEqualTo(500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    /** The body of a CALL subquery runs per row of the walk behind it, and the rows must all be there when it does. */
+    @Test
+    void subqueryBodyDeletingTheRelationshipAfterAnUnwindKeepsEveryRow() {
+      createSingleRelationship();
+      assertThat(rowsOf(
+          "MATCH (a:V {k: 0}) UNWIND range(1, 500) AS i MATCH (a)-[r:F]->(b) CALL (r) { DELETE r } RETURN i")).isEqualTo(500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    @Test
+    void foreachBodyOverASinglePatternStaysStreaming() {
+      createFan(5);
+      // the FOREACH is no DeleteStep: reading its rows first is what the heap limit would refuse. The rows a FOREACH followed by
+      // a RETURN holds until every row has written (issue #13141) are turned off here, so only the read ahead of the MATCH is
+      // what the limit can refuse
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 3L);
+      database.getConfiguration().setValue(GlobalConfiguration.OPENCYPHER_FOREACH_EAGER_READ, false);
+      assertThat(countedBy("MATCH (a:V {k: 0})-[r:F]->(b) FOREACH (x IN [r] | DELETE x) RETURN count(*) AS c")).isEqualTo(5);
+      assertThat(countEdges()).isZero();
+    }
+
+    // A SECOND RELATIONSHIP PATTERN OF THE SEGMENT
+
+    // Regression: #12521
+    /** Two MATCH clauses, planned by the optimizer: the second reads the edge list of {@code a} for every row of the first. */
+    @Test
+    void secondMatchClauseReadingTheSameEdgeListKeepsEveryRow() {
+      createFan(50);
+      assertThat(rowsOf("MATCH (a:V {k: 0})-[r:F]->(b) MATCH (a)-[s:F]->(c) DELETE r RETURN 1 AS one")).isEqualTo(2500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    @Test
+    void secondMatchClauseOfUnlabelledNodesKeepsEveryRow() {
+      createFan(50);
+      assertThat(rowsOf("MATCH (a {k: 0})-[r]->(b) MATCH (a)-[s]->(c) DELETE r RETURN 1 AS one")).isEqualTo(2500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    @Test
+    void secondPatternOfTheSameMatchKeepsEveryRow() {
+      createFan(50);
+      // a relationship is matched once per MATCH clause: 50 x 49 pairs
+      assertThat(rowsOf("MATCH (a:V {k: 0})-[r:F]->(b), (a)-[s:F]->(c) DELETE r RETURN 1 AS one")).isEqualTo(2450);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    @Test
+    void detachDeleteOfTheFirstRelationshipOfTwoKeepsEveryRow() {
+      createFan(50);
+      assertThat(rowsOf("MATCH (a:V {k: 0})-[r:F]->(b) MATCH (a)-[s:F]->(c) DETACH DELETE r RETURN 1 AS one")).isEqualTo(2500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    /** The delete names the second relationship: the rows of the first one still reach the walk of the second. */
+    @Test
+    void deleteOfTheSecondRelationshipOfTwoKeepsEveryRow() {
+      createFan(50);
+      assertThat(rowsOf("MATCH (a:V {k: 0})-[r:F]->(b) MATCH (a)-[s:F]->(c) DELETE s RETURN 1 AS one")).isEqualTo(2500);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    /**
+     * One path of two hops over a ring: the row of the relationship r(i) also reads r(i + 1), which an earlier row deleted for
+     * the one that closes the ring. Neo4j answers a row per relationship.
+     */
+    @Test
+    void twoHopsOfOnePathOverARingKeepEveryRow() {
+      createRing();
+      assertThat(rowsOf("MATCH (a:V)-[r:F]->(b:V)-[s:F]->(c:V) DELETE r RETURN 1 AS one")).isEqualTo(RING);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    /** A relationship matched without a direction is reached from both of its ends: one row per end, as Neo4j answers. */
+    @Test
+    void undirectedPatternReachesEveryRelationshipFromBothEnds() {
+      createRing();
+      assertThat(rowsOf("MATCH (a:V)-[r:F]-(b:V) DELETE r RETURN 1 AS one")).isEqualTo(2 * RING);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    @Test
+    void undirectedPatternOfUnlabelledNodesReachesEveryRelationshipFromBothEnds() {
+      createRing();
+      assertThat(rowsOf("MATCH ()-[r:F]-() DELETE r RETURN 1 AS one")).isEqualTo(2 * RING);
+      assertThat(countEdges()).isZero();
+    }
+
+    // THE SHAPES THAT REACH EVERY RELATIONSHIP ONCE STAY ON THE STREAMING PATH
+
+    // Regression: #12521
+    @Test
+    void bulkDeleteOfEveryRelationshipStaysStreaming() {
+      createFan(FAN_OUT);
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 10L);
+      // counted in the statement: a row per relationship in the answer would be held under the same limit
+      assertThat(countedBy("MATCH ()-[r:F]->() DELETE r RETURN count(*) AS c")).isEqualTo(FAN_OUT);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    @Test
+    void bulkDetachDeleteOfEveryRelationshipStaysStreaming() {
+      createFan(FAN_OUT);
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 10L);
+      assertThat(countedBy("MATCH (a:V {k: 0})-[r:F]->(b) DETACH DELETE r RETURN count(*) AS c")).isEqualTo(FAN_OUT);
+      assertThat(countEdges()).isZero();
+    }
+
+    // Regression: #12521
+    @Test
+    void deleteOfARelationshipOfOnePatternIsPlannedStreaming() {
+      createFan(5);
+      assertThat(eagerMaterializeOf("MATCH ()-[r:F]->() DELETE r")).isFalse();
+    }
+
+    // Regression: #12521
+    @Test
+    void deleteOfARelationshipAfterANodeOnlyMatchIsPlannedStreaming() {
+      createFan(5);
+      assertThat(eagerMaterializeOf("MATCH (a:V {k: 0}) MATCH (a)-[r:F]->(b) DELETE r")).isFalse();
+    }
+
+    // Regression: #12521
+    /** A WITH over no row but the one the statement starts from hands the expansion that one row. */
+    @Test
+    void deleteAfterALeadingWithIsPlannedStreaming() {
+      createFan(5);
+      assertThat(eagerMaterializeOf("WITH 0 AS x MATCH (a:V {k: x})-[r:F]->(b) DELETE r")).isFalse();
+    }
+
+    // Regression: #12521
+    /** An aggregation without a grouping key answers one row, whatever it read. */
+    @Test
+    void deleteAfterAnAggregatingWithOfOneRowIsPlannedStreaming() {
+      createFan(5);
+      assertThat(eagerMaterializeOf("MATCH (n:V) WITH count(n) AS c MATCH (a:V {k: 0})-[r:F]->(b) DELETE r")).isFalse();
+    }
+
+    // Regression: #12521
+    /** A WITH over rows hands the expansion that many rows, and a property of them is no proof that none repeats. */
+    @Test
+    void deleteAfterAWithOverRowsIsPlannedEager() {
+      createFan(5);
+      assertThat(eagerMaterializeOf("MATCH (n:V) WITH n.k AS k MATCH (a:V {k: k})-[r:F]->(b) DELETE r")).isTrue();
+    }
+
+    // Regression: #12521
+    /** The row of the delete carries the relationship already: nothing starts another expansion behind the walk. */
+    @Test
+    void deleteOfARelationshipForwardedByAWithIsPlannedStreaming() {
+      createFan(5);
+      assertThat(eagerMaterializeOf("MATCH (a:V {k: 0})-[r:F]->(b) WITH r DELETE r")).isFalse();
+    }
+
+    // THE SHAPES THAT START ANOTHER EXPANSION ARE READ FIRST, UNDER THE HEAP LIMIT
+
+    // Regression: #12521
+    @Test
+    void deleteBehindAnUnwindReadsItsRowsUnderTheHeapLimit() {
+      createSingleRelationship();
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 10L);
+      assertThatThrownBy(() -> rowsOf("MATCH (a:V {k: 0}) UNWIND range(1, 500) AS i MATCH (a)-[r:F]->(b) DELETE r RETURN i"))
+          .isInstanceOf(CommandExecutionException.class)
+          .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
+      assertThat(countEdges()).as("the failed delete was rolled back").isEqualTo(1);
+    }
+
+    // Regression: #12521
+    @Test
+    void deleteBehindASecondMatchIsPlannedEager() {
+      createFan(5);
+      assertThat(eagerMaterializeOf("MATCH (a:V {k: 0})-[r:F]->(b) MATCH (a)-[s:F]->(c) DELETE r")).isTrue();
+    }
+  }
+
+  /**
+   * Regression test for issue #6631: the eager-materialization gate that {@code DeleteStep}/{@code
+   * ForeachStep} use to guard against issue #6491 (a disconnected-pattern MATCH re-observing an
+   * already-deleted entity across output rows) was scoped to the whole statement rather than to the MATCH
+   * clause(s) actually feeding a given DELETE/FOREACH segment. A multi-segment statement (WITH-separated
+   * MATCH/write pairs) where any segment happens to contain an unrelated, incidental disconnected-pattern
+   * MATCH forced every DELETE/FOREACH in the statement onto the eager, whole-row-set-buffered path, even a
+   * bulk delete elsewhere that has nothing to do with the disconnected pattern.
+   * <p>
+   * The straightforward fix - clear the tracked MATCH clauses at every WITH boundary - has its own gap:
+   * a WITH that plainly forwards a variable bound by a disconnected-pattern MATCH (e.g. {@code WITH n, o})
+   * does not resolve the #6491 hazard for that variable, since rows out of a disconnected-pattern MATCH
+   * still flow one at a time through a non-aggregating WITH. {@code CypherExecutionPlan} guards against
+   * this with a persistent "tainted variable" set: once a segment is found disconnected, its variables stay
+   * tainted for the rest of the statement, and a later DELETE/FOREACH is still eagerly materialized if it
+   * targets one of them - regardless of how many WITH clauses forwarded it in between.
+   * <p>
+   * These tests read the private {@code eagerMaterialize} field off the built {@code DeleteStep}/{@code
+   * ForeachStep} via reflection - the flag has no other externally observable effect short of a memory
+   * measurement, since both the eager and the streaming path delete the same rows and return the same
+   * results.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class DeleteSegmentScopedEagerMaterialization {
+    private Database database;
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        if (database.isOpen())
+          database.drop();
+        database = null;
+      }
+    }
+
+    private static boolean eagerMaterializeOf(final Object step) {
+      try {
+        final Field field = step.getClass().getDeclaredField("eagerMaterialize");
+        field.setAccessible(true);
+        return field.getBoolean(step);
+      } catch (final ReflectiveOperationException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+
+    private static <T> T findStep(final ResultSet result, final Class<T> type) {
+      final Optional<ExecutionPlan> plan = result.getExecutionPlan();
+      assertThat(plan).isPresent();
+      for (final ExecutionStep step : plan.get().getSteps())
+        if (type.isInstance(step))
+          return type.cast(step);
+      throw new IllegalStateException("No " + type.getSimpleName() + " found in execution plan");
+    }
+
+    // Regression: #6631
+    @Test
+    void deleteUnrelatedToAnEarlierSegmentsDisconnectedMatchIsNotEagerlyMaterialized() {
+      database = new DatabaseFactory("./target/databases/testopencypher-issue6631-delete-unrelated").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:Tag {name: 'x'})");
+        database.command("opencypher", "CREATE (:Tag {name: 'y'})");
+        database.command("opencypher", "CREATE (:Big {id: 1})");
+        database.command("opencypher", "CREATE (:Big {id: 2})");
+      });
+
+      database.transaction(() -> {
+        try (ResultSet result = database.command("opencypher",
+            "PROFILE MATCH (a:Tag {name: 'x'}), (b:Tag {name: 'y'}) WITH a, b "
+                + "MATCH (n:Big) DETACH DELETE n")) {
+          while (result.hasNext())
+            result.next();
+
+          final DeleteStep deleteStep = findStep(result, DeleteStep.class);
+          assertThat(eagerMaterializeOf(deleteStep))
+              .withFailMessage("DELETE fed only by a connected MATCH must not pay the eager-materialization "
+                  + "cost just because an earlier, unrelated WITH-separated segment has a "
+                  + "disconnected-pattern MATCH")
+              .isFalse();
+        }
+      });
+
+      try (ResultSet remaining = database.query("opencypher", "MATCH (n:Big) RETURN n")) {
+        assertThat(remaining.hasNext()).isFalse();
+      }
+    }
+
+    // Regression: #6631
+    @Test
+    void deleteDirectlyFedByADisconnectedMatchStillEagerlyMaterializes() {
+      database = new DatabaseFactory("./target/databases/testopencypher-issue6631-delete-direct").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:Loop {tag: null})");
+        database.command("opencypher", "CREATE (:Other {id: 1})");
+        database.command("opencypher", "CREATE (:Other {id: 2})");
+        database.command("opencypher", "CREATE (:Other {id: 3})");
+        database.command("opencypher", "MATCH (n:Loop) CREATE (n)-[:SELF]->(n)");
+      });
+
+      database.transaction(() -> {
+        try (ResultSet result = database.command("opencypher",
+            "PROFILE MATCH (o:Other), (n:Loop)<-[:SELF]-(n) WHERE n.tag IS NULL "
+                + "DETACH DELETE n RETURN o.id AS id")) {
+          while (result.hasNext())
+            result.next();
+
+          final DeleteStep deleteStep = findStep(result, DeleteStep.class);
+          assertThat(eagerMaterializeOf(deleteStep))
+              .withFailMessage("DELETE fed by a disconnected-pattern MATCH in its own segment must keep "
+                  + "eagerly materializing - regression guard for issue #6491")
+              .isTrue();
+        }
+      });
+    }
+
+    // Regression: #6631
+    @Test
+    void deleteOfADisconnectedMatchsOwnVariableForwardedThroughAPassthroughWithStillEagerlyMaterializes() {
+      database = new DatabaseFactory("./target/databases/testopencypher-issue6631-delete-passthrough").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:Loop {tag: null})");
+        database.command("opencypher", "CREATE (:Other {id: 1})");
+        database.command("opencypher", "CREATE (:Other {id: 2})");
+        database.command("opencypher", "CREATE (:Other {id: 3})");
+        database.command("opencypher", "MATCH (n:Loop) CREATE (n)-[:SELF]->(n)");
+      });
+
+      database.transaction(() -> {
+        try (ResultSet result = database.command("opencypher",
+            "PROFILE MATCH (o:Other), (n:Loop)<-[:SELF]-(n) WHERE n.tag IS NULL "
+                + "WITH n, o "
+                + "DETACH DELETE n RETURN o.id AS id")) {
+          while (result.hasNext())
+            result.next();
+
+          final DeleteStep deleteStep = findStep(result, DeleteStep.class);
+          assertThat(eagerMaterializeOf(deleteStep))
+              .withFailMessage("A WITH that plainly forwards a disconnected-pattern MATCH's own variable "
+                  + "(WITH n, o) does not neutralize the issue #6491 hazard for that variable - a DELETE of "
+                  + "it downstream of the WITH must still eagerly materialize")
+              .isTrue();
+        }
+      });
+    }
+
+    // Regression: #6631
+    /**
+     * Same hazard as {@link #deleteOfADisconnectedMatchsOwnVariableForwardedThroughAPassthroughWithStillEagerlyMaterializes()},
+     * but the forwarded, tainted variable is a relationship bound by the disconnected MATCH rather than a
+     * node - {@code closeMatchSegment()} must taint relationship variables too, not just node variables,
+     * since a disconnected MATCH can rebind the same underlying edge across rows exactly as it can a
+     * vertex (see {@code DeleteStep}'s own {@code eagerMaterialize} field doc).
+     */
+    @Test
+    void deleteOfADisconnectedMatchsOwnRelationshipVariableForwardedThroughAPassthroughWithStillEagerlyMaterializes() {
+      database = new DatabaseFactory("./target/databases/testopencypher-issue6631-delete-rel-passthrough").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:A)-[:REL]->(:B)");
+        database.command("opencypher", "CREATE (:Other {id: 1})");
+        database.command("opencypher", "CREATE (:Other {id: 2})");
+        database.command("opencypher", "CREATE (:Other {id: 3})");
+      });
+
+      database.transaction(() -> {
+        try (ResultSet result = database.command("opencypher",
+            "PROFILE MATCH (a:A)-[r:REL]->(b:B), (o:Other) "
+                + "WITH r, o "
+                + "DELETE r RETURN o.id AS id")) {
+          while (result.hasNext())
+            result.next();
+
+          final DeleteStep deleteStep = findStep(result, DeleteStep.class);
+          assertThat(eagerMaterializeOf(deleteStep))
+              .withFailMessage("A WITH that plainly forwards a disconnected-pattern MATCH's own relationship "
+                  + "variable (WITH r, o) does not neutralize the issue #6491 hazard for that variable - a "
+                  + "DELETE of it downstream of the WITH must still eagerly materialize")
+              .isTrue();
+        }
+      });
+
+      try (ResultSet remaining = database.query("opencypher", "MATCH ()-[r:REL]->() RETURN r")) {
+        assertThat(remaining.hasNext()).isFalse();
+      }
+    }
+
+    // Regression: #6631
+    /**
+     * Same hazard as {@link #deleteOfADisconnectedMatchsOwnVariableForwardedThroughAPassthroughWithStillEagerlyMaterializes()},
+     * but the passthrough is spelled {@code WITH *} instead of naming the forwarded variables. {@code
+     * propagateTaintThroughRenames()} explicitly skips star items (there is no single expression/alias pair
+     * to inspect), so this pins down that the direct, same-name taint {@code closeMatchSegment()} already
+     * applies is what covers this shape - not the rename-propagation logic.
+     */
+    @Test
+    void deleteOfADisconnectedMatchsOwnVariableForwardedThroughAStarWithStillEagerlyMaterializes() {
+      database = new DatabaseFactory("./target/databases/testopencypher-issue6631-delete-star").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:Loop {tag: null})");
+        database.command("opencypher", "CREATE (:Other {id: 1})");
+        database.command("opencypher", "CREATE (:Other {id: 2})");
+        database.command("opencypher", "CREATE (:Other {id: 3})");
+        database.command("opencypher", "MATCH (n:Loop) CREATE (n)-[:SELF]->(n)");
+      });
+
+      database.transaction(() -> {
+        try (ResultSet result = database.command("opencypher",
+            "PROFILE MATCH (o:Other), (n:Loop)<-[:SELF]-(n) WHERE n.tag IS NULL "
+                + "WITH * "
+                + "DETACH DELETE n RETURN o.id AS id")) {
+          while (result.hasNext())
+            result.next();
+
+          final DeleteStep deleteStep = findStep(result, DeleteStep.class);
+          assertThat(eagerMaterializeOf(deleteStep))
+              .withFailMessage("A WITH * that forwards everything unchanged does not neutralize the issue "
+                  + "#6491 hazard for a disconnected-pattern MATCH's own variable - a DELETE of it "
+                  + "downstream of the WITH must still eagerly materialize")
+              .isTrue();
+        }
+      });
+    }
+
+    // Regression: #6631
+    @Test
+    void foreachDeleteUnrelatedToAnEarlierSegmentsDisconnectedMatchIsNotEagerlyMaterialized() {
+      database = new DatabaseFactory("./target/databases/testopencypher-issue6631-foreach-unrelated").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:Tag {name: 'x'})");
+        database.command("opencypher", "CREATE (:Tag {name: 'y'})");
+        database.command("opencypher", "CREATE (:Big {id: 1})");
+        database.command("opencypher", "CREATE (:Big {id: 2})");
+      });
+
+      database.transaction(() -> {
+        try (ResultSet result = database.command("opencypher",
+            "PROFILE MATCH (a:Tag {name: 'x'}), (b:Tag {name: 'y'}) WITH a, b "
+                + "MATCH (n:Big) FOREACH (x IN [1] | DETACH DELETE n)")) {
+          while (result.hasNext())
+            result.next();
+
+          final ForeachStep foreachStep = findStep(result, ForeachStep.class);
+          assertThat(eagerMaterializeOf(foreachStep))
+              .withFailMessage("FOREACH DELETE fed only by a connected MATCH must not pay the "
+                  + "eager-materialization cost just because an earlier, unrelated WITH-separated segment "
+                  + "has a disconnected-pattern MATCH")
+              .isFalse();
+        }
+      });
+
+      try (ResultSet remaining = database.query("opencypher", "MATCH (n:Big) RETURN n")) {
+        assertThat(remaining.hasNext()).isFalse();
+      }
+    }
+
+    // Regression: #6631
+    @Test
+    void foreachDeleteDirectlyFedByADisconnectedMatchStillEagerlyMaterializes() {
+      database = new DatabaseFactory("./target/databases/testopencypher-issue6631-foreach-direct").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:Loop {tag: null})");
+        database.command("opencypher", "CREATE (:Other {id: 1})");
+        database.command("opencypher", "CREATE (:Other {id: 2})");
+        database.command("opencypher", "CREATE (:Other {id: 3})");
+        database.command("opencypher", "MATCH (n:Loop) CREATE (n)-[:SELF]->(n)");
+      });
+
+      database.transaction(() -> {
+        try (ResultSet result = database.command("opencypher",
+            "PROFILE MATCH (o:Other), (n:Loop)<-[:SELF]-(n) WHERE n.tag IS NULL "
+                + "FOREACH (x IN [1] | DETACH DELETE n) RETURN o.id AS id")) {
+          while (result.hasNext())
+            result.next();
+
+          final ForeachStep foreachStep = findStep(result, ForeachStep.class);
+          assertThat(eagerMaterializeOf(foreachStep))
+              .withFailMessage("FOREACH DELETE fed by a disconnected-pattern MATCH in its own segment must "
+                  + "keep eagerly materializing - regression guard for issue #6491")
+              .isTrue();
+        }
+      });
+    }
+
+    // Regression: #6631
+    @Test
+    void foreachDeleteOfADisconnectedMatchsOwnVariableForwardedThroughAPassthroughWithStillEagerlyMaterializes() {
+      database = new DatabaseFactory("./target/databases/testopencypher-issue6631-foreach-passthrough").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:Loop {tag: null})");
+        database.command("opencypher", "CREATE (:Other {id: 1})");
+        database.command("opencypher", "CREATE (:Other {id: 2})");
+        database.command("opencypher", "CREATE (:Other {id: 3})");
+        database.command("opencypher", "MATCH (n:Loop) CREATE (n)-[:SELF]->(n)");
+      });
+
+      database.transaction(() -> {
+        try (ResultSet result = database.command("opencypher",
+            "PROFILE MATCH (o:Other), (n:Loop)<-[:SELF]-(n) WHERE n.tag IS NULL "
+                + "WITH n, o "
+                + "FOREACH (x IN [1] | DETACH DELETE n) RETURN o.id AS id")) {
+          while (result.hasNext())
+            result.next();
+
+          final ForeachStep foreachStep = findStep(result, ForeachStep.class);
+          assertThat(eagerMaterializeOf(foreachStep))
+              .withFailMessage("A WITH that plainly forwards a disconnected-pattern MATCH's own variable "
+                  + "(WITH n, o) does not neutralize the issue #6491 hazard for that variable - a FOREACH "
+                  + "DELETE of it downstream of the WITH must still eagerly materialize")
+              .isTrue();
+        }
+      });
+    }
+
+    // Regression: #6631
+    /**
+     * Same hazard as {@link #deleteOfADisconnectedMatchsOwnVariableForwardedThroughAPassthroughWithStillEagerlyMaterializes()},
+     * but the WITH renames the tainted variable ({@code WITH n AS m}) instead of forwarding it under the
+     * same name - a rename doesn't change how rows flow either, so it must not lose the taint. Without
+     * {@code propagateTaintThroughRenames()}, {@code closeMatchSegment()} taints {@code n} but a later
+     * {@code DELETE m} checks {@code m} against the taint set and finds nothing.
+     */
+    @Test
+    void deleteOfADisconnectedMatchsOwnVariableRenamedThroughWithStillEagerlyMaterializes() {
+      database = new DatabaseFactory("./target/databases/testopencypher-issue6631-delete-rename").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:Loop {tag: null})");
+        database.command("opencypher", "CREATE (:Other {id: 1})");
+        database.command("opencypher", "CREATE (:Other {id: 2})");
+        database.command("opencypher", "CREATE (:Other {id: 3})");
+        database.command("opencypher", "MATCH (n:Loop) CREATE (n)-[:SELF]->(n)");
+      });
+
+      database.transaction(() -> {
+        try (ResultSet result = database.command("opencypher",
+            "PROFILE MATCH (o:Other), (n:Loop)<-[:SELF]-(n) WHERE n.tag IS NULL "
+                + "WITH n AS m, o "
+                + "DETACH DELETE m RETURN o.id AS id")) {
+          while (result.hasNext())
+            result.next();
+
+          final DeleteStep deleteStep = findStep(result, DeleteStep.class);
+          assertThat(eagerMaterializeOf(deleteStep))
+              .withFailMessage("A WITH that renames a disconnected-pattern MATCH's own variable "
+                  + "(WITH n AS m) does not neutralize the issue #6491 hazard for it - a DELETE of the new "
+                  + "name downstream of the WITH must still eagerly materialize")
+              .isTrue();
+        }
+      });
+    }
+
+    // Regression: #6631
+    /** Same as above, but renaming the disconnected MATCH's relationship variable rather than a node. */
+    @Test
+    void deleteOfADisconnectedMatchsOwnRelationshipVariableRenamedThroughWithStillEagerlyMaterializes() {
+      database = new DatabaseFactory("./target/databases/testopencypher-issue6631-delete-rel-rename").create();
+
+      database.transaction(() -> {
+        database.command("opencypher", "CREATE (:A)-[:REL]->(:B)");
+        database.command("opencypher", "CREATE (:Other {id: 1})");
+        database.command("opencypher", "CREATE (:Other {id: 2})");
+        database.command("opencypher", "CREATE (:Other {id: 3})");
+      });
+
+      database.transaction(() -> {
+        try (ResultSet result = database.command("opencypher",
+            "PROFILE MATCH (a:A)-[r:REL]->(b:B), (o:Other) "
+                + "WITH r AS r2, o "
+                + "DELETE r2 RETURN o.id AS id")) {
+          while (result.hasNext())
+            result.next();
+
+          final DeleteStep deleteStep = findStep(result, DeleteStep.class);
+          assertThat(eagerMaterializeOf(deleteStep))
+              .withFailMessage("A WITH that renames a disconnected-pattern MATCH's own relationship "
+                  + "variable (WITH r AS r2) does not neutralize the issue #6491 hazard for it - a DELETE "
+                  + "of the new name downstream of the WITH must still eagerly materialize")
+              .isTrue();
+        }
+      });
+
+      try (ResultSet remaining = database.query("opencypher", "MATCH ()-[r:REL]->() RETURN r")) {
+        assertThat(remaining.hasNext()).isFalse();
+      }
+    }
+
+    // Regression: #6631
+    /**
+     * Backs the comment on {@code CypherExecutionPlan.buildExecutionStepsLegacy()}'s DELETE construction
+     * site, which leaves it using the unscoped, statement-wide {@code matchClausesHaveDisconnectedPatterns
+     * (statement.getMatchClauses())} rather than this issue's segment-scoped fix: that is only safe if a
+     * multi-segment, WITH-separated MATCH/DELETE statement - the shape #6631 is about - can never actually
+     * reach that method, because {@code CypherExecutionPlan.buildExecutionSteps()} only falls back to it
+     * when {@code statement.getClausesInOrder()} is null or empty. Parses the same query shape used by
+     * {@link #deleteUnrelatedToAnEarlierSegmentsDisconnectedMatchIsNotEagerlyMaterialized()} through the
+     * real production parser and asserts {@code getClausesInOrder()} is populated, confirming the premise
+     * with an executable check rather than an unverified comment.
+     */
+    @Test
+    void aMultiSegmentWithSeparatedStatementAlwaysPopulatesClausesInOrder() {
+      final CypherStatement statement = new Cypher25AntlrParser().parse(
+          "MATCH (a:Tag {name: 'x'}), (b:Tag {name: 'y'}) WITH a, b MATCH (n:Big) DETACH DELETE n");
+
+      assertThat(statement.getClausesInOrder())
+          .withFailMessage("A multi-segment, WITH-separated MATCH/DELETE statement must populate "
+              + "getClausesInOrder() when parsed through the real parser - otherwise "
+              + "buildExecutionStepsLegacy()'s unscoped DELETE construction site would be reachable for "
+              + "exactly the shape issue #6631 is about")
+          .isNotNull()
+          .isNotEmpty();
+    }
+  }
+}

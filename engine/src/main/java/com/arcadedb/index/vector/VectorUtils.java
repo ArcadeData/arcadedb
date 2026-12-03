@@ -18,10 +18,14 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.index.IndexException;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.NumberUtils;
 import com.arcadedb.utility.VectorApiSupport;
-import com.arcadedb.index.IndexInternal;
-import com.arcadedb.log.LogManager;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -550,10 +554,7 @@ public final class VectorUtils {
    * @return the magnitude
    */
   public static float magnitude(final float[] vector) {
-    double sum = 0.0;
-    for (final float v : vector)
-      sum += (double) v * v;
-    return (float) Math.sqrt(sum);
+    return (float) Math.sqrt(sumOfSquares(vector));
   }
 
   /**
@@ -564,10 +565,16 @@ public final class VectorUtils {
    * @return the magnitude
    */
   public static double magnitude(final double[] vector) {
-    double sum = 0.0;
-    for (final double v : vector)
-      sum += v * v;
-    return Math.sqrt(sum);
+    final double sum = sumOfSquares(vector);
+    if (isSumOfSquaresInRange(sum))
+      return Math.sqrt(sum);
+
+    // The squares overflowed or underflowed (issue #12853): the magnitude itself may still be a double, so it is taken on the
+    // vector scaled by its largest component
+    final double max = Double.isNaN(sum) ? Double.NaN : maxAbs(vector);
+    if (max == 0.0 || !Double.isFinite(max))
+      return max;
+    return max * Math.sqrt(sumOfScaledSquares(vector, max));
   }
 
   /**
@@ -578,14 +585,16 @@ public final class VectorUtils {
    * @return a new unit vector in the same direction, or the original vector if magnitude is zero
    */
   public static float[] normalize(final float[] vector) {
-    final float mag = magnitude(vector);
-    if (mag == 0.0f)
+    // The magnitude stays in double, and each component is divided by it (issue #12853): narrowed to a float, a magnitude beyond
+    // Float.MAX_VALUE turned every component into 0, and one below ~2.9e-39 has a float reciprocal of Infinity. The double sum of
+    // float squares can neither overflow nor underflow, so no scaling is needed here.
+    final double mag = Math.sqrt(sumOfSquares(vector));
+    if (mag == 0.0)
       return vector;
 
     final float[] result = new float[vector.length];
-    final float normFactor = 1.0f / mag;
     for (int i = 0; i < vector.length; i++)
-      result[i] = vector[i] * normFactor;
+      result[i] = (float) (vector[i] / mag);
     return result;
   }
 
@@ -597,15 +606,73 @@ public final class VectorUtils {
    * @return a new unit vector in the same direction, or the original vector if magnitude is zero
    */
   public static double[] normalize(final double[] vector) {
-    final double mag = magnitude(vector);
+    final double sum = sumOfSquares(vector);
+    if (!isSumOfSquaresInRange(sum)) {
+      // The squares overflowed (a component above ~1.3e154) or underflowed (all components below ~1.5e-154), issue #12853: the
+      // direction is still defined, so the vector is scaled by its largest component first. A NaN or infinite component keeps
+      // the result it always had (NaN, or 0 and NaN), through the plain path below.
+      final double max = Double.isNaN(sum) ? Double.NaN : maxAbs(vector);
+      if (max == 0.0)
+        return vector;
+
+      if (Double.isFinite(max)) {
+        final double scaledMag = Math.sqrt(sumOfScaledSquares(vector, max));
+        final double[] result = new double[vector.length];
+        for (int i = 0; i < vector.length; i++)
+          result[i] = vector[i] / max / scaledMag;
+        return result;
+      }
+    }
+
+    final double mag = Math.sqrt(sum);
     if (mag == 0.0)
       return vector;
 
     final double[] result = new double[vector.length];
-    final double normFactor = 1.0 / mag;
     for (int i = 0; i < vector.length; i++)
-      result[i] = vector[i] * normFactor;
+      result[i] = vector[i] / mag;
     return result;
+  }
+
+  private static double sumOfSquares(final float[] vector) {
+    double sum = 0.0;
+    for (final float v : vector)
+      sum += (double) v * v;
+    return sum;
+  }
+
+  private static double sumOfSquares(final double[] vector) {
+    double sum = 0.0;
+    for (final double v : vector)
+      sum += v * v;
+    return sum;
+  }
+
+  /**
+   * True when a double sum of squares neither overflowed nor lost its precision to underflow. A zero sum is out of range too: it is
+   * also what squares that all underflowed add up to.
+   */
+  private static boolean isSumOfSquaresInRange(final double sum) {
+    return sum >= Double.MIN_NORMAL && sum < Double.POSITIVE_INFINITY;
+  }
+
+  private static double maxAbs(final double[] vector) {
+    double max = 0.0;
+    for (final double v : vector) {
+      final double abs = Math.abs(v);
+      if (abs > max)
+        max = abs;
+    }
+    return max;
+  }
+
+  private static double sumOfScaledSquares(final double[] vector, final double scale) {
+    double sum = 0.0;
+    for (final double v : vector) {
+      final double s = v / scale;
+      sum += s * s;
+    }
+    return sum;
   }
 
   /**
@@ -633,7 +700,9 @@ public final class VectorUtils {
       final VectorizationProvider vp = VectorApiSupport.jvectorProvider();
       final VectorFloat<?> jv1 = vp.getVectorTypeSupport().createFloatVector(v1);
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
-      return cosine(jv1, jv2);
+      // JVector forms the dot product and the two norms in float, so two vectors of the same (or the opposite) direction can come
+      // out a rounding step beyond 1 (or -1): the documented range is [-1, 1], and 1 - cosine is a distance that must not go negative
+      return Math.max(-1.0f, Math.min(1.0f, cosine(jv1, jv2)));
     } catch (final Exception e) {
       // Fallback to scalar implementation
       return scalarCosineSimilarity(v1, v2);
@@ -672,14 +741,25 @@ public final class VectorUtils {
         final VectorizationProvider vp = VectorApiSupport.jvectorProvider();
         final VectorFloat<?> jv1 = vp.getVectorTypeSupport().createFloatVector(v1);
         final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
-        return VectorUtil.dotProduct(jv1, jv2);
-      } catch (final Exception e) {
-        // Fallback to scalar
+        final float simd = VectorUtil.dotProduct(jv1, jv2);
+        // JVector forms each product and the sum in float: a product beyond Float.MAX turns into an Infinity (and two of
+        // opposite sign into a NaN) that the scalar path, widening before multiplying, does not produce. A non-finite
+        // SIMD answer is the only symptom of that, so only that answer pays for the second pass (issue #12023)
+        if (Float.isFinite(simd))
+          return simd;
+      } catch (final Exception | AssertionError e) {
+        // Fallback to scalar. JVector asserts its answer is finite, so under -ea the overflow above is an AssertionError
       }
     }
+    return scalarDotProduct(v1, v2);
+  }
+
+  private static float scalarDotProduct(final float[] v1, final float[] v2) {
     double result = 0.0;
     for (int i = 0; i < v1.length; i++)
-      result += v1[i] * v2[i];
+      // Widen before multiplying, as scalarCosineSimilarity does: a float product overflows to Infinity for components
+      // whose true inner product is an ordinary float (issue #12023)
+      result += (double) v1[i] * v2[i];
     return (float) result;
   }
 
@@ -698,16 +778,27 @@ public final class VectorUtils {
       final VectorFloat<?> jv1 = vp.getVectorTypeSupport().createFloatVector(v1);
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
       final float squaredDistance = squareL2Distance(jv1, jv2);
-      return (float) Math.sqrt(Math.max(0.0f, squaredDistance));
-    } catch (final Exception e) {
-      // Fallback to scalar implementation
-      double sum = 0.0;
-      for (int i = 0; i < v1.length; i++) {
-        final double diff = v1[i] - v2[i];
-        sum += diff * diff;
-      }
-      return (float) Math.sqrt(sum);
+      // JVector squares and sums in float, so a difference beyond ~1.8e19 overflows the SQUARE although the distance
+      // itself is an ordinary float: only a non-finite answer can be that, and only it pays for the scalar pass (#12023)
+      if (Float.isFinite(squaredDistance))
+        return (float) Math.sqrt(Math.max(0.0f, squaredDistance));
+    } catch (final Exception | AssertionError e) {
+      // Fallback to scalar implementation. JVector asserts its answer is finite, so under -ea an overflow is an AssertionError
     }
+    return (float) Math.sqrt(squaredL2DistanceDouble(v1, v2));
+  }
+
+  /**
+   * The squared Euclidean distance computed in double: every difference is widened before it is formed, so neither the
+   * difference nor its square can overflow a float on the way (issue #12023).
+   */
+  public static double squaredL2DistanceDouble(final float[] v1, final float[] v2) {
+    double sum = 0.0;
+    for (int i = 0; i < v1.length; i++) {
+      final double diff = (double) v1[i] - v2[i];
+      sum += diff * diff;
+    }
+    return sum;
   }
 
   /**
@@ -719,10 +810,12 @@ public final class VectorUtils {
    * @return the Manhattan distance
    */
   public static float manhattanDistance(final float[] v1, final float[] v2) {
-    float distance = 0.0f;
+    // Accumulate in double and widen before subtracting: a float difference of opposite-sign components, or a float
+    // running sum, overflows to Infinity although the distance is an ordinary float (issue #12023)
+    double distance = 0.0;
     for (int i = 0; i < v1.length; i++)
-      distance += Math.abs(v1[i] - v2[i]);
-    return distance;
+      distance += Math.abs((double) v1[i] - v2[i]);
+    return (float) distance;
   }
 
   /**
@@ -777,6 +870,42 @@ public final class VectorUtils {
       subIndexes.add(indexType.cast(bucketIndex));
     }
     return subIndexes;
+  }
+
+  /**
+   * Refuses a search through a type index that has no usable bucket index for a bucket that holds records (issue #13347). Such an index is not valid
+   * ({@link TypeIndex#isValid()}) and the engine logs it so at startup, but the sub-indexes a vector search collects are the ones the type index has, so
+   * the search answered the records of the other buckets and no error: a server killed during {@code DROP INDEX} of a multi-bucket vector index leaves
+   * exactly this state. A vector search has no scan to fall back on, so it refuses, as {@code lookupByKey} does (#11303).
+   * <p>
+   * Only a bucket the search covers counts, and only one that holds records: {@code ALTER TYPE ... BUCKET +} adds an empty bucket before its bucket
+   * index, and nothing is missing from the answer in between. A bucket index that exists but is awaiting its fill ({@link IndexInternal#isAwaitingFill()})
+   * does not cover its bucket: the rule is {@link TypeIndex#getBucketsWithoutFilledIndex()}, the one {@link TypeIndex#isComplete()} applies, and the
+   * buckets are the index's own type's, so a type renamed or gone under a stale index still answers this error. The common, complete index costs one
+   * cached {@link TypeIndex#isComplete()}.
+   *
+   * @param typeIndex     the index a vector search resolved
+   * @param database      the database the search runs on
+   * @param bucketAllowed tests a bucket id the search covers; {@code null} covers every bucket
+   *
+   * @throws IndexException when a covered bucket with records has no usable bucket index
+   */
+  public static void requireBucketIndexes(final TypeIndex typeIndex, final Database database, final IntPredicate bucketAllowed) {
+    if (typeIndex.isComplete())
+      return;
+    List<String> missing = null;
+    for (final Bucket bucket : typeIndex.getBucketsWithoutFilledIndex()) {
+      if (bucketAllowed != null && !bucketAllowed.test(bucket.getFileId()))
+        continue;
+      if (database.countBucket(bucket.getName()) > 0) {
+        if (missing == null)
+          missing = new ArrayList<>(2);
+        missing.add(bucket.getName());
+      }
+    }
+    if (missing != null)
+      throw new IndexException("Index '" + typeIndex.getName() + "' has no bucket index for the buckets " + missing + ", which hold records: a vector search"
+          + " through it would answer only the records of the other buckets. Drop the index and create it again to repair it");
   }
 
   private static boolean containsSame(final List<? extends IndexInternal> collected, final IndexInternal candidate) {

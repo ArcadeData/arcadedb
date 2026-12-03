@@ -20,6 +20,9 @@ package com.arcadedb.engine.timeseries;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.engine.timeseries.LineProtocolParser.Precision;
+import com.arcadedb.engine.timeseries.LineProtocolParser.Sample;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.sql.time.SQLFunctionTimeBucket;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -132,8 +135,9 @@ class SQLFunctionTimeBucketTest extends TestHelper {
 
   @Test
   void missingParams() {
+    // issue #11944: the declared arity (2..3), checked by checkArity in the uniform wording
     assertThatThrownBy(() -> fn.execute(null, null, null, new Object[] { "1h" }, null))
-        .isInstanceOf(IllegalArgumentException.class);
+        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("expects 2-3 arguments but got 1");
   }
 
   // ---- #8798 ----
@@ -490,5 +494,143 @@ class SQLFunctionTimeBucketTest extends TestHelper {
     try (final ResultSet rs = database.query("sql", sql)) {
       assertThat(bucketMs8798(rs.next().getProperty("b"))).isEqualTo(ms("2024-03-01T16:00:00Z"));
     }
+  }
+
+  /*
+   * Regression test for issue #11985: a nanosecond or microsecond timestamp was narrowed to milliseconds with {@code /}, which
+   * truncates toward zero, so an instant before 1970 with a sub-millisecond part moved FORWARD - {@code -1} ns (one nanosecond
+   * before the epoch) became {@code 0} ms and landed in the next second, hour and day bucket. The millisecond that contains an
+   * instant is its floor, as {@code Instant.toEpochMilli} and {@code ts.timeBucket} (issue #6824) count it.
+   */
+  // Regression: #11985
+  @Test
+  void aSubMillisecondUnitIsFlooredToTheMillisecondThatContainsTheInstant() {
+    assertThat(Precision.NANOSECONDS.toMillis(-1L)).isEqualTo(-1L);
+    assertThat(Precision.NANOSECONDS.toMillis(-500_000L)).isEqualTo(-1L);
+    assertThat(Precision.NANOSECONDS.toMillis(-1_000_000L)).isEqualTo(-1L);
+    assertThat(Precision.NANOSECONDS.toMillis(-1_500_000L)).isEqualTo(-2L);
+    assertThat(Precision.MICROSECONDS.toMillis(-1L)).isEqualTo(-1L);
+    assertThat(Precision.MICROSECONDS.toMillis(-1_500L)).isEqualTo(-2L);
+
+    // after the epoch nothing changes
+    assertThat(Precision.NANOSECONDS.toMillis(1_500_000L)).isEqualTo(1L);
+    assertThat(Precision.MICROSECONDS.toMillis(999L)).isEqualTo(0L);
+    assertThat(Precision.SECONDS.toMillis(-2L)).isEqualTo(-2_000L);
+  }
+
+  // Regression: #11985
+  @Test
+  void aLineOneNanosecondBeforeTheEpochIsStoredInTheLastMillisecondOf1969() throws Exception {
+    database.command("sql", "CREATE TIMESERIES TYPE M TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+
+    final List<Sample> samples = LineProtocolParser.parse("""
+        M,host=a v=1.0 -1
+        M,host=b v=2.0 -1500000
+        """, Precision.NANOSECONDS);
+    assertThat(samples).extracting(Sample::getTimestampMs).containsExactly(-1L, -2L);
+
+    TimeSeriesGateway.write((DatabaseInternal) database, samples);
+
+    try (final ResultSet rs = database.query("sql",
+        "SELECT host, (ts).asLong() AS t, (ts.timeBucket('1d', ts)).asLong() AS day FROM M ORDER BY host")) {
+      final Result a = rs.next();
+      assertThat(a.<Long>getProperty("t")).isEqualTo(-1L);
+      assertThat(a.<Long>getProperty("day")).isEqualTo(-86_400_000L);
+      final Result b = rs.next();
+      assertThat(b.<Long>getProperty("t")).isEqualTo(-2L);
+      assertThat(b.<Long>getProperty("day")).isEqualTo(-86_400_000L);
+    }
+  }
+
+  /*
+   * Regression test for issue #11986: the interval text of {@code ts.timeBucket} was turned into milliseconds with an unchecked
+   * multiplication, and a positive wrap was used as the interval: {@code '30500568905w'} grouped by buckets of 34,448,384 ms
+   * (about 9.6 hours) without an error, in the projection, in the aggregation push-down and in a continuous aggregate.
+   */
+  // Regression: #11986
+  @Test
+  void anIntervalWhoseMillisecondsOverflowALongIsRefused() {
+    // positive wraps (30500568905w, 2562047788015216h) and negative ones (15250284453w, 9223372036854776s)
+    for (final String interval : new String[] { "30500568905w", "15250284453w", "2562047788015216h", "9223372036854776s" })
+      assertThatThrownBy(() -> SQLFunctionTimeBucket.parseInterval(interval))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("too large");
+
+    assertThatThrownBy(() -> SQLFunctionTimeBucket.parseInterval("99999999999999999999h"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("does not fit a long");
+
+    // the largest amount of each unit still parses, exactly
+    assertThat(SQLFunctionTimeBucket.parseInterval((Long.MAX_VALUE / 3_600_000L) + "h"))
+        .isEqualTo(Long.MAX_VALUE / 3_600_000L * 3_600_000L);
+    assertThat(SQLFunctionTimeBucket.parseInterval((Long.MAX_VALUE / 604_800_000L) + "w"))
+        .isEqualTo(Long.MAX_VALUE / 604_800_000L * 604_800_000L);
+    assertThat(SQLFunctionTimeBucket.parseInterval("1h")).isEqualTo(3_600_000L);
+  }
+
+  // Regression: #11986
+  @Test
+  void aQueryWithAnOverflowingIntervalFailsInsteadOfGroupingByAnotherWidth() {
+    createType();
+
+    // the push-down shape (GROUP BY the bucket alias) and the generic projection
+    assertThatThrownBy(() -> {
+      try (final ResultSet rs = database.query("sql",
+          "SELECT ts.timeBucket('30500568905w', ts) AS b, count(*) AS c FROM M GROUP BY b")) {
+        while (rs.hasNext())
+          rs.next();
+      }
+    }).hasMessageContaining("too large");
+    assertThatThrownBy(() -> {
+      try (final ResultSet rs = database.query("sql", "SELECT ts.timeBucket('2562047788015216h', ts) AS b FROM M")) {
+        while (rs.hasNext())
+          rs.next();
+      }
+    }).hasMessageContaining("too large");
+    // the offset goes through the same parser
+    assertThatThrownBy(() -> {
+      try (final ResultSet rs = database.query("sql",
+          "SELECT ts.timeBucket('1h', ts, {'offset': '-30500568905w'}) AS b FROM M")) {
+        while (rs.hasNext())
+          rs.next();
+      }
+    }).hasMessageContaining("too large");
+  }
+
+  // Regression: #11986
+  @Test
+  void aContinuousAggregateWithAnOverflowingIntervalIsRefusedAndLeavesNothingBehind() {
+    createType();
+
+    assertThatThrownBy(() -> database.command("sql",
+        "CREATE CONTINUOUS AGGREGATE CA AS SELECT ts.timeBucket('30500568905w', ts) AS b, count(*) AS c FROM M GROUP BY b"))
+        .hasMessageContaining("too large");
+
+    assertThat(database.getSchema().existsContinuousAggregate("CA")).isFalse();
+    assertThat(database.getSchema().existsType("CA")).isFalse();
+  }
+
+  // Regression: #11986
+  @Test
+  void aContinuousAggregateWithAZeroIntervalIsRefusedEvenOverAnEmptyType() {
+    // over an empty type the initial refresh evaluates no row, so nothing used to refuse '0s': the aggregate was created with a
+    // query that ts.timeBucket refuses ('must be a positive amount of time') on the first row it evaluates
+    database.command("sql", "CREATE TIMESERIES TYPE M TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+
+    assertThatThrownBy(() -> database.command("sql",
+        "CREATE CONTINUOUS AGGREGATE CA AS SELECT ts.timeBucket('0s', ts) AS b, count(*) AS c FROM M GROUP BY b"))
+        .hasMessageContaining("must be a positive amount of time");
+
+    assertThat(database.getSchema().existsContinuousAggregate("CA")).isFalse();
+    assertThat(database.getSchema().existsType("CA")).isFalse();
+  }
+
+  private void createType() {
+    database.command("sql", "CREATE TIMESERIES TYPE M TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO M SET ts = 0, host = 'a', v = 1.0");
+      database.command("sql", "INSERT INTO M SET ts = 40000000, host = 'a', v = 2.0");
+      database.command("sql", "INSERT INTO M SET ts = 80000000, host = 'a', v = 3.0");
+    });
   }
 }

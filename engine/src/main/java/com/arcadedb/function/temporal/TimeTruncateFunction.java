@@ -25,12 +25,14 @@ import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalTime;
 import com.arcadedb.query.opencypher.temporal.CypherTime;
+import com.arcadedb.query.opencypher.temporal.TemporalMapFields;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.time.LocalTime;
 import java.time.OffsetTime;
 import java.time.ZoneOffset;
+import java.time.DateTimeException;
 import java.util.Map;
 
 /**
@@ -62,14 +64,16 @@ public class TimeTruncateFunction implements StatelessFunction {
       return null;
     final String unit = args[0].toString();
     final OffsetTime time;
-    if (args[1] instanceof CypherTime)
-      time = ((CypherTime) args[1]).getValue();
-    else if (args[1] instanceof CypherDateTime)
-      time = ((CypherDateTime) args[1]).getValue().toOffsetDateTime().toOffsetTime();
-    else if (args[1] instanceof CypherLocalTime)
-      time = ((CypherLocalTime) args[1]).getValue().atOffset(ZoneOffset.UTC);
-    else if (args[1] instanceof CypherLocalDateTime)
-      time = ((CypherLocalDateTime) args[1]).getValue().toLocalTime().atOffset(ZoneOffset.UTC);
+    // A native temporal (a parameter a driver sent, a value read off a map or a list) is the Cypher temporal its literal is (issue #13569)
+    final Object temporal = TemporalUtil.fromCoreJavaType(args[1]);
+    if (temporal instanceof CypherTime)
+      time = ((CypherTime) temporal).getValue();
+    else if (temporal instanceof CypherDateTime)
+      time = ((CypherDateTime) temporal).getValue().toOffsetDateTime().toOffsetTime();
+    else if (temporal instanceof CypherLocalTime)
+      time = ((CypherLocalTime) temporal).getValue().atOffset(ZoneOffset.UTC);
+    else if (temporal instanceof CypherLocalDateTime)
+      time = ((CypherLocalDateTime) temporal).getValue().toLocalTime().atOffset(ZoneOffset.UTC);
     else
       // Not a time-bearing temporal value: determined entirely by the supplied argument, so it is a client error
       // (HTTP 400) rather than a CommandExecutionException (HTTP 500). See issue #6638.
@@ -82,10 +86,18 @@ public class TimeTruncateFunction implements StatelessFunction {
     if (CypherFunctionHelper.isExplicitNull(args, 2))
       return null;
     if (args.length >= 3 && args[2] instanceof Map) {
-      final Map<String, Object> adjustMap = (Map<String, Object>) args[2];
-      truncated = CypherFunctionHelper.applyTimeMap(truncated, adjustMap);
-      if (adjustMap.containsKey("timezone"))
-        offset = TemporalUtil.parseOffset(adjustMap.get("timezone").toString());
+      final Map<String, Object> adjustMap = TemporalMapFields.canonicalKeys((Map<String, Object>) args[2]);
+      truncated = CypherFunctionHelper.applyTimeMap(truncated, adjustMap, true);
+      final Object timezone = adjustMap.get("timezone");
+      // A null timezone names no zone: refused as Neo4j refuses it, as an invalid zone is
+      if (timezone == null && adjustMap.containsKey("timezone"))
+        throw new CommandSemanticException("time.truncate() timezone cannot be null");
+      if (timezone != null)
+        try {
+          offset = TemporalUtil.parseOffset(timezone.toString());
+        } catch (final DateTimeException e) {
+          throw new CommandSemanticException("time.truncate() timezone is not a valid offset or zone: " + timezone);
+        }
     }
     return new CypherTime(OffsetTime.of(truncated, offset));
   }

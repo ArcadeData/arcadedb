@@ -25,11 +25,15 @@ import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.schema.VertexType;
 
 import java.util.ArrayList;
@@ -60,6 +64,8 @@ public class StatisticsProvider {
   private final DatabaseInternal database;
   private final Map<String, TypeStatistics> typeStatsCache;
   private final Map<String, List<IndexStatistics>> indexStatsCache;
+  // The Cypher TEXT indexes of each type, apart from the key indexes above: they answer a trigram search, never a seek or a range
+  private final Map<String, List<IndexStatistics>> textIndexStatsCache;
   private final Map<String, Double> averageDegreeCache;
   private final Map<String, Double> meanEdgesPerConnectedPairCache;
   // Database-scoped, shared across every StatisticsProvider (i.e. every CypherOptimizer/query) on this
@@ -70,6 +76,7 @@ public class StatisticsProvider {
     this.database = database;
     this.typeStatsCache = new HashMap<>();
     this.indexStatsCache = new HashMap<>();
+    this.textIndexStatsCache = new HashMap<>();
     this.averageDegreeCache = new HashMap<>();
     this.meanEdgesPerConnectedPairCache = new HashMap<>();
     // Some tests subclass StatisticsProvider with a null database, overriding every method that would
@@ -96,8 +103,9 @@ public class StatisticsProvider {
       if (type == null)
         continue;
 
-      // Collect type cardinality using cached O(1) count
-      final long recordCount = database.countType(typeName, false);
+      // Polymorphic, as MATCH (n:Label) is: a supertype whose records all live in its subtypes is not an empty label, and a free
+      // scan of it used to be chosen as the outer side of a join (issue #12280)
+      final long recordCount = database.countType(typeName, true);
       final boolean isVertexType = type instanceof VertexType;
 
       final TypeStatistics typeStats = new TypeStatistics(typeName, recordCount, isVertexType);
@@ -114,6 +122,7 @@ public class StatisticsProvider {
   private void collectIndexStatistics(final DocumentType type) {
     final String typeName = type.getName();
     final List<IndexStatistics> indexStatsList = new ArrayList<>();
+    List<IndexStatistics> textIndexStatsList = null;
 
     // Polymorphic: an index declared on a supertype is inherited by this type and is just as seekable from
     // it, so leaving it out of the statistics is what made the planner fall back to a full label scan for a
@@ -124,8 +133,19 @@ public class StatisticsProvider {
       // Only a key index can anchor a seek or a range scan: a FULL_TEXT, vector or geospatial index handed an
       // equality answers by token or similarity, and misses what it cannot tokenize (issue #8439)
       final List<String> propertyNames = index.getPropertyNamesIfExactKeyLookup();
-      if (propertyNames == null)
+      if (propertyNames == null) {
+        // A TEXT index answers CONTAINS, STARTS WITH and ENDS WITH by its trigrams (issue #13472), in a list of its own
+        try {
+          if (TextTrigramAnalyzer.isTextIndex(index)) {
+            if (textIndexStatsList == null)
+              textIndexStatsList = new ArrayList<>(1);
+            textIndexStatsList.add(new IndexStatistics(typeName, index.getPropertyNames(), false, index.getName(), false, false));
+          }
+        } catch (final IndexException e) {
+          // dropped or rebuilt by a concurrent DDL while being read: not a candidate (issue #8918)
+        }
         continue;
+      }
       try {
         indexStatsList.add(new IndexStatistics(
             typeName,
@@ -146,6 +166,36 @@ public class StatisticsProvider {
     }
 
     indexStatsCache.put(typeName, indexStatsList);
+    if (textIndexStatsList != null)
+      textIndexStatsCache.put(typeName, textIndexStatsList);
+    else
+      textIndexStatsCache.remove(typeName);
+  }
+
+  /**
+   * Whether a {@code BY ITEM} index over a LIST property of the type holds its items under a key that finds every record Cypher
+   * equality finds: the list is declared of STRING or of a whole-number type, whose key is the value itself. A seek of an item
+   * may find more records than the predicate keeps (the WHERE still runs on each), never fewer. Any other list is left to the scan:
+   * <ul>
+   *   <li>an untyped list, or one of LIST, MAP or EMBEDDED, can hold a nested list or map, which is keyed by its text, and Cypher
+   *   equality does not follow it ({@code {k: 1.0}} equals {@code {k: 1}}, the keys {@code {k=1.0}} and {@code {k=1}} differ);</li>
+   *   <li>BOOLEAN, LINK, BINARY and the arrays are keyed by their text;</li>
+   *   <li>FLOAT, DOUBLE and DECIMAL are keyed by their encoding, where Cypher equality compares values ({@code 0.0 = -0.0}, and
+   *   {@code 1.0} equals {@code 1.00});</li>
+   *   <li>a temporal item is keyed at the precision of its type, which a value of another precision has to be narrowed to.</li>
+   * </ul>
+   *
+   * @param typeName     the label the index is read through
+   * @param propertyName the LIST property
+   */
+  public boolean isByItemKeyExact(final String typeName, final String propertyName) {
+    final DocumentType type = database != null ? database.getSchema().getTypeOrNull(typeName) : null;
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(propertyName) : null;
+    if (property == null || property.getType() != Type.LIST || property.getOfType() == null)
+      return false;
+    final Type itemType = Type.getTypeByName(property.getOfType());
+    return itemType == Type.STRING || itemType == Type.BYTE || itemType == Type.SHORT || itemType == Type.INTEGER
+        || itemType == Type.LONG;
   }
 
   /**
@@ -166,6 +216,17 @@ public class StatisticsProvider {
    */
   public List<IndexStatistics> getIndexesForType(final String typeName) {
     return indexStatsCache.getOrDefault(typeName, new ArrayList<>());
+  }
+
+  /**
+   * The Cypher TEXT indexes a type can be searched with, its supertypes' included (issue #13472). They are not in
+   * {@link #getIndexesForType}: a TEXT index holds the trigrams of a value, so it answers no seek and no range.
+   *
+   * @param typeName the type name
+   * @return the TEXT indexes, empty when there is none
+   */
+  public List<IndexStatistics> getTextIndexesForType(final String typeName) {
+    return textIndexStatsCache.getOrDefault(typeName, List.of());
   }
 
   /**
@@ -278,11 +339,8 @@ public class StatisticsProvider {
    * Whether any of {@code type}'s supertypes, at any depth, is itself in {@code set}.
    */
   private static boolean hasAncestorIn(final DocumentType type, final Set<DocumentType> set) {
-    for (final DocumentType superType : type.getSuperTypes()) {
-      if (set.contains(superType) || hasAncestorIn(superType, set))
-        return true;
-    }
-    return false;
+    // each type above once, whatever the number of paths that lead up to it, up to the first that is in the set
+    return TypeHierarchy.anySuperType(type, set::contains);
   }
 
   /**
@@ -314,7 +372,7 @@ public class StatisticsProvider {
 
     final double avgDegree;
     if (isEdgeType && graphStatisticsCache != null) {
-      final long currentEdgeCount = database.countType(relationshipType, false);
+      final long currentEdgeCount = database.countType(relationshipType, true);
       final long currentSourceCount = currentVertexTypeCount(sourceVertexLabel);
       final long currentTargetCount = currentVertexTypeCount(targetVertexLabel);
       final Double cached = graphStatisticsCache.getAverageDegree(cacheKey, currentEdgeCount, currentSourceCount, currentTargetCount);
@@ -346,7 +404,7 @@ public class StatisticsProvider {
     if (!(schema.getTypeOrNull(relationshipType) instanceof EdgeType))
       return 10.0; // Fallback: no edge type found
 
-    final long edgeCount = database.countType(relationshipType, false);
+    final long edgeCount = database.countType(relationshipType, true);
     if (edgeCount == 0) {
       return 0.0; // No edges exist
     }
@@ -371,7 +429,8 @@ public class StatisticsProvider {
 
     // If no vertex labels provided, estimate using all vertices
     if (sourceVertexCount == 0 && targetVertexCount == 0) {
-      // Collect all vertex type counts
+      // Collect all vertex type counts. A sum over EVERY vertex type, so each one is counted on its own buckets: a polymorphic
+      // count here would charge the vertices of a subtype once more for each of its ancestors
       long totalVertexCount = 0;
       for (final DocumentType type : schema.getTypes()) {
         if (type instanceof VertexType) {
@@ -429,7 +488,7 @@ public class StatisticsProvider {
 
     final double mean;
     if (isEdgeType && graphStatisticsCache != null) {
-      final long currentEdgeCount = database.countType(edgeType, false);
+      final long currentEdgeCount = database.countType(edgeType, true);
       final Double cached = graphStatisticsCache.getMeanEdgesPerConnectedPair(edgeType, currentEdgeCount);
       if (cached != null) {
         mean = cached;
@@ -458,7 +517,7 @@ public class StatisticsProvider {
     final Schema schema = database.getSchema();
     if (!(schema.getTypeOrNull(vertexLabel) instanceof VertexType))
       return 0;
-    return database.countType(vertexLabel, false);
+    return database.countType(vertexLabel, true);
   }
 
   /**
@@ -478,8 +537,8 @@ public class StatisticsProvider {
    * Calculates mean edges per connected pair by sampling edges of the type and counting how many
    * distinct (out, in) pairs they resolve to.
    * <p>
-   * The sample is the first {@value #MULTIPLICITY_SAMPLE_LIMIT} edges in storage order, not a
-   * uniform or reservoir sample - edges for one pair are often created (and therefore stored)
+   * The sample is the first {@value #MULTIPLICITY_SAMPLE_LIMIT} edges in storage order (the type's own buckets, then its
+   * subtypes'), not a uniform or reservoir sample - edges for one pair are often created (and therefore stored)
    * together, so a prefix can over- or under-represent multiplicity depending on where the cut
    * falls relative to that clustering. Acceptable for a cost-model heuristic; not a statistically
    * unbiased estimator.
@@ -492,7 +551,9 @@ public class StatisticsProvider {
     final Set<Map.Entry<RID, RID>> distinctPairs = new HashSet<>();
     long sampledEdges = 0;
 
-    for (final Iterator<Edge> it = database.<Edge>iterateType(edgeType, false); it.hasNext(); ) {
+    // Polymorphic, as [:E] is and as the edge count this estimate is cached under: an edge supertype whose edges all live in its
+    // subtypes has an empty sample otherwise, and answers the 1.0 of a simple graph for a multigraph (issue #12280)
+    for (final Iterator<Edge> it = database.<Edge>iterateType(edgeType, true); it.hasNext(); ) {
       final Edge edge = it.next();
       distinctPairs.add(Map.entry(edge.getOut(), edge.getIn()));
       if (++sampledEdges >= MULTIPLICITY_SAMPLE_LIMIT)
@@ -515,6 +576,7 @@ public class StatisticsProvider {
   public void clear() {
     typeStatsCache.clear();
     indexStatsCache.clear();
+    textIndexStatsCache.clear();
     averageDegreeCache.clear();
     meanEdgesPerConnectedPairCache.clear();
   }

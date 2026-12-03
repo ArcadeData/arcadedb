@@ -39,7 +39,11 @@ import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.ErrorCategory;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.ObjectInUseException;
+import com.arcadedb.exception.QueryAdmissionException;
+import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.exception.ValueOutOfRangeException;
@@ -83,6 +87,7 @@ import com.arcadedb.query.sql.parser.WhereClause;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.server.ArcadeDBServer;
@@ -96,8 +101,10 @@ import io.micrometer.core.instrument.Metrics;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.StringUtils;
 
+import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigDecimal;
 import java.net.Socket;
 import java.net.SocketAddress;
@@ -147,6 +154,19 @@ public class PostgresNetworkExecutor extends Thread {
 
   public static final String PG_SERVER_VERSION = "12.0";
 
+  /**
+   * The frontend protocol version this server speaks, as PostgreSQL names it: the major version in the high half of the
+   * 32-bit value the startup packet carries, the minor one in the low half. PostgreSQL refuses a startup packet that
+   * announces any other major version (issue #12974), and so does this one.
+   */
+  static final int PG_PROTOCOL_MAJOR = 3;
+  static final int PG_PROTOCOL_MINOR = 0;
+
+  /**
+   * protocol_violation: the SQLSTATE PostgreSQL answers an unsupported frontend protocol version with.
+   */
+  static final String SQLSTATE_PROTOCOL_VIOLATION = "08P01";
+
   /** cannot_connect_now: the server is up but the database cannot take the connection at the moment (issue #10533). */
   static final String SQLSTATE_CANNOT_CONNECT_NOW = "57P03";
   /**
@@ -177,6 +197,15 @@ public class PostgresNetworkExecutor extends Thread {
   private static final AtomicLong                                     REFUSED_SINCE_WARNING     = new AtomicLong();
   /** Bind-message parameter length denoting a NULL value (wire value -1, read unsigned). */
   private static final long                                           NULL_PARAM_LENGTH = 0xFFFFFFFFL;
+  /**
+   * A Bind parameter value longer than this is read in pieces of this size, so what is held while it arrives is what has been
+   * received and not the length the message declared for it.
+   */
+  private static final int                                            BIND_VALUE_READ_STEP = 64 * 1024;
+  /** What a Bind message holds after its two names at the least: the three int16 counts of format codes, values and result formats. */
+  private static final int                                            BIND_MIN_FIELDS_LENGTH = 6;
+  /** How far an HA replica looks ahead in the received bytes for the Sync that ends a pipeline's block (issue #13760). */
+  private static final int                                            SYNC_LOOK_AHEAD_BYTES = 1024;
   private static final Object[]                                       NO_PARAMETERS     = new Object[0];
   /** PostgreSQL itself caps a statement at 65535 parameters. */
   static final int                                                    MAX_STATEMENT_PARAMETERS = 65535;
@@ -186,8 +215,11 @@ public class PostgresNetworkExecutor extends Thread {
   /** Shared between every path that refuses a statement inside an aborted transaction block (SQLSTATE 25P02). */
   private static final String                                         ABORTED_TRANSACTION_MESSAGE       =
       "current transaction is aborted, commands ignored until end of transaction block";
-  /** Case-insensitive {@code TO} separator for the {@code SET <param> TO <value>} syntax. */
-  private static final Pattern                                        SET_TO_SEPARATOR  = Pattern.compile("(?i)\\s+TO\\s+");
+  /**
+   * Case-insensitive {@code TO} separator for the {@code SET <param> TO <value>} syntax. A separator starts at the first blank of
+   * a run, so a long run of blanks that is not followed by {@code TO} is read once and not once per blank it holds.
+   */
+  private static final Pattern                                        SET_TO_SEPARATOR  = Pattern.compile("(?i)(?<!\\s)\\s++TO\\s++");
   /** Case-insensitive {@code SESSION}/{@code LOCAL} scope modifier leading a {@code SET} command (issue #6701). */
   private static final Pattern                                        SET_SCOPE_MODIFIER = Pattern.compile("(?i)^(SESSION|LOCAL)\\s+");
   private static final Pattern                                        SET_TIME_ZONE      = Pattern.compile("(?i)^TIME\\s+ZONE\\s+");
@@ -201,7 +233,6 @@ public class PostgresNetworkExecutor extends Thread {
    */
   private static final Pattern                                        SET_KEYWORD_FORM   = Pattern.compile(
       "(?is)^(?:(SESSION|LOCAL)\\s+)?(SESSION\\s+AUTHORIZATION|ROLE|NAMES|SCHEMA|SESSION\\s+CHARACTERISTICS\\s+AS\\s+TRANSACTION|TRANSACTION|CONSTRAINTS)\\s+(?!=|TO\\s)(.+)$");
-  private static final Pattern                                        SET_CONSTRAINTS_MODE = Pattern.compile("(?is)^(.+?)\\s+(DEFERRED|IMMEDIATE)$");
   private static final Pattern                                        TRANSACTION_MODE_SEPARATOR = Pattern.compile("[\\s,]+");
 
   private final ArcadeDBServer              server;
@@ -213,6 +244,8 @@ public class PostgresNetworkExecutor extends Thread {
   private boolean                           tlsActive;
   private boolean                           gssEncRequestAnswered;
   private final byte[]                      buffer                = new byte[BUFFER_LENGTH];
+  // The bytes the last readString() took off the wire, its terminator included, for the messages that account for their own length
+  private int                               lastStringBytes;
   private final Map<String, PostgresPortal> portals               = new HashMap<>();
   // Prepared statements registered by PARSE, keyed by statement name (issue #6660 / CodeRabbit on #6658).
   // Read-only after PARSE creates the entry - bindCommand() clones from here via PostgresPortal.bindFrom()
@@ -284,6 +317,12 @@ public class PostgresNetworkExecutor extends Thread {
    * {@code errorInTransaction} survives.
    */
   private boolean  skipUntilSync              = false;
+  /**
+   * The Syncs received on this connection: each closes one exchange of extended-protocol messages. Tells a statement a client
+   * parsed and bound in the same exchange from one it prepared on its own (issue #11838), see
+   * {@link PostgresPortal#preparedWhileRunning}.
+   */
+  private long     syncs                      = 0;
   /**
    * True while a simple-query message holding several statements is being run (issue #11483): its statements form one
    * implicit transaction block, as in PostgreSQL.
@@ -522,8 +561,8 @@ public class PostgresNetworkExecutor extends Thread {
                 return;
 
               switch (type) {
-              case 'P' -> parseCommand();
-              case 'B' -> bindCommand();
+              case 'P' -> parseCommand(length);
+              case 'B' -> bindCommand(length);
               case 'E' -> executeCommand();
               case 'Q' -> queryCommand();
               case 'S' -> syncCommand();
@@ -586,6 +625,7 @@ public class PostgresNetworkExecutor extends Thread {
     if (DEBUG)
       LogManager.instance().log(this, Level.INFO, "PSQL: sync (thread=%s)", Thread.currentThread().threadId());
 
+    ++syncs;
     if (skipUntilSync || errorInTransaction) {
       // DISCARDED PREVIOUS MESSAGES TILL THIS POINT. The block the discarded messages belonged to goes with
       // them: PostgreSQL rolls back the WHOLE run of extended-protocol messages this Sync terminates when any
@@ -730,7 +770,7 @@ public class PostgresNetworkExecutor extends Thread {
         // already ran it) reuses the materialized result instead of running it again: issue #6458's follow-up
         // Execute(s) depend on this same fullResultSet being run exactly once.
         try {
-          beginImplicitTransactionBlock(portal);
+          beginImplicitTransactionBlock(portal, portalName);
           final Map<String, PostgresType> fixedColumns = fixedColumnsOf(portal, true);
           if (fixedColumns != null)
             // A projection of declared properties names its columns from the schema (issue #6659): the statement is
@@ -811,7 +851,14 @@ public class PostgresNetworkExecutor extends Thread {
         else {
           // A catalog query whose filters are bound parameters is answered at Execute, but the columns are those of
           // the emulated catalog relation whatever the filter values are, so they can be named now (issue #8379)
-          portal.columns = describeCatalogColumns(portal.query);
+          try {
+            portal.columns = describeCatalogColumns(portal.query);
+          } catch (final Exception e) {
+            // Evaluating the catalog is a statement: one that is not admitted, or is stopped, is answered with the error
+            setExtendedProtocolError();
+            writeError(ERROR_SEVERITY.ERROR, clientMessage("Error on describing query: " + e.getMessage(), e), sqlStateFor(e));
+            return;
+          }
         }
       }
 
@@ -838,12 +885,16 @@ public class PostgresNetworkExecutor extends Thread {
    * A client that describes a NAMED statement through a portal may keep that description for the statement and apply
    * it to every later Bind/Execute without describing again, which is what pgjdbc does from its prepareThreshold-th
    * execution on (issue #9009). The layout just announced is therefore recorded as the statement's own, so the later
-   * portals serialize their rows under it instead of under the columns of whichever rows they return.
+   * portals serialize their rows under it instead of under the columns of whichever rows they return. Only such a client's
+   * description promises a layout every record fits, and only it is recorded ({@link #mayKeepDescribedLayout}). The portal of a
+   * statement prepared on its own was typed from its own rows (v as an int4, say), which is no promise for the next portal's
+   * rows: recorded, it would hold a later 5000000000, bool or list to that int4 and a later Describe('S') would announce it
+   * (issue #11838). Such a statement's later portals are described again, each from its own rows.
    */
   private static void rememberDescribedLayout(final PostgresPortal portal) {
     final PostgresPortal statement = portal.statement;
-    if (statement == null || !statement.namedStatement || statement.columnsDescribed || portal.catalogQuery
-        || portal.columns == null || portal.columns.isEmpty())
+    if (!mayKeepDescribedLayout(portal) || statement.columnsDescribed || portal.catalogQuery || portal.columns == null
+        || portal.columns.isEmpty())
       return;
     // a copy: the portal keeps adjusting its own map, the statement's layout is a promise that must not move
     statement.columns = new LinkedHashMap<>(portal.columns);
@@ -860,7 +911,7 @@ public class PostgresNetworkExecutor extends Thread {
    * returned by the query" rather than yielding an empty result. Only two things reach here with no column
    * to name - a command with nothing to return ({@code {cypher} CREATE (n)}) and a query whose rows simply
    * did not match, an unmodelled catalog relation included (issue #6412, pinned by
-   * {@code Issue6412CatalogIT.anUnmodelledCatalogRelationIsDeclinedRatherThanGuessedAt}) - and for a
+   * {@code PostgresCatalogIT.anUnmodelledCatalogRelationIsDeclinedRatherThanGuessedAt}) - and for a
    * language this server does not parse, nothing distinguishes them: the row count cannot, since both come
    * back empty, and the query text cannot without a parser per language. Announcing an empty result set is
    * the answer that is merely uninformative for the first and correct for the second; {@code NoData} would
@@ -925,12 +976,18 @@ public class PostgresNetworkExecutor extends Thread {
    * it. A non-idempotent statement is forwarded only outside an explicit transaction block. Inside one it runs in the
    * follower's own transaction, which commits through Raft at COMMIT, because the forward commits it on the leader as a
    * request of its own: a ROLLBACK would not undo it and the block would not be atomic (issue #10040, where the simple
-   * protocol still does that).
+   * protocol still does that). The same holds inside the implicit block of a pipeline declared one block
+   * ({@link #keepTheBlocksWritesOnThisReplica(String)}), which its Sync commits or discards as a whole (issue #13760).
    */
   private boolean mustForwardToTheLeader(final Statement statement) {
-    if (!statement.isDDL() && (statement.isIdempotent() || explicitTransactionStarted))
+    if (!statement.isDDL() && (statement.isIdempotent() || explicitTransactionStarted || runsInABlockOfSeveralStatements()))
       return false;
     return isHAFollower();
+  }
+
+  /** True when the connection's transaction ends as one block of several statements. See {@link TransactionContext#isEndedAsOneBlock()}. */
+  private boolean runsInABlockOfSeveralStatements() {
+    return database.isTransactionActive() && ((DatabaseInternal) database).getTransaction().isEndedAsOneBlock();
   }
 
   /** True when this connection's database is replicated and this server is not its leader. */
@@ -965,24 +1022,64 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   /**
+   * True when the client may keep the description of this portal for every later portal of its statement, executed with no
+   * Describe of its own: pgjdbc from its prepareThreshold-th execution, Npgsql's auto-prepare. Both prepare a statement in the
+   * exchange that first runs it, Parse, Bind, Describe('P') and Execute before one Sync, and so does node-postgres for a named
+   * query, which describes every portal but cannot be told apart from them. A row type promised to them for an undeclared
+   * property must hold for the rows of every later execution, whatever its parameters, which only text does (issue #9009): a
+   * schemaless property can hold an int4 in one record and an int8, a float8, a bool or a list in the next, and a 0A000 there,
+   * which only pgjdbc outside a transaction block answers by preparing again, failed every other client (issue #11838).
+   * <p>
+   * A statement prepared on its own, Parse (and maybe Describe('S')) then Sync, is described portal by portal from the rows, as
+   * the unnamed statement is: its client - libpq's PQexecPrepared, psycopg, pgx's ExecPrepared - describes each portal it runs,
+   * and the clients that keep one description for it (pgx's statement cache, Npgsql's Prepare(), asyncpg, tokio-postgres) keep
+   * the answer to that Describe('S'), which names the columns from the schema, undeclared properties as text, and which every
+   * later portal is held to ({@link PostgresPortal#columnsDescribed}).
+   * <p>
+   * <b>What a wrong guess costs.</b> The wire does not say what a client does with a description, so the split can be wrong in
+   * two directions:
+   * <ul>
+   * <li>A client that describes every portal is taken for one that keeps the first answer: node-postgres's named query, libpq in
+   * pipeline mode (psycopg's pipeline can put Parse and the first Bind before one Sync), a preparing exchange whose Bind an
+   * earlier error had the server skip (the flag is set before the skip, so it counts), a Bind sent before the Sync of its Parse
+   * for any other reason. The cost is the #9009 layout: an undeclared property read as text where a native type was possible.
+   * Text carries every value, so this never fails and never misreads a value, and it is what main answered for every named
+   * statement.</li>
+   * <li>A client that keeps one portal's description is taken for one that describes every portal: it would have to Parse
+   * and Sync on its own, describe a portal, then run later portals with no Describe of their own and decode them with that
+   * first answer. No driver known to do so: libpq always describes the portal it runs, and the drivers that keep a description
+   * either take it from Describe('S') (pinned to the schema, above) or prepare in the exchange that runs the statement (pgjdbc,
+   * Npgsql). Such a client would get each later portal under its own rows' types and could fail to decode one whose types
+   * changed: that direction is not covered, and no layout chosen at the first Describe('P') could cover it without giving up
+   * native types for libpq, since the two send the same messages until the later Execute.</li>
+   * </ul>
+   * The flag is settled by the first Bind of the exchange that parsed the statement, before that Bind's portal can be
+   * described, and a later exchange never changes it: every portal of one statement is classified the same way.
+   */
+  private static boolean mayKeepDescribedLayout(final PostgresPortal portal) {
+    return portal.statement != null && portal.statement.namedStatement && portal.statement.preparedWhileRunning;
+  }
+
+  /**
    * Resolves the columns a materialized portal must be announced under, from the rows it actually produced.
    * A catalog answer keeps its own columns, which are fixed by the catalog table being emulated rather than
    * by whichever rows happened to match; a query that came back empty falls back to the schema, so a client
    * probing a shape with {@code WHERE 1=0} or {@code LIMIT 0} still gets a typed result set.
    *
-   * @param announced true when these columns are about to be sent to the client in a RowDescription (Describe 'P'),
-   *                  which a client may keep for the statement: only then are the undeclared properties of a named
-   *                  statement held to the layout every record fits (issue #9009). Execute announces nothing, so
-   *                  it types the columns from the rows themselves.
+   * @param announced true when these columns are about to be sent to the client in a RowDescription (Describe 'P'). The
+   *                  undeclared properties are then held to the layout every record fits (issue #9009) when the client may
+   *                  keep that description for the statement's later portals: see {@link #mayKeepDescribedLayout}.
+   *                  Otherwise, and on an Execute, which announces nothing, the columns are typed from the rows themselves,
+   *                  as the unnamed statement's are (issue #11838).
    */
   private void resolvePortalColumns(final PostgresPortal portal, final boolean announced) {
     final List<Result> rows = portal.fullResultSet != null ? portal.fullResultSet : Collections.emptyList();
+    final boolean stableLayout = announced && mayKeepDescribedLayout(portal);
     if (!portal.catalogQuery || portal.columns == null)
-      portal.columns = getColumns(rows, resolveQueryTargetType(portal), resolveAliasToSourceProperty(portal),
-          announced && portal.statement != null && portal.statement.namedStatement);
+      portal.columns = getColumns(rows, resolveQueryTargetType(portal), resolveAliasToSourceProperty(portal), stableLayout);
     if (!portal.catalogQuery)
       applyDeclaredColumns(portal.sqlStatement, rows, portal.columns);
-    if (announced && portal.statement != null && portal.statement.namedStatement && !portal.catalogQuery)
+    if (stableLayout && !portal.catalogQuery)
       stabilizeProjectedUndeclaredColumns(portal.sqlStatement, resolveQueryTargetType(portal), portal.columns);
     if (portal.columns.isEmpty() && rows.isEmpty()) {
       final Map<String, PostgresType> schemaColumns = resolveEmptyResultSchemaColumns(portal.query, portal.language,
@@ -1048,7 +1145,7 @@ public class PostgresNetworkExecutor extends Thread {
       // Not "apply, then decide": applyTransactionControl() clears the marker it acted on, so a guard inside
       // beginImplicitTransactionBlock() reading portal.transactionControl afterwards would never see one.
       if (!applyTransactionControl(portal))
-        beginImplicitTransactionBlock(portal);
+        beginImplicitTransactionBlock(portal, null);
       // A SET is applied here and not at Parse (issue #8135), for the same reason as the transaction control above.
       applyPendingSetting(sessionSettings, portal);
       if (portal.sessionCommand != null) {
@@ -1305,7 +1402,8 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   private CommandContext createCommandContext() {
-    CommandContext commandContext = new BasicCommandContext();
+    final BasicCommandContext commandContext = new BasicCommandContext();
+    commandContext.setDatabase(database);
     commandContext.setConfiguration(server.getConfiguration());
     return commandContext;
   }
@@ -1388,13 +1486,16 @@ public class PostgresNetworkExecutor extends Thread {
    * already open is joined. The last statement of the message needs none - nothing after it can fail - and an explicit block
    * is open already.
    * <p>
-   * Unlike {@link #beginImplicitTransactionBlock(PostgresPortal)} a read is not exempted: {@code isIdempotent()} classifies a
+   * Unlike {@link #beginImplicitTransactionBlock(PostgresPortal, String)} a read is not exempted: {@code isIdempotent()} classifies a
    * statement by its own syntax, so a {@code SELECT} calling a library function whose body inserts reads as a read, and its
    * write committed on its own, out of reach of the error that failed the message (#11483 review). The pipeline keeps the
    * exemption because nearly all JDBC reads arrive there; a message of several statements is rare enough that a transaction
    * around a read in it costs nothing that matters.
    */
   private void beginSimpleQueryBlock() {
+    // A simple query interleaved into a pipeline's implicit block joins it, writes of the pipeline included (issue #13222)
+    if (database.isTransactionActive())
+      endImplicitOnceItHoldsEarlierWrites();
     if (!simpleQueryBlockContinues)
       return;
     if (!database.isTransactionActive())
@@ -1542,7 +1643,13 @@ public class PostgresNetworkExecutor extends Thread {
       } else {
         // A query about the emulated system catalog, which every client sends and which ArcadeDB's own SQL
         // engine has no tables for (issue #6412).
-        catalogAnswer = handleCatalogQuery(query.query);
+        // The catalog is evaluated here rather than by the engine, so a statement it may answer takes its admission slot and
+        // is listed before it is looked at, and keeps both when the engine runs it after all
+        if (PostgresCatalog.mightBeEvaluated(query.query)) {
+          admission = QueryAdmissionGate.getInstance().admit();
+          statement = startStatement(query.language, query.query);
+          catalogAnswer = answerCatalogQuery(query.query, NO_PARAMETERS);
+        }
         if (catalogAnswer != null) {
           resultSet = new IteratorResultSet(catalogAnswer.rows().iterator());
         } else {
@@ -1558,8 +1665,10 @@ public class PostgresNetworkExecutor extends Thread {
             resultSet = new IteratorResultSet(Collections.emptyIterator());
           } else {
             beginSimpleQueryBlock();
-            admission = QueryAdmissionGate.getInstance().admit();
-            statement = startStatement(query.language, query.query);
+            if (statement == null) {
+              admission = QueryAdmissionGate.getInstance().admit();
+              statement = startStatement(query.language, query.query);
+            }
             resultSet = database.command(query.language, toEngineText(query.language, query.query), server.getConfiguration());
           }
         }
@@ -1763,9 +1872,28 @@ public class PostgresNetworkExecutor extends Thread {
    * @return the answer, or null when the query is not about the catalog at all and must be executed normally
    */
   private CatalogAnswer handleCatalogQuery(final String query, final Object... parameters) {
-    if (!PostgresCatalog.mightBeAnswered(query))
+    if (!PostgresCatalog.mightBeEvaluated(query))
       return null;
 
+    // The Describe or Execute of a portal that runs as a statement: it already holds a slot, is listed and is timed
+    if (runningStatement != null)
+      return answerCatalogQuery(query, parameters);
+
+    // A Parse, the Describe of a prepared statement or the Execute of an answer given at Parse run no statement of their own,
+    // yet the catalog is evaluated here: it takes an admission slot (issue #9518), is listed and stopped like a statement
+    // (issue #9689) and runs under the statement timeout (issue #9329) for as long as that takes
+    final long callerTimeout = CommandTimeoutOverride.get();
+    publishStatementTimeout();
+    try (final QueryAdmissionGate.Ticket ignored = QueryAdmissionGate.getInstance().admit();
+        final RunningStatement ignoredStatement = startStatement(PostgresQueryLanguages.SQL, query)) {
+      return answerCatalogQuery(query, parameters);
+    } finally {
+      CommandTimeoutOverride.set(callerTimeout);
+    }
+  }
+
+  /** {@link #handleCatalogQuery} for a caller that already runs the query as a statement and knows it may be answered. */
+  private CatalogAnswer answerCatalogQuery(final String query, final Object[] parameters) {
     if (DEBUG)
       LogManager.instance().log(this, Level.INFO, "PSQL: handling catalog query: %s (thread=%s)", query,
           Thread.currentThread().threadId());
@@ -1835,13 +1963,45 @@ public class PostgresNetworkExecutor extends Thread {
    * to that accessor's element/content precedence, and narrowing it for issue #5613 silently dropped every
    * flattened column here. Element names come first so the column order matches what this surface has
    * always emitted.
+   * <p>
+   * Fast path: for a plain record row ({@link ResultInternal#isPlainRecordRow(Result)}) the names are the keys of
+   * {@code rowProperties} itself, returned as that map's live {@code keySet()} with no copy and no walk over the record, in the
+   * order the record lists them (issue #13012). It is only valid for such a row; every other shape (a row with values of its own,
+   * a removed property, a subclass, a row without a record) takes the union above. The caller must not change
+   * {@code rowProperties} while it iterates the result.
+   *
+   * @param rowProperties the row's properties as {@link ResultInternal#propertiesOf(Result)} read them
    */
-  private Set<String> columnNamesOf(final Result row) {
+  static Set<String> columnNamesOf(final Result row, final Map<String, Object> rowProperties) {
+    // A plain row over a record: the row's properties, already read for the values, are those names (issue #13012), so listing them
+    // again would walk the record header twice more for every row of the result
+    if (ResultInternal.isPlainRecordRow(row))
+      return rowProperties.keySet();
+
     final Set<String> names = new LinkedHashSet<>();
-    if (row.isElement())
-      names.addAll(row.getElement().get().getPropertyNames());
+    if (row.isElement()) {
+      final Set<String> excludes = projectionExcludes(row);
+      for (final String name : row.getElement().get().getPropertyNames())
+        if (excludes == null || !excludes.contains(name))
+          names.add(name);
+    }
     names.addAll(row.getPropertyNames());
     return names;
+  }
+
+  /**
+   * The aliases a {@code SELECT *, !name} projection excluded from the row's backing element, or null. The element still holds
+   * them, so every read this surface makes straight off the element has to skip them, or the excluded column is announced and
+   * its stored value sent (issue #11941). The row's own content still answers: a later item of the projection may write the
+   * same alias.
+   */
+  private static Set<String> projectionExcludes(final Result row) {
+    return row instanceof ResultInternal internal ? internal.getProjectionExcludes() : null;
+  }
+
+  private static boolean isExcludedFromElement(final Result row, final String name) {
+    final Set<String> excludes = projectionExcludes(row);
+    return excludes != null && excludes.contains(name);
   }
 
   /**
@@ -1956,11 +2116,28 @@ public class PostgresNetworkExecutor extends Thread {
     final Map<String, Class<?>> lastScalarClass = new HashMap<>();
 
     boolean atLeastOneElement = false;
+    // the system columns every element row's projection excluded (SELECT *, !@rid): not announced (issue #11941)
+    Set<String> excludedSystemColumns = null;
     for (final Result row : resultSet) {
-      if (row.isElement())
+      if (row.isElement()) {
+        final Set<String> excludes = projectionExcludes(row);
+        if (!atLeastOneElement)
+          excludedSystemColumns = excludes != null ? new HashSet<>(excludes) : null;
+        else if (excludedSystemColumns != null) {
+          if (excludes == null)
+            excludedSystemColumns = null;
+          else
+            excludedSystemColumns.retainAll(excludes);
+        }
         atLeastOneElement = true;
+      }
 
-      for (final String p : columnNamesOf(row)) {
+      // The row's properties are read once, not once per column: a row backed by a stored record answers a name by walking
+      // the record header from its first byte until it meets the name, so a row of P columns cost P walks of the same record.
+      // The columns are typed from every row (issue #9009), so the walk was paid once per row per column (#12558).
+      final Map<String, Object> rowProperties = ResultInternal.propertiesOf(row);
+
+      for (final String p : columnNamesOf(row, rowProperties)) {
         // Determine the PostgreSQL type based on the actual value.
         // Arrays/collections use proper array type codes; native scalar types (numeric, boolean,
         // temporal) are advertised with their native OID so Postgres clients (psycopg, JDBC, ...)
@@ -1968,7 +2145,7 @@ public class PostgresNetworkExecutor extends Thread {
         // round-trip through clients as strings and parameter comparisons fail silently.
         // EMBEDDED documents and MAP values (issue #5253) are advertised as JSON so clients parse
         // the nested object instead of re-escaping it as an opaque VARCHAR string.
-        final Object value = row.getProperty(p);
+        final Object value = propertyOf(row, p, rowProperties);
         final boolean known = columns.containsKey(p);
         if (value == null) {
           if (!known) {
@@ -2022,9 +2199,12 @@ public class PostgresNetworkExecutor extends Thread {
     }
 
     if (atLeastOneElement) {
-      columns.put(RID_PROPERTY, PostgresType.VARCHAR);
-      columns.put(TYPE_PROPERTY, PostgresType.VARCHAR);
-      columns.put(CAT_PROPERTY, PostgresType.CHAR);
+      if (excludedSystemColumns == null || !excludedSystemColumns.contains(RID_PROPERTY))
+        columns.put(RID_PROPERTY, PostgresType.VARCHAR);
+      if (excludedSystemColumns == null || !excludedSystemColumns.contains(TYPE_PROPERTY))
+        columns.put(TYPE_PROPERTY, PostgresType.VARCHAR);
+      if (excludedSystemColumns == null || !excludedSystemColumns.contains(CAT_PROPERTY))
+        columns.put(CAT_PROPERTY, PostgresType.CHAR);
     }
 
     return columns;
@@ -2046,7 +2226,8 @@ public class PostgresNetworkExecutor extends Thread {
 
   /**
    * The schema type a SELECT statement's simple FROM target names, or null when the target is not a plain
-   * "FROM &lt;type&gt;" (a subquery, a function call, a RID, a MATCH, ...) or does not resolve to a known type.
+   * "FROM &lt;type&gt;" (a subquery, a function call, a RID, a MATCH, ...), does not resolve to a known type, or names
+   * a type whose declarations are not used for this user ({@link #mayDescribeFrom}).
    * Resolved once per query and passed into {@link #getColumns(List, DocumentType)} as the fallback source for
    * a row that is not itself an element (issue #6447).
    */
@@ -2062,7 +2243,21 @@ public class PostgresNetworkExecutor extends Thread {
     // getTypeOrNull, not getType: the identifier is very often not a registered type name at all (a bucket, a
     // catalog target, a typo, a RID-producing expression, ...), which getType() reports by throwing - control
     // flow this resolution runs on every query and so should not pay exception overhead for.
-    return database.getSchema().getTypeOrNull(item.getIdentifier().getStringValue());
+    final DocumentType type = database.getSchema().getTypeOrNull(item.getIdentifier().getStringValue());
+    return type != null && mayDescribeFrom(type) ? type : null;
+  }
+
+  /**
+   * Whether the columns announced to the session's user may be named and typed from what {@code type} declares: the user may
+   * read the type, or a type below it, whose own declarations include them. Answered from the grants alone, so it holds for
+   * every type, whatever its records and buckets are.
+   * <p>
+   * For a readable type nothing is allocated: the sub types are walked only when the type itself is not readable.
+   */
+  private boolean mayDescribeFrom(final DocumentType type) {
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
+    return SecurityHelper.canAccessType(user, type, SecurityDatabaseUser.ACCESS.READ_RECORD) || TypeHierarchy.anySubType(type,
+        subType -> SecurityHelper.canAccessType(user, subType, SecurityDatabaseUser.ACCESS.READ_RECORD));
   }
 
   /**
@@ -2302,6 +2497,9 @@ public class PostgresNetworkExecutor extends Thread {
       Arrays.fill(probe, "");
       try {
         answer = handleCatalogQuery(query, probe);
+      } catch (final QueryAdmissionException | TimeoutException | QueryTerminatedException e) {
+        // not a shape whose columns cannot be named: the statement was not admitted or was stopped, which the client is told
+        throw e;
       } catch (final RuntimeException e) {
         if (DEBUG)
           LogManager.instance().log(this, Level.INFO, "PSQL: cannot name the columns of catalog query '%s': %s", query, e.getMessage());
@@ -2421,13 +2619,14 @@ public class PostgresNetworkExecutor extends Thread {
   /**
    * Discovers the columns of a type from a sample row (ArcadeDB is schema-less, so actual data may carry
    * dynamically-added properties) or, when the type is empty, from the declared properties plus the system
-   * columns. Returns null when the name does not identify a type.
+   * columns. Returns null when the name does not identify a type, or one whose declarations are not used for this
+   * user ({@link #mayDescribeFrom}): the two are answered alike.
    */
   private Map<String, PostgresType> getColumnsFromType(final String typeName) {
     try {
       // First verify the type exists
       final DocumentType docType = database.getSchema().getType(typeName);
-      if (docType == null) {
+      if (docType == null || !mayDescribeFrom(docType)) {
         return null;
       }
 
@@ -2506,14 +2705,19 @@ public class PostgresNetworkExecutor extends Thread {
    * {@code HashSet}, whose iteration order would make an exported column order vary from run to run.
    */
   private static void collectDeclaredColumns(final DocumentType docType, final Map<String, PostgresType> columns) {
+    collectOwnDeclaredColumns(docType, columns);
+    // each super type once, whatever the number of paths that lead up to it
+    for (final DocumentType superType : TypeHierarchy.allSuperTypes(docType))
+      collectOwnDeclaredColumns(superType, columns);
+  }
+
+  private static void collectOwnDeclaredColumns(final DocumentType docType, final Map<String, PostgresType> columns) {
     for (final String propName : docType.getPropertyNames()) {
       final Property prop = docType.getProperty(propName);
       columns.putIfAbsent(propName, prop != null && prop.getType() != null
           ? PostgresType.getTypeFromArcade(prop.getType(), prop.getOfType())
           : PostgresType.VARCHAR);
     }
-    for (final DocumentType superType : docType.getSuperTypes())
-      collectDeclaredColumns(superType, columns);
   }
 
   /**
@@ -3036,9 +3240,10 @@ public class PostgresNetworkExecutor extends Thread {
     bufferValues.putShort((short) columns.size()); // Int16 The number of column values that follow (possibly zero).
 
     int colIndex = 0;
+    final Map<String, Object> properties = ResultInternal.propertiesOf(row);
     for (final Map.Entry<String, PostgresType> postgresTypeEntry : columns.entrySet()) {
       final String propertyName = postgresTypeEntry.getKey();
-      final Object value = columnValue(row, propertyName);
+      final Object value = columnValue(row, propertyName, properties);
 
       final PostgresType columnType = postgresTypeEntry.getValue();
       if (resolveResultFormat(resultFormats, colIndex++) == 1)
@@ -3070,9 +3275,14 @@ public class PostgresNetworkExecutor extends Thread {
    * The value a row carries for a column: the property of that name, or for the metadata columns ({@code @rid},
    * {@code @type}, {@code @cat}, {@code @in}, {@code @out}) what the row's element answers. Shared by the
    * {@code DataRow} writer and by {@code COPY ... TO STDOUT} (issue #7188), so the two encode the same value for
-   * the same column.
+   * the same column. The row's properties are read once by the caller, not once per column: asking the record for every
+   * column walked the record header once per column, so the time per row grew with P squared (#12558).
    */
-  private static Object columnValue(final Result row, final String propertyName) {
+  // Package-private, not private, only so PostgresOnePassRowReadTest can call it: visible for testing
+  static Object columnValue(final Result row, final String propertyName, final Map<String, Object> properties) {
+    // a column the projection excluded is not read off the element (issue #11941): only what the row itself wrote answers
+    if (row.isElement() && isExcludedFromElement(row, propertyName))
+      return propertyOf(row, propertyName);
     return switch (propertyName) {
       case RID_PROPERTY -> row.isElement() ? row.getElement().get().getIdentity() : row.getProperty(propertyName);
       case TYPE_PROPERTY -> row.isElement() ? row.getElement().get().getTypeName() : row.getProperty(propertyName);
@@ -3109,14 +3319,41 @@ public class PostgresNetworkExecutor extends Thread {
         yield row.getProperty(propertyName);
       }
       default -> {
-        Object v = row.getProperty(propertyName);
+        Object v = propertyOf(row, propertyName, properties);
         // When content map exists but doesn't have the property (e.g., OpenCypher RETURN n
         // sets content with variable name but element has the actual properties), fall back to element
-        if (v == null && row.isElement())
+        // ...but only for a name the row does not list: a null the row wrote itself (a projection that set the column to
+        // null) is the row's answer and must not be replaced by the element's value. Before #12558 the fallback fired on
+        // any null, which answered such a column with the element's property instead.
+        if (v == null && row.isElement() && !properties.containsKey(propertyName))
           v = row.getElement().get().get(propertyName);
         yield v;
       }
     };
+  }
+
+  /**
+   * The property of a row, a lazy multi-value read as the list of its elements (issue #11957, see
+   * {@link PostgresType#materializeLazyMultiValue}). In a projection row the list replaces the value, so the DataRow writer
+   * serializes the elements the column was typed from: the iterator of a nested result set cannot be walked twice.
+   */
+  private static Object propertyOf(final Result row, final String name) {
+    return propertyOf(row, name, null);
+  }
+
+  /**
+   * The property of a row, a lazy multi-value read as the list of its elements (issue #11957, see
+   * {@link PostgresType#materializeLazyMultiValue}). In a projection row the list replaces the value, so the DataRow writer
+   * serializes the elements the column was typed from: the iterator of a nested result set cannot be walked twice.
+   *
+   * @param properties the row's properties already read, or null to read the one property the name asks for
+   */
+  private static Object propertyOf(final Result row, final String name, final Map<String, Object> properties) {
+    final Object value = properties != null && properties.containsKey(name) ? properties.get(name) : row.getProperty(name);
+    final Object list = PostgresType.materializeLazyMultiValue(value);
+    if (list != value && !row.isElement() && row instanceof ResultInternal internal)
+      internal.setProperty(name, list);
+    return list;
   }
 
   // ---- COPY ... TO STDOUT (issue #7188) ----
@@ -3255,14 +3492,15 @@ public class PostgresNetworkExecutor extends Thread {
 
       checkRowFitsAnnouncedColumns(row, columns);
 
+      final Map<String, Object> properties = ResultInternal.propertiesOf(row);
       if (binary) {
         payload.putShort((short) names.length);
         for (int i = 0; i < names.length; i++)
-          types[i].serializeAsBinary(types[i], payload, columnValue(row, names[i]));
+          types[i].serializeAsBinary(types[i], payload, columnValue(row, names[i], properties));
         appendCopyData(out, payload);
       } else {
         for (int i = 0; i < names.length; i++)
-          texts[i] = types[i].toText(types[i], columnValue(row, names[i]));
+          texts[i] = types[i].toText(types[i], columnValue(row, names[i], properties));
         copy.appendRow(line, texts, names);
         encoded = appendCopyData(out, line, encoder, encoded);
       }
@@ -3299,15 +3537,17 @@ public class PostgresNetworkExecutor extends Thread {
    * <p>
    * A query whose projection already names its columns cannot trip this - its rows carry exactly those - so the
    * check costs a map lookup per property on the paths where it can never fire. Both the element's properties and
-   * the result's own are walked, deliberately: that is exactly what {@link #columnNamesOf(Result)} feeds the map
+   * the result's own are walked, deliberately: that is exactly what {@link #columnNamesOf(Result, Map)} feeds the map
    * this checks against, so the two can never disagree about what a row carries. They are walked rather than
    * unioned through that method because this runs per row on the bulk path and the union allocates a set.
    */
   private static void checkRowFitsAnnouncedColumns(final Result row, final Map<String, PostgresType> columns) {
-    if (row.isElement())
+    if (row.isElement()) {
+      final Set<String> excludes = projectionExcludes(row);
       for (final String name : row.getElement().get().getPropertyNames())
-        if (!columns.containsKey(name))
+        if (!columns.containsKey(name) && (excludes == null || !excludes.contains(name)))
           throw unannouncedCopyColumn(name, columns);
+    }
     for (final String name : row.getPropertyNames())
       if (!columns.containsKey(name))
         throw unannouncedCopyColumn(name, columns);
@@ -3372,16 +3612,37 @@ public class PostgresNetworkExecutor extends Thread {
     out.clear();
   }
 
-  private void bindCommand() {
+  /**
+   * @param messageBodyLength the bytes the message declared after its length field: every size and count inside it has to fit in
+   *                          what is left of them, so nothing is sized from a number the message cannot back
+   */
+  private void bindCommand(final long messageBodyLength) {
     // Track read progress so a mid-message exception can drain the remaining Bind bytes
     // and keep the channel aligned for the next message.
     int totalParamValues = 0;
     int paramsConsumed = 0;
     boolean resultFormatSectionRead = false;
+    // The bytes of the message not read yet
+    long bytesLeft = messageBodyLength;
     try {
       // BIND
-      final String portalName = readString();
-      final String sourcePreparedStatement = readString();
+      final String portalName = readString(bytesLeft);
+      if (portalName == null) {
+        refuseMessageAndClose("bind message has a portal name that is too long or not terminated within the message");
+        return;
+      }
+      bytesLeft -= lastStringBytes;
+      final String sourcePreparedStatement = readString(bytesLeft);
+      if (sourcePreparedStatement == null) {
+        refuseMessageAndClose("bind message has a statement name that is too long or not terminated within the message");
+        return;
+      }
+      bytesLeft -= lastStringBytes;
+      if (bytesLeft < BIND_MIN_FIELDS_LENGTH) {
+        // The names left no room for the three counts that follow them
+        refuseMessageAndClose("bind message is shorter than its contents");
+        return;
+      }
 
       // THE DESTINATION PORTAL IS INVALIDATED BEFORE ANYTHING THAT CAN FAIL (issue #8071), the Bind-side twin of
       // parseCommand()'s rule for prepared statements (issue #7906). The registration further down runs only on
@@ -3414,6 +3675,9 @@ public class PostgresNetworkExecutor extends Thread {
       // If the prepared statement is missing/closed, use a consume-only throwaway portal to drain parameters
       // off the wire and avoid channel framing corruption, without resurrecting any previously bound portal.
       final PostgresPortal preparedStatement = preparedStatements.get(sourcePreparedStatement);
+      if (preparedStatement != null && preparedStatement.parsedAtSync == syncs)
+        // run by the exchange that parsed it, even when an earlier failure has that exchange skip this Bind (issue #11838)
+        preparedStatement.preparedWhileRunning = true;
       final PostgresPortal portal = preparedStatement != null ? PostgresPortal.bindFrom(preparedStatement) : new PostgresPortal("", "sql");
 
       if (DEBUG)
@@ -3422,18 +3686,31 @@ public class PostgresNetworkExecutor extends Thread {
                 Thread.currentThread().threadId());
 
       final int paramFormatCount = channel.readUnsignedShort();
+      bytesLeft -= 2;
       if (DEBUG)
         LogManager.instance().log(this, Level.INFO, "PSQL: bind paramFormatCount=%d (thread=%s)",
             paramFormatCount, Thread.currentThread().threadId());
+      // What has to follow the format codes: the parameter count and the result format count
+      if (paramFormatCount * 2L + 4 > bytesLeft) {
+        refuseMessageAndClose("bind message declares " + paramFormatCount + " parameter formats, more than its length holds");
+        return;
+      }
       if (paramFormatCount > 0) {
         portal.parameterFormats = new ArrayList<>(paramFormatCount);
         for (int i = 0; i < paramFormatCount; i++) {
           final int formatCode = channel.readUnsignedShort();
           portal.parameterFormats.add(formatCode);
         }
+        bytesLeft -= paramFormatCount * 2L;
       }
 
       final int paramValuesCount = channel.readUnsignedShort();
+      bytesLeft -= 2;
+      // A value takes at least its 4-byte length, and the result format count follows the values
+      if (paramValuesCount * 4L + 2 > bytesLeft) {
+        refuseMessageAndClose("bind message declares " + paramValuesCount + " parameters, more than its length holds");
+        return;
+      }
       totalParamValues = paramValuesCount;
       if (DEBUG)
         LogManager.instance().log(this, Level.INFO, "PSQL: bind paramValuesCount=%d (thread=%s)",
@@ -3457,6 +3734,7 @@ public class PostgresNetworkExecutor extends Thread {
           if (DEBUG)
             LogManager.instance().log(this, Level.INFO, "PSQL: bind reading param %d size (thread=%s)", i, Thread.currentThread().threadId());
           final long paramSize = channel.readUnsignedInt();
+          bytesLeft -= 4;
           if (DEBUG)
             LogManager.instance().log(this, Level.INFO, "PSQL: bind param %d size=%d (thread=%s)", i, paramSize, Thread.currentThread().threadId());
 
@@ -3475,14 +3753,18 @@ public class PostgresNetworkExecutor extends Thread {
             // either reintroduce an unbounded read or block the connection thread indefinitely if the
             // declared bytes never arrive. Tell the client why, then close the connection outright
             // rather than gamble on realigning the stream.
-            setExtendedProtocolError();
-            writeError(ERROR_SEVERITY.FATAL, "Postgres bind parameter too large: " + paramSize + " bytes (max "
-                + server.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE) + ")", "08P01");
-            shutdown = true;
+            refuseMessageAndClose("Postgres bind parameter too large: " + paramSize + " bytes (max "
+                + server.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE) + ")");
             return;
           }
-          final byte[] paramValue = new byte[(int) paramSize];
-          channel.readBytes(paramValue);
+          // The value, the lengths of the values after it and the result format count all have to fit in what is left
+          if (paramSize + 4L * (paramValuesCount - i - 1) + 2 > bytesLeft) {
+            refuseMessageAndClose("bind parameter " + (i + 1) + " declares " + paramSize + " bytes, but the message has " + bytesLeft
+                + " left");
+            return;
+          }
+          bytesLeft -= paramSize;
+          final byte[] paramValue = readBindValue((int) paramSize);
           // The length prefix and value bytes for this parameter are now fully consumed off the wire,
           // regardless of whether deserialize() below succeeds. Advance paramsConsumed here (rather than
           // after a successful deserialize()) so the catch block's drain/recovery loop always restarts at
@@ -3516,7 +3798,12 @@ public class PostgresNetworkExecutor extends Thread {
           if (DEBUG)
             LogManager.instance().log(this, Level.INFO, "PSQL: bind deserializing param %d typeCode=%d formatCode=%d (thread=%s)",
                 i, typeCode, formatCode, Thread.currentThread().threadId());
-          portal.parameterValues.add(PostgresType.deserialize(typeCode, formatCode, paramValue));
+          try {
+            portal.parameterValues.add(PostgresType.deserialize(typeCode, formatCode, paramValue));
+          } catch (final PostgresType.UnsupportedTypeException e) {
+            // the row type of a relation is named in pg_type, so the refusal names it too (issue #13978)
+            throw e.withRowType(PostgresCatalog.rowTypeNameOf(database, typeCode));
+          }
           if (DEBUG)
             LogManager.instance().log(this, Level.INFO, "PSQL: bind param %d deserialized (thread=%s)", i, Thread.currentThread().threadId());
         }
@@ -3524,7 +3811,14 @@ public class PostgresNetworkExecutor extends Thread {
 
       if (DEBUG)
         LogManager.instance().log(this, Level.INFO, "PSQL: bind reading resultFormatCount (thread=%s)", Thread.currentThread().threadId());
-      final int resultFormatCount = channel.readShort();
+      final int resultFormatCount = channel.readUnsignedShort();
+      bytesLeft -= 2;
+      // The result format codes are the last field: they take what is left of the message, no less and no more
+      if (resultFormatCount * 2L != bytesLeft) {
+        refuseMessageAndClose("bind message declares " + resultFormatCount + " result formats, but the message has " + bytesLeft
+            + " bytes left for them");
+        return;
+      }
       if (resultFormatCount > 0) {
         portal.resultFormats = new ArrayList<>(resultFormatCount);
         for (int i = 0; i < resultFormatCount; i++) {
@@ -3597,22 +3891,39 @@ public class PostgresNetworkExecutor extends Thread {
       boolean drainedCleanly = true;
       try {
         for (int i = paramsConsumed; i < totalParamValues; i++) {
+          if (bytesLeft < 4) {
+            // The message ends before the length of this value
+            drainedCleanly = false;
+            break;
+          }
           final long sz = channel.readUnsignedInt();
+          bytesLeft -= 4;
           if (sz == NULL_PARAM_LENGTH)
             continue;
-          if (sz > server.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE)) {
+          if (sz > server.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE) || sz > bytesLeft) {
             // Same reasoning as the main loop's guard: draining a declared-but-undelivered amount of
             // data risks an unbounded/blocking read, so give up on resyncing rather than attempt it.
             drainedCleanly = false;
             break;
           }
+          bytesLeft -= sz;
+          // Skipped as it arrives: nothing is sized from the declared length
           if (sz > 0)
-            channel.readBytes(new byte[(int) sz]);
+            channel.getDataInput().skipNBytes(sz);
         }
         if (drainedCleanly && !resultFormatSectionRead) {
-          final int resultFormatCount = channel.readShort();
-          for (int i = 0; i < resultFormatCount; i++)
-            channel.readUnsignedShort();
+          if (bytesLeft < 2)
+            // The message ends before the result format count
+            drainedCleanly = false;
+          else {
+            final int resultFormatCount = channel.readUnsignedShort();
+            bytesLeft -= 2;
+            if (resultFormatCount * 2L != bytesLeft)
+              // The codes are the last field and take what is left of the message: waiting for more would wait on the next message
+              drainedCleanly = false;
+            else
+              channel.getDataInput().skipNBytes(resultFormatCount * 2L);
+          }
         }
       } catch (final Exception ignored) {
         // If even the drain fails the channel is unrecoverable; the error response below
@@ -3626,10 +3937,62 @@ public class PostgresNetworkExecutor extends Thread {
     }
   }
 
-  private void parseCommand() {
+  /**
+   * Reads a Bind parameter value of {@code size} bytes. Up to {@link #BIND_VALUE_READ_STEP} it is read straight into its array;
+   * beyond that it is taken in pieces of that size and put together once it has all arrived, so a client that declares a long
+   * value and stops sending holds the bytes it sent and not the length it declared.
+   */
+  private byte[] readBindValue(final int size) throws IOException {
+    final DataInputStream input = channel.getDataInput();
+    if (size <= BIND_VALUE_READ_STEP) {
+      final byte[] value = new byte[size];
+      input.readFully(value);
+      return value;
+    }
+
+    final List<byte[]> pieces = new ArrayList<>();
+    for (int remaining = size; remaining > 0; ) {
+      final byte[] piece = new byte[Math.min(remaining, BIND_VALUE_READ_STEP)];
+      input.readFully(piece);
+      pieces.add(piece);
+      remaining -= piece.length;
+    }
+
+    final byte[] value = new byte[size];
+    int offset = 0;
+    for (final byte[] piece : pieces) {
+      System.arraycopy(piece, 0, value, offset, piece.length);
+      offset += piece.length;
+    }
+    return value;
+  }
+
+  /**
+   * Answers a message whose own sizes do not fit its length with a FATAL protocol error and ends the connection: what follows in
+   * the stream cannot be told apart from the rest of the message, so there is no point to resume reading from.
+   */
+  private void refuseMessageAndClose(final String message) {
+    setExtendedProtocolError();
+    writeError(ERROR_SEVERITY.FATAL, message, "08P01");
+    shutdown = true;
+  }
+
+  private void parseCommand(final long messageBodyLength) {
     try {
       // PARSE
-      final String portalName = readString();
+      final String portalName = readString(messageBodyLength);
+      if (portalName == null) {
+        refuseMessageAndClose("parse message has a statement name that is too long or not terminated within the message");
+        return;
+      }
+      long bytesLeft = messageBodyLength - lastStringBytes;
+
+      final String statementTextAsSent = readString(bytesLeft);
+      if (statementTextAsSent == null) {
+        refuseMessageAndClose("parse message has a statement text that is too long or not terminated within the message");
+        return;
+      }
+      bytesLeft -= lastStringBytes;
 
       // Normalized HERE, once, for every branch below and for everything that reads portal.query later (issue
       // #8245): PostgresTransactionStatement.parse() matches whole tokens up to the end of the text, and
@@ -3639,10 +4002,22 @@ public class PostgresNetworkExecutor extends Thread {
       // Execute while the protocol's own block state - explicitTransactionStarted, errorInTransaction, the
       // ReadyForQuery status byte - never moved, so a statement pipelined after a failure inside the block still
       // ran and was committed. The same normalization queryCommand() applies to its own text.
-      final String statementText = normalizeStatementText(readString());
+      final String statementText = normalizeStatementText(statementTextAsSent);
+      if (bytesLeft < 2) {
+        // The strings left no room for the count of parameter types
+        refuseMessageAndClose("parse message is shorter than its contents");
+        return;
+      }
       // The whole message is read before anything about the statement can be refused (its language marker below): a
       // refusal answered with the declared parameter types still unread would leave them to be read as the next message
       final int paramCount = channel.readUnsignedShort();
+      bytesLeft -= 2;
+      // The declared types are the last field: each takes 4 bytes, and they take what is left of the message, no less and no more
+      if (paramCount * 4L != bytesLeft) {
+        refuseMessageAndClose("parse message declares " + paramCount + " parameter types, but the message has " + bytesLeft
+            + " bytes left for them");
+        return;
+      }
       final long[] declaredTypes = new long[paramCount];
       for (int i = 0; i < paramCount; i++)
         declaredTypes[i] = channel.readUnsignedInt();
@@ -3945,6 +4320,7 @@ public class PostgresNetworkExecutor extends Thread {
       }
 
       portal.namedStatement = !portalName.isEmpty();
+      portal.parsedAtSync = syncs;
       preparedStatements.put(portalName, portal);
 
       // ParseComplete
@@ -4116,18 +4492,43 @@ public class PostgresNetworkExecutor extends Thread {
       }
       case "SESSION CHARACTERISTICS AS TRANSACTION" -> transactionModes(query, rest, "default_transaction_isolation");
       case "CONSTRAINTS" -> {
-        final Matcher mode = SET_CONSTRAINTS_MODE.matcher(rest);
-        if (!mode.matches())
+        final String named = constraintsBeforeMode(rest);
+        if (named == null)
           throw syntaxError(query);
-        final String constraints = mode.group(1).trim();
-        if (!"ALL".equalsIgnoreCase(constraints))
+        final String constraints = named.trim();
+        if (!"ALL".equalsIgnoreCase(constraints)) {
           // THIS SERVER HAS NO NAMED CONSTRAINTS FOR A SET CONSTRAINTS TO NAME, SO THE FIRST NAME IS UNDEFINED
+          final int comma = constraints.indexOf(',');
           throw new PostgresSessionSettings.SettingException(
-              "constraint \"" + constraints.split("\\s*,\\s*")[0] + "\" does not exist", "42704"); // undefined_object
+              "constraint \"" + (comma < 0 ? constraints : constraints.substring(0, comma).trim()) + "\" does not exist",
+              "42704"); // undefined_object
+        }
         yield PostgresSessionSettings.Assignment.NO_OP;
       }
       default -> null;
     };
+  }
+
+  /**
+   * What {@code rest} names before the {@code DEFERRED} or {@code IMMEDIATE} that ends it and the blanks in front of that, or null
+   * when it is not {@code <names> <blank> DEFERRED | IMMEDIATE}. Read from its end, so that a long run of blanks inside the names
+   * is passed once and not once per blank it holds.
+   */
+  private static String constraintsBeforeMode(final String rest) {
+    final int length = rest.length();
+    final int mode;
+    if (rest.regionMatches(true, length - 8, "DEFERRED", 0, 8))
+      mode = length - 8;
+    else if (rest.regionMatches(true, length - 9, "IMMEDIATE", 0, 9))
+      mode = length - 9;
+    else
+      return null;
+
+    int end = mode;
+    while (end > 0 && PostgresStatementText.isBlank(rest.charAt(end - 1)))
+      end--;
+    // a blank in front of the keyword, and something in front of the blanks
+    return end == mode || end == 0 ? null : rest.substring(0, end);
   }
 
   /**
@@ -4180,7 +4581,7 @@ public class PostgresNetworkExecutor extends Thread {
    * 34000} (portal missing) before it ever reaches this method. Inside an explicit block, the refusal aborts the
    * block and {@code ROLLBACK TO SAVEPOINT} is refused at Parse (#7846), so nothing can recover the block and retry
    * the same portal either. Static and package-private so {@code PostgresApplyPendingSettingTest} pins the ordering
-   * directly; {@code Issue8135SetAppliedAtExecuteIT.refusedSetIsRefusedAgainOnReplay} pins what the wire still shows,
+   * directly; {@code PostgresSessionSettingsIT.refusedSetIsRefusedAgainOnReplay} pins what the wire still shows,
    * that a replay is answered as an error and never as {@code CommandComplete SET}.
    * <p>
    * Recorded in this connection's own settings (issue #8217), never in the database: a {@code SET datestyle} used to
@@ -4569,6 +4970,27 @@ public class PostgresNetworkExecutor extends Thread {
         return false;
       }
 
+      // THE VERSION OF THE PROTOCOL THE CLIENT SPEAKS. The startup packet is the one message of the protocol that carries
+      // its own version, and the three values read above are not versions at all (they are the SSL request, the GSSAPI
+      // encryption request and the cancel request). Any other value is the version the client announces, and PostgreSQL
+      // refuses a startup packet whose major version is not the one it speaks (issue #12974): a client that announces a
+      // protocol the server does not implement must be told so while it can still read the answer, not left to discover
+      // the mismatch later, when the messages it sends are read as something else.
+      final int majorVersion = (int) ((protocolVersion >> 16) & 0xFFFF);
+      final int minorVersion = (int) (protocolVersion & 0xFFFF);
+      if (majorVersion != PG_PROTOCOL_MAJOR) {
+        // Read the rest of the packet (bounded by the length check above) before answering: closing a socket with unread
+        // data sends an RST that can make the client lose the error.
+        if (len > 8)
+          channel.readBytes(new byte[(int) (len - 8)]);
+        LogManager.instance().log(this, Level.FINE,
+            "PSQL: refusing a client that speaks the frontend protocol %d.%d: this server speaks %d.%d", majorVersion,
+            minorVersion, PG_PROTOCOL_MAJOR, PG_PROTOCOL_MINOR);
+        writeError(ERROR_SEVERITY.FATAL, "unsupported frontend protocol " + majorVersion + "." + minorVersion
+            + ": server supports " + PG_PROTOCOL_MAJOR + "." + PG_PROTOCOL_MINOR, SQLSTATE_PROTOCOL_VIOLATION);
+        return false;
+      }
+
       if (!tlsActive && sslHelper.getTlsMode() == PostgresSslHelper.TlsMode.REQUIRED) {
         // Read the rest of the packet (bounded by the length check above) before answering: closing a socket with unread
         // data sends an RST that can make the client lose the error.
@@ -4656,6 +5078,8 @@ public class PostgresNetworkExecutor extends Thread {
       return refusal.sqlState; // program_limit_exceeded (issue #10228), feature_not_supported (issue #10371)
     if (error instanceof PostgresQueryLanguages.Refusal refusal)
       return refusal.sqlState; // feature_not_supported: a language marker this protocol does not honour
+    if (error instanceof PostgresType.UnsupportedTypeException)
+      return PostgresType.UnsupportedTypeException.SQLSTATE; // feature_not_supported: a parameter type this protocol does not decode
     return switch (ErrorCategory.of(error)) {
       // serialization_failure - the code drivers auto-retry on. Also a follower's refusal naming the leader (issue
       // #9845): the wire has no redirect code, so the leader is named in the message instead (see withLeaderRedirect)
@@ -4739,6 +5163,8 @@ public class PostgresNetworkExecutor extends Thread {
       return "42804";                              // datatype_mismatch
     if (CauseChain.contains(error, ObjectInUseException.class))
       return "55006";                              // object_in_use: a non-empty type, an indexed property (issue #11803)
+    if (CauseChain.contains(error, ImplicitTransactionRequiredException.class))
+      return "25001";                              // active_sql_transaction: CALL { ... } IN TRANSACTIONS in a transaction (#12161)
     return "22023";                                // invalid_parameter_value
   }
 
@@ -4785,9 +5211,11 @@ public class PostgresNetworkExecutor extends Thread {
     // A refused SET/DISCARD is text the protocol layer wrote, with no user data in it, and the explanation is what the
     // client is owed; it is also a client mistake, never a server fault (issue #9327). A refused catalog query is the same: text
     // this server wrote, with at most the relation the client named in it (issue #10371). So is a refused language marker,
-    // with at most the language name the client sent
+    // with at most the language name the client sent. So is a refused parameter type, with only the OID the client sent (issue #12312) and, for
+    // the row type of a relation the user may read, the name pg_type answers that user with (issue #13978)
     if (!server.isProductionMode() || cause instanceof PostgresSessionSettings.SettingException
-        || cause instanceof PostgresCatalog.Refusal || cause instanceof PostgresQueryLanguages.Refusal)
+        || cause instanceof PostgresCatalog.Refusal || cause instanceof PostgresQueryLanguages.Refusal
+        || cause instanceof PostgresType.UnsupportedTypeException)
       return message;
     // The client no longer sees the text, so the server log is the only copy the operator has. A routine, client-driven
     // failure (syntax error, duplicated key, ...) is not an incident: the message alone, no stack trace. Anything the
@@ -4925,14 +5353,32 @@ public class PostgresNetworkExecutor extends Thread {
   }
 
   private String readString() throws IOException {
+    return readString(Long.MAX_VALUE);
+  }
+
+  /**
+   * Reads a null-terminated string out of at most {@code limit} bytes, the ones a message has left.
+   *
+   * @return the string, or null when it does not fit: those bytes end before its terminator, or it is longer than the read buffer.
+   * Nothing is read past the {@code limit}, and what is left of the message is not read at all
+   */
+  private String readString(final long limit) throws IOException {
     int len = 0;
     for (; len < buffer.length; len++) {
+      if (len >= limit)
+        return null;
       final int b = readNextByte();
-      if (b == 0)
+      if (b == 0) {
+        lastStringBytes = len + 1;
         return new String(buffer, 0, len, DatabaseFactory.getDefaultCharset());
+      }
 
       buffer[len] = (byte) b;
     }
+
+    if (limit != Long.MAX_VALUE)
+      // A string of a message of known length that fills the buffer: the rest of it is not read to find where it ends
+      return null;
 
     len = readUntilTerminator(len);
 
@@ -5323,8 +5769,11 @@ public class PostgresNetworkExecutor extends Thread {
    * so a transaction opened for them would only be an empty one for Sync to commit, and connection setup issues
    * several of them per connection. It is also what makes a second Execute of an already-materialized portal (a
    * Describe that ran the query, a resumed cursor) not open a second transaction.
+   *
+   * @param describedPortalName the name of the portal when a Describe runs it, so that its own Execute is still to come; null at
+   *                            the Execute
    */
-  private void beginImplicitTransactionBlock(final PostgresPortal portal) {
+  private void beginImplicitTransactionBlock(final PostgresPortal portal, final String describedPortalName) {
     if (portal.ignoreExecution || portal.catalogQuery || portal.executed)
       return;
     if (portal.sqlStatement != null && portal.sqlStatement.isIdempotent())
@@ -5334,7 +5783,96 @@ public class PostgresNetworkExecutor extends Thread {
       // Opened by this server, not by a client BEGIN: an implicit transaction, where CALL { ... } IN TRANSACTIONS runs
       // (issue #11588). A BEGIN that joins it later declares it the client's, which ends that
       ((DatabaseInternal) database).getTransaction().setImplicit(true);
+    } else
+      endImplicitOnceItHoldsEarlierWrites();
+    keepTheBlocksWritesOnThisReplica(describedPortalName);
+  }
+
+  /**
+   * Declares the implicit block a write is about to run in one block on an HA replica (issue #13760), so that the write runs in it
+   * there and commits through Raft at Sync with the rest of the block, instead of being forwarded to the leader, where it committed as
+   * a request of its own that the rollback of a failed block could not undo: a JDBC batch whose last statement failed kept the writes
+   * before it on a follower, and nothing on the leader. DDL is still forwarded, as inside a client's BEGIN.
+   * <p>
+   * The one write left to the forward is the block's only one: nothing was written into the block before it, and the client has
+   * already sent the Sync that ends the block with nothing but this portal's own Execute in front of it, so no later statement can
+   * fail the block. That is a single autocommit statement, the bulk of a follower's write traffic, which keeps being executed by the
+   * leader as before. When the messages that follow have not all arrived yet the block is declared all the same, which only costs the
+   * statement the forward. Decided again for every write of the block, and only on a replica. A transaction the client opened is one
+   * block already.
+   */
+  private void keepTheBlocksWritesOnThisReplica(final String describedPortalName) {
+    if (!isHAFollower())
+      return;
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    if (tx.isClientManaged())
+      return;
+    tx.setEndedAsOneBlock(!tx.hasChangedNothing() || !onlyTheSyncFollows(describedPortalName));
+  }
+
+  /**
+   * True when the messages the client sent after the current one are already received and are a Sync, preceded at most by the
+   * Execute of {@code describedPortalName} when a Describe is running that portal. Never blocks and consumes nothing: it reads only
+   * bytes the socket already holds, and puts them back. A message not received yet, one larger than the look-ahead, or anything else
+   * in front of the Sync answers false.
+   */
+  private boolean onlyTheSyncFollows(final String describedPortalName) {
+    if (reuseLastByte)
+      // A byte of the next message already read: never the case between two messages today, and false is always safe
+      return false;
+    final InputStream in = channel.inStream;
+    if (in == null || !in.markSupported())
+      return false;
+    in.mark(SYNC_LOOK_AHEAD_BYTES);
+    try {
+      boolean executeExpected = describedPortalName != null;
+      int budget = SYNC_LOOK_AHEAD_BYTES;
+      while (true) {
+        if (budget < 5 || in.available() < 5)
+          return false;
+        final int type = in.read();
+        final int length = (in.read() << 24) | (in.read() << 16) | (in.read() << 8) | in.read();
+        budget -= 5;
+        if (type == 'S')
+          return length == 4;
+        if (type != 'E' || !executeExpected || length < 4 || length - 4 > budget || in.available() < length - 4)
+          return false;
+        // Execute: the portal name (a C string) and the row limit
+        final byte[] payload = in.readNBytes(length - 4);
+        budget -= payload.length;
+        final byte[] expected = describedPortalName.getBytes(DatabaseFactory.getDefaultCharset());
+        if (payload.length != expected.length + 5 || payload[expected.length] != 0
+            || !Arrays.equals(payload, 0, expected.length, expected, 0, expected.length))
+          return false;
+        executeExpected = false;
+      }
+    } catch (final IOException e) {
+      // The connection is broken: the next read fails the same way, where it is handled
+      return false;
+    } finally {
+      try {
+        in.reset();
+      } catch (final IOException e) {
+        // Within the mark limit by construction
+        LogManager.instance().log(this, Level.SEVERE, "PSQL: cannot reset the look-ahead of the input stream", e);
+      }
     }
+  }
+
+  /**
+   * Stops treating the implicit block a statement is about to join as that statement's own transaction once an earlier
+   * statement of the block wrote into it (issue #13222). {@code CALL { ... } IN TRANSACTIONS} commits what its statement wrote
+   * before its first batch (#13172), and in a block shared by several statements that commit took the earlier statements'
+   * writes with it: a later failure in the same pipeline, which PostgreSQL rolls the whole block back for, could no longer
+   * undo them. Such a block is no longer implicit, so the statement is refused before anything runs, as inside a client's
+   * transaction (#11588). A block nothing has written into yet stays implicit: a lone CALL, or one following statements that
+   * wrote nothing - a read, an UPDATE matching no row, an earlier CALL whose batches committed on their own - keeps running.
+   * The block's own commit at Sync, or at the end of a simple query, is unchanged. Released with the transaction.
+   */
+  private void endImplicitOnceItHoldsEarlierWrites() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    if (tx.isImplicit() && !tx.hasChangedNothing())
+      tx.setImplicit(false);
   }
 
   /**

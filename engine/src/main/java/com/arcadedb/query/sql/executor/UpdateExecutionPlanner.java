@@ -19,6 +19,8 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.query.sql.parser.Batch;
 import com.arcadedb.query.sql.parser.Bucket;
@@ -79,14 +81,21 @@ public class UpdateExecutionPlanner {
 
   public UpdateExecutionPlan createExecutionPlan(final CommandContext context) {
     refuseTimeSeriesTarget(target, context, "UPDATE");
+    if (upsert)
+      UpsertStep.refuseEdgeType(target, context);
     final int limitValue = limit != null ? limit.getValue(context) : 0;
     final UpdateExecutionPlan result = new UpdateExecutionPlan(context, limitValue);
+    // RETURN BEFORE/AFTER answers a row per record, all of them held before the first one is served
+    if (returnBefore || returnAfter)
+      result.limitAnswer(context);
+    // Taken from the statement as written, before the source plan is built from it (issue #12593)
+    final SubquerySourceSelection sourceSelection = SubquerySourceSelection.of(target, whereClause, context);
 
     handleTarget(result, context, this.target, this.whereClause, this.timeout, limitValue);
 
     handleUpsert(result, context, this.target, this.whereClause, this.upsert);
     handleTimeout(result, context, this.timeout);
-    convertToModifiableResult(result, context);
+    convertToModifiableResult(result, context, sourceSelection);
     handleLimit(result, context, this.limit);
     handleReturnBefore(result, context, this.returnBefore);
     handleOperations(result, context, this.operations);
@@ -101,12 +110,18 @@ public class UpdateExecutionPlanner {
 
   /**
    * add a step that transforms a normal OResult in a specific object that under setProperty() updates the actual PIdentifiable
+   * <p>
+   * The step evaluates the WHERE again on a record a concurrent commit changed after the source read it (issue #11818). It gets its
+   * own copy: the source plan is built from this one.
    *
-   * @param plan    the execution plan
-   * @param context the execution context
+   * @param plan            the execution plan
+   * @param context         the execution context
+   * @param sourceSelection the predicates of a SELECT source, evaluated again on the record a row of it names (issue #12593), or
+   *                        null
    */
-  private void convertToModifiableResult(final UpdateExecutionPlan plan, final CommandContext context) {
-    plan.chain(new ConvertToUpdatableResultStep(context));
+  private void convertToModifiableResult(final UpdateExecutionPlan plan, final CommandContext context,
+      final SubquerySourceSelection sourceSelection) {
+    plan.chain(new ConvertToUpdatableResultStep(context, whereClause != null ? whereClause.copy() : null, upsert, sourceSelection));
   }
 
   private void handleResultForReturnCount(final UpdateExecutionPlan result, final CommandContext context,
@@ -140,10 +155,12 @@ public class UpdateExecutionPlanner {
 
   private void handleSave(final UpdateExecutionPlan result, final Bucket bucket, final CommandContext context) {
     if (bucket != null) {
-      final String bucketName =
-          bucket.getBucketName() != null ?
-              bucket.getBucketName() :
-              context.getDatabase().getSchema().getBucketById(bucket.getBucketNumber()).getName();
+      // a name, an id or an input parameter (bucket::name, bucket:?) is resolved as the read side of the statement resolves it (#12480)
+      String bucketName = bucket.resolveName(context.getInputParameters());
+      if (bucketName == null && bucket.getBucketNumber() != null)
+        bucketName = context.getDatabase().getSchema().getBucketById(bucket.getBucketNumber()).getName();
+      if (bucketName == null)
+        throw new SchemaException("Bucket '" + bucket + "' does not exist");
       result.chain(new SaveElementStep(context, new Identifier(bucketName), false));
     } else
       result.chain(new SaveElementStep(context, null, false));
@@ -205,21 +222,42 @@ public class UpdateExecutionPlanner {
             throw new CommandExecutionException("Missing payload for UPDATE MERGE: " + op);
           break;
         case UpdateOperations.TYPE_CONTENT:
-          if (op.getJson() != null) {
-            plan.chain(new UpdateContentStep(op.getJson(), context));
-          } else if (op.getJsonArray() != null) {
-            plan.chain(new UpdateContentStep(op.getJsonArray(), context));
-          } else if (op.getInputParam() != null) {
-            plan.chain(new UpdateContentStep(op.getInputParam(), context));
-          }
+          plan.chain(UpdateContentStep.of(op, "UPDATE", context));
           break;
         case UpdateOperations.TYPE_PUT:
         case UpdateOperations.TYPE_INCREMENT:
         case UpdateOperations.TYPE_ADD:
-          throw new CommandExecutionException("Cannot execute with UPDATE PUT/ADD/INCREMENT new executor: " + op);
+          throw unsupportedOperation(op, "UPDATE");
         }
       }
     }
+  }
+
+  /**
+   * The refusal of {@code ADD}, {@code PUT} and {@code INCREMENT}, which the grammar accepts and no executor implements. The
+   * statement is well-formed and the engine refuses its form on purpose, so it is a semantic refusal (HTTP 400) naming the
+   * {@code SET} form that does the same (issue #12795, where it answered 500 as a {@link CommandExecutionException}).
+   *
+   * @param statement the statement name, for the message
+   */
+  static CommandSemanticException unsupportedOperation(final UpdateOperations op, final String statement) {
+    final String operation;
+    final String alternative;
+    switch (op.getType()) {
+    case UpdateOperations.TYPE_ADD -> {
+      operation = "ADD";
+      alternative = "append to a list with SET, for example `SET tags = tags || 'x'`";
+    }
+    case UpdateOperations.TYPE_PUT -> {
+      operation = "PUT";
+      alternative = "set a map entry with SET, for example `SET m.k2 = 2`";
+    }
+    default -> {
+      operation = "INCREMENT";
+      alternative = "increment with SET, for example `SET n = n + 1`";
+    }
+    }
+    return new CommandSemanticException(statement + " ... " + operation + " is not supported (`" + op + "`): " + alternative);
   }
 
   /**

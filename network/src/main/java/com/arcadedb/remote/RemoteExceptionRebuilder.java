@@ -18,6 +18,8 @@
  */
 package com.arcadedb.remote;
 
+import com.arcadedb.database.RID;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.exception.BrokenChunkChainException;
@@ -28,6 +30,7 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
+import com.arcadedb.exception.ConstraintDropFailedException;
 import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
@@ -36,9 +39,13 @@ import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DatabaseOperationInProgressException;
+import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.EncryptionException;
 import com.arcadedb.exception.EquivalentIndexException;
+import com.arcadedb.exception.ExternalResourceException;
+import com.arcadedb.exception.GraphBatchInProgressException;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.IndexDropFailedException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.InvalidDatabaseInstanceException;
 import com.arcadedb.exception.InvalidPropertyTypeException;
@@ -50,6 +57,7 @@ import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.QueryTerminatedException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.SerializationException;
@@ -57,16 +65,20 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionCommittedRemotelyException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.exception.TransactionOutcomeUnknownException;
+import com.arcadedb.exception.TypeAlreadyExistsException;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.exception.ValueOutOfRangeException;
 import com.arcadedb.exception.VectorGraphBuildRefusedException;
+import com.arcadedb.exception.VertexNotFoundException;
 import com.arcadedb.exception.WALVersionGapException;
 import com.arcadedb.function.FunctionExecutionException;
 import com.arcadedb.index.IndexException;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.network.binary.QuorumNotReachedException;
 import com.arcadedb.query.opencypher.parser.FeatureNotImplementedException;
 import com.arcadedb.schema.trigger.TriggerExecutionException;
@@ -125,7 +137,12 @@ public final class RemoteExceptionRebuilder {
       Map.entry(TypeMismatchException.class.getName(), TypeMismatchException::new),
       // A STATEMENT REFUSED FOR WHAT THE DATABASE HOLDS NOW: A NON-EMPTY TYPE, AN INDEXED PROPERTY (ISSUE #11803)
       Map.entry(ObjectInUseException.class.getName(), ObjectInUseException::new),
+      // A STATEMENT REFUSED FOR THE TRANSACTION THE CALLER HOLDS: CALL { ... } IN TRANSACTIONS (ISSUE #12161)
+      Map.entry(ImplicitTransactionRequiredException.class.getName(), ImplicitTransactionRequiredException::new),
       Map.entry(InvalidArgumentException.class.getName(), InvalidArgumentException::new),
+      // AN ENTITY THE STATEMENT DELETED ITSELF, AND AN EXTERNAL RESOURCE (A LOAD CSV URL) THAT CANNOT BE READ (ISSUE #11974)
+      Map.entry(DeletedEntityException.class.getName(), DeletedEntityException::new),
+      Map.entry(ExternalResourceException.class.getName(), ExternalResourceException::new),
       // THE NAME OF THE FUNCTION IS ONLY IN THE MESSAGE ON THE WIRE (ISSUE #11314)
       Map.entry(UnknownFunctionException.class.getName(), message -> new UnknownFunctionException(null, message)),
       // THE SAME FOR THE PROCEDURE OF A CALL (ISSUE #11384)
@@ -148,6 +165,7 @@ public final class RemoteExceptionRebuilder {
       Map.entry(DatabaseIsReopeningException.class.getName(), DatabaseIsReopeningException::new),
       Map.entry(DatabaseOperationException.class.getName(), DatabaseOperationException::new),
       Map.entry(DatabaseOperationInProgressException.class.getName(), DatabaseOperationInProgressException::new),
+      Map.entry(GraphBatchInProgressException.class.getName(), GraphBatchInProgressException::new),
       Map.entry(DatabaseMetadataException.class.getName(), DatabaseMetadataException::new),
       Map.entry(InvalidDatabaseInstanceException.class.getName(), InvalidDatabaseInstanceException::new),
       Map.entry(ConfigurationException.class.getName(), ConfigurationException::new),
@@ -156,6 +174,8 @@ public final class RemoteExceptionRebuilder {
       Map.entry(BrokenChunkChainException.class.getName(), BrokenChunkChainException::new),
       Map.entry(PageSnapshotException.class.getName(), PageSnapshotException::new),
       Map.entry(IndexException.class.getName(), IndexException::new),
+      // A READ THE SERVER COULD NOT FINISH ON AN INDEX A CONCURRENT DDL TOOK AWAY (ISSUE #11835): STILL AN IndexException
+      Map.entry(StaleIndexException.class.getName(), StaleIndexException::new),
       Map.entry(LockException.class.getName(), LockException::new),
       Map.entry(TransactionOutcomeUnknownException.class.getName(), TransactionOutcomeUnknownException::new),
       // THE ONES THE HTTP DRIVER ALSO MAPS BY HAND, AHEAD OF THIS TABLE AND WHATEVER THE STATUS, WITH THE ISSUE THAT ADDED EACH:
@@ -171,6 +191,9 @@ public final class RemoteExceptionRebuilder {
       // THE HTTP DRIVER REBUILDS IT WITH THE REASON IN exceptionArgs (ISSUE #10872); WITHOUT ONE IT IS 'UNAVAILABLE'
       Map.entry(DatabaseNotAvailableException.class.getName(), DatabaseNotAvailableException::new),
       Map.entry(SchemaException.class.getName(), SchemaException::new),
+      // A CYPHER DROP OF AN INDEX OR A CONSTRAINT THAT FAILED (ISSUE #13686): STILL A SchemaException
+      Map.entry(IndexDropFailedException.class.getName(), IndexDropFailedException::new),
+      Map.entry(ConstraintDropFailedException.class.getName(), ConstraintDropFailedException::new),
       Map.entry(ValidationException.class.getName(), ValidationException::new),
       Map.entry(RecordVetoedException.class.getName(), RecordVetoedException::new),
       Map.entry(SecurityException.class.getName(), SecurityException::new),
@@ -178,7 +201,68 @@ public final class RemoteExceptionRebuilder {
       // THE ROOT ITSELF: A FAILURE THE SERVER RAISED AS A PLAIN ArcadeDBException
       Map.entry(ArcadeDBException.class.getName(), ArcadeDBException::new));
 
+  // THE ONES OF rebuildWithArguments: THEY CARRY MORE THAN A MESSAGE, AND WHAT THEY CARRY IS READ THE SAME WAY BY EVERY READER
+  private static final String      RECORD_NOT_FOUND    = RecordNotFoundException.class.getName();
+  private static final String      VERTEX_NOT_FOUND    = VertexNotFoundException.class.getName();
+  private static final String      ALREADY_EXISTS      = AlreadyExistsException.class.getName();
+  private static final String      TYPE_ALREADY_EXISTS = TypeAlreadyExistsException.class.getName();
+  private static final Set<String> WITH_ARGUMENTS      = Set.of(RECORD_NOT_FOUND, VERTEX_NOT_FOUND, ALREADY_EXISTS,
+      TYPE_ALREADY_EXISTS);
+
   private RemoteExceptionRebuilder() {
+  }
+
+  /**
+   * The exception {@code className} names when it is one whose answer carries more than its message, or null for any other
+   * name (issue #12931). A missing record ({@link RecordNotFoundException}, and the {@link VertexNotFoundException} of a
+   * missing edge endpoint, which keeps its own type) is rebuilt with the RID its message names; a taken schema name
+   * ({@link AlreadyExistsException}) with the kind of object that holds it, which travels in {@code exceptionArgs}. A
+   * {@link TypeAlreadyExistsException} comes back as the {@link AlreadyExistsException} it extends, of kind
+   * {@link AlreadyExistsException.Kind#TYPE} when the server says so: its constructor takes a type name, not a message.
+   * <p>
+   * One reading for the HTTP driver and for a follower rebuilding the answer of the leader it forwarded a write to: each had
+   * its own copy, and the follower's knew neither the missing endpoint nor the type.
+   */
+  public static RuntimeException rebuildWithArguments(final String className, final String exceptionArgs, final String message) {
+    if (className == null)
+      return null;
+    if (className.equals(RECORD_NOT_FOUND))
+      return new RecordNotFoundException(message, ridNamedIn(message));
+    if (className.equals(VERTEX_NOT_FOUND))
+      return new VertexNotFoundException(message, ridNamedIn(message), null);
+    if (className.equals(ALREADY_EXISTS) || className.equals(TYPE_ALREADY_EXISTS))
+      return new AlreadyExistsException(AlreadyExistsException.Kind.fromName(exceptionArgs), message);
+    return null;
+  }
+
+  /**
+   * The class names {@link #rebuildWithArguments} rebuilds: with {@link #names()}, everything a reader of this class gets back
+   * typed. The census tests enumerate both.
+   */
+  public static Set<String> namesWithArguments() {
+    return WITH_ARGUMENTS;
+  }
+
+  /**
+   * The RID a message such as "Record #12:7 not found" names: the first token that starts with '#', up to the next space or the
+   * end of the message. Null when the message is null, names none, or the token is not a RID (issue #4551): the caller still
+   * rebuilds the typed exception, without one. The server writes the RID in the message and nowhere else, so this is the one
+   * place that reads it back.
+   */
+  static RID ridNamedIn(final String message) {
+    if (message == null)
+      return null;
+    final int begin = message.indexOf('#');
+    if (begin < 0)
+      return null;
+    int end = message.indexOf(' ', begin);
+    if (end < 0)
+      end = message.length();
+    try {
+      return new RID(message.substring(begin, end));
+    } catch (final RuntimeException e) {
+      return null;
+    }
   }
 
   /**

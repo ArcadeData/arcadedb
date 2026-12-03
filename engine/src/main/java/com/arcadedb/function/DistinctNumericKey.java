@@ -26,6 +26,8 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.utility.LongRangeList;
 
 import java.lang.reflect.Array;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -47,8 +49,8 @@ import java.util.function.Function;
  * {@code Long.valueOf(1)} and {@code Double.valueOf(1.0)} as distinct, because Java's per-type
  * {@code equals()}/{@code hashCode()} never compares across boxed numeric types. See issue #5789.
  * A value that is an exact-integer Java numeric type ({@link Long}, {@link Integer}, {@link Short},
- * {@link Byte}) canonicalizes to its {@code long} value, which is always exact. Any other
- * {@link Number} (typically {@link Double}, {@link Float}, or {@link java.math.BigDecimal})
+ * {@link Byte}) canonicalizes to its {@code long} value, which is always exact. A {@link BigDecimal} or {@link BigInteger} is
+ * keyed exactly (see {@link #canonicalDecimal}). Any other {@link Number} (typically {@link Double} or {@link Float})
  * canonicalizes to the same {@code long} value when it represents a finite integer within the range
  * a {@code double} represents integers exactly (|value| &lt;= 2^53), so it lines up with the
  * exact-integer-type canonicalization above; otherwise it canonicalizes to its {@code double} value.
@@ -67,7 +69,10 @@ import java.util.function.Function;
  * <p>
  * <p>
  * <b>Collections:</b> a list or map canonicalizes to a copy whose elements (map values) are canonicalized, so {@code [1]} and
- * {@code [1.0]} share a key; one holding nothing to change is returned as is. A lazy range is never walked.
+ * {@code [1.0]} share a key; one holding nothing to change is returned as is. A lazy range is never walked. A list or map that holds
+ * another list or map canonicalizes to a key built per distinct container, see {@link DistinctNestedKeys}: a container the value
+ * holds at several positions is one key held at those positions, so building, hashing and comparing the key costs the containers
+ * the value is made of.
  * <p>
  * <b>Arrays:</b> a Java array has the identity {@code equals()} / {@code hashCode()}, so two arrays holding the same values are two
  * keys unless something stands in for them (issue #10380). A BINARY value ({@code byte[]}) is one value, compared by its bytes, and
@@ -88,7 +93,12 @@ import java.util.function.Function;
  */
 public final class DistinctNumericKey {
   /** 2^53: the largest integer magnitude a double represents exactly. */
-  private static final long MAX_EXACT_DOUBLE_INTEGER = 1L << 53;
+  private static final long       MAX_EXACT_DOUBLE_INTEGER = 1L << 53;
+  private static final BigDecimal LONG_MIN                 = BigDecimal.valueOf(Long.MIN_VALUE);
+  private static final BigDecimal LONG_MAX                 = BigDecimal.valueOf(Long.MAX_VALUE);
+
+  /** The answer of {@link #canonicalizeShallow} for a container: the value is not read, and its elements are not keyed yet. */
+  static final Object NESTED = new Object();
 
   private DistinctNumericKey() {
   }
@@ -111,6 +121,16 @@ public final class DistinctNumericKey {
    * ({@link Identifiable}) are returned unchanged.
    */
   public static Object canonicalize(final Object value) {
+    final Object canonical = canonicalizeShallow(value);
+    return canonical == NESTED ? canonicalizeContainer(value) : canonical;
+  }
+
+  /**
+   * The canonical form of every value but a container: the list, the other collection, the array of objects and the map answer
+   * {@link #NESTED} without being read, for the caller to walk them. What a container holds is read by the one who walks it, so a
+   * container held at several positions is read once.
+   */
+  static Object canonicalizeShallow(final Object value) {
     // The commonest group key, and none of the kinds below
     if (value instanceof String)
       return value;
@@ -121,6 +141,12 @@ public final class DistinctNumericKey {
     // A float goes through its decimal form, as Cypher's = reads it (issue #7609): 0.1f and 0.1 are equal there, so they share a key
     if (value instanceof Float f)
       return canonicalDouble(Type.widenFloat(f));
+    // A DECIMAL is keyed exactly: narrowed to a double, 9007199254740993 and 9007199254740992 were one key, and set(), difference(),
+    // count(DISTINCT) merged two values = tells apart (issue #11772)
+    if (value instanceof BigDecimal bigDecimal)
+      return canonicalDecimal(bigDecimal);
+    if (value instanceof BigInteger bigInteger)
+      return canonicalDecimal(new BigDecimal(bigInteger));
     if (value instanceof Number number)
       return canonicalDouble(number.doubleValue());
 
@@ -136,12 +162,40 @@ public final class DistinctNumericKey {
 
     // Lists and maps are equal under Cypher's = when their elements are, so [1] and [1.0] share a key (issue #8561). A lazy
     // range is left alone: walking it would materialise what it exists not to, and its elements are all Longs already
-    if (value instanceof List<?> list && !(value instanceof LongRangeList)) {
+    if (value instanceof List<?> && !(value instanceof LongRangeList))
+      return NESTED;
+    // A collection that is no list - a Set a parameter or a function can hand over - is read as a sequence by =, which says it equals
+    // the list of the same elements, and is the list of its canonicalized elements here for the same reason (issue #10526)
+    if (value instanceof Collection<?> && !(value instanceof List))
+      return NESTED;
+    if (value instanceof Map<?, ?>)
+      return NESTED;
+
+    if (value instanceof byte[] bytes)
+      return new BinaryKey(bytes);
+    if (value != null && value.getClass().isArray())
+      return value instanceof Object[] ? NESTED : canonicalizeSequence(value);
+
+    // Temporals last: they are the rarest group key, and what they cost is paid by the values that reach here
+    final Object temporal = TemporalUtil.distinctKey(value);
+    return temporal != null ? temporal : value;
+  }
+
+  /**
+   * The canonical form of a list, a map, another collection or an array of objects. One whose elements are all scalars, the
+   * usual group key, is read here, and is its own key when no element changes. One that holds another container is keyed
+   * by {@link DistinctNestedKeys}, which reads each distinct container once, where the lists and maps of the JDK read a container
+   * once per position that holds it.
+   */
+  private static Object canonicalizeContainer(final Object value) {
+    if (value instanceof List<?> list) {
       // Copied only when an element changes: the usual list of strings or already canonical numbers is its own key
       List<Object> key = null;
       for (int i = 0; i < list.size(); i++) {
         final Object element = list.get(i);
-        final Object canonical = canonicalize(element);
+        final Object canonical = canonicalizeShallow(element);
+        if (canonical == NESTED)
+          return DistinctNestedKeys.of(value);
         if (key == null && !Objects.equals(canonical, element))
           key = new ArrayList<>(list);
         if (key != null)
@@ -149,18 +203,22 @@ public final class DistinctNumericKey {
       }
       return key != null ? key : value;
     }
-    // A collection that is no list - a Set a parameter or a function can hand over - is read as a sequence by =, which says it equals
-    // the list of the same elements, and is the list of its canonicalized elements here for the same reason (issue #10526)
-    if (value instanceof Collection<?> collection && !(value instanceof List)) {
+    if (value instanceof Collection<?> collection) {
       final List<Object> key = new ArrayList<>(collection.size());
-      for (final Object element : collection)
-        key.add(canonicalize(element));
+      for (final Object element : collection) {
+        final Object canonical = canonicalizeShallow(element);
+        if (canonical == NESTED)
+          return DistinctNestedKeys.of(value);
+        key.add(canonical);
+      }
       return key;
     }
     if (value instanceof Map<?, ?> map) {
       Map<Object, Object> key = null;
       for (final Map.Entry<?, ?> entry : map.entrySet()) {
-        final Object canonical = canonicalize(entry.getValue());
+        final Object canonical = canonicalizeShallow(entry.getValue());
+        if (canonical == NESTED)
+          return DistinctNestedKeys.of(value);
         if (key == null && !Objects.equals(canonical, entry.getValue()))
           key = new LinkedHashMap<>(map);
         if (key != null)
@@ -169,14 +227,36 @@ public final class DistinctNumericKey {
       return key != null ? key : value;
     }
 
-    if (value instanceof byte[] bytes)
-      return new BinaryKey(bytes);
-    if (value != null && value.getClass().isArray())
-      return canonicalizeSequence(value);
+    final Object[] array = (Object[]) value;
+    final List<Object> key = new ArrayList<>(array.length);
+    for (final Object element : array) {
+      final Object canonical = canonicalizeShallow(element);
+      if (canonical == NESTED)
+        return DistinctNestedKeys.of(value);
+      key.add(canonical);
+    }
+    return key;
+  }
 
-    // Temporals last: they are the rarest group key, and what they cost is paid by the values that reach here
-    final Object temporal = TemporalUtil.distinctKey(value);
-    return temporal != null ? temporal : value;
+  /**
+   * The canonical form of a DECIMAL: the key of the double whose decimal form is that very number, so {@code 0.1} as a DECIMAL and
+   * as a DOUBLE, or {@code 2} as a DECIMAL and as an INTEGER, share a key; the {@code long} of an integer in the {@code long} range,
+   * as an INTEGER or a LONG keys; and otherwise the number itself with its trailing zeros stripped, so {@code 1.0} and {@code 1.00}
+   * share a key and two numbers that one double stands for do not (the rule {@link Type#normalizeNumberForKey} applies to SQL
+   * DISTINCT and GROUP BY).
+   */
+  private static Object canonicalDecimal(final BigDecimal value) {
+    // The common DECIMAL key, a whole number of up to 18 digits at scale 0, is its long with no stripping and no allocation but the box
+    if (value.scale() == 0 && value.precision() <= 18)
+      return value.longValueExact();
+    final BigDecimal stripped = value.signum() == 0 ? BigDecimal.ZERO : value.stripTrailingZeros();
+    if (stripped.scale() <= 0 && stripped.precision() - stripped.scale() <= 19 && stripped.compareTo(LONG_MIN) >= 0
+        && stripped.compareTo(LONG_MAX) <= 0)
+      return stripped.longValueExact();
+    final double d = stripped.doubleValue();
+    if (!Double.isInfinite(d) && BigDecimal.valueOf(d).compareTo(stripped) == 0)
+      return canonicalDouble(d);
+    return stripped;
   }
 
   /** The canonical form of a number held as a double, see the numeric rule of the class. */

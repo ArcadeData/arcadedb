@@ -64,6 +64,7 @@ import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.ReduceExpression;
 import com.arcadedb.query.opencypher.ast.RegexExpression;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
+import com.arcadedb.query.opencypher.ast.RemoveClause;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.ast.ShortestPathExpression;
@@ -165,6 +166,17 @@ public final class CypherExpressionWalker {
     }
 
     /**
+     * Called before the walk enters the body of a {@code CALL { ... }} clause, ahead of {@link #forNestedStatement} for the body (and
+     * for each branch of a {@code UNION} body). The three subquery expressions see the whole outer row, a {@code CALL} body sees only
+     * the names it imports - the list of its scope clause, or the importing {@code WITH} that opens it - so a check that reads
+     * variable kinds tells the two apart here (issue #14194). Returning {@code this} keeps the same check running inside the body;
+     * returning a different visitor re-binds it; returning {@code null} skips the body.
+     */
+    default Visitor forCallSubquery(final SubqueryClause clause) {
+      return this;
+    }
+
+    /**
      * Called once per clause of the ordered clause list, immediately before that clause's own expressions are
      * visited, with the chance to advance to a scope that includes what THIS clause itself declares - a
      * {@code MATCH}'s pattern variables, a {@code WITH}'s post-projection bindings, an {@code UNWIND}'s loop
@@ -237,7 +249,7 @@ public final class CypherExpressionWalker {
     // The ordered clause list is the whole clause tree, WITH included: StatementBuilder.addWith is the one place a
     // WITH is registered and it puts the same object on both getWithClauses() and this list, so walking the second
     // collection as well would walk every WITH twice rather than reach one this misses. That invariant is what makes
-    // once-only structural here instead of guarded, and CypherSubqueryParseTimeValidationIssue5626Test pins it -
+    // once-only structural here instead of guarded, and CypherParseTimeValidationTest.SubqueryParseTimeValidation pins it -
     // a builder path that ever registers a WITH on the statement alone has to add it here too, or the walk, and every
     // check running through it, will not see it.
     //
@@ -327,6 +339,7 @@ public final class CypherExpressionWalker {
       walkSet(mergeClause.getOnMatchSet(), after);
     }
     case SET -> walkSet(entry.getTypedClause(), after);
+    case REMOVE -> walkRemove(entry.getTypedClause(), after);
     case DELETE -> {
       final DeleteClause deleteClause = entry.getTypedClause();
       if (deleteClause.getExpressions() != null)
@@ -371,12 +384,13 @@ public final class CypherExpressionWalker {
       // case in applyClauseToVarTypes). Seeding the body's own walk from "after" would seed it with itself.
       final SubqueryClause subqueryClause = entry.getTypedClause();
       walk(subqueryClause.getBatchSize(), before);
-      walkNested(subqueryClause.getInnerStatement(), before);
+      final Visitor body = before.forCallSubquery(subqueryClause);
+      if (body != null)
+        walkNested(subqueryClause.getInnerStatement(), body);
     }
     case LOAD_CSV -> walk(((LoadCSVClause) entry.getTypedClause()).getUrlExpression(), after);
     default -> {
-      // RETURN is walked from the statement, and REMOVE / FINISH name variables, properties and labels rather than
-      // carrying an expression of their own.
+      // RETURN is walked from the statement, and FINISH carries no expression of its own.
     }
     }
   }
@@ -422,6 +436,20 @@ public final class CypherExpressionWalker {
       walk(item.getValueExpression(), visitor);
       // A Cypher 25 dynamic label - SET n:$(expr) - is a read of the row like any other right-hand side, so every
       // visitor that reasons about what a SET reads has to see it too (issue #7059).
+      walkAll(item.getLabelExpressions(), visitor);
+    }
+  }
+
+  /**
+   * The expressions of a REMOVE are reads of the row like those of a SET: the target of {@code REMOVE (head(ns)).p}
+   * (issue #11754), the key of {@code REMOVE n[k]} and the Cypher 25 dynamic label of {@code REMOVE n:$(expr)}.
+   */
+  private static void walkRemove(final RemoveClause removeClause, final Visitor visitor) {
+    if (removeClause == null)
+      return;
+    for (final RemoveClause.RemoveItem item : removeClause.getItems()) {
+      walk(item.getTargetExpression(), visitor);
+      walk(item.getKeyExpression(), visitor);
       walkAll(item.getLabelExpressions(), visitor);
     }
   }
@@ -551,7 +579,10 @@ public final class CypherExpressionWalker {
       walk(match.getExpression(), visitor);
       walk(match.getPattern(), visitor);
     }
-    case LabelCheckExpression labelCheck -> walk(labelCheck.getVariableExpression(), visitor);
+    case LabelCheckExpression labelCheck -> {
+      walk(labelCheck.getVariableExpression(), visitor);
+      walkAll(labelCheck.getDynamicLabels(), visitor);
+    }
     case IsTypedExpression typed -> walk(typed.getValueExpression(), visitor);
     case IsNormalizedExpression normalized -> walk(normalized.getValueExpression(), visitor);
     case BooleanCoercionExpression coercion -> walk(coercion.getExpression(), visitor);

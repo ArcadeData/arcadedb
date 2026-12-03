@@ -21,10 +21,13 @@ package com.arcadedb.query.sql.executor;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.parser.InputParameter;
 import com.arcadedb.query.sql.parser.Json;
 import com.arcadedb.query.sql.parser.JsonArray;
+import com.arcadedb.query.sql.parser.UpdateOperations;
 
 import java.util.List;
 import java.util.Map;
@@ -38,6 +41,7 @@ public class UpdateContentStep extends AbstractExecutionStep {
   private int            arrayIndex = 0;
   private InputParameter inputParameter;
   private List<?>        parameterArray; // For handling List parameters
+  private String         statement; // the statement a CONTENT parameter belongs to, for the error message
 
   public UpdateContentStep(final Json json, final CommandContext context) {
     super(context);
@@ -49,9 +53,33 @@ public class UpdateContentStep extends AbstractExecutionStep {
     this.jsonArray = jsonArray;
   }
 
-  public UpdateContentStep(final InputParameter inputParameter, final CommandContext context) {
+  /**
+   * @param statement the statement name, for the error message a parameter of the wrong kind is refused with
+   */
+  public UpdateContentStep(final InputParameter inputParameter, final String statement, final CommandContext context) {
     super(context);
     this.inputParameter = inputParameter;
+    this.statement = statement;
+  }
+
+  /**
+   * Builds the step for a {@code CONTENT} operation from whichever payload form it was written with: a JSON object, a JSON
+   * array or an input parameter. The single definition every statement taking {@code CONTENT} goes through, so a payload form
+   * cannot be honoured by one statement and dropped by another (issue #12326: {@code MOVE VERTEX ... CONTENT :param} read only the
+   * JSON object and ignored the parameter).
+   *
+   * @param statement the statement name, for the error message
+   *
+   * @throws CommandExecutionException if the operation carries no payload
+   */
+  public static UpdateContentStep of(final UpdateOperations op, final String statement, final CommandContext context) {
+    if (op.getJson() != null)
+      return new UpdateContentStep(op.getJson(), context);
+    if (op.getJsonArray() != null)
+      return new UpdateContentStep(op.getJsonArray(), context);
+    if (op.getInputParam() != null)
+      return new UpdateContentStep(op.getInputParam(), statement, context);
+    throw new CommandExecutionException("Missing payload for " + statement + " ... CONTENT: " + op);
   }
 
   @Override
@@ -104,7 +132,7 @@ public class UpdateContentStep extends AbstractExecutionStep {
       } else if (item instanceof Map) {
         doc.fromMap((Map<String, Object>) item);
       } else {
-        throw new CommandExecutionException("Invalid array item for UPDATE CONTENT: " + item);
+        throw invalidContent("array item", item, "the items of a CONTENT list must be maps or documents");
       }
     } else if (inputParameter != null && parameterArray == null) {
       // Initialize parameterArray on first call if the parameter is a List
@@ -118,9 +146,19 @@ public class UpdateContentStep extends AbstractExecutionStep {
       } else if (val instanceof Map) {
         doc.fromMap((Map<String, Object>) val);
       } else {
-        throw new CommandExecutionException("Invalid value for UPDATE CONTENT: " + val);
+        throw invalidContent("value", val, "a CONTENT parameter must be a map, a document or a list of them");
       }
     }
+  }
+
+  /**
+   * A CONTENT parameter bound to a value of the wrong kind: the caller's mistake, a client error (issue #12795, where it answered
+   * 500 and named UPDATE for an INSERT too).
+   */
+  private TypeMismatchException invalidContent(final String what, final Object value, final String expected) {
+    final String kind = value != null ? " (" + value.getClass().getSimpleName() + ")" : "";
+    return new TypeMismatchException(
+        "Invalid " + what + " for " + statement + " CONTENT: " + InvalidArgumentException.quote(value) + kind + ", " + expected);
   }
 
   @Override
@@ -133,6 +171,8 @@ public class UpdateContentStep extends AbstractExecutionStep {
     result.append("  ");
     if (json != null)
       result.append(json);
+    else if (jsonArray != null)
+      result.append(jsonArray);
     else
       result.append(inputParameter);
     return result.toString();

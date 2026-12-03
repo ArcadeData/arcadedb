@@ -21,12 +21,14 @@ package com.arcadedb.server.grpc;
 import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
+import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.google.protobuf.Timestamp;
 
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.time.OffsetTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -48,7 +50,9 @@ import java.util.logging.Level;
  *   <li>A value that holds more than an instant - a {@link ZonedDateTime}, an {@link OffsetTime}, a {@link LocalTime} - as
  *   its ISO text tagged {@value #ZONED_DATETIME}, {@value #OFFSET_TIME} or {@value #LOCAL_TIME}. A {@code ZONED_DATETIME}
  *   compares by instant, then offset, then zone id, so a bare instant cannot be written back as a predicate that matches the
- *   stored value; the text is the shape the JSON and Bolt surfaces already carry.</li>
+ *   stored value; the text is the shape the JSON and Bolt surfaces already carry. An {@link OffsetDateTime} travels as the
+ *   same tagged text, its offset being the zone, and is decoded as the {@link ZonedDateTime} of the same instant and offset,
+ *   which the engine binds in a predicate as it binds the {@link OffsetDateTime} itself (issue #13181).</li>
  *   <li>A {@link CypherDuration} - months, days, seconds and nanoseconds, with no epoch form - as its ISO text tagged
  *   {@value #DURATION} (issue #10034). The text is the storage encoding ({@code toString()} / {@code parse()}), which keeps
  *   all four components apart and round-trips every value, including a negative number of seconds with a positive
@@ -74,10 +78,12 @@ public final class GrpcTemporalCodec {
   }
 
   /**
-   * Encodes a temporal value, or returns {@code null} when {@code o} is not one of the temporal types the wire carries, so
-   * the caller goes on with its own dispatch.
+   * Encodes a temporal value, or returns {@code null} when {@code value} is not one of the temporal types the wire carries, so
+   * the caller goes on with its own dispatch. A Cypher date, time or datetime is encoded as the {@code java.time} value it wraps,
+   * so a property read through Cypher gets the same kind and tag as through SQL (issue #11955).
    */
-  public static GrpcValue encode(final Object o) {
+  public static GrpcValue encode(final Object value) {
+    final Object o = CypherTemporalValue.toJavaTime(value);
     if (o instanceof Date v)
       return timestamp(Math.floorDiv(v.getTime(), 1000L), (int) (Math.floorMod(v.getTime(), 1000L) * 1_000_000L), DATETIME);
     if (o instanceof LocalDate ld)
@@ -88,6 +94,8 @@ public final class GrpcTemporalCodec {
       return timestamp(instant.getEpochSecond(), instant.getNano(), DATETIME);
     if (o instanceof ZonedDateTime zdt)
       return text(DateTimeFormatter.ISO_ZONED_DATE_TIME.format(zdt), ZONED_DATETIME);
+    if (o instanceof OffsetDateTime odt)
+      return text(DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(odt), ZONED_DATETIME);
     if (o instanceof OffsetTime ot)
       return text(DateTimeFormatter.ISO_OFFSET_TIME.format(ot), OFFSET_TIME);
     if (o instanceof LocalTime lt)
@@ -95,6 +103,19 @@ public final class GrpcTemporalCodec {
     if (o instanceof CypherDuration duration)
       return text(duration.toString(), DURATION);
     return null;
+  }
+
+  /**
+   * Decodes a {@code timestamp_value}: a {@link LocalDate} when it is tagged {@link #DATE}, the inverse of {@link #encode} for
+   * a {@link LocalDate} (the epoch day times 86,400 seconds, UTC), otherwise the {@link Instant} it holds, with its full
+   * nanosecond precision (issue #4149). A date decoded as an instant was a datetime to the engine: a Cypher equality on a DATE
+   * property never matched it, an undeclared property stored it as a DATETIME and its echo came back tagged datetime (issue
+   * #11956).
+   */
+  public static Object decodeTimestamp(final Timestamp timestamp, final String logicalType) {
+    if (DATE.equalsIgnoreCase(logicalType))
+      return LocalDate.ofEpochDay(Math.floorDiv(timestamp.getSeconds(), 86_400L));
+    return Instant.ofEpochSecond(timestamp.getSeconds(), timestamp.getNanos());
   }
 
   /**

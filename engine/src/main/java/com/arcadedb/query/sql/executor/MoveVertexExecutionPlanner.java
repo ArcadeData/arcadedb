@@ -102,13 +102,12 @@ public class MoveVertexExecutionPlanner {
           throw new CommandExecutionException("Missing payload for MOVE VERTEX ... MERGE: " + op);
         break;
       case UpdateOperations.TYPE_CONTENT:
-        plan.chain(new UpdateContentStep(op.getJson(), ctx));
+        plan.chain(UpdateContentStep.of(op, "MOVE VERTEX", ctx));
         break;
       case UpdateOperations.TYPE_PUT:
       case UpdateOperations.TYPE_INCREMENT:
       case UpdateOperations.TYPE_ADD:
-        throw new CommandExecutionException(
-            "Cannot execute with UPDATE PUT/ADD/INCREMENT new executor: " + op);
+        throw UpdateExecutionPlanner.unsupportedOperation(op, "MOVE VERTEX");
       }
     }
   }

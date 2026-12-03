@@ -70,8 +70,9 @@ public class CountFromIndexStep extends AbstractExecutionStep {
         try {
           final Index idx = context.getDatabase().getSchema().getIndexByName(target.getIndexName());
           // The index's own entry count never loads a record through its bucket, so apply the same per-type read
-          // check a normal record load would go through.
-          SecurityHelper.checkAccessOnIndex((DatabaseInternal) context.getDatabase(), idx, SecurityDatabaseUser.ACCESS.READ_RECORD);
+          // check a normal record load would go through, on every bucket whose entries are counted.
+          SecurityHelper.checkAccessOnIndexEntries((DatabaseInternal) context.getDatabase(), idx,
+              SecurityDatabaseUser.ACCESS.READ_RECORD);
           final long size = idx.countEntries();
           executed = true;
           final ResultInternal result = new ResultInternal(context.getDatabase());
@@ -98,5 +99,16 @@ public class CountFromIndexStep extends AbstractExecutionStep {
   public String prettyPrint(final int depth, final int indent) {
     final String spaces = ExecutionStepInternal.getIndent(depth, indent);
     return spaces + "+ CALCULATE INDEX SIZE: " + target;
+  }
+
+  /** The index is looked up and counted when the step runs, by its name: a plan holding this step answers every execution (issue #13059). */
+  @Override
+  public boolean canBeCached() {
+    return true;
+  }
+
+  @Override
+  public ExecutionStep copy(final CommandContext context) {
+    return new CountFromIndexStep(target.copy(), alias, context);
   }
 }
