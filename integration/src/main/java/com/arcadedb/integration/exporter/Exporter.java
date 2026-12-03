@@ -138,6 +138,13 @@ public class Exporter {
       // export: this names which of them left partial rows in the file rather than none at all.
       if (context.partialTimeSeriesTypes.get() > 0)
         result.put("partialTimeSeriesTypes", context.partialTimeSeriesTypes.get());
+      // Reported, never fatal: the file holds every edge between the vertices it holds - see ExporterContext.skippedEdges (issue #14636)
+      if (context.skippedEdges.get() > 0) {
+        result.put("skippedEdges", context.skippedEdges.get());
+        logger.logLine(0,
+            "Database export left out %,d edge(s) whose vertex was created after the vertices were exported, because the database was being written to",
+            context.skippedEdges.get());
+      }
       if (skippedRecords > 0)
         result.put("skippedRecords", skippedRecords);
 
