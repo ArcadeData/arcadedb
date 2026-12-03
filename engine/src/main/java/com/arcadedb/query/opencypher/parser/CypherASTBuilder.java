@@ -1342,8 +1342,16 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       final Cypher25Parser.PropertiesContext propsCtx = ctx.properties();
       if (propsCtx.parameter() != null)
         propertiesParameterName = stripBackticks(propsCtx.parameter().parameterName().getText());
-      else
+      else {
         properties = visitProperties(propsCtx);
+        // A key the map repeats of a read pattern is a further predicate on the node (issue #14038)
+        if (writeClause == null && propsCtx.map() != null && ParserUtils.repeatsAKey(propsCtx.map())) {
+          if (variable == null)
+            variable = ParserUtils.newLabelExpressionVariable();
+          labelCheck = ParserUtils.andLabelCheck(labelCheck,
+              ParserUtils.repeatedKeyChecks(variable, propsCtx.map(), expressionBuilder::parseExpression));
+        }
+      }
     }
 
     // Inline WHERE predicate (e.g., (n:Person WHERE n.age > 18)). Before issue #5464 this was parsed
@@ -1402,8 +1410,16 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       final Cypher25Parser.PropertiesContext propsCtx = ctx.properties();
       if (propsCtx.parameter() != null)
         propertiesParameterName = stripBackticks(propsCtx.parameter().parameterName().getText());
-      else
+      else {
         properties = visitProperties(propsCtx);
+        // A key the map repeats of a read pattern is a further predicate on the relationship (issue #14038)
+        if (writeClause == null && propsCtx.map() != null && ParserUtils.repeatsAKey(propsCtx.map())) {
+          if (variable == null)
+            variable = ParserUtils.newLabelExpressionVariable();
+          labelCheck = ParserUtils.andLabelCheck(labelCheck,
+              ParserUtils.repeatedKeyChecks(variable, propsCtx.map(), expressionBuilder::parseExpression));
+        }
+      }
     }
 
     // Path length (variable-length relationships), read through the one place that knows what [*] means.
@@ -1444,13 +1460,23 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
 
   public Map<String, Object> visitProperties(final Cypher25Parser.PropertiesContext ctx) {
     if (ctx.map() != null) {
-      return visitMap(ctx.map());
+      // A read pattern keeps the first entry of a repeated key and checks the others as predicates (issue #14038); a write
+      // clause keeps the last value
+      return visitMap(ctx.map(), writeClause == null);
     }
     // Parameter used as node/relationship predicate (e.g., MATCH (n $param)) is invalid
     throw new CommandParsingException("InvalidParameterUse: Parameters cannot be used as predicates in patterns");
   }
 
   public Map<String, Object> visitMap(final Cypher25Parser.MapContext ctx) {
+    return visitMap(ctx, false);
+  }
+
+  /**
+   * @param keepFirst whether the first entry of a repeated key is kept (the later ones are the caller's to check), instead of
+   *                  the last
+   */
+  private Map<String, Object> visitMap(final Cypher25Parser.MapContext ctx, final boolean keepFirst) {
     final Map<String, Object> map = new HashMap<>();
 
     final List<Cypher25Parser.PropertyKeyNameContext> keys = ctx.propertyKeyName();
@@ -1458,6 +1484,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
 
     for (int i = 0; i < keys.size() && i < values.size(); i++) {
       final String key = stripBackticks(keys.get(i).getText());
+      if (keepFirst && map.containsKey(key))
+        continue;
       // Parse as Expression
       final Expression expr = expressionBuilder.parseExpression(values.get(i));
 
