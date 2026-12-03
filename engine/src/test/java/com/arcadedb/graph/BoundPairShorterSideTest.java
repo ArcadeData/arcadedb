@@ -215,6 +215,65 @@ class BoundPairShorterSideTest extends TestHelper {
     assertSameAsWalk(ends[0], ends[1]);
   }
 
+  /**
+   * Issue #13147: a hub whose list is striped, named first, was fully opened before the race started - the head chunk of every
+   * stripe was loaded for each probe - while the same pair named from the leaf end read one chunk. A list is striped only past the
+   * promotion threshold, so against a leaf that is not the hub is the longer end and the pair is read off the leaf without opening
+   * the hub's stripes. The probe costs about what the leaf-first probe does, whichever end is named first.
+   */
+  @Test
+  void aStripedHubNamedFirstDoesNotOpenItsStripes() {
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 100);
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE EDGE TYPE T");
+    final RID[] ends = hubWithLeaf(1_500);
+    database.transaction(() -> {
+      final VertexInternal hub = (VertexInternal) ends[0].asVertex();
+      // THE PREMISE: THE HUB LIST IS STRIPED, SO OPENING IT LOADS THE HEAD OF EVERY STRIPE
+      assertThat(engine().getEdgeHeadChunk(hub, Vertex.DIRECTION.OUT)).isInstanceOf(StripedEdgeList.class);
+      assertThat(engine().getEdgeHeadChunk((VertexInternal) ends[1].asVertex(), Vertex.DIRECTION.IN)).isNotInstanceOf(
+          StripedEdgeList.class);
+    });
+
+    final long hubFirst = pagesOfProbe(ends[0], Vertex.DIRECTION.OUT, ends[1]);
+    final long leafFirst = pagesOfProbe(ends[1], Vertex.DIRECTION.IN, ends[0]);
+    assertThat(hubFirst).as("page lookups of the probe naming the striped hub first, against %d for naming the leaf first", leafFirst)
+        .isLessThanOrEqualTo(leafFirst + 8);
+  }
+
+  /** The same pair read when both ends are striped, the one case that still races the two lists: the answer is the walk's. */
+  @Test
+  void answersAsTheWalkWhenBothEndsAreStriped() {
+    database.getConfiguration().setValue(GlobalConfiguration.GRAPH_SUPERNODE_THRESHOLD, 100);
+    database.command("sql", "CREATE VERTEX TYPE N");
+    database.command("sql", "CREATE EDGE TYPE T");
+    database.command("sql", "CREATE EDGE TYPE S");
+    final RID[] ends = new RID[2];
+    database.transaction(() -> {
+      final MutableVertex hub = database.newVertex("N").save();
+      final MutableVertex other = database.newVertex("N").save();
+      for (int i = 0; i < 600; i++) {
+        hub.newEdge("T", database.newVertex("N").save());
+        database.newVertex("N").save().newEdge("T", other);
+        other.newEdge("T", database.newVertex("N").save());
+      }
+      for (int i = 0; i < 3; i++)
+        hub.newEdge("T", other, "p", i);
+      other.newEdge("T", hub, "p", 9);
+      hub.newEdge("S", other);
+      ends[0] = hub.getIdentity();
+      ends[1] = other.getIdentity();
+    });
+    database.transaction(() -> {
+      assertThat(engine().getEdgeHeadChunk((VertexInternal) ends[0].asVertex(), Vertex.DIRECTION.OUT)).isInstanceOf(
+          StripedEdgeList.class);
+      assertThat(engine().getEdgeHeadChunk((VertexInternal) ends[1].asVertex(), Vertex.DIRECTION.IN)).isInstanceOf(
+          StripedEdgeList.class);
+    });
+
+    assertSameAsWalk(ends[0], ends[1]);
+  }
+
   /** Inside the transaction that writes them, the edges just added are found from either end too. */
   @Test
   void seesTheEdgesTheTransactionAdds() {
@@ -326,6 +385,25 @@ class BoundPairShorterSideTest extends TestHelper {
       final PageManager.PPageManagerStats after = pageManager.getStats();
       pages[0] = after.cacheHits + after.cacheMiss - before.cacheHits - before.cacheMiss;
     });
+    return pages[0];
+  }
+
+  /** The page-cache lookups of one probe of the edges from {@code from} to {@code to}, after a warm-up probe. */
+  private long pagesOfProbe(final RID from, final Vertex.DIRECTION direction, final RID to) {
+    final PageManager pageManager = ((DatabaseInternal) database).getPageManager();
+    final long[] pages = new long[1];
+    for (int round = 0; round < 2; round++) {
+      final boolean measured = round == 1;
+      database.transaction(() -> {
+        final VertexInternal source = (VertexInternal) from.asVertex();
+        final VertexInternal target = (VertexInternal) to.asVertex();
+        final PageManager.PPageManagerStats before = pageManager.getStats();
+        assertThat(drain(engine().getEdgesConnectedTo(source, direction, target, "T"))).hasSize(1);
+        final PageManager.PPageManagerStats after = pageManager.getStats();
+        if (measured)
+          pages[0] = after.cacheHits + after.cacheMiss - before.cacheHits - before.cacheMiss;
+      });
+    }
     return pages[0];
   }
 

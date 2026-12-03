@@ -118,6 +118,9 @@ public class GraphEngine {
   // shorterFarEnd(): A SHORT LIST ANSWERS WITHOUT LOADING THE OTHER VERTEX OR ITS LIST (ISSUE #11699)
   private static final int              BOUND_PAIR_HEAD_START = 64;
 
+  // THE EDGE LISTS OF A VERTEX THAT HAS NONE IN A DIRECTION, SEE edgeListsOf()
+  private static final EdgeLinkedList[] NO_EDGE_LISTS = new EdgeLinkedList[0];
+
   // THE ENTRIES OF A VERTEX WITH NO EDGE LIST IN A DIRECTION
   private static final EdgeEntryRIDIterator NO_ENTRIES = new EdgeEntryRIDIterator() {
     @Override
@@ -3119,6 +3122,14 @@ public class GraphEngine {
    * walks alone first so that the common short list answers without loading the far vertex or its list at all. Every
    * entry counts, whatever its type: the type filter of the walk that follows reads them all the same.
    * <p>
+   * A striped list is the exception to stepping (issue #13147): opening its iterator loads the head chunk of every stripe, a
+   * cost of the whole super-node before the first entry is read, paid per probe. A list is striped only once it is past the
+   * promotion threshold (an append that fills a chunk promotes it, {@code EdgeLinkedList.tryPromoteToSuperNode}), so when exactly
+   * one of the two ends is striped the other is the shorter and the race is not run: no stripe is opened, only the head record
+   * of each list is read. The unstriped list is about the threshold long at most (promotion is tried at the next append that fills
+   * a chunk), so the cost of that answer is bounded by the threshold, not by the degree of the super-node, which is all the race
+   * was there to guarantee. Two striped ends, or none, are still raced.
+   * <p>
    * The far vertex is read again through the database rather than taken from the caller's handle: a handle loaded before
    * another transaction appended to its list would hide the newest edges, and a MERGE deciding on that would create a
    * second one (issues #6461, #7174). A far vertex that cannot be read leaves the walk on {@code source}, and so does a
@@ -3133,13 +3144,22 @@ public class GraphEngine {
         || IncomingEdgeLookup.isAnyUnidirectional(database.getSchema(), edgeTypes))
       return null;
 
-    final Iterator<RID> nearEntries = entriesOf(source, direction);
-    if (nearEntries == null)
+    final EdgeLinkedList[] nearLists = edgeListsOf(source, direction);
+    if (nearLists == null)
       return null;
-    for (int i = 0; i < BOUND_PAIR_HEAD_START; i++) {
-      if (!nearEntries.hasNext())
+
+    // A STRIPED NEAR LIST IS NOT STEPPED: ITS ITERATOR LOADS EVERY STRIPE HEAD, SEE ABOVE (#13147)
+    final boolean nearStriped = anyStriped(nearLists);
+    Iterator<RID> nearEntries = null;
+    if (!nearStriped) {
+      nearEntries = entriesOf(nearLists);
+      if (nearEntries == null)
         return null;
-      nearEntries.next();
+      for (int i = 0; i < BOUND_PAIR_HEAD_START; i++) {
+        if (!nearEntries.hasNext())
+          return null;
+        nearEntries.next();
+      }
     }
 
     final VertexInternal far;
@@ -3151,7 +3171,21 @@ public class GraphEngine {
       return null;
     }
 
-    final Iterator<RID> farEntries = entriesOf(far, mirror(direction));
+    final EdgeLinkedList[] farLists = edgeListsOf(far, mirror(direction));
+    if (farLists == null)
+      return null;
+
+    // EXACTLY ONE STRIPED END: THE OTHER IS THE SHORTER, NO STRIPE IS OPENED (#13147)
+    final boolean farStriped = anyStriped(farLists);
+    if (nearStriped != farStriped)
+      return nearStriped ? far : null;
+
+    if (nearEntries == null) {
+      nearEntries = entriesOf(nearLists);
+      if (nearEntries == null)
+        return null;
+    }
+    final Iterator<RID> farEntries = entriesOf(farLists);
     if (farEntries == null)
       return null;
     while (true) {
@@ -3192,26 +3226,58 @@ public class GraphEngine {
    * stripe of one, whose head the vertex names cannot be loaded, which is not the same answer as a vertex with no list.
    */
   private Iterator<RID> entriesOf(final VertexInternal vertex, final Vertex.DIRECTION direction) {
-    if (direction != Vertex.DIRECTION.BOTH)
-      return entriesOfList(vertex, direction);
-    final Iterator<RID> outEntries = entriesOfList(vertex, Vertex.DIRECTION.OUT);
-    if (outEntries == null)
-      return null;
-    final Iterator<RID> inEntries = entriesOfList(vertex, Vertex.DIRECTION.IN);
-    if (inEntries == null)
-      return null;
+    final EdgeLinkedList[] lists = edgeListsOf(vertex, direction);
+    return lists != null ? entriesOf(lists) : null;
+  }
+
+  /** {@link #entriesOf(VertexInternal, Vertex.DIRECTION)} of lists already read: null when a stripe of one cannot be loaded. */
+  private static Iterator<RID> entriesOf(final EdgeLinkedList[] lists) {
+    if (lists.length == 0)
+      return Collections.emptyIterator();
+    if (lists.length == 1)
+      return lists[0].wholeEntryRidIterator();
+
     final MultiIterator<RID> both = new MultiIterator<>();
-    both.addIterator(outEntries);
-    both.addIterator(inEntries);
+    for (final EdgeLinkedList list : lists) {
+      final Iterator<RID> entries = list.wholeEntryRidIterator();
+      if (entries == null)
+        return null;
+      both.addIterator(entries);
+    }
     return both;
   }
 
-  /** {@link #entriesOf} in {@link Vertex.DIRECTION#OUT} or {@link Vertex.DIRECTION#IN}. */
-  private Iterator<RID> entriesOfList(final VertexInternal vertex, final Vertex.DIRECTION direction) {
-    final EdgeLinkedList edges = getEdgeHeadChunk(vertex, direction);
-    if (edges != null)
-      return edges.wholeEntryRidIterator();
-    return hasNoEdgeList(vertex, direction) ? Collections.emptyIterator() : null;
+  /**
+   * The edge list(s) of {@code vertex} in {@code direction}: none for a direction in which it has no list, the outgoing one first
+   * under {@link Vertex.DIRECTION#BOTH}. Null when a list, whose head the vertex names, cannot be loaded.
+   */
+  private EdgeLinkedList[] edgeListsOf(final VertexInternal vertex, final Vertex.DIRECTION direction) {
+    if (direction != Vertex.DIRECTION.BOTH) {
+      final EdgeLinkedList edges = getEdgeHeadChunk(vertex, direction);
+      if (edges != null)
+        return new EdgeLinkedList[] { edges };
+      return hasNoEdgeList(vertex, direction) ? NO_EDGE_LISTS : null;
+    }
+
+    final EdgeLinkedList[] out = edgeListsOf(vertex, Vertex.DIRECTION.OUT);
+    if (out == null)
+      return null;
+    final EdgeLinkedList[] in = edgeListsOf(vertex, Vertex.DIRECTION.IN);
+    if (in == null)
+      return null;
+    if (out.length == 0)
+      return in;
+    if (in.length == 0)
+      return out;
+    return new EdgeLinkedList[] { out[0], in[0] };
+  }
+
+  /** Whether one of the lists is in the striped super-node layout, which opening loads the head chunk of every stripe of. */
+  private static boolean anyStriped(final EdgeLinkedList[] lists) {
+    for (final EdgeLinkedList list : lists)
+      if (list instanceof StripedEdgeList)
+        return true;
+    return false;
   }
 
   /** Whether {@code vertex} names no head chunk in {@code direction}: false too when the vertex itself cannot be read. */
