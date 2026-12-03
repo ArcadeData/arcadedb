@@ -134,6 +134,35 @@ class Issue14636ExportOfAGraphBeingWrittenToTest {
     }
   }
 
+  // Regression: #14636 the same check leaves out the edge whose vertex a type filter left out, which the importer refused too
+  @Test
+  void anEdgeWhoseVertexTypeAFilterLeftOutIsLeftOutAndCounted() {
+    try (final Database source = new DatabaseFactory(SOURCE_PATH).create()) {
+      seed(source);
+      source.transaction(() -> {
+        source.getSchema().createVertexType("Company");
+        source.getSchema().createEdgeType("WorksAt");
+        final MutableVertex company = source.newVertex("Company").set("name", "Acme").save();
+        source.iterateType("Person", false).next().asVertex().modify().newEdge("WorksAt", company);
+      });
+
+      final Exporter exporter = new Exporter(source, FILE).setFormat("jsonl").setOverwrite(true);
+      exporter.setSettings(Map.of("excludeTypes", "Company"));
+      final Map<String, Object> result = exporter.exportDatabase();
+
+      assertThat(result.get("vertices")).isEqualTo(3L);
+      assertThat(result.get("edges")).as("the edges between the vertices of the file").isEqualTo(3L);
+      assertThat(result.get("skippedEdges")).as("the edge to the vertex of the type the filter left out").isEqualTo(1L);
+    }
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      importInto(target);
+
+      assertThat(target.countType("Person", false)).isEqualTo(3);
+      assertThat(target.countType("Knows", false)).isEqualTo(2);
+    }
+  }
+
   private static RID[] seed(final Database database) {
     final RID[] vertices = new RID[3];
     database.transaction(() -> {

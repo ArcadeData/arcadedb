@@ -36,7 +36,8 @@ public class ExporterContext {
    * vertex is a line the importer refuses, with its records half loaded, so it is left out and counted here instead.
    * <p>
    * Reported, never fatal, and apart from {@link #skippedRecords}: nothing went wrong with the record, the file is consistent
-   * without it, and the edge was not there when the vertices were walked.
+   * without it, and the edge was not there when the vertices were walked. The same count holds the edges whose vertex a type filter
+   * left out, for the same reason: the file would name a vertex it does not hold.
    */
   public final AtomicLong skippedEdges = new AtomicLong();
   /**
