@@ -27,7 +27,6 @@ import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.sql.executor.RIDFilter;
 import com.arcadedb.query.sql.executor.WorkGuard;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -64,11 +63,7 @@ final class FullTextIndexes {
    */
   static Map<RID, Float> search(final List<TypeIndex> typeIndexes, final String queryText, final int limit, final WorkGuard guard,
       final RIDFilter filter) {
-    if (typeIndexes.size() == 1)
-      return FullTextSearch.search(typeIndexes.get(0), queryText, limit, guard, null, filter);
-    final Map<RID, Float> merged = new HashMap<>();
-    for (final TypeIndex typeIndex : typeIndexes)
-      merged.putAll(FullTextSearch.search(typeIndex, queryText, limit, guard, null, filter));
-    return merged;
+    // a fuzzy term expands to the best terms of all the indexes together, as in one Neo4j index over the labels (issue #12478)
+    return FullTextSearch.search(typeIndexes, queryText, limit, guard, null, filter, null);
   }
 }

@@ -40,7 +40,6 @@ import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
-import org.apache.lucene.search.FuzzyQuery;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -136,11 +135,49 @@ public class FullTextSearch {
    * relative to the index of its own type.
    */
   public static Map<RID, Float> search(final List<TypeIndex> typeIndexes, final String queryText, final int limit) {
+    return search(typeIndexes, queryText, limit, WorkGuard.forCommandDeadline(null), null, null, null);
+  }
+
+  /**
+   * {@link #search(List, String, int)} with the guard, the restriction to some properties, the RID filter and the postings reuse of
+   * {@link #search(TypeIndex, String, int, WorkGuard, List, RIDFilter, FullTextPostingsReuse)}, each applied to every index.
+   * <p>
+   * A fuzzy term expands to the best {@code fuzzyMaxExpansions} terms of all the indexes together, as it does over the buckets of one
+   * type, and as one Lucene index over those types would (issue #12478): the terms are chosen once over the buckets of every index,
+   * then each index matches the ones it holds.
+   */
+  public static Map<RID, Float> search(final List<TypeIndex> typeIndexes, final String queryText, final int limit,
+      final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final FullTextPostingsReuse reuse) {
     if (typeIndexes.size() == 1)
-      return search(typeIndexes.get(0), queryText, limit);
+      return search(typeIndexes.getFirst(), queryText, limit, guard, restrictedFields, ridFilter, reuse);
+
+    final int effectiveLimit = limit < 1 ? -1 : limit;
+    final List<List<LSMTreeFullTextIndex>> members = new ArrayList<>(typeIndexes.size());
+    final List<LSMTreeFullTextIndex> allBuckets = new ArrayList<>();
+    for (final TypeIndex member : typeIndexes) {
+      final List<LSMTreeFullTextIndex> bucketIndexes = getBucketIndexes(member);
+      members.add(bucketIndexes);
+      allBuckets.addAll(bucketIndexes);
+    }
+    if (allBuckets.isEmpty() || (ridFilter != null && ridFilter.acceptsNothing()))
+      return Map.of();
+
+    // chosen lazily: a query that is a disjunction of terms holds no fuzzy clause, and its members never ask for it
+    FullTextQueryExecutor.FuzzySelection fuzzyExpansions = null;
     final Map<RID, Float> merged = new HashMap<>();
-    for (final TypeIndex member : typeIndexes)
-      merged.putAll(search(member, queryText, limit));
+    for (final List<LSMTreeFullTextIndex> bucketIndexes : members) {
+      if (bucketIndexes.isEmpty())
+        continue;
+      final Map<RID, Float> disjunction = FullTextTopKSearch.search(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields,
+          ridFilter, reuse);
+      if (disjunction != null) {
+        merged.putAll(disjunction);
+        continue;
+      }
+      if (fuzzyExpansions == null)
+        fuzzyExpansions = FullTextQueryExecutor.selectFuzzyExpansions(allBuckets, queryText, guard, restrictedFields);
+      merged.putAll(searchMatchingFirst(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields, ridFilter, fuzzyExpansions));
+    }
     return merged;
   }
 
@@ -237,8 +274,17 @@ public class FullTextSearch {
   static Map<RID, Float> searchMatchingFirst(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText,
       final int effectiveLimit, final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter) {
     // A fuzzy clause expands to the best terms of the whole type, not to the best ones of each bucket (issue #12462)
-    final Map<FuzzyQuery, Set<String>> fuzzyExpansions = FullTextQueryExecutor.selectFuzzyExpansions(bucketIndexes, queryText, guard,
-        restrictedFields);
+    return searchMatchingFirst(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields, ridFilter,
+        FullTextQueryExecutor.selectFuzzyExpansions(bucketIndexes, queryText, guard, restrictedFields));
+  }
+
+  /**
+   * {@link #searchMatchingFirst(List, String, int, WorkGuard, List, RIDFilter)} with the terms each fuzzy clause expands to already
+   * chosen, over these buckets or over those of every type of a logical index (issue #12478).
+   */
+  private static Map<RID, Float> searchMatchingFirst(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText,
+      final int effectiveLimit, final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter,
+      final FullTextQueryExecutor.FuzzySelection fuzzyExpansions) {
     if (bucketIndexes.size() > 1 && bucketIndexes.getFirst().isBM25())
       return searchBM25(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields, ridFilter, fuzzyExpansions);
 
@@ -260,7 +306,7 @@ public class FullTextSearch {
 
   private static Map<RID, Float> searchBM25(final List<LSMTreeFullTextIndex> bucketIndexes, final String queryText,
       final int limit, final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter,
-      final Map<FuzzyQuery, Set<String>> fuzzyExpansions) {
+      final FullTextQueryExecutor.FuzzySelection fuzzyExpansions) {
     // Pass one: match each bucket and count every scoring token's document frequency during the same posting walk, so global
     // statistics cost no extra scan. Matching stays bucket-local, preserving Lucene boolean/phrase/wildcard semantics; only the
     // corpus statistics are pooled. Both passes are needed because no bucket can be scored until every bucket has reported its
@@ -499,8 +545,8 @@ public class FullTextSearch {
   private static Map<String, Float> collectScoringTokens(final List<LSMTreeFullTextIndex> bucketIndexes,
       final String queryText, final List<String> restrictedFields, final int maxTerms, final WorkGuard guard) {
     final TreeMap<String, Float> tokens = new TreeMap<>();
-    final Map<FuzzyQuery, Set<String>> fuzzyExpansions = FullTextQueryExecutor.selectFuzzyExpansions(bucketIndexes, queryText, guard,
-        restrictedFields);
+    final FullTextQueryExecutor.FuzzySelection fuzzyExpansions = FullTextQueryExecutor.selectFuzzyExpansions(bucketIndexes, queryText,
+        guard, restrictedFields);
     for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
       for (final Map.Entry<String, Float> token : new FullTextQueryExecutor(ftIndex, guard, restrictedFields, null)
           .withFuzzyExpansions(fuzzyExpansions).collectScoringTokens(queryText).entrySet())
