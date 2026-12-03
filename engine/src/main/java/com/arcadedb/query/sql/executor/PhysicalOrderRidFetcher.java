@@ -53,9 +53,6 @@ public final class PhysicalOrderRidFetcher {
    */
   static int maxBufferedRids = 1 << 20;
 
-  /** Set by a test to count {@link #start(WorkGuard)} on this thread. Unset in production. */
-  static final ThreadLocal<int[]> countedStarts = new ThreadLocal<>();
-
   private final Supplier<Source>       sources;
   private final long                   scanThreshold;
   private final PhysicalOrderRidBuffer buffer = new PhysicalOrderRidBuffer();
@@ -143,9 +140,6 @@ public final class PhysicalOrderRidFetcher {
    * @param guard checked periodically, since the pass can be long
    */
   public Outcome start(final WorkGuard guard) {
-    final int[] counted = countedStarts.get();
-    if (counted != null)
-      counted[0]++;
     this.guard = guard;
     final Source source = sources.get();
     boolean overflow = false;

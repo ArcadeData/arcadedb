@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -27,7 +28,10 @@ import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.ParallelScanProducerPool;
+import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
+import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
 import com.arcadedb.query.sql.executor.ParallelRecordScan;
 import com.arcadedb.query.sql.executor.QueryHeapBudget;
@@ -52,6 +56,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * label scan, ran in the workers of a parallel scan: a filter calling a built-in function, a large index range served by a
  * label scan, and a top-K ORDER BY no index serves. Every parallel answer is checked against the same query with parallel
  * scans disabled, rows and order.
+ * <p>
+ * Issue #13761: an aggregation or a top-K over a range the index serves read the range twice, once to decide that no parallel
+ * scan serves it and once more to serve it. The rows the deciding read started now serve the execution.
  */
 class CypherParallelLabelScanTest extends TestHelper {
   private static final int ROWS = 20_000;
@@ -127,6 +134,100 @@ class CypherParallelLabelScanTest extends TestHelper {
     final String query = "MATCH (n:T) WHERE n.k < 100 RETURN count(n) AS c";
     assertThat(profile(query)).contains("served in physical order").doesNotContain("[parallel]");
     assertThat(column(query)).containsExactly(100L);
+  }
+
+  // Regression: #13761
+  @Test
+  void anAggregateOrTopKOverASmallRangeAnswersFromOneRead() {
+    final String count = "MATCH (n:T) WHERE n.k < 100 RETURN count(n) AS c";
+    assertThat(profile(count)).contains("served in physical order").doesNotContain("[parallel]");
+    assertThat(column(count)).containsExactly(100L);
+    assertThat(column("MATCH (n:T) WHERE n.k < 100 RETURN sum(n.k) AS c")).containsExactly(4950);
+    assertThat(column("MATCH (n:T) WHERE n.k < 100 RETURN n.k AS k ORDER BY n.h DESC, k LIMIT 3")).containsExactly(96, 95, 94);
+    assertThat(column("MATCH (n:T) WHERE n.k < 100 AND n.h < 10 RETURN count(n) AS c")).containsExactly(13L);
+  }
+
+  // Regression: #13761
+  @Test
+  void aCachedPlanRunWithOtherBoundsReadsItsOwnRange() {
+    final String query = "MATCH (n:T) WHERE n.k < $max RETURN count(n) AS c";
+    for (final int max : new int[] { 100, 50, 100, 5000, 7 })
+      assertThat(column(query, Map.of("max", max))).as("max=%d", max).containsExactly((long) max);
+  }
+
+  /**
+   * The rows the deciding read hands over serve the entries that read holds: a vertex of the range committed after it is not
+   * among them, where an execution that read the range a second time would serve it.
+   */
+  // Regression: #13761
+  @Test
+  void theDecidingReadServesTheSequentialExecution() {
+    final NodeIndexRangeScan scan = cachedRangeScan("MATCH (n:T) WHERE n.k < 100 RETURN count(n) AS c");
+    final ResultSet[] handed = new ResultSet[1];
+    assertThat(scan.planParallelRows(newContext(), List.of(), 0, rows -> handed[0] = rows)).isNull();
+    assertThat((Object) handed[0]).as("the rows of the execution the deciding read started").isNotNull();
+
+    database.transaction(() -> database.newVertex("T").set("k", -1, "g", 0, "h", 0).save());
+    final List<Integer> keys = new ArrayList<>();
+    try (final ResultSet rows = handed[0]) {
+      while (rows.hasNext())
+        keys.add(rows.next().<Vertex>getProperty("n").getInteger("k"));
+    }
+    assertThat(keys).hasSize(100).doesNotContain(-1);
+    assertThat(column("MATCH (n:T) WHERE n.k < 100 RETURN count(n) AS c")).containsExactly(101L);
+  }
+
+  // Regression: #13761
+  @Test
+  void theHandedOverRowsPassOverTheSkip() {
+    final NodeIndexRangeScan scan = cachedRangeScan("MATCH (n:T) WHERE n.k < 100 RETURN count(n) AS c");
+    final ResultSet[] handed = new ResultSet[1];
+    assertThat(scan.planParallelRows(newContext(), List.of(), 30, rows -> handed[0] = rows)).isNull();
+    int served = 0;
+    try (final ResultSet rows = handed[0]) {
+      while (rows.hasNext()) {
+        rows.next();
+        ++served;
+      }
+    }
+    assertThat(served).isEqualTo(70);
+  }
+
+  // Regression: #13761
+  @Test
+  void handedOverRowsClosedUnreadLeaveTheCachedPlanUsable() {
+    final String query = "MATCH (n:T) WHERE n.k < 100 RETURN count(n) AS c";
+    final NodeIndexRangeScan scan = cachedRangeScan(query);
+    final ResultSet[] handed = new ResultSet[1];
+    assertThat(scan.planParallelRows(newContext(), List.of(), 0, rows -> handed[0] = rows)).isNull();
+    handed[0].close();
+    assertThat(column(query)).containsExactly(100L);
+  }
+
+  // Regression: #13761
+  @Test
+  void aLargeRangeHandsNoRowsOverAndStillRunsInParallel() {
+    final String query = "MATCH (n:T) WHERE n.k > 2000 RETURN count(n) AS c";
+    final NodeIndexRangeScan scan = cachedRangeScan(query);
+    final ResultSet[] handed = new ResultSet[1];
+    assertThat(scan.planParallelRows(newContext(), List.of(), 0, rows -> handed[0] = rows)).isNotNull();
+    assertThat((Object) handed[0]).isNull();
+    assertThat(profile(query)).contains("served by label scan: large range").contains("[parallel]");
+    assertThat(column(query)).containsExactly(17_999L);
+  }
+
+  private NodeIndexRangeScan cachedRangeScan(final String query) {
+    column(query);
+    final PhysicalPlan plan = ((DatabaseInternal) database).getCypherPlanCache().get(query);
+    assertThat(plan).as("the query's plan is cached").isNotNull();
+    assertThat(plan.getRootOperator()).isInstanceOf(NodeIndexRangeScan.class);
+    return (NodeIndexRangeScan) plan.getRootOperator();
+  }
+
+  private BasicCommandContext newContext() {
+    final BasicCommandContext context = new BasicCommandContext();
+    context.setDatabase(database);
+    return context;
   }
 
   // Regression: #11873
