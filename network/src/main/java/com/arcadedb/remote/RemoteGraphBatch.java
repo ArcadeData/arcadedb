@@ -163,14 +163,23 @@ public class RemoteGraphBatch implements AutoCloseable {
       throw new IllegalStateException("Cannot add vertices after edges have been added");
     checkProperties(properties);
 
+    final int mark = buffer.length();
     final String tempId = "v" + vertexCounter++;
 
-    buffer.append("{\"@type\":\"v\",\"@class\":");
-    appendJsonString(buffer, typeName);
-    buffer.append(",\"@id\":");
-    appendJsonString(buffer, tempId);
-    appendProperties(buffer, properties);
-    buffer.append("}\n");
+    try {
+      buffer.append("{\"@type\":\"v\",\"@class\":");
+      appendJsonString(buffer, typeName);
+      buffer.append(",\"@id\":");
+      appendJsonString(buffer, tempId);
+      appendProperties(buffer, properties);
+      buffer.append("}\n");
+    } catch (final RuntimeException e) {
+      // A value that cannot be written (a non-lenient Calendar holding an impossible date throws when asked for its instant) must not
+      // leave the half of a record behind: the next one would extend a malformed line, and close() would send it
+      buffer.setLength(mark);
+      vertexCounter--;
+      throw e;
+    }
 
     if (++itemsInBuffer >= flushEvery)
       flush();
@@ -195,19 +204,28 @@ public class RemoteGraphBatch implements AutoCloseable {
   public void createEdge(final String edgeTypeName, final String from, final String to, final Object... properties) {
     checkOpen();
     checkProperties(properties);
+    final boolean hadEdges = hasEdges;
     hasEdges = true;
 
     final String resolvedFrom = resolveRef(from);
     final String resolvedTo = resolveRef(to);
 
-    buffer.append("{\"@type\":\"e\",\"@class\":");
-    appendJsonString(buffer, edgeTypeName);
-    buffer.append(",\"@from\":");
-    appendJsonString(buffer, resolvedFrom);
-    buffer.append(",\"@to\":");
-    appendJsonString(buffer, resolvedTo);
-    appendProperties(buffer, properties);
-    buffer.append("}\n");
+    final int mark = buffer.length();
+    try {
+      buffer.append("{\"@type\":\"e\",\"@class\":");
+      appendJsonString(buffer, edgeTypeName);
+      buffer.append(",\"@from\":");
+      appendJsonString(buffer, resolvedFrom);
+      buffer.append(",\"@to\":");
+      appendJsonString(buffer, resolvedTo);
+      appendProperties(buffer, properties);
+      buffer.append("}\n");
+    } catch (final RuntimeException e) {
+      // Same as createVertex(): a value that cannot be written leaves no trace, so the batch still takes vertices if it took no edge
+      buffer.setLength(mark);
+      hasEdges = hadEdges;
+      throw e;
+    }
 
     if (++itemsInBuffer >= flushEvery)
       flush();

@@ -35,12 +35,14 @@ import java.time.ZonedDateTime;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.GregorianCalendar;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TimeZone;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #13936: the bulk loader of the HTTP remote client wrote every value it had no branch for as its {@code toString()}, so a
@@ -112,6 +114,36 @@ class Issue13936RemoteGraphBatchTypedValuesTest {
     assertThat(json(null)).isEqualTo("null");
     assertThat(json(7L)).isEqualTo("7");
     assertThat(json(new int[] { 1, 2 })).isEqualTo("[1,2]");
+  }
+
+  /** A non-lenient calendar holding an impossible date: asking it for its instant throws, halfway through a record. */
+  private static Calendar impossibleCalendar() {
+    final Calendar calendar = new GregorianCalendar(TimeZone.getTimeZone("UTC"));
+    calendar.setLenient(false);
+    calendar.set(2024, Calendar.FEBRUARY, 30);
+    return calendar;
+  }
+
+  @Test
+  void aVertexWhoseValueCannotBeWrittenLeavesNoTraceInTheBatch() {
+    final RemoteGraphBatch batch = new RemoteGraphBatch(null, new HashMap<>(), Integer.MAX_VALUE);
+
+    assertThatThrownBy(() -> batch.createVertex("Person", "name", "Alice", "at", impossibleCalendar()))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    // The refused vertex took no id: the next one is still the first of the batch
+    assertThat(batch.createVertex("Person", "name", "Bob")).isEqualTo("v0");
+  }
+
+  @Test
+  void anEdgeWhoseValueCannotBeWrittenLeavesNoTraceInTheBatch() {
+    final RemoteGraphBatch batch = new RemoteGraphBatch(null, new HashMap<>(), Integer.MAX_VALUE);
+
+    assertThatThrownBy(() -> batch.createEdge("KNOWS", "#3:0", "#3:1", "at", impossibleCalendar()))
+        .isInstanceOf(IllegalArgumentException.class);
+
+    // The refused edge left the batch without edges, so it still accepts vertices
+    assertThat(batch.createVertex("Person", "name", "Bob")).isEqualTo("v0");
   }
 
   /**

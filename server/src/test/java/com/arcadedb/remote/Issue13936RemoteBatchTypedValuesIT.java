@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.TimeZone;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #13936: {@code RemoteDatabase.batch()} wrote every date-time value as its {@code toString()}, so a {@link Date} failed the
@@ -159,6 +160,35 @@ class Issue13936RemoteBatchTypedValuesIT extends BaseGraphServerTest {
     final Result row = db.query("sql", "SELECT since.type() AS s, at.type() AS a FROM EB").next();
     assertThat(row.<String>getProperty("s")).isEqualTo("DATE");
     assertThat(row.<String>getProperty("a")).isEqualTo("DATETIME");
+  }
+
+  @Test
+  void aRecordWhoseValueCannotBeWrittenIsRefusedAndTheLoadGoesOn() {
+    final RemoteDatabase db = database();
+    db.command("sql", "CREATE VERTEX TYPE VB");
+    db.command("sql", "CREATE EDGE TYPE EB");
+
+    // A non-lenient calendar holding an impossible date throws when asked for its instant, halfway through the record
+    final Calendar impossible = new GregorianCalendar(TimeZone.getTimeZone("UTC"));
+    impossible.setLenient(false);
+    impossible.set(2024, Calendar.FEBRUARY, 30);
+
+    try (final RemoteGraphBatch batch = db.batch().build()) {
+      final String a = batch.createVertex("VB", "k", "a");
+      assertThatThrownBy(() -> batch.createVertex("VB", "k", "bad", "at", impossible)).isInstanceOf(IllegalArgumentException.class);
+      final String b = batch.createVertex("VB", "k", "b");
+      assertThatThrownBy(() -> batch.createEdge("EB", a, b, "at", impossible)).isInstanceOf(IllegalArgumentException.class);
+      batch.createEdge("EB", a, b, "since", LocalDate.of(2024, 2, 29));
+    }
+
+    // The refused records left no half of a line behind: the load reached the server whole
+    assertThat(db.query("sql", "SELECT count(*) AS c FROM VB").next().<Long>getProperty("c")).isEqualTo(2L);
+    assertThat(db.query("sql", "SELECT count(*) AS c FROM EB").next().<Long>getProperty("c")).isEqualTo(1L);
+    assertThat(typeOfEdge(db)).isEqualTo("DATE");
+  }
+
+  private static String typeOfEdge(final RemoteDatabase db) {
+    return db.query("sql", "SELECT since.type() AS t FROM EB").next().getProperty("t");
   }
 
   private static void assertSameStored(final RemoteDatabase db, final String type, final String name, final String[] properties) {
