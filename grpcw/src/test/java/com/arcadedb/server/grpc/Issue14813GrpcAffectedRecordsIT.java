@@ -97,7 +97,7 @@ public class Issue14813GrpcAffectedRecordsIT extends BaseGrpcServerTest {
 
   @Test
   void updateReturningAProjectionReportsTheRecordsNotTheSumOfTheirValues() {
-    // the sum of the four values after the update is 108
+    // the sum of the four values after the update is 104 (11 + 21 + 31 + 41)
     for (final boolean returnRows : new boolean[] { true, false })
       assertThat(affected("sql", "UPDATE " + VERTEX + " SET v = v + 1 RETURN AFTER v", returnRows)).as("returnRows=" + returnRows)
           .isEqualTo(4L);
