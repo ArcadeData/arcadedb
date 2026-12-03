@@ -138,6 +138,10 @@ class SchemaPresentationReadableWalkCensusTest {
           "query planning: sums the vertices of every vertex type into a cost estimate that picks a plan, answers no caller "
               + "(issue #11874)"),
       Map.entry("query/opencypher/executor/operators/GAVEdgeRef#trackedEdgeTypes", PLANNER),
+      Map.entry("query/opencypher/executor/steps/MatchNodeStep#countOfLabels",
+          "query planning: sums the vertices of the labels, or of every vertex type for a node with none, into the number of records "
+              + "the scan reads, to weigh an index seek of a computed IN list against it (issue #13966): a count that picks a plan, "
+              + "answers no caller"),
       Map.entry("query/opencypher/executor/steps/PairHashJoinOp#executeOLTP", PLANNER),
       Map.entry("query/opencypher/executor/steps/PartitionedTriangleOp#executeOLTP", PLANNER),
       Map.entry("query/opencypher/executor/steps/TypeCountStep#countAllVertices", "counts each type through countType, which refuses a denied type"),
