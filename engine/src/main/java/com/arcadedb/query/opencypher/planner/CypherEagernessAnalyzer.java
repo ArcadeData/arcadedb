@@ -1209,8 +1209,12 @@ public final class CypherEagernessAnalyzer {
       case FOREACH -> {
         // only a body of property writes is run row by row (issue #14476): any other body keeps the drain
         final ForeachClause foreachClause = write.getTypedClause();
-        yield !bodyOnlySetsAndRemoves(foreachClause) || reads.needsBarrierForPropertyWrites(foreachClause)
-            || reads.needsBarrier(foreachClause, EVERY_NAME_BOUND);
+        if (!bodyOnlySetsAndRemoves(foreachClause))
+          yield true;
+        // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
+        // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them
+        reads.rowUniqueVariables.clear();
+        yield reads.needsBarrierForPropertyWrites(foreachClause) || reads.needsBarrier(foreachClause, EVERY_NAME_BOUND);
       }
       default -> true;
     };

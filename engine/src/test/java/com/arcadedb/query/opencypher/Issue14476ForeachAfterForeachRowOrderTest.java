@@ -22,6 +22,8 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -68,16 +70,32 @@ class Issue14476ForeachAfterForeachRowOrderTest extends TestHelper {
 
   @Test
   void aForeachThatTheNextForeachReadsStillRunsForEveryRowFirst() {
-    // the second FOREACH reads n.c, which the first one writes: the rows are not run one by one, and the counter is complete
+    // the second FOREACH reads n.c, which the first one writes: the first runs for every row before the second reads, so each
+    // row records the final counter (a first FOREACH that streamed would record 1, 2 and 3)
     final String statement = "MATCH (n:T) UNWIND range(1, 3) AS i FOREACH (_ IN [1] | SET n.c = coalesce(n.c, 0) + 1) "
-        + "FOREACH (_ IN [1] | SET n.d = n.c)";
+        + "FOREACH (_ IN [1] | SET n.d = coalesce(n.d, []) + [n.c])";
     database.transaction(() -> database.command("opencypher", "CREATE (:T {k: 'c'})"));
     try {
       database.transaction(() -> database.command("opencypher", statement));
       try (final ResultSet rs = database.query("opencypher", "MATCH (n:T) RETURN n.c AS c, n.d AS d")) {
         final var row = rs.next();
         assertThat(row.<Number>getProperty("c").longValue()).isEqualTo(3L);
-        assertThat(row.<Number>getProperty("d").longValue()).isEqualTo(3L);
+        assertThat(row.<List<Number>>getProperty("d").stream().map(Number::longValue)).containsExactly(3L, 3L, 3L);
+      }
+    } finally {
+      database.transaction(() -> database.command("opencypher", "MATCH (n:T) DELETE n"));
+    }
+  }
+
+  @Test
+  void aGroupingAfterTheForeachStillReadsTheWritesOfEveryRow() {
+    // both rows bind the same node: the sum after the grouping by n reads the write of the second row for both of them
+    database.transaction(() -> database.command("opencypher", "CREATE (:T {k: 'c'})"));
+    try {
+      database.transaction(() -> database.command("opencypher",
+          "MATCH (n:T) UNWIND [1, 2] AS i FOREACH (_ IN [1] | SET n.v = i) WITH n, sum(n.v) AS s SET n.total = s"));
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:T) RETURN n.total AS t")) {
+        assertThat(rs.next().<Number>getProperty("t").longValue()).isEqualTo(4L);
       }
     } finally {
       database.transaction(() -> database.command("opencypher", "MATCH (n:T) DELETE n"));
