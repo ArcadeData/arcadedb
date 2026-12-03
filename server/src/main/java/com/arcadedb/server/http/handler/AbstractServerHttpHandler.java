@@ -87,7 +87,9 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -503,7 +505,34 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
               .log(this, Level.SEVERE, "Error: handler must return true at mustExecuteOnWorkerThread() to read payload from request");
 
     final byte[] body = readRequestBody(e);
-    return body == null ? null : new String(body, DatabaseFactory.getDefaultCharset());
+    return body == null ? null : decodeRequestBody(body);
+  }
+
+  /**
+   * Decodes a request body as text in the database's charset, refusing one that is not valid in it.
+   * <p>
+   * {@code new String(bytes, charset)} replaces every malformed byte sequence with U+FFFD, which turned a body a client wrote
+   * in another encoding (the declared {@code charset} of the Content-Type is not read, JSON is UTF-8) into a successful
+   * request that stored replacement characters in place of the text: {@code "caf\xE9"} was written as {@code "caf\uFFFD"}
+   * and the caller was answered 200. The decode below is the fast one; only a result holding a U+FFFD is decoded again,
+   * strictly, to tell a replaced sequence from a U+FFFD the client really sent (which is valid UTF-8).
+   *
+   * @throws RequestRefusedBeforeExecutionException when the body has a byte sequence the charset cannot decode, mapped to a 400
+   *                                                before anything reached the engine
+   */
+  static String decodeRequestBody(final byte[] body) {
+    final Charset charset = DatabaseFactory.getDefaultCharset();
+    final String text = new String(body, charset);
+    if (text.indexOf('\uFFFD') < 0)
+      return text;
+
+    try {
+      return charset.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(body)).toString();
+    } catch (final CharacterCodingException error) {
+      throw new RequestRefusedBeforeExecutionException(
+          "The request body is not valid " + charset.name() + " text (" + error.getMessage() + "): send JSON as UTF-8", error);
+    }
   }
 
   /**
