@@ -312,8 +312,9 @@ class VectorSearchCorrectnessTest {
         final float tombstoneScore = index.scoreOrdinalForTest(query, tombstoned);
         final float liveScore = index.scoreOrdinalForTest(query, live);
 
-        assertThat(tombstoneScore).as("%s: a node whose vector cannot be read scores the floor", similarity)
-            .isEqualTo(0.0f);
+        // The negative zero: the floor of every metric, with bits no real score has (issue #13954)
+        assertThat(Float.floatToRawIntBits(tombstoneScore)).as("%s: a node whose vector cannot be read scores the floor", similarity)
+            .isEqualTo(Float.floatToRawIntBits(-0.0f));
         assertThat(liveScore).as("%s: a real vector scores a finite number", similarity).isFinite();
         assertThat(liveScore).as("%s: and strictly above the floor, so the tombstone cannot outrank it", similarity)
             .isGreaterThan(tombstoneScore);

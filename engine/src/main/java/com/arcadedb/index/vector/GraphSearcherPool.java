@@ -24,6 +24,7 @@ import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Level;
 
 /**
@@ -80,6 +81,12 @@ public class GraphSearcherPool {
   private volatile Identity pooled;
 
   /**
+   * Searchers handed out by {@link #borrow} and not yet given back by {@link #release} or {@link #discard}: zero whenever no search
+   * runs, so a test can tell a searcher a failed search leaked. A {@link LongAdder}, so the searches of one index do not contend on it.
+   */
+  private final LongAdder lent = new LongAdder();
+
+  /**
    * @param maxIdle maximum number of searchers kept alive between queries; values below 1 disable pooling
    */
   public GraphSearcherPool(final int maxIdle) {
@@ -91,6 +98,12 @@ public class GraphSearcherPool {
    * {@link #release} (in a {@code finally}) with the same graph and epoch it borrowed with.
    */
   public GraphSearcher borrow(final ImmutableGraphIndex graph, final long epoch) {
+    final GraphSearcher searcher = take(graph, epoch);
+    lent.increment();
+    return searcher;
+  }
+
+  private GraphSearcher take(final ImmutableGraphIndex graph, final long epoch) {
     if (maxIdle < 1)
       return new GraphSearcher(graph);
 
@@ -127,6 +140,7 @@ public class GraphSearcherPool {
   public void release(final GraphSearcher searcher, final ImmutableGraphIndex graph, final long epoch) {
     if (searcher == null)
       return;
+    lent.decrement();
 
     final Identity current = pooled;
     if (maxIdle < 1 || current == null || current.graph != graph || current.epoch != epoch) {
@@ -149,8 +163,10 @@ public class GraphSearcherPool {
    * scratch state the next query must not inherit.
    */
   public void discard(final GraphSearcher searcher) {
-    if (searcher != null)
+    if (searcher != null) {
+      lent.decrement();
       close(searcher);
+    }
   }
 
   /**
@@ -167,6 +183,11 @@ public class GraphSearcherPool {
    */
   public int size() {
     return idleCount.get();
+  }
+
+  /** Searchers borrowed and not yet released or discarded. For tests. */
+  long lentForTest() {
+    return lent.sum();
   }
 
   private void drain() {

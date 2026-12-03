@@ -116,6 +116,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -123,6 +124,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -131,6 +133,7 @@ import java.util.NoSuchElementException;
 import java.util.PrimitiveIterator;
 import java.util.PriorityQueue;
 import java.util.Random;
+import java.util.RandomAccess;
 import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
@@ -154,6 +157,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntPredicate;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -542,7 +546,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * Package-private rather than private so {@link VectorIndexReplayUndo} can hold the entries a rolled back
    * replay's deletes dropped from the buffer (issue #7931).
    */
-  static final class DeltaVectorEntry {
+  static class DeltaVectorEntry {
     final int vectorId;
     final RID rid;
     /**
@@ -573,8 +577,105 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   private volatile List<DeltaVectorEntry> deltaVectors = new ArrayList<>();
 
+  /**
+   * The published delta segments (issue #13954): the buffer entries a cut drained into small immutable on-disk graphs. The array is
+   * replaced under {@link #lock}'s write lock, and a replaced or dropped segment is closed only under it, since every search holds
+   * the read lock for its whole duration.
+   */
+  private final LSMVectorIndexSegments segments = new LSMVectorIndexSegments();
+
+  /**
+   * Whether the segments the {@code .vecsegs} list names were loaded (issue #13954), once per instance, before anything else reads or
+   * writes the list: see {@link #ensureSegmentsLoaded()}. Guarded by {@link #segmentLoadMutex}.
+   */
+  private volatile boolean segmentsLoaded;
+
+  /**
+   * Set under the write lock when {@link #onSuperseded()} closed the segments this instance published (issue #13954): a search of
+   * this retired instance can no longer read them, so it is refused as retriable instead of answering without their rows.
+   */
+  private volatile boolean segmentsRetired;
+  private final    Object  segmentLoadMutex = new Object();
+
+  /** At most one cut in flight per index, see {@link #maybeCutSegment()}. */
+  private final AtomicBoolean segmentCutInFlight = new AtomicBoolean();
+  // The pool this index cuts on: the JVM's, or a test's own
+  private volatile LSMVectorIndexSegments.BuildPool segmentBuildPool = LSMVectorIndexSegments.BUILD_POOL;
+
+  /** The thread running this index's cut, so a close made from that very thread does not wait for itself. */
+  private volatile Thread segmentCutThread;
+
+  /** Counted down when the cut in flight ends, whatever its outcome. */
+  private volatile CountDownLatch segmentCutDone;
+
+  /**
+   * Set while the cut or merge in flight builds its segment graph off the index (issue #13954): it then reads nothing of the index
+   * or the database, only its own copies of the vectors, so a close does not wait for it (see {@link #awaitSegmentCut}). Cleared
+   * before the segment files are written, and the cancel check that follows the clear decides whether they are.
+   */
+  private volatile boolean segmentBuildOffIndex;
+
+  /**
+   * Bumped by a compaction renumber under the write lock: a cut that snapshotted ids before it would drain the buffer by ids that
+   * now name other vectors, so its publish is discarded.
+   */
+  private int vectorIdEpoch;
+
+  /**
+   * After a failed cut, the buffer size below which no cut is submitted (issue #13954): a cut that failed on this buffer would
+   * fail again on the same one, so the next attempt waits for {@code segmentSize / 10} more entries. 0 when no cut failed.
+   */
+  private volatile int segmentCutRetryAtSize;
+
+  /**
+   * The commit replays of this index whose transaction has not concluded yet (issue #13954). A cut leaves the vectors they allocated
+   * in the buffer: an aborted replay takes its vector back from the buffer, but a segment cannot give one back, and it would hold the
+   * aborted id across a reopen. Each one's allocated ids are written under {@link #lock}'s write lock, and read by the cut under its
+   * read lock. Empty whenever no commit of this index is in flight.
+   */
+  private final Set<VectorIndexReplayUndo> replaysInFlight = ConcurrentHashMap.newKeySet();
+
+  /** The replays whose vectors the last cut left in the buffer, so the end of that cut asks for another once one concluded. */
+  private volatile VectorIndexReplayUndo[] replaysHoldingBackCut;
+
+  // When set, a cut takes the vectors of replays in flight as it did before issue #13954's review: a test of the open's defence
+  private volatile boolean segmentCutTakesReplaysInFlightForTest;
+
+  // Buffer rows the cuts of this index copied out of the buffer, all cuts together: only a test reads it. One cut runs at a time
+  private volatile long segmentCutRowsCopied;
+
+  // Cuts of this index running at once, and the most ever observed: they exist only for a test (Review Focus 4, no cut storm),
+  // which reads the maximum through getMaxConcurrentSegmentCutsForTest(); nothing in the index decides anything from them
+  private final AtomicInteger segmentCutsRunning = new AtomicInteger();
+  private final AtomicInteger maxConcurrentSegmentCuts = new AtomicInteger();
+
+  // Run by the cut task after its last look at the buffer, before it ends, so a test can write in that window
+  private volatile Runnable afterSegmentCutTurnForTest;
+  // Run by a cut before its first read of the buffer, so a test can change the buffer between the task's look at it and the cut's
+  private volatile Runnable beforeSegmentCutReadForTest;
+  // Run by a cut between writing its segment files and publishing the segment, so a test can write or close in between
+  private volatile Runnable beforeSegmentPublishForTest;
+  // Run by a merge between writing the merged segment's files and publishing it
+  private volatile Runnable beforeSegmentMergePublishForTest;
+  // Run by a cut as its off-lock graph build starts, so a test can hold the cut inside the build
+  private volatile Runnable duringSegmentBuildForTest;
+  // Run by a grouped search as it sets its segment walk up, its main graph searcher already borrowed, so a test can fail it there
+  private volatile Runnable beforeGroupedSegmentSetupForTest;
+  // Run by a compaction between the rewrites of two segments' ids files, so a test can stop it there
+  private volatile Runnable betweenSegmentIdRewritesForTest;
+  // Run by a compaction right after it rewrote the segment list
+  private volatile Runnable afterSegmentListRewriteForTest;
+  // Run by a compaction right before it saves the configuration naming its new data file (before setMigratedFileId, which is the
+  // save that decides the data file a reopen finds)
+  private volatile Runnable beforeCompactionConfigSaveForTest;
+  // The base the segment files stay at while the graph file is being replaced (a compaction persists its graph under the index's new
+  // name): cleared, and the segments moved to the new graph file's base, under the write lock. null otherwise
+  private volatile String   segmentBasePinned;
+
   // Run by a full rebuild between reading the live set from the pages and publishing it, so a test can commit in between
   private volatile Runnable afterLiveSetReadForTest;
+  // Run by a full rebuild between building its graph and publishing it, so a test can complete a commit the whole build missed
+  private volatile Runnable beforeGraphPublishForTest;
   // Run by a full rebuild between parsing the pages and the cross-check of the live set against the records, so a test can commit
   // a record the pages lack while the records already show it
   private volatile Runnable afterPagesParsedForTest;
@@ -588,6 +689,38 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private volatile Runnable beforeOrdinalWalkForTest;
   // Run by the same load right after that walk, before the publish, so a test can undo what it did before the walk (issue #13343)
   private volatile Runnable afterOrdinalWalkForTest;
+
+  // The live ids below its snapshot the last build published without (sorted): see chargeMissedWritesBelow(). Under the write lock
+  private int[] previouslyMissedIds = EMPTY_ORDINALS;
+
+  /** The vector ids a test declares unreachable in the next build's graph, on top of what the walk finds. */
+  private volatile int[] forcedUnreachableVectorIdsForTest;
+  // Vector ids a grouped walk takes for unreadable nodes (their vector read failed), whatever they scored: a read failure a test cannot
+  // otherwise cause on a node whose record still resolves
+  private volatile int[] forcedUnreadableVectorIdsForTest;
+  // Candidates the grouped walk took for unreadable because of forcedUnreadableVectorIdsForTest: whether the hook was reached at all
+  private final AtomicInteger forcedUnreadableHitsForTest = new AtomicInteger();
+
+  // Whether the failure to start a cut's worker was already warned about, since the last cut of this index that started
+  private volatile boolean segmentCutStartFailureLogged;
+  // Vector ids every build skips as if their row could not be read
+  private volatile int[] forcedUnbuildableVectorIdsForTest;
+
+  private static final int CUT_PUBLISHED = 0;
+  private static final int CUT_STOPPED   = 1; // nothing to do, or the index went away: not a failure
+  private static final int CUT_FAILED    = 2;
+  private static final int CUT_SHORT     = 3; // fewer readable entries than a segment holds: nothing to cut yet, not a failure
+  // Short only because commits in flight hold some entries back: their conclusion asks for the cut again, so no back-off
+  private static final int CUT_AWAITS_REPLAYS = 4;
+
+  /** Ordinals a merge copies per hold of the read lock, so a merge never holds writers back for a whole segment. */
+  private static final int MERGE_READ_CHUNK = 1_024;
+
+  /**
+   * After a failed merge, the segment count below which no merge is tried again: a merge that failed on these segments would fail
+   * again on the same ones, so the next attempt waits for one more cut. 0 when no merge failed.
+   */
+  private volatile int segmentMergeRetryAtCount;
 
   /**
    * The most records {@link #removedDuringRebuild} holds. A rebuild that outlives more removals than this stops recording them and
@@ -680,6 +813,20 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * operator can see that N vectors are reachable only through the delta scan.
    */
   private volatile int[] graphUnreachableOrdinals = null;
+
+  /**
+   * The ordinal map of the main graph and the ordinals of it no search reaches, published together (issue #13954): a delta segment
+   * treats a vector id as covered by the main graph only when the map holds it AND its ordinal is reachable, so an orphan keeps
+   * being served by the segment holding it. Written under {@link #lock}'s write lock wherever a map is published with its
+   * unreachable set, and read by a search under the read lock against the map it pinned: a holder of another map answers "no
+   * ordinal unreachable". Unlike {@link #graphUnreachableOrdinals} it is not cleared when a rebuild releases the resident graph
+   * first, since the map it describes stays published.
+   */
+  private volatile MainCoverage mainCoverage = null;
+
+  /** @param unreachableOrdinals ascending */
+  private record MainCoverage(int[] ordinalMap, int[] unreachableOrdinals) {
+  }
 
   /**
    * Exponential moving average of the nodes a graph walk scores per query, from JVector's own
@@ -1063,7 +1210,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // which made every record added since the last build unsearchable for the whole build, issue #9241). An id that is no
         // longer live (deleted, or superseded by a newer vector of its record) has no new one: its ordinal answers -1, which
         // every reader of the map treats as a vector that is gone. The write lock is held.
-        renumberResidentIds(oldVectorIds);
+        final SegmentRemap segmentRemap = renumberResidentIds(oldVectorIds);
 
         // The rename and the schema re-keying are ONE step and must stay adjacent: `indexName` is volatile and read
         // without this lock (getName(), which is what TransactionIndexContext keys a lane by), so between these two
@@ -1076,8 +1223,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
         indexName = newMutable.getName();
         ((LocalSchema) database.getSchema()).indexRenamed(previousIndexName, this);
 
+        // The last point at which the saved configuration still names the old data file: setMigratedFileId saves it
+        final Runnable beforeConfigSave = beforeCompactionConfigSaveForTest;
+        if (beforeConfigSave != null)
+          beforeConfigSave.run();
         ((LocalSchema) database.getSchema()).setMigratedFileId(oldFileId, newFileId);
         database.getSchema().getEmbedded().saveConfiguration();
+        // Only once the configuration names the new data file (saved by setMigratedFileId already), so the normal path never leaves a
+        // list of renumbered ids next to a configuration that reopens the old data file (issue #13954)
+        persistSegmentRemap(segmentRemap);
 
         LogManager.instance().log(this, Level.INFO,
             "Compacted vector index '%s': %d live vectors in %d pages (was file %d, now file %d)",
@@ -1174,7 +1328,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
    *
    * @param oldVectorIds the ids of the live set before the renumbering, ascending; the position of an id is its new id
    */
-  private void renumberResidentIds(final int[] oldVectorIds) {
+  private SegmentRemap renumberResidentIds(final int[] oldVectorIds) {
     final int[] oldOrdinalMap = ordinalToVectorId;
     if (oldOrdinalMap != null && oldOrdinalMap.length > 0) {
       final int[] renumbered = new int[oldOrdinalMap.length];
@@ -1191,6 +1345,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
       if (anyDead)
         renumberedLookups.put(renumbered, lookupOf(renumbered));
       ordinalToVectorId = renumbered;
+      // Every ordinal keeps its vector and its reachability: the coverage of the old map is the new one's
+      final MainCoverage coverage = mainCoverage;
+      if (coverage != null && coverage.ordinalMap() == oldOrdinalMap)
+        mainCoverage = new MainCoverage(renumbered, coverage.unreachableOrdinals());
       // Every ordinal keeps its vector, only the id naming it changes: codes laid out by the old map are the new one's
       // (issue #10786)
       final PQCodes held = pqCodes;
@@ -1211,6 +1369,145 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
     deltaVectors = renumberedDelta;
     recountDeltaResidentPayloads();
+    // A cut in flight snapshotted the old ids: its publish must not drain the buffer by them (issue #13954). A merge in flight read
+    // its victims' vectors by the old ids, and is abandoned the same way
+    vectorIdEpoch++;
+    // Nor does a back-off measured against the old buffer still apply
+    segmentCutRetryAtSize = 0;
+    // The segments are remapped in memory here, and written once the compaction named its new data file
+    return renumberSegmentIds(oldVectorIds);
+  }
+
+  /** What {@link #renumberSegmentIds} remapped in memory, for {@link #persistSegmentRemap} to write once the new data file is named. */
+  private record SegmentRemap(LSMVectorIndexSegments.Segment[] remapped, LSMVectorIndexSegments.Segment[] dead) {
+  }
+
+  /**
+   * Translates the ids the delta segments hold into the ids a renumbering compaction handed out (issue #13954), with the one-pass
+   * merge {@link #renumberResidentIds} takes for the main map: an id no longer live becomes a -1 tombstone, which every reader of a
+   * segment skips, and the segment's reverse lookup ({@link LSMVectorIndexSegments.Segment#ordinalOf}) is rebuilt over its live ids.
+   * The graph file is untouched: only the id each ordinal names changes. The renumbering is monotonic, so the live ids stay
+   * ascending. A segment left with no live id is unpublished, and closed and deleted by {@link #persistSegmentRemap}. Memory only:
+   * the files are rewritten by {@link #persistSegmentRemap} once the compaction saved the configuration naming its new data file.
+   * <b>The caller holds {@link #lock}'s write lock.</b>
+   *
+   * @param oldVectorIds the ids of the live set before the renumbering, ascending; the position of an id is its new id
+   *
+   * @return what to persist, or {@code null} when there are no segments
+   */
+  private SegmentRemap renumberSegmentIds(final int[] oldVectorIds) {
+    final LSMVectorIndexSegments.Segment[] current = segments.snapshot();
+    if (current.length == 0)
+      return null;
+    final List<LSMVectorIndexSegments.Segment> kept = new ArrayList<>(current.length);
+    final List<LSMVectorIndexSegments.Segment> dead = new ArrayList<>();
+    for (final LSMVectorIndexSegments.Segment segment : current) {
+      final int[] old = segment.loaded.ordinalToVectorId();
+      final int[] renumbered = new int[old.length];
+      int minId = -1;
+      int maxId = -1;
+      int next = -1;
+      int previous = -1;
+      for (int ordinal = 0; ordinal < old.length; ordinal++) {
+        final int oldId = old[ordinal];
+        if (oldId < 0) {
+          renumbered[ordinal] = -1;
+          continue;
+        }
+        if (next < 0 || oldId <= previous) {
+          // The first live id is searched, so the merge walks only the span of the live set this segment covers. A live id out of
+          // order is searched too (never after a cut or a monotonic renumbering: the ids stay ascending)
+          assert next < 0 : "segment " + segment.entry.number() + " holds its live ids out of order";
+          final int position = Arrays.binarySearch(oldVectorIds, oldId);
+          next = position >= 0 ? position : -position - 1;
+        } else
+          while (next < oldVectorIds.length && oldVectorIds[next] < oldId)
+            next++;
+        previous = oldId;
+        final int newId = next < oldVectorIds.length && oldVectorIds[next] == oldId ? next : -1;
+        renumbered[ordinal] = newId;
+        if (newId >= 0) {
+          assert newId > maxId : "segment " + segment.entry.number() + ": the renumbered live ids are not ascending";
+          if (minId < 0)
+            minId = newId;
+          maxId = newId;
+        }
+      }
+      if (minId < 0) {
+        dead.add(segment);
+        continue;
+      }
+      final long checksum = LSMVectorIndexSegmentFile.checksumOfIds(renumbered, metadata.dimensions, metadata.similarityFunction,
+          segment.loaded.graphLength());
+      kept.add(segment.withIds(
+          new LSMVectorIndexSegmentList.Entry(segment.entry.number(), renumbered.length, minId, maxId, checksum,
+              segment.entry.graphChecksum()), renumbered));
+    }
+    final LSMVectorIndexSegments.Segment[] remapped = kept.toArray(new LSMVectorIndexSegments.Segment[0]);
+    // Served by the new ids from here on, whatever the disk does
+    segments.publish(remapped);
+    return new SegmentRemap(remapped, dead.toArray(new LSMVectorIndexSegments.Segment[0]));
+  }
+
+  /**
+   * Writes what {@link #renumberSegmentIds} remapped: each segment's ids file ({@code .tmp} then renamed, its number held in flight
+   * meanwhile so a sibling's open sweep leaves the staged file), then {@code .vecsegs} with the new checksums and bounds, stamped
+   * with the new data file's id; then the dead segments are closed and deleted. Called by the compaction after the configuration
+   * names its new data file, still under the write lock. The save that decides which data file a reopen finds is the one inside
+   * {@code LocalSchema.setMigratedFileId}; the compaction's explicit {@code saveConfiguration()} after it changes nothing more.
+   * <p>
+   * The ordering is what closes the compaction window: before {@code setMigratedFileId}, nothing of the segments on disk changed,
+   * and an open on the old data file finds the old list with the old ids; from here on, the open finds the new data file. The stamp
+   * is defense in depth: an open never serves a list written for another data file than its own (a list of one compaction generation
+   * next to the data file of the other, or an index dropped and created again on the same base). A rewrite that fails is logged and
+   * the segment keeps serving from memory; its file then fails the listed checksum, so the next open drops it and its vectors return
+   * to the buffer through the gap. <b>The caller holds {@link #lock}'s write lock.</b>
+   */
+  private void persistSegmentRemap(final SegmentRemap remap) {
+    if (remap == null)
+      return;
+    final LSMVectorIndexSegments.Segment[] remapped = remap.remapped();
+    final LSMVectorIndexSegments.Segment[] dead = remap.dead();
+    final String base = segmentBasePath();
+    if (base == null) {
+      for (final LSMVectorIndexSegments.Segment segment : dead)
+        closeQuietly(segment);
+      return;
+    }
+    for (int i = 0; i < remapped.length; i++) {
+      final int number = remapped[i].entry.number();
+      final boolean held = LSMVectorIndexSegments.holdNumber(base, number);
+      try {
+        new LSMVectorIndexSegmentFile(base, number).writeIds(remapped[i].loaded.ordinalToVectorId());
+      } catch (final IOException | RuntimeException e) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Could not rewrite the ids of delta segment %d of index %s after the compaction: it is served until the next open, which "
+                + "drops it and returns its vectors to the delta buffer (%s)", number, indexName, e.getMessage());
+      } finally {
+        if (held)
+          LSMVectorIndexSegments.releaseNumber(base, number);
+      }
+      final Runnable hook = betweenSegmentIdRewritesForTest;
+      if (hook != null && i < remapped.length - 1)
+        hook.run();
+    }
+    try {
+      final LSMVectorIndexSegmentList.Content listed = new LSMVectorIndexSegmentList(base).read();
+      publishSegments(base, remapped, listed != null ? listed.nextNumber() : 0);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Could not rewrite the delta segment list of index %s after the compaction: the next open drops the segments it rewrote (%s)",
+          indexName, e.getMessage());
+      // Still listed: closed, and their files left for that open
+      for (final LSMVectorIndexSegments.Segment segment : dead)
+        closeQuietly(segment);
+      return;
+    }
+    final Runnable afterList = afterSegmentListRewriteForTest;
+    if (afterList != null)
+      afterList.run();
+    if (dead.length > 0)
+      closeAndDeleteSegments(base, dead);
   }
 
   /**
@@ -1722,6 +2019,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
           .log(this, Level.FINE, "Skipping vector load for index %s (dimensions=%d, pages=%d)", null, indexName,
               metadata.dimensions, mutable.getTotalPages());
     }
+
+    // The delta segments the last session left (issue #13954), read here so neither the first search nor the first cut of this session
+    // finds the list unread. A clean open reads only their small ids files (the graph files are opened, not read through); the open
+    // after an unclean shutdown also reads each graph file once for its checksum. An index whose dimensions are still to be derived
+    // loads them later
+    ensureSegmentsLoaded();
   }
 
   /**
@@ -2356,6 +2659,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * happens later, unlocked, in {@link #reuseStalePrefixGraph}.
    */
   private PersistedGraphCheck loadPersistedGraphOrDecidePrefix() {
+    // The segments first: the gap a prefix reuse queues leaves out what they hold (issue #13954)
+    ensureSegmentsLoaded();
+
     // Try to load persisted graph from disk
     // IMPORTANT: If PRODUCT quantization is enabled but there is no PQ data to use, we need to rebuild
     // the graph from scratch so that ordinalToVectorId is consistent between graph and PQ.
@@ -2659,6 +2965,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
         this.persistedGraphSource = null;
         this.graphUnreachableOrdinals = unreachableOrdinals;
         this.ordinalToVectorId = rebuiltOrdinalToVectorId;
+        publishMainCoverage(rebuiltOrdinalToVectorId, unreachableOrdinals);
+        // Segments a rebuild of the last session covered but could not drop (it persisted the graph, not the list): dropped now
+        dropSegmentsCoveredBy(rebuiltOrdinalToVectorId, false);
         // Appended, never counted as mutations and never promoting graphState - see readUnreachableEntries().
         queuedUnreachable = appendToDeltaBuffer(unreachableEntries);
         if (graphState == GraphState.LOADING)
@@ -2932,6 +3241,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
       this.persistedGraphSource = null;
       this.graphUnreachableOrdinals = unreachableOrdinals;
       this.ordinalToVectorId = mapVectorIds;
+      publishMainCoverage(mapVectorIds, unreachableOrdinals);
+      dropSegmentsCoveredBy(mapVectorIds, false);
       queuedUnreachable = appendToDeltaBuffer(unreachableEntries);
       if (deadOrdinals > 0) {
         // What the graph owes, made visible to the policies that already decide when to pay it - which all read
@@ -3077,6 +3388,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // Declared out here rather than beside the publish below because the rebuild decision at the tail of this
     // method - past graphBuildLock - is made on it (issue #7183).
     int queuedIntoDelta = 0;
+    // Vectors past the prefix that a delta segment holds (issue #13954): left out of the buffer, but just as pending
+    int heldBySegments = 0;
 
     lockGraphBuild(guard);
     try {
@@ -3103,9 +3416,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
       try {
         // Sized in TABLE SLOTS, not elements: IntHashSet resizes at a 0.75 load factor, so handing it the
         // element count alone would guarantee one rehash of the whole table on the way in.
-        alreadyQueued = new IntHashSet(deltaVectors.size() * 4 / 3 + 1);
+        alreadyQueued = new IntHashSet((int) Math.min(Integer.MAX_VALUE / 2, (deltaVectors.size() + segments.vectors()) * 4 / 3 + 1));
         for (final DeltaVectorEntry entry : deltaVectors)
           alreadyQueued.add(entry.vectorId);
+        // And what the delta segments hold (issue #13954): the segments the last session cut serve those vectors, so the gap leaves
+        // them out instead of reading them back into the buffer
+        addSegmentVectorIds(alreadyQueued);
       } finally {
         lock.readLock().unlock();
       }
@@ -3119,10 +3435,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // both assume.
       int gapCount = 0;
       final int[] gapCandidates = new int[rebuiltOrdinalToVectorId.length - graphSize];
+      final LSMVectorIndexSegments.Segment[] heldIn = segments.snapshot();
       for (int i = graphSize; i < rebuiltOrdinalToVectorId.length; i++) {
         final int vectorId = rebuiltOrdinalToVectorId[i];
         if (!alreadyQueued.contains(vectorId))
           gapCandidates[gapCount++] = vectorId;
+        else if (segmentsHold(heldIn, vectorId))
+          heldBySegments++;
       }
       final int[] gapOrdinalToVectorId = gapCount == gapCandidates.length ? gapCandidates :
           Arrays.copyOf(gapCandidates, gapCount);
@@ -3166,6 +3485,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
         this.persistedGraphSource = null;
         this.graphUnreachableOrdinals = candidate.unreachableOrdinals();
         this.ordinalToVectorId = graphOrdinalToVectorId;
+        publishMainCoverage(graphOrdinalToVectorId, candidate.unreachableOrdinals());
+        dropSegmentsCoveredBy(graphOrdinalToVectorId, false);
         queuedIntoDelta = appendToDeltaBuffer(gapEntries);
         queuedUnreachable = appendToDeltaBuffer(unreachableEntries);
         this.graphState = GraphState.MUTABLE;
@@ -3176,7 +3497,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // A node that answers for a DELETED vector, on the other hand, IS pending work: it is in the graph, a
         // rebuild is what removes it, and counting it is what puts it on the ordinary threshold's schedule rather
         // than on a second one of its own (issue #7842).
-        this.mutationsSinceSerialize.addAndGet(queuedIntoDelta + candidate.tombstonedOrdinals());
+        // The vectors past the prefix the delta segments hold are pending as much as the gap: only a rebuild folds them into the graph
+        // (issue #13954), and the session that wrote them counted them
+        this.mutationsSinceSerialize.addAndGet(queuedIntoDelta + heldBySegments + candidate.tombstonedOrdinals());
       } finally {
         lock.writeLock().unlock();
       }
@@ -3230,7 +3553,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // (already in progress, or still cooling down from a prior heap deferral - see
     // isCoolingDownFromRebuildDeferral()), and as the path that eventually folds in a gap too small to trigger
     // anything here once the index goes quiet.
-    if (queuedIntoDelta > 0
+    if ((queuedIntoDelta > 0 || heldBySegments > 0)
         && (mutationsSinceSerialize.get() >= getEffectiveMutationsBeforeRebuild() || deltaScanOverBudget()))
       startAsyncGraphRebuild();
     scheduleInactivityRebuild();
@@ -3342,9 +3665,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final IntHashSet alreadyQueued;
     lock.readLock().lock();
     try {
-      alreadyQueued = new IntHashSet(deltaVectors.size() * 4 / 3 + 1);
+      alreadyQueued = new IntHashSet((int) Math.min(Integer.MAX_VALUE / 2, (deltaVectors.size() + segments.vectors()) * 4 / 3 + 1));
       for (final DeltaVectorEntry entry : deltaVectors)
         alreadyQueued.add(entry.vectorId);
+      // An unreachable node a delta segment holds is served by that segment (issue #13954)
+      addSegmentVectorIds(alreadyQueued);
     } finally {
       lock.readLock().unlock();
     }
@@ -4318,7 +4643,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
       int validationAllZeros = 0;
 
       final VectorLocationIndex buildLocations = vectorIndex();
+      final int[] forcedUnbuildable = forcedUnbuildableVectorIdsForTest;
       for (int vectorId : vectorIds) {
+        if (forcedUnbuildable != null && holdsId(forcedUnbuildable, vectorId)) {
+          // A test's stand-in for a vector no build can take (a row that cannot be read): skipped like one
+          skippedDeletedDocs++;
+          validatedCount++;
+          continue;
+        }
         final long offsetAndFlag = buildLocations.getOffsetAndFlag(vectorId);
         if (offsetAndFlag != VectorLocationIndex.ABSENT) {
           final RID vectorRid = buildLocations.getRid(vectorId);
@@ -4488,6 +4820,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
         try {
           this.ordinalToVectorId = filteredVectorIds;
           this.graphIndex = null;
+          publishMainCoverage(filteredVectorIds, EMPTY_ORDINALS);
+          // No vector is live: the delta segments still holding one stay, the others go (issue #13954)
+          absorbSegmentsIntoMainGraph(filteredVectorIds);
           // No resident graph, so no twin of one either: kept, the field held the last on-heap graph of an index emptied
           // of its vectors for the life of the index object (issue #12380)
           this.persistedGraphSource = null;
@@ -4816,7 +5151,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       //    efSearch while totalVectors still counted them, silently (issue #7190). The ordinals are therefore
       //    recorded in the graph manifest below and re-queued by the load path, which is what makes a reopened
       //    session serve them exactly the way this one does.
-      final int[] unreachableOrdinals = findUnreachableOrdinals(builtGraph);
+      final int[] unreachableOrdinals = withForcedUnreachableForTest(findUnreachableOrdinals(builtGraph), finalActiveVectorIds);
       final List<DeltaVectorEntry> unreachableEntries = new ArrayList<>();
       for (final int ordinal : unreachableOrdinals) {
         if (ordinal >= finalActiveVectorIds.length)
@@ -4846,6 +5181,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
                 + "#7190). A later rebuild does not repair this - a Vamana build orphans a fresh set - so the count "
                 + "does not converge downwards", unreachableEntries.size(), finalActiveVectorIds.length, indexName);
 
+      final Runnable beforeGraphPublish = beforeGraphPublishForTest;
+      if (beforeGraphPublish != null)
+        beforeGraphPublish.run();
+
       // Reacquire write lock to update graph state
       lock.writeLock().lock();
       try {
@@ -4859,6 +5198,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // almost every build, and leaving a previous build's set in place would make the manifest below vouch for
         // ordinals this graph does not orphan (issue #7190).
         this.graphUnreachableOrdinals = unreachableOrdinals;
+        publishMainCoverage(finalActiveVectorIds, unreachableOrdinals);
+        // The delta segments this graph covers go with the same publish (issue #13954)
+        absorbSegmentsIntoMainGraph(finalActiveVectorIds);
         // Hand the PREVIOUS generation back now rather than at the next search. borrow() drains the pool when it
         // sees the identity has moved, so this is not a correctness fix - a stale searcher is never handed out -
         // but "the next search" is not a promise on an index that has just rebuilt and gone quiet, which is the
@@ -4898,7 +5240,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // unlike rebuildGraphBeforeSearch() - then rebuilds the whole graph when a session that built or wrote
         // closes, with nothing to flush. The mutation counter is already guarded against this same loop above
         // ("would rebuild itself forever"); the state flag was not.
-        final boolean hasPendingWrites = !remaining.isEmpty();
+        // A write this build missed that a cut moved into a delta segment before the publish (issue #13954) is as pending as one still
+        // in the buffer: the segment keeps serving it, and only a later rebuild takes it into the graph
+        final boolean hasPendingWrites = !remaining.isEmpty() || segmentsHoldIdsTheGraphLacks(finalActiveVectorIds);
 
         // The survivors are published FIRST, and the orphans queued through the door afterwards, rather than the
         // one addAll() this replaces (PR #7360 review). addAll() went around queueDeltaEntry(), so the payload
@@ -4911,12 +5255,22 @@ public class LSMVectorIndex implements Index, IndexInternal {
         for (final DeltaVectorEntry unreachable : unreachableEntries)
           queueDeltaEntry(unreachable);
 
-        // Subtract only mutations present at build start, preserving concurrent ones
-        mutationsSinceSerialize.addAndGet(-mutationsAtBuildStart);
+        // Subtract only mutations present at build start, preserving concurrent ones. A write counted before the snapshot that this
+        // graph does not hold (kept in the buffer above, or moved into a delta segment by a cut, issue #13954) keeps its charge: it is
+        // still pending, and with the counter at zero no search and no inactivity rebuild would ever fold it in. A write at or past
+        // the snapshot is already outside mutationsAtBuildStart, and an id at an unreachable ordinal is in the map, so neither counts.
+        // Charged once: an id the previous build missed too is one no build can take (a row that cannot be read, a quantized row
+        // that dequantizes unscorable), and charging it again would rebuild a small index every inactivity window, forever
+        final int missedBeforeSnapshot = chargeMissedWritesBelow(hasPendingWrites ? remaining : null, finalActiveVectorIds,
+            deltaSnapshotId);
+        mutationsSinceSerialize.addAndGet(missedBeforeSnapshot - mutationsAtBuildStart);
 
         // Cancel inactivity timer if all mutations were flushed (issue #3737)
         if (mutationsSinceSerialize.get() <= 0)
           cancelInactivityRebuildTimer();
+        else if (missedBeforeSnapshot > 0)
+          // The timer that started this build is spent, and no write may come to arm another
+          scheduleInactivityRebuild();
 
         // Only transition to IMMUTABLE if no new mutations arrived during rebuild. Nodes this build orphaned are
         // deliberately not consulted here - see hasPendingWrites above.
@@ -4939,18 +5293,23 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // the catch block below and the graphCertified check further down), so a failed persist still leaves
       // something usable on disk rather than nothing.
       final LSMVectorIndexGraphFile staleGraphFileFromCompaction = locationIndexAlreadyPublished ? graphFile : null;
-      if (staleGraphFileFromCompaction != null)
-        graphFile = null;
+      // The delta segments are named from the graph file's base, so they move with it (issue #13954)
+      final LSMVectorIndexGraphFile[] created = new LSMVectorIndexGraphFile[1];
+      switchGraphFileCarryingSegments(() -> {
+        if (staleGraphFileFromCompaction != null)
+          graphFile = null;
 
-      // Persist graph to disk IMMEDIATELY in its own transaction
-      // This ensures the graph is available on next database open (fast restart)
-      final LSMVectorIndexGraphFile gf = getOrCreateGraphFile();
-      if (gf == null && staleGraphFileFromCompaction != null)
-        // getOrCreateGraphFile() could not create a replacement at all: keep serving this session from the
-        // stale, pre-compaction file rather than losing the graph outright. It stays orphaned under its old
-        // name, exactly as before this change, and is picked up again the next time something finds graphFile
-        // null.
-        this.graphFile = staleGraphFileFromCompaction;
+        // Persist graph to disk IMMEDIATELY in its own transaction
+        // This ensures the graph is available on next database open (fast restart)
+        created[0] = getOrCreateGraphFile();
+        if (created[0] == null && staleGraphFileFromCompaction != null)
+          // getOrCreateGraphFile() could not create a replacement at all: keep serving this session from the
+          // stale, pre-compaction file rather than losing the graph outright. It stays orphaned under its old
+          // name, exactly as before this change, and is picked up again the next time something finds graphFile
+          // null.
+          this.graphFile = staleGraphFileFromCompaction;
+      });
+      final LSMVectorIndexGraphFile gf = created[0];
       if (gf != null) {
         final int totalNodes = graphIndex.getIdUpperBound();
         LogManager.instance().log(this, Level.FINE, "Writing vector graph to disk for index: %s (nodes=%d)",
@@ -5071,7 +5430,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
                   // holds it as firmly as the field did (issue #12380): hand it back now, as the publication does for the
                   // generation before it
                   releasePooledSearchers();
-                  if (deltaVectors.isEmpty())
+                  // Nothing pending: no buffer row, and no segment row the graph lacks (issue #13954), as the publish decided above
+                  if (deltaVectors.isEmpty() && !segmentsHoldIdsTheGraphLacks(ordinalToVectorId))
                     this.graphState = GraphState.IMMUTABLE;
                 } finally {
                   lock.writeLock().unlock();
@@ -5142,7 +5502,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
             // file stays orphaned under its old (pre-compaction) name; the next build attempt finds graphFile
             // null again and retries under the current one.
             if (staleGraphFileFromCompaction != null) {
-              this.graphFile = staleGraphFileFromCompaction;
+              // The delta segments moved to gf's base with it: back to the stale file's (issue #13954)
+              switchGraphFileCarryingSegments(() -> this.graphFile = staleGraphFileFromCompaction);
               dropReplacedComponent(gf);
             }
           }
@@ -7457,8 +7818,36 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * bound.
    */
   private void syncNextIdWithResidentLocations() {
-    final int maxVectorId = residentLocations.getAllVectorIds().max().orElse(-1);
+    final int maxVectorId = Math.max(residentLocations.getAllVectorIds().max().orElse(-1), maxSegmentVectorId());
     nextId.set(Math.max(maxVectorId + 1, residentLocations.getNextId()));
+  }
+
+  /**
+   * The highest vector id a published delta segment holds, or -1 (issue #13954). A segment can hold an id the pages know nothing of
+   * (a commit that aborted after the cut took its vector), and handing that id out again would make the segment serve the new
+   * record on the aborted vector, so the allocator stays past it as it stays past a tombstoned id.
+   */
+  private int maxSegmentVectorId() {
+    int max = maxPublishedSegmentVectorId();
+    // Not loaded yet: an index that does not know its dimensions at open (a follower, which learns them from the vectors it replicates
+    // and never saves them; a crash before the schema save) cannot validate its segments, and its first put allocates an id before
+    // they are loaded. What the list names is kept burnt all the same, read off the list alone
+    if (!segmentsLoaded) {
+      final String base = segmentBasePath();
+      final LSMVectorIndexSegmentList.Content listed = base != null ? new LSMVectorIndexSegmentList(base).read() : null;
+      if (listed != null)
+        for (final LSMVectorIndexSegmentList.Entry entry : listed.entries())
+          max = Math.max(max, entry.maxId());
+    }
+    return max;
+  }
+
+  /** The highest vector id a published delta segment holds, or -1. */
+  private int maxPublishedSegmentVectorId() {
+    int max = -1;
+    for (final LSMVectorIndexSegments.Segment segment : segments.snapshot())
+      max = Math.max(max, segment.entry.maxId());
+    return max;
   }
 
   /**
@@ -8663,6 +9052,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
     };
   }
 
+  /** The inverse of {@link #scoreToDistance}: the JVector similarity (larger = closer) of a distance. */
+  static float distanceToScore(final VectorSimilarityFunction similarityFunction, final float distance) {
+    return switch (similarityFunction) {
+      case COSINE -> 1.0f - distance / 2.0f;
+      case EUCLIDEAN -> distance >= Float.MAX_VALUE ? 0.0f : 1.0f / (1.0f + distance);
+      case DOT_PRODUCT -> -distance;
+    };
+  }
+
   /**
    * Refuses a query vector COSINE cannot score: the all-zero one (the similarity is undefined) and, under the same rule
    * {@link #isUnscorable(float[])} applies to the indexed vectors, one whose squared norm the float cosine cannot hold
@@ -8706,8 +9104,18 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * approaches it from above, and {@code (1 + dot) / 2} bottoms out there for the unit-length vectors JVector
    * documents as the precondition for using {@code DOT_PRODUCT} at all. A node scored this way therefore sorts at or
    * behind every real candidate.
+   * <p>
+   * The NEGATIVE zero, which compares equal to {@code 0} everywhere a score is ranked, so it is the same floor: what it adds is
+   * bits no real score has ({@code (1 + x) / 2} and {@code 1 / (1 + d)} round to a positive zero at their floor), so
+   * {@link #isUnreadableNodeScore} tells an unreadable node from an antipodal candidate that genuinely scores 0 (issue #13954). JVector
+   * keeps a score's bits through its queues (a sortable-int encoding that is its own inverse).
    */
-  private static final float UNREADABLE_NODE_SCORE = 0.0f;
+  private static final float UNREADABLE_NODE_SCORE = -0.0f;
+
+  /** Whether {@code score} is the one {@link #UNREADABLE_NODE_SCORE} hands a node whose vector cannot be read: by its bits. */
+  static boolean isUnreadableNodeScore(final float score) {
+    return Float.floatToRawIntBits(score) == Float.floatToRawIntBits(UNREADABLE_NODE_SCORE);
+  }
 
   /**
    * How much a BINARY search widens its candidates when its rerank came up short (issue #9396), and how many groups and
@@ -8793,6 +9201,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       @Override
       public float delta(final DeltaVectorEntry entry) {
+        // A row of a delta segment carries the exact similarity its segment search computed against this same query (issue #13954)
+        if (entry instanceof final SegmentRow row)
+          return row.similarity;
         // Read back when the buffer declined to keep the payload (issue #7357), skipped when even that fails
         final VectorFloat<?> vector = deltaVectorOf(entry);
         return vector == null ? Float.NaN : metadata.similarityFunction.compare(queryVector, vector);
@@ -8875,6 +9286,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
         components[i] = vector.get(i);
       encode(components, code);
       return similarity(BinaryCodeCache.hammingDistance(query, code, words));
+    }
+
+    /** The similarity on the one-bit codes of {@code vectorId}, or {@code NaN} when its code cannot be read. */
+    private float scoreOfVectorId(final int vectorId) {
+      return similarity(distanceTo(vectorId));
     }
 
     /** @return the Hamming distance to the code of {@code vectorId}, or {@code -1} when it cannot be read. */
@@ -9342,26 +9758,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * {@link LiveVectorBitsFilter}: it tests the allow-list once per buffered entry, and the buffer is not only the
    * vectors written since the last build but also every vector a build left unreachable, so a walk that ends early
    * hands the rest of the search to this loop. {@code null} for a scan nothing can stop.
-   */
-  private void mergeWithDeltaScan(final VectorFloat<?> queryVectorFloat, final int k,
-      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final TransactionVectorOverlay overlay,
-      final WorkGuard guard) {
-    // The buffer as the calling transaction sees it: its own uncommitted rows appended, the rows it superseded
-    // dropped (issue #7378). Without an overlay this is the plain volatile snapshot and costs nothing extra.
-    mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, mergedDelta(overlay), guard);
-  }
-
-  /** {@link #mergeWithDeltaScan} scoring the buffer with {@code scorer}, the scorer of the search it merges into. */
-  private void mergeWithDeltaScan(final CandidateScorer scorer, final int k, final Set<RID> allowedRIDs,
-      final List<Pair<RID, Float>> results, final TransactionVectorOverlay overlay, final WorkGuard guard) {
-    mergeWithDeltaScan(scorer, k, allowedRIDs, results, mergedDelta(overlay), guard);
-  }
-
-  /**
-   * {@link #mergeWithDeltaScan}'s body, over a buffer view the caller has already merged. Separate so a caller
-   * that needs the merged list for itself - {@link #mergeWithDeltaScanApproximate}, which walks it again to resolve
-   * the rows this scan admitted - does not pay for {@code augment()} twice per search: it is a pass over the whole
-   * committed buffer plus an allocation sized to it, on the path whose contract is microseconds.
+   * <p>
+   * {@code currentDelta} is the buffer as the calling transaction sees it ({@link #mergedDelta}: its own uncommitted rows appended,
+   * the rows it superseded dropped, issue #7378), with the rows of the delta segments appended ({@link #withSegmentHits} /
+   * {@link #withSegmentMembers}, issue #13954). The caller builds it once: {@link #mergeWithDeltaScanApproximate} walks it again to
+   * resolve the rows this scan admitted, and the shortfall check of the exact search counts its rows.
    */
   private void mergeWithDeltaScan(final VectorFloat<?> queryVectorFloat, final int k,
       final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final List<DeltaVectorEntry> currentDelta,
@@ -9408,7 +9809,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
     boolean added = false;
     int compared = 0;
     int scanned = 0;
+    // The rows past the buffer's are the delta segments' (issue #13954), already scored by their segment walk: comparing them is
+    // not work the buffer cost, so the delta-scan budget is not charged for it
+    final int bufferRows = bufferRowsOf(currentDelta);
+    int position = 0;
     for (final DeltaVectorEntry delta : currentDelta) {
+      final boolean fromBuffer = position++ < bufferRows;
       if (guard != null)
         guard.checkPeriodically(++scanned);
       if (filtered && !allowedRIDs.contains(delta.rid))
@@ -9425,7 +9831,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
       if (Float.isNaN(score))
         continue;
 
-      compared++;
+      if (fromBuffer)
+        compared++;
       final float distance = scoreToDistance(similarity, score);
 
       // Prune before allocating: a candidate no better than the current k-th best cannot make the result set.
@@ -9457,6 +9864,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
         continue;
 
       best.add(new Pair<>(bindRid(delta.rid), distance));
+      // A RID is admitted once: a buffer row and a segment row can carry the same vector id (a rebuild re-queues an id it left
+      // unreachable while the segment that holds it stays, issue #13954), and both would otherwise take a slot of the top k.
+      // Kept in the set even if a better row evicts it later. That relies on one invariant: a RID has ONE live vector id (an update
+      // tombstones the old id before the new one is live, and the scan skips non-live ids), so every row of a RID here is the same
+      // vector at the same distance and the first one admitted is as good as any. Were a RID ever to hold two live ids, the first one
+      // scanned would hide a nearer one, and its eviction would drop the RID
+      seenRIDs.add(delta.rid);
       if (best.size() > k)
         best.poll();
       heapFull = best.size() >= k;
@@ -9522,14 +9936,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * The alternative - quantizing every candidate to remove it - costs the buffer scan described above.
    */
   private void mergeWithDeltaScanApproximate(final VectorFloat<?> queryVectorFloat, final int k,
-      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final TransactionVectorOverlay overlay,
+      final Set<RID> allowedRIDs, final List<Pair<RID, Float>> results, final List<DeltaVectorEntry> currentDelta,
       final ProductQuantization pq, final WorkGuard guard) {
     // pq is the codebook of the codes the caller's graph beam is scored with, pinned with them (issue #10786): every row
     // below has to be scored through the same codebook, and re-reading it here could pick up a rebuild's.
     if (pq == null) {
       // Not reached from the PQ search, which always has a codebook beside its codes. Exact scoring is the honest
       // fallback: it is what the graph side degrades to as well once PQ is gone, so the two stay on one scale.
-      mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, mergedDelta(overlay), guard);
+      mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, currentDelta, guard);
       return;
     }
 
@@ -9540,10 +9954,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // One snapshot, used for both the guard and the resolve pass below. mergeWithDeltaScan takes its own, so a
     // rebuild landing between the two can leave it merging rows this one no longer holds; that is the case the
     // unresolved-row branch below already covers, and it degrades to an exact score rather than a wrong one.
-    // Same view of the buffer stage 1 will scan, so the resolve pass below can find every row it admitted -
-    // including the calling transaction's own pending rows (issue #7378). Built once and handed to stage 1 rather
-    // than letting it build its own, which used to run augment() twice per search on this path.
-    final List<DeltaVectorEntry> currentDelta = mergedDelta(overlay);
+    // The caller's view of the buffer, the one stage 1 will scan, so the resolve pass below can find every row it admitted -
+    // including the calling transaction's own pending rows (issue #7378) and the rows of the delta segments (issue #13954).
+    // Built once by the caller and handed to stage 1 rather than letting it build its own, which used to run augment() twice
+    // per search on this path.
     if (currentDelta.isEmpty())
       return;
 
@@ -9868,7 +10282,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // the delta buffer is not in this count. Under a large buffer relative to the graph this can overstate the
     // allow-list's selectivity against the true live set and bias toward the graph walk; per that calculation's
     // own reasoning, that only ever costs a missed optimization, never a wrong answer.
-    final int availableVectors = Math.min(ordinalMap.length, vectorIndex().size());
+    // The delta segments' vectors are counted too (issue #13954): the plan scores the allow-list's members wherever they are, and a
+    // walk of a segment for a selective list is as approximate as a walk of the graph
+    final int availableVectors = (int) Math.min(ordinalMap.length + segments.vectors(), vectorIndex().size());
     final float maxCandidates = availableVectors * maxSelectivity;
     if (allowedRIDs instanceof PredicateRidSet predicate) {
       final int cap = allowedRIDs.size() <= maxCandidates ? (int) maxCandidates : (int) Math.min(maxCandidates, listingCap);
@@ -9899,7 +10315,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (bucketId < 0 || allowedRIDs == null || allowedRIDs.isEmpty() || allowedRIDs instanceof PredicateRidSet)
       return allowedRIDs;
     final float maxSelectivity = Math.max(0f, Math.min(1f, getDatabase().getConfiguration().getValueAsFloat(selectivitySetting)));
-    final int availableVectors = Math.min(ordinalToVectorId.length, vectorIndex().size());
+    // Sized as preFilterPlan sizes the plan, delta segments included (issue #13954)
+    final int availableVectors = (int) Math.min(ordinalToVectorId.length + segments.vectors(), vectorIndex().size());
     final int cap = Math.max(rows, (int) (availableVectors * maxSelectivity));
 
     // COUNTED FIRST: A LIST WHOSE EVERY MEMBER IS IN THIS BUCKET (A TYPE WITH ONE BUCKET, THE COMMON CASE) IS USED AS IT IS, AND A COPY
@@ -9953,16 +10370,35 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * The beam of a grouped walk: chosen exactly the way {@link #searchBeam} chooses the ungrouped one, with {@code maxRows} in place
+   * of k.
+   */
+  private int groupedBeam(final int maxRows, final int efSearch, final int graphSize) {
+    if (efSearch > 0)
+      return Math.max(maxRows, efSearch);
+    if (metadata.efSearchConfigured)
+      return Math.max(maxRows, metadata.efSearch);
+    // The doubling is the second multiplication issue #6066 covers. maxRows is already clamped to the index's own vector count, so
+    // it can only overflow on an index past ~1.07e9 vectors in one bucket, but the long is free and the alternative is a negative
+    // beam width.
+    return graphSize < 10_000 ?
+        Math.max(maxRows, DEFAULT_SEARCH_BEAM_FLOOR) :
+        (int) Math.min(Integer.MAX_VALUE, Math.max((long) maxRows * 2, DEFAULT_SEARCH_BEAM_FLOOR));
+  }
+
+  /**
    * Answers a plain k-NN search by its pre-filter plan: the allow-list scored directly, merged with the delta buffer.
    */
-  private List<Pair<RID, Float>> answerByPreFilter(final PreFilterPlan preFilter, final CandidateScorer scorer, final int k,
-      final int[] ordinalMap, final TransactionVectorOverlay overlay, final WorkGuard guard) {
+  private List<Pair<RID, Float>> answerByPreFilter(final PreFilterPlan preFilter, final CandidateScorer scorer,
+      final VectorFloat<?> query, final int k, final int[] ordinalMap, final TransactionVectorOverlay overlay, final WorkGuard guard) {
     metrics.incrementPreFilterSearches();
     if (preFilter.scored().isEmpty())
       return new ArrayList<>(0);
     final int scoredRows = preFilter.scoredRows(k);
     final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(scoredRows, preFilter.scored().size() + 1));
-    mergeWithDeltaScan(scorer, scoredRows, preFilter.scored(), results, overlay, guard);
+    // The members the delta segments hold are scored as exhaustively as the ones in the graph (issue #13954)
+    mergeWithDeltaScan(scorer, scoredRows, preFilter.scored(), results,
+        withSegmentMembers(mergedDelta(overlay), query, preFilter.scored(), ordinalMap, overlay, guard), guard);
     bruteForceScan(scorer, scoredRows, preFilter.scored(), results, ordinalMap, overlay, guard);
     return preFilter.nearestMembers(results, k);
   }
@@ -9971,15 +10407,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * Answers a grouped search by its pre-filter plan (issue #6514).
    */
   private List<Pair<RID, Float>> answerGroupedByPreFilter(final PreFilterPlan preFilter, final CandidateScorer scorer,
-      final int limit, final int groupSize, final Set<Object> onlyGroups, final float maxDistance, final int maxRows,
+      final VectorFloat<?> query, final int limit, final int groupSize, final Set<Object> onlyGroups, final float maxDistance, final int maxRows,
       final Function<RID, Object> groupKeyResolver, final int[] ordinalMap,
       final List<DeltaVectorEntry> deltaSnapshot, final TransactionVectorOverlay overlay, final GroupedCandidates candidates,
       final WorkGuard guard) {
     metrics.incrementPreFilterSearches();
     if (preFilter.scored().isEmpty())
       return Collections.emptyList();
+    // The members the delta segments hold are scored as exhaustively as the ones in the graph (issue #13954)
     return preFilterGrouped(scorer, limit, groupSize, onlyGroups, maxDistance, maxRows, preFilter, groupKeyResolver,
-        ordinalMap, deltaSnapshot, overlay, candidates, guard);
+        ordinalMap, withSegmentMembers(deltaSnapshot, query, preFilter.scored(), ordinalMap, overlay, guard), overlay, candidates, guard);
   }
 
   /**
@@ -9991,7 +10428,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final RandomAccessVectorValues exactVectors, final int[] ordinalMap, final PQCodes codes, final TransactionVectorOverlay overlay,
       final WorkGuard guard) {
     if (rerank)
-      return answerByPreFilter(preFilter, exactScorer(queryVectorFloat, exactVectors), k, ordinalMap, overlay, guard);
+      return answerByPreFilter(preFilter, exactScorer(queryVectorFloat, exactVectors), queryVectorFloat, k, ordinalMap, overlay, guard);
     metrics.incrementPreFilterSearches();
     if (preFilter.scored().isEmpty())
       return new ArrayList<>(0);
@@ -9999,7 +10436,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final List<Pair<RID, Float>> results = new ArrayList<>(Math.min(scoredRows, preFilter.scored().size() + 1));
     // PQ-scaled, not exact (issue #6559 item 2): preFilterApproximate scores its ordinals from the PQ codes, so delta rows
     // merged here are ranked against - and returned alongside - approximate scores.
-    mergeWithDeltaScanApproximate(queryVectorFloat, scoredRows, preFilter.scored(), results, overlay, codes.quantization(), guard);
+    mergeWithDeltaScanApproximate(queryVectorFloat, scoredRows, preFilter.scored(), results,
+        withSegmentMembers(mergedDelta(overlay), queryVectorFloat, preFilter.scored(), ordinalMap, overlay, guard), codes.quantization(),
+        guard);
     preFilterApproximate(scoreFunction, scoredRows, preFilter.scored(), results, ordinalMap, overlay, guard);
     return preFilter.nearestMembers(results, k);
   }
@@ -10326,6 +10765,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final T answered = getDatabase().executeInReadLock(() -> {
       lock.readLock().lock();
       try {
+        // Under the lock the close takes: a retired instance whose segments are closed is refused before it reads anything
+        if (segmentsRetired)
+          searchableSegments();
         return search.call();
       } catch (final QueryTerminatedException | TimeoutException | CommandExecutionException | NeedRetryException e) {
         // The guard stopped the search (issue #9896), or the engine reported a conflict its caller retries, such as a page of a file
@@ -10505,11 +10947,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph yet — still return delta-only results if available, and the calling transaction's own
           // uncommitted rows are such results too (issue #7378): an empty index written to inside one transaction
-          // has nothing anywhere else.
-          if (!deltaVectors.isEmpty() || pendingCount(overlay) > 0) {
-            final VectorFloat<?> qvf = vts.createFloatVector(queryVector);
+          // has nothing anywhere else. The delta segments are buffer rows too (issue #13954), walked with the beam the
+          // graph walk would have used, and with no graph none of them is covered by it.
+          if (deltaVectors.isEmpty() && pendingCount(overlay) == 0 && searchableSegments().length == 0)
+            return Collections.emptyList();
+          final VectorFloat<?> qvf = vts.createFloatVector(queryVector);
+          final List<DeltaVectorEntry> deltaView = withSegmentHits(mergedDelta(overlay), qvf, k, searchBeam(k, efSearch, 0), k,
+              allowedRIDs, null, overlay, guard);
+          if (!deltaView.isEmpty()) {
             final List<Pair<RID, Float>> results = new ArrayList<>(k);
-            mergeWithDeltaScan(qvf, k, allowedRIDs, results, overlay, guard);
+            mergeWithDeltaScan(qvf, k, allowedRIDs, results, deltaView, guard);
             return results;
           }
           return Collections.emptyList();
@@ -10552,7 +10999,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // already uses - instead of duplicating it.
         final PreFilterPlan preFilter = preFilterPlan(allowedRIDs, ordinalMap, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0);
         if (preFilter != null)
-          return answerByPreFilter(preFilter, scorer, k, ordinalMap, overlay, guard);
+          return answerByPreFilter(preFilter, scorer, queryVectorFloat, k, ordinalMap, overlay, guard);
 
         // Only live vectors may enter the result heap. Accepting tombstones lets a query aimed at a deleted
         // neighbourhood fill its beam with them and stop, which is what returned an empty list (issue #5558).
@@ -10566,7 +11013,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           final PreFilterPlan listed = preFilterPlan(allowedRIDs, ordinalMap, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY,
               e.listingCap);
           if (listed != null)
-            return answerByPreFilter(listed, scorer, k, ordinalMap, overlay, guard);
+            return answerByPreFilter(listed, scorer, queryVectorFloat, k, ordinalMap, overlay, guard);
           // The predicate keeps more records than the walk met where it went: the walk answers after all, unbounded
           searchResult = walkGraph(queryVectorFloat, walkScore, k, beam,
               new LiveVectorBitsFilter(allowedRIDs, ordinalMap, vectorIndex(), supersededRIDs(overlay), guard));
@@ -10605,9 +11052,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
           }
         }
 
-        // Merge with delta vectors inserted since last graph rebuild. The buffer is taken once: the shortfall check below
-        // counts its rows again, and has to count the ones this merge saw
-        final List<DeltaVectorEntry> deltaView = mergedDelta(overlay);
+        // Merge with delta vectors inserted since last graph rebuild, and with the delta segments cut from them (issue #13954),
+        // walked with the beam of the graph walk. The buffer is taken once: the shortfall check below counts its rows again, and
+        // has to count the ones this merge saw
+        final List<DeltaVectorEntry> deltaView = withSegmentHits(mergedDelta(overlay), queryVectorFloat, k, beam, k, allowedRIDs,
+            ordinalMap, overlay, guard);
         mergeWithDeltaScan(scorer, k, allowedRIDs, results, deltaView, guard);
 
         // Issue #3722: if graph search + delta merge could not fill the request, fall back to a brute-force scan.
@@ -11059,14 +11508,29 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // place under the write lock. Every candidate the cursor built below points back into it by position.
         // The buffer as this transaction sees it, taken once and used by every plan below: the cursors the
         // GroupedSearchState builds point back into it by position, so the two must be the same list.
-        final List<DeltaVectorEntry> deltaSnapshot = overlay == null ? deltaVectors : overlay.augment(deltaVectors);
+        // The delta segments (issue #13954) are appended to it once the plan is known: a walk finds their rows, the pre-filter
+        // plan reads its members' rows directly.
+        final List<DeltaVectorEntry> committedDelta = overlay == null ? deltaVectors : overlay.augment(deltaVectors);
 
         if (graphIndex == null || vectorIndex().size() == 0) {
           // No graph to walk yet - but the delta buffer can still answer, which is the same courtesy
           // findNeighborsFromVector extends. Before issue #6501 this returned an empty list even when every vector
-          // in the index was sitting in the buffer.
+          // in the index was sitting in the buffer. The delta segments (issue #13954) are buffer rows too, and with no graph walk to
+          // keep in step with they are scanned whole, as the buffer is.
           final GroupedSearchState deltaOnly = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows,
-              allowedRIDs, groupKeyResolver, candidateScorer(queryVector, queryVectorFloat, null, null), deltaSnapshot, candidates, guard);
+              allowedRIDs, groupKeyResolver, candidateScorer(queryVector, queryVectorFloat, null, null), committedDelta, candidates, guard);
+          final LSMVectorIndexSegments.SegmentWalk segmentScan = openSegmentWalk(searchableSegments(), queryVectorFloat, allowedRIDs, null,
+              overlay, deltaOnly.scorer, guard);
+          if (segmentScan != null) {
+            boolean scanned = false;
+            try {
+              segmentScan.drainRest(deltaOnly::offerSegmentRow);
+              scanned = true;
+            } finally {
+              segmentScan.close(scanned);
+            }
+            recordSegmentWalk(segmentScan);
+          }
           if (!deltaOnly.mergesDelta())
             return Collections.emptyList();
           deltaOnly.drainDelta();
@@ -11087,24 +11551,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // Issue #6514 pre-filter plan: the grouped counterpart of the issue #6502 plan in findNeighborsFromVector -
         // see preFilterGrouped's javadoc for why it cannot simply call bruteForceScan.
         final int graphSize = graphIndex.size();
-        // Beam width is chosen exactly the way the ungrouped path chooses it, with maxRows in place of k.
-        final int effectiveEfSearch;
-        if (efSearch > 0)
-          effectiveEfSearch = Math.max(maxRows, efSearch);
-        else if (metadata.efSearchConfigured)
-          effectiveEfSearch = Math.max(maxRows, metadata.efSearch);
-        else
-          // The doubling is the second multiplication issue #6066 covers. maxRows is already clamped to the
-          // index's own vector count, so it can only overflow on an index past ~1.07e9 vectors in one
-          // bucket, but the long is free and the alternative is a negative beam width.
-          effectiveEfSearch = graphSize < 10_000 ?
-              Math.max(maxRows, DEFAULT_SEARCH_BEAM_FLOOR) :
-              (int) Math.min(Integer.MAX_VALUE, Math.max((long) maxRows * 2, DEFAULT_SEARCH_BEAM_FLOOR));
+        final int effectiveEfSearch = groupedBeam(maxRows, efSearch, graphSize);
 
         final PreFilterPlan preFilter = preFilterPlan(allowedRIDs, ordinalMap, GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, 0);
         if (preFilter != null)
-          return answerGroupedByPreFilter(preFilter, scorer, limit, groupSize, onlyGroups, maxDistance, maxRows,
-              groupKeyResolver, ordinalMap, deltaSnapshot, overlay, candidates, guard);
+          return answerGroupedByPreFilter(preFilter, scorer, queryVectorFloat, limit, groupSize, onlyGroups, maxDistance, maxRows,
+              groupKeyResolver, ordinalMap, committedDelta, overlay, candidates, guard);
 
         // Liveness-only Bits filter. Unlike the first grouped implementation, we do NOT apply
         // group-aware filtering during traversal: Bits is score-blind, so doing so lets the HNSW walk
@@ -11143,8 +11595,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
             final PreFilterPlan listed = preFilterPlan(allowedRIDs, ordinalMap,
                 GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY, e.listingCap);
             if (listed != null)
-              return answerGroupedByPreFilter(listed, scorer, limit, groupSize, onlyGroups, maxDistance, maxRows,
-                  groupKeyResolver, ordinalMap, deltaSnapshot, overlay, candidates, guard);
+              return answerGroupedByPreFilter(listed, scorer, queryVectorFloat, limit, groupSize, onlyGroups, maxDistance, maxRows,
+                  groupKeyResolver, ordinalMap, committedDelta, overlay, candidates, guard);
             // The predicate keeps more records than the walk met where it went: the walk answers after all, unbounded
             bitsFilter = new LiveVectorBitsFilter(allowedRIDs, ordinalMap, vectorIndex(), supersededRIDs(overlay), guard);
             searcher = pool.borrow(pooledGraph, poolEpoch);
@@ -11154,6 +11606,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
           }
         }
 
+        // The delta segments merge as buffer rows (issue #13954). A plain allow-list small next to them is read member by member, as
+        // withSegmentHits reads it. Otherwise each segment is walked like the main graph: a first pass of the same beam, deepened by a
+        // beam at each pass the main walk resumes for, and scanned whole for what its walk did not reach if the main walk runs dry,
+        // so the answer is the one the buffer would have given had its vectors never been cut out of it, up to the approximation of a
+        // graph walk, which the main graph's own walk makes too (see SegmentWalk.deepenTo).
+        // Set up inside the try below, which gives the searcher back whatever fails: the member read checks the guard
+        List<DeltaVectorEntry> deltaSnapshot = committedDelta;
+        LSMVectorIndexSegments.SegmentWalk segmentWalk = null;
         final GroupedSearchState state;
         int passes = 1;
         // Issue #6559 item 1: whether a short answer is actionable depends on whether the candidate budget cut the
@@ -11175,8 +11635,24 @@ public class LSMVectorIndex implements Index, IndexInternal {
         int visited = 0;
         boolean walked = false;
         try {
+          final Runnable setupHook = beforeGroupedSegmentSetupForTest;
+          if (setupHook != null)
+            setupHook.run();
+          final LSMVectorIndexSegments.Segment[] publishedSegments = searchableSegments();
+          final boolean segmentMembers = publishedSegments.length > 0 && isPlainAllowList(allowedRIDs)
+              && allowedRIDs.size() <= segmentPreFilterCap();
+          if (segmentMembers)
+            deltaSnapshot = withSegmentMembers(committedDelta, queryVectorFloat, allowedRIDs, ordinalMap, overlay, guard);
+          else
+            segmentWalk = openSegmentWalk(publishedSegments, queryVectorFloat, allowedRIDs, ordinalMap, overlay, scorer, guard);
+
           state = new GroupedSearchState(limit, groupSize, onlyGroups, maxDistance, maxRows, allowedRIDs, groupKeyResolver,
               scorer, deltaSnapshot, candidates, guard);
+          // Offered before the first pass is admitted, so the segments' rows interleave with it by distance. Each segment is then
+          // deepened a beam at a time whenever a graph candidate about to be admitted lies farther than its walk has reached (see
+          // admitGroupedCandidates)
+          if (segmentWalk != null)
+            segmentWalk.first(effectiveEfSearch, effectiveEfSearch, state::offerSegmentRow);
 
           final int candidateBudget = Math.min(graphSize,
               (int) Math.min(Integer.MAX_VALUE, (long) effectiveEfSearch * GROUPED_SEARCH_CANDIDATE_BUDGET_FACTOR));
@@ -11190,7 +11666,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             // Summed over the passes, not read off the last one: resume() continues the same walk, and it is the
             // whole walk this query paid for that the delta budget is measured against (issue #6797).
             visited += searchResult.getVisitedCount();
-            admitGroupedCandidates(searchResult, ordinalMap, state, overlay);
+            admitGroupedCandidates(searchResult, ordinalMap, state, overlay, segmentWalk, effectiveEfSearch);
 
             if (state.isFull())
               break;
@@ -11199,8 +11675,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
             // previous one left on the frontier and can surface a candidate nearer than that pass's tail (see
             // finish()). Once even a pass's best is past the bound, the walk has moved beyond it.
             if (returned > 0 && maxDistance != Float.POSITIVE_INFINITY
-                && scoreToDistance(metadata.similarityFunction, searchResult.getNodes()[0].score) >= maxDistance)
+                && scoreToDistance(metadata.similarityFunction, searchResult.getNodes()[0].score) >= maxDistance) {
+              // The segments' rows inside the bound are owed too (issue #13954), as the buffer's scan offers all of them: a walk only
+              // deepened for the candidates the cap took may not have reached the bound (a restricted search whose groups the main
+              // graph does not hold deepens for none)
+              if (segmentWalk != null)
+                segmentWalk.deepenTo(distanceToScore(metadata.similarityFunction, maxDistance), effectiveEfSearch, state::offerSegmentRow);
               break;
+            }
             // A pass that could not fill its beam ran the candidate queue dry: the reachable graph is
             // exhausted and no further pass can add anything. This is also what makes the loop terminate -
             // every pass that does not break here grew `examined` by a full beam.
@@ -11219,14 +11701,27 @@ public class LSMVectorIndex implements Index, IndexInternal {
             searchResult = searcher.resume(effectiveEfSearch, effectiveEfSearch);
             passes++;
           }
+          // The main walk ran dry with groups still open: what the segments' walks did not reach is offered too, as the drain below
+          // offers the whole buffer
+          if (segmentWalk != null && !state.isFull() && (walkRanDry || examined >= graphSize))
+            segmentWalk.drainRest(state::offerSegmentRow);
           walked = true;
         } finally {
           // Not handed to the next query when the guard stopped the walk halfway, see searchNeighbors
-          if (walked)
-            pool.release(searcher, pooledGraph, poolEpoch);
-          else
-            pool.discard(searcher);
+          try {
+            if (walked)
+              pool.release(searcher, pooledGraph, poolEpoch);
+            else
+              pool.discard(searcher);
+          } finally {
+            if (segmentWalk != null)
+              segmentWalk.close(walked);
+          }
         }
+        if (segmentWalk != null)
+          recordSegmentWalk(segmentWalk);
+        // A segment whose walk is still cut at its depth could have offered more, as a graph walk stopped by its budget could
+        final boolean segmentsCutShort = segmentWalk != null && segmentWalk.cutShort();
         recordGraphWalkCost(visited);
         // examined can never exceed graphSize - every pass contributes only nodes resume() had not already visited -
         // so reaching it here means every reachable node was walked, whichever break fired.
@@ -11240,7 +11735,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           metrics.incrementGroupedSearchesMergingDelta();
 
         final List<Pair<RID, Float>> results = state.finish();
-        if (candidates != null && !graphExhausted)
+        if (candidates != null && (!graphExhausted || segmentsCutShort))
           candidates.truncated = true;
 
         // A restricted search is asked about groups this index may not hold at all, so coming back short is its normal
@@ -11248,6 +11743,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         // the caller asked for, not against its widened cap.
         final int requestedGroups = candidates == null ? limit : candidates.requestedGroups;
         if (onlyGroups == null && state.distinctGroups() < requestedGroups) {
+          // A walk that ran dry has had the segments scanned to the end (drainRest), so no segment is cut short here
           if (graphExhausted) {
             // Issue #6559 item 1/4: the walk ran the reachable graph dry rather than hitting the candidate budget -
             // raising efSearch cannot add candidates that do not exist. Counted separately so it does not pin the
@@ -11286,13 +11782,18 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   /**
    * Offers one pass of {@link #findNeighborsFromVectorGrouped}'s search output to the group cap, interleaved with
-   * whatever the delta buffer has that is at least as near (issue #6501). The nodes arrive in descending score order
-   * and every pass is strictly worse than the one before it, so feeding successive passes into the same
-   * {@link GroupedSearchState} keeps the whole walk in rank order: the {@code groupSize} members admitted for a group
-   * really are its best, and the {@code limit} groups admitted really are the nearest.
+   * whatever the delta buffer has that is at least as near (issue #6501), and with the rows the delta segments' walks find at least as
+   * near (issue #13954). The nodes of one pass arrive in descending score order, and a later pass mostly scores below the one before
+   * it, so feeding successive passes into the same {@link GroupedSearchState} approximates rank order: the {@code groupSize} members
+   * admitted for a group are, as far as the walks ordered them, its best among the candidates they reached, and the {@code limit}
+   * groups admitted the nearest of those. A later pass is not guaranteed to be worse: the walks are approximate graph walks, the main
+   * graph's and the segments' alike, and a row reachable only past a lower-scoring frontier node can come in a later pass, nearer than
+   * rows already admitted, or be missed. That is the ranking of an ANN search, not an exact one.
    */
   private void admitGroupedCandidates(final SearchResult searchResult, final int[] ordinalToVectorId,
-      final GroupedSearchState state, final TransactionVectorOverlay overlay) {
+      final GroupedSearchState state, final TransactionVectorOverlay overlay, final LSMVectorIndexSegments.SegmentWalk segmentWalk,
+      final int segmentStep) {
+    final int[] forcedUnreadable = forcedUnreadableVectorIdsForTest;
     for (final SearchResult.NodeScore nodeScore : searchResult.getNodes()) {
       if (state.isFull())
         return;
@@ -11313,7 +11814,33 @@ public class LSMVectorIndex implements Index, IndexInternal {
         state.deletedOrNull++;
         continue;
       }
-      final float distance = scoreToDistance(metadata.similarityFunction, nodeScore.score);
+      final float score;
+      if (forcedUnreadable != null && holdsId(forcedUnreadable, vectorId)) {
+        score = UNREADABLE_NODE_SCORE;
+        forcedUnreadableHitsForTest.incrementAndGet();
+      } else
+        score = nodeScore.score;
+      final float distance = scoreToDistance(metadata.similarityFunction, score);
+
+      // The delta segments' rows the walks find at least as near as this candidate are offered before it, as the buffer's all are: a
+      // segment whose walk has not reached this far is walked deeper first (issue #13954). The walks are approximate, as the main
+      // graph's own is, so this orders the segments' rows as well as their walks find them, not exactly. Only for a candidate the cap
+      // would take: one it turns away (a full group, past maxDistance) takes no slot a nearer row is owed, and deepening for it would
+      // walk the segments after every candidate of a dominant group. Such a candidate does not drain either: the segments are not
+      // known to be walked out to its distance, so draining to it could admit a row of one segment before a nearer one of another.
+      // The rows it leaves are drained by the next candidate the cap takes, or at the end. An unreadable node scores the floor, so
+      // every row outranks it: the segments are offered whole first (what the walks have not offered yet, as the buffer's scan
+      // offers every buffer row before it), rather than letting it take a slot a segment row is owed
+      if (segmentWalk != null) {
+        if (distance >= state.maxDistance || !state.wouldAdmit(rid)) {
+          state.admit(rid, distance);
+          continue;
+        }
+        if (isUnreadableNodeScore(score))
+          segmentWalk.drainRest(state::offerSegmentRow);
+        else
+          segmentWalk.deepenTo(score, segmentStep, state::offerSegmentRow);
+      }
 
       // Everything in the delta buffer at least as near as this graph candidate outranks it, so it goes first. Ties
       // go to the buffer, which is also what makes the duplicate check inside admit() see the pair adjacently.
@@ -11446,7 +11973,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // Only allocated when a delta merge is actually running. The merge is the one thing that can offer the same RID
     // twice - a vector left unreachable by a rebuild is re-queued into the buffer while its graph node survives (see
     // buildGraphFromScratch) - and a query with nothing to merge should not pay for a set that can never fire.
-    private final RidHashSet admitted;
+    private RidHashSet admitted;
+
+    // The rows of the delta segments (issue #13954), offered pass by pass as the segment walks deepen in step with the graph walk, and
+    // drained by distance together with the buffer. Null until the first one is offered.
+    private SegmentCandidates segmentRows;
+    private final CandidateScorer scorer;
+    // The last group key resolved, so a candidate asked about by wouldAdmit and then admitted is resolved once
+    private RID    lastResolvedRid;
+    private Object lastResolvedKey;
 
     // Null unless the walk feeds the BINARY rerank (issue #9633), which needs the group key of every admitted row.
     private final GroupedCandidates rerankCandidates;
@@ -11475,10 +12010,60 @@ public class LSMVectorIndex implements Index, IndexInternal {
       this.deltaCursor = scoreDeltaCandidates(scorer, allowedRIDs, deltaSnapshot, guard);
       this.deltaCandidates = deltaCursor == null ? 0 : deltaCursor.size();
       this.admitted = deltaCursor == null ? null : new RidHashSet(maxRows);
+      this.scorer = scorer;
+    }
+
+    /**
+     * Takes one row of a delta segment as a candidate of the merge, with the score its segment walk gave it, which is on the scale of
+     * the search (the segments are walked with the search's own scorer, see {@link #openSegmentWalk}). Rows the walks offer are
+     * offered before the graph candidates of the same pass are admitted, so they interleave with them by distance as the buffer does.
+     */
+    private void offerSegmentRow(final int vectorId, final RID rid, final float score) {
+      if (rid == null || Float.isNaN(score))
+        return;
+      if (segmentRows == null) {
+        segmentRows = new SegmentCandidates();
+        // The rows of a segment and of the graph or the buffer can name the same record: the duplicate check has to run
+        if (admitted == null)
+          admitted = new RidHashSet(results.size() + 16);
+      }
+      segmentRows.add(scoreToDistance(metadata.similarityFunction, score), rid);
     }
 
     private boolean isFull() {
       return groups.isFull();
+    }
+
+    /**
+     * Whether {@link #admit} would take a candidate of {@code rid} at a distance under {@code maxDistance} now: allowed, not admitted
+     * already, of a group the cap still has room for. Resolves the group key, which {@link #admit} then reuses.
+     */
+    private boolean wouldAdmit(final RID rid) {
+      if (allowedRIDs != null && !allowedRIDs.isEmpty() && !allowedRIDs.contains(rid))
+        return false;
+      if (admitted != null && admitted.contains(rid))
+        return false;
+      final Object groupKey;
+      try {
+        groupKey = groupKeyOf(rid);
+      } catch (final RuntimeException e) {
+        // Kept as the verdict for this candidate: admit() would otherwise resolve it again and could take it, with the segments not
+        // deepened to its distance first. A failure is the same verdict as an UNRESOLVED key, there and here
+        lastResolvedRid = rid;
+        lastResolvedKey = GroupAdmissionState.UNRESOLVED;
+        return false;
+      }
+      return groupKey != GroupAdmissionState.UNRESOLVED && groups.wouldAdmit(groupKey);
+    }
+
+    /** The group key of {@code rid}, resolved once for a candidate {@link #wouldAdmit} and {@link #admit} both ask about. */
+    private Object groupKeyOf(final RID rid) {
+      if (rid.equals(lastResolvedRid))
+        return lastResolvedKey;
+      final Object key = groupKeyResolver.apply(rid);
+      lastResolvedRid = rid;
+      lastResolvedKey = key;
+      return key;
     }
 
     private int distinctGroups() {
@@ -11486,7 +12071,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
 
     private boolean mergesDelta() {
-      return deltaCursor != null;
+      return deltaCursor != null || segmentRows != null;
     }
 
     /** Delta candidates this query could have used, before the cap decided how many of them it actually wanted. */
@@ -11529,7 +12114,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       final Object groupKey;
       try {
-        groupKey = groupKeyResolver.apply(rid);
+        groupKey = groupKeyOf(rid);
       } catch (final RuntimeException e) {
         // Same verdict the traversal-integrated filter gave an unresolvable candidate: drop it. Counted apart from
         // the cap hits so the log does not read a resolver fault as a full group.
@@ -11564,14 +12149,22 @@ public class LSMVectorIndex implements Index, IndexInternal {
      * a group slot to a row that did not earn it.
      */
     private void drainDeltaUpTo(final float distance) {
-      if (deltaCursor == null)
-        return;
-      while (!deltaCursor.isEmpty() && deltaCursor.peekDistance() <= distance) {
+      while (true) {
+        final boolean buffered = deltaCursor != null && !deltaCursor.isEmpty() && deltaCursor.peekDistance() <= distance;
+        final boolean segmented = segmentRows != null && !segmentRows.isEmpty() && segmentRows.peekDistance() <= distance;
+        if (!buffered && !segmented)
+          return;
         if (groups.isFull())
           return;
-        final float candidateDistance = deltaCursor.peekDistance();
         final int before = results.size();
-        admit(deltaSnapshot.get(deltaCursor.poll()).rid, candidateDistance);
+        // The nearer of the two streams first; ties go to the buffer
+        if (buffered && (!segmented || deltaCursor.peekDistance() <= segmentRows.peekDistance())) {
+          final float candidateDistance = deltaCursor.peekDistance();
+          admit(deltaSnapshot.get(deltaCursor.poll()).rid, candidateDistance);
+        } else {
+          final float candidateDistance = segmentRows.peekDistance();
+          admit(segmentRows.poll(), candidateDistance);
+        }
         if (results.size() > before)
           fromDelta++;
       }
@@ -11600,6 +12193,67 @@ public class LSMVectorIndex implements Index, IndexInternal {
       }
       results.sort(Comparator.comparing(Pair::getSecond));
       return results;
+    }
+  }
+
+  /**
+   * The delta segments' candidates of one grouped search (issue #13954): a min-heap on distance that grows as the segment walks deepen,
+   * where {@link ScoredCandidateCursor} is built once from the whole buffer. One query, one thread.
+   */
+  private static final class SegmentCandidates {
+    private float[] distances = new float[64];
+    private RID[]   rids      = new RID[64];
+    private int     size;
+
+    private void add(final float distance, final RID rid) {
+      if (size == distances.length) {
+        distances = Arrays.copyOf(distances, size * 2);
+        rids = Arrays.copyOf(rids, size * 2);
+      }
+      int slot = size++;
+      while (slot > 0) {
+        final int parent = (slot - 1) >>> 1;
+        if (distances[parent] <= distance)
+          break;
+        distances[slot] = distances[parent];
+        rids[slot] = rids[parent];
+        slot = parent;
+      }
+      distances[slot] = distance;
+      rids[slot] = rid;
+    }
+
+    private boolean isEmpty() {
+      return size == 0;
+    }
+
+    private float peekDistance() {
+      return distances[0];
+    }
+
+    private RID poll() {
+      final RID head = rids[0];
+      final int last = --size;
+      if (last > 0) {
+        final float moved = distances[last];
+        final RID movedRid = rids[last];
+        int slot = 0;
+        final int firstLeaf = last >>> 1;
+        while (slot < firstLeaf) {
+          int child = (slot << 1) + 1;
+          if (child + 1 < last && distances[child + 1] < distances[child])
+            child++;
+          if (distances[child] >= moved)
+            break;
+          distances[slot] = distances[child];
+          rids[slot] = rids[child];
+          slot = child;
+        }
+        distances[slot] = moved;
+        rids[slot] = movedRid;
+      }
+      rids[last] = null;
+      return head;
     }
   }
 
@@ -11634,7 +12288,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final boolean anyDeleted = locations.getDeletedCount() > 0;
     final boolean filtered = allowedRIDs != null && !allowedRIDs.isEmpty();
     final VectorSimilarityFunction similarity = metadata.similarityFunction;
+    final int bufferRows = bufferRowsOf(deltaSnapshot);
     int kept = 0;
+    int keptFromBuffer = 0;
     for (int i = 0; i < buffered; i++) {
       // The search's bound, as in mergeWithDeltaScan (issue #11110)
       if (guard != null)
@@ -11654,10 +12310,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
       distances[kept] = scoreToDistance(similarity, score);
       positions[kept] = i;
       kept++;
+      if (i < bufferRows)
+        keptFromBuffer++;
     }
     // `kept`, not `buffered`: the entries an allow-list or a tombstone rejected were never compared, and the
-    // amortization guard has to be charged for comparisons actually performed - see mergeWithDeltaScan.
-    recordDeltaScanWork(kept);
+    // amortization guard has to be charged for comparisons actually performed - see mergeWithDeltaScan. And only the buffer's: the
+    // rows of the delta segments (issue #13954) were scored by their segment walk.
+    recordDeltaScanWork(keptFromBuffer);
     return kept == 0 ? null : new ScoredCandidateCursor(distances, positions, kept);
   }
 
@@ -11865,10 +12524,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // is no graph here, so every row in this answer comes from the buffer and is already on one scale. The
           // reason to quantize a delta row is to make it comparable to a PQ-scored graph row, and there are none to
           // be comparable to - degrading these scores would lose accuracy to buy a consistency that already holds.
-          if (!deltaVectors.isEmpty() || pendingCount(overlay) > 0) {
-            final VectorFloat<?> qvf = vts.createFloatVector(queryVector);
+          // The delta segments are buffer rows too (issue #13954), walked with the beam the PQ walk would have used.
+          if (deltaVectors.isEmpty() && pendingCount(overlay) == 0 && searchableSegments().length == 0)
+            return Collections.emptyList();
+          final VectorFloat<?> qvf = vts.createFloatVector(queryVector);
+          final int beam = (int) Math.min(Integer.MAX_VALUE, Math.max(Math.max((long) k * rerankOversample, efSearch), k));
+          final List<DeltaVectorEntry> deltaView = withSegmentHits(mergedDelta(overlay), qvf, k, beam, k, allowedRIDs, null, overlay,
+              guard);
+          if (!deltaView.isEmpty()) {
             final List<Pair<RID, Float>> results = new ArrayList<>(k);
-            mergeWithDeltaScan(qvf, k, allowedRIDs, results, overlay, guard);
+            mergeWithDeltaScan(qvf, k, allowedRIDs, results, deltaView, guard);
             return results;
           }
           return Collections.emptyList();
@@ -12000,10 +12665,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // Merge with delta vectors inserted since last graph rebuild, scored on the same PQ scale as the graph rows
           // above rather than exactly (issue #6559 item 2) - see mergeWithDeltaScanApproximate for why ranking the two
           // against each other on different scales let quantization error, not the data, decide which row won.
+          // The delta segments merge as buffer rows (issue #13954), walked with the beam the PQ walk asked for: unclamped, rerankK
+          // is clamped to the size of the main graph, which says nothing about the size of a segment (k when the walk is not wide)
+          final int segmentBeam = (int) Math.min(Integer.MAX_VALUE, Math.max(Math.max((long) k * rerankOversample, efSearch), k));
+          final List<DeltaVectorEntry> deltaView = withSegmentHits(mergedDelta(overlay), queryVectorFloat, k, segmentBeam, k, allowedRIDs,
+              pinnedOrdinalMap, overlay, guard);
           if (rerank)
-            mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, overlay, guard);
+            mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, deltaView, guard);
           else
-            mergeWithDeltaScanApproximate(queryVectorFloat, k, allowedRIDs, results, overlay, pinnedCodes.quantization(), guard);
+            mergeWithDeltaScanApproximate(queryVectorFloat, k, allowedRIDs, results, deltaView, pinnedCodes.quantization(), guard);
 
           // Log performance metrics. FINE, not INFO (issue #6559 item 3): this path's entire reason to exist is
           // microsecond latency, so an unconditional per-query INFO line - on the query rate this path is built for -
@@ -12111,7 +12781,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     try {
       // Perform scored search via findNeighborsFromVector (includes delta scan)
       final List<RID> resultRIDs;
-      if (graphIndex == null && deltaVectors.isEmpty()) {
+      if (graphIndex == null && deltaVectors.isEmpty() && segments.count() == 0) {
         resultRIDs = Collections.emptyList();
       } else {
         final List<Pair<RID, Float>> scoredResults = findNeighborsFromVector(queryVector, k, -1, null, guard);
@@ -12318,6 +12988,106 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * One replay concluded, committed or rolled back (issue #13954): a cut no longer leaves its vectors in the buffer. When a cut left
+   * them there, it is asked for again, since no further write may come to ask for it. After the rollback took the vectors back, so
+   * a cut starting now no longer finds them.
+   */
+  void replayConcluded(final VectorIndexReplayUndo undo) {
+    if (!replaysInFlight.remove(undo) || !undo.heldBackACut)
+      return;
+    try {
+      maybeCutSegment();
+    } catch (final Throwable e) {
+      // The commit or rollback this runs at the end of is not this cut's: the next write asks again
+      LogManager.instance().log(this, Level.WARNING, "Could not submit a delta segment cut of index %s: %s", indexName, e.getMessage());
+    }
+  }
+
+  /**
+   * Adds to {@code into} the vector ids the replays in flight allocated since the last call ({@code consumed} remembers how many of each
+   * replay's ids were added already), so a cut builds the set once and only extends it chunk by chunk. A replay that concluded since
+   * keeps its ids in the set for the rest of the cut, which only holds back committed rows until the next turn. Returns {@code into},
+   * or a new set when it was {@code null} and a replay allocated an id, or {@code null} when none did (the common case, one emptiness
+   * test). <b>The caller must hold {@link #lock}'s read or write lock</b>: the ids are appended under the write lock.
+   */
+  private IntHashSet addReplayIdsInFlight(IntHashSet into, final IdentityHashMap<VectorIndexReplayUndo, Integer> consumed) {
+    if (replaysInFlight.isEmpty() || segmentCutTakesReplaysInFlightForTest)
+      return into;
+    for (final VectorIndexReplayUndo undo : replaysInFlight) {
+      final int count = undo.allocatedCount;
+      final Integer done = consumed.get(undo);
+      final int from = done != null ? done : 0;
+      if (count <= from)
+        continue;
+      if (into == null)
+        into = new IntHashSet(Math.max(16, count * 2));
+      final int[] ids = undo.allocatedIds;
+      for (int i = from; i < count; i++)
+        into.add(ids[i]);
+      consumed.put(undo, count);
+    }
+    return into;
+  }
+
+  /**
+   * The replays in flight that allocated ids, one snapshot of the set: the ids a cut could not take are theirs, every one a buffer
+   * row until its replay concludes. A cut that waits for them marks exactly this snapshot, so a replay that concludes between the
+   * snapshot and the mark is still marked, and the end of the cut sees it concluded and asks again. Empty in the common case.
+   * <b>The caller must hold {@link #lock}'s read or write lock.</b>
+   */
+  private List<VectorIndexReplayUndo> replaysWithIdsInFlight() {
+    if (replaysInFlight.isEmpty() || segmentCutTakesReplaysInFlightForTest)
+      return Collections.emptyList();
+    final List<VectorIndexReplayUndo> holding = new ArrayList<>(2);
+    for (final VectorIndexReplayUndo undo : replaysInFlight)
+      if (undo.allocatedCount > 0)
+        holding.add(undo);
+    return holding;
+  }
+
+  private static int idsAllocatedBy(final List<VectorIndexReplayUndo> replays) {
+    int total = 0;
+    for (final VectorIndexReplayUndo undo : replays)
+      total += undo.allocatedCount;
+    return total;
+  }
+
+  /**
+   * Marks the replays among {@code candidates} that allocated one of the first {@code count} ids of {@code skipped} (or every one of
+   * them, when {@code skipped} is {@code null}) as holding the cut back: their conclusion asks for the cut again, and so does the end of
+   * the task when one concluded while it ran. A replay none of whose ids the cut met is not marked, so its conclusion asks for nothing.
+   * <b>The caller must hold {@link #lock}'s read or write lock</b>; a replay's ids ascend, so each one is a binary search.
+   */
+  private void markReplaysHoldingBackTheCut(final Iterable<VectorIndexReplayUndo> candidates, final int[] skipped, final int count) {
+    final List<VectorIndexReplayUndo> holding = new ArrayList<>(2);
+    for (final VectorIndexReplayUndo undo : candidates) {
+      final int allocated = undo.allocatedCount;
+      if (allocated == 0)
+        continue;
+      boolean held = skipped == null;
+      for (int i = 0; !held && i < count; i++)
+        held = Arrays.binarySearch(undo.allocatedIds, 0, allocated, skipped[i]) >= 0;
+      if (held) {
+        undo.heldBackACut = true;
+        holding.add(undo);
+      }
+    }
+    if (!holding.isEmpty())
+      replaysHoldingBackCut = holding.toArray(new VectorIndexReplayUndo[0]);
+  }
+
+  /** Whether a replay the last cut left vectors of has concluded since: that cut's end asks for another. */
+  private boolean aReplayHoldingBackTheCutConcluded() {
+    final VectorIndexReplayUndo[] holding = replaysHoldingBackCut;
+    if (holding == null)
+      return false;
+    for (final VectorIndexReplayUndo undo : holding)
+      if (!replaysInFlight.contains(undo))
+        return true;
+    return false;
+  }
+
+  /**
    * The delta buffer as the calling transaction sees it: the volatile snapshot when there is no overlay, and the
    * snapshot with this transaction's superseded rows dropped and its pending rows appended when there is one.
    * The result is read-only to the caller - see {@code TransactionVectorOverlay.augment}.
@@ -12325,6 +13095,400 @@ public class LSMVectorIndex implements Index, IndexInternal {
   private List<DeltaVectorEntry> mergedDelta(final TransactionVectorOverlay overlay) {
     final List<DeltaVectorEntry> committed = deltaVectors; // volatile snapshot
     return overlay == null ? committed : overlay.augment(committed);
+  }
+
+  /**
+   * {@code delta}, the buffer as one search merges it, with the nearest rows of the published delta segments appended (issue #13954).
+   * <p>
+   * A segment holds vectors a cut drained from the buffer, so to every search they are still buffer rows: they are appended as
+   * {@link SegmentRow}s and go through the very merge the buffer goes through, so they are deduplicated by RID against the graph rows
+   * with the same {@code seenRIDs} set, interleaved under a group cap, and cut to the same {@code k}. A row carries the exact
+   * similarity the segment walk scored it with (full precision, on the vectors stored inline in the segment graph), which the exact
+   * scorer returns as is; no vector is copied. Each segment is walked for its {@code walkTopK} nearest vectors with a beam of
+   * {@code efSearch}, and the best {@code keep} of all the segments' hits are appended. Only live vectors are offered: a vector
+   * deleted or re-embedded after its segment was cut has lost its location, and one the calling transaction superseded is skipped by
+   * RID. A vector the main graph {@code ordinalMap} holds is skipped too, the graph walk answers for it.
+   * <p>
+   * A plain allow-list small next to the segments (the pre-filter plan's share of them) is read member by member instead
+   * ({@link #withSegmentMembers}): a filtered walk of a segment for a few members is approximate and visits most of it.
+   * <p>
+   * Called under the search's read lock, which a segment is never closed under, so the snapshot taken here stays searchable.
+   *
+   * @param ordinalMap the ordinal map of the main graph the search walks, or {@code null} when it has none
+   *
+   * @return {@code delta} itself when there are no segments, otherwise a read-only view of both
+   */
+  private List<DeltaVectorEntry> withSegmentHits(final List<DeltaVectorEntry> delta, final VectorFloat<?> query, final int walkTopK,
+      final int efSearch, final int keep, final Set<RID> allowedRIDs, final int[] ordinalMap, final TransactionVectorOverlay overlay,
+      final WorkGuard guard) {
+    final LSMVectorIndexSegments.Segment[] published = searchableSegments();
+    if (published.length == 0 || walkTopK <= 0 || keep <= 0)
+      return delta;
+    final VectorLocationIndex locations = vectorIndex();
+    if (locations.size() == 0)
+      return delta;
+    if (isPlainAllowList(allowedRIDs) && allowedRIDs.size() <= segmentPreFilterCap())
+      return withSegmentMembers(delta, query, allowedRIDs, ordinalMap, overlay, guard);
+
+    final SegmentHits hits = new SegmentHits(Math.min(walkTopK, 64) * published.length);
+    segments.search(published, query, metadata.similarityFunction, walkTopK, efSearch, segmentLiveness(locations, overlay),
+        coveredByMainGraph(ordinalMap), allowedRIDs == null || allowedRIDs.isEmpty() ? null : allowedRIDs, locations::getRid, guard, hits);
+    metrics.addSegmentWalks(published.length);
+    return appendSegmentRows(delta, hits.best(keep));
+  }
+
+  /**
+   * A resumable walk of {@code published} for one grouped search (issue #13954), filtered as {@link #withSegmentHits} filters, or
+   * {@code null} when there is nothing to walk.
+   */
+  private LSMVectorIndexSegments.SegmentWalk openSegmentWalk(final LSMVectorIndexSegments.Segment[] published, final VectorFloat<?> query,
+      final Set<RID> allowedRIDs, final int[] ordinalMap, final TransactionVectorOverlay overlay, final CandidateScorer scorer,
+      final WorkGuard guard) {
+    if (published.length == 0)
+      return null;
+    final VectorLocationIndex locations = vectorIndex();
+    if (locations.size() == 0)
+      return null;
+    // A BINARY index walks its graph on its one-bit codes: the segments are walked and scanned on the same codes, by vector id, so
+    // their rows, how deep they are walked and the graph's candidates are compared on one scale
+    final LSMVectorIndexSegments.VectorIdScorer byId = scorer instanceof final BinaryQueryScorer binary ? binary::scoreOfVectorId : null;
+    return segments.openWalk(published, query, metadata.similarityFunction, segmentLiveness(locations, overlay),
+        coveredByMainGraph(ordinalMap), allowedRIDs == null || allowedRIDs.isEmpty() ? null : allowedRIDs, locations::getRid, byId,
+        guard);
+  }
+
+  private void recordSegmentWalk(final LSMVectorIndexSegments.SegmentWalk walk) {
+    metrics.addSegmentSearch(walk.handed());
+    metrics.addSegmentWalks(walk.walks());
+  }
+
+  /** The members of an allow-list the segments can hold that {@link #withSegmentHits} reads one by one rather than walking for. */
+  private long segmentPreFilterCap() {
+    final float maxSelectivity = Math.max(0f,
+        Math.min(1f, getDatabase().getConfiguration().getValueAsFloat(GlobalConfiguration.VECTOR_INDEX_PREFILTER_MAX_SELECTIVITY)));
+    return (long) (segments.vectors() * maxSelectivity);
+  }
+
+  /**
+   * The pre-filter plan's counterpart of {@link #withSegmentHits}: the members of {@code members} the segments hold, read and scored
+   * directly rather than found by a walk. The plan scores its allow-list exhaustively, so the segments have to be exhaustive too, and
+   * a walk of a whole segment for a handful of members would cost what the plan exists to avoid.
+   */
+  private List<DeltaVectorEntry> withSegmentMembers(final List<DeltaVectorEntry> delta, final VectorFloat<?> query, final Set<RID> members,
+      final int[] ordinalMap, final TransactionVectorOverlay overlay, final WorkGuard guard) {
+    final LSMVectorIndexSegments.Segment[] published = searchableSegments();
+    if (published.length == 0 || members == null || members.isEmpty())
+      return delta;
+    final VectorLocationIndex locations = vectorIndex();
+    // A member of another bucket has no vector in this sub-index (issue #11765)
+    final int bucketId = metadata.associatedBucketId;
+    int[] ids = new int[Math.min(members.size(), 256)];
+    int count = 0;
+    int examined = 0;
+    for (final RID rid : members) {
+      if (guard != null)
+        guard.checkPeriodically(++examined);
+      if (bucketId >= 0 && rid.getBucketId() != bucketId)
+        continue;
+      for (final int vectorId : locations.getVectorIdsForRid(rid)) {
+        if (count == ids.length)
+          ids = Arrays.copyOf(ids, count * 2);
+        ids[count++] = vectorId;
+      }
+    }
+    metrics.incrementSegmentMemberReads();
+    final SegmentHits hits = new SegmentHits(Math.min(count, 64));
+    segments.collectMembers(published, query, metadata.similarityFunction, ids, count, segmentLiveness(locations, overlay),
+        coveredByMainGraph(ordinalMap), locations::getRid, guard, hits);
+    return appendSegmentRows(delta, hits.best(Integer.MAX_VALUE));
+  }
+
+  /**
+   * Always a {@link ConcatenatedDelta}, also over an empty buffer, so the merges can tell the buffer's rows from the segments' and
+   * charge only the former to the delta-scan budget ({@link #bufferRowsOf}).
+   */
+  private List<DeltaVectorEntry> appendSegmentRows(final List<DeltaVectorEntry> delta, final List<DeltaVectorEntry> rows) {
+    metrics.addSegmentSearch(rows.size());
+    return new ConcatenatedDelta(delta instanceof RandomAccess ? delta : new ArrayList<>(delta), rows);
+  }
+
+  /**
+   * How many rows at the head of a search's delta view are the buffer's: the rest, if any, are rows of the delta segments, which the
+   * delta-scan budget that triggers a full rebuild must not be charged for (the segments exist so the buffer stays short).
+   */
+  private static int bufferRowsOf(final List<DeltaVectorEntry> view) {
+    return view instanceof final ConcatenatedDelta concatenated ? concatenated.head.size() : view.size();
+  }
+
+  /**
+   * One row of a delta segment in a search's delta view: its vector id, its RID and the exact similarity the segment search scored it
+   * with. It carries no vector: the exact scorer answers with {@link #similarity}, and a scorer on another scale (the PQ re-score of at
+   * most {@code k} rows, the BINARY codes) reads the vector by its id, as for a buffer row whose payload was declined.
+   */
+  private static final class SegmentRow extends DeltaVectorEntry {
+    private final float similarity;
+
+    private SegmentRow(final int vectorId, final RID rid, final float similarity) {
+      super(vectorId, rid, null);
+      this.similarity = similarity;
+    }
+  }
+
+  /** The hits of the segment walks of one search, in primitive arrays, of which only the best become {@link SegmentRow}s. */
+  private static final class SegmentHits implements LSMVectorIndexSegments.SegmentHitConsumer {
+    private int[]   ids;
+    private RID[]   rids;
+    private float[] scores;
+    private int     count;
+
+    private SegmentHits(final int capacity) {
+      final int initial = Math.max(8, capacity);
+      ids = new int[initial];
+      rids = new RID[initial];
+      scores = new float[initial];
+    }
+
+    @Override
+    public void accept(final int vectorId, final RID rid, final float score) {
+      if (rid == null || Float.isNaN(score))
+        return;
+      if (count == ids.length) {
+        ids = Arrays.copyOf(ids, count * 2);
+        rids = Arrays.copyOf(rids, count * 2);
+        scores = Arrays.copyOf(scores, count * 2);
+      }
+      ids[count] = vectorId;
+      rids[count] = rid;
+      scores[count] = score;
+      count++;
+    }
+
+    /**
+     * The {@code keep} highest-scored hits as rows, in no particular order (every merge ranks them itself). A vector id offered by two
+     * segments (an id a rebuild left unreachable and re-queued while its segment stayed, cut again into another) keeps its best hit
+     * only when the hits are more than {@code keep}: two copies of it would take two of the slots, and the merge, which drops the
+     * second by RID, would have lost the row the second slot was owed to. With no more hits than slots every hit is kept and the merge
+     * drops the copy, so nothing is spent on finding it. By vector id: a RID has one live vector id (a re-embedding tombstones the old
+     * one, which the walks skip), so that is one row per RID, found on primitives.
+     */
+    private List<DeltaVectorEntry> best(final int keep) {
+      if (count == 0)
+        return Collections.emptyList();
+      if (keep < count)
+        onePerVectorId();
+      int[] chosen = null;
+      int chosenCount = count;
+      if (keep < count) {
+        // A binary min-heap of positions on score, in a primitive array: its head is the worst kept hit
+        chosen = new int[keep];
+        chosenCount = 0;
+        for (int i = 0; i < count; i++) {
+          if (chosenCount < keep) {
+            chosen[chosenCount] = i;
+            siftUp(chosen, chosenCount++);
+          } else if (scores[i] > scores[chosen[0]]) {
+            chosen[0] = i;
+            siftDown(chosen, chosenCount);
+          }
+        }
+      }
+      final List<DeltaVectorEntry> rows = new ArrayList<>(chosenCount);
+      for (int i = 0; i < chosenCount; i++) {
+        final int position = chosen == null ? i : chosen[i];
+        rows.add(new SegmentRow(ids[position], rids[position], scores[position]));
+      }
+      return rows;
+    }
+
+    /**
+     * Compacts the hits to the best one of each vector id, in place: one primitive array of (id, position) pairs, sorted so the copies of
+     * an id sit side by side.
+     */
+    private void onePerVectorId() {
+      final long[] byId = new long[count];
+      for (int i = 0; i < count; i++)
+        byId[i] = ((long) ids[i] << 32) | (i & 0xFFFFFFFFL);
+      Arrays.sort(byId);
+      boolean duplicated = false;
+      for (int i = 1; i < count && !duplicated; i++)
+        duplicated = (int) (byId[i] >> 32) == (int) (byId[i - 1] >> 32);
+      if (!duplicated)
+        return;
+      // The position of the best hit of each id, first occurrence of each id in the original order
+      final boolean[] dropped = new boolean[count];
+      for (int i = 0; i < count; ) {
+        final int id = (int) (byId[i] >> 32);
+        int best = (int) byId[i];
+        int j = i + 1;
+        for (; j < count && (int) (byId[j] >> 32) == id; j++) {
+          final int other = (int) byId[j];
+          if (scores[other] > scores[best]) {
+            dropped[best] = true;
+            best = other;
+          } else
+            dropped[other] = true;
+        }
+        i = j;
+      }
+      int kept = 0;
+      for (int i = 0; i < count; i++)
+        if (!dropped[i]) {
+          ids[kept] = ids[i];
+          rids[kept] = rids[i];
+          scores[kept] = scores[i];
+          kept++;
+        }
+      for (int i = kept; i < count; i++)
+        rids[i] = null;
+      count = kept;
+    }
+
+    private void siftUp(final int[] heap, int at) {
+      final int position = heap[at];
+      while (at > 0) {
+        final int parent = (at - 1) >>> 1;
+        if (scores[heap[parent]] <= scores[position])
+          break;
+        heap[at] = heap[parent];
+        at = parent;
+      }
+      heap[at] = position;
+    }
+
+    private void siftDown(final int[] heap, final int size) {
+      final int position = heap[0];
+      int at = 0;
+      while (true) {
+        int child = 2 * at + 1;
+        if (child >= size)
+          break;
+        if (child + 1 < size && scores[heap[child + 1]] < scores[heap[child]])
+          child++;
+        if (scores[heap[child]] >= scores[position])
+          break;
+        heap[at] = heap[child];
+        at = child;
+      }
+      heap[at] = position;
+    }
+  }
+
+  /**
+   * Which segment vector ids a search can return: the live ones, without the ones whose record the calling transaction superseded
+   * (issue #7378), exactly what the graph walk's {@link LiveVectorBitsFilter} accepts.
+   */
+  private static IntPredicate segmentLiveness(final VectorLocationIndex locations, final TransactionVectorOverlay overlay) {
+    final Set<RID> superseded = supersededRIDs(overlay);
+    if (superseded == null || superseded.isEmpty())
+      return locations::isLive;
+    return vectorId -> {
+      if (!locations.isLive(vectorId))
+        return false;
+      final RID rid = locations.getRid(vectorId);
+      return rid != null && !superseded.contains(rid);
+    };
+  }
+
+  /**
+   * Whether the main graph of {@code ordinalMap} covers a vector id, for the delta segments (issue #13954): the map holds it (through
+   * its lookup when a compaction renumbered it, issue #9241) and its ordinal is reachable. An unreachable ordinal is not covered:
+   * the segment holding the vector keeps serving it (one below the rebuild's snapshot is also re-queued into the buffer, and the
+   * duplicate row is removed by RID). The unreachable set is the one published with {@code ordinalMap}; the caller holds the read
+   * lock, or the write lock, so the two are of one generation.
+   */
+  private IntPredicate coveredByMainGraph(final int[] ordinalMap) {
+    if (ordinalMap == null || ordinalMap.length == 0)
+      return vectorId -> false;
+    final OrdinalLookup lookup = renumberedLookups.get(ordinalMap);
+    final MainCoverage coverage = mainCoverage;
+    final int[] unreachable = coverage != null && coverage.ordinalMap() == ordinalMap ? coverage.unreachableOrdinals() : EMPTY_ORDINALS;
+    if (unreachable.length == 0)
+      return vectorId -> ordinalMapHolds(ordinalMap, lookup, vectorId);
+    return vectorId -> {
+      final int ordinal = lookup != null ? lookup.ordinalOf(vectorId) : Arrays.binarySearch(ordinalMap, vectorId);
+      return ordinal >= 0 && Arrays.binarySearch(unreachable, ordinal) < 0;
+    };
+  }
+
+  /** Publishes the coverage of a main graph map. <b>The caller must hold {@link #lock}'s write lock.</b> */
+  private void publishMainCoverage(final int[] ordinalMap, final int[] unreachableOrdinals) {
+    int[] sorted = unreachableOrdinals == null ? EMPTY_ORDINALS : unreachableOrdinals;
+    for (int i = 1; i < sorted.length; i++)
+      if (sorted[i - 1] > sorted[i]) {
+        sorted = sorted.clone();
+        Arrays.sort(sorted);
+        break;
+      }
+    mainCoverage = new MainCoverage(ordinalMap, sorted);
+  }
+
+  void setForcedUnbuildableVectorIdsForTest(final int[] vectorIds) {
+    forcedUnbuildableVectorIdsForTest = vectorIds;
+  }
+
+  void setForcedUnreadableVectorIdsForTest(final int[] vectorIds) {
+    forcedUnreadableVectorIdsForTest = vectorIds;
+  }
+
+  /** How many walk candidates {@link #setForcedUnreadableVectorIdsForTest} turned into unreadable nodes so far. */
+  int forcedUnreadableHitsForTest() {
+    return forcedUnreadableHitsForTest.get();
+  }
+
+  private static boolean holdsId(final int[] ids, final int id) {
+    for (final int each : ids)
+      if (each == id)
+        return true;
+    return false;
+  }
+
+  void setForcedUnreachableVectorIdsForTest(final int[] vectorIds) {
+    forcedUnreachableVectorIdsForTest = vectorIds;
+  }
+
+  private int[] withForcedUnreachableForTest(final int[] found, final int[] ordinalMap) {
+    final int[] forced = forcedUnreachableVectorIdsForTest;
+    if (forced == null || forced.length == 0)
+      return found;
+    final IntHashSet ordinals = new IntHashSet();
+    for (final int ordinal : found)
+      ordinals.add(ordinal);
+    for (final int vectorId : forced) {
+      final int ordinal = Arrays.binarySearch(ordinalMap, vectorId);
+      if (ordinal >= 0)
+        ordinals.add(ordinal);
+    }
+    final int[] all = new int[ordinals.size()];
+    int i = 0;
+    for (int ordinal = 0; ordinal < ordinalMap.length && i < all.length; ordinal++)
+      if (ordinals.contains(ordinal))
+        all[i++] = ordinal;
+    return all;
+  }
+
+  /**
+   * Two lists read as one, for the delta view of a search that segments added rows to: the merges only read it, by iteration or by
+   * position, so a copy of the whole buffer per query would be paid for nothing.
+   */
+  private static final class ConcatenatedDelta extends AbstractList<DeltaVectorEntry> implements RandomAccess {
+    private final List<DeltaVectorEntry> head;
+    private final List<DeltaVectorEntry> tail;
+
+    private ConcatenatedDelta(final List<DeltaVectorEntry> head, final List<DeltaVectorEntry> tail) {
+      this.head = head;
+      this.tail = tail;
+    }
+
+    @Override
+    public DeltaVectorEntry get(final int index) {
+      final int headSize = head.size();
+      return index < headSize ? head.get(index) : tail.get(index - headSize);
+    }
+
+    @Override
+    public int size() {
+      return head.size() + tail.size();
+    }
   }
 
   /** {@code overlay.pendingCount()}, or 0 when there is no overlay. */
@@ -12479,6 +13643,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
 
     scheduleInactivityRebuild();
+    maybeCutSegment();
     metrics.addInsertLatency(System.currentTimeMillis() - startTime);
   }
 
@@ -12617,6 +13782,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
         // Schedule inactivity rebuild timer outside the lock (issue #3737)
         scheduleInactivityRebuild();
+        maybeCutSegment();
       }
     } finally {
       // Track insert latency (only for actual writes, not transaction registration)
@@ -12869,6 +14035,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
     if (undo == null) {
       undo = new VectorIndexReplayUndo(this, locations);
       tx.addIndexReplayConclusion(this, undo);
+      replaysInFlight.add(undo);
     } else if (undo.locationsAtReplay != locations)
       // A rebuild or a compaction republished the locations since an EARLIER operation of this same replay: put
       // and remove hold the write lock per call, not for the whole replay, so the window is between two of this
@@ -13038,14 +14205,19 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // A full rebuild that published since the replay built its graph without the ids it read as deleted, so a lifted id
       // that neither the graph nor a restored entry holds is queued again, the way a restart re-queues the vectors its
       // graph lacks. Without a payload: the delta scan reads it from the pages, and nothing is read under this lock.
-      if (lifted != null)
+      // "Lacks" is coverage, not map membership: an id at an unreachable ordinal is served by a segment, and a merge that read that
+      // segment while the replay had the id tombstoned published it without the id (issue #13954). A buffer row of an id a segment
+      // still holds is a duplicate the searches remove by RID
+      if (lifted != null) {
+        final IntPredicate covered = coveredByMainGraph(ordinalToVectorId);
         for (int i = 0; i < undo.tombstonedCount; i++) {
           final int id = undo.tombstonedIds[i];
-          if (lifted.contains(id) && !buffered.contains(id) && !graphHolds(id)) {
+          if (lifted.contains(id) && !buffered.contains(id) && !covered.test(id)) {
             deltaVectors.add(new DeltaVectorEntry(id, undo.tombstonedRids[i], null));
             buffered.add(id);
           }
         }
+      }
 
       // Floored at zero on both counters: a rebuild that ran in the window already subtracted the mutations this
       // replay charged, and a compaction resets the page gauge outright, so an unclamped refund could drive either
@@ -13135,6 +14307,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
     // Schedule ONE inactivity rebuild for the entire batch (outside the lock)
     scheduleInactivityRebuild();
+    maybeCutSegment();
 
     final long elapsed = System.currentTimeMillis() - startTime;
     metrics.addInsertLatency(elapsed);
@@ -14109,6 +15282,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // The buffer goes with this instance once the queries still holding it are done, and its successor charges its
     // own: left open, the payloads of every retired instance would be counted against the database for good (#12379)
     deltaPayloadAccount.close();
+    // Its segments are its successor's now, which loaded them for itself: closed here, their files left alone (issue #13954). A
+    // search that resolved this instance before the swap is then refused as retriable (searchableSegments), not answered short
+    closePublishedSegments(true);
+    // A cut the JVM-wide build pool refused and remembered would keep this retired instance reachable from it
+    segmentBuildPool.forget(this);
   }
 
   /**
@@ -14217,6 +15395,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
     final GraphSearcherPool searchers = searcherPool;
     if (searchers != null)
       searchers.clear();
+
+    // A cut in flight finds the index invalid at its publish and deletes what it wrote (issue #13954); the segments published so
+    // far are closed, their files stay for the next open
+    awaitSegmentCut();
+    closePublishedSegments(false);
+    // Nor may the JVM-wide build pool keep a closed (or dropped, which closes) index reachable through a refusal it remembered
+    segmentBuildPool.forget(this);
 
     // Issue #6657, closing a false-negative gap in the deferral flag above: flush() runs BEFORE this method, so
     // an async rebuild that flush() found already holding graphBuildLock - and therefore skipped marking, trusting
@@ -14346,11 +15531,22 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // index, and by the load sweep of a replaced one (issue #11568 review)
       discardProductQuantization();
 
+      // And the delta segments with their list (issue #13954): closed by the close() below, which holds this same write lock
+      final String segmentBase = segmentBasePath();
+      final LSMVectorIndexSegments.Segment[] droppedSegments = segments.snapshot();
+
       // NOTE: Metadata is now embedded in the schema JSON via toJSON() and is automatically
       // deleted when the schema is updated. We no longer need to delete separate .metadata.json files.
 
       // Close the component
       close();
+
+      if (segmentBase != null) {
+        for (final LSMVectorIndexSegments.Segment segment : droppedSegments)
+          new LSMVectorIndexSegmentFile(segmentBase, segment.entry.number()).delete();
+        new LSMVectorIndexSegmentList(segmentBase).delete();
+        LSMVectorIndexSegments.forgetNumbers(segmentBase);
+      }
     } finally {
       lock.writeLock().unlock();
       valid = false;
@@ -14413,6 +15609,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
     // Delta vectors cached in RAM for brute-force scan between rebuilds
     stats.put("deltaVectorsCount", (long) deltaVectors.size());
+    // Delta segments the buffer was drained into, and the vectors they hold (issue #13954)
+    stats.put("segmentCount", (long) segments.count());
+    stats.put("segmentVectors", segments.vectors());
     // What the buffer costs the heap, as opposed to how many entries it holds: the two diverge once ingest
     // outruns the rebuilds and the payload budget starts declining vectors (issue #7357).
     stats.put("deltaResidentVectors", (long) deltaResidentPayloads.get());
@@ -15242,6 +16441,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
     afterLiveSetReadForTest = hook;
   }
 
+  void setBeforeGraphPublishForTest(final Runnable hook) {
+    beforeGraphPublishForTest = hook;
+  }
+
   void setBeforeOrdinalWalkForTest(final Runnable hook) {
     beforeOrdinalWalkForTest = hook;
   }
@@ -15259,18 +16462,1256 @@ public class LSMVectorIndex implements Index, IndexInternal {
     maxTrackedRemovals = max;
   }
 
+  void setAfterSegmentCutTurnForTest(final Runnable hook) {
+    afterSegmentCutTurnForTest = hook;
+  }
+
+  void setBeforeSegmentCutReadForTest(final Runnable hook) {
+    beforeSegmentCutReadForTest = hook;
+  }
+
+  /** Whether the calling thread holds this index's lock, read or write. For tests. */
+  boolean holdsIndexLockForTest() {
+    return lock.isWriteLockedByCurrentThread() || lock.getReadHoldCount() > 0;
+  }
+
   void setBeforeOnDiskGraphSwapForTest(final Runnable hook) {
     beforeOnDiskGraphSwapForTest = hook;
   }
 
-  void setBeforeSearchLocksForTest(final Runnable hook) {
-    beforeSearchLocksForTest = hook;
+  /**
+   * Starts a cut of the delta buffer into a delta segment (issue #13954) when the buffer holds at least
+   * {@code arcadedb.vectorIndex.segmentSize} entries. Called after a write that grew the buffer, outside {@link #lock}: it only
+   * reads a size and submits, and at most one cut per index is ever in flight. A cut the build pool refuses (every thread busy)
+   * is counted as skipped; the pool asks this index again once a thread frees, and so does the next write.
+   */
+  void maybeCutSegment() {
+    maybeCutSegment(segmentBuildPool);
   }
 
-  /** Whether the resident graph has a node for {@code vectorId}. */
-  private boolean graphHolds(final int vectorId) {
-    final int[] ordinalMap = ordinalToVectorId;
-    return ordinalMap != null && ordinalMapHolds(ordinalMap, renumberedLookups.get(ordinalMap), vectorId);
+  /** Cuts on {@code pool} from now on, a test's own one-thread pool, and forgets refusals there on a close or a retirement. */
+  void setBuildPoolForTest(final LSMVectorIndexSegments.BuildPool pool) {
+    segmentBuildPool = pool;
+  }
+
+  /** {@link #maybeCutSegment()} on {@code pool}, a test's own to make a submission fail. */
+  void maybeCutSegment(final LSMVectorIndexSegments.BuildPool pool) {
+    if (!valid || superseded || segmentCutInFlight.get() || metadata.dimensions < 1)
+      return;
+    final int segmentSize = segmentSize();
+    final int buffered = deltaVectors.size();
+    if (segmentSize <= 0 || buffered < segmentSize || buffered < segmentCutRetryAtSize)
+      return;
+    if (!segmentCutInFlight.compareAndSet(false, true))
+      return;
+
+    final String base = segmentBasePath();
+    if (base == null) {
+      segmentCutInFlight.set(false);
+      LogManager.instance().log(this, Level.FINE, "Index %s has no persisted file base yet: delta segment cut skipped", indexName);
+      return;
+    }
+
+    final CountDownLatch done = new CountDownLatch(1);
+    segmentCutDone = done;
+    // The flag is cleared only once the pool gave the cut's admission back, so the next cut of this index is never refused by it
+    final Runnable ended = () -> {
+      segmentCutInFlight.set(false);
+      done.countDown();
+    };
+    // Set by the task when it stopped because the buffer was below the segment size (a write that landed between that look and the
+    // flag clear found the flag set and submitted nothing, so the buffer is looked at once more after the clear), or when it published
+    // its one cut (the next turn of a backlog). Only then: a task that stopped for any other reason (a failure and its back-off, a
+    // closing index) is not resubmitted from here
+    final AtomicBoolean drained = new AtomicBoolean();
+    final boolean taken;
+    try {
+      taken = pool.trySubmit(() -> runSegmentCuts(base, drained), () -> {
+        ended.run();
+        // Also when a commit whose entries the task left in the buffer concluded while it ran: that conclusion found the cut in flight
+        // and could not submit one itself
+        if (drained.get() || aReplayHoldingBackTheCutConcluded())
+          maybeCutSegment(pool);
+      });
+    } catch (final Throwable e) {
+      // The submission itself failed (no thread for a worker): the pool gave the admission back, the flag is cleared here. Then the
+      // index is remembered for the next task to end on this pool, as a refusal is: a retry the pool ran while the flag was still set
+      // was spent on nothing.
+      // Not rethrown: what failed is the start of an optional background task, and the caller is a writer finishing its commit (or a
+      // retry on a pool thread). Failing that commit for it would roll back a write that is complete. trySubmit throws only what the
+      // executor's submission threw; the cut itself runs on the worker, so no failure of it is swallowed here
+      ended.run();
+      pool.rememberFailedSubmission(this, () -> maybeCutSegment(pool));
+      if (!valid || superseded)
+        pool.forget(this);
+      metrics.incrementSegmentCutsSkipped();
+      // Once per index until a cut of it starts again: while no thread can be created every write past the segment size lands here,
+      // and the incident floods the log already
+      final boolean first = !segmentCutStartFailureLogged;
+      segmentCutStartFailureLogged = true;
+      LogManager.instance().log(this, first ? Level.WARNING : Level.FINE,
+          "Delta segment cut of index %s not started (no worker thread): %s. It is asked again later", indexName, e.toString());
+      return;
+    }
+    if (taken)
+      segmentCutStartFailureLogged = false;
+    if (!taken) {
+      metrics.incrementSegmentCutsSkipped();
+      ended.run();
+      // Refused for want of a thread, this index is remembered by the pool, which asks it again once a thread frees: an index that
+      // stops writing is not left with its buffer past the segment size. Only now that the flag is clear: a thread freed in the
+      // meantime runs the retry at once, which would otherwise find the cut still in flight and be spent on nothing
+      pool.rememberRefusal(this, () -> maybeCutSegment(pool));
+      // A close or a supersede that ran its forget() before the refusal was remembered would leave the retired instance reachable from
+      // the pool: both flags are written before that forget(), and the refusal is fully remembered by now
+      if (!valid || superseded)
+        pool.forget(this);
+    }
+  }
+
+  /**
+   * The cut task: one cut, then the merges it calls for. A backlog (a segment size lowered at runtime, writes that arrived during a
+   * cut) still drains without depending on further writes, a cut per turn: the task asks for the next turn as it ends (through
+   * {@code drained}), and the pool serves an index it refused meanwhile first.
+   */
+  private void runSegmentCuts(final String base, final AtomicBoolean drained) {
+    segmentCutThread = Thread.currentThread();
+    maxConcurrentSegmentCuts.accumulateAndGet(segmentCutsRunning.incrementAndGet(), Math::max);
+    // What this task's cuts leave in the buffer for commits in flight, so its end can ask again once one of them concluded
+    replaysHoldingBackCut = null;
+    try {
+      // A cut rewrites the list from the published segments: the ones the last session left must be among them
+      ensureSegmentsLoaded();
+      if (valid && !superseded) {
+        final int segmentSize = segmentSize();
+        if (segmentSize <= 0 || deltaVectors.size() < segmentSize)
+          drained.set(segmentSize > 0);
+        else {
+          final int outcome = cutSegment(base, segmentSize);
+          if (outcome == CUT_STOPPED)
+            // The buffer the cut read was below the segment size (a delete's replay or a rebuild's trim took rows out after the look
+            // above), or the cut's snapshot went stale: a write that refilled it meanwhile found the cut in flight and submitted
+            // nothing, so the end of the task looks once more, as below. A closing or retired index is not asked again
+            drained.set(valid && !superseded);
+          else if (outcome == CUT_FAILED)
+            backOffSegmentCuts(segmentSize, null);
+          else if (outcome == CUT_SHORT)
+            // Not a failure: the buffer holds entries that cannot be read, which stay in it. Asked again once more were written
+            segmentCutRetryAtSize = deltaVectors.size() + Math.max(1, segmentSize / 10);
+          else if (outcome == CUT_PUBLISHED) {
+            segmentCutRetryAtSize = 0;
+            // One cut per turn (issue #13954): a backlog is drained by the turns that follow, each asked for at the end of this one,
+            // so the pool's thread goes to an index it refused meanwhile before this one cuts again
+            drained.set(true);
+          }
+        }
+        // The task's last look at the buffer is behind it: a write from here on finds the cut in flight and submits nothing
+        final Runnable hook = afterSegmentCutTurnForTest;
+        if (hook != null)
+          hook.run();
+      }
+      // Merged as soon as a cut takes the count past the bound, so a backlog of cuts never leaves many more segments than that
+      mergeSegmentsPastTheBound(base);
+    } catch (final Throwable e) {
+      // A cut of an index that is closing fails on what the close took away: nothing is lost, the buffer keeps its entries
+      if (valid && !superseded)
+        backOffSegmentCuts(Math.max(1, segmentSize()), e);
+      else
+        LogManager.instance().log(this, Level.FINE, "Delta segment cut of closed index %s ended: %s", indexName, e.getMessage());
+    } finally {
+      segmentCutsRunning.decrementAndGet();
+      segmentCutThread = null;
+    }
+  }
+
+  /**
+   * No cut is submitted again until the buffer grew by a tenth of a segment, and the failure is logged once for that window: each
+   * window holds at most one failed cut.
+   */
+  private void backOffSegmentCuts(final int segmentSize, final Throwable cause) {
+    segmentCutRetryAtSize = deltaVectors.size() + Math.max(1, segmentSize / 10);
+    LogManager.instance().log(this, Level.WARNING,
+        "Could not cut a delta segment of index %s (%s); the next attempt waits for %d buffered entries", cause, indexName,
+        cause != null ? cause.getMessage() : "no entry of the buffer could be read", segmentCutRetryAtSize);
+  }
+
+  /**
+   * One cut: take the first {@code segmentSize} readable buffer entries in buffer order, build and write the segment off-lock, then
+   * under the write lock persist {@code .vecsegs}, publish the segment and drain exactly the cut ids from the buffer (by vector id:
+   * entries appended meanwhile stay). A segment that is not published has its files deleted by the cut that wrote them; a cut whose
+   * every id the main graph covers deletes them too (see below).
+   * <p>
+   * An entry whose vector cannot be read is skipped, not cut, and stays in the buffer, which keeps serving it as it does today; the
+   * segment is filled from the entries behind it. Taking the first {@code segmentSize} entries whatever they were would cut nothing
+   * for good once that many unreadable ones sat at the head. With fewer readable entries than a segment holds, nothing is cut. The
+   * entries are copied under the read lock only as many at a time as are still missing, so a large buffer is not copied whole.
+   * <p>
+   * A cut whose every id the main graph covers by the time it publishes (a full rebuild published in between) publishes no segment:
+   * its ids are only drained from the buffer.
+   *
+   * @return {@link #CUT_PUBLISHED}, {@link #CUT_STOPPED}, {@link #CUT_FAILED} or {@link #CUT_SHORT}
+   */
+  private int cutSegment(final String base, final int segmentSize) throws IOException {
+    final long start = System.nanoTime();
+    final Runnable readHook = beforeSegmentCutReadForTest;
+    if (readHook != null)
+      readHook.run();
+    final List<DeltaVectorEntry> pinned;
+    final int epoch;
+    lock.readLock().lock();
+    try {
+      if (!valid)
+        return CUT_STOPPED;
+      pinned = deltaVectors;
+      if (pinned.size() < segmentSize)
+        return CUT_STOPPED;
+      epoch = vectorIdEpoch;
+      // Past the segment size only thanks to the rows of commits in flight: nothing to cut until one concludes, and their conclusion
+      // asks again. Decided without copying the buffer, so a writer's every commit meanwhile does not pay a scan of it
+      final List<VectorIndexReplayUndo> holding = replaysWithIdsInFlight();
+      if (!holding.isEmpty() && pinned.size() - idsAllocatedBy(holding) < segmentSize) {
+        markReplaysHoldingBackTheCut(holding, null, 0);
+        return CUT_AWAITS_REPLAYS;
+      }
+    } finally {
+      lock.readLock().unlock();
+    }
+
+    final int[] takenIds = new int[segmentSize];
+    final VectorFloat<?>[] takenVectors = new VectorFloat<?>[segmentSize];
+    int readable = 0;
+    int position = 0;
+    // The ids of the commits whose replay has not concluded: left in the buffer, which an abort takes them back from (a segment could
+    // not give them back). Built once and extended with each chunk, under the same lock as the chunk, since a replay allocates its ids
+    // and queues its rows under the write lock
+    IntHashSet inFlight = null;
+    final IdentityHashMap<VectorIndexReplayUndo, Integer> consumed = new IdentityHashMap<>();
+    int[] skipped = null;
+    int skippedCount = 0;
+    while (readable < segmentSize) {
+      final DeltaVectorEntry[] chunk;
+      lock.readLock().lock();
+      try {
+        // A drain replaced the buffer (a full rebuild's trim): positions in the old one mean nothing now
+        if (!valid || deltaVectors != pinned)
+          return CUT_STOPPED;
+        // What is left cannot fill the segment: stop copying. Rows of commits in flight may be among what is left, unread: then
+        // those commits are what the cut waits for, as at its start
+        if (readable + pinned.size() - position < segmentSize) {
+          final List<VectorIndexReplayUndo> holding = replaysWithIdsInFlight();
+          if (!holding.isEmpty()) {
+            markReplaysHoldingBackTheCut(holding, null, 0);
+            return CUT_AWAITS_REPLAYS;
+          }
+          break;
+        }
+        final int end = Math.min(pinned.size(), position + (segmentSize - readable));
+        if (position >= end)
+          break;
+        chunk = pinned.subList(position, end).toArray(new DeltaVectorEntry[0]);
+        segmentCutRowsCopied += chunk.length;
+        position = end;
+        inFlight = addReplayIdsInFlight(inFlight, consumed);
+      } finally {
+        lock.readLock().unlock();
+      }
+      for (final DeltaVectorEntry entry : chunk) {
+        if (entry.vectorId < 0)
+          continue;
+        if (inFlight != null && inFlight.contains(entry.vectorId)) {
+          if (skipped == null)
+            skipped = new int[16];
+          else if (skippedCount == skipped.length)
+            skipped = Arrays.copyOf(skipped, skippedCount * 2);
+          skipped[skippedCount++] = entry.vectorId;
+          continue;
+        }
+        if (!valid)
+          return CUT_STOPPED;
+        final VectorFloat<?> vector = deltaVectorOf(entry);
+        if (vector == null || vector.length() != metadata.dimensions || isUnscorable(vector))
+          continue;
+        takenIds[readable] = entry.vectorId;
+        takenVectors[readable++] = vector;
+      }
+    }
+    if (skippedCount > 0) {
+      // Only the replays whose rows this cut actually left behind ask for the cut again when they conclude
+      lock.readLock().lock();
+      try {
+        markReplaysHoldingBackTheCut(consumed.keySet(), skipped, skippedCount);
+      } finally {
+        lock.readLock().unlock();
+      }
+    }
+    if (readable < segmentSize)
+      return skippedCount > 0 ? CUT_AWAITS_REPLAYS : CUT_SHORT;
+
+    // Ordinals in ascending vector id order, so the segment's id array is sorted and its reverse lookup a binary search
+    final int[] order = ascendingByIdDistinct(takenIds, readable);
+    final int count = order.length;
+    final int[] segmentIds = new int[count];
+    final List<VectorFloat<?>> vectors = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      segmentIds[i] = takenIds[order[i]];
+      vectors.add(takenVectors[order[i]]);
+    }
+
+    // Reserved for the whole JVM: no other instance on this base (a schema-reload successor, a reopened database) gets this number
+    final LSMVectorIndexSegmentList.Content listed = new LSMVectorIndexSegmentList(base).read();
+    final int listedNext = listed != null ? listed.nextNumber() : 0;
+    final int number = LSMVectorIndexSegments.reserveNumber(base, listedNext);
+    final LSMVectorIndexSegmentFile file = new LSMVectorIndexSegmentFile(base, number);
+    LSMVectorIndexSegmentFile.Loaded loaded = null;
+    boolean renamed = false;
+    boolean published = false;
+    try {
+      // The list exists before the first segment file does: an open finding no list knows no segment file can exist and skips its
+      // orphan sweep, and one finding a list sweeps what a crash of this very cut left
+      if (listed == null) {
+        lock.writeLock().lock();
+        try {
+          if (!valid || superseded || !base.equals(segmentBasePath()))
+            return CUT_STOPPED;
+          if (!Files.exists(new LSMVectorIndexSegmentList(base).getFilePath()))
+            publishSegments(base, segments.snapshot(), listedNext);
+        } finally {
+          lock.writeLock().unlock();
+        }
+      }
+
+      // The graph parameters of the main graph build, so a segment walks like the main graph does. Written under staging names of
+      // this cut only, renamed to the final ones at the publish
+      final LSMVectorIndexSegmentFile.Written written;
+      segmentBuildOffIndex = true;
+      try {
+        final Runnable buildHook = duringSegmentBuildForTest;
+        if (buildHook != null)
+          buildHook.run();
+        written = LSMVectorIndexSegments.buildAndWrite(file, vectors, segmentIds, metadata.dimensions, metadata.similarityFunction,
+            metadata.maxConnections, metadata.beamWidth, metadata.neighborOverflowFactor, metadata.alphaDiversityRelaxation,
+            metadata.addHierarchy, () -> !valid || superseded, () -> segmentBuildOffIndex = false);
+      } finally {
+        segmentBuildOffIndex = false;
+      }
+      if (written == null)
+        return CUT_STOPPED;
+
+      final Runnable hook = beforeSegmentPublishForTest;
+      if (hook != null)
+        hook.run();
+
+      final LSMVectorIndexSegmentList.Entry entry = new LSMVectorIndexSegmentList.Entry(number, count, segmentIds[0],
+          segmentIds[count - 1], written.ids(), written.graph());
+
+      lock.writeLock().lock();
+      try {
+        if (!valid || superseded || epoch != vectorIdEpoch || !base.equals(segmentBasePath()))
+          return CUT_STOPPED;
+
+        // A full rebuild published since the snapshot and its graph covers the whole cut: nothing for a segment to serve
+        final VectorLocationIndex locations = vectorIndex();
+        final IntPredicate covered = coveredByMainGraph(ordinalToVectorId);
+        boolean anyUncovered = false;
+        for (final int id : segmentIds)
+          if (!covered.test(id) && locations.isLive(id)) {
+            anyUncovered = true;
+            break;
+          }
+        if (!anyUncovered) {
+          drainCutEntries(segmentIds);
+          return CUT_PUBLISHED;
+        }
+
+        // Only now, validated under the write lock, do the files take their final names
+        // Flagged before the rename, so a rename that fails halfway still removes the final name it did write
+        renamed = true;
+        file.publishStaged();
+        loaded = file.loadWritten(metadata.dimensions, metadata.similarityFunction, written.ids());
+        if (loaded == null)
+          return CUT_FAILED;
+
+        final LSMVectorIndexSegments.Segment[] current = segments.snapshot();
+        final LSMVectorIndexSegments.Segment[] next = Arrays.copyOf(current, current.length + 1);
+        next[current.length] = new LSMVectorIndexSegments.Segment(entry, loaded);
+        publishSegments(base, next, listedNext);
+        published = true;
+        drainCutEntries(segmentIds);
+      } finally {
+        if (!published) {
+          if (loaded != null)
+            try {
+              loaded.close();
+            } catch (final IOException e) {
+              // NOTHING ELSE TO DO
+            }
+          // The number is this cut's alone (reserved for the JVM), so its final names are too: removed like the staged ones
+          if (renamed) {
+            file.delete();
+            LogManager.instance().log(this, Level.WARNING, "Delta segment %d of index %s was written but could not be published",
+                number, indexName);
+          }
+        }
+        lock.writeLock().unlock();
+      }
+      if (published)
+        metrics.addSegmentCut((System.nanoTime() - start) / 1_000_000L);
+      return CUT_PUBLISHED;
+    } finally {
+      if (!published)
+        file.discardStaged();
+      LSMVectorIndexSegments.releaseNumber(base, number);
+    }
+  }
+
+  /**
+   * The positions of the first {@code n} entries of {@code ids} (none negative) in ascending id order, one position per distinct id,
+   * sorted as {@code (id << 32) | position} longs rather than boxed positions.
+   */
+  private static int[] ascendingByIdDistinct(final int[] ids, final int n) {
+    final long[] keys = new long[n];
+    for (int i = 0; i < n; i++)
+      keys[i] = ((long) ids[i] << 32) | i;
+    Arrays.sort(keys);
+    final int[] order = new int[n];
+    int count = 0;
+    int previous = -1;
+    for (final long key : keys) {
+      final int id = (int) (key >>> 32);
+      if (id == previous)
+        continue;
+      previous = id;
+      order[count++] = (int) key;
+    }
+    return count == n ? order : Arrays.copyOf(order, count);
+  }
+
+  /**
+   * Merges while there are more segments than {@code arcadedb.vectorIndex.maxSegments}, one merge at a time. A merge that fails
+   * is logged and not tried again until one more segment is cut; one that the index's state stopped (a rebuild, a close) is not a
+   * failure.
+   */
+  private void mergeSegmentsPastTheBound(final String base) {
+    while (valid && !superseded && segments.count() > maxSegments() && segments.count() >= segmentMergeRetryAtCount) {
+      int outcome;
+      Throwable cause = null;
+      try {
+        outcome = mergeSegments(base, maxSegments(), Math.max(1, segmentSize()));
+      } catch (final Throwable e) {
+        outcome = CUT_FAILED;
+        cause = e;
+      }
+      if (outcome == CUT_PUBLISHED) {
+        segmentMergeRetryAtCount = 0;
+        continue;
+      }
+      if (outcome == CUT_FAILED && valid && !superseded) {
+        segmentMergeRetryAtCount = segments.count() + 1;
+        LogManager.instance().log(this, Level.WARNING,
+            "Could not merge the delta segments of index %s (%s); the next attempt waits for one more segment", cause, indexName,
+            cause != null ? cause.getMessage() : "the merged segment could not be read back");
+      }
+      break;
+    }
+  }
+
+  private int maxSegments() {
+    return Math.max(1, mutable.getDatabase().getConfiguration().getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_MAX_SEGMENTS));
+  }
+
+  /**
+   * One merge (issue #13954), run by the cut task, so on the same pool and under the same in-flight flag as a cut: a cut and a merge
+   * of one index never run at once. The smallest segments, as many as it takes to leave {@code maxSegments / 2} but no more than
+   * {@code 4 x segmentSize} vectors (and at least two), are replaced by one segment built from their live vectors the main graph
+   * does not cover; the cost is that of the merged segments, never the corpus. Their vectors are copied {@value #MERGE_READ_CHUNK}
+   * ordinals per hold of the read lock. The new segment is written under staging names, renamed and published in one write-locked
+   * step that also rewrites {@code .vecsegs} and closes and deletes the merged ones (no search holds a segment then). Abandoned when
+   * a merged segment is no longer published (a full rebuild dropped it), the main graph's map changed, or a compaction renumbered
+   * the ids, at any point up to the publish.
+   *
+   * @return {@link #CUT_PUBLISHED}, {@link #CUT_STOPPED} or {@link #CUT_FAILED}
+   */
+  private int mergeSegments(final String base, final int maxSegments, final int segmentSize) throws IOException {
+    final LSMVectorIndexSegments.Segment[] victims;
+    final int epoch;
+    final int[] mainMap;
+    lock.readLock().lock();
+    try {
+      if (!valid)
+        return CUT_STOPPED;
+      victims = LSMVectorIndexSegments.mergeVictims(segments.snapshot(), Math.max(1, maxSegments / 2), 4L * segmentSize);
+      epoch = vectorIdEpoch;
+      mainMap = ordinalToVectorId;
+    } finally {
+      lock.readLock().unlock();
+    }
+    if (victims.length < 2)
+      return CUT_STOPPED;
+
+    int total = 0;
+    for (final LSMVectorIndexSegments.Segment victim : victims)
+      total += victim.loaded.ordinalToVectorId().length;
+    final int[] readIds = new int[total];
+    final List<VectorFloat<?>> readVectors = new ArrayList<>(total);
+    int read = 0;
+    for (final LSMVectorIndexSegments.Segment victim : victims) {
+      final int ordinals = victim.loaded.ordinalToVectorId().length;
+      for (int from = 0; from < ordinals; from += MERGE_READ_CHUNK) {
+        lock.readLock().lock();
+        try {
+          // The read lock keeps the segment open while it is read: a segment no longer published may be closed already
+          if (!valid || superseded || epoch != vectorIdEpoch || ordinalToVectorId != mainMap || !isPublished(victim))
+            return CUT_STOPPED;
+          final VectorLocationIndex locations = vectorIndex();
+          final IntPredicate covered = coveredByMainGraph(mainMap);
+          read = LSMVectorIndexSegments.readVectors(victim, from, Math.min(ordinals, from + MERGE_READ_CHUNK),
+              id -> locations.isLive(id) && !covered.test(id), readIds, read, readVectors);
+        } finally {
+          lock.readLock().unlock();
+        }
+      }
+    }
+
+    final int[] order = ascendingByIdDistinct(readIds, read);
+    final int count = order.length;
+    final int[] segmentIds = new int[count];
+    final List<VectorFloat<?>> mergedVectors = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      segmentIds[i] = readIds[order[i]];
+      mergedVectors.add(readVectors.get(order[i]));
+    }
+
+    final LSMVectorIndexSegmentList.Content listed = new LSMVectorIndexSegmentList(base).read();
+    final int listedNext = listed != null ? listed.nextNumber() : 0;
+    final int number = count > 0 ? LSMVectorIndexSegments.reserveNumber(base, listedNext) : -1;
+    final LSMVectorIndexSegmentFile file = count > 0 ? new LSMVectorIndexSegmentFile(base, number) : null;
+    LSMVectorIndexSegmentFile.Loaded loaded = null;
+    boolean renamed = false;
+    boolean published = false;
+    try {
+      LSMVectorIndexSegmentFile.Written written = null;
+      if (file != null) {
+        segmentBuildOffIndex = true;
+        try {
+          written = LSMVectorIndexSegments.buildAndWrite(file, mergedVectors, segmentIds, metadata.dimensions,
+              metadata.similarityFunction, metadata.maxConnections, metadata.beamWidth, metadata.neighborOverflowFactor,
+              metadata.alphaDiversityRelaxation, metadata.addHierarchy, () -> !valid || superseded, () -> segmentBuildOffIndex = false);
+        } finally {
+          segmentBuildOffIndex = false;
+        }
+        if (written == null)
+          return CUT_STOPPED;
+      }
+
+      final Runnable hook = beforeSegmentMergePublishForTest;
+      if (hook != null)
+        hook.run();
+
+      lock.writeLock().lock();
+      try {
+        if (!valid || superseded || epoch != vectorIdEpoch || ordinalToVectorId != mainMap || !base.equals(segmentBasePath()))
+          return CUT_STOPPED;
+        for (final LSMVectorIndexSegments.Segment victim : victims)
+          if (!isPublished(victim))
+            return CUT_STOPPED;
+
+        LSMVectorIndexSegments.Segment merged = null;
+        if (file != null) {
+          // Flagged before the rename, so a rename that fails halfway still removes the final name it did write
+          renamed = true;
+          file.publishStaged();
+          loaded = file.loadWritten(metadata.dimensions, metadata.similarityFunction, written.ids());
+          if (loaded == null)
+            return CUT_FAILED;
+          merged = new LSMVectorIndexSegments.Segment(
+              new LSMVectorIndexSegmentList.Entry(number, count, segmentIds[0], segmentIds[count - 1], written.ids(), written.graph()),
+              loaded);
+        }
+
+        final LSMVectorIndexSegments.Segment[] current = segments.snapshot();
+        final List<LSMVectorIndexSegments.Segment> next = new ArrayList<>(current.length + 1);
+        for (final LSMVectorIndexSegments.Segment segment : current)
+          if (!contains(victims, segment))
+            next.add(segment);
+        if (merged != null)
+          next.add(merged);
+        publishSegments(base, next.toArray(new LSMVectorIndexSegments.Segment[0]), listedNext);
+        published = true;
+        closeAndDeleteSegments(base, victims);
+      } finally {
+        if (!published) {
+          if (loaded != null)
+            try {
+              loaded.close();
+            } catch (final IOException e) {
+              // NOTHING ELSE TO DO
+            }
+          if (renamed)
+            file.delete();
+        }
+        lock.writeLock().unlock();
+      }
+      metrics.incrementSegmentMerges();
+      return CUT_PUBLISHED;
+    } finally {
+      if (!published && file != null)
+        file.discardStaged();
+      if (file != null)
+        LSMVectorIndexSegments.releaseNumber(base, number);
+    }
+  }
+
+  private boolean isPublished(final LSMVectorIndexSegments.Segment segment) {
+    return contains(segments.snapshot(), segment);
+  }
+
+  private static boolean contains(final LSMVectorIndexSegments.Segment[] array, final LSMVectorIndexSegments.Segment segment) {
+    for (final LSMVectorIndexSegments.Segment s : array)
+      if (s == segment)
+        return true;
+    return false;
+  }
+
+  /**
+   * Writes {@code .vecsegs} listing {@code next}, stamped with the id of the data file whose vector ids they hold (the current one),
+   * then publishes it. The list is the commit point, so it is written first: a
+   * failure to write it publishes nothing. <b>The caller must hold {@link #lock}'s write lock.</b>
+   */
+  private void publishSegments(final String base, final LSMVectorIndexSegments.Segment[] next, final int listedNext) {
+    final List<LSMVectorIndexSegmentList.Entry> entries = new ArrayList<>(next.length);
+    for (final LSMVectorIndexSegments.Segment segment : next)
+      entries.add(segment.entry);
+    new LSMVectorIndexSegmentList(base).write(
+        new LSMVectorIndexSegmentList.Content(LSMVectorIndexSegments.nextNumber(base, listedNext), entries, getFileId()));
+    segments.publish(next);
+  }
+
+  /**
+   * Closes segments no longer published and deletes their files. <b>The caller must hold {@link #lock}'s write lock</b>, so no
+   * search holds one of them. Their numbers were reserved for this base alone, so their final names name nothing else.
+   */
+  private void closeAndDeleteSegments(final String base, final LSMVectorIndexSegments.Segment[] gone) {
+    for (final LSMVectorIndexSegments.Segment segment : gone) {
+      try {
+        segment.close();
+      } catch (final IOException e) {
+        LogManager.instance().log(this, Level.FINE, "Could not close delta segment %d of index %s: %s", segment.entry.number(),
+            indexName, e.getMessage());
+      }
+      new LSMVectorIndexSegmentFile(base, segment.entry.number()).delete();
+      LSMVectorIndexSegments.forgetVerifiedBody(base, segment.entry.number());
+    }
+  }
+
+  /**
+   * Drops the delta segments a full rebuild's new main graph made redundant (issue #13954): every id they hold is covered by it
+   * (in {@code newOrdinalMap} at a reachable ordinal, see {@link #coveredByMainGraph}) or no longer live. A segment holding one live
+   * id the new graph does not cover stays: one the build missed (a commit window), one cut while it ran, or one at an ordinal no
+   * search reaches (below the build's snapshot such an id is also re-queued into the buffer, and the duplicate row is removed by
+   * RID). The coverage of {@code newOrdinalMap} must be published first ({@link #publishMainCoverage}). Dropped segments are closed
+   * and their files deleted in this same write-locked step, after {@code .vecsegs} was rewritten without them; when the list cannot
+   * be written, every segment stays. A superseded instance drops nothing: the segment files are its successor's now. Also lifts the
+   * cut and merge back-offs, measured against state this publish replaced. <b>The caller must hold {@link #lock}'s write lock.</b>
+   */
+  private void absorbSegmentsIntoMainGraph(final int[] newOrdinalMap) {
+    dropSegmentsCoveredBy(newOrdinalMap, true);
+  }
+
+  /**
+   * The rule of {@link #absorbSegmentsIntoMainGraph}, for a main graph just built ({@code rebuilt}) or one loaded from disk at open,
+   * whose segments the last session may have cut after an earlier persist of that same graph. <b>The caller must hold
+   * {@link #lock}'s write lock.</b>
+   */
+  private void dropSegmentsCoveredBy(final int[] newOrdinalMap, final boolean rebuilt) {
+    segmentCutRetryAtSize = 0;
+    segmentMergeRetryAtCount = 0;
+    // A read-only database keeps its list and files as they are, whether the main graph was loaded or rebuilt in memory: the
+    // segments stay published, and the segment search skips the ids the main graph covers (coveredByMainGraph) as it does for any
+    // segment. The next read-write open or rebuild drops them
+    if (superseded || getDatabase().getMode() != ComponentFile.MODE.READ_WRITE)
+      return;
+    final LSMVectorIndexSegments.Segment[] current = segments.snapshot();
+    if (current.length == 0)
+      return;
+    final IntPredicate covered = coveredByMainGraph(newOrdinalMap);
+    final IntPredicate coveredOrDead;
+    if (rebuilt) {
+      final VectorLocationIndex locations = vectorIndex();
+      coveredOrDead = id -> covered.test(id) || !locations.isLive(id);
+    } else
+      // At open by coverage alone: the locations may be deferred (#6722) or incompletely loaded, and an id they cannot answer for
+      // would read as dead and drop a segment that serves it. A segment of dead ids stays until a rebuild; search filters liveness
+      coveredOrDead = covered;
+    final LSMVectorIndexSegments.Classified classified = LSMVectorIndexSegments.classify(current, coveredOrDead);
+    if (classified.drop().length == 0)
+      return;
+    final String base = segmentBasePath();
+    if (base == null)
+      return;
+    try {
+      final LSMVectorIndexSegmentList.Content listed = new LSMVectorIndexSegmentList(base).read();
+      publishSegments(base, classified.keep(), listed != null ? listed.nextNumber() : 0);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(this, Level.WARNING,
+          "Could not drop the %d delta segments of index %s the rebuilt graph covers: they stay until the next rebuild (%s)",
+          classified.drop().length, indexName, e.getMessage());
+      return;
+    }
+    closeAndDeleteSegments(base, classified.drop());
+    if (rebuilt)
+      metrics.addSegmentsDroppedByRebuild(classified.drop().length);
+    else
+      metrics.addSegmentsDroppedAtOpen(classified.drop().length);
+  }
+
+  /**
+   * Whether a published segment holds a live vector id that {@code sortedGraphIds}, the ordinal map of the main graph, does not: a
+   * write the graph never took in, pending for the next rebuild. An id the graph holds at an unreachable ordinal is not one: no rebuild
+   * repairs it (a build orphans a fresh set), so it is not pending work. Stops at the first such id; a segment the rebuild kept holds
+   * one in its first ids unless it was kept for unreachable ordinals alone. <b>The caller must hold {@link #lock}.</b>
+   */
+  private boolean segmentsHoldIdsTheGraphLacks(final int[] sortedGraphIds) {
+    final LSMVectorIndexSegments.Segment[] published = segments.snapshot();
+    if (published.length == 0)
+      return false;
+    final VectorLocationIndex locations = vectorIndex();
+    for (final LSMVectorIndexSegments.Segment segment : published)
+      for (final int id : segment.loaded.ordinalToVectorId())
+        if (id >= 0 && (sortedGraphIds == null || Arrays.binarySearch(sortedGraphIds, id) < 0) && locations.isLive(id))
+          return true;
+    return false;
+  }
+
+  /**
+   * How many writes below {@code snapshotId} the graph of ordinal map {@code sortedGraphIds} does not hold and the previous build did
+   * not miss already: the buffer entries a build kept (null when the build left nothing pending), and the live ids a published segment
+   * holds that the map lacks (an id at an unreachable ordinal is in the map). Remembers this build's missed ids for the next one, so a
+   * vector no build can take is charged once, not after every rebuild. <b>The caller must hold {@link #lock}'s write lock.</b>
+   */
+  private int chargeMissedWritesBelow(final List<DeltaVectorEntry> buffered, final int[] sortedGraphIds, final int snapshotId) {
+    if (buffered == null) {
+      previouslyMissedIds = EMPTY_ORDINALS;
+      return 0;
+    }
+    int[] missed = EMPTY_ORDINALS;
+    int count = 0;
+    for (final DeltaVectorEntry e : buffered)
+      if (e.vectorId < snapshotId) {
+        if (count == missed.length)
+          missed = Arrays.copyOf(missed, Math.max(8, count * 2));
+        missed[count++] = e.vectorId;
+      }
+    final LSMVectorIndexSegments.Segment[] published = segments.snapshot();
+    if (published.length > 0) {
+      final VectorLocationIndex locations = vectorIndex();
+      for (final LSMVectorIndexSegments.Segment segment : published)
+        for (final int id : segment.loaded.ordinalToVectorId())
+          if (id >= 0 && id < snapshotId && (sortedGraphIds == null || Arrays.binarySearch(sortedGraphIds, id) < 0) && locations.isLive(id)) {
+            if (count == missed.length)
+              missed = Arrays.copyOf(missed, Math.max(8, count * 2));
+            missed[count++] = id;
+          }
+    }
+    // Sorted and deduplicated (an id in the buffer and in a segment is one write), then charged only where the previous build did not
+    // miss it already
+    Arrays.sort(missed, 0, count);
+    final int[] before = previouslyMissedIds;
+    int distinct = 0;
+    int charge = 0;
+    for (int i = 0; i < count; i++) {
+      if (distinct > 0 && missed[distinct - 1] == missed[i])
+        continue;
+      missed[distinct++] = missed[i];
+      if (Arrays.binarySearch(before, missed[i]) < 0)
+        charge++;
+    }
+    previouslyMissedIds = distinct == 0 ? EMPTY_ORDINALS : Arrays.copyOf(missed, distinct);
+    return charge;
+  }
+
+  /**
+   * Removes from the buffer the entries whose vector id is in {@code sortedIds}, into a new list so a holder of the old one keeps
+   * a stable view. <b>The caller must hold {@link #lock}'s write lock.</b>
+   */
+  private void drainCutEntries(final int[] sortedIds) {
+    final List<DeltaVectorEntry> current = deltaVectors;
+    final List<DeltaVectorEntry> remaining = new ArrayList<>(Math.max(16, current.size() - sortedIds.length));
+    int released = 0;
+    for (final DeltaVectorEntry entry : current) {
+      if (Arrays.binarySearch(sortedIds, entry.vectorId) >= 0) {
+        if (entry.vector != null)
+          released++;
+      } else
+        remaining.add(entry);
+    }
+    deltaVectors = remaining;
+    if (released > 0)
+      deltaResidentPayloadsChanged(-released);
+  }
+
+  /**
+   * Waits for the cut in flight to end, on a close or a drop: an index made invalid first, it stops early and deletes what it
+   * wrote. Not from the cut's own thread (a test closing from the publish hook), nor while holding this index's lock, which the cut
+   * needs to end.
+   * <p>
+   * Nor while the cut builds its segment graph ({@link #segmentBuildOffIndex}): that reads nothing of the index or the database,
+   * and the build's cleanup cannot be stopped, so waiting for it held the close for seconds on a large segment (CI run
+   * 46609270998). The cut finds the index invalid as soon as it leaves the build, writes no file and publishes nothing. The order
+   * is what makes that safe: {@link #valid} is cleared before this wait reads the flag, and the cut clears the flag before it reads
+   * {@link #valid} for the write, so a cut this wait leaves behind always sees the index invalid.
+   */
+  private void awaitSegmentCut() {
+    final CountDownLatch done = segmentCutDone;
+    if (done == null || !segmentCutInFlight.get() || Thread.currentThread() == segmentCutThread
+        || lock.isWriteLockedByCurrentThread() || lock.getReadHoldCount() > 0)
+      return;
+    try {
+      final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+      while (!segmentBuildOffIndex) {
+        if (done.await(10, TimeUnit.MILLISECONDS))
+          return;
+        if (System.nanoTime() - deadline >= 0) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Delta segment cut of index %s did not end within 10s of close(); it deletes its files when it does", indexName);
+          return;
+        }
+      }
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Loads the delta segments the {@code .vecsegs} list names (issue #13954), once per instance: at schema load, or later when the
+   * dimensions were not known yet, and always before the first cut (which rewrites the list from the published segments) and the
+     * first persisted-graph decision (whose gap leaves out what the segments hold). A segment whose files are missing, whose header
+   * names another dimension or similarity (an index dropped and created again under the same name), or whose ids fail their checksum,
+   * or (on the open after an unclean shutdown only, see {@link LocalDatabase#isOpenedAfterUncleanShutdown()}) whose graph body fails
+   * its CRC32C, is dropped: the list is rewritten without it and its vectors are left to the gap, which puts them back into the buffer.
+   * The segment files no list names and no writer of this JVM holds are deleted. A read-only database loads and deletes nothing it
+   * would have to write.
+   */
+  private void ensureSegmentsLoaded() {
+    if (segmentsLoaded)
+      return;
+    synchronized (segmentLoadMutex) {
+      if (segmentsLoaded || !valid || superseded || metadata.dimensions < 1)
+        return;
+      final String base = segmentBasePath();
+      if (base == null)
+        return;
+      try {
+        loadSegments(base);
+      } finally {
+        segmentsLoaded = true;
+      }
+    }
+  }
+
+  private void loadSegments(final String base) {
+    final boolean writable = getDatabase().getMode() == ComponentFile.MODE.READ_WRITE;
+    final LSMVectorIndexSegmentList.Content listed = new LSMVectorIndexSegmentList(base).read();
+    final List<LSMVectorIndexSegments.Segment> loaded = new ArrayList<>();
+    int invalid = 0;
+    // A list stamped for another data file names vector ids that file does not (a crash during a compaction left the list of one
+    // generation next to the data file of the other): never served, every segment of it is dropped and swept, and its vectors
+    // return to the buffer through the gap
+    final boolean otherGeneration = listed != null && listed.dataFileId() != getFileId();
+    // The graph bodies are read through for their CRC32C only by the open after an unclean shutdown: a torn or partial write is what a
+    // crash leaves, while a clean close forced every segment file (each was forced when it was written, and never written again). A
+    // clean open keeps the length, ids-checksum and stamp checks, which read the small ids files only, so its cost does not grow with
+    // the segments' size
+    final boolean verifyGraphBodies = openedAfterUncleanShutdown();
+    if (otherGeneration) {
+      invalid = listed.entries().size();
+      LogManager.instance().log(this, Level.WARNING,
+          "The delta segment list of index %s was written for data file %d, not for the current %d: its %d segment(s) are dropped and "
+              + "their vectors return to the delta buffer", indexName, listed.dataFileId(), getFileId(), invalid);
+    } else if (listed != null)
+      for (final LSMVectorIndexSegmentList.Entry entry : listed.entries()) {
+        // A body this JVM verified already (a schema-reload successor after the crash open) is not read again
+        final boolean verifyBody = verifyGraphBodies && !LSMVectorIndexSegments.isBodyVerified(base, entry.number(), entry.graphChecksum());
+        final LSMVectorIndexSegmentFile.Loaded segment = new LSMVectorIndexSegmentFile(base, entry.number()).load(metadata.dimensions,
+            metadata.similarityFunction, entry.checksum(), entry.graphChecksum(), verifyBody);
+        if (segment == null || segment.ordinalToVectorId().length != entry.count()) {
+          if (segment != null)
+            closeQuietly(segment);
+          LogManager.instance().log(this, Level.WARNING,
+              "Delta segment %d of index %s cannot be served (missing, unreadable, corrupt or built for another index): dropped, its vectors "
+                  + "return to the delta buffer", entry.number(), indexName);
+          invalid++;
+          continue;
+        }
+        if (verifyBody)
+          LSMVectorIndexSegments.bodyVerified(base, entry.number(), entry.graphChecksum());
+        loaded.add(new LSMVectorIndexSegments.Segment(entry, segment));
+      }
+
+    boolean publishedAll = false;
+    lock.writeLock().lock();
+    try {
+      if (valid && !superseded) {
+        final LSMVectorIndexSegments.Segment[] current = segments.snapshot();
+        final LSMVectorIndexSegments.Segment[] next = loaded.toArray(new LSMVectorIndexSegments.Segment[current.length + loaded.size()]);
+        System.arraycopy(current, 0, next, loaded.size(), current.length);
+        if ((invalid > 0 || otherGeneration) && writable)
+          try {
+            publishSegments(base, next, listed.nextNumber());
+          } catch (final RuntimeException e) {
+            // The list still names the dropped ones: the next open tries them again. Nothing is deleted, the sweep reads that list
+            LogManager.instance().log(this, Level.WARNING, "Could not rewrite the delta segment list of index %s: %s", indexName,
+                e.getMessage());
+            segments.publish(next);
+          }
+        else
+          segments.publish(next);
+        publishedAll = true;
+        // Whichever of this and the location load comes first, the allocator ends past every id a listed segment holds
+        nextId.accumulateAndGet(maxPublishedSegmentVectorId() + 1, Math::max);
+        // Reached through the late load of an index whose dimensions were unknown at open: a main graph may be published by then,
+        // and the segments it covers are dropped like a rebuild drops them
+        if (writable && ordinalToVectorId != null && ordinalToVectorId.length > 0)
+          dropSegmentsCoveredBy(ordinalToVectorId, false);
+      }
+    } finally {
+      lock.writeLock().unlock();
+      if (!publishedAll)
+        for (final LSMVectorIndexSegments.Segment segment : loaded)
+          closeQuietly(segment);
+    }
+    if (invalid > 0)
+      metrics.addSegmentsDroppedAtOpen(invalid);
+
+    // No list, no segment file: a cut writes the list before it stages its first file
+    if (writable && publishedAll && listed != null) {
+      final int swept = LSMVectorIndexSegments.sweepOrphanFiles(base);
+      if (swept > 0)
+        LogManager.instance().log(this, Level.INFO, "Deleted %d delta segment file(s) of index %s that no segment list names", swept,
+            indexName);
+    }
+    if (!loaded.isEmpty())
+      LogManager.instance().log(this, Level.FINE, "Loaded %d delta segment(s) of index %s", loaded.size(), indexName);
+  }
+
+  /** Whether the database was opened after an unclean shutdown; {@code true} when that cannot be told, so the checks then run. */
+  private boolean openedAfterUncleanShutdown() {
+    return !(getDatabase().getEmbedded() instanceof LocalDatabase local) || local.isOpenedAfterUncleanShutdown();
+  }
+
+  private void closeQuietly(final AutoCloseable closeable) {
+    try {
+      closeable.close();
+    } catch (final Exception e) {
+      LogManager.instance().log(this, Level.FINE, "Could not close a delta segment of index %s: %s", indexName, e.getMessage());
+    }
+  }
+
+  /**
+   * The published segments, for a search. <b>The caller must hold {@link #lock}.</b> Refuses the search, as retriable, once
+   * {@link #onSuperseded()} closed the segments of this retired instance: the successor holds them, and an answer without their rows
+   * would look complete.
+   */
+  private LSMVectorIndexSegments.Segment[] searchableSegments() {
+    if (segmentsRetired)
+      throw new ConcurrentModificationException(
+          "Vector index '" + indexName + "' was retired by a schema change and its delta segments closed: retry the search");
+    return segments.snapshot();
+  }
+
+  /** Whether one of {@code published} holds {@code vectorId}: a binary search per segment. */
+  private static boolean segmentsHold(final LSMVectorIndexSegments.Segment[] published, final int vectorId) {
+    for (final LSMVectorIndexSegments.Segment segment : published)
+      if (segment.ordinalOf(vectorId) >= 0)
+        return true;
+    return false;
+  }
+
+  /** Adds every vector id the published segments hold (tombstones aside). <b>The caller must hold {@link #lock}.</b> */
+  private void addSegmentVectorIds(final IntHashSet into) {
+    for (final LSMVectorIndexSegments.Segment segment : segments.snapshot())
+      for (final int id : segment.loaded.ordinalToVectorId())
+        if (id >= 0)
+          into.add(id);
+  }
+
+  /**
+   * Closes the published segments under the write lock (no search holds one then) and unpublishes them; their files stay for the
+   * next open. Bounded: a lock that cannot be had leaves them open rather than closing them under a search.
+   */
+  private void closePublishedSegments(final boolean retire) {
+    if (segments.count() == 0)
+      return;
+    boolean locked;
+    try {
+      locked = lock.writeLock().tryLock(5, TimeUnit.SECONDS);
+    } catch (final InterruptedException e) {
+      Thread.currentThread().interrupt();
+      locked = false;
+    }
+    if (!locked) {
+      LogManager.instance().log(this, Level.WARNING, "Could not close the delta segments of index %s: the index lock is busy",
+          indexName);
+      return;
+    }
+    try {
+      final LSMVectorIndexSegments.Segment[] published = segments.snapshot();
+      if (retire && published.length > 0)
+        segmentsRetired = true;
+      segments.publish(new LSMVectorIndexSegments.Segment[0]);
+      for (final LSMVectorIndexSegments.Segment segment : published)
+        try {
+          segment.close();
+        } catch (final IOException e) {
+          LogManager.instance().log(this, Level.FINE, "Could not close delta segment %d of index %s: %s", segment.entry.number(),
+              indexName, e.getMessage());
+        }
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  private int segmentSize() {
+    return mutable.getDatabase().getConfiguration().getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE);
+  }
+
+  /**
+   * The base the segment files are named from: the graph file's path, as for {@code .vecordmap}, or {@code null} when the index has
+   * no file on disk (an in-memory database).
+   */
+  private String segmentBasePath() {
+    final String pinned = segmentBasePinned;
+    return pinned != null ? pinned : graphFileBasePath();
+  }
+
+  private String graphFileBasePath() {
+    final LSMVectorIndexGraphFile gf = graphFile;
+    final File osFile = gf != null ? gf.getOSFile() : null;
+    if (osFile == null)
+      return null;
+    final File parent = osFile.getAbsoluteFile().getParentFile();
+    return parent != null && parent.isDirectory() ? osFile.getAbsolutePath() : null;
+  }
+
+  /**
+   * Replaces the graph file through {@code switchGraphFile} and moves the delta segments to the base of the graph file it leaves
+   * (issue #13954): the segment files are named from the graph file's base, as {@code .vecordmap} is, and a compaction renames the
+   * index, so the graph it persists next takes a new base. The segment base stays pinned to the current one until the segments are
+   * moved, in one write-locked step with the unpinning: a cut or merge that started on the old base finds the base moved at its
+   * publish and stops, and none starts on the new base before its numbers are past those the moved segments hold.
+   */
+  private void switchGraphFileCarryingSegments(final Runnable switchGraphFile) {
+    // Written only here, by the graph persist of a build, and builds of one index hold graphBuildLock: no two pins ever overlap
+    assert graphBuildLock.isHeldByCurrentThread() : "the graph file of index " + indexName + " is switched outside a graph build";
+    assert segmentBasePinned == null : "the segment base of index " + indexName + " is pinned already";
+    final String from = segmentBasePath();
+    segmentBasePinned = from;
+    try {
+      switchGraphFile.run();
+    } finally {
+      lock.writeLock().lock();
+      try {
+        segmentBasePinned = null;
+        final String to = graphFileBasePath();
+        if (from != null && to != null && !from.equals(to))
+          rekeySegments(from, to);
+      } finally {
+        lock.writeLock().unlock();
+      }
+    }
+  }
+
+  /**
+   * Writes the list of every published segment at base {@code to}, then moves their files there from base {@code from} and removes
+   * the list at {@code from}. The graph and ids files are moved, not rewritten: a remapped segment's ids file was rewritten by
+   * the compaction already. A segment whose files cannot be moved keeps serving from memory and is listed at {@code to} anyway: the
+   * next open finds its files missing, drops it and returns its vectors to the buffer through the gap. <b>The caller holds
+   * {@link #lock}'s write lock.</b>
+   */
+  private void rekeySegments(final String from, final String to) {
+    final LSMVectorIndexSegments.Segment[] current = segments.snapshot();
+    final LSMVectorIndexSegmentList fromList = new LSMVectorIndexSegmentList(from);
+    if (current.length == 0 && !Files.exists(fromList.getFilePath()))
+      return;
+    final LSMVectorIndexSegmentList.Content listed = fromList.read();
+    final int next = LSMVectorIndexSegments.nextNumber(from, listed != null ? listed.nextNumber() : 0);
+    // Before anything lands there: no number of the new base is ever handed out again for a moved segment's
+    LSMVectorIndexSegments.seedNumber(to, next);
+    final boolean[] held = new boolean[current.length];
+    try {
+      for (int i = 0; i < current.length; i++)
+        held[i] = LSMVectorIndexSegments.holdNumber(to, current[i].entry.number());
+      // The list first: every file a move lands at the new base is listed there already, so a move cut short by a crash leaves files
+      // the next open either loads or, missing their partner, drops; none that no list names and no sweep would reach
+      try {
+        publishSegments(to, current, next);
+      } catch (final RuntimeException e) {
+        LogManager.instance().log(this, Level.WARNING,
+            "Could not write the delta segment list of index %s at the new base of its files: the segments are served until the next "
+                + "open, which returns their vectors to the delta buffer (%s)", indexName, e.getMessage());
+        return;
+      }
+      for (final LSMVectorIndexSegments.Segment segment : current) {
+        final int number = segment.entry.number();
+        try {
+          new LSMVectorIndexSegmentFile(from, number).moveTo(to, number);
+        } catch (final IOException | RuntimeException e) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Could not move delta segment %d of index %s to the new base of its files: it is served until the next open, which "
+                  + "returns its vectors to the delta buffer (%s)", number, indexName, e.getMessage());
+        }
+      }
+      fromList.delete();
+      LSMVectorIndexSegments.moveVerifiedBodies(from, to);
+      LSMVectorIndexSegments.forgetNumbers(from);
+    } finally {
+      for (int i = 0; i < current.length; i++)
+        if (held[i])
+          LSMVectorIndexSegments.releaseNumber(to, current[i].entry.number());
+    }
+  }
+
+  void setAfterSegmentListRewriteForTest(final Runnable hook) {
+    afterSegmentListRewriteForTest = hook;
+  }
+
+  void setBeforeCompactionConfigSaveForTest(final Runnable hook) {
+    beforeCompactionConfigSaveForTest = hook;
+  }
+
+  void setBetweenSegmentIdRewritesForTest(final Runnable hook) {
+    betweenSegmentIdRewritesForTest = hook;
+  }
+
+  void setBeforeSegmentMergePublishForTest(final Runnable hook) {
+    beforeSegmentMergePublishForTest = hook;
+  }
+
+  void setBeforeSegmentPublishForTest(final Runnable hook) {
+    beforeSegmentPublishForTest = hook;
+  }
+
+  void setDuringSegmentBuildForTest(final Runnable hook) {
+    duringSegmentBuildForTest = hook;
+  }
+
+  void setBeforeGroupedSegmentSetupForTest(final Runnable hook) {
+    beforeGroupedSegmentSetupForTest = hook;
+  }
+
+  /** When set, a cut takes the vectors of commits in flight too, which only the open's defence of the id allocator then covers. */
+  void setSegmentCutTakesReplaysInFlightForTest(final boolean takes) {
+    segmentCutTakesReplaysInFlightForTest = takes;
+  }
+
+  /** Buffer rows the cuts of this index copied out of the buffer so far. */
+  long segmentCutRowsCopiedForTest() {
+    return segmentCutRowsCopied;
+  }
+
+  /** The id the next vector written to this index takes. */
+  int nextVectorIdForTest() {
+    vectorIndex();
+    return nextId.get();
+  }
+
+  /**
+   * Appends {@code count} buffer entries whose vector cannot be read (no payload, and an id no page holds), as a declined payload
+   * whose page went away leaves them.
+   *
+   * @return their vector ids
+   */
+  int[] appendUnreadableDeltaEntriesForTest(final int count) {
+    final int[] ids = new int[count];
+    lock.writeLock().lock();
+    try {
+      for (int i = 0; i < count; i++) {
+        ids[i] = Integer.MAX_VALUE - 1 - i;
+        queueDeltaEntry(new DeltaVectorEntry(ids[i], new RID(0, ids[i]), null));
+      }
+    } finally {
+      lock.writeLock().unlock();
+    }
+    return ids;
+  }
+
+  int getSegmentCountForTest() {
+    return segments.count();
+  }
+
+  String segmentBasePathForTest() {
+    return segmentBasePath();
+  }
+
+  int getDeltaSizeForTest() {
+    return deltaVectors.size();
+  }
+
+  boolean isSegmentCutInFlightForTest() {
+    return segmentCutInFlight.get();
+  }
+
+  int getMaxConcurrentSegmentCutsForTest() {
+    return maxConcurrentSegmentCuts.get();
+  }
+
+  /** The vector ids every published segment holds, concatenated. */
+  int[] segmentVectorIdsForTest() {
+    lock.readLock().lock();
+    try {
+      final LSMVectorIndexSegments.Segment[] published = segments.snapshot();
+      int total = 0;
+      for (final LSMVectorIndexSegments.Segment segment : published)
+        total += segment.loaded.ordinalToVectorId().length;
+      final int[] ids = new int[total];
+      int at = 0;
+      for (final LSMVectorIndexSegments.Segment segment : published) {
+        final int[] own = segment.loaded.ordinalToVectorId();
+        System.arraycopy(own, 0, ids, at, own.length);
+        at += own.length;
+      }
+      return ids;
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  /**
+   * Queues a buffer row for a vector id a published segment already holds, as a full rebuild that leaves that id unreachable in the
+   * main graph re-queues it while the segment stays: the state in which one RID is offered by the buffer and by a segment.
+   *
+   * @return the vector id queued, or -1 when no published segment holds {@code rid}
+   */
+  int requeueSegmentVectorIntoDeltaBufferForTest(final RID rid, final float[] vector) {
+    lock.writeLock().lock();
+    try {
+      final VectorLocationIndex locations = vectorIndex();
+      for (final LSMVectorIndexSegments.Segment segment : segments.snapshot())
+        for (final int vectorId : segment.loaded.ordinalToVectorId())
+          if (vectorId >= 0 && rid.equals(locations.getRid(vectorId))) {
+            queueDeltaEntry(new DeltaVectorEntry(vectorId, rid, vts.createFloatVector(vector)));
+            return vectorId;
+          }
+      return -1;
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  int[] deltaVectorIdsForTest() {
+    lock.readLock().lock();
+    try {
+      final List<DeltaVectorEntry> buffer = deltaVectors;
+      final int[] ids = new int[buffer.size()];
+      for (int i = 0; i < ids.length; i++)
+        ids[i] = buffer.get(i).vectorId;
+      return ids;
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  void setBeforeSearchLocksForTest(final Runnable hook) {
+    beforeSearchLocksForTest = hook;
   }
 
   /**
@@ -15577,8 +18018,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // Outside the lock, as put() and remove() do (issue #3737). The rebuild that absorbs the delta buffer then also runs
       // on a node nobody searches, which keeps the buffer bounded there, and a follower promoted to leader takes over a
       // graph that already holds everything it replicated.
-      if (mutated)
+      if (mutated) {
         scheduleInactivityRebuild();
+        maybeCutSegment();
+      }
 
       LogManager.instance()
           .log(this, Level.FINE, "Applied replicated page update: pageNum=%d, fileId=%d, isCompacted=%b, entries=%d",

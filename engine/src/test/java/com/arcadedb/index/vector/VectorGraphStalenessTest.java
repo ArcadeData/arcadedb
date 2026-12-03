@@ -1491,8 +1491,10 @@ class VectorGraphStalenessTest {
 
             // The duplicate check. This session's own write is already in the delta buffer AND inside the gap past
             // the persisted prefix, so a reuse that queued the gap wholesale would buffer it twice - and count it
-            // twice in mutationsSinceRebuild.
-            assertThat(index.getStats().get("deltaVectorsCount"))
+            // twice in mutationsSinceRebuild. Counted without the nodes the persisted build left unreachable, which the
+            // reuse re-queues on purpose (#7190): deltaVectorsCount read 202 on CI (run 46609270998) when that build
+            // orphaned one, the same flake PendingDeltaVectors exists for (#8200) and the concurrent sibling below uses.
+            assertThat(PendingDeltaVectors.of(index))
                 .as("every vector missing from the persisted prefix must be buffered exactly once: the %d written by "
                     + "the crashed session plus the 1 written by this one, with no duplicate of this session's own "
                     + "write", GAP_VECTORS)
@@ -1648,6 +1650,11 @@ class VectorGraphStalenessTest {
       try (final DatabaseFactory factory = new DatabaseFactory(dbPath)) {
         final Database db = factory.create();
         try {
+          // No delta segment (issue #13954): NUM_VECTORS is the default segment size, so a cut starts as the last write commits
+          // and races the build below. One that publishes first leaves a segment the build keeps when it orphans a node, the
+          // orphan is then served by the segment instead of being re-queued, and PendingDeltaVectors (which subtracts every
+          // orphan) undercounts the buffer. This class is about reusing the persisted prefix, not about segments
+          db.getConfiguration().setValue(GlobalConfiguration.VECTOR_INDEX_SEGMENT_SIZE, 0);
           populate(db, 0, NUM_VECTORS);
           final LSMVectorIndex index = vectorIndex(db);
           index.buildVectorGraphNow();

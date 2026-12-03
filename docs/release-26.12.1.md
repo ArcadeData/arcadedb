@@ -142,6 +142,23 @@ Every `map.*` function that takes a map also takes a node or a relationship, as 
 the same lists without the `"null"` group. A query that expects `map.values` to keep one slot per key: pass `true` as the third
 argument. A query that relied on the case-sensitive order of `map.sortedProperties`: pass `false` as the second argument.
 
+### LSM_VECTOR: the delta buffer is cut into on-disk segments (#13954)
+
+Once the delta buffer of an `LSM_VECTOR` index holds `arcadedb.vectorIndex.segmentSize` vectors (default 20,000, `0`
+disables), it is cut into an immutable on-disk graph next to the index (`<base>.<n>.vecseg`, `<base>.<n>.vecsegord`, and the
+list `<base>.vecsegs`), so the heap the buffer holds stays bounded while a full rebuild is behind. An index that never buffers
+that many vectors is unaffected.
+
+- **Rolling HA upgrade.** Segment files are node-local: never shipped in a snapshot and left out of `/checksums`. Until every
+  node runs this release, `/checksums` can report a divergence between nodes on the old and the new version. It is diagnostic
+  only and does not trigger a resync.
+- **Retriable search refusal.** A search that resolved an index instance a schema reload has just replaced is refused with a
+  `ConcurrentModificationException` (a `NeedRetryException`, answered `503` with `Retry-After: 0` over HTTP) instead of
+  answering without the segment rows. Retry the search.
+- **Known limit.** A merge of segments (past `arcadedb.vectorIndex.maxSegments`, default 8) holds its input vectors and the
+  merged graph on the heap, about 490 MB with 1,536 dimensions at the default `segmentSize`, and has no cap or metric of its own
+  yet (#14413). Lower `segmentSize` (a database setting) where very large vectors make that peak matter.
+
 ## Fixes
 
 - **#11956** A DATE parameter reaches the engine as the `LocalDate` it names, as a Bolt date does, over gRPC (a
