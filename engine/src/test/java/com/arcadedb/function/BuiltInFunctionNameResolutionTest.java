@@ -30,6 +30,9 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -201,6 +204,38 @@ class BuiltInFunctionNameResolutionTest extends TestHelper {
         assertThat(rs.next().<String>getProperty("r")).as(source.name()).isEqualTo(MD5_OF_X);
       }
     }
+  }
+
+  @Test
+  void aFunctionSkippedOnLoadIsNotWrittenBackWhenTheSchemaIsSaved() throws Exception {
+    final JSONObject root = new JSONObject().put("functions", new JSONObject().put("util", new JSONObject().put("language", "sql")
+        .put("functions", new JSONObject()
+            .put("md5", functionJSON("SELECT 'custom' AS result"))
+            .put("helper", functionJSON("SELECT 'helper' AS result")))));
+
+    final LocalSchema schema = database.getSchema().getEmbedded();
+    schema.restoreSchemaMembersFromJSON(root, LocalSchema.SchemaMemberSource.SCHEMA_FILE);
+    schema.saveConfiguration();
+
+    final JSONObject saved = new JSONObject(
+        Files.readString(Path.of(database.getDatabasePath(), LocalSchema.SCHEMA_FILE_NAME)));
+    final JSONObject savedFunctions = saved.getJSONObject("functions").getJSONObject("util").getJSONObject("functions");
+    assertThat(savedFunctions.has("helper")).isTrue();
+    assertThat(savedFunctions.has("md5")).isFalse();
+  }
+
+  @Test
+  void aCypherCallWithTheSqlPrefixRunsTheSqlFunctionBeforeAFunctionOfTheLibraryNamedSql() {
+    database.getSchema().createDocumentType("Marker");
+    registerDirectly("sql", "abs", MARKER_BODY, "v");
+
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher", "CALL sql.abs(-3) YIELD value RETURN value")) {
+        assertThat(rs.next().<Number>getProperty("value").intValue()).isEqualTo(3);
+      }
+    });
+
+    assertThat(markers()).isZero();
   }
 
   /** A function put in the library of the schema as a program does it, past the checks of a definition */
