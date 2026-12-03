@@ -120,10 +120,8 @@ public class CreateStep extends AbstractExecutionStep {
           created.add(pattern.getRelationship(i).getVariable());
     }
 
-    // A label is folded only when the node is all the clause creates: another element of it could read the node's labels before
-    // the SET, and would see them with the label already written
-    final boolean labels = createClause.getPathPatterns().size() == 1 && createClause.getPathPatterns().getFirst().isSingleNode();
-    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created, labels))
+    // A label is not folded into a CREATE, whose own pattern can name it: MERGE only (issue #13481)
+    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created, false))
       return false;
 
     final Map<String, List<SetClause.SetItem>> byVariable = new HashMap<>();
@@ -442,8 +440,7 @@ public class CreateStep extends AbstractExecutionStep {
     // (issue #6395 review: CREATE (:`~NO_LABEL~`) must not be able to land a vertex on the same type an
     // unlabelled CREATE does). Passing the sentinel through it as though it were a written label would collide
     // with that guard on every unlabelled CREATE.
-    String typeName;
-    final String patternTypeName;
+    final String typeName;
     if (nodePattern.hasLabels()) {
       // Every label here is one this statement introduces, so this is where a label that cannot become a type
       // name is refused - ensureCompositeType sees resulting label sets, which may legitimately contain a
@@ -454,36 +451,23 @@ public class CreateStep extends AbstractExecutionStep {
       typeName = Labels.NO_LABEL_TYPE;
       context.getDatabase().getSchema().getOrCreateVertexType(Labels.NO_LABEL_TYPE);
     }
-    patternTypeName = typeName;
-
-    final List<SetClause.SetItem> folded =
-        absorbedSetItems != null && nodePattern.getVariable() != null ? absorbedSetItems.get(nodePattern.getVariable()) : null;
-    // The labels the folded SET adds are part of the type the node is created with (issue #13481)
-    int labelsAddedBySet = 0;
-    if (folded != null) {
-      final NewNodeSetFolding.FoldedType foldedType = NewNodeSetFolding.withLabels(context.getDatabase().getSchema(), typeName, folded);
-      typeName = foldedType.typeName();
-      labelsAddedBySet = foldedType.labelsAdded();
-    }
 
     final MutableVertex vertex = context.getDatabase().newVertex(typeName);
 
     // Set properties from pattern
     if (nodePattern.hasProperties()) {
       final long startProps = context.isProfiling() ? System.nanoTime() : 0;
-      // A null of the pattern is checked against the type of its labels: a NOTNULL property of a label the SET adds is the SET's
-      // to fill, as when the SET is applied to the saved node (issue #13481)
-      final DocumentType nullCheckType =
-          typeName.equals(patternTypeName) ? vertex.getType() : context.getDatabase().getSchema().getType(patternTypeName);
       if (nodePattern.getPropertiesParameterName() != null)
-        setPropertiesFromParameter(vertex, nodePattern.getPropertiesParameterName(), nullCheckType);
+        setPropertiesFromParameter(vertex, nodePattern.getPropertiesParameterName());
       else
-        setProperties(vertex, nodePattern.getProperties(), currentResult, nullCheckType);
+        setProperties(vertex, nodePattern.getProperties(), currentResult);
       if (context.isProfiling())
         propertyEvaluationTime += System.nanoTime() - startProps;
     }
 
     final int patternProperties = vertex.getPropertyNames().size();
+    final List<SetClause.SetItem> folded =
+        absorbedSetItems != null && nodePattern.getVariable() != null ? absorbedSetItems.get(nodePattern.getVariable()) : null;
 
     final long startSave = context.isProfiling() ? System.nanoTime() : 0;
     final int assignedBySet;
@@ -500,8 +484,6 @@ public class CreateStep extends AbstractExecutionStep {
       // ArcadeDB dedups labels (Labels.ensureCompositeType), so count distinct labels only,
       // matching the actual number of labels added to the vertex.
       stats.addLabelsAdded((int) nodePattern.getLabels().stream().distinct().count());
-    if (labelsAddedBySet > 0)
-      stats.addLabelsAdded(labelsAddedBySet);
     // getPropertyNames() on a freshly created record is exactly the user-set properties (labels/type are not properties).
     stats.addPropertiesSet(patternProperties + assignedBySet);
 
@@ -572,8 +554,7 @@ public class CreateStep extends AbstractExecutionStep {
    * - ParameterReference objects (to be resolved from context parameters)
    * - Expression objects (to be evaluated in the context of the current result)
    */
-  private void setProperties(final MutableDocument document, final Map<String, Object> properties, final Result currentResult,
-      final DocumentType nullCheckType) {
+  private void setProperties(final MutableDocument document, final Map<String, Object> properties, final Result currentResult) {
     for (final Map.Entry<String, Object> entry : properties.entrySet()) {
       // Intern property names to reduce string allocations in bulk operations
       final String key = entry.getKey().intern();
@@ -604,7 +585,7 @@ public class CreateStep extends AbstractExecutionStep {
       if (value != null)
         document.set(key, convertTemporalForStorage(value, key, rawValue));
       else
-        DocumentValidator.requireNullAllowed(nullCheckType, key, null);
+        DocumentValidator.requireNullAllowed(document.getType(), key, null);
     }
   }
 
@@ -612,13 +593,13 @@ public class CreateStep extends AbstractExecutionStep {
    * Sets properties on a document from a parameter that resolves to a map at runtime.
    * Used for bare parameter properties syntax (e.g., CREATE (n:User $props)).
    */
-  private void setPropertiesFromParameter(final MutableDocument document, final String parameterName, final DocumentType nullCheckType) {
+  private void setPropertiesFromParameter(final MutableDocument document, final String parameterName) {
     for (final Map.Entry<String, Object> entry : propertiesParameter(parameterName, "node").entrySet()) {
       final Object value = entry.getValue();
       if (value != null)
         document.set(entry.getKey(), convertTemporalForStorage(value, entry.getKey(), parameterName));
       else
-        DocumentValidator.requireNullAllowed(nullCheckType, entry.getKey(), null);
+        DocumentValidator.requireNullAllowed(document.getType(), entry.getKey(), null);
     }
   }
 

@@ -125,6 +125,8 @@ public class MergeStep extends AbstractExecutionStep {
   // The ON CREATE SET (and absorbed SET) items written with a created node, resolved once, on the first creation
   private       boolean             createItemsResolved;
   private       List<SetClause.SetItem> createItems;
+  // Whether the last node createPatternVertex created took the SET items it was handed in its first save (issue #13481)
+  private       boolean             lastCreateFolded;
   // Display-only: the index the last node lookup read, for the profile (issue #11576). Written per row by the one thread running
   // the step, read by prettyPrint after it
   private       String              usedIndexName;
@@ -467,7 +469,8 @@ public class MergeStep extends AbstractExecutionStep {
       if (variable != null)
         baseResult.setProperty(variable, vertex);
       baseResult.setProperty(WAS_CREATED, true);
-      if (folded != null)
+      // A label that could not be folded leaves the whole SET to the applier, for this node (issue #13481)
+      if (folded != null && lastCreateFolded)
         baseResult.setProperty(CREATE_SET_FOLDED, true);
       bindSingleNodePath(baseResult, pathPattern, vertex);
       return List.of(baseResult);
@@ -1960,13 +1963,20 @@ public class MergeStep extends AbstractExecutionStep {
       typeName = Labels.NO_LABEL_TYPE;
       context.getDatabase().getSchema().getOrCreateVertexType(Labels.NO_LABEL_TYPE);
     }
-    // The labels the folded SET adds are part of the type the node is created with (issue #13481)
+    // The labels the folded SET adds are part of the type the node is created with (issue #13481), unless one brings a property
+    // definition: the SET is then applied to the saved node, as without folding
     int labelsAddedBySet = 0;
+    List<SetClause.SetItem> foldedItems = foldedSet;
     if (foldedSet != null) {
       final NewNodeSetFolding.FoldedType folded = NewNodeSetFolding.withLabels(context.getDatabase().getSchema(), typeName, foldedSet);
-      typeName = folded.typeName();
-      labelsAddedBySet = folded.labelsAdded();
+      if (folded == null)
+        foldedItems = null;
+      else {
+        typeName = folded.typeName();
+        labelsAddedBySet = folded.labelsAdded();
+      }
     }
+    lastCreateFolded = foldedItems != null;
 
     final MutableVertex vertex = context.getDatabase().newVertex(typeName);
 
@@ -1977,8 +1987,8 @@ public class MergeStep extends AbstractExecutionStep {
 
     final int patternProperties = vertex.getPropertyNames().size();
     final int assignedBySet;
-    if (foldedSet != null)
-      assignedBySet = NewNodeSetFolding.applyAndSave(foldedSet, vertex, result, evaluator, context);
+    if (foldedItems != null)
+      assignedBySet = NewNodeSetFolding.applyAndSave(foldedItems, vertex, result, evaluator, context);
     else {
       assignedBySet = 0;
       vertex.save();

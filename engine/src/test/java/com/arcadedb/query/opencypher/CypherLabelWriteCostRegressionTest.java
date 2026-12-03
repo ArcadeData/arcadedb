@@ -95,8 +95,8 @@ class CypherLabelWriteCostRegressionTest {
   /**
    * Issue #13481: {@code UNWIND $rows AS item MERGE (i:L {id: item.id}) SET i.v = item.v, i:Extra} created every new node under
    * L and then moved it to the composite type of L and Extra: a second insert, its index entries, and a delete, for a node the
-   * statement had just created. A label the SET gives a node the MERGE (or a CREATE) creates is now part of the type it is
-   * created with, so the node is written once, as {@code CREATE (i:L:Extra)} writes it.
+   * statement had just created. A label the SET gives a node the MERGE creates is now part of the type it is created with, so the
+   * node is written once, as {@code CREATE (i:L:Extra)} writes it.
    */
   @Nested
   class LabelSetOnACreatedNodeIsWrittenWithIt extends TestHelper {
@@ -183,39 +183,6 @@ class CypherLabelWriteCostRegressionTest {
 
     // Regression: #13481
     @Test
-    void createThenSetLabelIsWrittenWithTheCreatedNode() {
-      final AtomicInteger deletes = new AtomicInteger();
-      final BeforeRecordDeleteListener listener = record -> {
-        deletes.incrementAndGet();
-        return true;
-      };
-      database.getEvents().registerListener(listener);
-      final QueryStatisticsHolder stats = new QueryStatisticsHolder();
-      try {
-        database.transaction(() -> stats.read(database.command("opencypher",
-            "UNWIND range(1, 3) AS i CREATE (n:C13481 {id: i}) SET n:D13481, n:C13481, n.v = i * 10")));
-      } finally {
-        database.getEvents().unregisterListener(listener);
-      }
-      assertThat(deletes.get()).isZero();
-      assertThat(stats.nodesCreated).isEqualTo(3);
-      // C13481 is the node's already: the SET adds D13481 only
-      assertThat(stats.labelsAdded).isEqualTo(6);
-      assertThat(stats.propertiesSet).isEqualTo(6);
-      try (final ResultSet rs = database.query("opencypher", "MATCH (n:C13481:D13481) RETURN labels(n) AS l, n.v AS v ORDER BY v")) {
-        long expected = 10;
-        while (rs.hasNext()) {
-          final Result row = rs.next();
-          assertThat(row.<List<String>>getProperty("l")).containsExactlyInAnyOrder("C13481", "D13481");
-          assertThat(row.<Long>getProperty("v")).isEqualTo(expected);
-          expected += 10;
-        }
-        assertThat(expected).isEqualTo(40L);
-      }
-    }
-
-    // Regression: #13481
-    @Test
     void aLabelTheCreatedNodeInheritsAddsNothing() {
       database.command("sql", "CREATE VERTEX TYPE Base13481");
       database.command("sql", "CREATE VERTEX TYPE Sub13481 EXTENDS Base13481");
@@ -255,6 +222,39 @@ class CypherLabelWriteCostRegressionTest {
       database.transaction(() -> database.command("opencypher", "CREATE (n:A13481N {p: null}) SET n.p = 1, n:B13481N").close());
       try (final ResultSet rs = database.query("opencypher", "MATCH (n:A13481N:B13481N) RETURN n.p AS p")) {
         assertThat(rs.next().<Integer>getProperty("p")).isEqualTo(1);
+      }
+    }
+
+    // Regression: #13481
+    @Test
+    void aLabelWithANotNullPropertyIsWrittenAfterTheItemsBeforeIt() {
+      database.command("sql", "CREATE VERTEX TYPE B13481M");
+      database.command("sql", "CREATE PROPERTY B13481M.p INTEGER (NOTNULL true)");
+      database.transaction(() -> database.command("opencypher", "MERGE (n:A13481M {id: 1}) SET n.p = null, n.p = 1, n:B13481M").close());
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:A13481M:B13481M) RETURN n.p AS p")) {
+        assertThat(rs.next().<Integer>getProperty("p")).isEqualTo(1);
+      }
+    }
+
+    // Regression: #13481
+    @Test
+    void aLabelThatTypesAPropertyIsWrittenAfterTheValueThatFitsIt() {
+      database.command("sql", "CREATE VERTEX TYPE B13481T");
+      database.command("sql", "CREATE PROPERTY B13481T.p INTEGER");
+      database.transaction(() -> database.command("opencypher", "MERGE (n:A13481T {id: 1, p: 'text'}) SET n.p = 1, n:B13481T").close());
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:A13481T:B13481T) RETURN n.p AS p")) {
+        assertThat(rs.next().<Integer>getProperty("p")).isEqualTo(1);
+      }
+    }
+
+    // Regression: #13481
+    @Test
+    void aLabelWithADefaultFillsItAfterTheMapIsWritten() {
+      database.command("sql", "CREATE VERTEX TYPE B13481D");
+      database.command("sql", "CREATE PROPERTY B13481D.q INTEGER (default 7)");
+      database.transaction(() -> database.command("opencypher", "MERGE (n:A13481D {id: 1}) ON CREATE SET n = {id: 1}, n:B13481D").close());
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:A13481D:B13481D) RETURN n.q AS q")) {
+        assertThat(rs.next().<Integer>getProperty("q")).isEqualTo(7);
       }
     }
 

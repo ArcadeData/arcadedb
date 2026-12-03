@@ -29,6 +29,7 @@ import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 
 import java.util.ArrayList;
@@ -51,9 +52,10 @@ import java.util.function.Predicate;
  * #12832) and before the node's first save as after it. A dynamic key or an expression target keeps the
  * {@link SetClauseApplier} path.
  * <p>
- * A static label ({@code SET n:Extra}) is folded too, into the type the node is created with (issue #13481): a label is a
- * type, so the same write on the saved node creates it a second time under the composite type and deletes the first record,
- * with the index entries of both. Created under the composite type, the node is the one {@code CREATE (n:L:Extra)} writes. A
+ * A static label ({@code SET n:Extra}) on the node a MERGE creates is folded too, into the type the node is created with
+ * (issue #13481): a label is a type, so the same write on the saved node creates it a second time under the composite type
+ * and deletes the first record, with the index entries of both. Created under the composite type, the node is the one
+ * {@code CREATE (n:L:Extra)} writes. Only a label that adds no property definition is folded (see {@link #withLabels}); a
  * dynamic label ({@code SET n:$(expr)}) is evaluated per row and keeps the applier path.
  * <p>
  * The map forms matter most (issue #11925): {@code CREATE (n:N) SET n = row} saved every node empty and gave it its
@@ -109,6 +111,10 @@ final class NewNodeSetFolding {
    * of labels they add, as {@code SetClauseApplier} applies a static label item to the saved node: each item in turn, against
    * the node's own labels, a label the node already answers to (its own or an inherited one) adding nothing. The composite
    * types it needs are created as that write creates them.
+   * <p>
+   * {@code null} when a label the items add brings a property definition of its own (a type, a NOTNULL, a default): the other
+   * items are then checked, converted and defaulted against the type the node has at that point of the SET, which is the
+   * pattern's until the label is written, so the node is created under the pattern's type and the SET applied to it after.
    */
   static FoldedType withLabels(final Schema schema, final String typeName, final List<SetClause.SetItem> items) {
     String current = typeName;
@@ -128,6 +134,13 @@ final class NewNodeSetFolding {
         continue;
       current = Labels.ensureCompositeType(schema, allLabels);
       added += newLabels;
+    }
+    if (added > 0) {
+      // Every property the final type knows must be one the pattern's type knows already, the same definition
+      final DocumentType base = schema.getType(typeName);
+      for (final Property property : schema.getType(current).getPolymorphicProperties())
+        if (base.getPolymorphicPropertyIfExists(property.getName()) != property)
+          return null;
     }
     return new FoldedType(current, added);
   }
