@@ -2569,6 +2569,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       if (txCtx != null) {
         db = txCtx.db;
         final Database streamDb = db;
+        // Work queued behind the stream on the transaction's thread belongs to calls that hold a slot and wait for the stream
+        admission.waitedForBy(() -> !txCtx.executor.getQueue().isEmpty());
         // The transaction lifecycle (begin/commit/rollback) stays with the Begin/Commit/Rollback RPCs, exactly
         // like executeQuery - do NOT begin or commit a throwaway read tx here.
         final Future<?> future = submitToActiveTransaction(txCtx, () -> {
@@ -2606,8 +2608,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (serverTimedOut.get()) {
             terminated = true;
             sendStreamWriteTimeout(scso);
+          } else if (admission.refusal() != null) {
+            terminated = true;
+            sendFinalError(responseObserver, mapError(admission.refusal(), "Stream query failed"), "Stream query");
           }
-          return; // terminal already sent (DEADLINE_EXCEEDED) or intentionally omitted (client cancel)
+          return; // terminal already sent (DEADLINE_EXCEEDED, ABORTED) or intentionally omitted (client cancel)
         }
         terminated = true;
         scso.onCompleted();
@@ -2637,6 +2642,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           terminated = true;
           // Never throws, so the transaction outcome below is still applied.
           sendStreamWriteTimeout(scso);
+        } else if (admission.refusal() != null) {
+          terminated = true;
+          sendFinalError(responseObserver, mapError(admission.refusal(), "Stream query failed"), "Stream query");
         }
         if (hasTx) {
           if (tx.getRollback()) {
@@ -2942,8 +2950,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * waits: the slot covers the work of producing a batch, not the time the client takes to read it.
    *
    * @param producesMore true when the stream has more to compute once the client reads on: it takes a slot again before it does,
-   *                     and is refused with the status of any other refused request when none can be had. False when only
-   *                     what is already in hand is left to send
+   *                     and stops, flagging {@code cancelled}, when none can be had: the call ends with the status of any other
+   *                     refused request, whatever its transaction holds untouched. False when only what is already in hand is
+   *                     left to send
    */
   private void waitUntilReady(final ServerCallStreamObserver<?> scso, final AtomicBoolean cancelled,
       final AtomicBoolean serverTimedOut, final CallAdmission admission, final boolean producesMore) {
@@ -2970,8 +2979,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       return;
     }
 
-    if (producesMore && !cancelled.get())
-      admission.admitAgain();
+    if (producesMore && !cancelled.get() && !admission.admitAgain())
+      cancelled.set(true);
   }
 
   /**
@@ -4289,6 +4298,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             (DatabaseInternal) getDatabase(req.getDatabase(), req.getCredentials()));
       else
         try {
+          // Work queued behind the stream on the transaction's thread belongs to calls that hold a slot and wait for the stream
+          admission.waitedForBy(() -> !txCtx.executor.getQueue().isEmpty());
           streamFuture = submitToActiveTransaction(txCtx, () -> {
             streamTimeSeries(call, cancelled, serverTimedOut, admission, req, (DatabaseInternal) txCtx.db);
             return null;
@@ -4323,6 +4334,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         resp.onError(Status.DEADLINE_EXCEEDED
             .withDescription("TimeSeriesQuery aborted: the client transport was not ready in time")
             .asRuntimeException());
+        return;
+      }
+      if (admission.refusal() != null) {
+        // No slot for the next batch: ended like any other refused request
+        terminated = true;
+        resp.onError(mapError(admission.refusal(), "TimeSeriesQuery"));
         return;
       }
       terminated = true;
@@ -4438,8 +4455,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private void streamTimeSeriesRows(final ServerCallStreamObserver<TimeSeriesQueryResult> call,
       final AtomicBoolean cancelled, final AtomicBoolean serverTimedOut, final CallAdmission admission,
-      final TimeSeriesQueryRequest req, final TimeSeriesEngine engine, final List<ColumnDefinition> columns, final long fromTs, final long toTs,
-      final TagFilter tagFilter, final int batchSize) throws Exception {
+      final TimeSeriesQueryRequest req, final TimeSeriesEngine engine, final List<ColumnDefinition> columns, final long fromTs,
+      final long toTs, final TagFilter tagFilter, final int batchSize) throws Exception {
 
     // requireColumnIndices, not resolveColumnIndices: a 'fields' name that matches no column is refused rather
     // than dropped (issue #7675), so a typo cannot silently narrow the projection - or, when NO name resolves,

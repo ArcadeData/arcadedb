@@ -39,6 +39,7 @@ import io.grpc.StatusRuntimeException;
 
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 /**
  * Makes the RPCs of {@code ArcadeDbService} wait for the query admission gate (issue #9518) like the requests of every
@@ -187,17 +188,22 @@ class GrpcAdmissionInterceptor implements ServerInterceptor {
    * the time the client takes to read it.
    * <p>
    * Once {@link #end()} ran, the call is over: nothing is admitted again, whatever thread still asks. {@link #admitAgain()}
-   * refuses with {@link QueryAdmissionException} when no slot can be had, which the stream answers as it answers any other
-   * refused request ({@code ABORTED}). Safe to call from any thread: a statement of a client-managed transaction streams from
-   * the transaction's own thread, not from the thread that admitted the call.
+   * answers {@code false} when no slot can be had, and keeps the refusal ({@link #refusal()}) for the stream to end with, as
+   * it ends with any other refused request ({@code ABORTED}). Safe to call from any thread: a statement of a client-managed
+   * transaction streams from the transaction's own thread, not from the thread that admitted the call.
    */
   static final class CallAdmission {
     /** What a handler that runs outside an admitted call finds: it holds no slot, and none is taken for it. */
     static final CallAdmission NONE = new CallAdmission(true);
 
+    private static final BooleanSupplier NOBODY = () -> false;
+
     // THE SLOT THE CALL HOLDS NOW, NULL WHILE IT WAITS FOR ITS CLIENT
     private final AtomicReference<QueryAdmissionGate.Ticket> held = new AtomicReference<>();
     private volatile boolean                                  ended;
+    // WHETHER OTHER WORK OF THE STREAM'S TRANSACTION WAITS BEHIND IT ON THE TRANSACTION'S THREAD
+    private volatile BooleanSupplier                          waitedFor = NOBODY;
+    private volatile QueryAdmissionException                  refusal;
 
     private CallAdmission(final boolean ended) {
       this.ended = ended;
@@ -217,21 +223,46 @@ class GrpcAdmissionInterceptor implements ServerInterceptor {
 
     /**
      * Takes a slot again, once the client reads on and more of the answer has to be produced. Does nothing when the call holds
-     * one, or is over.
+     * one, or is over. A call whose stream has other work of its transaction queued behind it takes a slot only if one is free
+     * now: that work belongs to calls that hold a slot of their own while they wait for this stream to end, so the queue could
+     * hold this one back until one of them gave up.
      *
-     * @throws QueryAdmissionException when the call waited too long for a slot, found the queue full, or was interrupted
+     * @return false when no slot could be had: the call waited too long for one, found the queue full, was interrupted, or
+     * had to take one at once and none was free. {@link #refusal()} says why
      */
-    void admitAgain() {
+    boolean admitAgain() {
       if (ended || held.get() != null)
-        return;
-      final QueryAdmissionGate.Ticket ticket = QueryAdmissionGate.getInstance().admit();
+        return true;
+      final QueryAdmissionGate.Ticket ticket;
+      try {
+        final QueryAdmissionGate gate = QueryAdmissionGate.getInstance();
+        ticket = waitedFor.getAsBoolean() ? gate.admit(0) : gate.admit();
+      } catch (final QueryAdmissionException e) {
+        refusal = e;
+        return false;
+      }
       if (!held.compareAndSet(null, ticket)) {
         ticket.close();
-        return;
+        return true;
       }
       // THE CALL ENDED WHILE THIS ONE WAITED FOR ITS SLOT: NOBODY CLOSES IT BUT THIS THREAD
       if (ended)
         giveBack();
+      return true;
+    }
+
+    /** Why {@link #admitAgain()} found no slot, or {@code null}. */
+    QueryAdmissionException refusal() {
+      return refusal;
+    }
+
+    /**
+     * Tells whether other work of the stream's transaction waits behind the stream on the transaction's thread. Ignored by a
+     * call that is over, which includes {@link #NONE}: that one is shared.
+     */
+    void waitedForBy(final BooleanSupplier waitedFor) {
+      if (!ended)
+        this.waitedFor = waitedFor;
     }
 
     /** Gives the slot back for good: the call is closed, or the handler returned. */

@@ -21,11 +21,13 @@ package com.arcadedb.server.grpc;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
+import com.arcadedb.server.ServerPlugin;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Status;
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
+import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,6 +36,7 @@ import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.ToIntFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -237,6 +240,78 @@ public class GrpcStreamSlotWhileReaderWaitsIT extends BaseGrpcServerTest {
     });
   }
 
+  /**
+   * A commit of the transaction the stream runs in takes the slot the stream gave back, and waits for the stream on the
+   * transaction's thread. The stream, once its client reads on, has to take a slot for its next batch: it must not queue for the
+   * one the commit holds, or the two wait for each other until the queue gives up. It ends ABORTED at once, and what the
+   * transaction holds is committed all the same.
+   */
+  @Test
+  void aStreamQueryInsideATransactionDoesNotQueueForTheSlotOfACommitWaitingBehindIt() throws Exception {
+    GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(120_000L);
+    final TransactionContext transaction = TransactionContext.newBuilder()
+        .setTransactionId(blocking.beginTransaction(
+            BeginTransactionRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).build()).getTransactionId())
+        .setDatabase(getDatabaseName())
+        .build();
+    final ReadingClient<StreamQueryRequest, QueryResult> client = new ReadingClient<>(QueryResult::getRecordsCount);
+    final CountDownLatch committed = new CountDownLatch(1);
+    final AtomicReference<CommitTransactionResponse> commit = new AtomicReference<>();
+    try {
+      blocking.executeCommand(ExecuteCommandRequest.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setCredentials(credentials())
+          .setTransaction(transaction)
+          .setCommand("INSERT INTO " + DOCUMENT_TYPE + " SET i = -1, pad = '" + UNCOMMITTED_PAD + "'")
+          .build());
+
+      final int baseline = gate.getRunning();
+      stub.streamQuery(streamQuery("SELECT FROM " + DOCUMENT_TYPE + " ORDER BY i", StreamQueryRequest.RetrievalMode.CURSOR, transaction),
+          client);
+      assertWaitsWithoutASlot(client, baseline);
+
+      final ArcadeDbGrpcService.TransactionContext running = service().getActiveTransactionForTesting(transaction.getTransactionId());
+      stub.commitTransaction(CommitTransactionRequest.newBuilder().setCredentials(credentials()).setTransaction(transaction).build(),
+          new StreamObserver<>() {
+            @Override
+            public void onNext(final CommitTransactionResponse value) {
+              commit.set(value);
+            }
+
+            @Override
+            public void onError(final Throwable t) {
+              committed.countDown();
+            }
+
+            @Override
+            public void onCompleted() {
+              committed.countDown();
+            }
+          });
+      await().atMost(Duration.ofSeconds(30)).until(() -> running.executor.getQueue().size() == 1);
+      assertThat(gate.getRunning()).as("the commit holds the only slot while it waits for the stream").isEqualTo(baseline + 1);
+
+      client.resume();
+
+      assertThat(client.closed.await(30, TimeUnit.SECONDS)).as("the stream ended instead of queueing for the slot").isTrue();
+      assertThat(client.terminal.getCode()).isEqualTo(Status.Code.ABORTED);
+      assertThat(committed.await(30, TimeUnit.SECONDS)).as("the commit ran once the stream was gone").isTrue();
+      assertThat(commit.get()).isNotNull();
+      assertThat(commit.get().getCommitted()).as("the transaction was not ended with the stream").isTrue();
+      assertThat(getServerDatabase(0, getDatabaseName()).countType(DOCUMENT_TYPE, false)).as("the row only the transaction had")
+          .isEqualTo(ROWS + 1);
+      await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(gate.getRunning()).isEqualTo(baseline));
+    } catch (final Throwable failure) {
+      client.cancel();
+      try {
+        rollback(transaction);
+      } catch (final RuntimeException e) {
+        failure.addSuppressed(e);
+      }
+      throw failure;
+    }
+  }
+
   /** The stream is blocked on the transport: it is listed, holds no slot, and the one slot of the gate serves another client. */
   private void assertWaitsWithoutASlot(final ReadingClient<?, ?> client, final int baseline) throws InterruptedException {
     assertThat(client.firstMessage.await(30, TimeUnit.SECONDS)).as("the stream answered a first batch").isTrue();
@@ -324,6 +399,13 @@ public class GrpcStreamSlotWhileReaderWaitsIT extends BaseGrpcServerTest {
       }
       assertThat(blocking.timeSeriesWrite(write.build()).getWritten()).isEqualTo(chunk);
     }
+  }
+
+  private ArcadeDbGrpcService service() {
+    for (final ServerPlugin plugin : getServer(0).getPlugins())
+      if (plugin instanceof GrpcServerPlugin grpc)
+        return grpc.getService();
+    throw new IllegalStateException("The gRPC plugin is not running");
   }
 
   private GrpcTestAuthInterceptor authentication() {

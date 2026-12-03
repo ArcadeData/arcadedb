@@ -31,6 +31,7 @@ import io.grpc.Status;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
@@ -194,6 +195,7 @@ class GrpcAdmissionInterceptorTest {
   @Test
   void aStreamRefusedItsSlotAgainFailsWithNothingHeld() throws Exception {
     final StreamCall call = new StreamCall();
+    final AtomicReference<Boolean> admittedAgain = new AtomicReference<>();
     final AtomicReference<Throwable> refusal = new AtomicReference<>();
     final AtomicInteger runningWhenRefused = new AtomicInteger(-1);
     CompletableFuture.runAsync(() -> {
@@ -204,11 +206,8 @@ class GrpcAdmissionInterceptorTest {
               final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
               admission.giveBack();
               try (final QueryAdmissionGate.Ticket ignored = holdTheSlotOnAnotherThread()) {
-                try {
-                  admission.admitAgain();
-                } catch (final QueryAdmissionException e) {
-                  refusal.set(e);
-                }
+                admittedAgain.set(admission.admitAgain());
+                refusal.set(admission.refusal());
                 runningWhenRefused.set(gate.getRunning());
               }
               c.close(Status.ABORTED, new Metadata());
@@ -218,8 +217,45 @@ class GrpcAdmissionInterceptorTest {
       listener.onHalfClose();
     }).get(30, TimeUnit.SECONDS);
 
+    assertThat(admittedAgain.get()).isFalse();
     assertThat(refusal.get()).isInstanceOf(QueryAdmissionException.class);
     assertThat(runningWhenRefused.get()).as("the slot of the other request only").isEqualTo(1);
+    assertThat(gate.getRunning()).isZero();
+  }
+
+  /**
+   * Work of the stream's transaction queued behind it belongs to calls that hold a slot of their own while they wait for the
+   * stream to end: the stream takes a slot only if one is free at once, and does not queue for one of theirs. The hang detector
+   * is the test's only clock: a stream that queued would wait for the 30 s of the queue.
+   */
+  @Test
+  @Timeout(20)
+  void aStreamWithWorkQueuedBehindItTakesASlotOnlyIfOneIsFree() throws Exception {
+    GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(30_000L);
+    final StreamCall call = new StreamCall();
+    final AtomicReference<Boolean> whileHeld = new AtomicReference<>();
+    final AtomicReference<Boolean> whileFree = new AtomicReference<>();
+    CompletableFuture.runAsync(() -> {
+      final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
+          (c, h) -> new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+              final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
+              admission.waitedForBy(() -> true);
+              admission.giveBack();
+              try (final QueryAdmissionGate.Ticket ignored = holdTheSlotOnAnotherThread()) {
+                whileHeld.set(admission.admitAgain());
+              }
+              whileFree.set(admission.admitAgain());
+              c.close(Status.OK, new Metadata());
+            }
+          });
+      listener.onMessage(StreamQueryRequest.getDefaultInstance());
+      listener.onHalfClose();
+    }).get(15, TimeUnit.SECONDS);
+
+    assertThat(whileHeld.get()).as("no wait for the slot another request holds").isFalse();
+    assertThat(whileFree.get()).as("a free slot is taken").isTrue();
     assertThat(gate.getRunning()).isZero();
   }
 
