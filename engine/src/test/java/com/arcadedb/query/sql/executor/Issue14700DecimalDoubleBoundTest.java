@@ -197,6 +197,33 @@ class Issue14700DecimalDoubleBoundTest extends TestHelper {
   }
 
   @Test
+  void aWidenedPrefixSeekOfMoreThanOneBatchOfEntriesIsStreamedAndAnswersEachRowOnce() {
+    // a prefix is less selective than a whole key: past ConsistentKeyLookup.MAX_ENTRIES its rest is streamed as the caller pulls,
+    // so a LIMIT stops the read early, and the keys around a double are read the same way (a read whole would buffer the range)
+    database.command("sql", "CREATE VERTEX TYPE CP");
+    database.command("sql", "CREATE PROPERTY CP.id INTEGER");
+    database.command("sql", "CREATE PROPERTY CP.m DECIMAL");
+    database.command("sql", "CREATE PROPERTY CP.j INTEGER");
+    database.command("sql", "CREATE INDEX ON CP (m, j) NOTUNIQUE");
+    final int rows = 600;
+    database.transaction(() -> {
+      for (int i = 0; i < rows; i++)
+        database.newVertex("CP").set("id", i, "m", i % 2 == 0 ? new BigDecimal("0.3") : new BigDecimal("0.30000000000000001"), "j", i).save();
+      database.newVertex("CP").set("id", rows, "m", new BigDecimal("0.5"), "j", 0).save();
+    });
+    final List<Integer> expected = new ArrayList<>();
+    for (int i = 0; i < rows; i++)
+      expected.add(i);
+
+    final String all = "UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id ORDER BY id";
+    assertThat(cypherProfile(all)).as("the prefix of the composite index is sought").contains("prefix: m");
+    assertThat(cypherIds(all)).containsExactlyElementsOf(expected);
+    assertThat(cypherIds("UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x RETURN n.id AS id LIMIT 1")).hasSize(1);
+    assertThat(cypherIds("UNWIND [0.3] AS x MATCH (n:CP) WHERE n.m = x AND n.j >= 590 RETURN n.id AS id ORDER BY id"))
+        .containsExactly(590, 591, 592, 593, 594, 595, 596, 597, 598, 599);
+  }
+
+  @Test
   void aCompositeIndexAnswersAsTheScanDoes() {
     for (final String type : new String[] { "CI", "CN" }) {
       database.command("sql", "CREATE VERTEX TYPE " + type);
@@ -269,6 +296,14 @@ class Issue14700DecimalDoubleBoundTest extends TestHelper {
       softly.assertThat(cypherIds("MATCH (n:CI) WHERE n.m >= $p AND n.m <= $p RETURN n.id AS id ORDER BY id", "p", 0.3d))
           .containsExactly(1, 2, 7);
     });
+  }
+
+  private String cypherProfile(final String query) {
+    try (final ResultSet rs = database.query("opencypher", "PROFILE " + query)) {
+      while (rs.hasNext())
+        rs.next();
+      return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
   }
 
   private List<Integer> cypherIds(final String query, final Object... parameters) {

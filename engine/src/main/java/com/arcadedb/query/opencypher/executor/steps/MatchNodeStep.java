@@ -1036,9 +1036,10 @@ public class MatchNodeStep extends AbstractExecutionStep {
       usedIndexName = index.getTypeName() + "[" + String.join(", ", propertyNames) + "]";
       return lookupByKey(index, label, propertyNames, propertyValues);
     }
+    // the keys around a DOUBLE or FLOAT value are read as the prefix is: up to MAX_ENTRIES whole, the rest streamed
     final Iterator<Identifiable> seek = hasLossyDecimalKey(index, propertyValues) ?
         rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
-            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), true) :
+            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), false) :
         prefixSeek(index, label, propertyValues);
     if (seek != null)
       usedIndexName = index.getTypeName() + "[" + String.join(", ", index.getPropertyNames()) + "], prefix: "
@@ -1306,7 +1307,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
    *
    * @param readWhole true to read every entry before returning, as {@link #lookupByKey} does for the entries of one key: the keys
    *                  around a value are not a range a statement that writes the key can be left to walk, as an entry it moves could
-   *                  be read again past the entries read first
+   *                  be read again past the entries read first. False for a prefix, which streams what is past
+   *                  {@link ConsistentKeyLookup#MAX_ENTRIES} so that a LIMIT stops the read early
    */
   private Iterator<Identifiable> rangeSeek(final TypeIndex index, final String label, final Object[] from, final Object[] to,
       final boolean readWhole) {
