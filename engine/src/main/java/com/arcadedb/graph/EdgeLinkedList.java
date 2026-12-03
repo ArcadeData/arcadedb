@@ -707,16 +707,16 @@ public class EdgeLinkedList {
     // A chunk the removal empties is deleted and the chain relinked around it, from the chunk in front of it (see updateSegment),
     // which has to be found in THIS chain: a striped list keeps several chains for one vertex, and the located chunk can be in
     // another one, whose own removal then takes the entry out. Counted only when the content is small enough to be one entry
+    // Read-only probe above, anchored write below: the same two steps as the walk (#5155). What the removal leaves is read on the
+    // anchored copy, which a concurrent commit may have changed since the probe
+    final EdgeSegment modifiable = loadChunkForWrite(chunkRID);
     RID inFront = null;
-    if (!chunkRID.equals(lastSegment.getIdentity()) && chunk.getUsed() - MutableEdgeSegment.CONTENT_START_POSITION <= MAX_ENTRY_SIZE
-        && chunk.count(null) < 2) {
+    if (!chunkRID.equals(lastSegment.getIdentity())
+        && modifiable.getUsed() - MutableEdgeSegment.CONTENT_START_POSITION <= MAX_ENTRY_SIZE && modifiable.count(null) < 2) {
       inFront = chunkInFrontOf(chunkRID);
       if (inFront == null)
         return false;
     }
-
-    // Read-only probe above, anchored write below: the same two steps as the walk (#5155)
-    final EdgeSegment modifiable = loadChunkForWrite(chunkRID);
     if (modifiable.removeEdge(rid) == 0)
       return false;
     updateSegment(modifiable, inFront);

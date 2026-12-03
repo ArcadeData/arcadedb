@@ -229,6 +229,46 @@ class CypherLabelWriteCostRegressionTest {
     }
   }
 
+  /** What the statement answered before the label was folded into the created node: the cases the folding must leave alone. */
+  @Nested
+  class FoldedLabelKeepsTheStatementsAnswer extends TestHelper {
+
+    // Regression: #13481
+    @Test
+    void anotherElementOfTheCreateReadsTheLabelsTheNodeHadBeforeTheSet() {
+      database.transaction(() -> database.command("opencypher",
+          "CREATE (n:A13481R), (m:Snapshot13481R {seen: labels(n)}) SET n:B13481R").close());
+      try (final ResultSet rs = database.query("opencypher", "MATCH (m:Snapshot13481R) RETURN m.seen AS seen")) {
+        assertThat(rs.next().<List<String>>getProperty("seen")).containsExactly("A13481R");
+      }
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:A13481R:B13481R) RETURN count(n) AS c")) {
+        assertThat(rs.next().<Long>getProperty("c")).isEqualTo(1L);
+      }
+    }
+
+    // Regression: #13481
+    @Test
+    void aNullOfThePatternIsCheckedAgainstTheLabelsOfThePattern() {
+      database.command("sql", "CREATE VERTEX TYPE A13481N");
+      database.command("sql", "CREATE VERTEX TYPE B13481N");
+      database.command("sql", "CREATE PROPERTY B13481N.p INTEGER (NOTNULL true)");
+      database.transaction(() -> database.command("opencypher", "CREATE (n:A13481N {p: null}) SET n.p = 1, n:B13481N").close());
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:A13481N:B13481N) RETURN n.p AS p")) {
+        assertThat(rs.next().<Integer>getProperty("p")).isEqualTo(1);
+      }
+    }
+
+    // Regression: #13481
+    @Test
+    void aMergePathIsBoundWhenTheOnCreateSetReadsIt() {
+      database.transaction(() -> database.command("opencypher",
+          "MERGE p = (n:A13481P {id: 1}) ON CREATE SET n:B13481P, n.hadPath = (p IS NOT NULL)").close());
+      try (final ResultSet rs = database.query("opencypher", "MATCH (n:A13481P:B13481P) RETURN n.hadPath AS hadPath")) {
+        assertThat(rs.next().<Boolean>getProperty("hadPath")).isTrue();
+      }
+    }
+  }
+
   /** The counters of the statistics of the last statement read. */
   private static final class QueryStatisticsHolder {
     private int nodesCreated;

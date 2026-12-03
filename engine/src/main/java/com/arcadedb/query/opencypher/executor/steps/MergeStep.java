@@ -1837,7 +1837,16 @@ public class MergeStep extends AbstractExecutionStep {
 
   private boolean isOnCreateSetFoldable(final String variable) {
     return mergeClause.hasOnCreateSet()
-        && NewNodeSetFolding.isFoldable(mergeClause.getOnCreateSet(), variable::equals, List.of(variable), true);
+        && NewNodeSetFolding.isFoldable(mergeClause.getOnCreateSet(), variable::equals, createdVariables(variable), true);
+  }
+
+  /**
+   * What a single-node MERGE binds when it creates: the node, and the path variable of {@code MERGE p = (n ...)}, which is bound
+   * only once the node is created. A folded value reading either would be evaluated before it is bound.
+   */
+  private List<String> createdVariables(final String variable) {
+    final String pathVariable = mergeClause.getPathPattern().getPathVariable();
+    return pathVariable != null ? List.of(variable, pathVariable) : List.of(variable);
   }
 
   /**
@@ -1853,7 +1862,7 @@ public class MergeStep extends AbstractExecutionStep {
     final PathPattern pathPattern = mergeClause.getPathPattern();
     if (pathPattern.isSingleNode()) {
       final String variable = pathPattern.getFirstNode().getVariable();
-      if (variable == null || !NewNodeSetFolding.isFoldable(setClause, variable::equals, List.of(variable), true))
+      if (variable == null || !NewNodeSetFolding.isFoldable(setClause, variable::equals, createdVariables(variable), true))
         return false;
       // Folded after ON CREATE SET, so that one has to fold as well: a created node takes both in one write or neither
       if (mergeClause.hasOnCreateSet() && !isOnCreateSetFoldable(variable))

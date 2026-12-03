@@ -120,7 +120,10 @@ public class CreateStep extends AbstractExecutionStep {
           created.add(pattern.getRelationship(i).getVariable());
     }
 
-    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created, true))
+    // A label is folded only when the node is all the clause creates: another element of it could read the node's labels before
+    // the SET, and would see them with the label already written
+    final boolean labels = createClause.getPathPatterns().size() == 1 && createClause.getPathPatterns().getFirst().isSingleNode();
+    if (!NewNodeSetFolding.isFoldable(setClause, targets::contains, created, labels))
       return false;
 
     final Map<String, List<SetClause.SetItem>> byVariable = new HashMap<>();
@@ -440,6 +443,7 @@ public class CreateStep extends AbstractExecutionStep {
     // unlabelled CREATE does). Passing the sentinel through it as though it were a written label would collide
     // with that guard on every unlabelled CREATE.
     String typeName;
+    final String patternTypeName;
     if (nodePattern.hasLabels()) {
       // Every label here is one this statement introduces, so this is where a label that cannot become a type
       // name is refused - ensureCompositeType sees resulting label sets, which may legitimately contain a
@@ -450,6 +454,7 @@ public class CreateStep extends AbstractExecutionStep {
       typeName = Labels.NO_LABEL_TYPE;
       context.getDatabase().getSchema().getOrCreateVertexType(Labels.NO_LABEL_TYPE);
     }
+    patternTypeName = typeName;
 
     final List<SetClause.SetItem> folded =
         absorbedSetItems != null && nodePattern.getVariable() != null ? absorbedSetItems.get(nodePattern.getVariable()) : null;
@@ -466,10 +471,14 @@ public class CreateStep extends AbstractExecutionStep {
     // Set properties from pattern
     if (nodePattern.hasProperties()) {
       final long startProps = context.isProfiling() ? System.nanoTime() : 0;
+      // A null of the pattern is checked against the type of its labels: a NOTNULL property of a label the SET adds is the SET's
+      // to fill, as when the SET is applied to the saved node (issue #13481)
+      final DocumentType nullCheckType =
+          typeName.equals(patternTypeName) ? vertex.getType() : context.getDatabase().getSchema().getType(patternTypeName);
       if (nodePattern.getPropertiesParameterName() != null)
-        setPropertiesFromParameter(vertex, nodePattern.getPropertiesParameterName());
+        setPropertiesFromParameter(vertex, nodePattern.getPropertiesParameterName(), nullCheckType);
       else
-        setProperties(vertex, nodePattern.getProperties(), currentResult);
+        setProperties(vertex, nodePattern.getProperties(), currentResult, nullCheckType);
       if (context.isProfiling())
         propertyEvaluationTime += System.nanoTime() - startProps;
     }
@@ -563,7 +572,8 @@ public class CreateStep extends AbstractExecutionStep {
    * - ParameterReference objects (to be resolved from context parameters)
    * - Expression objects (to be evaluated in the context of the current result)
    */
-  private void setProperties(final MutableDocument document, final Map<String, Object> properties, final Result currentResult) {
+  private void setProperties(final MutableDocument document, final Map<String, Object> properties, final Result currentResult,
+      final DocumentType nullCheckType) {
     for (final Map.Entry<String, Object> entry : properties.entrySet()) {
       // Intern property names to reduce string allocations in bulk operations
       final String key = entry.getKey().intern();
@@ -594,7 +604,7 @@ public class CreateStep extends AbstractExecutionStep {
       if (value != null)
         document.set(key, convertTemporalForStorage(value, key, rawValue));
       else
-        DocumentValidator.requireNullAllowed(document.getType(), key, null);
+        DocumentValidator.requireNullAllowed(nullCheckType, key, null);
     }
   }
 
@@ -602,13 +612,13 @@ public class CreateStep extends AbstractExecutionStep {
    * Sets properties on a document from a parameter that resolves to a map at runtime.
    * Used for bare parameter properties syntax (e.g., CREATE (n:User $props)).
    */
-  private void setPropertiesFromParameter(final MutableDocument document, final String parameterName) {
+  private void setPropertiesFromParameter(final MutableDocument document, final String parameterName, final DocumentType nullCheckType) {
     for (final Map.Entry<String, Object> entry : propertiesParameter(parameterName, "node").entrySet()) {
       final Object value = entry.getValue();
       if (value != null)
         document.set(entry.getKey(), convertTemporalForStorage(value, entry.getKey(), parameterName));
       else
-        DocumentValidator.requireNullAllowed(document.getType(), entry.getKey(), null);
+        DocumentValidator.requireNullAllowed(nullCheckType, entry.getKey(), null);
     }
   }
 
