@@ -4534,9 +4534,11 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       emitted++;
 
       if (timeSeriesBatchIsFull(batch.size(), batchBytes, batchSize)) {
-        // More rows follow when they are read lazily, which a stream with no limit of its own does: they are read from the engine
-        // under a slot, taken again once the client reads on. A stream with a limit holds its rows already
-        emitTimeSeriesBatch(call, cancelled, serverTimedOut, admission, !clientLimited, TimeSeriesQueryResult.newBuilder()
+        // More rows follow when they are read lazily, which a stream with no limit of its own does, and one is left to read: they
+        // are read from the engine under a slot, taken again once the client reads on. Asked here, with the slot still held. A
+        // stream with a limit holds its rows already
+        final boolean readsMore = !clientLimited && rows.hasNext();
+        emitTimeSeriesBatch(call, cancelled, serverTimedOut, admission, readsMore, TimeSeriesQueryResult.newBuilder()
             .setType(req.getType())
             .addAllColumns(columnNames)
             .addAllRows(batch)
