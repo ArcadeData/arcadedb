@@ -3794,8 +3794,13 @@ public class PostgresNetworkExecutor extends Thread {
 
           if (DEBUG)
             LogManager.instance().log(this, Level.INFO, "PSQL: bind deserializing param %d typeCode=%d formatCode=%d (thread=%s)",
-                i, typeCode, formatCode, Thread.currentThread().getId());
-          portal.parameterValues.add(PostgresType.deserialize(typeCode, formatCode, paramValue));
+                i, typeCode, formatCode, Thread.currentThread().threadId());
+          try {
+            portal.parameterValues.add(PostgresType.deserialize(typeCode, formatCode, paramValue));
+          } catch (final PostgresType.UnsupportedTypeException e) {
+            // the row type of a relation is named in pg_type, so the refusal names it too (issue #13978)
+            throw e.withRowType(PostgresCatalog.rowTypeNameOf(database, typeCode));
+          }
           if (DEBUG)
             LogManager.instance().log(this, Level.INFO, "PSQL: bind param %d deserialized (thread=%s)", i, Thread.currentThread().getId());
         }
@@ -5203,7 +5208,8 @@ public class PostgresNetworkExecutor extends Thread {
     // A refused SET/DISCARD is text the protocol layer wrote, with no user data in it, and the explanation is what the
     // client is owed; it is also a client mistake, never a server fault (issue #9327). A refused catalog query is the same: text
     // this server wrote, with at most the relation the client named in it (issue #10371). So is a refused language marker,
-    // with at most the language name the client sent. So is a refused parameter type, with only the OID the client sent (issue #12312)
+    // with at most the language name the client sent. So is a refused parameter type, with only the OID the client sent (issue #12312) and, for
+    // the row type of a relation the user may read, the name pg_type answers that user with (issue #13978)
     if (!server.isProductionMode() || cause instanceof PostgresSessionSettings.SettingException
         || cause instanceof PostgresCatalog.Refusal || cause instanceof PostgresQueryLanguages.Refusal
         || cause instanceof PostgresType.UnsupportedTypeException)
