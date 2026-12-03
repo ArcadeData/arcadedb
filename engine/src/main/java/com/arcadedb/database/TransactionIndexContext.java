@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
@@ -1291,7 +1292,7 @@ public class TransactionIndexContext {
             // points to a record or bucket that no longer exists - see issue #4501) AND MUST BE REPAIRED INSTEAD OF FAILING THE WRITE.
             database.lookupByRID(firstEntry.getIdentity(), true);
             // NO EXCEPTION = RECORD EXISTS = REAL DUPLICATED KEY
-            throw new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
+            throw claimedKeyRefusal(idx, key, firstEntry.getIdentity(), deleted);
 
           } catch (final RecordNotFoundException e) {
             // #5279: "not found" is only evidence of a dirty index when the record is missing from the COMMITTED
@@ -1301,7 +1302,7 @@ public class TransactionIndexContext {
             // transaction committed into it. Repairing then would silently delete a HEALTHY index entry and let a
             // duplicate key through: the key is really taken, so fail like any other duplicate.
             if (existsInCommittedState(firstEntry.getIdentity()))
-              throw new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
+              throw claimedKeyRefusal(idx, key, firstEntry.getIdentity(), deleted);
 
             // INDEX DIRTY: THE RECORD WAS DELETED OR ITS BUCKET IS GONE, REMOVE THE DANGLING ENTRY TO FIX THE INDEX
             LogManager.instance()
@@ -1316,6 +1317,24 @@ public class TransactionIndexContext {
       }
     }
     return false;
+  }
+
+  /**
+   * The refusal of a key that a committed record holds while this transaction claims it (issue #14071). It is a duplicate, unless
+   * this transaction takes the same key off a record in the same commit ({@code removedByThisTransaction}): the committed index no
+   * longer holds the key under that record, so a concurrent transaction that committed first changed or deleted it and gave the key
+   * to the record found here. The removal this transaction queued was based on a state that no longer exists, which is a conflict
+   * with that commit, and the retryable one: a retry reads the new state, where the key is the other record's. A key that was never
+   * a key of this transaction's records stays a duplicate.
+   */
+  private static RuntimeException claimedKeyRefusal(final Index idx, final IndexKey key, final RID holder,
+      final Set<RID> removedByThisTransaction) {
+    if (removedByThisTransaction != null && !removedByThisTransaction.isEmpty())
+      return new ConcurrentModificationException(
+          "The key " + Arrays.toString(key.keyValues) + " of the unique index '" + idx.getName() + "' that this transaction takes off "
+              + removedByThisTransaction + " is held by " + holder
+              + ", to which a concurrent transaction gave it since this transaction read the record it removes. Please retry the operation");
+    return new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), holder);
   }
 
   /**
