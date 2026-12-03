@@ -1296,7 +1296,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
     final List<Identifiable> found = new ArrayList<>();
     IndexCursor rest = null;
     try {
-      final IndexCursor cursor = index.range(true, prefix, true, prefix, true);
+      // The guarded range: past the entries read whole below, the rest streams to a caller that has no scan to fall back on, and
+      // it must raise rather than end early when a concurrent DDL changes the index meanwhile (issue #14062)
+      final IndexCursor cursor = index.rangeForQuery(true, prefix, true, prefix, true);
       try {
         // Up to MAX_ENTRIES entries are read whole, as seekKeys does; a prefix is less selective than a whole key, so past
         // that the rest streams as the caller pulls and a LIMIT stops the read early

@@ -130,7 +130,9 @@ public final class IndexMinMaxStep extends AbstractExecutionStep {
     if (filter != null)
       return readEndOfRange(context, index);
 
-    final IndexCursor cursor = index.iterator(!max);
+    // The first entry from the end is the answer, so the stream is never read to its end: the guarded cursor refuses an index a
+    // concurrent DDL is changing instead of answering from the sub-indexes it still has (issue #14062)
+    final IndexCursor cursor = index.iteratorForQuery(!max);
     try {
       while (cursor.hasNext()) {
         try {
