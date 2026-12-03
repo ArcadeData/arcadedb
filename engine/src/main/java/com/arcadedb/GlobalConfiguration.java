@@ -2597,9 +2597,11 @@ public enum GlobalConfiguration {
           + "legitimately import from internal hosts", Boolean.class, true),
 
   SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS("arcadedb.server.security.importAllowedLocalPaths", SCOPE.SERVER,
-      "Comma-separated list of directories the SQL `IMPORT DATABASE` command is allowed to read local files from (`file://` "
-          + "and plain paths). When empty (default) no restriction is applied. When set, any import from a path outside the "
-          + "listed directories is rejected, mitigating arbitrary local file read. `classpath://` resources are always allowed",
+      "Comma-separated list of directories the SQL `IMPORT DATABASE` command and the openCypher `LOAD CSV` clause are allowed to "
+          + "read local files from (`file://` and plain paths). When set, a path outside the listed directories is refused to "
+          + "every user. When empty (default), local paths are available to the server administrator (root) and refused to every "
+          + "other user; an embedded application with no user keeps them. To give the users of a server local files again, list "
+          + "the directories they may read. `classpath://` resources of `IMPORT DATABASE` are always allowed",
       String.class, ""),
 
   // HA

@@ -33,6 +33,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.security.LocalSourceAccess;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.utility.IPAddressBlocklist;
 import com.arcadedb.utility.SafeHttpFetcher;
@@ -286,6 +287,13 @@ public class LoadCSVStep extends AbstractExecutionStep {
       filePath = url;
 
     filePath = resolveAndValidatePath(filePath, context);
+
+    // The same rule as IMPORT DATABASE (LocalSourceAccess): the directories listed in importAllowedLocalPaths confine every user,
+    // and with none listed a user that is not the server administrator has no local file. Checked on the path as it will be
+    // opened, and before anything is opened, so the answer does not depend on the file being there.
+    LocalSourceAccess.check("LOAD CSV", filePath,
+        context.getDatabase().getConfiguration().getValueAsString(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS),
+        LocalSourceAccess.currentUser(context.getDatabase()));
     return checkingBeforeRead(new FileInputStream(filePath), WorkGuard.forCommandDeadline(context));
   }
 
