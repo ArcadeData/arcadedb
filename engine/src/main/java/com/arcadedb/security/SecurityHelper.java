@@ -146,11 +146,14 @@ public final class SecurityHelper {
    * internal caller, never an anonymous request - the server binds the user before a query is planned. Stated here
    * because the default is only safe while that holds: a caller reusing this from somewhere a request CAN arrive
    * without a user would be reading "allow everything" as "allow this one".
+   * <p>
+   * Only while the database is open, as for {@code LocalDatabase.checkPermissionsOnFile}: closing a database removes the context
+   * of every thread, the user a request bound included, so a closed database with no bound user answers no.
    */
   public static boolean canAccessFile(final DatabaseInternal database, final int fileId, final SecurityDatabaseUser.ACCESS access) {
     final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
     final SecurityDatabaseUser user = dbContext == null ? null : dbContext.getCurrentUser();
-    return user == null || user.requestAccessOnFile(fileId, access);
+    return user != null ? user.requestAccessOnFile(fileId, access) : database.isOpen();
   }
 
   /**
