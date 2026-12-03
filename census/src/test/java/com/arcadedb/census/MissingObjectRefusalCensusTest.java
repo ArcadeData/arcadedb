@@ -150,6 +150,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/ServerControlPlane#resolveBackupFile", FILE),
       Map.entry("server/monitor/ServerQueryProfiler#loadSavedRun", FILE),
       Map.entry("server/grpc/GrpcServerPlugin#resolveTlsCertKey", FILE),
+      Map.entry("server/grpc/GrpcServerPlugin#resolveTrustCertificate", FILE),
       Map.entry("utility/FileUtils#resolveAsTheFileSystemDoes", FILE),
       Map.entry("serializer/BinarySerializer#toClass", DEPLOYMENT),
       Map.entry("schema/trigger/JavaClassTriggerExecutor#<init>", DEPLOYMENT),

@@ -33,6 +33,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.integration.backup.BackupException;
 import com.arcadedb.integration.importer.ImportException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -44,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.InvocationTargetException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -150,6 +152,35 @@ class Issue13942ImportRefusalStatusIT extends BaseGraphServerTest {
       final AbstractServerHttpHandler.ErrorClassification classification = handler.classifyError(wrapped);
 
       assertThat(classification.status()).as(fault.get().getClass().getSimpleName()).isEqualTo(500);
+    }
+  }
+
+  /**
+   * Only the wrappers that carry no classification of their own are looked through: the failure of a statement that names what it
+   * was doing (the {@code BACKUP} statement raises a {@link CommandExecutionException} around the reflective call into the
+   * integration module) keeps the 500 of issue #2244, whatever refusal the module raised under it.
+   */
+  @Test
+  void aStatementFailureUnderAnotherWrapperStaysA500() {
+    final ClassifyingHandler handler = new ClassifyingHandler(getServer(0).getHttpServer());
+
+    final RuntimeException refusal = new IllegalArgumentException("Backup file cannot contain path change because the directory is specified",
+        new IOException("Invalid file name '../backup.zip'"));
+    final BackupException backupFailure = new BackupException("Error during backup of database 'shop' to file 'file://../backup.zip'",
+        refusal);
+
+    final List<RuntimeException> shapes = List.of(//
+        // what the BACKUP statement raises: the reflective call is not unwrapped
+        new CommandExecutionException("Backup failed for database 'shop' to directory 'x'", new InvocationTargetException(backupFailure)),
+        new CommandExecutionException("Backup failed for database 'shop' to directory 'x'", backupFailure),
+        new TransactionException("Error on executing command",
+            new CommandExecutionException("Backup failed for database 'shop' to directory 'x'", new InvocationTargetException(backupFailure))));
+
+    for (final RuntimeException shape : shapes) {
+      final AbstractServerHttpHandler.ErrorClassification classification = handler.classifyError(shape);
+
+      assertThat(classification.status()).as(describe(shape)).isEqualTo(500);
+      assertThat(classification.reported()).as(describe(shape)).isInstanceOf(CommandExecutionException.class);
     }
   }
 
