@@ -23,8 +23,10 @@ import com.arcadedb.function.cypher.CypherFunctionDefinition;
 import com.arcadedb.function.cypher.CypherFunctionLibraryDefinition;
 import com.arcadedb.function.polyglot.JavascriptFunctionDefinition;
 import com.arcadedb.function.polyglot.JavascriptFunctionLibraryDefinition;
+import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.function.sql.SQLFunctionDefinition;
 import com.arcadedb.function.sql.SQLFunctionLibraryDefinition;
+import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 
 import java.util.Locale;
 
@@ -37,6 +39,9 @@ import java.util.Locale;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public class FunctionLibraryFactory {
+  /** The library name that spells a SQL function in a Cypher call: {@code sql.abs} */
+  private static final String SQL_NAMESPACE = "sql";
+
   private FunctionLibraryFactory() {
   }
 
@@ -76,6 +81,31 @@ public class FunctionLibraryFactory {
       throw new IllegalArgumentException(
           "Cannot define a '" + language + "' function in library '" + library.getName() + "': it is a '" + libraryLanguage
               + "' library, and a library holds functions of one language only");
+  }
+
+  /**
+   * Whether {@code libraryName.functionName} (any letter case) is a name the engine answers itself: a SQL function, a stateless
+   * function of the unified registry or of the Cypher one (with or without its {@code apoc.} prefix), a registered Cypher
+   * procedure, or the {@code sql.} spelling of a SQL function. A call by such a name runs the built-in, so a user-defined
+   * function under it can never be the one that is called.
+   */
+  public static boolean isBuiltInName(final String libraryName, final String functionName) {
+    final String name = libraryName + "." + functionName;
+    final DefaultSQLFunctionFactory sqlFunctions = DefaultSQLFunctionFactory.getInstance();
+    return sqlFunctions.hasNamespacedFunction(name) || CypherFunctionRegistry.hasFunction(name)
+        || CypherProcedureRegistry.hasProcedure(name)
+        || (SQL_NAMESPACE.equalsIgnoreCase(libraryName) && sqlFunctions.hasFunction(functionName));
+  }
+
+  /**
+   * Refuses the definition of a function whose name {@link #isBuiltInName} answers true for.
+   *
+   * @throws IllegalArgumentException if {@code libraryName.functionName} is the name of a built-in function
+   */
+  public static void checkNotBuiltInName(final String libraryName, final String functionName) {
+    if (isBuiltInName(libraryName, functionName))
+      throw new IllegalArgumentException(
+          "Cannot define function '" + libraryName + "." + functionName + "': the name is already used by a built-in function");
   }
 
   /**
