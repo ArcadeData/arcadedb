@@ -81,7 +81,7 @@ class FlatVectorCacheTest {
 
   /**
    * A squared distance that overflows the float reads back as Float.MAX_VALUE, as a non-positive score does in
-   * scoreToDistance, so the exact path and the score path agree on the same pair (CodeRabbit review).
+   * scoreToDistance, so the exact path and the score path agree on the same pair.
    */
   @Test
   void anOverflowingEuclideanDistanceReadsBackAsFloatMaxValue() {

@@ -25,12 +25,16 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.Pair;
+import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
+import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
+import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
+import io.github.jbellis.jvector.vector.types.VectorFloat;
+import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -38,7 +42,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
 
@@ -53,6 +56,7 @@ import static org.assertj.core.api.Assertions.within;
  * Before the fix the sort used raw similarity, placing farthest candidates first.
  */
 class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
+  private static final VectorTypeSupport VTS = VectorizationProvider.getInstance().getVectorTypeSupport();
 
   @Test
   void euclideanKnnReturnClosestFirst() {
@@ -195,9 +199,26 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
       }
     }
 
+    // The full order: 3, then {2, 4} at about 1e-8, {1, 5} at about 4e-8, and 0 at about 9e-8. Before the fix every one of
+    // them read back at distance 0 and the order was the insertion order
+    assertThat(order).hasSize(6);
     assertThat(order.get(0)).as("the record whose vector is the query is the first neighbour").isEqualTo("3");
-    assertThat(new HashSet<>(dists)).as("6 different squared distances come back distinct")
-        .hasSizeGreaterThanOrEqualTo(3);
+    assertThat(Set.copyOf(order.subList(1, 3))).as("the two records 1e-4 away").containsExactlyInAnyOrder("2", "4");
+    assertThat(Set.copyOf(order.subList(3, 5))).as("the two records 2e-4 away").containsExactlyInAnyOrder("1", "5");
+    assertThat(order.get(5)).as("the record 3e-4 away").isEqualTo("0");
+
+    // Each distance is the squared distance of its pair, computed in double from the stored floats, so the three rings
+    // come back as three distinct values apart from the query's own
+    final float query = 3e-4f;
+    for (int i = 0; i < 6; i++) {
+      final double delta = (double) (Integer.parseInt(order.get(i)) * 1e-4f) - query;
+      final double expected = delta * delta;
+      assertThat(dists.get(i)).as("the squared distance of neighbour %s", order.get(i))
+          .isCloseTo(expected, within(1e-12 + expected * 1e-3));
+    }
+    assertThat(dists.get(0)).isLessThan(dists.get(1));
+    assertThat(dists.get(2)).isLessThan(dists.get(3));
+    assertThat(dists.get(4)).isLessThan(dists.get(5));
   }
 
   @Test
@@ -390,21 +411,115 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
   }
 
   /**
-   * {@code LSMVectorIndex.buildScoreProvider} is a copy of jvector's {@code BuildScoreProvider.randomAccessScoreProvider}
-   * as of 4.0.2 with the EUCLIDEAN score replaced (issue #14155). A jvector bump turns this red on purpose: re-check the
-   * copy against the new release's provider, then move the pin.
+   * The build provider of a EUCLIDEAN index is jvector's exact provider with the engine's score functions (issue #14155).
+   * Checked against jvector's own provider by behaviour rather than by version: on vectors far enough apart that jvector's
+   * {@code 1 / (1 + d^2)} does not saturate, both rank every node the same way from every anchor, through every score
+   * function the build asks for, on a value-shared source as on a plain one; they share the centroid and the exactness;
+   * and the engine's score is {@code 1 / d^2}. A jvector release that changes what its provider answers turns this red.
    */
   @Test
-  void theCopiedBuildScoreProviderIsPinnedToTheJVectorReleaseItMirrors() throws IOException {
-    final Properties properties = new Properties();
-    try (final InputStream in = BuildScoreProvider.class.getClassLoader()
-        .getResourceAsStream("META-INF/maven/io.github.jbellis/jvector-base/pom.properties")) {
-      assertThat(in).as("jvector's pom.properties").isNotNull();
-      properties.load(in);
+  void theEuclideanBuildScoreProviderRanksAsJVectorsOwnOnUnsaturatedScores() {
+    final int dimensions = 8;
+    final int n = 60;
+    final Random rnd = new Random(14155);
+    final List<VectorFloat<?>> list = new ArrayList<>(n);
+    for (int i = 0; i < n; i++) {
+      final float[] v = new float[dimensions];
+      for (int j = 0; j < dimensions; j++)
+        v[j] = (float) rnd.nextGaussian();
+      list.add(VTS.createFloatVector(v));
     }
-    assertThat(properties.getProperty("version"))
-        .as("jvector release LSMVectorIndex.buildScoreProvider was checked against: re-check it, then update this pin")
-        .isEqualTo("4.0.2");
+    for (final RandomAccessVectorValues ravv : List.of(new ListRandomAccessVectorValues(list, dimensions),
+        sharedValues(list, dimensions))) {
+      final BuildScoreProvider jvector = BuildScoreProvider.randomAccessScoreProvider(ravv, VectorSimilarityFunction.EUCLIDEAN);
+      final BuildScoreProvider engine = LSMVectorIndex.euclideanBuildScoreProvider(ravv);
+
+      assertThat(engine.isExact()).isEqualTo(jvector.isExact());
+      final VectorFloat<?> jvectorCentroid = jvector.approximateCentroid();
+      final VectorFloat<?> engineCentroid = engine.approximateCentroid();
+      for (int j = 0; j < dimensions; j++)
+        assertThat(engineCentroid.get(j)).isEqualTo(jvectorCentroid.get(j));
+
+      for (int anchor = 0; anchor < n; anchor++) {
+        final VectorFloat<?> anchorVector = list.get(anchor);
+        final ScoreFunction[] jvectorFunctions = { jvector.searchProviderFor(anchor).scoreFunction(),
+            jvector.diversityProviderFor(anchor).scoreFunction(), jvector.diversityScoreFunctionFor(anchor),
+            jvector.searchProviderFor(anchorVector).scoreFunction() };
+        final ScoreFunction[] engineFunctions = { engine.searchProviderFor(anchor).scoreFunction(),
+            engine.diversityProviderFor(anchor).scoreFunction(), engine.diversityScoreFunctionFor(anchor),
+            engine.searchProviderFor(anchorVector).scoreFunction() };
+        for (int f = 0; f < engineFunctions.length; f++) {
+          assertThat(engineFunctions[f].isExact()).isEqualTo(jvectorFunctions[f].isExact());
+          final Integer[] jvectorOrder = new Integer[n];
+          final Integer[] engineOrder = new Integer[n];
+          for (int i = 0; i < n; i++) {
+            jvectorOrder[i] = i;
+            engineOrder[i] = i;
+            final float score = engineFunctions[f].similarityTo(i);
+            if (i == anchor)
+              assertThat(score).isEqualTo(Float.POSITIVE_INFINITY);
+            else
+              assertThat((double) score).as("1 / d^2 from %d to %d", anchor, i)
+                  .isCloseTo(1.0 / sq(list.get(anchor), list.get(i)), within(1e-5 / sq(list.get(anchor), list.get(i))));
+          }
+          final ScoreFunction jf = jvectorFunctions[f];
+          final ScoreFunction ef = engineFunctions[f];
+          Arrays.sort(jvectorOrder, Comparator.comparingDouble(i -> -jf.similarityTo(i)));
+          Arrays.sort(engineOrder, Comparator.comparingDouble(i -> -ef.similarityTo(i)));
+          assertThat(engineOrder).as("ranking from anchor %d, score function %d", anchor, f).containsExactly(jvectorOrder);
+        }
+      }
+    }
+
+    // Where jvector's score saturates, the engine's still ranks: two points 1e-5 and 2e-5 from the anchor
+    final List<VectorFloat<?>> close = List.of(VTS.createFloatVector(new float[] { 0f }), VTS.createFloatVector(new float[] { 1e-5f }),
+        VTS.createFloatVector(new float[] { 2e-5f }));
+    final RandomAccessVectorValues closeValues = new ListRandomAccessVectorValues(close, 1);
+    final ScoreFunction saturated = BuildScoreProvider.randomAccessScoreProvider(closeValues, VectorSimilarityFunction.EUCLIDEAN)
+        .searchProviderFor(0).scoreFunction();
+    assertThat(saturated.similarityTo(1)).as("jvector's score saturates").isEqualTo(saturated.similarityTo(2));
+    final ScoreFunction engineScore = LSMVectorIndex.euclideanBuildScoreProvider(closeValues).searchProviderFor(0).scoreFunction();
+    assertThat(engineScore.similarityTo(1)).isGreaterThan(engineScore.similarityTo(2));
+  }
+
+  /** A source that answers every read in the same reused vector, as a page-backed source does. */
+  private static RandomAccessVectorValues sharedValues(final List<VectorFloat<?>> list, final int dimensions) {
+    return new RandomAccessVectorValues() {
+      private final VectorFloat<?> scratch = VTS.createFloatVector(dimensions);
+
+      @Override
+      public int size() {
+        return list.size();
+      }
+
+      @Override
+      public int dimension() {
+        return dimensions;
+      }
+
+      @Override
+      public VectorFloat<?> getVector(final int nodeId) {
+        scratch.copyFrom(list.get(nodeId), 0, 0, dimensions);
+        return scratch;
+      }
+
+      @Override
+      public boolean isValueShared() {
+        return true;
+      }
+
+      @Override
+      public RandomAccessVectorValues copy() {
+        return sharedValues(list, dimensions);
+      }
+    };
+  }
+
+  private static double sq(final VectorFloat<?> a, final VectorFloat<?> b) {
+    double s = 0;
+    for (int i = 0; i < a.length(); i++)
+      s += ((double) a.get(i) - b.get(i)) * ((double) a.get(i) - b.get(i));
+    return s;
   }
 
   private static double sq(final float[] a, final float[] b) {
@@ -458,6 +573,27 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
       final double farScore = ((Number) second.getProperty("score")).doubleValue();
       assertThat(farScore).as("far vector score must be a positive similarity in (0, 1]").isBetween(0.0, 1.0);
       assertThat(nearScore).as("nearer vector must have a higher similarity score").isGreaterThan(farScore);
+    }
+
+    // The engine scores identical vectors +Infinity on its EUCLIDEAN scale (issue #14155): the index still reports them
+    // at distance 0, so queryNodes still answers its 1/(1+d) as exactly 1, and the far vector as 1/(1+d^2) of the pair
+    params.put("vec", new float[] { 0.1f, 0.1f });
+    try (final ResultSet results = database.query("opencypher",
+        "CALL db.index.vector.queryNodes('EuclidQN[embedding]', $k, $vec) YIELD node, score RETURN node.name AS name, score",
+        params)) {
+      final Result first = results.next();
+      assertThat((String) first.getProperty("name")).isEqualTo("near");
+      assertThat(((Number) first.getProperty("score")).doubleValue()).isEqualTo(1.0);
+      final Result second = results.next();
+      assertThat((String) second.getProperty("name")).isEqualTo("far");
+      final double squared = 2 * (10.0 - 0.1f) * (10.0 - 0.1f);
+      assertThat(((Number) second.getProperty("score")).doubleValue()).isCloseTo(1.0 / (1.0 + squared), within(1e-6));
+    }
+
+    // vector.neighbors reports the same pair at distance 0
+    try (final ResultSet rs = database.query("sql", "SELECT expand(vector.neighbors('EuclidQN[embedding]', ?, 1))",
+        (Object) new float[] { 0.1f, 0.1f })) {
+      assertThat(((Number) rs.next().getProperty("distance")).doubleValue()).isZero();
     }
   }
 }

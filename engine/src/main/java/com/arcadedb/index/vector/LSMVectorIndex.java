@@ -3858,19 +3858,31 @@ public class LSMVectorIndex implements Index, IndexInternal {
   /**
    * The score provider a graph build scores with: jvector's
    * {@link BuildScoreProvider#randomAccessScoreProvider(RandomAccessVectorValues, VectorSimilarityFunction)} for every
-   * similarity but EUCLIDEAN, and the same provider scoring the engine's EUCLIDEAN score for that one (issue #14155).
-   * The build walks and diversifies on these scores, so scoring it on jvector's {@code 1 / (1 + d^2)} would build a
-   * graph whose edges tie wherever the search ties.
-   * <p>
-   * MAINTENANCE: the EUCLIDEAN branch mirrors {@code BuildScoreProvider.randomAccessScoreProvider} as of jvector 4.0.2,
-   * with the comparison replaced by {@link FlatVectorCache#similarity(VectorSimilarityFunction, VectorFloat, VectorFloat)}.
-   * Re-check it against the jvector source on every version bump, the way the pom's jvector note requires for the build
-   * unrolling.
+   * similarity but EUCLIDEAN, and {@link #euclideanBuildScoreProvider(RandomAccessVectorValues)} for that one (issue
+   * #14155). The build walks and diversifies on these scores, so scoring it on jvector's {@code 1 / (1 + d^2)} would
+   * build a graph whose edges tie wherever the search ties.
    */
   private BuildScoreProvider buildScoreProvider(final RandomAccessVectorValues buildVectors) {
     if (metadata.similarityFunction != VectorSimilarityFunction.EUCLIDEAN)
       return BuildScoreProvider.randomAccessScoreProvider(buildVectors, metadata.similarityFunction);
-    final VectorSimilarityFunction function = metadata.similarityFunction;
+    return euclideanBuildScoreProvider(buildVectors);
+  }
+
+  /**
+   * jvector's exact build provider over {@code buildVectors}, with every score function scoring the engine's EUCLIDEAN
+   * score {@link FlatVectorCache#similarity(VectorSimilarityFunction, VectorFloat, VectorFloat)} ({@code 1 / d^2}) in
+   * place of jvector's {@code 1 / (1 + d^2)}, which a float cannot tell apart below a squared distance of about 6e-8.
+   * Exactness and the centroid are delegated to jvector's own provider; only the score functions are the engine's,
+   * because a jvector score that has already saturated cannot be turned back into the distance it lost.
+   * <p>
+   * The anchor of a value-shared source is read on the first comparison and kept as a private copy, as jvector's provider
+   * does: two thread-local views are taken so the diversity check can compare two nodes without one read overwriting the
+   * other. {@code LSMVectorIndexEuclideanOrderingTest} checks it against jvector's provider: same ordering wherever
+   * jvector's score has not saturated, the same centroid, and the same exactness.
+   */
+  static BuildScoreProvider euclideanBuildScoreProvider(final RandomAccessVectorValues buildVectors) {
+    final VectorSimilarityFunction function = VectorSimilarityFunction.EUCLIDEAN;
+    final BuildScoreProvider delegate = BuildScoreProvider.randomAccessScoreProvider(buildVectors, function);
     final var vectors = buildVectors.threadLocalSupplier();
     final var vectorsCopy = buildVectors.threadLocalSupplier();
     return new BuildScoreProvider() {
@@ -3881,7 +3893,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
             @Override
             public float similarityTo(final int node2) {
-              var a = anchor;
+              VectorFloat<?> a = anchor;
               if (a == null)
                 anchor = a = vectors.get().getVector(node1).copy();
               return FlatVectorCache.similarity(function, a, vectorsCopy.get().getVector(node2));
@@ -3889,35 +3901,25 @@ public class LSMVectorIndex implements Index, IndexInternal {
           };
         }
         final VectorFloat<?> vector = vectors.get().getVector(node1);
-        final var vc = vectorsCopy.get();
+        final RandomAccessVectorValues vc = vectorsCopy.get();
         return node2 -> FlatVectorCache.similarity(function, vector, vc.getVector(node2));
       }
 
       @Override
       public boolean isExact() {
-        return true;
+        return delegate.isExact();
       }
 
       @Override
       public VectorFloat<?> approximateCentroid() {
-        final var vv = vectors.get();
-        final VectorFloat<?> centroid = vts.createFloatVector(vv.dimension());
-        final int size = vv.size();
-        for (int i = 0; i < size; i++) {
-          final VectorFloat<?> v = vv.getVector(i);
-          if (v != null)
-            VectorUtil.addInPlace(centroid, v);
-        }
-        VectorUtil.scale(centroid, 1.0f / size);
-        return centroid;
+        return delegate.approximateCentroid();
       }
 
       @Override
       public SearchScoreProvider searchProviderFor(final VectorFloat<?> vector) {
-        final var vc = vectorsCopy.get();
-        final ScoreFunction.ExactScoreFunction sf =
-            node2 -> FlatVectorCache.similarity(function, vector, vc.getVector(node2));
-        return new DefaultSearchScoreProvider(sf);
+        final RandomAccessVectorValues vc = vectorsCopy.get();
+        return new DefaultSearchScoreProvider(
+            (ScoreFunction.ExactScoreFunction) node2 -> FlatVectorCache.similarity(function, vector, vc.getVector(node2)));
       }
 
       @Override

@@ -108,6 +108,10 @@ class BinaryQuantizedSearchTest {
               if (hamming == 0)
                 assertThat(actual).as("identical codes at %d dimensions", dimensions).isEqualTo(Float.POSITIVE_INFINITY);
               else
+                // A relative bound: the score 1 / d^2 grows as d^2 shrinks, so an absolute tolerance would be meaningless
+                // at one end of the range and too tight at the other. 1e-4 relative covers the float rounding of the
+                // reconstructions (components of 1/sqrt(dimensions)) and of the float division, about 1e-6 each, with
+                // margin, while the old 1/(1+d^2) differs from it by d^2/(1+d^2) relative, far outside the bound
                 assertThat((double) actual).as("%s at %d dimensions", function, dimensions)
                     .isCloseTo(1.0 / squared, within(1e-4 / squared));
             } else {
