@@ -137,6 +137,16 @@ class SchemaValueNestingTest {
   }
 
   @Test
+  void aReaderWithItsOwnLimitReadsUpToIt() {
+    final String document = "{\"a\":".repeat(5) + "1" + "}".repeat(5);
+
+    assertThat(new JSONObject(document, 5).toString()).isEqualTo(document);
+    assertThatThrownBy(() -> new JSONObject(document, 4)).isInstanceOf(JSONException.class)
+        .hasMessageContaining("Invalid JSON object format");
+    assertThat(new JSONObject((String) null, 5).isEmpty()).isTrue();
+  }
+
+  @Test
   void theSchemaReaderStopsAtItsOwnLimit() {
     final int depth = LocalSchema.SCHEMA_JSON_NESTING_LIMIT + 50;
     final String document = "{\"a\":".repeat(depth) + "1" + "}".repeat(depth);
