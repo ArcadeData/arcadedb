@@ -96,14 +96,31 @@ final class FunctionArgumentValidator {
     // never checked against them. Everything else reached here is a pattern that only uses names (a WHERE predicate,
     // a pattern comprehension) and must agree with the kind each name was declared as (issue #9292).
     private final Set<PathPattern> declaringPatterns;
+    // The names the body of an EXISTS/COUNT/COLLECT sees from the clause it is written in, for as long as the body's own
+    // MATCH clauses are being walked: a pattern there that uses one is a reference to it, so it must agree with the kind
+    // the name has outside (issue #14179), and a path variable may not reuse one at all. Empty everywhere else, and for a CALL body:
+    // a name of the outer statement it does not import is a name of its own there.
+    private final Set<String> inherited;
+    // The names whose kind in `scope` may belong to a statement around the one being walked, which it cannot see: a CALL body is
+    // handed the whole outer scope, but imports only the names it writes, so a pattern there that uses another name of the outer
+    // statement uses a name of its own and is not checked against the kind the outer one has. A name leaves the set once a clause
+    // of the body declares it itself.
+    private final Set<String> unreliable;
+    // Whether the statement walked is the UNION of an EXISTS/COUNT/COLLECT body: its branches are bodies of the same clause, so they
+    // see what the body sees, where the branch of a CALL body sees only what it imports
+    private final boolean     unionOfSubqueryExpression;
 
     private FunctionArgumentChecks(final Map<String, VarType> scope) {
-      this(scope, Set.of());
+      this(scope, Set.of(), Set.of(), Set.of(), false);
     }
 
-    private FunctionArgumentChecks(final Map<String, VarType> scope, final Set<PathPattern> declaringPatterns) {
+    private FunctionArgumentChecks(final Map<String, VarType> scope, final Set<PathPattern> declaringPatterns,
+        final Set<String> inherited, final Set<String> unreliable, final boolean unionOfSubqueryExpression) {
       this.scope = scope;
       this.declaringPatterns = declaringPatterns;
+      this.inherited = inherited;
+      this.unreliable = unreliable;
+      this.unionOfSubqueryExpression = unionOfSubqueryExpression;
     }
 
     @Override
@@ -118,7 +135,7 @@ final class FunctionArgumentValidator {
       for (final String variable : variables)
         if (variable != null)
           shadowed.remove(variable);
-      return new FunctionArgumentChecks(shadowed, declaringPatterns);
+      return new FunctionArgumentChecks(shadowed, declaringPatterns, inherited, unreliable, false);
     }
 
     /**
@@ -132,7 +149,7 @@ final class FunctionArgumentValidator {
         return this;
       final Map<String, VarType> single = new HashMap<>(scope);
       single.put(variable, VarType.RELATIONSHIP);
-      return new FunctionArgumentChecks(single, declaringPatterns);
+      return new FunctionArgumentChecks(single, declaringPatterns, inherited, unreliable, false);
     }
 
     @Override
@@ -145,7 +162,11 @@ final class FunctionArgumentValidator {
         checkUsedAs(node.getVariable(), VarType.NODE);
       for (final RelationshipPattern rel : path.getRelationships())
         if (!(rel instanceof QuantifiedPathPattern))
-          checkUsedAs(rel.getVariable(), VarType.RELATIONSHIP);
+          checkUsedAs(rel.getVariable(), relationshipKind(rel));
+    }
+
+    private static VarType relationshipKind(final RelationshipPattern rel) {
+      return rel.isVariableLength() ? VarType.RELATIONSHIP_LIST : VarType.RELATIONSHIP;
     }
 
     /**
@@ -167,23 +188,75 @@ final class FunctionArgumentValidator {
     }
 
     /**
-     * A name already bound as a node cannot be a relationship in a later pattern, nor the reverse. Only that pair is
-     * checked: the other kinds a {@code WITH} can leave behind are approximations, and guessing there is how a check
-     * starts rejecting valid queries.
+     * A name already bound as a node, a relationship, the list a variable-length relationship binds, or a path, cannot be
+     * another of those in a later pattern. Only these four kinds are checked: the other kinds a {@code WITH} can leave behind
+     * are approximations, and guessing there is how a check starts rejecting valid queries.
      */
     private void checkUsedAs(final String name, final VarType used) {
-      if (name == null)
+      if (name == null || unreliable.contains(name))
         return;
       final VarType declared = scope.get(name);
-      // a variable-length relationship's variable is a relationship kind too: reusing it as a node is the same conflict
-      if (declared == VarType.NODE ? used != VarType.NODE : isRelationshipKind(declared) && !isRelationshipKind(used))
-        throw new CommandParsingException(
-            "VariableTypeConflict: Variable '" + name + "' already defined as " + declared + ", cannot redefine as "
-                + used);
+      if (isGraphKind(declared) && declared != used)
+        throw typeConflict(name, declared, used);
     }
 
-    private static boolean isRelationshipKind(final VarType type) {
-      return type == VarType.RELATIONSHIP || type == VarType.RELATIONSHIP_LIST;
+    private static boolean isGraphKind(final VarType type) {
+      return type == VarType.NODE || type == VarType.RELATIONSHIP || type == VarType.RELATIONSHIP_LIST || type == VarType.PATH;
+    }
+
+    private static CommandParsingException typeConflict(final String name, final VarType declared, final VarType used) {
+      return new CommandParsingException(
+          "VariableTypeConflict: Variable '" + name + "' already defined as " + declared + ", cannot redefine as " + used);
+    }
+
+    /**
+     * A MATCH clause of an {@code EXISTS}/{@code COUNT}/{@code COLLECT} body that names a variable of the clause around it
+     * refers to it, as {@code MATCH (a)-[r]->(b)} refers to a bound {@code a}, so it must use the name as the kind it has
+     * there. A path variable declares a new name, which is not allowed to be one the outside already has.
+     */
+    private void checkInheritedPatterns(final MatchClause match) {
+      if (!match.hasPathPatterns())
+        return;
+      for (final PathPattern path : match.getPathPatterns())
+        checkInheritedPattern(path);
+    }
+
+    private void checkInheritedPattern(final PathPattern path) {
+      final String pathVariable = path.getPathVariable();
+      if (pathVariable != null && inherited.contains(pathVariable))
+        throw alreadyDeclaredOutside(pathVariable);
+      for (final NodePattern node : path.getNodes())
+        checkInheritedUse(node.getVariable(), VarType.NODE);
+      for (final RelationshipPattern rel : path.getRelationships())
+        if (rel instanceof QuantifiedPathPattern group)
+          checkInheritedGroup(group.getInnerPattern());
+        else
+          checkInheritedUse(rel.getVariable(), relationshipKind(rel));
+    }
+
+    /** A variable written inside a quantified group is a group variable (a list), so it may not be a name the outside already has. */
+    private void checkInheritedGroup(final PathPattern inner) {
+      if (inner == null)
+        return;
+      if (inner.getPathVariable() != null && inherited.contains(inner.getPathVariable()))
+        throw alreadyDeclaredOutside(inner.getPathVariable());
+      for (final NodePattern node : inner.getNodes())
+        if (node.getVariable() != null && inherited.contains(node.getVariable()))
+          throw alreadyDeclaredOutside(node.getVariable());
+      for (final RelationshipPattern rel : inner.getRelationships())
+        if (rel instanceof QuantifiedPathPattern group)
+          checkInheritedGroup(group.getInnerPattern());
+        else if (rel.getVariable() != null && inherited.contains(rel.getVariable()))
+          throw alreadyDeclaredOutside(rel.getVariable());
+    }
+
+    private static CommandParsingException alreadyDeclaredOutside(final String name) {
+      return new CommandParsingException("VariableAlreadyBound: Variable '" + name + "' already declared in outer scope");
+    }
+
+    private void checkInheritedUse(final String name, final VarType used) {
+      if (name != null && inherited.contains(name))
+        checkUsedAs(name, used);
     }
 
     /**
@@ -201,19 +274,51 @@ final class FunctionArgumentValidator {
      */
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
-      return new FunctionArgumentChecks(new HashMap<>(scope));
+      // A branch of the UNION in an EXISTS/COUNT/COLLECT body sees what the body sees
+      if (unionOfSubqueryExpression)
+        return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), inherited, unreliable, false);
+      // A CALL body is handed the whole scope as it stands, and sees only part of it
+      final Set<String> outside = new HashSet<>(unreliable);
+      outside.addAll(scope.keySet());
+      return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), Set.of(), outside, false);
+    }
+
+    /**
+     * The body of an {@code EXISTS}/{@code COUNT}/{@code COLLECT} sees the variables of the clause it is written in, with the
+     * kinds they have at that point, so a MATCH of the body that uses one of them is checked against that kind.
+     */
+    @Override
+    public CypherExpressionWalker.Visitor forSubqueryExpression(final CypherStatement nested) {
+      final Set<String> visible = new HashSet<>(scope.keySet());
+      visible.removeAll(unreliable);
+      return new FunctionArgumentChecks(new HashMap<>(scope), Set.of(), visible, unreliable, nested instanceof UnionStatement);
     }
 
     @Override
     public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
+      // Only a MATCH is checked against the inherited kinds, and only until the first clause of another kind: a WITH or an
+      // UNWIND may rebind a name, and the kinds that leaves are the approximations checkUsedAs says it will not guess at.
+      final boolean match = entry.getType() == ClauseEntry.ClauseType.MATCH;
+      if (match && !inherited.isEmpty())
+        checkInheritedPatterns(entry.getTypedClause());
       // A throwaway declaredHere: applyClauseToVarTypes' only use for it is deciding whether a re-declaration is a
       // VariableTypeConflict, and that conflict is always raised independently of this walk - for the statement by
       // validateVariableTypes, for a subquery body by validateNestedStatements (both run as their own phases of
       // CypherSemanticValidator#validate, seeing every clause of their scope, not just the one this call was handed).
       // This walk only needs the resulting kinds, not to re-decide a question those phases already settle.
       final Map<String, VarType> advanced = new HashMap<>(scope);
-      CypherSemanticValidator.applyClauseToVarTypes(entry, advanced, new HashSet<>());
-      return new FunctionArgumentChecks(advanced, declaredPatterns(entry));
+      final Set<String> declared = new HashSet<>();
+      CypherSemanticValidator.applyClauseToVarTypes(entry, advanced, declared);
+      // A name this clause declares (a MATCH of the body, or a WITH importing it) is the body's own from here on, whatever kind it
+      // has: the outer statement's one of the same name is not what a later pattern of the body reads
+      Set<String> stillOutside = unreliable;
+      if (!unreliable.isEmpty()) {
+        stillOutside = new HashSet<>(unreliable);
+        stillOutside.retainAll(advanced.keySet());
+        stillOutside.removeAll(declared);
+        stillOutside.removeIf(name -> advanced.get(name) != scope.get(name));
+      }
+      return new FunctionArgumentChecks(advanced, declaredPatterns(entry), match ? inherited : Set.of(), stillOutside, false);
     }
   }
 
