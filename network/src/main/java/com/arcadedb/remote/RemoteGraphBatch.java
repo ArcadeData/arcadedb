@@ -495,11 +495,11 @@ public class RemoteGraphBatch implements AutoCloseable {
   // property, failing the whole load, and a LocalDateTime, an Instant or a LocalDate was stored as a STRING (issue #13936). The
   // marker map is built by the encoder those routes share, so the three routes cannot drift apart. Any other value stays its text.
   private static void appendJsonTypedValue(final StringBuilder sb, final Object value) {
-    final Object encoded = RemoteHttpComponent.encodeParameter(value);
-    if (encoded == value)
-      appendJsonString(sb, value.toString());
+    // The encoder answers a marker (a map) for the values it knows, and the value itself for any other
+    if (RemoteHttpComponent.encodeParameter(value) instanceof Map<?, ?> marker)
+      appendJsonMap(sb, marker);
     else
-      appendJsonValue(sb, encoded);
+      appendJsonString(sb, value.toString());
   }
 
   // MAP-typed properties must be sent as a real JSON object (not `value.toString()`, which
