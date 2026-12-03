@@ -3716,6 +3716,19 @@ public enum GlobalConfiguration {
   GRPC_TLS_KEY("arcadedb.grpc.tls.key", SCOPE.SERVER,
       "Path of the PEM private key served by the gRPC endpoint when arcadedb.grpc.tls.enabled is true", String.class, null),
 
+  GRPC_TLS_CLIENT_AUTH("arcadedb.grpc.tls.clientAuth", SCOPE.SERVER, """
+      Whether the TLS gRPC endpoint asks connecting clients for a certificate (mutual TLS): 'NONE' never asks, 'OPTIONAL' \
+      asks and verifies a certificate the client presents but also accepts a client that presents none, 'REQUIRE' refuses \
+      the handshake of a client without a certificate chaining to arcadedb.grpc.tls.trustCertificate. Applies to the \
+      standard and the xDS server. Any value other than 'NONE' needs arcadedb.grpc.tls.enabled=true and \
+      arcadedb.grpc.tls.trustCertificate, otherwise the plugin refuses to start. The client certificate secures the \
+      transport only: the user name and password are still required. Default is 'NONE'""",
+      String.class, "NONE"),
+
+  GRPC_TLS_TRUST_CERTIFICATE("arcadedb.grpc.tls.trustCertificate", SCOPE.SERVER, """
+      Path of the PEM bundle of CA certificates a client certificate must chain to when arcadedb.grpc.tls.clientAuth is \
+      'OPTIONAL' or 'REQUIRE'""", String.class, null),
+
   GRPC_MAX_MESSAGE_SIZE("arcadedb.grpc.maxMessageSize", SCOPE.SERVER,
       "Maximum gRPC message size, in megabytes (minimum 1): the largest message the server accepts, and the largest result it "
           + "encodes into one response, streamed batch or materialized result (a larger one fails with RESOURCE_EXHAUSTED). "
