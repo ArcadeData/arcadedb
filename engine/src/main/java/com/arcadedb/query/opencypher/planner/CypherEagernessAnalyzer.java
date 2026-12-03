@@ -25,6 +25,7 @@ import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.DeleteClause;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
@@ -102,11 +103,14 @@ import java.util.Set;
  * aggregates genuinely drains its input, and that is the one boundary {@link #observeAggregationBoundary()}
  * resets on.
  * <p>
- * <b>Deletions are out of scope on purpose.</b> This barrier is about entities appearing under a running
- * enumeration, not disappearing from one: a DELETE can only take away rows a forward scan has usually
+ * <b>A deletion is not weighed against the enumeration it runs under.</b> This barrier is about entities appearing under a
+ * running enumeration, not disappearing from one: a DELETE can only take away rows a forward scan has usually
  * already passed, it carries its own dangling-reference guard for the shapes where that is not true
  * (issues #6491 and #7023, see {@code DeleteStep}), and making {@code MATCH (n:Big) DETACH DELETE n}
- * eager would hold every matched vertex in memory to buy nothing this issue can demonstrate.
+ * eager would hold every matched vertex in memory to buy nothing this issue can demonstrate. What it is weighed against is
+ * the clause that comes after it (issue #14502): a read that starts after the DELETE ({@link #needsBarrierForDeletedReads}) must
+ * not see the nodes the rows not pulled yet had not deleted, and a DELETE after a MERGE ({@link #needsBarrierAfterMerge(DeleteClause)})
+ * must not remove what the MERGE of the next row looks up.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -137,6 +141,12 @@ public final class CypherEagernessAnalyzer {
   // the entity variable, the key and the other variable. A SET n = row or SET n += row writes each such key with the value
   // the MERGE matched it by, so it changes no lookup: on every row the key already holds that value (issue #12640).
   private final Set<PropertyReadSite> mergeKeyPairs;
+  // Whether a MERGE that runs once per row has been planned since the last barrier: a DELETE after it removes what the MERGE
+  // of a later row looks up, which the MERGE of every row has to see first (issue #14502)
+  private       boolean     mergePending           = false;
+  // Whether a DELETE has been planned since the last barrier: a read that starts after it scans the entities the rows not pulled
+  // yet had not deleted (issue #14502)
+  private       boolean     deletePending          = false;
   // The property reads of the clauses planned since the last barrier that evaluate an expression per row (a WITH, an UNWIND,
   // the right-hand side of a SET, ...): a later write of one of those keys runs for one row before the read of the next row
   // (issue #11005). A MATCH's own pattern and WHERE are not among them, see observeClause()
@@ -218,7 +228,6 @@ public final class CypherEagernessAnalyzer {
       this(variable, key, null);
     }
   }
-
   /**
    * Folds one MATCH (or OPTIONAL MATCH) clause into the read footprint. A node pattern with no static and
    * no dynamic label matches every vertex, and a relationship pattern with no type matches every edge, so
@@ -375,6 +384,8 @@ public final class CypherEagernessAnalyzer {
     mergeReadsAnyKey = false;
     mergeReadsAnyLabel = false;
     mergeKeyPairs.clear();
+    mergePending = false;
+    deletePending = false;
     pendingPropertyReads.clear();
     pendingMatchReads.clear();
     pendingLabelReads.clear();
@@ -389,6 +400,7 @@ public final class CypherEagernessAnalyzer {
   public void observeMergeRead(final MergeClause mergeClause) {
     if (mergeClause == null || mergeClause.getPathPattern() == null)
       return;
+    mergePending = true;
     final PathPattern pathPattern = mergeClause.getPathPattern();
     // The keys the MERGE's own ON CREATE SET / ON MATCH SET writes between the lookup and a SET after the MERGE: such a key no
     // longer holds the value it was matched by when that SET runs, so it pairs with nothing. Null when an action writes keys
@@ -555,6 +567,52 @@ public final class CypherEagernessAnalyzer {
   public boolean needsBarrierAfterMerge(final MergeClause mergeClause) {
     return mergeClause != null && (needsBarrierAfterMerge(mergeClause.getOnCreateSet(), false)
         || needsBarrierAfterMerge(mergeClause.getOnMatchSet(), false));
+  }
+
+  /**
+   * True when a DELETE needs the barrier in FRONT of it: a MERGE that runs once per row stands before it, with no barrier since.
+   * Cypher runs the MERGE for every row before the DELETE runs for any of them, and the pull model hands the rows over in
+   * batches. Streamed, the MERGE of a later row looks up what the DELETE of an earlier one removed and creates it again
+   * ({@code UNWIND [1, 2, 3] AS i MERGE (a:A)-[r:R]->(b:B) DELETE r} left 6 nodes where Neo4j leaves 2), or binds a node the row
+   * before deleted and fails (issue #14502). What a DELETE removes is not named by a label the planner can compare, so any
+   * DELETE that deletes something conflicts with the MERGE it follows.
+   */
+  public boolean needsBarrierAfterMerge(final DeleteClause deleteClause) {
+    return mergePending && deleteClause != null && !deleteClause.isEmpty();
+  }
+
+  /**
+   * Records that a DELETE has been planned and no barrier has drained it since, for {@link #needsBarrierForDeletedReads}.
+   */
+  public void observeDeletion(final DeleteClause deleteClause) {
+    if (deleteClause != null && !deleteClause.isEmpty())
+      deletePending = true;
+  }
+
+  /**
+   * True when a MATCH needs the barrier in FRONT of it: a DELETE stands before it, with no barrier since, and the MATCH starts a
+   * read of its own. It opens its scan for the first row it receives and keeps that candidate list for every other row, so
+   * streamed, it still reads the entities the rows not pulled yet had not deleted: {@code MATCH (a:A) DETACH DELETE a WITH a
+   * MATCH (b:A) RETURN count(*)} answered 12500 rows over 250 nodes where Neo4j answers none (issue #14502). A MATCH that names
+   * nothing but nodes already bound reads no more than the rows carry, and conflicts with nothing.
+   *
+   * @param boundVariables the names already bound when this clause runs
+   */
+  public boolean needsBarrierForDeletedReads(final MatchClause matchClause, final Set<String> boundVariables) {
+    if (!deletePending || matchClause == null)
+      return false;
+    for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
+      if (pathPattern.getRelationshipCount() > 0)
+        return true;
+      for (final NodePattern node : pathPattern.getNodes())
+        if (!isBound(node.getVariable(), boundVariables))
+          return true;
+    }
+    return false;
+  }
+
+  private static boolean isBound(final String variable, final Set<String> boundVariables) {
+    return variable != null && boundVariables != null && boundVariables.contains(variable);
   }
 
   /** A FOREACH whose body, at any nesting depth, writes what a MERGE before it matches on. */

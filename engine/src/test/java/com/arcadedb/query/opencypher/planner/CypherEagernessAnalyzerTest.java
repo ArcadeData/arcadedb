@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.planner;
 
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CreateClause;
+import com.arcadedb.query.opencypher.ast.DeleteClause;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
@@ -177,8 +178,74 @@ class CypherEagernessAnalyzerTest {
         .isTrue();
   }
 
+  // Issue #14502: a DELETE after a MERGE that runs once per row, and a MATCH after a DELETE
+
+  @Test
+  void aDeleteAfterAMergeThatRunsPerRowNeedsABarrier() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+
+    assertThat(analyzer.needsBarrierAfterMerge(deleteOf("r"))).as("no MERGE before it").isFalse();
+    analyzer.observeMergeRead(mergeOf(new PathPattern(node("A", "a"))));
+
+    assertThat(analyzer.needsBarrierAfterMerge(deleteOf("r"))).isTrue();
+    assertThat(analyzer.needsBarrierAfterMerge(new DeleteClause(List.of(), false))).as("a DELETE that deletes nothing").isFalse();
+  }
+
+  @Test
+  void aBarrierOrAnAggregationSpendsTheMergeAheadOfADelete() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeRead(mergeOf(new PathPattern(node("A", "a"))));
+    analyzer.observeBarrier();
+    assertThat(analyzer.needsBarrierAfterMerge(deleteOf("a"))).isFalse();
+
+    analyzer.observeMergeRead(mergeOf(new PathPattern(node("A", "a"))));
+    analyzer.observeAggregationBoundary();
+    assertThat(analyzer.needsBarrierAfterMerge(deleteOf("a"))).isFalse();
+  }
+
+  @Test
+  void aMatchThatScansAfterADeleteNeedsABarrier() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).as("no DELETE before it").isFalse();
+
+    analyzer.observeDeletion(deleteOf("a"));
+
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).isTrue();
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node(null, "b")), NOTHING_BOUND)).isTrue();
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(path(node("A", "a"), relationship("R", null), node("B", "b"))), Set.of("a", "b")))
+        .as("a relationship is read even between bound nodes")
+        .isTrue();
+  }
+
+  @Test
+  void aMatchOfBoundNodesOnlyAfterADeleteReadsNothingNew() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeDeletion(deleteOf("a"));
+
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "a")), Set.of("a"))).isFalse();
+  }
+
+  @Test
+  void aDeleteThatDeletesNothingOrWasDrainedLeavesTheMatchStreaming() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeDeletion(new DeleteClause(List.of(), false));
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).isFalse();
+
+    analyzer.observeDeletion(deleteOf("a"));
+    analyzer.observeBarrier();
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).isFalse();
+
+    analyzer.observeDeletion(deleteOf("a"));
+    analyzer.observeAggregationBoundary();
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).isFalse();
+  }
+
   private static NodePattern node(final String label, final String variable) {
     return new NodePattern(variable, label == null ? List.of() : List.of(label), Map.<String, Object>of());
+  }
+
+  private static DeleteClause deleteOf(final String variable) {
+    return new DeleteClause(List.of(variable), false);
   }
 
   private static RelationshipPattern relationship(final String type, final String variable) {
