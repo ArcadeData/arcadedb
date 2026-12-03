@@ -49,6 +49,13 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
   private final EdgeIndexSeedPlanner.EndpointFilter sourceFilter;
   private final EdgeIndexSeedPlanner.EndpointFilter targetFilter;
   private final Schema                              schema;
+  /**
+   * Whether the last execution read a type in place of its seek, shown by {@link #explain} (issue #13966). A flag rather than the
+   * step: the operator lives as long as the cached plan, and must not keep the context and the parameters of a finished execution
+   * reachable. Two executions of the cached plan running at once share it, so the last one to write it decides what
+   * {@link #explain} shows: it informs, and no row depends on it.
+   */
+  private volatile boolean                          answeredByTypeScan;
 
   public EdgeIndexSeek(final List<EdgeIndexSeedPlanner.TypeSeek> seeks, final Direction direction, final String sourceVariable,
       final String relationshipVariable, final String targetVariable, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
@@ -74,8 +81,11 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
   }
 
   private MatchEdgeByIndexStep newStep(final CommandContext context) {
-    return new MatchEdgeByIndexStep(seeks, direction, sourceVariable, relationshipVariable, targetVariable, sourceFilter,
-        targetFilter, null, context);
+    final MatchEdgeByIndexStep step = new MatchEdgeByIndexStep(seeks, direction, sourceVariable, relationshipVariable, targetVariable,
+        sourceFilter, targetFilter, null, context);
+    answeredByTypeScan = false;
+    step.onTypeScan(() -> answeredByTypeScan = true);
+    return step;
   }
 
   @Override
@@ -111,6 +121,8 @@ public class EdgeIndexSeek extends AbstractPhysicalOperator implements Relations
     sb.append(getIndent(depth)).append("+ ").append(getOperatorType()).append(' ');
     sb.append(MatchEdgeByIndexStep.describe(schema, seeks, direction, sourceVariable, relationshipVariable, targetVariable,
         sourceFilter, targetFilter));
+    if (answeredByTypeScan)
+      sb.append(MatchEdgeByIndexStep.TYPE_SCAN_NOTE);
     sb.append(" [cost=").append(String.format(Locale.US, "%.2f", estimatedCost));
     sb.append(", rows=").append(estimatedCardinality);
     sb.append("]\n");
