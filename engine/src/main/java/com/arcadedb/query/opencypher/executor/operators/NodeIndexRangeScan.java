@@ -25,6 +25,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IntegralKeyBound;
 import com.arcadedb.index.RangeIndex;
@@ -51,6 +52,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.serializer.BinaryTypes;
 
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
@@ -882,6 +884,19 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         return null;
       upperBound = mapped;
       upperInclusive = true;
+    }
+    // A DOUBLE or FLOAT bound on a DECIMAL key is equal to every decimal that narrows to it, which the index holds under keys of their
+    // own: the range reads the decimals next to the bound too, inclusive, and the comparison of the query evaluated on each vertex
+    // keeps the ones it selects (issue #14700)
+    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DECIMAL) {
+      if (lowerBound != null && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, lowerBound)) {
+        lowerBound = FloatingKeyBound.below(BinaryTypes.TYPE_DECIMAL, lowerBound);
+        lowerInclusive = true;
+      }
+      if (upperBound != null && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, upperBound)) {
+        upperBound = FloatingKeyBound.above(BinaryTypes.TYPE_DECIMAL, upperBound);
+        upperInclusive = true;
+      }
     }
     // 11.5 < n.i < 11.9 maps to 12 <= n.i <= 11, which no key satisfies
     if (leadingKeyType >= 0 && lowerBound instanceof Number lower && upperBound instanceof Number upper
