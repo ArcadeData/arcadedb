@@ -50,6 +50,8 @@ import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.IdSeekValues;
+import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
@@ -95,7 +97,8 @@ import java.util.function.LongSupplier;
 public class MatchNodeStep extends AbstractExecutionStep {
   private final String              variable;
   private final NodePattern         pattern;
-  private final String              idFilter;    // Optional ID filter to apply (e.g., "#1:0")
+  // Optional ids the WHERE clause pins the node to (elementId(n) = $id, id(n) IN $ids, ...), fetched by RID: issue #12134
+  private final InListValues        idSeek;
   private final BooleanExpression   whereFilter; // Optional inline WHERE predicate (pushdown)
   private final ExpressionEvaluator evaluator;   // Shared evaluator for WHERE/ID expression resolution
   // Read-only empty result used to evaluate context-only pattern property expressions (e.g. a parameter
@@ -211,11 +214,11 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * @param variable variable name to bind vertices to
    * @param pattern  node pattern to match
    * @param context  command context
-   * @param idFilter optional ID filter to apply (e.g., "#1:0")
+   * @param idSeek   optional ids to fetch by RID, see {@link IdSeekValues#find}
    */
   public MatchNodeStep(final String variable, final NodePattern pattern, final CommandContext context,
-                       final String idFilter) {
-    this(variable, pattern, context, idFilter, null);
+                       final InListValues idSeek) {
+    this(variable, pattern, context, idSeek, null);
   }
 
   /**
@@ -224,15 +227,15 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * @param variable    variable name to bind vertices to
    * @param pattern     node pattern to match
    * @param context     command context
-   * @param idFilter    optional ID filter to apply (e.g., "#1:0")
+   * @param idSeek      optional ids to fetch by RID, see {@link IdSeekValues#find}
    * @param whereFilter optional inline WHERE predicate for pushdown filtering
    */
   public MatchNodeStep(final String variable, final NodePattern pattern, final CommandContext context,
-                       final String idFilter, final BooleanExpression whereFilter) {
+                       final InListValues idSeek, final BooleanExpression whereFilter) {
     super(context);
     this.variable = variable;
     this.pattern = pattern;
-    this.idFilter = idFilter;
+    this.idSeek = idSeek;
     this.evaluator = new ExpressionEvaluator(new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance()));
     this.dynamicIdExpression = whereFilter != null ? findIdValueExpression(whereFilter) : null;
     this.dynamicIdReadsOnlyTheRow = dynamicIdExpression != null
@@ -598,7 +601,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       // The index seek answered a value the row decides, so the candidates of this row are not the candidates of
       // the next one (issue #12522)
       return false;
-    if ((idFilter != null && !idFilter.isEmpty()) || dynamicIdExpression != null || pattern.hasDynamicLabels())
+    if (idSeek != null || dynamicIdExpression != null || pattern.hasDynamicLabels())
       return false;
     final List<String> labels = pattern.getLabels();
     if (labels != null && labels.size() == 1) {
@@ -664,46 +667,95 @@ public class MatchNodeStep extends AbstractExecutionStep {
     return expr instanceof PropertyAccessExpression propAccess && variable.equals(propAccess.getVariableName());
   }
 
+  /**
+   * The records at {@code rids}, in order, without the ones that do not exist or whose type does not carry the labels of the pattern;
+   * properties are checked by the caller. A lookup by id reaches a record of ANY type, so the type is read from the bucket of the id
+   * and a record of another type is not loaded (issue #13156). Looked up one at a time as the rows are pulled, so a LIMIT stops the
+   * lookups and the command deadline is checked before each.
+   */
+  private Iterator<Identifiable> lookUpIds(final List<RID> rids, final List<String> labels) {
+    if (rids.isEmpty())
+      return Collections.emptyIterator();
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    return new Iterator<>() {
+      private int          position = 0;
+      private Identifiable next     = null;
+
+      @Override
+      public boolean hasNext() {
+        while (next == null && position < rids.size()) {
+          guard.check();
+          final RID rid = rids.get(position++);
+          final DocumentType type = context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId());
+          if (!(type instanceof VertexType) || !Labels.matches(type, labels, pattern.isLabelDisjunction()))
+            continue;
+          try {
+            next = context.getDatabase().lookupByRID(rid, true);
+          } catch (final RecordNotFoundException e) {
+            // no record at that address: no node has that id
+          }
+        }
+        return next != null;
+      }
+
+      @Override
+      public Identifiable next() {
+        if (!hasNext())
+          throw new NoSuchElementException();
+        final Identifiable result = next;
+        next = null;
+        return result;
+      }
+    };
+  }
+
   private Iterator<Identifiable> computeVertexIterator(final Result currentInputResult, final Map<String, Object> rowProperties) {
     candidatesDependOnTheRow = false;
-    // OPTIMIZATION: Resolve ID filter - either static (from plan time) or dynamic (from runtime).
-    // Static idFilter handles literals/parameters; dynamicIdExpression handles expressions like
+    // OPTIMIZATION: Resolve the ids - either static (from plan time) or dynamic (from runtime).
+    // The static ids are literals/parameters, one or a list (issue #12134); dynamicIdExpression handles expressions like
     // BatchEntry.destRID that can only be resolved with the current input row (issue #3864).
-    String effectiveIdFilter = this.idFilter;
-    if ((effectiveIdFilter == null || effectiveIdFilter.isEmpty())
-        && dynamicIdExpression != null && currentInputResult != null) {
+    // This is critical for performance when matching by ID (e.g., WHERE ID(a) = "#1:0")
+    // Without this optimization, MATCH (a),(b) WHERE ID(a) = x AND ID(b) = y
+    // would create a Cartesian product of ALL vertices before filtering
+    if (idSeek != null) {
+      final List<String> idLabels = resolveEffectiveLabels(currentInputResult);
+      // The walk of the labels this lookup replaces is refused whatever the ids are (issues #12663, #12134)
+      for (int i = 0; i < idLabels.size(); i++) {
+        final String label = idLabels.get(i);
+        requireReadable(context.getDatabase().getSchema().getTypeOrNull(label), label);
+      }
+      return lookUpIds(IdSeekValues.resolve(idSeek, context), idLabels);
+    }
+
+    if (dynamicIdExpression != null && currentInputResult != null) {
       final Object resolved = evaluator.evaluate(dynamicIdExpression, currentInputResult, context);
       // id(n) = null is never true, and the equality was stripped from the filter: falling through would scan the whole type for a
       // row that cannot match (issue #13236)
       if (resolved == null && dynamicIdReadsOnlyTheRow)
         return Collections.emptyIterator();
-      if (resolved instanceof Identifiable identifiable)
-        effectiveIdFilter = identifiable.getIdentity().toString();
-      else if (resolved instanceof Number number)
-        effectiveIdFilter = IdFunction.decodeLongToRidString(number.longValue());
-      else if (resolved != null)
-        effectiveIdFilter = resolved.toString();
-    }
-
-    // If ID filter is present, look up the specific vertex by ID.
-    // This is critical for performance when matching by ID (e.g., WHERE ID(a) = "#1:0")
-    // Without this optimization, MATCH (a),(b) WHERE ID(a) = x AND ID(b) = y
-    // would create a Cartesian product of ALL vertices before filtering
-    if (effectiveIdFilter != null && !effectiveIdFilter.isEmpty()) {
-      // A scan of the type only meets records of the type, but a lookup by id reaches a record of ANY type: it answers for the node
-      // only when its type carries the labels of the pattern, as (n:Chunk) WHERE id(n) = <id of an Entity> matches nothing (the
-      // type is read from the bucket of the id, so a record of another type is not loaded)
-      final List<String> idLabels = resolveEffectiveLabels(currentInputResult);
-      try {
-        final RID rid = context.getDatabase().newRID(effectiveIdFilter);
-        if (!Labels.matches(context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId()), idLabels,
-            pattern.isLabelDisjunction()))
+      if (resolved != null) {
+        final String dynamicId;
+        if (resolved instanceof Identifiable identifiable)
+          dynamicId = identifiable.getIdentity().toString();
+        else if (resolved instanceof Number number)
+          dynamicId = IdFunction.decodeLongToRidString(number.longValue());
+        else
+          dynamicId = resolved.toString();
+        // A scan of the type only meets records of the type, but a lookup by id reaches a record of ANY type: it answers for the node
+        // only when its type carries the labels of the pattern, as (n:Chunk) WHERE id(n) = <id of an Entity> matches nothing (the
+        // type is read from the bucket of the id, so a record of another type is not loaded; issue #13156)
+        final List<String> idLabels = resolveEffectiveLabels(currentInputResult);
+        try {
+          final RID rid = context.getDatabase().newRID(dynamicId);
+          if (!Labels.matches(context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId()), idLabels,
+              pattern.isLabelDisjunction()))
+            return List.<Identifiable>of().iterator();
+          final Identifiable vertex = context.getDatabase().lookupByRID(rid, true);
+          return List.of(vertex).iterator();
+        } catch (final Exception e) {
+          // Invalid ID format or record not found - return empty iterator
           return List.<Identifiable>of().iterator();
-        final Identifiable vertex = context.getDatabase().lookupByRID(rid, true);
-        return List.of(vertex).iterator();
-      } catch (final Exception e) {
-        // Invalid ID format or record not found - return empty iterator
-        return List.<Identifiable>of().iterator();
+        }
       }
     }
 
@@ -1761,8 +1813,9 @@ public class MatchNodeStep extends AbstractExecutionStep {
 
   private boolean matchesAllLabels(final Vertex vertex, final Result currentResult) {
     final List<String> labels = resolveEffectiveLabels(currentResult);
-    if (labels.size() <= 1)
-      return true; // Single label already filtered by iterator
+    // A single label was filtered by the type iterator, but not when the candidates were looked up by id (issue #12134)
+    if (labels.size() <= 1 && idSeek == null && dynamicIdExpression == null)
+      return true;
     return Labels.matches(vertex, labels, pattern.isLabelDisjunction());
   }
 
@@ -1833,8 +1886,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
     // That is exactly what the resolution of issue #3216 asks a user to verify. Printed from the plan-time field
     // rather than recorded during execution, so EXPLAIN answers it without running the query; the dynamic form
     // (issue #3864) resolves per row and can only be named, not valued.
-    if (idFilter != null && !idFilter.isEmpty())
-      builder.append(" [id: ").append(idFilter).append("]");
+    if (idSeek != null)
+      builder.append(" [id: ").append(describeIds()).append("]");
     else if (dynamicIdExpression != null)
       builder.append(" [id: per-row]");
     if (usedIndexName != null)
@@ -1853,6 +1906,26 @@ public class MatchNodeStep extends AbstractExecutionStep {
           + (scanIterator != null ? scanIterator.getBudgetShrunkBatches() : 0L)));
     }
     return builder.toString();
+  }
+
+  /** The RIDs the ids resolve to in this execution, or the ids as written when none addresses a record. */
+  private String describeIds() {
+    final List<RID> rids;
+    try {
+      rids = IdSeekValues.resolve(idSeek, context);
+    } catch (final IllegalArgumentException e) {
+      // IN over a value that is not a list: the execution refuses it, the plan only names it
+      return idSeek.toString();
+    }
+    if (rids.isEmpty())
+      return idSeek.toString();
+    final StringBuilder text = new StringBuilder();
+    for (final RID rid : rids) {
+      if (!text.isEmpty())
+        text.append(", ");
+      text.append(rid);
+    }
+    return text.toString();
   }
 
   private static String getIndent(final int depth, final int indent) {
