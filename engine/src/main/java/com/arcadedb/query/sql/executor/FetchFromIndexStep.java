@@ -133,8 +133,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   /** Whether {@link #widenLossyFloatingBounds} can apply to this index, see {@link #FLOATING_KEYS_UNKNOWN}. */
   private         byte                                           floatingKeys = FLOATING_KEYS_UNKNOWN;
   /**
-   * The records already handed on, only when several seeks were widened: the seeks around two bounds close to each other overlap, and an
-   * entry in both would be answered twice (null for every other run: one seek, or exact seeks that share no key).
+   * The records already handed on, only when a widened seek runs beside others: the seeks around two bounds close to each other overlap,
+   * as does a widened seek and an exact one for the same value (a DOUBLE and a DECIMAL of an IN list), and an entry in both would be
+   * answered twice (null for every other run: one seek, or exact seeks that share no key).
    */
   private         RidHashSet                                     widenedEntries;
   /** The row {@link #keysSatisfyCondition} fills for each entry, one per run, and the property names it is filled with. */
@@ -976,7 +977,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
     if (seeks.size() > 1)
       sortSeeksInIndexOrder(seeks);
-    widenedEntries = widenedSeeks > 1 ? new RidHashSet() : null;
+    // a widened seek reads the keys around its bound, which another seek of the list can read too, an exact one included
+    widenedEntries = widenedSeeks > 0 && seeks.size() > 1 ? new RidHashSet() : null;
 
     for (final Object[][] seek : seeks) {
       Object[] convertedFrom = seek[0];

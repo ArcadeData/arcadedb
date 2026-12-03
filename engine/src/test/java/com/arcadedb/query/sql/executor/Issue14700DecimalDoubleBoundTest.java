@@ -174,6 +174,29 @@ class Issue14700DecimalDoubleBoundTest extends TestHelper {
   }
 
   @Test
+  void aWidenedSeekAndAnExactSeekOfOneValueAnswerEachRowOnce() {
+    // 0.3 as a double is read around, as the decimal 0.3 is read exactly: the rows of the exact key are in both
+    final List<Object> bounds = List.of(0.3d, new BigDecimal("0.3"));
+    for (final String type : new String[] { "N", "I" })
+      assertThat(ids(type, "m IN ?", bounds)).as(type).containsExactly(1, 2, 7);
+  }
+
+  @Test
+  void aWidenedSeekOfMoreThanOneBatchOfEntriesIsReadWhole() {
+    // more equal decimals than an eager read holds before the rest of a range is streamed (ConsistentKeyLookup.MAX_ENTRIES)
+    final int rows = 600;
+    database.transaction(() -> {
+      for (int i = 0; i < rows; i++)
+        database.newVertex("I").set("id", 1000 + i, "m", new BigDecimal("0.3")).save();
+    });
+    final List<Integer> expected = new ArrayList<>(List.of(1, 2, 7));
+    for (int i = 0; i < rows; i++)
+      expected.add(1000 + i);
+    assertThat(cypherIds("MATCH (n:I {m: $p}) RETURN n.id AS id ORDER BY id", "p", 0.3d)).containsExactlyElementsOf(expected);
+    assertThat(cypherIds("UNWIND [0.3] AS x MATCH (n:I) WHERE n.m = x RETURN n.id AS id ORDER BY id")).containsExactlyElementsOf(expected);
+  }
+
+  @Test
   void aCompositeIndexAnswersAsTheScanDoes() {
     for (final String type : new String[] { "CI", "CN" }) {
       database.command("sql", "CREATE VERTEX TYPE " + type);

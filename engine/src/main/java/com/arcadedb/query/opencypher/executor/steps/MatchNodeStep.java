@@ -1038,7 +1038,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     }
     final Iterator<Identifiable> seek = hasLossyDecimalKey(index, propertyValues) ?
         rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
-            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true)) :
+            FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), true) :
         prefixSeek(index, label, propertyValues);
     if (seek != null)
       usedIndexName = index.getTypeName() + "[" + String.join(", ", index.getPropertyNames()) + "], prefix: "
@@ -1297,14 +1297,19 @@ public class MatchNodeStep extends AbstractExecutionStep {
    * answer.
    */
   private Iterator<Identifiable> prefixSeek(final TypeIndex index, final String label, final Object[] prefix) {
-    return rangeSeek(index, label, prefix, prefix);
+    return rangeSeek(index, label, prefix, prefix, false);
   }
 
   /**
    * The records whose key lies between {@code from} and {@code to}, both inclusive, read as {@link #prefixSeek} reads them: the
    * range of a prefix, or the keys around a DOUBLE or FLOAT value that a DECIMAL key is read loosely against (issue #14700).
+   *
+   * @param readWhole true to read every entry before returning, as {@link #lookupByKey} does for the entries of one key: the keys
+   *                  around a value are not a range a statement that writes the key can be left to walk, as an entry it moves could
+   *                  be read again past the entries read first
    */
-  private Iterator<Identifiable> rangeSeek(final TypeIndex index, final String label, final Object[] from, final Object[] to) {
+  private Iterator<Identifiable> rangeSeek(final TypeIndex index, final String label, final Object[] from, final Object[] to,
+      final boolean readWhole) {
     final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
     final List<Identifiable> found = new ArrayList<>();
     IndexCursor rest = null;
@@ -1313,7 +1318,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
       try {
         // Up to MAX_ENTRIES entries are read whole, as seekKeys does; a prefix is less selective than a whole key, so past
         // that the rest streams as the caller pulls and a LIMIT stops the read early
-        while (found.size() < ConsistentKeyLookup.MAX_ENTRIES && cursor.hasNext())
+        while ((readWhole || found.size() < ConsistentKeyLookup.MAX_ENTRIES) && cursor.hasNext())
           found.add(cursor.next());
         if (cursor.hasNext())
           rest = cursor;
@@ -1404,7 +1409,7 @@ public class MatchNodeStep extends AbstractExecutionStep {
     // around it are read, and the properties of the pattern and the WHERE filter, evaluated on each candidate, keep the equal ones
     if (hasLossyDecimalKey(index, propertyValues))
       return rangeSeek(index, label, FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, false),
-          FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true));
+          FloatingKeyBound.widenedDecimals(index.getKeyTypes(), propertyValues, true), true);
     final Iterator<Identifiable> cursor;
     final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
     try {
