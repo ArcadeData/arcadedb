@@ -138,6 +138,30 @@ class GrpcExecuteQueryBlankTransactionIssue13940IT extends BaseGrpcServerTest {
   }
 
   @Test
+  void queryWithContextOfDatabaseOnlyAndNoRequestDatabaseIsRefusedAsWithNoContext() {
+    // The context names the database, the request does not: no RPC reads the database from the context, so the query is
+    // refused as the same request with no context is, and as ExecuteCommand refuses it - not as an unknown transaction
+    final TransactionContext databaseOnly = TransactionContext.newBuilder().setDatabase(getDatabaseName()).build();
+    final ExecuteQueryRequest.Builder noDatabase = ExecuteQueryRequest.newBuilder().setCredentials(credentials()).setQuery(QUERY);
+
+    final StatusRuntimeException withContext = catchThrowableOfType(StatusRuntimeException.class,
+        () -> stub.executeQuery(noDatabase.clone().setTransaction(databaseOnly).build()));
+    final StatusRuntimeException withoutContext = catchThrowableOfType(StatusRuntimeException.class,
+        () -> stub.executeQuery(noDatabase.clone().build()));
+    final StatusRuntimeException commandWithContext = catchThrowableOfType(StatusRuntimeException.class,
+        () -> stub.executeCommand(ExecuteCommandRequest.newBuilder().setCredentials(credentials()).setCommand(QUERY)
+            .setTransaction(databaseOnly).build()));
+
+    assertThat(withoutContext).isNotNull();
+    assertThat(withoutContext.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    assertThat(withContext).isNotNull();
+    assertThat(withContext.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+    assertThat(withContext.getStatus().getDescription()).isEqualTo(withoutContext.getStatus().getDescription());
+    assertThat(commandWithContext).isNotNull();
+    assertThat(commandWithContext.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
+  }
+
+  @Test
   void queryWithUnknownIdIsStillRefused() {
     final StatusRuntimeException refused = catchThrowableOfType(StatusRuntimeException.class,
         () -> query(TransactionContext.newBuilder().setTransactionId("no-such-tx").setDatabase(getDatabaseName()).build()));
