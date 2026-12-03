@@ -68,8 +68,9 @@ class DoubleDecimalEqualityBoundaryTest {
     final BigDecimal narrowing = new BigDecimal("0.10000000000000001");
     assertThat(Type.equalsLooserThanOrder(0.1d, narrowing)).isTrue();
     assertThat(Type.equalsLooserThanOrder(narrowing, 0.1d)).isTrue();
-    // equal in the exact order too, so nothing to say: not looser than the order
+    // the decimal 0.1 is the shortest spelling of the double: equal by the narrowing, as the order reads it too
     assertThat(Type.equalsLooserThanOrder(0.1d, new BigDecimal("0.1"))).isTrue();
+    // 0.1 written with 18 digits is compared exactly, and the order strips its trailing zeros: equal there, so nothing is loosened
     assertThat(Type.equalsLooserThanOrder(0.1d, new BigDecimal("0.100000000000000000"))).isFalse();
     // 18 digits are compared exactly by both
     assertThat(Type.equalsLooserThanOrder(0.1d, new BigDecimal("0.100000000000000006"))).isFalse();

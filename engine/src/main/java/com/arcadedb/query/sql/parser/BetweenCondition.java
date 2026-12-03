@@ -113,7 +113,8 @@ public class BetweenCondition extends BooleanExpression {
     final boolean atLower = equalsLooserThanOrder(firstValue, secondValue);
     final boolean atUpper = equalsLooserThanOrder(firstValue, thirdValue);
     Object lowerValue = firstValue;
-    if (secondValue != null && !atLower && lowerOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL && !comparedAsNumbers(firstValue, integralValue, secondValue)) {
+    if (secondValue != null && !atLower && lowerOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL
+        && !comparedAsNumbers(firstValue, integralValue, secondValue)) {
       lowerValue = DateUtils.dateAsMidnightAgainst(firstValue, secondValue);
       secondValue = ConstantOperandConversion.convertOrNull(
           ConstantOperandConversion.isStringToConvert(firstValue, secondValue) && isBoundConstant(true) ? boundConversion(context, true) : null,
@@ -122,7 +123,8 @@ public class BetweenCondition extends BooleanExpression {
         return false;
     }
     Object upperValue = firstValue;
-    if (thirdValue != null && !atUpper && upperOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL && !comparedAsNumbers(firstValue, integralValue, thirdValue)) {
+    if (thirdValue != null && !atUpper && upperOrder == DateUtils.NOT_NUMBER_AND_TEMPORAL
+        && !comparedAsNumbers(firstValue, integralValue, thirdValue)) {
       upperValue = DateUtils.dateAsMidnightAgainst(firstValue, thirdValue);
       thirdValue = ConstantOperandConversion.convertOrNull(
           ConstantOperandConversion.isStringToConvert(firstValue, thirdValue) && isBoundConstant(false) ? boundConversion(context, false) : null,
@@ -132,9 +134,9 @@ public class BetweenCondition extends BooleanExpression {
     }
 
     final Boolean lower = secondValue == null ? null :
-        atLower ? Boolean.TRUE : lowerOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? lowerOrder >= 0 : isOnTheRightSide(lowerValue, secondValue, 1);
+        atLower || (lowerOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? lowerOrder >= 0 : isOnTheRightSide(lowerValue, secondValue, 1));
     final Boolean upper = thirdValue == null ? null :
-        atUpper ? Boolean.TRUE : upperOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? upperOrder <= 0 : isOnTheRightSide(upperValue, thirdValue, -1);
+        atUpper || (upperOrder != DateUtils.NOT_NUMBER_AND_TEMPORAL ? upperOrder <= 0 : isOnTheRightSide(upperValue, thirdValue, -1));
     if (Boolean.FALSE.equals(lower) || Boolean.FALSE.equals(upper))
       return false;
     return lower == null || upper == null ? null : Boolean.TRUE;
