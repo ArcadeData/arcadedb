@@ -474,6 +474,21 @@ public class CypherOptimizer {
           || !rangeScan.getPropertyName().equals(indexProperties.getFirst()))
         return null;
       rangeScan.setIndexOrder(ascending, NodeIndexRangeScan.NullKeys.NONE);
+      // The scan with no bound is the walk that answers n.p IS NOT NULL (issue #12285): it holds exactly the vertices the filter
+      // above it keeps. Left there, the filter reads every vertex the walk passes over to test a property its index entry says is
+      // set, so a SKIP or a LIMIT loads the rows it drops (issue #11954)
+      if (rangeScan.getPredicates().isEmpty() && logicalPlan.getNodes().get(variable).getProperties().isEmpty()
+          && onlyExcludesNullKeys(logicalPlan, variable, rangeScan.getPropertyName())) {
+        // the filter the scan took, or the one above it: nothing else filters this node
+        if (rootOperator == rangeScan) {
+          rangeScan.clearPushedFilter();
+          return rangeScan;
+        }
+        if (rootOperator instanceof FilterOperator filter && filter.getChild() == rangeScan) {
+          rangeScan.clearPushedFilter();
+          return rangeScan;
+        }
+      }
       return rootOperator;
     }
 

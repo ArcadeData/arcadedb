@@ -21,6 +21,7 @@ package com.arcadedb.query.sql;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Record;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -220,6 +221,32 @@ class Issue12285IsNotNullIndexTest extends TestHelper {
     assertCypher("MATCH (n:V) WHERE n.sp > 0 AND n.sp IS NOT NULL RETURN n.k AS k", "NodeIndexRangeScan", positive);
   }
 
+  /**
+   * The walk of the index that answers {@code IS NOT NULL} also gives the ORDER BY its order: nothing is left to test on the
+   * vertices it passes over, so a SKIP or a LIMIT does not load them (CypherSkipLimitRegressionTest counts the loads). The rows
+   * are still exactly the vertices with the property, in the transaction that changed them too.
+   */
+  @Test
+  void anOrderedWalkOfTheIndexAnswersTheRowsWithTheProperty() {
+    final String query = "MATCH (n:V) WHERE n.sp IS NOT NULL RETURN n.k AS k, n.sp AS sp ORDER BY n.sp DESC LIMIT 1000";
+    try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + query)) {
+      final String plan = rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      assertThat(plan).as("the walk answers the filter (issue #12285):%n%s", plan).contains("NodeIndexRangeScan").doesNotContain("Filter");
+    }
+    assertOrderedRowsWithTheProperty(query);
+
+    database.begin();
+    try {
+      database.command("sql", "UPDATE V SET sp = 9 WHERE k = 7");
+      database.command("sql", "UPDATE V SET sp = null WHERE k = 50");
+      database.newVertex("V").set("k", 99_999).set("sp", 1).save();
+      assertOrderedRowsWithTheProperty(query);
+      assertThat(keys("opencypher", query)).contains(7, 99_999).doesNotContain(50);
+    } finally {
+      database.rollback();
+    }
+  }
+
   @Test
   void cypherKeepsTheScanForEveryOtherIndexShape() {
     assertCypher("MATCH (n:V) WHERE n.ni IS NOT NULL RETURN n.k AS k", "NodeByLabelScan", d -> d.get("ni") != null);
@@ -247,6 +274,22 @@ class Issue12285IsNotNullIndexTest extends TestHelper {
         assertThat(plan).as("%s (issue #12285):%n%s", cypher, plan).contains(operator);
       }
     assertThat(keys("opencypher", cypher)).as(cypher).containsExactlyInAnyOrderElementsOf(keysOf(expected(filter)));
+  }
+
+  /** The rows of {@code query} (k, sp) come in descending sp, and are the records a scan finds with sp set. */
+  private void assertOrderedRowsWithTheProperty(final String query) {
+    final List<Integer> keys = new ArrayList<>();
+    int previous = Integer.MAX_VALUE;
+    try (final ResultSet rs = database.query("opencypher", query)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        final int sp = row.<Number>getProperty("sp").intValue();
+        assertThat(sp).as(query).isLessThanOrEqualTo(previous);
+        previous = sp;
+        keys.add(row.<Number>getProperty("k").intValue());
+      }
+    }
+    assertThat(keys).as(query).containsExactlyInAnyOrderElementsOf(keysOf(expected(d -> d.get("sp") != null)));
   }
 
   private List<Integer> keys(final String language, final String query) {
