@@ -18,6 +18,7 @@
  */
 package com.arcadedb.schema;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.exception.SchemaException;
 import com.google.gson.JsonObject;
 
@@ -76,6 +77,8 @@ final class SchemaValueNesting {
   private static Iterable<?> membersOf(final Object value) {
     return switch (value) {
       case Map<?, ?> map -> map.values();
+      // written as the JSON of its properties, so the levels of those count
+      case Document document -> document.toMap(false).values();
       case Iterable<?> iterable -> iterable;
       case JsonObject json -> json.asMap().values();
       case Object[] array -> Arrays.asList(array);

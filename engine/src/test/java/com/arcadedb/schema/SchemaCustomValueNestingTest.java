@@ -19,6 +19,7 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -98,6 +99,19 @@ class SchemaCustomValueNestingTest extends TestHelper {
     assertThat(property.getDefaultValue()).isNull();
     reopenDatabase();
     assertThat(database.getSchema().getType("T").getProperty("p").getDefaultValue()).isNull();
+  }
+
+  @Test
+  void aDocumentWhosePropertyIsNestedAtTheLimitIsRefused() {
+    final DocumentType type = database.getSchema().createDocumentType("T");
+    database.getSchema().createDocumentType("Holder");
+
+    // written as the JSON of its properties: the document is one more level than the value of its property
+    final MutableDocument document = database.newDocument("Holder").set("value", nestedMaps(MAX_DEPTH));
+
+    assertThatThrownBy(() -> type.setCustomValue("document", document)).isInstanceOf(SchemaException.class)
+        .hasMessageContaining("document");
+    assertThat(type.getCustomKeys()).isEmpty();
   }
 
   @Test

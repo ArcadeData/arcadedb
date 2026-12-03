@@ -3623,10 +3623,7 @@ public class LocalSchema implements Schema {
       }
     }
 
-    if (timeSeriesMaintenanceScheduler != null) {
-      timeSeriesMaintenanceScheduler.shutdown();
-      timeSeriesMaintenanceScheduler = null;
-    }
+    shutdownTimeSeriesMaintenance();
 
     // A READ_ONLY handle writes nothing to the directory: its counters are those of its open, and a read-write process may have
     // committed since, so writing them back would rewind the writer's record counts (#10507)
@@ -3658,6 +3655,14 @@ public class LocalSchema implements Schema {
     if (timeSeriesMaintenanceScheduler == null)
       timeSeriesMaintenanceScheduler = new TimeSeriesMaintenanceScheduler();
     return timeSeriesMaintenanceScheduler;
+  }
+
+  /** Stops the automatic maintenance of every TIMESERIES type, and releases the threads of the scheduler. */
+  private synchronized void shutdownTimeSeriesMaintenance() {
+    if (timeSeriesMaintenanceScheduler != null) {
+      timeSeriesMaintenanceScheduler.shutdown();
+      timeSeriesMaintenanceScheduler = null;
+    }
   }
 
   /** Stops the automatic maintenance of a TIMESERIES type, without starting a scheduler only to find nothing scheduled in it. */
@@ -5709,8 +5714,12 @@ public class LocalSchema implements Schema {
       readable = false;
       // What the load that asked reports to the operator. The previous copy is offered only when it reads back as a schema document
       unreadableSchema = new UnreadableSchema(e, !previousCopyTried && isWholeSchema(getPreviousSchemaCopyFile()));
+      final boolean previousGenerationStays = mustKeepPreviousGeneration();
       LogManager.instance().log(this, Level.SEVERE, "Error on loading schema. %s", e,
-          mustKeepPreviousGeneration() ? "The previous schema stays in place" : "The database is not opened");
+          previousGenerationStays ? "The previous schema stays in place" : "The database is not opened");
+      // With nothing published, the maintenance the types read before the failure scheduled has no schema left to serve
+      if (!previousGenerationStays)
+        shutdownTimeSeriesMaintenance();
     } finally {
       readingFromFile = false;
       loadInRamCompleted = true;

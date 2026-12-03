@@ -515,7 +515,9 @@ final class SchemaEntryApplier {
         "Applying a %d-char schema delta to database '%s' (leader base version %d, local version %d)",
         delta.deltaJson().length(), db.getName(), delta.baseVersion(), schema.getVersion());
 
-    final JSONObject merged = SchemaDelta.apply(schema.toJSON(), LocalSchema.parseSchemaJSON(delta.deltaJson()));
+    // A changed value sits one level deeper in the delta than in the document (under "put" or "merge"), so it is read with one more
+    final JSONObject merged = SchemaDelta.apply(schema.toJSON(),
+        new JSONObject(delta.deltaJson(), LocalSchema.SCHEMA_JSON_NESTING_LIMIT + 1));
 
     // The MERGED document is what this entry publishes, so it - not the empty schemaJson slot - is what the
     // #4083 cross-reference has to look at. Only reached at DETAILED.
