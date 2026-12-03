@@ -256,21 +256,16 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
       }
       for (final Map.Entry<Object, Object> entry : ((Map<Object, Object>) map).entrySet()) {
         final Object item = entry.getValue();
-        if (item instanceof Map || item instanceof List) {
-          final Object decoded = decodeNonFiniteMarkers(item);
-          if (decoded != item)
-            entry.setValue(decoded);
-        }
+        // set() on an existing entry or index is not a structural change, and what comes back is the item itself unless it was a marker
+        if (item instanceof Map || item instanceof List)
+          entry.setValue(decodeNonFiniteMarkers(item));
       }
     } else if (value instanceof List<?> list) {
       final List<Object> items = (List<Object>) list;
       for (int i = 0; i < items.size(); i++) {
         final Object item = items.get(i);
-        if (item instanceof Map || item instanceof List) {
-          final Object decoded = decodeNonFiniteMarkers(item);
-          if (decoded != item)
-            items.set(i, decoded);
-        }
+        if (item instanceof Map || item instanceof List)
+          items.set(i, decodeNonFiniteMarkers(item));
       }
     }
     return value;
