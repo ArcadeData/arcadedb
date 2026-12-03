@@ -1257,9 +1257,10 @@ public final class CypherFunctionHelper {
    * as a selection on the truncated value applies them ({@link TemporalMapFields}). Only the calendar fields and
    * {@code dayOfWeek} used to apply, the rest were dropped (issue #12297).
    */
-  public static LocalDate applyDateMap(final LocalDate date, final Map<String, Object> map) {
-    if (map == null || map.isEmpty())
+  public static LocalDate applyDateMap(final LocalDate date, final Map<String, Object> adjustments) {
+    if (adjustments == null || adjustments.isEmpty())
       return date;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, false, false);
     return TemporalMapFields.resolveDate(map, date, false);
   }
@@ -1269,9 +1270,10 @@ public final class CypherFunctionHelper {
    *
    * @param zoned whether the truncated value has a zone, which the map's {@code timezone} then replaces
    */
-  public static LocalTime applyTimeMap(final LocalTime time, final Map<String, Object> map, final boolean zoned) {
-    if (map == null || map.isEmpty())
+  public static LocalTime applyTimeMap(final LocalTime time, final Map<String, Object> adjustments, final boolean zoned) {
+    if (adjustments == null || adjustments.isEmpty())
       return time;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, false, true, zoned);
     return TemporalMapFields.adjustTruncatedTime(time, map);
   }
@@ -1281,9 +1283,10 @@ public final class CypherFunctionHelper {
    *
    * @param zoned whether the truncated value has a zone, which the map's {@code timezone} then replaces
    */
-  public static LocalDateTime applyDateTimeMap(final LocalDateTime dt, final Map<String, Object> map, final boolean zoned) {
-    if (map == null || map.isEmpty())
+  public static LocalDateTime applyDateTimeMap(final LocalDateTime dt, final Map<String, Object> adjustments, final boolean zoned) {
+    if (adjustments == null || adjustments.isEmpty())
       return dt;
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, true, zoned);
     return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
         TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));

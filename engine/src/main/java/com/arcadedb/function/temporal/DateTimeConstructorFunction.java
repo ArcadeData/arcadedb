@@ -26,6 +26,7 @@ import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
+import com.arcadedb.query.opencypher.temporal.TemporalMapFields;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 
@@ -94,7 +95,7 @@ public class DateTimeConstructorFunction implements StatelessFunction {
       }
     }
     if (args[0] instanceof Map) {
-      final Map<String, Object> map = (Map<String, Object>) args[0];
+      final Map<String, Object> map = TemporalMapFields.canonicalKeys((Map<String, Object>) args[0]);
       // A map holding only a timezone is the current datetime in that zone (issue #12297): it used to read as a map
       // with no year, which defaulted to January 1 of the current year
       try {
