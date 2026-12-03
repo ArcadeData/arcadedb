@@ -37,7 +37,9 @@ import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.ExcludeFromJacocoGeneratedReport;
 
 import java.lang.reflect.Array;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 
 /**
@@ -230,10 +232,15 @@ public interface Result {
           // shape parseable by the format every other Date in the same answer uses (issue #7921).
           return DateUtils.format(val, GlobalConfiguration.DATE_TIME_FORMAT.getValueAsString());
 
+      } else if (val instanceof LocalDate date) {
+        // Epoch days, as a DATE of a record row is written (JsonSerializer.convertToJSONType). Left to JSONObject.put, a LocalDate
+        // came out as the epoch milliseconds of its UTC midnight, so a column changed unit when a query went from SELECT FROM to
+        // a projection (issue #13129)
+        return DateUtils.dateToEpochDays(date);
       } else if (val instanceof LocalDateTime) {
-        final Database database = getDatabase();
-        if (database != null)
-          return DateUtils.format(val, database.getSchema().getDateTimeFormat());
+        // Epoch milliseconds, as a DATETIME of a record row is written. The schema's date-time format drops the milliseconds
+        // when it has none, which is its default (issue #13129)
+        return DateUtils.dateTimeToTimestamp(val, ChronoUnit.MILLIS);
       } else if (val instanceof Type type)
         return type.name();
     }
