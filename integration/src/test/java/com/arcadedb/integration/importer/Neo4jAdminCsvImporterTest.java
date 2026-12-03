@@ -224,7 +224,8 @@ class Neo4jAdminCsvImporterTest {
       assertThat(row.<Object>getProperty("y")).isEqualTo(3L);
       assertThat(row.<Object>getProperty("c")).isEqualTo("x");
       assertThat(row.<List<Object>>getProperty("tags")).containsExactly("a", "b", "c");
-      assertThat(row.<List<Object>>getProperty("scores")).containsExactly(1L, 2L, 3L);
+      // ARRAYS KEEP THEIR DECLARED WIDTH: --normalize-types APPLIES TO SCALARS ONLY
+      assertThat(row.<List<Object>>getProperty("scores")).containsExactly(1, 2, 3);
       assertThat(row.hasProperty("empty")).isFalse();
     }
     try (final ResultSet rs = database.query("sql", "SELECT FROM `~NO_LABEL~` WHERE id = '2'")) {
@@ -235,6 +236,70 @@ class Neo4jAdminCsvImporterTest {
       assertThat(row.hasProperty("scores")).isFalse();
       assertThat(row.hasProperty("empty")).isFalse();
     }
+  }
+
+  /** As neo4j-admin, only the exact "true" is true. */
+  @Test
+  void booleansAreTrueOnlyWhenExactlyTrue() throws Exception {
+    final File nodes = text("nodes.csv", "id:ID,b:boolean,flags:boolean[]\n1,true,true;TRUE;false\n2,TRUE,\n3,yes,\n");
+
+    new Neo4jAdminCsvImporter(database).nodes(nodes).run();
+
+    assertThat(nodePropertyById("1", "b")).isEqualTo(true);
+    assertThat(nodePropertyById("2", "b")).isEqualTo(false);
+    assertThat(nodePropertyById("3", "b")).isEqualTo(false);
+    assertThat(nodePropertyById("1", "flags")).isEqualTo(List.of(true, false, false));
+  }
+
+  /** Long.MIN_VALUE is the empty marker of the primitive id map, and still a valid INTEGER id. */
+  @Test
+  void theSmallestLongIsAnIntegerId() throws Exception {
+    final File nodes = text("nodes.csv", "id:ID,name\n-9223372036854775808,min\n1,one\n");
+    final File rels = text("rels.csv", ":START_ID,:END_ID,:TYPE\n-9223372036854775808,1,R\n1,-9223372036854775808,R\n");
+
+    final Neo4jAdminCsvImporter.Stats stats = new Neo4jAdminCsvImporter(database).idType(Neo4jAdminCsvImporter.IdType.INTEGER)
+        .nodes(nodes).relationships(rels).run();
+    assertThat(stats.nodes()).isEqualTo(2);
+    assertThat(stats.relationships()).isEqualTo(2);
+    assertThat(count("MATCH ({name: 'min'})-[:R]->({name: 'one'})-[:R]->({name: 'min'}) RETURN count(*) AS c")).isEqualTo(1);
+
+    database.drop();
+    database = new DatabaseFactory(DB_PATH).create();
+
+    final File duplicate = text("dup.csv", "id:ID\n-9223372036854775808\n-9223372036854775808\n");
+    assertThatThrownBy(() -> new Neo4jAdminCsvImporter(database).idType(Neo4jAdminCsvImporter.IdType.INTEGER).nodes(duplicate).run())
+        .isInstanceOf(ImportException.class)
+        .hasMessageContaining("Duplicate node id");
+  }
+
+  /** A zipped input holds one file, as neo4j-admin requires: a second one fails the import instead of being left out. */
+  @Test
+  void aZipWithMoreThanOneFileFails() throws Exception {
+    final File nodes = new File(FIXTURES, "nodes.zip");
+    try (final ZipOutputStream out = new ZipOutputStream(new FileOutputStream(nodes))) {
+      out.putNextEntry(new ZipEntry("dir/"));
+      out.closeEntry();
+      out.putNextEntry(new ZipEntry("dir/a.csv"));
+      out.write("id:ID\n1\n".getBytes(StandardCharsets.UTF_8));
+      out.closeEntry();
+      out.putNextEntry(new ZipEntry("dir/b.csv"));
+      out.write("2\n".getBytes(StandardCharsets.UTF_8));
+      out.closeEntry();
+    }
+
+    assertThatThrownBy(() -> new Neo4jAdminCsvImporter(database).nodes(nodes).run())
+        .isInstanceOf(ImportException.class)
+        .hasMessageContaining("holds more than one file ('dir/b.csv')");
+  }
+
+  /** ignoreExtraColumns also covers a row wider than the default parser limit of 512 columns. */
+  @Test
+  void ignoreExtraColumnsCoversVeryWideRows() throws Exception {
+    final File nodes = text("nodes.csv", "id:ID,name\n1,one" + ",x".repeat(2_000) + "\n");
+
+    final Neo4jAdminCsvImporter.Stats stats = new Neo4jAdminCsvImporter(database).nodes(nodes).ignoreExtraColumns(true).run();
+    assertThat(stats.nodes()).isEqualTo(1);
+    assertThat(nodePropertyById("1", "name")).isEqualTo("one");
   }
 
   @Test
@@ -517,6 +582,54 @@ class Neo4jAdminCsvImporterTest {
       assertThat(row.<String>getProperty("b")).isEqualTo("f2");
       assertThat(row.<List<String>>getProperty("keys")).containsExactly("relId");
     }
+  }
+
+  /**
+   * With --overwrite-destination the existing database is dropped only once every option, file and header checked out: an
+   * unknown option, a missing file or a malformed header leave it as it was.
+   */
+  @Test
+  void commandLineKeepsTheDestinationWhenTheInputIsInvalid() throws Exception {
+    database.command("sql", "CREATE VERTEX TYPE Existing");
+    database.close();
+    database = null;
+
+    final File nodes = text("nodes.csv", "id:ID\n1\n");
+    final File badHeader = text("bad.csv", "id:ID,x:bogus\n1,2\n");
+
+    assertThatThrownBy(() -> Neo4jAdminCsvImporter.runCommandLine(
+        new String[] { "--database=" + DB_PATH, "--overwrite-destination", "--nodes=" + nodes.getPath(), "--delimeter=," }))
+        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("--delimeter");
+    assertThatThrownBy(() -> Neo4jAdminCsvImporter.runCommandLine(
+        new String[] { "--database=" + DB_PATH, "--force", "--nodes=" + nodes.getPath() + "," + new File(FIXTURES, "missing.csv").getPath() }))
+        .isInstanceOf(FileNotFoundException.class);
+    assertThatThrownBy(() -> Neo4jAdminCsvImporter.runCommandLine(
+        new String[] { "--database=" + DB_PATH, "--overwrite-destination", "--nodes=" + badHeader.getPath() }))
+        .isInstanceOf(ImportException.class).hasMessageContaining("bogus");
+
+    database = new DatabaseFactory(DB_PATH).open();
+    assertThat(database.getSchema().existsType("Existing")).isTrue();
+  }
+
+  /** In an args file, "--nodes Person=nodes.csv" is the same group as "--nodes=Person=nodes.csv". */
+  @Test
+  void argsFileValueWithAnEqualsSign() throws Exception {
+    final File people = text("people.csv", "id:ID,name\n1,Alice\n");
+    final File movies = text("movies.csv", "id:ID(M),title\n1,Matrix\n");
+    final File argsFile = text("args.txt", "--nodes Person=" + people.getPath() + "\n--nodes=Movie=" + movies.getPath() + "\n");
+
+    assertThat(Neo4jAdminCsvImporter.expandArgumentFiles(new String[] { "@" + argsFile.getPath() })).containsExactly("--nodes",
+        "Person=" + people.getPath(), "--nodes=Movie=" + movies.getPath());
+
+    database.drop();
+    database = null;
+    final Neo4jAdminCsvImporter.Stats stats = Neo4jAdminCsvImporter.runCommandLine(
+        new String[] { "--database=" + DB_PATH, "@" + argsFile.getPath() });
+    assertThat(stats.nodes()).isEqualTo(2);
+
+    database = new DatabaseFactory(DB_PATH).open();
+    assertThat(count("MATCH (n:Person {name: 'Alice'}) RETURN count(n) AS c")).isEqualTo(1);
+    assertThat(count("MATCH (n:Movie {title: 'Matrix'}) RETURN count(n) AS c")).isEqualTo(1);
   }
 
   @Test

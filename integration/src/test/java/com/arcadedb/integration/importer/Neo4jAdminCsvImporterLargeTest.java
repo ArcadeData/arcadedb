@@ -117,7 +117,8 @@ class Neo4jAdminCsvImporterLargeTest {
           "MATCH (n {nodeId: 'id-0'}) RETURN size([(n)-->() | 1]) AS outs, size([(n)<--() | 1]) AS ins")) {
         final var row = rs.next();
         assertThat(row.<Number>getProperty("outs").longValue()).isEqualTo(RELATIONSHIPS / NODES);
-        assertThat(row.<Number>getProperty("ins").longValue()).isGreaterThan(0);
+        // TARGETS (i * 7919 + 13) % NODES VISIT EVERY NODE ONCE PER NODES ROWS: TWICE IN 2 * NODES ROWS
+        assertThat(row.<Number>getProperty("ins").longValue()).isEqualTo(RELATIONSHIPS / NODES);
       }
     }
   }

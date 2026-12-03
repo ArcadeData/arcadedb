@@ -118,6 +118,10 @@ final class CompactStringLongMap {
       i = (i + 1) & mask;
     }
 
+    // REFUSED BEFORE ANY SLOT IS WRITTEN: A KEY STORED AND THEN REFUSED WOULD STILL BE FOUND BY get()
+    if (size + 1 >= threshold && refs.length == MAX_CAPACITY)
+      throw new ImportException("Too many keys in the id map: the limit is " + (threshold - 1));
+
     refs[i] = storeKey(key) + 1;
     hashes[i] = hash;
     values[i] = value;
@@ -239,10 +243,8 @@ final class CompactStringLongMap {
     threshold = (int) (capacity * LOAD_FACTOR);
   }
 
+  // NEVER CALLED AT MAX_CAPACITY: insert() REFUSES THE KEY THAT WOULD REACH THE THRESHOLD THERE
   private void resize() {
-    if (refs.length == MAX_CAPACITY)
-      throw new ImportException("Too many keys in the id map: the limit is " + threshold);
-
     final long[] oldRefs = refs;
     final int[] oldHashes = hashes;
     final long[] oldValues = values;

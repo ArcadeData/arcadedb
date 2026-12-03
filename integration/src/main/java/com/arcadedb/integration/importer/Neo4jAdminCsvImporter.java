@@ -41,6 +41,7 @@ import com.univocity.parsers.csv.CsvParserSettings;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -59,6 +60,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.zip.GZIPInputStream;
+import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
@@ -89,7 +91,11 @@ import java.util.zip.ZipInputStream;
  *     .ignoreEmptyStrings(true)
  *     .run();
  * }</pre>
- * The import commits its own transactions, so it refuses to start inside one the caller opened.
+ * The import commits its own transactions, so it refuses to start inside one the caller opened. Nothing else may write to
+ * the vertices it creates while it runs: as {@code GraphImporter}, the edge pass tells {@link GraphBatch} that the first edge
+ * it adds to a vertex in a direction finds its edge list empty (issue #9575), which is true of a vertex this import has just
+ * created and saves a read of it, but an edge another transaction added to it in the meantime would no longer be reachable
+ * from it.
  * <br>
  * Neo4j is a registered mark of Neo4j, Inc.
  *
@@ -113,39 +119,41 @@ public class Neo4jAdminCsvImporter {
                       long elapsedMillis) {
   }
 
-  private static final String   DEFAULT_ID_GROUP     = "";
-  private static final Object[] NO_PROPERTIES        = new Object[0];
-  private static final int      MAX_LOGGED_PROBLEMS  = 100;
-  private static final int      MAX_HEADER_COLUMNS   = 8192;
+  private static final String      DEFAULT_ID_GROUP    = "";
+  private static final Object[]    NO_PROPERTIES       = new Object[0];
+  private static final int         MAX_LOGGED_PROBLEMS = 100;
+  private static final int         MAX_HEADER_COLUMNS  = 8192;
+  // THE WIDEST ROW READ WITH ignoreExtraColumns: THE PARSER KEEPS ONE ARRAY OF THIS SIZE
+  private static final int         MAX_ROW_COLUMNS     = 65_536;
   // OPTIONS OF neo4j-admin THAT ONLY TUNE ITS OWN RESOURCES OR REPORTING
-  private static final Set<String> IGNORED_OPTIONS  = Set.of("high-io", "high-parallel-io", "processors", "threads", "max-memory",
+  private static final Set<String> IGNORED_OPTIONS     = Set.of("high-io", "high-parallel-io", "processors", "threads", "max-memory",
       "report-file", "verbose", "skip-bad-entries-logging", "cache-on-heap", "read-buffer-size");
-  private static final int      PROGRESS_EVERY       = 1_000_000;
+  private static final int         PROGRESS_EVERY      = 1_000_000;
   // RID PACKING OF THE ORDINAL TABLE: 16 BITS OF BUCKET ID, 48 BITS OF POSITION
-  private static final int      POSITION_BITS        = 48;
-  private static final long     POSITION_MASK        = (1L << POSITION_BITS) - 1;
-  private static final int      CHUNK_SHIFT          = 16;
-  private static final int      CHUNK_SIZE           = 1 << CHUNK_SHIFT;
-  private static final int      CHUNK_MASK           = CHUNK_SIZE - 1;
+  private static final int         POSITION_BITS       = 48;
+  private static final long        POSITION_MASK       = (1L << POSITION_BITS) - 1;
+  private static final int         CHUNK_SHIFT         = 16;
+  private static final int         CHUNK_SIZE          = 1 << CHUNK_SHIFT;
+  private static final int         CHUNK_MASK          = CHUNK_SIZE - 1;
 
-  private final Database    database;
-  private final List<Group> nodeGroups         = new ArrayList<>();
-  private final List<Group> relationshipGroups = new ArrayList<>();
-  private       char        delimiter          = ',';
-  private       char        arrayDelimiter     = ';';
-  private       char        quote              = '"';
-  private       IdType      idType             = IdType.STRING;
-  private       Charset     charset            = StandardCharsets.UTF_8;
-  private       boolean     skipDuplicateNodes = false;
-  private       boolean     skipBadRelationships = true;
-  private       long        badTolerance       = -1;
-  private       boolean     ignoreEmptyStrings = false;
-  private       boolean     ignoreExtraColumns = false;
-  private       boolean     trimStrings        = false;
+  private final List<Group> nodeGroups                = new ArrayList<>();
+  private final List<Group> relationshipGroups        = new ArrayList<>();
+  private       Database    database;
+  private       char        delimiter                 = ',';
+  private       char        arrayDelimiter            = ';';
+  private       char        quote                     = '"';
+  private       IdType      idType                    = IdType.STRING;
+  private       Charset     charset                   = StandardCharsets.UTF_8;
+  private       boolean     skipDuplicateNodes        = false;
+  private       boolean     skipBadRelationships      = true;
+  private       long        badTolerance              = -1;
+  private       boolean     ignoreEmptyStrings        = false;
+  private       boolean     ignoreExtraColumns        = false;
+  private       boolean     trimStrings               = false;
   private       boolean     autoSkipSubsequentHeaders = false;
-  private       boolean     normalizeTypes     = true;
-  private       boolean     useWAL             = false;
-  private       int         commitEvery        = 50_000;
+  private       boolean     normalizeTypes            = true;
+  private       boolean     useWAL                    = false;
+  private       int         commitEvery               = 50_000;
 
   // STATE OF ONE RUN
   private final Map<String, IdSpace> idSpaces           = new HashMap<>();
@@ -166,6 +174,10 @@ public class Neo4jAdminCsvImporter {
     if (database == null)
       throw new IllegalArgumentException("Database is null");
     this.database = database;
+  }
+
+  /** For the command line, which validates the input before it creates the database the import writes to. */
+  private Neo4jAdminCsvImporter() {
   }
 
   /**
@@ -263,7 +275,10 @@ public class Neo4jAdminCsvImporter {
     return this;
   }
 
-  /** A row with more columns than its header ignores the extra ones, instead of failing the import. */
+  /**
+   * A row with more columns than its header ignores the extra ones, instead of failing the import. A row wider than 65,536
+   * columns fails the import anyway.
+   */
   public Neo4jAdminCsvImporter ignoreExtraColumns(final boolean ignoreExtraColumns) {
     this.ignoreExtraColumns = ignoreExtraColumns;
     return this;
@@ -319,20 +334,16 @@ public class Neo4jAdminCsvImporter {
       throw new IllegalStateException("The import already ran: create a new importer to import again");
     started = true;
 
-    if (nodeGroups.isEmpty() && relationshipGroups.isEmpty())
-      throw new IllegalArgumentException("Nothing to import: add at least one node group");
+    if (database == null)
+      throw new IllegalStateException("No database to import into");
     if (database.isTransactionActive())
       throw new IllegalStateException("The import commits its own transactions and cannot run inside a transaction of the caller");
 
     final long beginTime = System.currentTimeMillis();
 
-    // Parsed up front, so a malformed header fails the import before anything is written
-    final List<Header> nodeHeaders = new ArrayList<>(nodeGroups.size());
-    for (final Group group : nodeGroups)
-      nodeHeaders.add(readHeader(group));
-    final List<Header> relationshipHeaders = new ArrayList<>(relationshipGroups.size());
-    for (final Group group : relationshipGroups)
-      relationshipHeaders.add(readHeader(group));
+    // Checked up front, so a missing file or a malformed header fails the import before anything is written
+    final List<Header> nodeHeaders = validate(nodeGroups);
+    final List<Header> relationshipHeaders = validate(relationshipGroups);
 
     try (final IndexMaintenanceSuspension maintenance = IndexMaintenanceSuspension.suspend(database, "Neo4jAdminCsvImporter")) {
       importNodes(nodeHeaders);
@@ -352,6 +363,26 @@ public class Neo4jAdminCsvImporter {
         stats.elapsedMillis(), stats.nodes(), stats.relationships(), stats.duplicateNodesSkipped(), stats.badNodesSkipped(),
         stats.badRelationshipsSkipped());
     return stats;
+  }
+
+  /**
+   * Opens every file of the groups and parses their headers, writing nothing.
+   *
+   * @throws java.io.FileNotFoundException when a file cannot be opened
+   * @throws ImportException               when a header is malformed
+   */
+  private List<Header> validate(final List<Group> groups) throws IOException {
+    if (nodeGroups.isEmpty() && relationshipGroups.isEmpty())
+      throw new IllegalArgumentException("Nothing to import: add at least one node group");
+
+    final List<Header> headers = new ArrayList<>(groups.size());
+    for (final Group group : groups) {
+      for (final File file : group.files)
+        // THE OPEN RAISES THE FileNotFoundException NAMING THE PATH
+        new FileInputStream(file).close();
+      headers.add(readHeader(group));
+    }
+    return headers;
   }
 
   // ═══════════════════════════════════════════════════════════════════
@@ -536,12 +567,12 @@ public class Neo4jAdminCsvImporter {
 
           final long from = lookup(startSpace, startId);
           if (from < 0) {
-            badRelationship(header, file, line, "start node '" + startId + "' not found");
+            badRelationship(file, line, "start node '" + startId + "' not found");
             return;
           }
           final long to = lookup(endSpace, endId);
           if (to < 0) {
-            badRelationship(header, file, line, "end node '" + endId + "' not found");
+            badRelationship(file, line, "end node '" + endId + "' not found");
             return;
           }
 
@@ -549,7 +580,7 @@ public class Neo4jAdminCsvImporter {
           if (type == null || type.isEmpty())
             type = header.group.type;
           if (type == null) {
-            badRelationship(header, file, line, "no relationship type");
+            badRelationship(file, line, "no relationship type");
             return;
           }
           ensureEdgeType(schema, type, file, line);
@@ -586,7 +617,7 @@ public class Neo4jAdminCsvImporter {
     edgeTypes.add(type);
   }
 
-  private void badRelationship(final Header header, final String file, final long line, final String reason) {
+  private void badRelationship(final String file, final long line, final String reason) {
     if (!skipBadRelationships)
       throw new ImportException("Bad relationship at " + file + ":" + line + ": " + reason
           + ". Use skipBadRelationships to skip such relationships instead");
@@ -638,6 +669,10 @@ public class Neo4jAdminCsvImporter {
   }
 
   private Object convert(final PropertyType type, final String cell) {
+    return convert(type, cell, normalizeTypes);
+  }
+
+  private Object convert(final PropertyType type, final String cell, final boolean normalize) {
     if (type == PropertyType.STRING) {
       final String value = trimStrings ? cell.strip() : cell;
       return value.isEmpty() && ignoreEmptyStrings ? null : value;
@@ -649,13 +684,14 @@ public class Neo4jAdminCsvImporter {
       return null;
 
     return switch (type) {
-      case INT -> normalizeTypes ? (Object) Long.parseLong(value) : (Object) Integer.parseInt(value);
+      case INT -> normalize ? (Object) Long.parseLong(value) : (Object) Integer.parseInt(value);
       case LONG -> Long.parseLong(value);
-      case SHORT -> normalizeTypes ? (Object) Long.parseLong(value) : (Object) Short.parseShort(value);
-      case BYTE -> normalizeTypes ? (Object) Long.parseLong(value) : (Object) Byte.parseByte(value);
-      case FLOAT -> normalizeTypes ? (Object) Double.parseDouble(value) : (Object) Float.parseFloat(value);
+      case SHORT -> normalize ? (Object) Long.parseLong(value) : (Object) Short.parseShort(value);
+      case BYTE -> normalize ? (Object) Long.parseLong(value) : (Object) Byte.parseByte(value);
+      case FLOAT -> normalize ? (Object) Double.parseDouble(value) : (Object) Float.parseFloat(value);
       case DOUBLE -> Double.parseDouble(value);
-      case BOOLEAN -> Boolean.parseBoolean(value);
+      // AS neo4j-admin: ONLY THE EXACT "true" IS TRUE, "TRUE" INCLUDED IS FALSE
+      case BOOLEAN -> "true".equals(value);
       case CHAR -> {
         if (value.length() != 1)
           throw new NumberFormatException("not a single character");
@@ -675,7 +711,8 @@ public class Neo4jAdminCsvImporter {
       if (type == PropertyType.STRING)
         value = trimStrings ? part.strip() : part;
       else
-        value = convert(type, part);
+        // ARRAYS KEEP THEIR DECLARED ELEMENT TYPE: neo4j-admin --normalize-types APPLIES TO SCALARS ONLY
+        value = convert(type, part, false);
       if (value != null)
         values.add(value);
     }
@@ -749,26 +786,57 @@ public class Neo4jAdminCsvImporter {
    * type), a {@link CompactStringLongMap} from the first one that is not, as {@link Neo4jImporter} does (issue #12046).
    */
   private final class IdSpace {
-    private Neo4jImporter.LongLongMap numeric = new Neo4jImporter.LongLongMap(1024);
+    private Neo4jImporter.LongLongMap numeric         = new Neo4jImporter.LongLongMap(1024);
     private CompactStringLongMap      strings;
+    // Long.MIN_VALUE IS THE EMPTY MARKER OF THE PRIMITIVE MAP: WITH THE INTEGER ID TYPE ITS NODE IS KEPT HERE
+    private long                      minValueOrdinal = CompactStringLongMap.MISSING;
 
     long putIfAbsent(final String id, final long ordinal) {
+      if (idType == IdType.INTEGER) {
+        final long key;
+        try {
+          key = parseInteger(id);
+        } catch (final NumberFormatException e) {
+          throw new ImportException("Id '" + id + "' is not an integer in the range of a long, as the INTEGER id type requires", e);
+        }
+        if (key == Long.MIN_VALUE) {
+          final long existing = minValueOrdinal;
+          if (existing == CompactStringLongMap.MISSING)
+            minValueOrdinal = ordinal;
+          return existing;
+        }
+        final long existing = numeric.putIfAbsent(key, ordinal);
+        return existing == Neo4jImporter.LongLongMap.EMPTY ? CompactStringLongMap.MISSING : existing;
+      }
+
       if (numeric != null) {
-        final long key = numericKey(id);
+        final long key = CanonicalNumber.parseLong(id);
         if (key != CanonicalNumber.NOT_CANONICAL_LONG) {
           final long existing = numeric.putIfAbsent(key, ordinal);
           return existing == Neo4jImporter.LongLongMap.EMPTY ? CompactStringLongMap.MISSING : existing;
         }
-        if (idType == IdType.INTEGER)
-          throw new ImportException("Id '" + id + "' is not an integer in the range of a long, as the INTEGER id type requires");
         migrateToStrings();
       }
       return strings.putIfAbsent(id, ordinal);
     }
 
     long get(final String id) {
+      if (idType == IdType.INTEGER) {
+        final long key;
+        try {
+          key = parseInteger(id);
+        } catch (final NumberFormatException e) {
+          return CompactStringLongMap.MISSING;
+        }
+        if (key == Long.MIN_VALUE)
+          return minValueOrdinal;
+        final long ordinal = numeric.get(key);
+        return ordinal == Neo4jImporter.LongLongMap.EMPTY ? CompactStringLongMap.MISSING : ordinal;
+      }
+
       if (numeric != null) {
-        final long key = numericKey(id);
+        // WHILE IN NUMERIC MODE EVERY STORED ID IS CANONICAL: ANY OTHER SPELLING NAMES A NODE THAT IS NOT THERE
+        final long key = CanonicalNumber.parseLong(id);
         if (key == CanonicalNumber.NOT_CANONICAL_LONG)
           return CompactStringLongMap.MISSING;
         final long ordinal = numeric.get(key);
@@ -777,17 +845,9 @@ public class Neo4jAdminCsvImporter {
       return strings.get(id);
     }
 
-    private long numericKey(final String id) {
-      if (idType == IdType.INTEGER) {
-        // THE INTEGER ID TYPE READS THE VALUE AS A NUMBER: "01" AND "1" ARE THE SAME NODE, AS IN neo4j-admin. Long.MIN_VALUE
-        // IS THE EMPTY MARKER OF THE PRIMITIVE MAP, SO IT IS REFUSED WITH THE VALUES THAT DO NOT PARSE
-        try {
-          return Long.parseLong(id.strip());
-        } catch (final NumberFormatException e) {
-          return CanonicalNumber.NOT_CANONICAL_LONG;
-        }
-      }
-      return CanonicalNumber.parseLong(id);
+    /** THE INTEGER ID TYPE READS THE VALUE AS A NUMBER: "01" AND "1" ARE THE SAME NODE, AS IN neo4j-admin. */
+    private static long parseInteger(final String id) {
+      return Long.parseLong(id.strip());
     }
 
     private void migrateToStrings() {
@@ -815,14 +875,29 @@ public class Neo4jAdminCsvImporter {
       if (entries == null)
         throw new ImportException("Header file '" + first + "' is empty");
       return Header.parse(group, entries, first.getName());
+    } catch (final TextParsingException e) {
+      throw parseFailure(e, first.getName(), MAX_HEADER_COLUMNS);
     } finally {
       parser.stopParsing();
     }
   }
 
+  /**
+   * The parser's failure as the import reports it. A failure of the input itself (a zip holding several files), raised while
+   * the parser reads ahead, is reported as it is.
+   */
+  private static ImportException parseFailure(final TextParsingException e, final String fileName, final int maxColumns) {
+    if (e.getCause() instanceof ImportException cause)
+      return cause;
+    return new ImportException(
+        "Cannot parse " + fileName + ":" + e.getLineIndex() + " (a row can have at most " + maxColumns + " columns): " + e.getMessage(),
+        e);
+  }
+
   /** Every row of the group, skipping the header line that starts its first file. */
   private void readRows(final Header header, final RowConsumer consumer) throws IOException {
-    final CsvParserSettings settings = parserSettings(Math.max(512, header.columns() + 64));
+    final CsvParserSettings settings = parserSettings(
+        ignoreExtraColumns ? Math.max(MAX_ROW_COLUMNS, header.columns() + 64) : Math.max(512, header.columns() + 64));
     boolean first = true;
     for (final File file : header.group.files) {
       final String fileName = file.getName();
@@ -838,12 +913,7 @@ public class Neo4jAdminCsvImporter {
         String[] row;
         boolean firstRow = true;
         while (true) {
-          try {
-            row = parser.parseNext();
-          } catch (final TextParsingException e) {
-            throw new ImportException("Cannot parse " + fileName + ":" + e.getLineIndex() + " (a row can have at most "
-                + settings.getMaxColumns() + " columns): " + e.getMessage(), e);
-          }
+          row = parser.parseNext();
           if (row == null)
             break;
 
@@ -861,6 +931,8 @@ public class Neo4jAdminCsvImporter {
 
           consumer.accept(row, fileName, line);
         }
+      } catch (final TextParsingException e) {
+        throw parseFailure(e, fileName, settings.getMaxColumns());
       } finally {
         parser.stopParsing();
       }
@@ -903,6 +975,8 @@ public class Neo4jAdminCsvImporter {
   private Reader openReader(final File file) throws IOException {
     // A MISSING FILE IS THE FileNotFoundException THE OPEN RAISES, NAMING THE PATH
     final InputStream raw = new BufferedInputStream(new FileInputStream(file), 1 << 16);
+    // THE OUTERMOST LAYER OPENED SO FAR: CLOSING IT CLOSES THE ONES BELOW
+    InputStream opened = raw;
     try {
       raw.mark(4);
       final int b0 = raw.read();
@@ -916,15 +990,70 @@ public class Neo4jAdminCsvImporter {
         in = new GZIPInputStream(raw, 1 << 16);
       else if (b0 == 'P' && b1 == 'K' && b2 == 3 && b3 == 4) {
         final ZipInputStream zip = new ZipInputStream(raw);
-        if (zip.getNextEntry() == null)
-          throw new ImportException("Zip file '" + file + "' has no entries");
-        in = zip;
+        opened = zip;
+        if (nextFileEntry(zip) == null)
+          throw new ImportException("Zip file '" + file + "' holds no file");
+        in = new SingleZipEntryInputStream(zip, file);
       } else
         in = raw;
       return new InputStreamReader(in, charset);
     } catch (final IOException | RuntimeException e) {
-      raw.close();
+      try {
+        opened.close();
+      } catch (final IOException closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
       throw e;
+    }
+  }
+
+  private static ZipEntry nextFileEntry(final ZipInputStream zip) throws IOException {
+    ZipEntry entry;
+    while ((entry = zip.getNextEntry()) != null && entry.isDirectory()) {
+      // DIRECTORIES HOLD NO DATA
+    }
+    return entry;
+  }
+
+  /**
+   * The one file of a zip, as neo4j-admin reads a zipped input: a second file found at the end of the first fails the read,
+   * instead of being left out of the import.
+   */
+  private static final class SingleZipEntryInputStream extends FilterInputStream {
+    private final ZipInputStream zip;
+    private final File           file;
+    private       boolean        checked;
+
+    private SingleZipEntryInputStream(final ZipInputStream zip, final File file) {
+      super(zip);
+      this.zip = zip;
+      this.file = file;
+    }
+
+    @Override
+    public int read() throws IOException {
+      final int b = super.read();
+      if (b < 0)
+        checkNoMoreFiles();
+      return b;
+    }
+
+    @Override
+    public int read(final byte[] buffer, final int offset, final int length) throws IOException {
+      final int read = super.read(buffer, offset, length);
+      if (read < 0)
+        checkNoMoreFiles();
+      return read;
+    }
+
+    private void checkNoMoreFiles() throws IOException {
+      if (checked)
+        return;
+      checked = true;
+      final ZipEntry next = nextFileEntry(zip);
+      if (next != null)
+        throw new ImportException("Zip file '" + file + "' holds more than one file ('" + next.getName()
+            + "'): a zipped input holds one file, as neo4j-admin requires");
     }
   }
 
@@ -985,7 +1114,10 @@ public class Neo4jAdminCsvImporter {
       this.types = types;
       this.arrays = arrays;
 
-      int id = -1, start = -1, end = -1, type = -1;
+      int id = -1;
+      int start = -1;
+      int end = -1;
+      int type = -1;
       final List<Integer> labels = new ArrayList<>();
       final List<Integer> properties = new ArrayList<>();
       for (int i = 0; i < kinds.length; i++)
@@ -1198,6 +1330,13 @@ public class Neo4jAdminCsvImporter {
     LogManager.instance().log(Neo4jAdminCsvImporter.class, Level.INFO, "%s %s - neo4j-admin CSV importer", Constants.PRODUCT,
         Constants.getVersion());
 
+    // EVERY OPTION, FILE AND HEADER IS CHECKED BEFORE THE DESTINATION IS TOUCHED: A TYPO MUST NOT COST THE DATABASE IT REPLACES
+    final Neo4jAdminCsvImporter importer = new Neo4jAdminCsvImporter();
+    for (final String[] option : options)
+      importer.applyOption(option[0], option[1]);
+    importer.validate(importer.nodeGroups);
+    importer.validate(importer.relationshipGroups);
+
     final DatabaseFactory factory = new DatabaseFactory(databasePath);
     if (factory.exists()) {
       if (!overwrite)
@@ -1206,9 +1345,7 @@ public class Neo4jAdminCsvImporter {
     }
 
     try (final Database database = factory.create()) {
-      final Neo4jAdminCsvImporter importer = new Neo4jAdminCsvImporter(database);
-      for (final String[] option : options)
-        importer.applyOption(option[0], option[1]);
+      importer.database = database;
       return importer.run();
     }
   }
@@ -1228,8 +1365,10 @@ public class Neo4jAdminCsvImporter {
         final String line = rawLine.strip();
         if (line.isEmpty() || line.startsWith("#"))
           continue;
+        // "--name value", ALSO WHEN THE VALUE HOLDS A '=' ("--nodes Person=nodes.csv"): THE FIRST SPACE COMES BEFORE IT
         final int space = line.indexOf(' ');
-        if (line.startsWith("--") && line.indexOf('=') < 0 && space > 0) {
+        final int eq = line.indexOf('=');
+        if (line.startsWith("--") && space > 0 && (eq < 0 || space < eq)) {
           expanded.add(line.substring(0, space));
           expanded.add(line.substring(space + 1).strip());
         } else
