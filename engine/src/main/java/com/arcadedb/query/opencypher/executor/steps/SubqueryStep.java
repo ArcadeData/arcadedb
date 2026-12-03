@@ -897,8 +897,7 @@ public class SubqueryStep extends AbstractExecutionStep {
     if (innerMayWrite)
       refreshWrittenBindings(outerRow);
     if (innerPlan == null) {
-      // THE CONFIGURATION THE COMMAND RUNS WITH, WHICH THE BODY'S STEPS READ THROUGH THEIR CONTEXT (THE SERVER'S, FOR A COMMAND A
-      // SERVER RUNS), AND NOT THE DATABASE'S, WHICH HOLDS NONE OF THE SERVER'S SETTINGS
+      // The configuration of the command (the server's, for a command a server runs): the database's holds none of the server's settings
       innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
           null, expressionEvaluator);
       // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports

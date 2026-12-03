@@ -22,9 +22,14 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
@@ -97,6 +102,23 @@ class LocalSourceAccessTest {
     assertThatNoException().isThrownBy(() -> LocalSourceAccess.check("IMPORT DATABASE", listed + "/b.csv", "bad\0entry," + listed, null));
     assertThatThrownBy(() -> LocalSourceAccess.check("IMPORT DATABASE", PATH, "bad\0entry", user(true))).isInstanceOf(
         SecurityException.class);
+  }
+
+  @Test
+  void aSymbolicLinkThatLeavesTheListedDirectoryIsRefused(@TempDir final Path root) throws IOException {
+    final Path listed = Files.createDirectories(root.resolve("listed"));
+    final Path outside = Files.createDirectories(root.resolve("outside"));
+    Files.writeString(outside.resolve("data.csv"), "a,b\n");
+    Files.writeString(listed.resolve("data.csv"), "a,b\n");
+    try {
+      Files.createSymbolicLink(listed.resolve("link"), outside);
+    } catch (final UnsupportedOperationException | IOException | SecurityException e) {
+      Assumptions.abort("symbolic links are not available: " + e);
+    }
+
+    assertThatNoException().isThrownBy(() -> LocalSourceAccess.check("LOAD CSV", listed + "/data.csv", listed.toString(), user(false)));
+    assertThatThrownBy(() -> LocalSourceAccess.check("LOAD CSV", listed + "/link/data.csv", listed.toString(), user(false))).isInstanceOf(
+        SecurityException.class).hasMessageContaining("not allowed");
   }
 
   @Test
