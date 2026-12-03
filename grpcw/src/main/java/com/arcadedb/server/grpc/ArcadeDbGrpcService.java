@@ -1875,7 +1875,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         responseObserver.onError(e);
         return;
       }
-      if (txCtx == null) {
+      if (isUnknownSuppliedTransaction(incomingTxId, txCtx)) {
         // Unknown/expired transaction id is a client-side precondition failure, not a server fault, so the
         // client can tell a programming error apart from an INTERNAL error. Worded as every other transaction-scoped RPC
         // words it: a client classifies the refusal of a reaped transaction by that text
@@ -1883,31 +1883,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         return;
       }
 
-      // Issue #6756 (2): guards the catch below against calling onError once onNext has already handed a
-      // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
-      boolean txResponded = false;
-      try {
-        final Future<ExecuteQueryResponse> future =
-            submitToActiveTransaction(txCtx, () -> executeQueryInternal(request, txCtx.db));
-        final ExecuteQueryResponse response = future.get();
-        responseObserver.onNext(response);
-        txResponded = true;
-        responseObserver.onCompleted();
-      } catch (Exception e) {
-        final Throwable cause = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
-        if (cause instanceof StatusRuntimeException sre) {
-          // Preserve an explicit gRPC status (e.g. RESOURCE_EXHAUSTED from the result cap, or the
-          // authz/authn status from getDatabase) instead of masking it as INTERNAL.
-          LogManager.instance().log(this, Level.FINE, "Query rejected: %s", sre, sre.getMessage());
-          if (!txResponded)
-            responseObserver.onError(sre);
-        } else {
-          GrpcErrorMapper.logFailure(this, "Error executing query", cause);
-          if (!txResponded)
-            responseObserver.onError(mapError(cause, "Query execution failed"));
-        }
+      if (txCtx != null) {
+        executeQueryInTransaction(request, responseObserver, txCtx);
+        return;
       }
-      return;
+      // A blank transaction id names no transaction (issue #13940), as on every other RPC: the context may carry only the
+      // database or flags, and the query runs on the per-call path below
     }
 
     // No external transaction: run on the gRPC worker thread.
@@ -1932,6 +1913,34 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       GrpcErrorMapper.logFailure(this, "Error executing query", e);
       if (!responded)
         responseObserver.onError(mapError(e, "Query execution failed"));
+    }
+  }
+
+  private void executeQueryInTransaction(final ExecuteQueryRequest request, final StreamObserver<ExecuteQueryResponse> responseObserver,
+      final TransactionContext txCtx) {
+    // Issue #6756 (2): guards the catch below against calling onError once onNext has already handed a
+    // response to the observer - see the identical guard on executeCommand (#6192) / createRecord.
+    boolean txResponded = false;
+    try {
+      final Future<ExecuteQueryResponse> future =
+          submitToActiveTransaction(txCtx, () -> executeQueryInternal(request, txCtx.db));
+      final ExecuteQueryResponse response = future.get();
+      responseObserver.onNext(response);
+      txResponded = true;
+      responseObserver.onCompleted();
+    } catch (Exception e) {
+      final Throwable cause = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
+      if (cause instanceof StatusRuntimeException sre) {
+        // Preserve an explicit gRPC status (e.g. RESOURCE_EXHAUSTED from the result cap, or the
+        // authz/authn status from getDatabase) instead of masking it as INTERNAL.
+        LogManager.instance().log(this, Level.FINE, "Query rejected: %s", sre, sre.getMessage());
+        if (!txResponded)
+          responseObserver.onError(sre);
+      } else {
+        GrpcErrorMapper.logFailure(this, "Error executing query", cause);
+        if (!txResponded)
+          responseObserver.onError(mapError(cause, "Query execution failed"));
+      }
     }
   }
 
