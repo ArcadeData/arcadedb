@@ -111,6 +111,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -964,6 +965,9 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final CypherDDLStatement ddl = statement.resolveName(parameters);
     final Schema schema = database.getSchema();
     final QueryStatistics stats = new QueryStatistics();
+
+    if (ddl.getKind() == CypherDDLStatement.Kind.CREATE_CONSTRAINT || ddl.getKind() == CypherDDLStatement.Kind.CREATE_INDEX)
+      requireDistinctProperties(ddl);
 
     switch (ddl.getKind()) {
     case CREATE_CONSTRAINT:
@@ -1986,6 +1990,20 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * are unique across indexes and constraints, as in Neo4j: a taken name raises, and with {@code IF NOT EXISTS} it is a
    * no-op, like an equivalent index under another name.
    */
+  /**
+   * A composite lists each property once: {@code ON (n.q, n.q)} is refused before anything is created, with Neo4j's text (issue #13952).
+   */
+  private static void requireDistinctProperties(final CypherDDLStatement ddl) {
+    final List<String> properties = ddl.getPropertyNames();
+    if (properties == null || properties.size() < 2 || new HashSet<>(properties).size() == properties.size())
+      return;
+    final String label = ddl.getLabelNames() != null && !ddl.getLabelNames().isEmpty() ? String.join("|", ddl.getLabelNames()) : ddl.getLabelName();
+    final String schema = String.join(", ", properties);
+    final String entity = ddl.isForRelationship() ? "()-[:" + label + " {" + schema + "}]-()" : "(:" + label + " {" + schema + "})";
+    throw new CommandSemanticException((ddl.getKind() == CypherDDLStatement.Kind.CREATE_CONSTRAINT ? "Constraint" : "Index") + " on " + entity
+        + " includes a property more than once.");
+  }
+
   private void executeCreateIndex(final CypherDDLStatement ddl, final Schema schema, final QueryStatistics stats,
       final Map<String, Object> parameters) {
     if (ddl.getLabelNames().size() > 1) {
