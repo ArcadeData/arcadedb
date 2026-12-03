@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.planner;
 
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CreateClause;
+import com.arcadedb.query.opencypher.ast.DeleteClause;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
@@ -32,6 +33,7 @@ import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.SetClause;
 import org.junit.jupiter.api.Test;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -177,8 +179,246 @@ class CypherEagernessAnalyzerTest {
         .isTrue();
   }
 
+  // Issue #14502: a DELETE after a MERGE that runs once per row, and a MATCH after a DELETE
+
+  @Test
+  void aDeleteAfterAMergeThatRunsPerRowNeedsABarrier() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+
+    assertThat(analyzer.needsBarrierAfterMerge(deleteOf("r"))).as("no MERGE before it").isFalse();
+    analyzer.observeMergeRead(mergeOf(new PathPattern(node("A", "a"))));
+
+    assertThat(analyzer.needsBarrierAfterMerge(deleteOf("r"))).isTrue();
+    assertThat(analyzer.needsBarrierAfterMerge(new DeleteClause(List.of(), false))).as("a DELETE that deletes nothing").isFalse();
+  }
+
+  @Test
+  void aBarrierOrAnAggregationSpendsTheMergeAheadOfADelete() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeRead(mergeOf(new PathPattern(node("A", "a"))));
+    analyzer.observeBarrier();
+    assertThat(analyzer.needsBarrierAfterMerge(deleteOf("a"))).isFalse();
+
+    analyzer.observeMergeRead(mergeOf(new PathPattern(node("A", "a"))));
+    analyzer.observeAggregationBoundary();
+    assertThat(analyzer.needsBarrierAfterMerge(deleteOf("a"))).isFalse();
+  }
+
+  @Test
+  void aMatchThatScansAfterADeleteNeedsABarrier() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).as("no DELETE before it").isFalse();
+
+    analyzer.observeDeletion(deleteOf("a"));
+
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).isTrue();
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node(null, "b")), NOTHING_BOUND)).isTrue();
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(path(node("A", "a"), relationship("R", null), node("B", "b"))), Set.of("a", "b")))
+        .as("a relationship is read even between bound nodes")
+        .isTrue();
+  }
+
+  @Test
+  void aMatchOfBoundNodesOnlyAfterADeleteReadsNothingNew() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeDeletion(deleteOf("a"));
+
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "a")), Set.of("a"))).isFalse();
+  }
+
+  @Test
+  void aDeleteThatDeletesNothingOrWasDrainedLeavesTheMatchStreaming() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeDeletion(new DeleteClause(List.of(), false));
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).isFalse();
+
+    analyzer.observeDeletion(deleteOf("a"));
+    analyzer.observeBarrier();
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).isFalse();
+
+    analyzer.observeDeletion(deleteOf("a"));
+    analyzer.observeAggregationBoundary();
+    assertThat(analyzer.needsBarrierForDeletedReads(matchOf(node("A", "b")), NOTHING_BOUND)).isFalse();
+  }
+
+  // Issue #14569: a MERGE that looks up what a MERGE before it creates
+
+  @Test
+  void aMergeOfALabelAnEarlierMergeCreatesNeedsABarrier() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(node("C", null, "id", "g"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("C", "c", "g"))), NOTHING_BOUND)).isTrue();
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("D", "d", "g"))), NOTHING_BOUND))
+        .as("another label")
+        .isFalse();
+  }
+
+  @Test
+  void aMergeBeforeAnyMergeCreatedAnythingNeedsNoBarrier() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("C", "c", "g"))), NOTHING_BOUND)).isFalse();
+  }
+
+  @Test
+  void aMergeOfTheSameLabelByTheSameKeysIsAnUpsertAndKeepsStreaming() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(node("P", "a", "id"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("P", "b", "id"))), NOTHING_BOUND)).isFalse();
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("P", "b", "id", "name"))), NOTHING_BOUND))
+        .as("more keys than the nodes were merged by")
+        .isTrue();
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("P", "b", "name"))), NOTHING_BOUND))
+        .as("other keys")
+        .isTrue();
+  }
+
+  @Test
+  void aMergeWithAnActionIsNotAnUpsert() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(node("P", "a", "id"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeWithOnCreateSet(new PathPattern(node("P", "b", "id"))), NOTHING_BOUND))
+        .as("the action of the MERGE that creates the node is the one that runs")
+        .isTrue();
+  }
+
+  @Test
+  void aNodeOfALongerPatternIsNotAnUpsertEither() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(path(node("P", "a", "id"), relationship("R", null), node("Q", "b", "id"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("P", "c", "id"))), NOTHING_BOUND))
+        .as("a path is created whole when it does not match as a whole, so a node can exist twice")
+        .isTrue();
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(path(node("X", "x", "id"), relationship("R", null), node("Y", "y", "id"))),
+        NOTHING_BOUND)).as("the type is created too").isTrue();
+  }
+
+  @Test
+  void aMergeThatHoldsItsRowsLeavesNothingForALaterMergeToMiss() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeWithOnCreateSet(new PathPattern(node("C", null, "id", "g"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("C", "c", "g"))), NOTHING_BOUND))
+        .as("a MERGE with an action writes every row before it hands out the first")
+        .isFalse();
+  }
+
+  @Test
+  void aMergeOfARelationshipTypeAnEarlierMergeCreatesNeedsABarrier() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(path(node(null, "a"), relationship("R", null), node(null, "b"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(path(node(null, "a"), relationship("R", null), node(null, "c"))),
+        Set.of("a"))).isTrue();
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(path(node(null, "a"), relationship("S", null), node(null, "c"))),
+        Set.of("a"))).as("another type, from a bound node").isFalse();
+  }
+
+  @Test
+  void aMergeBetweenBoundNodesStillLooksTheRelationshipUp() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(path(node(null, "a"), relationship("R", null), node(null, "b"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(path(node(null, "c"), relationship("R", null), node(null, "d"))),
+        Set.of("c", "d"))).isTrue();
+  }
+
+  @Test
+  void aMergeOfNothingButBoundEntitiesReadsNothingNew() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(node("P", "a", "id"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("P", "a", "id"))), Set.of("a"))).isFalse();
+  }
+
+  @Test
+  void anUnlabelledNodeThatStartsAMergeIsFoundByAScanOfWhatWasCreated() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(node("P", "a", "id"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node(null, "n", "id"))), NOTHING_BOUND)).isTrue();
+  }
+
+  @Test
+  void aNodeBoundBeforeTheCreatingMergeIsNotACreation() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(path(node("P", "a", "id"), relationship("R", null), node("Q", "b", "id"))), Set.of("a"));
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("P", "c", "name"))), NOTHING_BOUND))
+        .as("a was bound before the MERGE: only Q is created")
+        .isFalse();
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("Q", "c", "name"))), NOTHING_BOUND)).isTrue();
+  }
+
+  @Test
+  void aMergeThatCreatesNodesOfComputedLabelsIsFoundByAnyLabelledLookup() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    final NodePattern computedLabel = new NodePattern("n", List.of(), List.of(new LiteralExpression("L", "'L'")), Map.<String, Object>of(), null);
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(computedLabel)), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("C", "c", "g"))), NOTHING_BOUND))
+        .as("the label is known only when the row is evaluated, so any label may be the one created")
+        .isTrue();
+  }
+
+  @Test
+  void aMergeThatCreatesRelationshipsOfAnyTypeConflictsWithEveryRelationshipLookup() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(path(node(null, "a"), relationship(null, null), node(null, "b"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(path(node(null, "a"), relationship("S", null), node(null, "c"))),
+        Set.of("a"))).isTrue();
+  }
+
+  @Test
+  void aParameterMapNamesKeysThePlannerCannotKnowSoItIsNeverAnUpsert() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    final NodePattern byParameter = new NodePattern("a", List.of("P"), null, "row");
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(byParameter)), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(new NodePattern("b", List.of("P"), null, "row"))), NOTHING_BOUND))
+        .as("the keys of the two maps are not known to be the same")
+        .isTrue();
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("P", "b", "id"))), NOTHING_BOUND))
+        .as("a map the lookup names against one the creator took from a parameter")
+        .isTrue();
+  }
+
+  @Test
+  void aBarrierOrAnAggregationSpendsWhatAnEarlierMergeCreated() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(node("C", null, "id", "g"))), NOTHING_BOUND);
+    analyzer.observeBarrier();
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("C", "c", "g"))), NOTHING_BOUND)).isFalse();
+
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(node("C", null, "id", "g"))), NOTHING_BOUND);
+    analyzer.observeAggregationBoundary();
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("C", "c", "g"))), NOTHING_BOUND)).isFalse();
+  }
+
   private static NodePattern node(final String label, final String variable) {
     return new NodePattern(variable, label == null ? List.of() : List.of(label), Map.<String, Object>of());
+  }
+
+  /** A node pattern merged by the given property keys. */
+  private static NodePattern node(final String label, final String variable, final String... keys) {
+    final Map<String, Object> properties = new LinkedHashMap<>();
+    for (final String key : keys)
+      properties.put(key, new LiteralExpression(1, "1"));
+    return new NodePattern(variable, label == null ? List.of() : List.of(label), properties);
+  }
+
+  private static DeleteClause deleteOf(final String variable) {
+    return new DeleteClause(List.of(variable), false);
+  }
+
+  private static MergeClause mergeWithOnCreateSet(final PathPattern pathPattern) {
+    final SetClause set = new SetClause(List.of(new SetClause.SetItem("n", "touched", new LiteralExpression(true, "true"))));
+    return new MergeClause(pathPattern, List.of(set), List.of());
   }
 
   private static RelationshipPattern relationship(final String type, final String variable) {
