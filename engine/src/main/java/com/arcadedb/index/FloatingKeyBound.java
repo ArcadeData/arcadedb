@@ -168,6 +168,9 @@ public final class FloatingKeyBound {
     final double neighbour = bound instanceof Float f ?
         (above ? Math.nextUp(f) : Math.nextDown(f)) :
         (above ? Math.nextUp(bound.doubleValue()) : Math.nextDown(bound.doubleValue()));
-    return Double.isInfinite(neighbour) ? new BigDecimal(bound.doubleValue()).multiply(BigDecimal.TWO) : new BigDecimal(neighbour);
+    // the exact binary expansion of the double is wanted here: BigDecimal.valueOf or a String would read its shortest text instead
+    return Double.isInfinite(neighbour) ?
+        new BigDecimal(bound.doubleValue()).multiply(BigDecimal.TWO) : // NOPMD: the exact decimal of the double, not its shortest text
+        new BigDecimal(neighbour); // NOPMD: the exact decimal of the double, not its shortest text
   }
 }
