@@ -2082,13 +2082,14 @@ public class BoltNetworkExecutor extends Thread {
       runningQuery.setStatement("opencypher", query);
       try (final RunningQuery.Binding binding = runningQuery.bind()) {
         publishStatementTimeout(statementTimeoutMs);
-        table = ShowCommandTail.apply(database, query, stream.fields, stream.syntheticResults, params);
+        table = ShowCommandTail.apply(database, query, stream.fields, stream.syntheticResults, params, stream.syntheticDefaultFields);
       } finally {
         CommandTimeoutOverride.clear();
       }
     }
 
     stream.fields = table.fields();
+    stream.syntheticDefaultFields = null;
     // Copied into a list PULL may consume destructively: it removes each row as it sends it.
     stream.syntheticResults = new ArrayList<>(table.rows());
   }
@@ -2188,6 +2189,7 @@ public class BoltNetworkExecutor extends Thread {
       if (table == null)
         return false;
       stream.fields = table.fields();
+      stream.syntheticDefaultFields = table.defaultFields();
       stream.syntheticResults = BoltSystemProcedures.withBoltProcedures(table.fields(), table.rows());
       return true;
 
@@ -2212,6 +2214,7 @@ public class BoltNetworkExecutor extends Thread {
       if (table == null)
         return false;
       stream.fields = table.fields();
+      stream.syntheticDefaultFields = table.defaultFields();
       stream.syntheticResults = new ArrayList<>(table.rows());
       return true;
 
