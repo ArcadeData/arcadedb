@@ -21,6 +21,9 @@ package com.arcadedb.query.opencypher.query;
 import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandParameterMissingException;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.parser.ParserUtils;
@@ -83,6 +86,47 @@ public final class ShowCommandTail {
    */
   public static boolean hasTail(final String query) {
     return query != null && tailOf(tokenize(query)) != null;
+  }
+
+  /**
+   * The database a {@code SHOW DATABASE[S] [name | $parameter]} command selects: what stands between the keywords and the
+   * {@code YIELD}/{@code WHERE} tail, which is checked against the grammar, so text that is no part of the command is refused
+   * rather than ignored.
+   *
+   * @param database   the database whose parse limits check the command
+   * @param query      the {@code SHOW DATABASE[S]} command as the client wrote it
+   * @param parameters the parameters the client bound, which name the database of {@code SHOW DATABASES $name}
+   *
+   * @return the name of the database the command selects, or null when it selects none and lists them all
+   *
+   * @throws CommandParsingException if what follows the command's keywords is not a single name or parameter, or the parameter is
+   *                                 bound to something that is not a string
+   * @throws CommandParameterMissingException if the parameter is not bound
+   */
+  public static String namedDatabase(final BasicDatabase database, final String query, final Map<String, Object> parameters) {
+    final List<Token> tokens = tokenize(query);
+    if (tokens.isEmpty())
+      return null;
+
+    // The head is the command itself: everything in front of the tail, or the whole text when it has none, less the semicolon that
+    // ends it. A UNION has no single tail (see tailOf) and so stays in the head, where the grammar refuses it
+    final List<Token> tail = tailOf(tokens);
+    final Token last = tokens.getLast();
+    final int end = tail != null ? tail.getFirst().getStartIndex() :
+        last.getType() == Cypher25Lexer.SEMICOLON ? last.getStartIndex() : query.length();
+
+    final Cypher25AntlrParser.ShowDatabaseTarget target = new Cypher25AntlrParser(database instanceof Database db ? db : null)
+        .parseShowDatabaseHead(query.substring(tokens.getFirst().getStartIndex(), end));
+    if (target == null || !target.parameter())
+      return target != null ? target.name() : null;
+
+    final Object value = parameters != null ? parameters.get(target.name()) : null;
+    if (value == null)
+      throw new CommandParameterMissingException(target.name());
+    if (!(value instanceof String name))
+      throw new CommandSemanticException(
+          "Parameter $" + target.name() + " names a database and must be a string, not a " + value.getClass().getSimpleName());
+    return name;
   }
 
   /**

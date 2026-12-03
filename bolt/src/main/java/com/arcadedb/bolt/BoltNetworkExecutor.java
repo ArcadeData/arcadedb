@@ -991,6 +991,7 @@ public class BoltNetworkExecutor extends Thread {
       // issue #7946, so SHOW DATABASES WHERE name = $dbName - Neo4j's bootstrap existence check - answered with
       // every database on the server no matter what was bound.
       try {
+        applyShowDatabasesTarget(query, params, stream);
         applySystemQueryTail(query, params, stream, statementTimeoutMs);
       } catch (final CommandParsingException e) {
         stream.close(this, "RUN failure");
@@ -2074,6 +2075,19 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
+   * Narrows the rows of {@code SHOW DATABASES <name>} to the database it names, as {@code SHOW DATABASES WHERE name = <name>} would
+   * (issue #14061), and refuses text after the keywords that is no name, which {@link #handleSystemQuery} answered as the whole
+   * listing. The tail of the command is applied to the rows that are left. Any other system query is not touched.
+   */
+  private void applyShowDatabasesTarget(final String query, final Map<String, Object> params, final BoltQueryStream stream) {
+    if (stream.syntheticResults == null || !BoltSystemProcedures.isShowDatabasesQuery(BoltSystemProcedures.normalize(query)))
+      return;
+    final String named = ShowCommandTail.namedDatabase(database, query, params);
+    if (named != null)
+      stream.syntheticResults.removeIf(row -> !named.equals(row.getFirst()));
+  }
+
+  /**
    * Applies a system query's {@code YIELD}/{@code WHERE} tail to the rows {@link #handleSystemQuery} produced.
    * <p>
    * Every intercepted command goes through here, not just {@code SHOW DATABASES}: the tail belongs to the
@@ -2138,7 +2152,7 @@ public class BoltNetworkExecutor extends Thread {
       stream.syntheticResults.add(List.of("Neo4j Kernel", List.of("5.26.0"), "community"));
       return true;
 
-    } else if (normalized.startsWith("show database") || BoltSystemProcedures.isSystemCall(normalized, "dbms.showdatabase")
+    } else if (BoltSystemProcedures.isShowDatabasesQuery(normalized) || BoltSystemProcedures.isSystemCall(normalized, "dbms.showdatabase")
         || BoltSystemProcedures.isSystemCall(normalized, "dbms.listdatabases")) {
       // SHOW DATABASES or CALL dbms.listDatabases()
       stream.fields = List.of("name", "type", "aliases", "access", "address", "role",
