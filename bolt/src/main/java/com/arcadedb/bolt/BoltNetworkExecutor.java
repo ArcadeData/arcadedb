@@ -1220,14 +1220,26 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
-   * Checks the {@code bookmarks} of a BEGIN or an auto-commit RUN: each must be one this server issued ({@link #generateBookmark()}).
-   * Answers FAILURE {@code InvalidBookmark} for the first that is not, as Neo4j does for one it cannot parse (issue #13680), and
-   * leaves the connection FAILED for the client's RESET; the transaction or statement is not started. Empty bookmarks are ignored.
+   * Checks the {@code bookmarks} of a BEGIN or an auto-commit RUN (and, through {@link #acceptsBookmarkList}, of a ROUTE, issue
+   * #13938): each must be one this server issued ({@link #generateBookmark()}). Answers FAILURE {@code InvalidBookmark} for the first
+   * that is not, as Neo4j does for one it cannot parse (issue #13680), and leaves the connection FAILED for the client's RESET; the
+   * transaction or statement is not started. Empty bookmarks are ignored.
    *
    * @return true when the request may go on
    */
   private boolean acceptsBookmarks(final Map<String, Object> extra) throws IOException {
-    final Object bookmarks = extra.get("bookmarks");
+    return acceptsBookmarkList(extra.get("bookmarks"));
+  }
+
+  /**
+   * The check of {@link #acceptsBookmarks(Map)} on the {@code bookmarks} value itself, for the ROUTE message, which carries the list
+   * as a field of its own and not in an extra map.
+   *
+   * @param bookmarks the list of bookmarks, or null when the request carries none
+   *
+   * @return true when the request may go on
+   */
+  private boolean acceptsBookmarkList(final Object bookmarks) throws IOException {
     if (bookmarks == null)
       return true;
     // Anything but a list is no bookmark list at all: refused like a bookmark that is not ours, rather than read as "none"
@@ -1718,6 +1730,11 @@ public class BoltNetworkExecutor extends Thread {
    * Handle ROUTE message - return routing table for cluster-aware drivers.
    */
   private void handleRoute(final RouteMessage message) throws IOException {
+    // The bookmarks of a ROUTE are parsed as those of a BEGIN or an auto-commit RUN are, and refused the same way (issue #13938). Before
+    // anything else is asked of the message, as Neo4j decodes them with the message itself
+    if (!acceptsBookmarkList(message.getBookmarks()))
+      return;
+
     // Issue #12551: a node of a cluster that cannot take traffic yet (still starting, its HA layer not registered, out of
     // the cluster, its replication stopped) refuses the table instead of describing one. Before, a starting node had no
     // HA plugin yet and took the single-node branch below, naming ITSELF as the writer, and a driver that refreshed its
