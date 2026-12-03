@@ -140,9 +140,6 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/opencypher/executor/MatchStepBuilder#isTypeScanCheaperThanWalk",
           "query planning: sums the vertices of every vertex type into a cost estimate that picks a plan, answers no caller "
               + "(issue #11874)"),
-      Map.entry("query/opencypher/executor/steps/MatchNodeStep#countOfLabels",
-          "query planning: sums the vertices of every vertex type into the bound past which a computed IN list reads the type "
-              + "instead of seeking it, answers no caller (issue #13966)"),
       Map.entry("query/opencypher/executor/operators/GAVEdgeRef#trackedEdgeTypes", PLANNER),
       Map.entry("query/opencypher/executor/steps/MatchNodeStep#countOfLabels",
           "query planning: sums the vertices of the labels, or of every vertex type for a node with none, into the number of records "
