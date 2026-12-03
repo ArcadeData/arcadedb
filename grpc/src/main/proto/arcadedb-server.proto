@@ -39,6 +39,9 @@ message DatabaseCredentials {
 // back, every later statement sent to it fails with FAILED_PRECONDITION, CommitTransaction answers committed = false and
 // RollbackTransaction ends it. A LookupByRid, UpdateRecord or DeleteRecord of a record that does not exist answers NOT_FOUND
 // and leaves the transaction open.
+// The transaction runs in the database it was begun on: the transaction_id alone selects it. A request that carries a
+// transaction_id may leave every database name blank; one that names another database - on the request, here, on
+// InsertOptions or on the first InsertChunk / Start - is refused with INVALID_ARGUMENT and leaves the transaction open.
 message TransactionContext {
   string transaction_id = 1;  // optional correlation
   string database       = 2;  // optional if request already has database
@@ -242,6 +245,10 @@ service ArcadeDbService {
   // Insert APIs (unary, client-streaming, and bidi)
   rpc BulkInsert          (BulkInsertRequest)       returns (InsertSummary);
   rpc InsertStream        (stream InsertChunk)      returns (InsertSummary);
+  // InsertBidirectional: Start, then the Chunks (numbered 1, 2, 3, ...), then Commit. A chunk_seq below 1 ends the call with
+  // INVALID_ARGUMENT. A half-close without Commit ends the call with FAILED_PRECONDITION when a session was open (what it had
+  // not committed yet is rolled back; a client transaction the stream wrote into is neither committed nor rolled back by the
+  // half-close, its owner ends it) and with OK when none was
   rpc InsertBidirectional (stream InsertRequest)    returns (stream InsertResponse);
 
   // Transaction operations
@@ -557,7 +564,7 @@ message ExecuteCommandResponse {
   bool  success = 1;
   string message = 2;
 
-  int64 affected_records = 3; // server-computed (elements + numeric scalars)
+  int64 affected_records = 3; // server-computed: one per row, or N for the single {count: N} row of an UPDATE or DELETE
   int64 execution_time_ms = 4;
 
   repeated GrpcRecord records = 5; // optional row payload if return_rows=true
@@ -667,8 +674,8 @@ message LookupByRidResponse {
 message InsertError {
   string message   = 1;
   int64  row_index = 2; // index within the chunk (or -1 if not applicable)
-  string code      = 3; // optional machine-usable code
-  string field     = 4;
+  string code      = 3; // optional machine-usable code: CONFLICT, MISSING_ENDPOINTS, MISSING_KEY, NOT_LEADER, DB_ERROR, ...
+  string field     = 4; // the column the error is about, when there is one (the key column of a MISSING_KEY)
   // Set only when code is "NOT_LEADER": the server refused the write because it is not the cluster leader, and this is
   // the address of the leader to send the load to (the one the gRPC trailers carry for the same refusal)
   string leader_address = 5;
@@ -689,12 +696,17 @@ message InsertSummary {
 message InsertOptions {
 
   string target_class = 1;       // required
+  // The columns CONFLICT_UPDATE and CONFLICT_IGNORE match an existing record on. Under those two modes every row must carry a
+  // value for every key column: a row whose key column is absent or null (a GrpcValue with no kind set) can match nothing,
+  // so it is refused with an InsertError of code "MISSING_KEY" whose field names the column, and nothing is written for it,
+  // as a Cypher MERGE on a null property is refused. A composite key with any part null is refused the same way. Without
+  // this the row would be inserted as a keyless record on every send, which a UNIQUE index does not stop (issue #13240).
   repeated string key_columns = 2;
 
   enum ConflictMode {
     CONFLICT_ERROR  = 0; // default (fail on dup)
-    CONFLICT_UPDATE = 1; // upsert/update
-    CONFLICT_IGNORE = 2; // drop dup
+    CONFLICT_UPDATE = 1; // upsert/update; a row without every key column is refused as MISSING_KEY
+    CONFLICT_IGNORE = 2; // drop dup; a row without every key column is refused as MISSING_KEY
     CONFLICT_ABORT  = 3;
   }
 
@@ -752,7 +764,7 @@ message InsertChunk {
 
   // Streaming envelope
   string session_id = 5; // client-generated stable ID
-  int64  chunk_seq  = 6; // 1,2,3,...
+  int64  chunk_seq  = 6; // 1,2,3,... (InsertBidirectional refuses a value below 1, InsertStream does not check it)
 
   // Payload
   repeated GrpcRecord rows = 7;

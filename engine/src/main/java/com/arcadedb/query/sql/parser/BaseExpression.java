@@ -382,6 +382,15 @@ public class BaseExpression extends MathExpression {
   }
 
   /**
+   * @see Expression#isPlainMemberRead()
+   */
+  @Override
+  public boolean isPlainMemberRead() {
+    return identifier != null && modifier == null && identifier.levelZero == null && identifier.suffix != null
+        && identifier.suffix.isMemberAccess();
+  }
+
+  /**
    * @see Expression#isEarlyCalculated(CommandContext) for what "early calculated" does and does not promise.
    */
   @Override

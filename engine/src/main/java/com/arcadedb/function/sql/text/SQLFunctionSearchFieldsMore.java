@@ -31,6 +31,7 @@ import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.fulltext.MoreLikeThisConfig;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.function.sql.FunctionOptions;
@@ -145,10 +146,11 @@ public class SQLFunctionSearchFieldsMore extends SQLFunctionAbstract {
 
       final DocumentType type = database.getSchema().getType(typeName);
 
-      // Find full-text index matching the fields
+      // Find full-text index matching the fields. A Cypher TEXT index is a FULL_TEXT index over trigrams, not words: the terms of
+      // the source records would be their trigrams, so it is never chosen (issue #13934)
       TypeIndex matchingIndex = null;
       for (final TypeIndex typeIndex : TypeIndex.filterReadyForQueries(type.getAllIndexes(true))) {
-        if (typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT) {
+        if (typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT && !TextTrigramAnalyzer.isTextIndex(typeIndex)) {
           final List<String> indexFields = typeIndex.getPropertyNames();
           if (indexFields.containsAll(fieldNames)) {
             matchingIndex = typeIndex;

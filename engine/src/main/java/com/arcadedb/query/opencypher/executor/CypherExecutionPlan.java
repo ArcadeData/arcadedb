@@ -25,7 +25,6 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
-import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphViewPins;
 import com.arcadedb.graph.IncomingEdgeLookup;
@@ -34,20 +33,15 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
-import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
-import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LoadCSVClause;
-import com.arcadedb.query.opencypher.ast.LogicalExpression;
 import com.arcadedb.query.opencypher.ast.MatchClause;
 import com.arcadedb.query.opencypher.ast.NodePattern;
-import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
-import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.ast.SimpleCypherStatement;
@@ -59,6 +53,7 @@ import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.operators.GAVExpandAll;
+import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.operators.NodeByLabelScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexSeek;
@@ -151,6 +146,9 @@ public class CypherExecutionPlan {
    */
   private static final String ROW_COUNT_ALIAS = " rowCount";
 
+  /** How the errors of the heap limits name the rows a write statement answers. */
+  private static final String WRITE_ANSWER_OPERATION = "write statement result";
+
   /** The rows a seeded body ({@code CALL { }}, a subquery expression) reads at a time when its caller names no demand. */
   public static final int SEEDED_BATCH_SIZE = 100;
 
@@ -221,6 +219,11 @@ public class CypherExecutionPlan {
   private Set<String> countRowsPushDownDeclinedFor;
   /** The branch plans of a UNION body, built on its first seeded run and run again for every later one (issue #12136). */
   private List<CypherExecutionPlan> seededBranchPlans;
+  /**
+   * For the body of a {@code CALL { }}: the predicates of the enclosing statement in force where the body starts, which selected
+   * the records a write of the body targets (issue #12593). Null for a statement of its own.
+   */
+  private SelectionPredicates enclosingSelection;
 
   // UNION support
   private final List<CypherExecutionPlan> unionSubqueryPlans;
@@ -561,15 +564,25 @@ public class CypherExecutionPlan {
       // Materialize the ResultSet to force write operation execution. The drain is the statement, so the
       // command deadline is tested here too - nothing downstream of it can (issue #6266).
       final WorkGuard guard = WorkGuard.forCommandDeadline(context);
-      final List<ResultInternal> materializedResults = new ArrayList<>();
+      // With no RETURN clause (or GQL FINISH) the statement answers no rows, the write side effects still happening (issue #3365
+      // section 1.3): none is kept. The rows it does answer are held under both heap limits until the result set is closed
+      final HeldRows answer = writeAnswersNoRows() ? null : new HeldRows(OperationHeapLimit.of(context, WRITE_ANSWER_OPERATION));
       try {
         while (resultSet.hasNext()) {
           guard.check();
-          materializedResults.add((ResultInternal) resultSet.next());
+          final Result row = resultSet.next();
+          if (answer != null)
+            answer.keep(row);
         }
         // A row produced before a later row's label write still holds what that write deleted: answered with the live
         // records instead (issue #10614)
-        LabelReplacements.redirectRows(context, materializedResults);
+        if (answer != null)
+          redirectHeldRows(context, answer);
+      } catch (final RuntimeException | Error e) {
+        // The rows kept so far are answered to no one: their heap goes back now
+        if (answer != null)
+          answer.close();
+        throw e;
       } finally {
         // Nothing reads the step chain after the drain: its cursors, and the heap its buffers reserved from the budget
         // of all the queries, go back now rather than when the garbage collector finds the chain (issue #8591)
@@ -582,17 +595,13 @@ public class CypherExecutionPlan {
       // write statement, even if it performed no actual mutation (containsUpdates() is false then).
       final QueryStatistics stats = context.getStatistics();
 
-      // If no RETURN clause (or GQL FINISH was used), return empty results
-      // (write side effects still happened). Issue #3365 section 1.3.
-      if (writeAnswersNoRows()) {
+      if (answer == null) {
         final IteratorResultSet empty = new IteratorResultSet(Collections.<Result>emptyList().iterator());
         empty.setStatistics(stats);
         return empty;
       }
-      // Return the materialized results
-      final IteratorResultSet out = new IteratorResultSet(materializedResults.iterator());
-      out.setStatistics(stats);
-      return out;
+      answer.setStatistics(stats);
+      return answer;
     }
 
     // Read-only path: GQL FINISH still suppresses any rows the MATCH would have produced.
@@ -715,6 +724,18 @@ public class CypherExecutionPlan {
   }
 
   /**
+   * Makes this plan, the body of a {@code CALL { }}, check its writes against {@code enclosing} too: the predicates of the
+   * enclosing statement the body sees, in force where it starts (issue #12593). Set before the body is first run.
+   */
+  public void setEnclosingSelection(final SelectionPredicates enclosing) {
+    this.enclosingSelection = enclosing;
+  }
+
+  SelectionPredicates getEnclosingSelection() {
+    return enclosingSelection;
+  }
+
+  /**
    * {@link #executeWithSeedRow(Result, CommandContext)}, reading {@code batchSize} rows at a time: a {@code CALL { }} whose
    * rows stream asks for no more than its own consumer did, so the {@code LIMIT 3} after it reads three rows of the body
    * and not a batch of a hundred (issue #11082).
@@ -725,8 +746,12 @@ public class CypherExecutionPlan {
       List<CypherExecutionPlan> branchPlans = seededBranchPlans;
       if (branchPlans == null) {
         branchPlans = new ArrayList<>();
-        for (final CypherStatement branch : unionStmt.getQueries())
-          branchPlans.add(new CypherExecutionPlan(database, branch, parameters, configuration, null, expressionEvaluator));
+        for (final CypherStatement branch : unionStmt.getQueries()) {
+          final CypherExecutionPlan branchPlan = new CypherExecutionPlan(database, branch, parameters, configuration, null,
+              expressionEvaluator);
+          branchPlan.setEnclosingSelection(enclosingSelection);
+          branchPlans.add(branchPlan);
+        }
         seededBranchPlans = branchPlans;
       }
 
@@ -1114,21 +1139,24 @@ public class CypherExecutionPlan {
     // Write UNION: materialize to force each branch's mutation steps to execute (mirroring the
     // non-union write path), then surface the summed per-branch statistics.
     shareLabelReplacementsWithBranches(context, outerContext);
-    final List<Result> rows = new ArrayList<>();
+    // The rows of every branch together, under both heap limits until the result set is closed
+    final HeldRows rows = new HeldRows(OperationHeapLimit.of(context, WRITE_ANSWER_OPERATION));
     try (final ResultSet rs = unionStep.syncPull(context, 100)) {
       while (rs.hasNext())
-        rows.add(rs.next());
+        rows.keep(rs.next());
       // A row of an earlier branch still holds what a later branch's label write deleted (issue #10614)
-      LabelReplacements.redirectRows(context, rows);
+      redirectHeldRows(context, rows);
+    } catch (final RuntimeException | Error e) {
+      rows.close();
+      throw e;
     } finally {
       LabelReplacements.endOfStatement(context);
     }
-    final IteratorResultSet out = new IteratorResultSet(rows.iterator());
     // Always attach the accumulator for a write UNION, even when no branch actually mutated
     // anything (aggregated.containsUpdates() false then): presence signals "this was a write",
     // mirroring the non-union write path above.
-    out.setStatistics(unionStep.getAggregatedStatistics());
-    return out;
+    rows.setStatistics(unionStep.getAggregatedStatistics());
+    return rows;
   }
 
   /**
@@ -1443,7 +1471,7 @@ public class CypherExecutionPlan {
     context.openGraphViewPins();
     SubqueryPlans.install(context, null, statement);
 
-    final ProfiledRows results = new ProfiledRows(OperationHeapLimit.of(context, "PROFILE result"));
+    final HeldRows results = new HeldRows(OperationHeapLimit.of(context, "PROFILE result"));
     try {
       AbstractExecutionStep rootStep = null;
       boolean countPushedDown = false;
@@ -1466,7 +1494,7 @@ public class CypherExecutionPlan {
             if (keepRows)
               results.keep(row);
           }
-          redirectProfiledRows(context, results);
+          redirectHeldRows(context, results);
         } finally {
           LabelReplacements.endOfStatement(context);
         }
@@ -1491,7 +1519,7 @@ public class CypherExecutionPlan {
               if (keepRows)
                 results.keep(row);
             }
-            redirectProfiledRows(context, results);
+            redirectHeldRows(context, results);
           } finally {
             // The run is drained: no binding of a record a label write replaced is left to resolve (issue #12336)
             LabelReplacements.endOfStatement(context);
@@ -1517,13 +1545,14 @@ public class CypherExecutionPlan {
   }
 
   /**
-   * The rows of a profiled run, held until the caller closes the result set. Each row kept is counted against the element cap of
-   * one operation and its estimated size charged to the heap budget of the query, and both are given back by {@link #close()}.
+   * The rows of a profiled run or of a write statement, held until the caller closes the result set. Each row kept is counted
+   * against the element cap of one operation and its estimated size charged to the heap budget of the query, and both are given
+   * back by {@link #close()}.
    */
-  private static final class ProfiledRows extends InternalResultSet {
+  private static final class HeldRows extends InternalResultSet {
     private final OperationHeapLimit heapLimit;
 
-    private ProfiledRows(final OperationHeapLimit heapLimit) {
+    private HeldRows(final OperationHeapLimit heapLimit) {
       this.heapLimit = heapLimit;
     }
 
@@ -1540,11 +1569,15 @@ public class CypherExecutionPlan {
   }
 
   /**
-   * Points the rows a profiled write kept at the live records, as {@code execute()} answers them (issue #10614): a row produced
-   * before a later row's label write still holds what that write deleted. The rows are redirected in place, and only when the
-   * statement replaced something, so a profile without a label write pays one check.
+   * Points every row a write is about to answer at the live records, when the statement replaced any (issue #10614). A row leaves
+   * the write step as soon as it is written, so a LATER row's label write can delete a record it still holds: a row waiting in a
+   * barrier further down (an ORDER BY, a DISTINCT, the drain of the statement itself) kept the deleted vertex and the deleted
+   * re-attached edges of its path, and the client was answered with records that no longer exist - the Bolt serializer failed on
+   * them with a {@code RecordNotFoundException}. Called once the statement has produced every row and before
+   * {@link LabelReplacements#endOfStatement}, while the map still answers for the replaced RIDs. The rows are redirected in
+   * place; a statement that replaced nothing pays one check.
    */
-  private static void redirectProfiledRows(final CommandContext context, final InternalResultSet results) {
+  private static void redirectHeldRows(final CommandContext context, final InternalResultSet results) {
     final LabelReplacements replacements = LabelReplacements.existing(context);
     if (replacements == null || replacements.isEmpty())
       return;
@@ -2294,7 +2327,7 @@ public class CypherExecutionPlan {
    * <p>
    * <b>This is a wider shape than the one the ordinary push-down accepts</b>, which is a {@code RETURN} of exactly one
    * count item. {@code RETURN *} and a projection of several non-aggregating items are both accepted here, and both
-   * are outside what {@code CypherUncorrelatedSubqueryCountPushDownIssue5686Test} asserts
+   * are outside what {@code CypherCountPushDownRegressionTest.UncorrelatedSubqueryCountPushDown} asserts
    * {@link CypherReferencedVariables} models - that tie is about the other entry point and does not carry over to
    * this one. What makes the widening safe is that no projection can add or drop a row, so the row count is the match
    * count whatever the body names - the seed row included, since a seeded body's projection cannot change how many
@@ -2473,6 +2506,14 @@ public class CypherExecutionPlan {
     // a lookup by id finds one record at most
     if (node.getVariable() != null && extractIdFilter(where, node.getVariable()) != null)
       return true;
+    // so does one of a single hop's target, which the pipeline then starts from, or of its relationship (issue #12134)
+    if (path.getRelationshipCount() == 1) {
+      final String target = path.getLastNode().getVariable();
+      final String relationship = path.getRelationship(0).getVariable();
+      if ((target != null && extractIdFilter(where, target) != null) || (relationship != null
+          && extractIdFilter(where, relationship) != null))
+        return true;
+    }
     // only a single static label lets the node step seek an index (MatchNodeStep.computeVertexIterator)
     if (node.hasDynamicLabels() || !node.hasLabels() || node.getLabels().size() != 1)
       return false;
@@ -2484,7 +2525,7 @@ public class CypherExecutionPlan {
     final LogicalNode firstNode = plan.getPatternNodes().values().iterator().next();
     final AnchorSelection anchor = new AnchorSelector(statistics, new CostModel(statistics)).evaluateNodeDirect(firstNode, plan);
     // the node step seeks an equality, never a range
-    return anchor != null && !anchor.isRangeScan() && isSelectiveSeek(anchor, statistics, context);
+    return anchor != null && !anchor.isRangeScan() && !anchor.isTextSearch() && isSelectiveSeek(anchor, statistics, context);
   }
 
   /**
@@ -2503,8 +2544,12 @@ public class CypherExecutionPlan {
    */
   private static boolean isSelectiveSeek(final AnchorSelection anchor, final StatisticsProvider statistics,
       final CommandContext context) {
-    if (anchor == null || !anchor.useIndex() || anchor.getNode() == null)
+    // a TEXT index search is costed at a fixed share of the label, and its candidates are known only once its trigrams are read
+    if (anchor == null || !anchor.useIndex() || anchor.isTextSearch() || anchor.getNode() == null)
       return false;
+    // a lookup by id finds one record per id at most
+    if (anchor.isIdSeek())
+      return true;
     final LogicalNode node = anchor.getNode();
     final long labelVertices = statistics.getMatchingVertexCardinality(node.getLabels(), node.isLabelDisjunction());
     if (!anchor.isRangeScan()) {
@@ -2660,104 +2705,13 @@ public class CypherExecutionPlan {
     return false;
   }
 
-  String extractIdFilter(final WhereClause whereClause, final String variable) {
-    if (whereClause == null || whereClause.getConditionExpression() == null)
-      return null;
-
-    final BooleanExpression condition = whereClause.getConditionExpression();
-
-    // Try to extract ID filter from the condition expression
-    // The condition may be an AND expression containing multiple predicates
-    // We need to find the one that matches: ID(variable) = value
-    return extractIdFilterFromExpression(condition, variable);
-  }
-
   /**
-   * Recursively extracts ID filter from a boolean expression.
+   * The ids the WHERE clause pins {@code variable} to - {@code id(v) = x}, {@code elementId(v) = x} or the {@code IN} of either over
+   * literals and parameters - for the node step to fetch by RID instead of scanning (issues #3216, #12134), or null.
    */
-  private String extractIdFilterFromExpression(final BooleanExpression expr, final String variable) {
-    if (expr == null)
+  static InListValues extractIdFilter(final WhereClause whereClause, final String variable) {
+    if (whereClause == null)
       return null;
-
-    // Check if this is a comparison expression (ID(var) = value)
-    if (expr instanceof ComparisonExpression) {
-      final ComparisonExpression compExpr = (ComparisonExpression) expr;
-
-      // Check if left side is ID(variable) or elementId(variable)
-      final Expression left = compExpr.getLeft();
-      if (left instanceof FunctionCallExpression) {
-        final FunctionCallExpression funcExpr = (FunctionCallExpression) left;
-        final String funcName = funcExpr.getFunctionName();
-        if (("id".equalsIgnoreCase(funcName) || "elementid".equalsIgnoreCase(funcName))
-            && funcExpr.getArguments().size() == 1) {
-          final Expression arg = funcExpr.getArguments().get(0);
-          if (arg instanceof VariableExpression) {
-            final VariableExpression varExpr = (VariableExpression) arg;
-            if (variable.equals(varExpr.getVariableName())) {
-              // Found ID(variable) - extract the value from right side
-              final Expression right = compExpr.getRight();
-              return evaluateIdValue(right);
-            }
-          }
-        }
-      }
-    }
-
-    // Check if this is a logical AND expression - recursively search both sides
-    if (expr instanceof LogicalExpression) {
-      final LogicalExpression logExpr = (LogicalExpression) expr;
-      if (logExpr.getOperator() == LogicalExpression.Operator.AND) {
-        final String leftResult = extractIdFilterFromExpression(logExpr.getLeft(), variable);
-        if (leftResult != null)
-          return leftResult;
-        return extractIdFilterFromExpression(logExpr.getRight(), variable);
-      }
-    }
-
-    return null;
-  }
-
-  /**
-   * Evaluates an expression to extract the ID value (literal or parameter).
-   */
-  private String evaluateIdValue(final Expression expr) {
-    if (expr == null)
-      return null;
-
-    // Handle literal values: strings already have the RID format; numeric literals come from id()
-    // (Long-encoded RID, issue #4183) and must be decoded back to a #bucketId:offset string so the
-    // downstream MatchNodeStep can resolve the record via newRID.
-    if (expr instanceof LiteralExpression) {
-      final LiteralExpression litExpr = (LiteralExpression) expr;
-      final Object value = litExpr.getValue();
-      return toRidString(value);
-    }
-
-    // Handle parameter references
-    if (expr instanceof ParameterExpression) {
-      final ParameterExpression paramExpr = (ParameterExpression) expr;
-      final String paramName = paramExpr.getParameterName();
-      if (parameters != null && parameters.containsKey(paramName)) {
-        final Object value = parameters.get(paramName);
-        return toRidString(value);
-      }
-    }
-
-    // Handle property access for UNWIND scenarios (e.g., row.source_id)
-    if (expr instanceof PropertyAccessExpression) {
-      // Can't evaluate at plan time - would need runtime context
-      // This is handled differently via parameter substitution
-      return null;
-    }
-
-    return null;
-  }
-
-  private static String toRidString(final Object value) {
-    if (value == null)
-      return null;
-    if (value instanceof Number number)
-      return IdFunction.decodeLongToRidString(number.longValue());
-    return value.toString();
+    return IdSeekValues.find(whereClause.getConditionExpression(), variable);
   }
 }

@@ -22,6 +22,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.CypherAdminStatement;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement;
 import com.arcadedb.query.opencypher.ast.CypherSessionStatement;
+import com.arcadedb.query.opencypher.ast.CypherShowRoutinesStatement;
 import com.arcadedb.query.opencypher.ast.CypherShowSchemaStatement;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.CypherTransactionStatement;
@@ -123,8 +124,28 @@ final class CypherCommandBuilder {
       return new CypherAdminStatement(CypherAdminStatement.Kind.SHOW_CURRENT_USER, null, null, false, false);
     if (ctx.showTransactions() != null)
       return handleShowTransactions(ctx.showTransactions());
-    throw new CommandParsingException(
-        "Only SHOW USERS, SHOW CURRENT USER, SHOW TRANSACTIONS, SHOW CONSTRAINTS and SHOW INDEXES are currently supported");
+    if (ctx.showProcedures() != null) {
+      if (ctx.showProcedures().composableCommandClauses() != null)
+        throw new CommandParsingException("SHOW PROCEDURES cannot be followed by another command");
+      return new CypherShowRoutinesStatement(CypherShowRoutinesStatement.Kind.PROCEDURES, null);
+    }
+    if (ctx.showFunctions() != null)
+      return handleShowFunctions(ctx.showFunctions());
+    throw new CommandParsingException("Only SHOW USERS, SHOW CURRENT USER, SHOW TRANSACTIONS, SHOW CONSTRAINTS, SHOW INDEXES, "
+        + "SHOW PROCEDURES and SHOW FUNCTIONS are currently supported");
+  }
+
+  /** {@code SHOW [ALL | BUILT IN | USER DEFINED] FUNCTIONS} (#13541). */
+  private CypherShowRoutinesStatement handleShowFunctions(final Cypher25Parser.ShowFunctionsContext ctx) {
+    if (ctx.composableCommandClauses() != null)
+      throw new CommandParsingException("SHOW FUNCTIONS cannot be followed by another command");
+    final Cypher25Parser.ShowFunctionsTypeContext type = ctx.showFunctionsType();
+    final CypherShowRoutinesStatement.FunctionFilter filter = type == null || type.ALL() != null ?
+        CypherShowRoutinesStatement.FunctionFilter.ALL :
+        type.BUILT() != null ?
+            CypherShowRoutinesStatement.FunctionFilter.BUILT_IN :
+            CypherShowRoutinesStatement.FunctionFilter.USER_DEFINED;
+    return new CypherShowRoutinesStatement(CypherShowRoutinesStatement.Kind.FUNCTIONS, filter);
   }
 
   /** {@code SHOW [ALL | [NODE | RELATIONSHIP] (UNIQUE | EXIST | KEY | PROPERTY TYPE)] CONSTRAINTS} (#9706). */
@@ -337,7 +358,8 @@ final class CypherCommandBuilder {
 
   private CypherDDLStatement handleCreateIndex(final Cypher25Parser.CreateIndexContext ctx) {
     // The grammar supports: INDEX, RANGE INDEX, TEXT INDEX, POINT INDEX, VECTOR INDEX, LOOKUP INDEX, FULLTEXT INDEX.
-    // ArcadeDB maps the standard, RANGE, TEXT and POINT indexes to LSM_TREE, VECTOR to LSM_VECTOR and FULLTEXT to FULL_TEXT
+    // ArcadeDB maps the standard, RANGE and POINT indexes to LSM_TREE, VECTOR to LSM_VECTOR, FULLTEXT to FULL_TEXT and TEXT to a
+    // FULL_TEXT index over trigrams (issue #13472)
     if (ctx.createVectorIndex() != null)
       return handleCreateVectorIndex(ctx.createVectorIndex());
     if (ctx.createFulltextIndex() != null)
@@ -370,6 +392,14 @@ final class CypherCommandBuilder {
 
     // Extract property names from propertyList
     final List<String> propertyNames = extractIndexPropertyNames(indexCtx.propertyList());
+
+    // A TEXT index is on one property, as in Neo4j, whose TEXT index has no composite form
+    if (ctx.TEXT() != null) {
+      if (propertyNames.size() != 1)
+        throw new CommandParsingException("A TEXT index is on exactly one property, found " + propertyNames.size());
+      return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null, indexName, labelName, propertyNames,
+          ifNotExists, false, forRelationship, null, CypherDDLStatement.IndexKind.TEXT, null), indexCtx.symbolicNameOrStringParameter());
+    }
 
     return named(new CypherDDLStatement(CypherDDLStatement.Kind.CREATE_INDEX, null,
         indexName, labelName, propertyNames, ifNotExists, false, forRelationship), indexCtx.symbolicNameOrStringParameter());
