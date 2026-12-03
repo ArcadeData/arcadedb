@@ -142,6 +142,21 @@ Every `map.*` function that takes a map also takes a node or a relationship, as 
 the same lists without the `"null"` group. A query that expects `map.values` to keep one slot per key: pass `true` as the third
 argument. A query that relied on the case-sensitive order of `map.sortedProperties`: pass `false` as the second argument.
 
+### IMPORT DATABASE and LOAD CSV: local files for users other than root
+
+`IMPORT DATABASE` and `LOAD CSV` now apply one rule to a path on the disk of the server (`file://` or a plain path), taken from
+`arcadedb.server.security.importAllowedLocalPaths`:
+
+- with directories listed, a path outside them is refused to every user, root included (`LOAD CSV` used not to read the list);
+- with the list empty, which is the default, a path is available to root and to an embedded application with no user, and
+  every other user of a server is refused with an error that names the setting. It used to be available to every user holding
+  the `updateSecurity` permission of the database.
+
+`http(s)://` sources and `classpath://` resources of `IMPORT DATABASE` are not affected.
+
+**Who sees a different answer.** A user other than root that reads local files with these two statements: list the
+directories it may read in `arcadedb.server.security.importAllowedLocalPaths` (a list holding `/` restores every path).
+
 ## Fixes
 
 - **#11956** A DATE parameter reaches the engine as the `LocalDate` it names, as a Bolt date does, over gRPC (a

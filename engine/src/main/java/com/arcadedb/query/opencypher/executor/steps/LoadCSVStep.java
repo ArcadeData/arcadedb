@@ -290,9 +290,11 @@ public class LoadCSVStep extends AbstractExecutionStep {
 
     // The same rule as IMPORT DATABASE (LocalSourceAccess): the directories listed in importAllowedLocalPaths confine every user,
     // and with none listed a user that is not the server administrator has no local file. Checked on the path as it will be
-    // opened, and before anything is opened, so the answer does not depend on the file being there.
+    // opened, and before anything is opened, so the answer does not depend on the file being there. The list is a server setting,
+    // so it is read from the configuration the command runs with (the server's own, for a command a server runs) and not from
+    // the database's: a database the server opens inherits none of the server's configuration, and ALTER DATABASE sets none
     LocalSourceAccess.check("LOAD CSV", filePath,
-        context.getDatabase().getConfiguration().getValueAsString(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS),
+        context.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS),
         LocalSourceAccess.currentUser(context.getDatabase()));
     return checkingBeforeRead(new FileInputStream(filePath), WorkGuard.forCommandDeadline(context));
   }

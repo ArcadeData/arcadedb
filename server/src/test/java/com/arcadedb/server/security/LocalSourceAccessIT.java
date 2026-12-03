@@ -97,7 +97,9 @@ class LocalSourceAccessIT extends BaseGraphServerTest {
     testEachServer(serverIndex -> {
       final Path listed = writeCsv("listed/inside.csv");
       final Path unlisted = writeCsv("unlisted/outside.csv");
-      GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS.setValue(listed.getParent().toString());
+      // ONLY IN THE CONFIGURATION OF THE SERVER, NOT IN THE PROCESS-WIDE SETTING: A DATABASE THE SERVER OPENS INHERITS NONE OF IT
+      getServer(serverIndex).getConfiguration()
+          .setValue(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS, listed.getParent().toString());
       final String adminAuth = createDatabaseAdmin(serverIndex);
       try {
         final Response inside = command(serverIndex, adminAuth, "opencypher",
@@ -114,6 +116,7 @@ class LocalSourceAccessIT extends BaseGraphServerTest {
           assertThat(command(serverIndex, auth, "sql", "IMPORT DATABASE file://" + unlisted).status).isEqualTo(403);
         }
       } finally {
+        getServer(serverIndex).getConfiguration().setValue(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS, null);
         dropUser(serverIndex);
       }
     });

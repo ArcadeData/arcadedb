@@ -59,10 +59,9 @@ public final class LocalSourceAccess {
    *                     as the caller resolved them; null or blank for none
    * @param user         the user the statement runs as, or null when none is bound
    *
-   * @throws SecurityException if the user may not open the path
+   * @throws SecurityException if the user may not open the path, or the path or the list cannot be resolved to tell
    */
-  public static void check(final String statement, final String path, final String allowedPaths, final SecurityDatabaseUser user)
-      throws IOException {
+  public static void check(final String statement, final String path, final String allowedPaths, final SecurityDatabaseUser user) {
     if (allowedPaths == null || allowedPaths.isBlank()) {
       if (user == null || user.isServerAdministrator())
         return;
@@ -71,18 +70,29 @@ public final class LocalSourceAccess {
           + GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS.getKey() + "' to the permitted directories");
     }
 
-    // CANONICALIZED TO RESOLVE SYMLINKS AND '..'
-    final Path target = new File(path).getCanonicalFile().toPath();
+    // CANONICALIZED TO RESOLVE SYMLINKS AND '..'. A PATH THAT CANNOT BE RESOLVED IS NOT INSIDE ANY DIRECTORY, AND A LISTED ENTRY
+    // THAT CANNOT BE RESOLVED PERMITS NOTHING
+    final Path target = canonical(path);
 
-    for (final String dir : allowedPaths.split(",")) {
-      final String trimmed = dir.trim();
-      if (trimmed.isEmpty())
-        continue;
+    if (target != null)
+      for (final String dir : allowedPaths.split(",")) {
+        final String trimmed = dir.trim();
+        if (trimmed.isEmpty())
+          continue;
 
-      if (target.startsWith(new File(trimmed).getCanonicalFile().toPath()))
-        return;
-    }
+        final Path base = canonical(trimmed);
+        if (base != null && target.startsWith(base))
+          return;
+      }
 
     throw new SecurityException(statement + ": access to local path '" + path + "' is not allowed. Permitted directories: " + allowedPaths);
+  }
+
+  private static Path canonical(final String path) {
+    try {
+      return new File(path).getCanonicalFile().toPath();
+    } catch (final IOException e) {
+      return null;
+    }
   }
 }

@@ -504,6 +504,7 @@ public class CypherExecutionPlan {
     // transaction's copies of the records they hold (issue #12565)
     context.setCurrentRecordsOnly(WrittenCopy.holdsCurrentRecordsOnly(statement.isReadOnly(), outerContext));
     setupFunctionResolver(context);
+    bindConfiguration(context);
     installCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
@@ -802,6 +803,7 @@ public class CypherExecutionPlan {
     // The seed row comes from the enclosing statement: it holds only current records when that statement does (issue #12565)
     context.setCurrentRecordsOnly(WrittenCopy.holdsCurrentRecordsOnly(statement.isReadOnly(), outerContext));
     setupFunctionResolver(context);
+    bindConfiguration(context);
     // Only share the outer statistics accumulator for a write CALL body: getStatistics() lazily
     // allocates, so sharing it unconditionally would allocate a QueryStatistics even for a
     // fully read-only CALL, violating the "read queries allocate nothing" constraint.
@@ -1188,6 +1190,17 @@ public class CypherExecutionPlan {
   }
 
   /**
+   * Hands the context the configuration the command was given, which for a command a server runs is the server's own: a database
+   * the server opens inherits none of it, so a step that reads a server setting (LOAD CSV, the directories local files may be
+   * read from) finds it nowhere else. A command given none leaves the context with the defaults, which read the process-wide
+   * values.
+   */
+  private void bindConfiguration(final BasicCommandContext context) {
+    if (configuration != null)
+      context.setConfiguration(configuration);
+  }
+
+  /**
    * Makes the functions of {@code factory} resolvable by a {@link FunctionCallExpression} evaluated against {@code context}.
    * Every context an expression is evaluated against needs it, not only an execution plan's: a logical expression calls
    * {@link FunctionCallExpression#evaluate} directly (issue #9940, the condition of a conditional query).
@@ -1471,6 +1484,7 @@ public class CypherExecutionPlan {
     context.setDatabase(database);
     context.setInputParameters(parameters);
     setupFunctionResolver(context);
+    bindConfiguration(context);
     installCommandDeadline(context, null);
     context.setProfiling(true);
     context.openGraphViewPins();

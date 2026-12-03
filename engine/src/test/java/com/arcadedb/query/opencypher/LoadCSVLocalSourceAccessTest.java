@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
@@ -124,31 +125,44 @@ class LoadCSVLocalSourceAccessTest {
 
   @Test
   void aListedDirectoryIsAvailableToAUserThatIsNotTheServerAdministrator() {
-    database.getConfiguration().setValue(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS, permittedDir.toString());
     bindUser(false);
 
-    assertThat(loadCsv(permittedDir.resolve("inside.csv").toUri().toString())).hasSize(1);
+    assertThat(loadCsv(permittedDir.resolve("inside.csv").toUri().toString(), listing(permittedDir))).hasSize(1);
   }
 
   @Test
   void aFileOutsideTheListedDirectoriesIsRefusedToEveryUser() {
-    database.getConfiguration().setValue(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS, permittedDir.toString());
+    final ContextConfiguration serverConfiguration = listing(permittedDir);
     final String outside = otherDir.resolve("outside.csv").toUri().toString();
 
     bindUser(false);
-    assertThatThrownBy(() -> loadCsv(outside)).isInstanceOf(SecurityException.class).hasMessageContaining("not allowed");
+    assertThatThrownBy(() -> loadCsv(outside, serverConfiguration)).isInstanceOf(SecurityException.class)
+        .hasMessageContaining("not allowed");
 
     bindUser(true);
-    assertThatThrownBy(() -> loadCsv(outside)).isInstanceOf(SecurityException.class).hasMessageContaining("not allowed");
+    assertThatThrownBy(() -> loadCsv(outside, serverConfiguration)).isInstanceOf(SecurityException.class)
+        .hasMessageContaining("not allowed");
+  }
+
+  @Test
+  void theListOfTheServerConfigurationAppliesInsideASubquery() {
+    final ContextConfiguration serverConfiguration = listing(permittedDir);
+    bindUser(true);
+
+    final String inside = permittedDir.resolve("inside.csv").toUri().toString();
+    final String outside = otherDir.resolve("outside.csv").toUri().toString();
+    assertThat(run("CALL { LOAD CSV FROM '" + inside + "' AS row RETURN row } RETURN row", serverConfiguration)).hasSize(1);
+    assertThatThrownBy(() -> run("CALL { LOAD CSV FROM '" + outside + "' AS row RETURN row } RETURN row", serverConfiguration))
+        .isInstanceOf(SecurityException.class).hasMessageContaining("not allowed");
   }
 
   @Test
   void aPathThatLeavesTheListedDirectoryIsRefused() {
-    database.getConfiguration().setValue(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS, permittedDir.toString());
     bindUser(true);
 
     final String leaving = "file://" + permittedDir + "/../other/outside.csv";
-    assertThatThrownBy(() -> loadCsv(leaving)).isInstanceOf(SecurityException.class).hasMessageContaining("not allowed");
+    assertThatThrownBy(() -> loadCsv(leaving, listing(permittedDir))).isInstanceOf(SecurityException.class)
+        .hasMessageContaining("not allowed");
   }
 
   @Test
@@ -170,14 +184,30 @@ class LoadCSVLocalSourceAccessTest {
   }
 
   private List<Result> loadCsv(final String url) {
+    return run("LOAD CSV FROM '" + url + "' AS row RETURN row", new ContextConfiguration());
+  }
+
+  private List<Result> loadCsv(final String url, final ContextConfiguration configuration) {
+    return run("LOAD CSV FROM '" + url + "' AS row RETURN row", configuration);
+  }
+
+  /** Runs the statement the way a server does: with the configuration it holds, which the database it opened does not inherit. */
+  private List<Result> run(final String cypher, final ContextConfiguration configuration) {
     final List<Result> results = new ArrayList<>();
     database.transaction(() -> {
-      try (final ResultSet rs = database.command("opencypher", "LOAD CSV FROM '" + url + "' AS row RETURN row")) {
+      try (final ResultSet rs = database.command("opencypher", cypher, configuration)) {
         while (rs.hasNext())
           results.add(rs.next());
       }
     });
     return results;
+  }
+
+  /** The configuration of a server whose list of permitted directories names {@code dir}: only there, not in the process-wide setting. */
+  private static ContextConfiguration listing(final Path dir) {
+    final ContextConfiguration configuration = new ContextConfiguration();
+    configuration.setValue(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS, dir.toString());
+    return configuration;
   }
 
   /** A user holding every database permission, as the administrator of one database does; only the flag tells the two apart. */

@@ -86,6 +86,20 @@ class LocalSourceAccessTest {
   }
 
   @Test
+  void aPathOrAListedEntryThatCannotBeResolvedPermitsNothing() {
+    final String listed = new File("target/local-source-access-test").getAbsolutePath();
+
+    // THE PATH CANNOT BE RESOLVED: IT IS REFUSED AS ONE OUTSIDE THE DIRECTORIES, NOT FAILED WITH AN I/O ERROR
+    assertThatThrownBy(() -> LocalSourceAccess.check("IMPORT DATABASE", listed + "/a\0b.csv", listed, user(true))).isInstanceOf(
+        SecurityException.class).hasMessageContaining("not allowed");
+
+    // A LISTED ENTRY THAT CANNOT BE RESOLVED IS SKIPPED, AND THE ONES AFTER IT STILL APPLY
+    assertThatNoException().isThrownBy(() -> LocalSourceAccess.check("IMPORT DATABASE", listed + "/b.csv", "bad\0entry," + listed, null));
+    assertThatThrownBy(() -> LocalSourceAccess.check("IMPORT DATABASE", PATH, "bad\0entry", user(true))).isInstanceOf(
+        SecurityException.class);
+  }
+
+  @Test
   void aPathThatLeavesTheListedDirectoryIsRefused() {
     final String listed = new File("target/local-source-access-test").getAbsolutePath();
 
