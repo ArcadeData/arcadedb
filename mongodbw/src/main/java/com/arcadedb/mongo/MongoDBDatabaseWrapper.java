@@ -1337,34 +1337,11 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       MongoDBCollectionWrapper.checkAccess(database, collectionName, SecurityDatabaseUser.ACCESS.DELETE_RECORD);
       final Lock indexLock = MongoDBCollectionWrapper.idIndexLock(database, collectionName).readLock();
       indexLock.lock();
-      // the command's OWN transaction: a failure rolls back this one, never one the caller holds (issue #9977)
-      final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
       try {
         // one regex budget for the whole command, whatever the number of entries
         final MongoFilter.RegexBudget budget = MongoFilter.RegexBudget.of(database);
-        // the samples of a TIMESERIES type have no identity for the record path to select: they are deleted by the engine of the type,
-        // by time range and tags, or the delete is refused naming the type (issue #10464)
-        if (database.getSchema().getTypeOrNull(collectionName) instanceof TimeSeriesType timeSeries)
-          n = deleteSamples(timeSeries, deletes, budget);
-        else
-          for (final Document del : deletes) {
-            final Document q = (Document) del.get("q");
-            final boolean single = deletesOne(del);
-
-            final MongoFilter filter = new MongoFilter(database, q, budget);
-            if (filter.isEmpty()) {
-              final Map<String, Object> params = new HashMap<>();
-              final StringBuilder sql = new StringBuilder("DELETE FROM ").append(Identifier.quote(collectionName));
-              if (single)
-                sql.append(" LIMIT 1");
-
-              n += executeCount(sql.toString(), params);
-            } else
-              n += deleteMatching(collectionName, filter, single);
-          }
-        tx.commit();
+        n = MongoWriteConflicts.retry(database, indexLock, false, () -> deleteInOwnTransaction(collectionName, deletes, budget));
       } finally {
-        tx.rollbackIfMine();
         indexLock.unlock();
       }
     } else if (deletes != null) {
@@ -1377,6 +1354,39 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document response = new Document("n", n);
     markOkay(response);
     return response;
+  }
+
+  /** The deletes of a command in a transaction of their own, committed all together or left undone: {@link MongoWriteConflicts} can run it again. */
+  private int deleteInOwnTransaction(final String collectionName, final List<Document> deletes, final MongoFilter.RegexBudget budget) {
+    // the command's OWN transaction: a failure rolls back this one, never one the caller holds (issue #9977)
+    final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
+    try {
+      int n = 0;
+      // the samples of a TIMESERIES type have no identity for the record path to select: they are deleted by the engine of the type,
+      // by time range and tags, or the delete is refused naming the type (issue #10464)
+      if (database.getSchema().getTypeOrNull(collectionName) instanceof TimeSeriesType timeSeries)
+        n = deleteSamples(timeSeries, deletes, budget);
+      else
+        for (final Document del : deletes) {
+          final Document q = (Document) del.get("q");
+          final boolean single = deletesOne(del);
+
+          final MongoFilter filter = new MongoFilter(database, q, budget);
+          if (filter.isEmpty()) {
+            final Map<String, Object> params = new HashMap<>();
+            final StringBuilder sql = new StringBuilder("DELETE FROM ").append(Identifier.quote(collectionName));
+            if (single)
+              sql.append(" LIMIT 1");
+
+            n += executeCount(sql.toString(), params);
+          } else
+            n += deleteMatching(collectionName, filter, single);
+        }
+      tx.commit();
+      return n;
+    } finally {
+      tx.rollbackIfMine();
+    }
   }
 
   /**
@@ -1490,22 +1500,18 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         // FAST PATH: every statement in the command's OWN transaction, so a failure rolls back this one, never one the caller holds
         // (issue #9977)
         RuntimeException refused = null;
-        final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
         try {
-          for (int i = 0; i < updates.size(); i++) {
-            final UpdateCount updated = executeUpdateStatement(collectionName, updates.get(i), i, budget, upserted, locked);
-            n += updated.matched();
-            nModified += updated.modified();
-          }
-          tx.commit();
+          final Applied applied = MongoWriteConflicts.retry(database, indexLock, upserts,
+              () -> applyInOwnTransaction(collectionName, updates, 0, updates.size(), budget, locked));
+          n = applied.n();
+          nModified = applied.modified();
+          upserted.addAll(applied.upserted());
         } catch (final RuntimeException e) {
           // a statement refused on its own documents is reported in writeErrors with the others kept, as mongod does (issue #11444):
           // anything else is the command's failure
           if (statementErrorCode(e) == null)
             throw e;
           refused = e;
-        } finally {
-          tx.rollbackIfMine();
         }
 
         if (refused != null) {
@@ -1516,27 +1522,21 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           // has always done the same)
           n = 0;
           nModified = 0;
-          upserted.clear();
           for (int i = 0; i < updates.size(); i++) {
-            final int upsertedBefore = upserted.size();
-            final OwnTransaction statementTx = OwnTransaction.begin((DatabaseInternal) database);
+            final int index = i;
             try {
-              final UpdateCount updated = executeUpdateStatement(collectionName, updates.get(i), i, budget, upserted, locked);
-              statementTx.commit();
-              n += updated.matched();
-              nModified += updated.modified();
+              final Applied applied = MongoWriteConflicts.retry(database, indexLock, upserts,
+                  () -> applyInOwnTransaction(collectionName, updates, index, index + 1, budget, locked));
+              n += applied.n();
+              nModified += applied.modified();
+              upserted.addAll(applied.upserted());
             } catch (final RuntimeException e) {
               final Document error = writeError(i, collectionName, e);
               if (error == null)
                 throw e;
-              // the statement's upsert, if any, went with its transaction
-              while (upserted.size() > upsertedBefore)
-                upserted.removeLast();
               writeErrors.add(error);
               if (ordered)
                 break;
-            } finally {
-              statementTx.rollbackIfMine();
             }
           }
         }
@@ -1555,6 +1555,33 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       response.put("writeErrors", writeErrors);
     markOkay(response);
     return response;
+  }
+
+  /** What the statements of an {@code update} that ran in one transaction matched, changed and upserted. */
+  private record Applied(int n, int modified, List<Document> upserted) {
+  }
+
+  /**
+   * The statements {@code from} up to {@code to} of an {@code update} in a transaction of their own, committed all together or left
+   * undone: a failed attempt leaves nothing behind, so {@link MongoWriteConflicts} can run it again.
+   */
+  private Applied applyInOwnTransaction(final String collectionName, final List<Document> updates, final int from, final int to,
+      final MongoFilter.RegexBudget budget, final boolean locked) {
+    final List<Document> upserted = new ArrayList<>();
+    int n = 0;
+    int modified = 0;
+    final OwnTransaction tx = OwnTransaction.begin((DatabaseInternal) database);
+    try {
+      for (int i = from; i < to; i++) {
+        final UpdateCount updated = executeUpdateStatement(collectionName, updates.get(i), i, budget, upserted, locked);
+        n += updated.matched();
+        modified += updated.modified();
+      }
+      tx.commit();
+      return new Applied(n, modified, upserted);
+    } finally {
+      tx.rollbackIfMine();
+    }
   }
 
   /**
