@@ -930,4 +930,58 @@ class CypherCallClauseRegressionTest {
       }
     }
   }
+
+  /**
+   * Issue #13798: {@code apoc.util.validate} is a void procedure in APOC (it raises, or answers nothing), but ArcadeDB runs it as
+   * a function that answers {@code true}, so a standalone {@code CALL apoc.util.validate(false, ...)} answered a row where APOC's
+   * answers none. Called as a procedure it answers nothing, as {@code apoc.util.sleep} does (issue #13537); its function form,
+   * {@code apoc.util.validatePredicate}, keeps answering {@code true}.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ValidateIsAVoidProcedure extends TestHelper {
+
+    // Regression: #13798
+    @Test
+    void aPassingGuardThatEndsTheQueryAnswersNoRow() {
+      assertThat(query("CALL apoc.util.validate(false, 'boom', [])")).isEmpty();
+      assertThat(query("CALL apoc.util.validate(false, 'boom')")).isEmpty();
+      assertThat(query("CALL util.validate(false, 'boom', [])")).isEmpty();
+      assertThat(query("UNWIND [1, 2, 3] AS i CALL apoc.util.validate(i > 5, 'too big: %s', [i])")).isEmpty();
+    }
+
+    // Regression: #13798
+    @Test
+    void aPassingGuardKeepsTheRowsOfTheClausesAroundIt() {
+      // a void call leaves its input rows alone when another clause follows (issue #13537), the guard in front of a write included
+      assertThat(query("CALL apoc.util.validate(false, 'boom', []) RETURN 1 AS x")).hasSize(1);
+      assertThat(query("UNWIND [1, 2, 3] AS i CALL apoc.util.validate(i > 5, 'too big: %s', [i]) RETURN i")).hasSize(3);
+    }
+
+    // Regression: #13798
+    @Test
+    void aFailingGuardStillRaisesItsMessage() {
+      assertThatThrownBy(() -> query("CALL apoc.util.validate(true, 'boom %s', ['x'])")).hasMessageContaining("boom x");
+      assertThatThrownBy(() -> query("UNWIND [1, 9] AS i CALL apoc.util.validate(i > 5, 'too big: %s', [i]) RETURN i"))
+          .hasMessageContaining("too big: 9");
+    }
+
+    // Regression: #13798
+    @Test
+    void theFunctionFormStillAnswersTrue() {
+      final List<Result> rows = query("RETURN apoc.util.validatePredicate(false, 'boom', []) AS ok");
+      assertThat(rows).hasSize(1);
+      assertThat((Boolean) rows.getFirst().getProperty("ok")).isTrue();
+    }
+
+    private List<Result> query(final String cypher) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", cypher)) {
+        while (rs.hasNext())
+          rows.add(rs.next());
+      }
+      return rows;
+    }
+  }
 }
