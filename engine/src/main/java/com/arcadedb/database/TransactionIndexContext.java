@@ -160,6 +160,8 @@ public class TransactionIndexContext {
   private       boolean                                                      statementJournalBroken;
   /** The journal is dropped, and the statement can no longer be taken back, past this many entries: a bulk statement must not hold one holder per key. */
   private       int                                                          statementJournalLimit;
+  /** Whether a write of a UNIQUE key asks the committed index for the key at once: see {@link #armEarlyUniqueCheck()}. */
+  private       boolean                                                      earlyUniqueCheck;
 
   /**
    * One journalled index-map mutation. Mutable and reused: {@link #recordUndo} hands the same holders back out
@@ -382,9 +384,6 @@ public class TransactionIndexContext {
   public TransactionIndexContext(final DatabaseInternal database) {
     this.database = database;
   }
-
-  /** Whether a write of a UNIQUE key asks the committed index for the key at once: see {@link #armEarlyUniqueCheck()}. */
-  private boolean earlyUniqueCheck;
 
   /**
    * Makes every write of a UNIQUE key ask the committed index for the key when it is written, instead of leaving the question to the
