@@ -27,9 +27,15 @@ import com.arcadedb.utility.Pair;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -135,15 +141,114 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
 
   @Test
   void scoreToDistanceHelperRoundsTripEuclidean() {
-    // Verify the helper formula directly: similarity = 1/(1+L2²) → distance = (1/similarity)-1 = L2²
+    // Verify the helper formula directly: the engine scores EUCLIDEAN as the reciprocal squared distance
+    // (issue #14155), so distance = 1/similarity = L2²
     final float l2Squared = 4.0f;
-    final float similarity = 1.0f / (1.0f + l2Squared);
+    final float similarity = 1.0f / l2Squared;
     final float distance = LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN, similarity);
     assertThat(distance).isEqualTo(l2Squared);
 
-    // Defensive branch: zero similarity (vectors at infinity) must produce a max-distance sentinel
+    // Identical vectors score +Infinity and come back at distance 0
+    assertThat(LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN, Float.POSITIVE_INFINITY))
+        .isEqualTo(0.0f);
+
+    // Defensive branch: zero similarity (a squared distance that overflowed the float) must produce a max-distance sentinel
     assertThat(LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN, 0.0f))
         .isEqualTo(Float.MAX_VALUE);
+  }
+
+  /**
+   * Regression tests for issue #14155: the reporter's Repro.java, adapted to the test database.
+   * <p>
+   * The engine used to score EUCLIDEAN as jvector's {@code 1 / (1 + d^2)} in float, so every pair with a squared distance
+   * below about 6e-8 scored exactly {@code 1.0f}: distance 0.0, ties, and the nearest neighbour no longer found.
+   */
+  @Test
+  void euclideanNeighborsDistinguishVectorsCloserThan3eMinus4() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX TYPE D");
+      database.command("sql", "CREATE PROPERTY D.v ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE PROPERTY D.n INTEGER");
+      database.command("sql", "CREATE INDEX ON D (v) LSM_VECTOR METADATA {dimensions: 1, similarity: 'EUCLIDEAN'}");
+    });
+
+    // Six points 1e-4 apart, the query is exactly the vector of n=3
+    database.transaction(() -> {
+      for (int i = 0; i < 6; i++)
+        database.command("sql", "INSERT INTO D SET n = ?, v = ?", i, new float[] { i * 1e-4f });
+    });
+
+    final List<String> order = new ArrayList<>();
+    final List<Double> dists = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", "SELECT expand(vector.neighbors('D[v]', ?, 6))",
+        (Object) new float[] { 3e-4f })) {
+      while (rs.hasNext()) {
+        final Result r = rs.next();
+        order.add(String.valueOf((Object) r.getProperty("n")));
+        dists.add(((Number) r.getProperty("distance")).doubleValue());
+      }
+    }
+
+    assertThat(order.get(0)).as("the record whose vector is the query is the first neighbour").isEqualTo("3");
+    assertThat(new HashSet<>(dists)).as("6 different squared distances come back distinct")
+        .hasSizeGreaterThanOrEqualTo(3);
+  }
+
+  @Test
+  void euclideanRecallAtSmallCoordinateScales() {
+    // Recall@5 against brute force on 2000 2-D gaussian points, at coordinate scales 1, 1e-3 and 1e-4:
+    // before the fix it was 1.000, 0.212 and 0.000
+    for (final double scale : new double[] { 1.0, 1e-3, 1e-4 }) {
+      final String type = "S" + (int) (-Math.log10(scale) + 1);
+      database.transaction(() -> {
+        database.command("sql", "CREATE VERTEX TYPE " + type);
+        database.command("sql", "CREATE PROPERTY " + type + ".v ARRAY_OF_FLOATS");
+        database.command("sql", "CREATE PROPERTY " + type + ".n INTEGER");
+        database.command("sql",
+            "CREATE INDEX ON " + type + " (v) LSM_VECTOR METADATA {dimensions: 2, similarity: 'EUCLIDEAN'}");
+      });
+      final Random rnd = new Random(3);
+      final int n = 2000;
+      final List<float[]> vs = new ArrayList<>();
+      database.begin();
+      for (int i = 0; i < n; i++) {
+        final float[] v = { (float) (rnd.nextGaussian() * scale), (float) (rnd.nextGaussian() * scale) };
+        vs.add(v);
+        database.command("sql", "INSERT INTO " + type + " SET n = ?, v = ?", i, v);
+        if (i % 500 == 499) {
+          database.commit();
+          database.begin();
+        }
+      }
+      database.commit();
+      double recall = 0;
+      final int queries = 50;
+      for (int qi = 0; qi < queries; qi++) {
+        final float[] q = vs.get(rnd.nextInt(n));
+        final Integer[] idx = new Integer[n];
+        for (int i = 0; i < n; i++)
+          idx[i] = i;
+        Arrays.sort(idx, Comparator.comparingDouble(i -> sq(q, vs.get(i))));
+        final Set<Integer> truth = new HashSet<>(Arrays.asList(idx).subList(0, 5));
+        int hit = 0;
+        try (final ResultSet rs = database.query("sql",
+            "SELECT expand(vector.neighbors('" + type + "[v]', ?, 5))", (Object) q)) {
+          while (rs.hasNext())
+            if (truth.contains(((Number) rs.next().getProperty("n")).intValue()))
+              hit++;
+        }
+        recall += hit / 5.0;
+      }
+      recall /= queries;
+      assertThat(recall).as("recall@5 vs brute force at coordinate scale %s", scale).isGreaterThanOrEqualTo(0.9);
+    }
+  }
+
+  private static double sq(final float[] a, final float[] b) {
+    double s = 0;
+    for (int i = 0; i < a.length; i++)
+      s += ((double) a[i] - b[i]) * ((double) a[i] - b[i]);
+    return s;
   }
 
   @Test

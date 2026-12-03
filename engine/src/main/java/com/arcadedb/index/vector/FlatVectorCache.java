@@ -305,14 +305,32 @@ final class FlatVectorCache {
    * provider's {@link VectorUtilSupport} directly. The {@code VectorUtil} facade would add an assertion that the result is
    * finite, which a score taken over a slot a writer is rewriting may not be - and that score is thrown away by the stamp
    * check anyway.
+   * <p>
+   * EUCLIDEAN is the exception to "the formulas of {@code compare}": jvector scores it {@code 1 / (1 + d^2)}, and a float
+   * cannot hold {@code 1 + x} for {@code x} below about 6e-8, so every pair closer than about 3e-4 scored exactly
+   * {@code 1.0f} and the graph walk, the build and the delta scan could not tell them apart (issue #14155). The engine
+   * scores EUCLIDEAN as the reciprocal squared distance {@code 1 / d^2} instead: larger is still closer, every real
+   * score stays positive (which is what jvector's {@code 0.0f} search threshold and the unreadable-node score rely on),
+   * and a float holds {@code 1 / d^2} to about seven significant digits, so distinct vectors stay distinguishable down
+   * to squared distances of about 3e-39. Identical vectors score {@code +Infinity} and a squared distance that overflows
+   * the float scores {@code 0.0f}, which {@code LSMVectorIndex.scoreToDistance} reads back as {@code Float.MAX_VALUE}.
    */
   static float similarity(final VectorSimilarityFunction function, final VectorFloat<?> query, final VectorFloat<?> data,
       final int offset, final int dimensions) {
     return switch (function) {
-      case EUCLIDEAN -> 1 / (1 + UTIL.squareDistance(query, 0, data, offset, dimensions));
+      case EUCLIDEAN -> 1 / UTIL.squareDistance(query, 0, data, offset, dimensions);
       case DOT_PRODUCT -> (1 + UTIL.dotProduct(query, 0, data, offset, dimensions)) / 2;
       case COSINE -> (1 + UTIL.cosine(query, 0, data, offset, dimensions)) / 2;
     };
+  }
+
+  /**
+   * The similarity {@code function} gives {@code query} and {@code vector}: the same number as
+   * {@link #similarity(VectorSimilarityFunction, VectorFloat, VectorFloat, int, int)} over the whole vector, for the
+   * callers that hold both vectors rather than a slice of flat storage.
+   */
+  static float similarity(final VectorSimilarityFunction function, final VectorFloat<?> query, final VectorFloat<?> vector) {
+    return similarity(function, query, vector, 0, vector.length());
   }
 
   /**
