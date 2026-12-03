@@ -92,7 +92,7 @@ class TruncateBucketOwnershipTest {
       b.newEdge("Likes", c);
       c.newEdge("Likes", b);
     });
-    segmentsBefore = database.countBucket(InternalBucketNaming.outEdgesBucketName(vertexBucket));
+    segmentsBefore = recordsIn(InternalBucketNaming.outEdgesBucketName(vertexBucket));
     assertThat(segmentsBefore).isPositive();
   }
 
@@ -114,7 +114,7 @@ class TruncateBucketOwnershipTest {
         .isInstanceOf(InvalidArgumentException.class)
         .hasMessageContaining(bucketName)
         .hasMessageContaining("'Person'")
-        .hasMessageContaining("TRUNCATE TYPE");
+        .hasMessageContaining("TRUNCATE TYPE Person UNSAFE");
 
     assertEdgesAreIntact();
   }
@@ -155,7 +155,7 @@ class TruncateBucketOwnershipTest {
     final RID hub = promotedHub(200);
     final String stripe = InternalBucketNaming.superNodeStripeBucketName("Person", 0);
     assertThat(database.getSchema().existsBucket(stripe)).as("the hub is promoted").isTrue();
-    final long chunksBefore = database.countBucket(stripe);
+    final long chunksBefore = recordsIn(stripe);
 
     for (final String suffix : new String[] { "", " UNSAFE" })
       assertThatThrownBy(() -> database.command("sql", "TRUNCATE BUCKET `" + stripe + "`" + suffix).close())
@@ -163,7 +163,7 @@ class TruncateBucketOwnershipTest {
           .hasMessageContaining(stripe)
           .hasMessageContaining("'Person'");
 
-    assertThat(database.countBucket(stripe)).isEqualTo(chunksBefore);
+    assertThat(recordsIn(stripe)).isEqualTo(chunksBefore);
     database.transaction(() -> assertThat(hub.asVertex().countEdges(Vertex.DIRECTION.IN, "Likes")).isEqualTo(200));
   }
 
@@ -176,6 +176,7 @@ class TruncateBucketOwnershipTest {
 
     final RID[] saved = new RID[1];
     database.transaction(() -> saved[0] = database.newDocument("Doc").set("blob", "kept value").save().getIdentity());
+    // the records of a paired bucket cannot be materialized by a scan, so its counter is what there is to compare
     final long valuesBefore = database.countBucket(paired);
     assertThat(valuesBefore).isPositive();
 
@@ -183,7 +184,8 @@ class TruncateBucketOwnershipTest {
       assertThatThrownBy(() -> database.command("sql", "TRUNCATE BUCKET `" + paired + "`" + suffix).close())
           .isInstanceOf(InvalidArgumentException.class)
           .hasMessageContaining(paired)
-          .hasMessageContaining("'Doc'");
+          .hasMessageContaining("'Doc'")
+          .hasMessageContaining("'TRUNCATE TYPE Doc'");
 
     assertThat(database.countBucket(paired)).isEqualTo(valuesBefore);
     database.transaction(() -> assertThat(saved[0].asDocument().getString("blob")).isEqualTo("kept value"));
@@ -191,11 +193,11 @@ class TruncateBucketOwnershipTest {
 
   @Test
   void bucketOfTheTypeIsStillTruncated() {
-    assertThat(database.countBucket(vertexBucket)).isEqualTo(3);
+    assertThat(recordsIn(vertexBucket)).isEqualTo(3);
 
     database.command("sql", "TRUNCATE BUCKET `" + vertexBucket + "` UNSAFE").close();
 
-    assertThat(database.countBucket(vertexBucket)).isZero();
+    assertThat(recordsIn(vertexBucket)).isZero();
   }
 
   @Test
@@ -207,7 +209,7 @@ class TruncateBucketOwnershipTest {
       for (int i = 0; i < 5; i++)
         database.newDocument("Parked").set("n", i).save(detached.getName());
     });
-    assertThat(database.countBucket(detached.getName())).isEqualTo(5);
+    assertThat(recordsIn(detached.getName())).isEqualTo(5);
 
     type.removeBucket(detached);
     assertThat(database.getSchema().getTypeByBucketId(detached.getFileId())).isNull();
@@ -215,7 +217,7 @@ class TruncateBucketOwnershipTest {
 
     database.command("sql", "TRUNCATE BUCKET `" + detached.getName() + "`").close();
 
-    assertThat(database.countBucket(detached.getName())).isZero();
+    assertThat(recordsIn(detached.getName())).isZero();
     assertThat(database.getSchema().existsBucket(kept.getName())).isTrue();
   }
 
@@ -234,11 +236,11 @@ class TruncateBucketOwnershipTest {
     final DatabaseInternal internal = (DatabaseInternal) database;
     database.transaction(
         () -> internal.createRecord(new MutableEdgeSegment(internal, LocalDatabase.getNewEdgeListSize(0)), "Leftover_out_edges"));
-    assertThat(database.countBucket("Leftover_out_edges")).isEqualTo(1);
+    assertThat(recordsIn("Leftover_out_edges")).isEqualTo(1);
 
     database.command("sql", "TRUNCATE BUCKET Leftover_out_edges").close();
 
-    assertThat(database.countBucket("Leftover_out_edges")).isZero();
+    assertThat(recordsIn("Leftover_out_edges")).isZero();
   }
 
   @Test
@@ -286,24 +288,24 @@ class TruncateBucketOwnershipTest {
 
     database.transaction(() -> database.command("sql", "DELETE FROM Person").close());
 
-    assertThat(database.countBucket(vertexBucket)).isZero();
-    assertThat(database.countBucket(outEdges)).isZero();
-    assertThat(database.countBucket(inEdges)).isZero();
-    assertThat(database.countType("Knows", false)).isZero();
-    assertThat(database.countType("Likes", false)).isZero();
+    assertThat(recordsIn(vertexBucket)).isZero();
+    assertThat(recordsIn(outEdges)).isZero();
+    assertThat(recordsIn(inEdges)).isZero();
+    assertThat(recordsOf("Knows")).isZero();
+    assertThat(recordsOf("Likes")).isZero();
   }
 
   @Test
   void edgeListsOfAPromotedVertexGoWithIt() {
     final RID hub = promotedHub(200);
     final String stripe = InternalBucketNaming.superNodeStripeBucketName("Person", 0);
-    assertThat(database.countBucket(stripe)).isPositive();
+    assertThat(recordsIn(stripe)).isPositive();
 
     database.transaction(() -> hub.asVertex().delete());
 
-    assertThat(database.countBucket(stripe)).isZero();
+    assertThat(recordsIn(stripe)).isZero();
     // the edges of the hub went with it, the two between the other vertices are untouched
-    assertThat(database.countType("Likes", false)).isEqualTo(LIKES);
+    assertThat(recordsOf("Likes")).isEqualTo(LIKES);
     database.transaction(() -> assertThat(database.existsRecord(hub)).isFalse());
   }
 
@@ -319,6 +321,23 @@ class TruncateBucketOwnershipTest {
         database.newVertex("Person").set("name", "fan" + i).save().newEdge("Likes", hubVertex);
     });
     return hub[0];
+  }
+
+  /** The records found by scanning the bucket: the cleanup asserted here is the physical one, not what a counter says. */
+  private long recordsIn(final String bucketName) {
+    final long[] found = new long[1];
+    database.scanBucket(bucketName, record -> {
+      ++found[0];
+      return true;
+    });
+    return found[0];
+  }
+
+  /** The records of the type found by a query that reads them, counted by {@code count(@rid)}. */
+  private long recordsOf(final String typeName) {
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS n FROM " + typeName)) {
+      return ((Number) rs.next().getProperty("n")).longValue();
+    }
   }
 
   private RID firstRecordOf(final String bucketName) {
@@ -339,9 +358,9 @@ class TruncateBucketOwnershipTest {
 
   /** Every edge is still there, found from the vertices and counted in its own bucket, and the edge lists hold their segments. */
   private void assertEdgesAreIntact() {
-    assertThat(database.countBucket(InternalBucketNaming.outEdgesBucketName(vertexBucket))).isEqualTo(segmentsBefore);
-    assertThat(database.countType("Knows", false)).isEqualTo(KNOWS);
-    assertThat(database.countType("Likes", false)).isEqualTo(LIKES);
+    assertThat(recordsIn(InternalBucketNaming.outEdgesBucketName(vertexBucket))).isEqualTo(segmentsBefore);
+    assertThat(recordsOf("Knows")).isEqualTo(KNOWS);
+    assertThat(recordsOf("Likes")).isEqualTo(LIKES);
 
     database.transaction(() -> {
       long knows = 0;

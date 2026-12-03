@@ -164,6 +164,7 @@ public class GraphEngine {
   // TRACKING CHANGES
   private volatile EdgeWriteListener[] edgeWriteListeners = NO_EDGE_WRITE_LISTENERS;
 
+  // The graph engine of one LocalDatabase, which is the only one that builds it: the removal of an edge-list record is a method of that class
   public GraphEngine(final LocalDatabase database) {
     this.database = database;
   }

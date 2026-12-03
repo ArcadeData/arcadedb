@@ -86,10 +86,11 @@ public class TruncateBucketStatement extends DDLStatement {
     // no type owns or keeps any more (issue #11335) is truncated as any other
     if (type == null) {
       final DocumentType keptBy = schema.getInvolvedTypeByBucketId(bucket.getFileId());
+      // a vertex or an edge type that holds records is emptied with UNSAFE only
       if (keptBy != null)
         throw new InvalidArgumentException(
             "Bucket '" + resolvedBucketName + "' is an internal bucket of the type '" + keptBy.getName() + "' and cannot be truncated. Use 'TRUNCATE TYPE "
-                + keptBy.getName() + "' to empty the type");
+                + keptBy.getName() + (keptBy instanceof VertexType || keptBy instanceof EdgeType ? " UNSAFE" : "") + "' to empty the type");
     }
     // refused whole, UNSAFE or not: only the refresh of a materialized view or a continuous aggregate writes its backing type
     // (issue #11020), and the per-record refusal would leave the records deleted before it
