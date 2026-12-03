@@ -34,7 +34,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Tests backup command HTTP error handling to ensure failed backups return proper HTTP status codes.
- * This test verifies the fix for issue #2244: Failed backup has non-error HTTP status.
+ * This test verifies the fix for issue #2244: Failed backup has non-error HTTP status. A backup file name the statement refuses
+ * (one that carries a directory) is the caller's mistake and answers 400: the request boundary classifies the refusal that sits
+ * under the command wrapper.
  */
 class BackupHttpErrorHandlingIT extends BaseGraphServerTest {
 
@@ -44,10 +46,8 @@ class BackupHttpErrorHandlingIT extends BaseGraphServerTest {
   }
 
   @Test
-  void backupPermissionDeniedReturns500() throws Exception {
-    // Create a temporary directory that will be made read-only
-
-    // Attempt backup to the read-only directory
+  void backupFileNameWithParentDirectoryReturns400() throws Exception {
+    // A file name that climbs out of the backup directory is refused: the caller's mistake, so a 400
     final HttpURLConnection connection = (HttpURLConnection)
         new URL(getServerHttpUrl("/api/v1/command/") + getDatabaseName()).openConnection();
 
@@ -55,27 +55,23 @@ class BackupHttpErrorHandlingIT extends BaseGraphServerTest {
     connection.setRequestProperty("Authorization",
         "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
 
-    // Format backup command payload with invalid path
     formatPayload(connection, "sql",
         "BACKUP DATABASE file://../backup.zip", null, new HashMap<>());
 
     connection.connect();
 
-    // Verify that HTTP 500 status is returned for backup failure
-    assertThat(connection.getResponseCode()).isEqualTo(500);
-    assertThat(connection.getResponseMessage()).isEqualTo("Internal Server Error");
+    assertThat(connection.getResponseCode()).isEqualTo(400);
+    assertThat(connection.getResponseMessage()).isEqualTo("Bad Request");
 
-    // Verify error response contains backup failure information
+    // The error names the refused file name
     final String errorResponse = readError(connection);
-    System.out.println("errorResponse = " + errorResponse);
     assertThat(errorResponse).isNotNull();
-    assertThat(errorResponse).contains("Backup failed for database ");
-
+    assertThat(errorResponse).contains("Invalid file name '../backup.zip'");
   }
 
   @Test
-  void backupInvalidPathReturns500() throws Exception {
-    // Use an obviously invalid path that doesn't exist
+  void backupFileNameWithAbsolutePathReturns400() throws Exception {
+    // A file name that carries a directory is refused: the backup directory is fixed by the server
     final String invalidPath = "/this/path/does/not/exist/backup.zip";
 
     final HttpURLConnection connection = (HttpURLConnection)
@@ -90,14 +86,13 @@ class BackupHttpErrorHandlingIT extends BaseGraphServerTest {
 
     connection.connect();
 
-    // Verify that HTTP 500 status is returned for backup failure
-    assertThat(connection.getResponseCode()).isEqualTo(500);
-    assertThat(connection.getResponseMessage()).isEqualTo("Internal Server Error");
+    assertThat(connection.getResponseCode()).isEqualTo(400);
+    assertThat(connection.getResponseMessage()).isEqualTo("Bad Request");
 
-    // Verify error response contains backup failure information
+    // The error names the refused file name
     final String errorResponse = readError(connection);
     assertThat(errorResponse).isNotNull();
-    assertThat(errorResponse).contains("Backup failed for database");
+    assertThat(errorResponse).contains("Invalid file name '" + invalidPath + "'");
   }
 
   @Test
