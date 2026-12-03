@@ -32,8 +32,11 @@ import java.util.Set;
  * The fields of the commands the MongoDB plugin runs itself, and what it does with each (issue #11778). Every handler used to read
  * the fields it implements and answer {@code ok:1} whatever else the command carried, so a {@code collation}, a {@code hint} with a
  * {@code max}, a {@code returnKey} or a misspelled field was acknowledged and ignored, and the client was handed the result of
- * another command than the one it sent. {@code createIndexes} already refuses what it cannot honour (issue #11446): this is the
- * same rule for {@code find}, {@code count}, {@code aggregate}, {@code update}, {@code delete} and {@code create}.
+ * another command than the one it sent. {@code createIndexes} already refuses the index options it cannot honour (issue #11446):
+ * this is the same rule for the fields of every command {@link MongoDBDatabaseWrapper#handleCommand} dispatches, which checks them
+ * here before the handler runs. {@code insert} and the fields around the specifications of {@code createIndexes} were the two
+ * left unchecked (issue #12625), and then {@code getMore} and {@code killCursors}, which {@link MongoDBBackend} serves without
+ * going through that dispatch and checks itself (issue #13532).
  * <p>
  * A field of a command is one of:
  * <ul>
@@ -69,7 +72,8 @@ final class MongoCommandFields {
   private static final Set<String> FALSE_IS_DEFAULT = Set.of("tailable", "awaitData", "returnKey", "showRecordId", "explain", "capped",
       "upsertSupplied", "temp", "isTimeseriesNamespace", "needsMerge", "fromMongos", "fromRouter", "isMapReduceCommand", "readOnce",
       "allowSpeculativeMajorityRead", "recordPreImages", "bypassEmptyTsReplacement", "rawData", "mirrored",
-      "isClusterQueryWithoutShardKeyCmd", "recordIdsReplicated", "$_requestResumeToken", "$_requestReshardingResumeToken");
+      "isClusterQueryWithoutShardKeyCmd", "recordIdsReplicated", "ignoreUnknownIndexOptions", "$_requestResumeToken",
+      "$_requestReshardingResumeToken");
 
   /** The document and array fields that mean nothing when they are empty. */
   private static final Set<String> EMPTY_IS_DEFAULT = Set.of("hint", "min", "max", "let", "arrayFilters", "validator", "storageEngine",
@@ -78,46 +82,67 @@ final class MongoCommandFields {
   private record Table(Set<String> accepted, Set<String> unsupported, boolean command) {
   }
 
-  private static final Map<String, Table> TABLES = Map.of(
+  private static final Map<String, Table> TABLES = Map.ofEntries(
       // the fields that size or keep a cursor are read by the find (batchSize, singleBatch, noCursorTimeout); allowPartialResults is
       // about unreachable shards and oplogReplay is ignored by mongod itself
-      "find", new Table(
+      Map.entry("find", new Table(
           Set.of("find", "filter", "sort", "projection", "skip", "limit", "batchSize", "singleBatch", "allowDiskUse", "noCursorTimeout",
               "allowPartialResults", "oplogReplay"),
           Set.of("collation", "hint", "min", "max", "returnKey", "showRecordId", "tailable", "awaitData", "let", "collectionUUID",
               "encryptionInformation", "readOnce", "allowSpeculativeMajorityRead", "term", "querySettings", "rawData", "mirrored",
-              "sampleId", "includeQueryStatsMetrics", "$_requestResumeToken", "$_resumeAfter", "$_startAt"), true),
+              "sampleId", "includeQueryStatsMetrics", "$_requestResumeToken", "$_resumeAfter", "$_startAt"), true)),
       // "fields" is a leftover mongod itself declares ignored
-      "count", new Table(
+      Map.entry("count", new Table(
           Set.of("count", "query", "limit", "skip", "fields"),
           Set.of("collation", "hint", "collectionUUID", "encryptionInformation", "rawData", "mirrored", "sampleId",
-              "includeQueryStatsMetrics"), true),
-      "aggregate", new Table(
+              "includeQueryStatsMetrics"), true)),
+      Map.entry("aggregate", new Table(
           Set.of("aggregate", "pipeline", "cursor", "allowDiskUse", "bypassDocumentValidation"),
           Set.of("explain", "collation", "hint", "let", "collectionUUID", "encryptionInformation", "needsMerge", "fromMongos",
               "fromRouter", "exchange", "runtimeConstants", "isMapReduceCommand", "querySettings", "passthroughToShard", "rawData",
               "sampleId", "includeQueryStatsMetrics", "isClusterQueryWithoutShardKeyCmd", "$_requestReshardingResumeToken",
-              "$_requestResumeToken", "$_resumeAfter", "$_generateV2ResumeTokens", "$_passthroughToShard"), true),
-      "update", new Table(
+              "$_requestResumeToken", "$_resumeAfter", "$_generateV2ResumeTokens", "$_passthroughToShard"), true)),
+      Map.entry("update", new Table(
           Set.of("update", "updates", "ordered", "bypassDocumentValidation"),
           Set.of("let", "runtimeConstants", "collectionUUID", "encryptionInformation", "isTimeseriesNamespace",
-              "bypassEmptyTsReplacement", "stmtIds", "sampleId", "$_originalQuery", "$_originalCollation"), true),
-      "update.updates", new Table(
+              "bypassEmptyTsReplacement", "stmtIds", "sampleId", "$_originalQuery", "$_originalCollation"), true)),
+      Map.entry("update.updates", new Table(
           Set.of("q", "u", "multi", "upsert"),
           Set.of("collation", "arrayFilters", "hint", "c", "sort", "upsertSupplied", "sampleId",
-              "$_allowShardKeyUpdatesWithoutFullShardKeyInQuery"), false),
-      "delete", new Table(
+              "$_allowShardKeyUpdatesWithoutFullShardKeyInQuery"), false)),
+      Map.entry("delete", new Table(
           Set.of("delete", "deletes", "ordered"),
           Set.of("let", "runtimeConstants", "collectionUUID", "encryptionInformation", "isTimeseriesNamespace",
-              "bypassEmptyTsReplacement", "stmtIds", "sampleId", "$_originalQuery", "$_originalCollation"), true),
-      "delete.deletes", new Table(
+              "bypassEmptyTsReplacement", "stmtIds", "sampleId", "$_originalQuery", "$_originalCollation"), true)),
+      Map.entry("delete.deletes", new Table(
           Set.of("q", "limit"),
-          Set.of("collation", "hint", "sampleId"), false),
-      "create", new Table(
+          Set.of("collation", "hint", "sampleId"), false)),
+      // the fields of every write (mongod's WriteCommandRequestBase), as update and delete have them. There is no validator to
+      // bypass, so bypassDocumentValidation changes nothing (issue #12625)
+      Map.entry("insert", new Table(
+          Set.of("insert", "documents", "ordered", "bypassDocumentValidation"),
+          Set.of("collectionUUID", "encryptionInformation", "isTimeseriesNamespace", "bypassEmptyTsReplacement", "stmtIds", "rawData",
+              "$_originalQuery", "$_originalCollation"), true)),
+      // what an index is and is not allowed to be is checked on each specification (issue #11446): these are the fields of the
+      // command around them. "v" is the format version of the index on disk, which a built index cannot miss, as on a
+      // specification. A commit quorum is refused as a mongod that is not a member of a replica set refuses it (issue #12625)
+      Map.entry("createIndexes", new Table(
+          Set.of("createIndexes", "indexes", "v"),
+          Set.of("commitQuorum", "ignoreUnknownIndexOptions", "collectionUUID", "encryptionInformation", "isTimeseriesNamespace",
+              "rawData"), true)),
+      Map.entry("create", new Table(
           Set.of("create"),
           Set.of("capped", "autoIndexId", "idIndex", "size", "max", "storageEngine", "validator", "validationLevel", "validationAction",
               "indexOptionDefaults", "viewOn", "pipeline", "collation", "changeStreamPreAndPostImages", "timeseries", "clusteredIndex",
-              "recordPreImages", "expireAfterSeconds", "encryptedFields", "temp", "flags", "recordIdsReplicated"), true));
+              "recordPreImages", "expireAfterSeconds", "encryptedFields", "temp", "flags", "recordIdsReplicated"), true)),
+      // the two commands on a cursor, which MongoDBBackend serves and checks (issue #13532). The fields mongod's getMore has for
+      // the members of a replica set to tell each other where they are have no meaning here. maxTimeMS and comment are generic
+      Map.entry("getMore", new Table(
+          Set.of("getMore", "collection", "batchSize"),
+          Set.of("term", "lastKnownCommittedOpTime", "includeQueryStatsMetrics", "rawData"), true)),
+      Map.entry("killCursors", new Table(
+          Set.of("killCursors", "cursors"),
+          Set.of(), true)));
 
   private MongoCommandFields() {
   }
@@ -130,6 +155,9 @@ final class MongoCommandFields {
    */
   static void check(final String context, final Document document) {
     final Table table = TABLES.get(context);
+    if (table == null)
+      // a command dispatched without a table would acknowledge whatever it does not read (issue #12625)
+      throw new IllegalStateException("The MongoDB command '" + context + "' has no table of the fields it accepts");
     for (final Map.Entry<String, Object> entry : document.entrySet()) {
       final String field = entry.getKey();
       if (table.accepted.contains(field) || (table.command && GENERIC.contains(field)))

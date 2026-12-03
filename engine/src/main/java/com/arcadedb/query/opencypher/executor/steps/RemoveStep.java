@@ -18,16 +18,14 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
-import com.arcadedb.database.BaseRecord;
-import com.arcadedb.database.Binary;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
-import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.graph.VirtualVertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.RemoveClause;
@@ -36,7 +34,6 @@ import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
-import com.arcadedb.query.opencypher.executor.RowAliases;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
@@ -69,6 +66,8 @@ public class RemoveStep extends AbstractExecutionStep {
   private       OperationHeapLimit  heapLimit;
   // No clause after this one reads the rows: they are handed out as they are written, one pull batch at a time (issue #12656)
   private       boolean             streamsRows;
+  // A clause after this one writes too: each row is handed out once written, so the rows reach it in their order (#13120)
+  private       boolean             oneRowAtATime;
   private final RemoveClause        removeClause;
   private final ExpressionEvaluator evaluator;
   // The predicates that selected the records the clause writes, evaluated again on a target reloaded with changed content (#11818)
@@ -114,6 +113,9 @@ public class RemoveStep extends AbstractExecutionStep {
           return false;
         }
 
+        if (oneRowAtATime)
+          return inputHasNext();
+
         // Fetch more results
         fetchMore();
         return bufferIndex < buffer.size();
@@ -124,6 +126,9 @@ public class RemoveStep extends AbstractExecutionStep {
         if (!hasNext()) {
           throw new NoSuchElementException();
         }
+        if (bufferIndex >= buffer.size())
+          // one row at a time: the row is written when it is taken, not when the step after asks whether there is one
+          fetchMore();
         final Result result = buffer.get(bufferIndex++);
         // A LATER row of the same batch may have replaced a record this row holds - a node of its path, a relationship
         // re-attached to it - after this row was written: served with the live records, not the deleted ones (issue
@@ -136,6 +141,15 @@ public class RemoveStep extends AbstractExecutionStep {
           releaseHeap();
         }
         return result;
+      }
+
+      private boolean inputHasNext() {
+        if (prevResults == null)
+          prevResults = prev.syncPull(context, nRecords);
+        if (prevResults.hasNext())
+          return true;
+        finished = true;
+        return false;
       }
 
       private void fetchMore() {
@@ -155,7 +169,7 @@ public class RemoveStep extends AbstractExecutionStep {
         if (drains)
           heapLimit = OperationHeapLimit.of(context, "REMOVE read/write barrier");
         try {
-          while ((drains || buffer.size() < nRecords) && prevResults.hasNext()) {
+          while ((drains || buffer.size() < (oneRowAtATime ? 1 : nRecords)) && prevResults.hasNext()) {
             if (guard != null)
               guard.check();
             final Result inputResult = prevResults.next();
@@ -182,7 +196,8 @@ public class RemoveStep extends AbstractExecutionStep {
           releaseHeap();
           throw e;
         }
-        if (!prevResults.hasNext())
+        // One row at a time does not look ahead: asking the input for the next row could run a write of the step before it
+        if (!oneRowAtATime && !prevResults.hasNext())
           finished = true;
         // A row holding its own copy of a record a later row wrote is lined up with the copy the transaction wrote
         if (drains)
@@ -235,9 +250,14 @@ public class RemoveStep extends AbstractExecutionStep {
       if (item.getType() == RemoveClause.RemoveItem.RemoveType.LABELS) {
         if (phase1 == null)
           phase1 = new Object[items.size()];
+        SetClauseApplier.requireGraphElement(result.getProperty(item.getVariable()), true);
         phase1[i] = resolveLabels(item, result);
         continue;
       }
+      // #13228: a plain variable that holds a map, a list, a scalar or a path is refused before anything is removed, as an
+      // expression target is (#11693), instead of being skipped
+      if (item.getTargetExpression() == null && item.getVariable() != null)
+        SetClauseApplier.requireGraphElement(result.getProperty(item.getVariable()), false);
       if (item.getTargetExpression() != null) {
         if (phase1 == null)
           phase1 = new Object[items.size()];
@@ -316,25 +336,16 @@ public class RemoveStep extends AbstractExecutionStep {
 
     final Document doc = (Document) obj;
 
-    // Make document mutable. REMOVE writes no value computed from what the MATCH read, so a commit landing in between
-    // leaves nothing to lose: the stale-read refusal (#8610) does not apply
-    final Binary readImage = doc instanceof BaseRecord record ? record.getBuffer() : null;
-    final MutableDocument mutableDoc = doc.modify();
+    // Make document mutable, in every alias of the row that binds the same node, so all of them observe the removal - one
+    // binding per node per row is what Cypher promises, and it is what SET has always delivered (issue #6328).
+    // #11818: what the predicates that selected the record read may have changed since the read, though: "WHERE r.owner = $me
+    // REMOVE r.owner" would release a lease another transaction took over. Checked on the reloaded record, before the removal
+    final MutableDocument mutableDoc = SetClauseApplier.takeForUpdate(doc, result, selection, context);
+    // REMOVE writes no value computed from what the MATCH read, so a commit landing in between leaves nothing to lose: the
+    // stale-read refusal (#8610) does not apply
     mutableDoc.clearBasedOnStaleRead();
-
-    // Update the result with the modified document
     if (variable != null)
       ((ResultInternal) result).setProperty(variable, mutableDoc);
-    // ...and with it every other alias of the same node, so all of them observe the removal - one binding per node
-    // per row is what Cypher promises, and it is what SET has always delivered (issue #6328).
-    RowAliases.propagateUpdate(result, doc, mutableDoc);
-
-    // #11818: what the predicates that selected the record read may have changed, though: "WHERE r.owner = $me REMOVE r.owner"
-    // would release a lease another transaction took over since the read. Checked on the reloaded record, before the removal
-    final RID rid = doc.getIdentity();
-    if (mutableDoc != doc && rid != null && context.getDatabase().getTransaction().getRecordFromCache(rid) != mutableDoc
-        && SetClauseApplier.holdsOtherContent(doc, readImage))
-      selection.requireStillSelected(rid, result, context);
 
     // Removing a property that isn't there is a no-op for Neo4j-compatible statistics: only count it when the property
     // existed before the removal. Asked of the copy being written, not of the record the row read: a target captured twice
@@ -388,6 +399,9 @@ public class RemoveStep extends AbstractExecutionStep {
     DeletedEntityMarker.checkNotDeleted(obj);
     if (!(obj instanceof Vertex vertex))
       return;
+    // A virtual node (create.vNode) has no stored type to rewrite under a smaller composite one (issue #12109)
+    if (vertex instanceof VirtualVertex virtual)
+      throw virtual.unsupported("relabelled");
 
     // If a prior row already relabelled this node, work on the replacement so the idempotency check below reads
     // the current type. The per-row redirect() reaches this alias too, so today this only re-confirms it; it stays
@@ -446,6 +460,10 @@ public class RemoveStep extends AbstractExecutionStep {
     if (vertex.getTypeName().equals(newTypeName))
       return;
 
+    // The rewrite copies the latest committed content (#8538): what the predicates that selected the vertex read is checked on it
+    // first, as a property removal checks it (issue #12593)
+    vertex = SetClauseApplier.takeForLabelWrite(vertex, result, selection, context);
+
     // Rewrite the vertex under the reduced type. The record moves, so the replacement is recorded and every
     // alias of this node in the row - and in every later row - follows it.
     replacements.replace(vertex, newTypeName);
@@ -458,6 +476,16 @@ public class RemoveStep extends AbstractExecutionStep {
   /** Called when this step ends the statement: nothing reads its rows, so it does not hold them until every row has written. */
   public void streamRows() {
     streamsRows = true;
+  }
+
+  /**
+   * Called when no clause after this one reads what it writes but one of them writes too: the rows are handed out one at a time
+   * as they are written, so the write of a row and the writes the clauses after it make for that row run before the next row,
+   * in the order of the rows, as in Neo4j (issue #13120).
+   */
+  public void streamRowsOneAtATime() {
+    streamsRows = true;
+    oneRowAtATime = true;
   }
 
   private void releaseHeap() {

@@ -23,6 +23,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.query.opencypher.temporal.CypherDuration;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.schema.SourceText;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
@@ -44,6 +45,7 @@ import java.util.Map;
 import static com.arcadedb.postgres.PostgresNetworkExecutor.highestParameterPlaceholder;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * How the values of a Bind are read and how a Parse counts the parameters they fill: the text and binary array formats, the
@@ -276,6 +278,18 @@ class PostgresParameterBindingTest {
     assertThat(untyped("{\"k\": 1}")).isEqualTo("{\"k\": 1}");
     assertThat(untyped("{\"k\":{\"j\":[1,2]}}")).isEqualTo("{\"k\":{\"j\":[1,2]}}");
     assertThat(untyped("plain")).isEqualTo("plain");
+  }
+
+  // Regression: #12711
+  @Test
+  void anUntypedArrayLiteralRemembersTheTextItWasSentAs() {
+    // psycopg sends the Python str "{name}" exactly as it sends the list ["name"]: the list keeps the text for a STRING target
+    for (final String literal : List.of("{name}", "{a,b}", "{}", "{a, \"b c\"}")) {
+      final Object value = untyped(literal);
+      assertThat(value).as(literal).isInstanceOf(List.class).isInstanceOf(SourceText.class);
+      assertThat(((SourceText) value).sourceText()).as(literal).isEqualTo(literal);
+    }
+    assertThat((List<Object>) untyped("{a,b}")).containsExactly("a", "b");
   }
 
   // Regression: #10870
@@ -630,5 +644,35 @@ class PostgresParameterBindingTest {
   void aPositionPastAnyBindIsReportedNotOverflowed() {
     assertThat(highestParameterPlaceholder("SELECT $70000")).isGreaterThan(PostgresNetworkExecutor.MAX_STATEMENT_PARAMETERS);
     assertThat(highestParameterPlaceholder("SELECT $99999999999999999999")).isEqualTo(Integer.MAX_VALUE);
+  }
+
+  /*
+   * Issue #12312: a parameter bound under an OID the wire does not decode failed the Bind with XX000 internal_error, which tells a
+   * client the server broke. It is a type this server does not implement, which PostgreSQL answers 0A000 feature_not_supported, in
+   * text and in binary format alike. A malformed value of a type the wire does decode keeps its class-22 code.
+   */
+  // Regression: #12312
+  @Test
+  void anUnsupportedParameterTypeIsFeatureNotSupported() {
+    for (final int oid : new int[] { 600, 790 }) { // point, money
+      for (final int format : new int[] { 0, 1 }) {
+        final Throwable refused = catchThrowable(
+            () -> PostgresType.deserialize(oid, format, new byte[] { '1' }));
+        assertThat(refused).as("oid %d format %d", oid, format).isInstanceOf(PostgresType.UnsupportedTypeException.class);
+        assertThat(refused.getMessage()).as("oid %d format %d", oid, format).contains("OID " + oid);
+        assertThat(PostgresNetworkExecutor.sqlStateFor(refused)).as("oid %d format %d", oid, format).isEqualTo("0A000");
+      }
+    }
+  }
+
+  // Regression: #12312
+  @Test
+  void aMalformedValueOfASupportedTypeKeepsItsDataExceptionCode() {
+    final Throwable badDate = catchThrowable(
+        () -> PostgresType.deserialize(1082, 0, "notadate".getBytes(StandardCharsets.UTF_8)));
+    assertThat(PostgresNetworkExecutor.sqlStateFor(badDate)).isEqualTo("22007");
+    final Throwable badNumber = catchThrowable(
+        () -> PostgresType.deserialize(23, 0, "notanumber".getBytes(StandardCharsets.UTF_8)));
+    assertThat(PostgresNetworkExecutor.sqlStateFor(badNumber)).isEqualTo("22P02");
   }
 }

@@ -30,11 +30,13 @@
     </parent>
 
     <properties>
-        <postgresql.version>42.7.14</postgresql.version>
-        <logback-classic.version>1.6.7</logback-classic.version>
+        <!-- Nothing here is published to Maven Central, so no SBOM is built for it. -->
+        <cyclonedx.skip>true</cyclonedx.skip>
+        <postgresql.version>42.7.15</postgresql.version>
+        <logback-classic.version>1.6.8</logback-classic.version>
         <allowIncompleteProjects>true</allowIncompleteProjects>
         <assertj-db.version>3.0.2</assertj-db.version>
-        <jedis.version>8.0.2</jedis.version>
+        <jedis.version>8.1.0</jedis.version>
         <mongo-java-driver.version>3.12.14</mongo-java-driver.version>
     </properties>
 
