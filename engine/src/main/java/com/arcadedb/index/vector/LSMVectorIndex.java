@@ -8923,8 +8923,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * <p>
    * The query is quantized by the same rule as the rows, so the number is exactly what the configured similarity gives
    * the two reconstructions ({@link BinaryCodeCache#similarity}, the engine's scale, so the reciprocal squared distance
-   * for EUCLIDEAN, issue #14155): every path that still scores reconstructions (a delta row read back from its page, {@link #scoreOrdinalForTest}) agrees with it, and the graph walk, the scans and the delta
-   * buffer rank their rows on one scale. The scale is the codes', not the vectors': {@link #findNeighborsFromVector}
+   * for EUCLIDEAN, issue #14155): every path that still scores reconstructions (a delta row read back from its page,
+   * {@link #scoreOrdinalForTest}) agrees with it, and the graph walk, the scans and the delta buffer rank their rows on
+   * one scale. The scale is the codes', not the vectors': {@link #findNeighborsFromVector}
    * reranks what this scorer selected on the stored vectors, and that rerank is the answer.
    * <p>
    * Codes come from the index-scoped {@link BinaryCodeCache}, and a miss reads the row from its page into a scratch this
@@ -10211,8 +10212,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance that overflowed the float), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVector(final float[] queryVector, final int k) {
     return findNeighborsFromVector(queryVector, k, -1, null);
@@ -10234,8 +10236,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance that overflowed the float), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVector(final float[] queryVector, final int k,
       final Set<RID> allowedRIDs) {
@@ -10253,8 +10256,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance that overflowed the float), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVector(final float[] queryVector, final int k, final int efSearch,
       final Set<RID> allowedRIDs) {
@@ -11785,8 +11789,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its approximate <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance that overflowed the float), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVectorApproximate(final float[] queryVector, final int k) {
     return findNeighborsFromVectorApproximate(queryVector, k, null);
@@ -11809,8 +11814,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its approximate <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance that overflowed the float), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVectorApproximate(final float[] queryVector, final int k,
       final Set<RID> allowedRIDs) {

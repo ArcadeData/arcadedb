@@ -25,9 +25,12 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.Pair;
+import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -35,10 +38,12 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
 
 /**
  * Regression tests for issue #4334.
@@ -270,6 +275,136 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
       recall /= queries;
       assertThat(recall).as("recall@5 vs brute force at coordinate scale %s", scale).isGreaterThanOrEqualTo(0.9);
     }
+  }
+
+  /**
+   * Bit-identical vectors score {@code +Infinity} on the engine's EUCLIDEAN scale (issue #14155). A graph built over many
+   * copies of one vector must still be walkable: the copies come back at distance 0, and a distinct vector next to them
+   * is still found as its own nearest neighbour.
+   */
+  @Test
+  void euclideanGraphOverDuplicateVectorsStaysSearchable() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX TYPE Dup");
+      database.command("sql", "CREATE PROPERTY Dup.v ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE PROPERTY Dup.n INTEGER");
+      database.command("sql", "CREATE INDEX ON Dup (v) LSM_VECTOR METADATA {dimensions: 4, similarity: 'EUCLIDEAN'}");
+    });
+    final float[] copy = { 1e-4f, 2e-4f, -1e-4f, 0.5f };
+    final Random rnd = new Random(14155);
+    final List<float[]> distinct = new ArrayList<>();
+    database.transaction(() -> {
+      for (int i = 0; i < 300; i++)
+        database.command("sql", "INSERT INTO Dup SET n = ?, v = ?", -1, copy);
+      for (int i = 0; i < 300; i++) {
+        final float[] v = new float[4];
+        for (int j = 0; j < 4; j++)
+          v[j] = (float) (rnd.nextGaussian() * 1e-3);
+        distinct.add(v);
+        database.command("sql", "INSERT INTO Dup SET n = ?, v = ?", i, v);
+      }
+    });
+    final TypeIndex typeIndex = (TypeIndex) database.getSchema().getIndexByName("Dup[v]");
+    for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+      ((LSMVectorIndex) bucketIndex).buildVectorGraphNow();
+
+    try (final ResultSet rs = database.query("sql", "SELECT expand(vector.neighbors('Dup[v]', ?, 10))", (Object) copy)) {
+      int rows = 0;
+      while (rs.hasNext()) {
+        final Result r = rs.next();
+        assertThat(((Number) r.getProperty("n")).intValue()).as("a copy of the query vector").isEqualTo(-1);
+        assertThat(((Number) r.getProperty("distance")).doubleValue()).as("the distance of a copy").isZero();
+        rows++;
+      }
+      assertThat(rows).isEqualTo(10);
+    }
+
+    for (int i = 0; i < distinct.size(); i += 30) {
+      try (final ResultSet rs = database.query("sql", "SELECT expand(vector.neighbors('Dup[v]', ?, 1))",
+          (Object) distinct.get(i))) {
+        assertThat(rs.hasNext()).isTrue();
+        final Result r = rs.next();
+        assertThat(((Number) r.getProperty("n")).intValue()).as("the nearest neighbour of distinct vector %d", i).isEqualTo(i);
+        assertThat(((Number) r.getProperty("distance")).doubleValue()).isZero();
+      }
+    }
+  }
+
+  /**
+   * A PRODUCT-quantized EUCLIDEAN index still builds and walks on jvector's PQ scores, {@code 1 / (1 + d^2)}, while every exact
+   * score is the engine's {@code 1 / d^2} (issue #14155). Each path must convert its score on its own scale: at squared
+   * distances below 1 a conversion on the wrong one is off by 1, far beyond the PQ error.
+   */
+  @Test
+  void productQuantizedEuclideanDistancesAreSquaredDistancesOnEveryPath() {
+    final int dimensions = 32;
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Pq");
+      database.command("sql", "CREATE PROPERTY Pq.n INTEGER");
+      database.command("sql", "CREATE PROPERTY Pq.v ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE INDEX ON Pq (v) LSM_VECTOR METADATA { \"dimensions\": " + dimensions
+          + ", \"similarity\": \"EUCLIDEAN\", \"quantization\": \"PRODUCT\" }");
+    });
+    // Squared distances well below 1, where a "+1" of the wrong scale is several times the distance itself
+    final Random rnd = new Random(141550);
+    final int n = 4000;
+    final float[][] base = new float[n][dimensions];
+    database.transaction(() -> {
+      for (int i = 0; i < n; i++) {
+        for (int j = 0; j < dimensions; j++)
+          base[i][j] = (float) (rnd.nextGaussian() * 0.07);
+        database.newDocument("Pq").set("n", i).set("v", base[i]).save();
+      }
+    });
+    final TypeIndex typeIndex = (TypeIndex) database.getSchema().getIndexByName("Pq[v]");
+    for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets()) {
+      final LSMVectorIndex index = (LSMVectorIndex) bucketIndex;
+      index.buildVectorGraphNow();
+      assertThat(index.isPQSearchAvailable()).as("PQ search on bucket index %s", index.getName()).isTrue();
+    }
+
+    double pqAbsoluteError = 0;
+    int pqRows = 0;
+    for (int q = 0; q < 20; q++) {
+      final float[] query = base[rnd.nextInt(n)];
+      for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets()) {
+        final LSMVectorIndex index = (LSMVectorIndex) bucketIndex;
+        // Exact walk and the PQ walk reranked on the stored vectors: the distance is the squared distance itself
+        for (final List<Pair<RID, Float>> answer : List.of(index.findNeighborsFromVector(query, 10),
+            index.findNeighborsFromVectorApproximate(query, 10, 100, 4)))
+          for (final Pair<RID, Float> row : answer) {
+            final double expected = sq(query, base[database.lookupByRID(row.getFirst(), true).asDocument().getInteger("n")]);
+            assertThat((double) row.getSecond()).as("exact distance").isCloseTo(expected, within(1e-5 + expected * 1e-4));
+          }
+        // The PQ scores as they are: approximate, but on the squared-distance scale
+        for (final Pair<RID, Float> row : index.findNeighborsFromVectorApproximate(query, 10, 100, 0)) {
+          final double expected = sq(query, base[database.lookupByRID(row.getFirst(), true).asDocument().getInteger("n")]);
+          pqAbsoluteError += Math.abs(row.getSecond() - expected);
+          pqRows++;
+        }
+      }
+    }
+    assertThat(pqRows).isPositive();
+    // The rows lie around a squared distance of 0.13 from their query: the PQ error is a fraction of that, the wrong scale 1
+    assertThat(pqAbsoluteError / pqRows).as("mean absolute error of the PQ distances").isLessThan(0.1);
+  }
+
+  /**
+   * {@code LSMVectorIndex.buildScoreProvider} is a copy of jvector's {@code BuildScoreProvider.randomAccessScoreProvider}
+   * as of 4.0.2 with the EUCLIDEAN score replaced (issue #14155). A jvector bump turns this red on purpose: re-check the
+   * copy against the new release's provider, then move the pin.
+   */
+  @Test
+  void theCopiedBuildScoreProviderIsPinnedToTheJVectorReleaseItMirrors() throws IOException {
+    final Properties properties = new Properties();
+    try (final InputStream in = BuildScoreProvider.class.getClassLoader()
+        .getResourceAsStream("META-INF/maven/io.github.jbellis/jvector-base/pom.properties")) {
+      assertThat(in).as("jvector's pom.properties").isNotNull();
+      properties.load(in);
+    }
+    assertThat(properties.getProperty("version"))
+        .as("jvector release LSMVectorIndex.buildScoreProvider was checked against: re-check it, then update this pin")
+        .isEqualTo("4.0.2");
   }
 
   private static double sq(final float[] a, final float[] b) {

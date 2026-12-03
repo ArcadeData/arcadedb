@@ -149,7 +149,7 @@ class VectorSearchCacheTest {
               assertThat(warm.get(i).getFirst()).as("row %d", i).isEqualTo(cold.get(i).getFirst());
               assertThat(warm.get(i).getSecond()).as("distance of row %d", i).isCloseTo(cold.get(i).getSecond(), within(1e-6f));
               // Derived straight from the stored vectors, not through the search's own scoring helpers,
-              // so a conversion error in those helpers cannot pass this assertion (CodeRabbit review).
+              // so a conversion error in those helpers cannot pass this assertion.
               final float expected = distanceFromRawVectors(function, query, stored.get(cold.get(i).getFirst()));
               assertThat(cold.get(i).getSecond()).as("distance of row %d matches the stored vector", i)
                   .isCloseTo(expected, within(1e-5f));
