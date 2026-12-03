@@ -38,6 +38,7 @@ import com.arcadedb.query.opencypher.ast.ShortestPathPattern;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.executor.steps.BoundNodeCheckStep;
+import com.arcadedb.query.opencypher.executor.steps.BoundRelationshipEndpointStep;
 import com.arcadedb.query.opencypher.executor.steps.ExpandPathStep;
 import com.arcadedb.query.opencypher.executor.steps.FilterPropertiesStep;
 import com.arcadedb.query.opencypher.executor.steps.IndexSeekStep;
@@ -376,10 +377,18 @@ final class MatchStepBuilder {
           }
         }
 
+        // Issue #14347: a first relationship an earlier clause bound (a SEARCH, a WITH, an UNWIND, a CALL ... YIELD) starts the
+        // pattern from the end of that edge the hop leaves from, instead of a scan of every vertex the source allows, repeated
+        // for every row, and a walk of all their edges to find the one the row holds
+        final String seedRelationshipVar = !reversed && !sourceAlreadyBound && stepBeforeMatch != null
+            && pathPattern.getRelationshipCount() > 0 && isBoundRelationship(pathPattern.getRelationship(0), boundVariables) ?
+            pathPattern.getRelationship(0).getVariable() :
+            null;
+
         // Issue #12149: a single hop from an unlabelled, unconstrained source to a target a UNIQUE index pins starts from the
         // target: an index lookup and a walk of its relationships backwards, instead of a scan of every vertex of every type
         // (repeated for every row an UNWIND or a WITH hands over) and an expansion of all of them
-        if (!reversed && !sourceAlreadyBound
+        if (!reversed && !sourceAlreadyBound && seedRelationshipVar == null
             && startsFromUniquelyKeyedTarget(pathPattern, sourceNode, sourceVar, whereClause, isOptional, boundVariables,
             matchVariables)) {
           final NodePattern targetNode = pathPattern.getLastNode();
@@ -394,9 +403,21 @@ final class MatchStepBuilder {
 
         // Always create MatchNodeStep even for bound variables - it handles them
         // correctly (uses bound vertex and validates labels/properties)
-        final String sourceIdFilter = sourceAlreadyBound ? null : plan.extractIdFilter(whereClause, sourceVar);
-        final BooleanExpression sourcePushdown = sourceAlreadyBound ? null :
+        // A source seeded from a bound relationship is bound when its node step runs, which then checks only its labels and
+        // inline map: the WHERE stays with the clause's filter
+        final boolean sourceBoundWhenMatched = sourceAlreadyBound || seedRelationshipVar != null;
+        final String sourceIdFilter = sourceBoundWhenMatched ? null : plan.extractIdFilter(whereClause, sourceVar);
+        final BooleanExpression sourcePushdown = sourceBoundWhenMatched ? null :
             filterPushdown.extractPushdownFilter(whereClause, sourceVar, boundVariables, matchVariables, pushedConjuncts);
+        if (seedRelationshipVar != null) {
+          final BoundRelationshipEndpointStep seedStep = new BoundRelationshipEndpointStep(seedRelationshipVar, sourceVar,
+              pathPattern.getRelationship(0).getDirection(), context);
+          if (isOptional && matchChainStart == null)
+            matchChainStart = seedStep;
+          else
+            seedStep.setPrevious(currentStep);
+          currentStep = seedStep;
+        }
         final AbstractExecutionStep sourceStep;
         if (reversedFromIndexedAnchor && physicalPlan.getAnchor().getPropertyValue() instanceof InListValues) {
           // The seek decides none of the pushdown: it stays with the clause's filter
@@ -1000,10 +1021,22 @@ final class MatchStepBuilder {
   }
 
   /**
+   * Whether a fixed-length relationship of a pattern is one an earlier clause already bound (issue #14347): the row then holds the
+   * one edge it can match, so a plan can start from that edge's ends. A variable-length or quantified relationship binds a list.
+   */
+  private static boolean isBoundRelationship(final RelationshipPattern relationship, final Set<String> boundVariables) {
+    if (relationship instanceof QuantifiedPathPattern || relationship.isVariableLength())
+      return false;
+    final String variable = relationship.getVariable();
+    return variable != null && !variable.isEmpty() && boundVariables.contains(variable);
+  }
+
+  /**
    * Whether a chain of two or more fixed-length hops is planned back to front (issue #13621): its first node is new to the row
    * and its last node is one the row already holds, so the written order starts from a scan of every vertex the first node
    * allows, repeated for every input row, and expands all of them to find the few that reach the bound node. Read from the
-   * bound node the same chain is a walk of its relationships. A single hop has its own rules (the bound-target reversal below
+   * bound node the same chain is a walk of its relationships. A last relationship an earlier clause bound counts as a bound last
+   * node (issue #14347): the reversed chain starts from the end of that edge. A single hop has its own rules (the bound-target reversal below
    * and issue #12149). A chain with a path variable or a path mode keeps the written order, which is the order of the path it
    * binds, and so does one with a variable-length or quantified hop, whose relationship lists follow the written direction.
    * A first node an index seek or an id answers stays where it is: one lookup per row is no worse than the walk. So does one
@@ -1021,7 +1054,11 @@ final class MatchStepBuilder {
         return false;
 
     final String lastVar = pathPattern.getLastNode().getVariable();
-    if (lastVar == null || !(boundVariables.contains(lastVar) || matchVariables.contains(lastVar)))
+    // Issue #14347: a last relationship an earlier clause bound pins the chain's far end as a bound last node does, unless the
+    // first relationship is bound too, which seeds the chain as written
+    final boolean lastNodeBound = lastVar != null && (boundVariables.contains(lastVar) || matchVariables.contains(lastVar));
+    if (!lastNodeBound && (!isBoundRelationship(pathPattern.getRelationship(pathPattern.getRelationshipCount() - 1), boundVariables)
+        || isBoundRelationship(pathPattern.getRelationship(0), boundVariables)))
       return false;
 
     final NodePattern first = pathPattern.getFirstNode();
