@@ -51,8 +51,12 @@ public class MoveVertexExecutionPlanner {
 
     handleSource(result, ctx, this.source);
     convertToModifiableResult(result, ctx);
-    handleTarget(result, targetType, targetBucket, ctx);
+    // THE SET / REMOVE / MERGE / CONTENT VALUES ARE GIVEN TO THE VERTEX BEFORE IT IS MOVED: THE MOVE RE-CREATES IT IN THE TARGET
+    // TYPE FROM WHAT IT HOLDS AND VALIDATES IT THERE, AS INSERT INTO <type> SET ... DOES. APPLIED AFTER THE MOVE, A MANDATORY,
+    // NOTNULL OR MIN/MAX CONSTRAINT OF THE TARGET TYPE COULD NOT BE SATISFIED BY THE SAME STATEMENT, AND A READONLY PROPERTY OF IT
+    // COULD NOT BE GIVEN AT ALL, BEING AN UPDATE OF A RECORD ALREADY SAVED (#14552)
     handleOperations(result, ctx, this.updateOperations);
+    handleTarget(result, targetType, targetBucket, ctx);
     handleBatch(result, ctx, this.batch);
     handleSave(result, ctx);
     return result;

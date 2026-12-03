@@ -46,9 +46,10 @@ public class MoveVertexStep extends AbstractExecutionStep {
   public ResultSet syncPull(final CommandContext ctx, final int records) throws TimeoutException {
     final ResultSet prevResult = getPrev().syncPull(ctx, records);
 
-    // The moved vertices are re-created under the target type/bucket with a brand-new RID. Replace each input result with an
-    // updatable result wrapping the new record so that any following SET/REMOVE/MERGE/CONTENT operations and the final save act
-    // on the moved vertex, and so the new RID is returned to the caller.
+    // The moved vertices are re-created under the target type/bucket with a brand-new RID, from the properties they hold as they
+    // reach this step: the SET/REMOVE/MERGE/CONTENT operations of the statement ran before it (#14552), so the vertex is validated
+    // in the target type with them applied. Replace each input result with an updatable result wrapping the new record, so that
+    // the final save acts on the moved vertex and the new RID is returned to the caller.
     final InternalResultSet result = new InternalResultSet();
     while (prevResult.hasNext()) {
       final Result item = prevResult.next();
