@@ -52,6 +52,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -104,9 +105,11 @@ public class DeleteStep extends AbstractExecutionStep {
   /**
    * Vertices of a non-DETACH DELETE that still had a relationship when their row was processed. Another row of the
    * same statement can delete that relationship (a node bound to several relationships by {@code MATCH (n)-[r]-()
-   * DELETE r, n}), so the {@code DeleteConnectedNode} check runs once every row is processed, not per row (#8997). Only
-   * the RIDs are kept: a vertex is reloaded when it is checked. A consumer that stops pulling before the last row (a
-   * LIMIT downstream) leaves the pending vertices undeleted, as it leaves the rows it never pulled unprocessed.
+   * DELETE r, n}), so the {@code DeleteConnectedNode} check runs once every row is processed, not per row (#8997). One
+   * still connected then is left to the end of the statement, since a later clause can delete the relationships too
+   * ({@link #LEFT_CONNECTED_VAR}, issue #13998), and stays here so the rows still read it as deleted. Only the RIDs are kept:
+   * a vertex is reloaded when it is checked. A consumer that stops pulling before the last row (a LIMIT downstream) leaves
+   * the pending vertices undeleted, as it leaves the rows it never pulled unprocessed.
    */
   private final Set<RID> pendingVertices = new LinkedHashSet<>();
 
@@ -311,8 +314,10 @@ public class DeleteStep extends AbstractExecutionStep {
 
         if (!hasMoreInput()) {
           finished = true;
-          // THE ROWS ARE ALL PROCESSED: THE VERTICES LEFT PENDING MUST BE FREE OF RELATIONSHIPS BY NOW
+          // THE ROWS ARE ALL PROCESSED: A VERTEX LEFT PENDING IS DELETED NOW, OR LEFT TO THE END OF THE STATEMENT IF STILL CONNECTED
           flushPendingVertices();
+          // ... and a vertex an earlier DELETE of the statement left connected is gone once this one freed it (issue #13998)
+          deleteFreedVertices(context, deleted, false);
           // EVERY INPUT ROW WAS PROCESSED: THE MATERIALIZED INPUT IS NOT NEEDED ANYMORE (THE UPSTREAM IS DRAINED)
           if (materializedInput != null) {
             materializedInput = null;
@@ -434,6 +439,96 @@ public class DeleteStep extends AbstractExecutionStep {
 
   /** Target queued by DeleteStep while running inside a FOREACH iteration. */
   public record DeferredDeleteTarget(Object target, boolean detach) {
+  }
+
+  /**
+   * CommandContext variable holding the RIDs of the vertices a non-DETACH DELETE of the statement left because they still had a
+   * relationship when the clause (or the FOREACH iteration) ended. A later clause of the same statement can delete those
+   * relationships, so they are checked once the statement has run, as Neo4j checks when the transaction commits (issue
+   * #13998): see {@link #deleteVerticesLeftConnected}. Each DELETE clause and FOREACH iteration that ends deletes the ones it
+   * freed ({@link #deleteFreedVertices}), so the clauses after it no longer find them; until then such a vertex is still in
+   * the graph, though the rows that held it read it as deleted.
+   */
+  public static final String LEFT_CONNECTED_VAR = "__cypherDeleteLeftConnected__";
+
+  @SuppressWarnings("unchecked")
+  private static void leaveToStatementEnd(final CommandContext context, final RID rid) {
+    Set<RID> left = (Set<RID>) context.getVariable(LEFT_CONNECTED_VAR);
+    if (left == null) {
+      left = new LinkedHashSet<>();
+      context.setVariable(LEFT_CONNECTED_VAR, left);
+    }
+    left.add(rid);
+  }
+
+  /**
+   * Makes a nested plan of a write statement (a {@code CALL} body, a {@code UNION} branch) note the vertices its DELETE leaves
+   * connected in the set of the enclosing statement, which checks them at its own end: the nested plan's rows are not drained by
+   * a check of their own, and a later clause of the enclosing statement can still delete the relationships (issue #13998).
+   */
+  @SuppressWarnings("unchecked")
+  public static void inheritLeftConnected(final CommandContext context, final CommandContext outerContext) {
+    Set<RID> left = (Set<RID>) outerContext.getVariable(LEFT_CONNECTED_VAR);
+    if (left == null) {
+      left = new LinkedHashSet<>();
+      outerContext.setVariable(LEFT_CONNECTED_VAR, left);
+    }
+    context.setVariable(LEFT_CONNECTED_VAR, left);
+  }
+
+  /**
+   * Deletes the vertices a non-DETACH DELETE of the statement left connected (see {@link #LEFT_CONNECTED_VAR}), now that every
+   * clause has run: one that still has a relationship fails the statement with {@code DeleteConnectedNode}. Called once the
+   * steps of the statement are drained, before the transaction around the statement commits.
+   */
+  public static void deleteVerticesLeftConnected(final CommandContext context) {
+    if (deleteFreedVertices(context, null, true))
+      context.setVariable(LEFT_CONNECTED_VAR, null);
+  }
+
+  /**
+   * Deletes the vertices left connected by an earlier DELETE of the statement that no longer have a relationship.
+   *
+   * @param deleted         what the calling clause deleted, which then reads them as deleted too, or null
+   * @param failIfConnected true at the end of the statement: one still connected fails with {@code DeleteConnectedNode}
+   *
+   * @return false when the statement left none
+   */
+  @SuppressWarnings("unchecked")
+  private static boolean deleteFreedVertices(final CommandContext context, final DeletedSoFar deleted, final boolean failIfConnected) {
+    final Set<RID> left = (Set<RID>) context.getVariable(LEFT_CONNECTED_VAR);
+    if (left == null)
+      return false;
+    final QueryStatistics stats = context.getStatistics();
+    for (final Iterator<RID> it = left.iterator(); it.hasNext(); ) {
+      final Vertex vertex;
+      try {
+        vertex = it.next().asVertex();
+      } catch (final RecordNotFoundException e) {
+        // deleted by a later clause of the statement (DETACH DELETE)
+        it.remove();
+        continue;
+      }
+      if (hasEdges(vertex)) {
+        if (failIfConnected) {
+          // the work that left it is rolled back: a later check (the next batch of CALL IN TRANSACTIONS) must not meet it again
+          left.clear();
+          throw connectedNode(vertex);
+        }
+        continue;
+      }
+      vertex.delete();
+      stats.incNodesDeleted();
+      if (deleted != null)
+        deleted.vertexDeleted(vertex);
+      it.remove();
+    }
+    return true;
+  }
+
+  private static ObjectInUseException connectedNode(final Vertex vertex) {
+    return new ObjectInUseException("DeleteConnectedNode: Cannot delete node " + vertex.getIdentity()
+        + " because it still has relationships. To delete this node, you must first delete its relationships, or use DETACH DELETE");
   }
 
   /**
@@ -579,16 +674,15 @@ public class DeleteStep extends AbstractExecutionStep {
             // node as a no-op, not an error.
           }
           deleted.vertexDeleted(v);
-        } else {
-          throw new ObjectInUseException("DeleteConnectedNode: Cannot delete node "
-              + v.getIdentity() + " because it still has relationships. To delete this node, you must first delete"
-              + " its relationships, or use DETACH DELETE");
-        }
+        } else
+          // a later clause of the statement can still delete the relationships: checked when the statement ends (issue #13998)
+          leaveToStatementEnd(context, v.getIdentity());
       } else {
         deleteObjectStatic(target, deleted, stats);
       }
     }
     batch.clear();
+    deleteFreedVertices(context, deleted, false);
   }
 
   private static boolean hasNoEdges(final Vertex v) {
@@ -751,7 +845,7 @@ public class DeleteStep extends AbstractExecutionStep {
       deleted.add(obj);
       try {
         // the relationships were just looked up above: not asked again
-        deleteVertex(vertex, true);
+        deleteVertex(vertex);
       } catch (final RecordNotFoundException e) {
         // Already deleted - skip
       }
@@ -813,7 +907,8 @@ public class DeleteStep extends AbstractExecutionStep {
 
   /**
    * Deletes the vertices left pending by the rows of a non-DETACH DELETE. One that still has a relationship after every
-   * row was processed fails with {@code DeleteConnectedNode}.
+   * row was processed stays pending and is left to the end of the statement, which deletes it once a later clause deleted
+   * those relationships and fails with {@code DeleteConnectedNode} otherwise (issue #13998).
    */
   private void flushPendingVertices() {
     if (pendingVertices.isEmpty())
@@ -833,31 +928,29 @@ public class DeleteStep extends AbstractExecutionStep {
       // records equal by RID (see BaseRecord.equals), so a freshly loaded vertex matches the ones stored earlier
       if (deleted.contains(current))
         continue;
+      if (hasEdges(current)) {
+        pendingVertices.add(rid);
+        leaveToStatementEnd(context, rid);
+        continue;
+      }
       deleted.add(current);
-      deleteVertex(current, false);
+      deleteVertex(current);
       deleted.vertexDeleted(current);
     }
   }
 
   /**
-   * Deletes a vertex from the graph.
-   * With DETACH its relationships are counted first and deleted with it (see {@link #detachEdges}).
+   * Deletes a vertex from the graph: with DETACH its relationships are counted first and deleted with it (see
+   * {@link #detachEdges}), without it the caller just verified the vertex has none.
    *
    * A relationship removed both by DETACH and by an explicit edge delete in the same statement is counted only once,
    * through {@link #deleted}.
    *
-   * @param vertex       vertex to delete
-   * @param edgesChecked true when the caller just verified the vertex has no relationship (non-DETACH)
+   * @param vertex vertex to delete
    */
-  private void deleteVertex(final Vertex vertex, final boolean edgesChecked) {
-    if (deleteClause.isDetach()) {
+  private void deleteVertex(final Vertex vertex) {
+    if (deleteClause.isDetach())
       detachEdges(vertex, deleted, context.getStatistics());
-    } else if (!edgesChecked) {
-      // Non-DETACH DELETE: check for connected edges
-      if (hasEdges(vertex))
-        throw new ObjectInUseException("DeleteConnectedNode: Cannot delete node " + vertex.getIdentity() +
-            " because it still has relationships. To delete this node, you must first delete its relationships, or use DETACH DELETE");
-    }
 
     vertex.delete();
     context.getStatistics().incNodesDeleted();

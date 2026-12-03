@@ -557,6 +557,8 @@ public class SubqueryStep extends AbstractExecutionStep {
           // A record the batch left without a MANDATORY property must not be committed with it: checked here, where a violation is a
           // failure of this batch that ON ERROR governs, and not only at the end of the statement, when the batch has long committed
           // and the record can no longer be taken back (issue #13221)
+          // ... and so must a node a DELETE of the batch left with relationships (issue #13998)
+          DeleteStep.deleteVerticesLeftConnected(context);
           DeferredExistenceChecks.checkBeforeCommit(database);
           commitBatch();
         } catch (final TimeoutException | HeapLimitExceededException | QueryHeapBudgetExceededException e) {
@@ -676,6 +678,7 @@ public class SubqueryStep extends AbstractExecutionStep {
 
     // A record written before the CALL and still incomplete fails the statement here, before it is committed: the check at the
     // end of the statement could not take it back any more (issue #13221)
+    DeleteStep.deleteVerticesLeftConnected(context);
     DeferredExistenceChecks.checkBeforeCommit(database);
 
     final Database.TRANSACTION_ISOLATION_LEVEL isolationLevel = tx.getIsolationLevel();
