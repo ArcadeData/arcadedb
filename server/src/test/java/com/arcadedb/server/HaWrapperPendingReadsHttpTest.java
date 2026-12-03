@@ -114,9 +114,10 @@ class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
   @Test
   void aLinearizableServerDefaultIsRefusedWithNoHeader() throws Exception {
     final ArcadeDBServer server = getServer(0);
-    server.getConfiguration().setValue(GlobalConfiguration.HA_READ_CONSISTENCY, "linearizable");
-    server.setDatabaseWrapper(db -> db);
     try {
+      server.getConfiguration().setValue(GlobalConfiguration.HA_READ_CONSISTENCY, "linearizable");
+      server.setDatabaseWrapper(db -> db);
+
       assertThat(query()).as("no header, the configured default is LINEARIZABLE").isEqualTo(503);
       assertThat(query(CONSISTENCY, "eventual")).as("an explicit EVENTUAL overrides the default").isEqualTo(200);
 
@@ -125,6 +126,8 @@ class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
       assertThat(query()).isEqualTo(200);
     } finally {
       server.setDatabaseWrapper(null);
+      // Removes the value from the configuration of the server: it falls back to the process-wide one again
+      server.getConfiguration().setValue(GlobalConfiguration.HA_READ_CONSISTENCY, null);
     }
   }
 
@@ -132,13 +135,16 @@ class HaWrapperPendingReadsHttpTest extends BaseGraphServerTest {
   @Test
   void aLinearizableProcessDefaultIsRefusedWithNoHeader() throws Exception {
     final ArcadeDBServer server = getServer(0);
-    GlobalConfiguration.HA_READ_CONSISTENCY.setValue("linearizable");
-    server.setDatabaseWrapper(db -> db);
     try {
+      GlobalConfiguration.HA_READ_CONSISTENCY.setValue("linearizable");
+      server.setDatabaseWrapper(db -> db);
+
       assertThat(query()).as("no header, the process-wide default is LINEARIZABLE").isEqualTo(503);
       assertThat(query(CONSISTENCY, "eventual")).as("an explicit EVENTUAL overrides the default").isEqualTo(200);
     } finally {
       server.setDatabaseWrapper(null);
+      // The process-wide value reaches every later test of the JVM
+      GlobalConfiguration.HA_READ_CONSISTENCY.reset();
     }
   }
 

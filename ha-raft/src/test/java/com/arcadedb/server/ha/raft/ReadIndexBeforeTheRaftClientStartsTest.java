@@ -28,7 +28,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A LINEARIZABLE read that arrives while the Raft client of the node is not started yet (the HTTP server answers before the HA
- * plugin has started Raft) used to die on a NullPointerException, which the HTTP layer answers 500 with a stack trace in the log. It is now refused with a RetryLaterException, which the HTTP layer answers 503 with a Retry-After.
+ * plugin has started Raft) used to die on a NullPointerException, which the HTTP layer answers 500 with a stack trace in the log. It
+ * is now refused with a RetryLaterException, which the HTTP layer answers 503 with a Retry-After.
+ *
+ * @author lvca (l.garulli@arcadedata.com)
  */
 class ReadIndexBeforeTheRaftClientStartsTest {
   private static final class DetachedServer extends RaftHAServer {

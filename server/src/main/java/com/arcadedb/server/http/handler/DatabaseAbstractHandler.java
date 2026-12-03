@@ -260,7 +260,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
       // answered correctly (LINEARIZABLE, or READ_YOUR_WRITES with a bookmark) would be answered from a copy that misses acknowledged
       // writes. The configuration is read only inside the window, so a request outside it pays two volatile reads
       if (database != null && haDbForRead == null && haWrapperPending
-          && asksForAConsistentRead(exchange.getRequestHeaders(), configuredReadConsistency()))
+          && asksForAConsistentRead(exchange.getRequestHeaders(), httpServer.getServer().getConfiguration()))
         throw new NeedRetryException("This server is starting: its database is not part of the Raft cluster yet, so a read that asks for "
             + "LINEARIZABLE or READ_YOUR_WRITES consistency cannot be answered. Retry in a moment");
       // Set read consistency context for HA follower reads.
@@ -269,7 +269,7 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
         final HeaderMap requestHeaders = exchange.getRequestHeaders();
         final HeaderValues bookmarkHeader = readBookmarkHeader(requestHeaders);
 
-        final Database.READ_CONSISTENCY consistency = requestedReadConsistency(requestHeaders, configuredReadConsistency());
+        final Database.READ_CONSISTENCY consistency = requestedReadConsistency(requestHeaders, httpServer.getServer().getConfiguration());
 
         final long bookmarkIndex;
         try {
@@ -557,17 +557,6 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
   }
 
   /**
-   * The default read consistency of a request that names none ({@code arcadedb.ha.readConsistency}). It is a SCOPE.SERVER setting:
-   * {@code ALTER DATABASE} refuses it, and the configuration file and {@code SET SERVER SETTING} write the configuration of the
-   * server, which a database's own configuration never inherits. So it is read from the server, which falls back to the process-wide
-   * value a system property or an environment variable sets, and not from {@code database.getConfiguration()}, which would answer
-   * the built-in default whatever the operator configured.
-   */
-  private String configuredReadConsistency() {
-    return httpServer.getServer().getConfiguration().getValueAsString(GlobalConfiguration.HA_READ_CONSISTENCY);
-  }
-
-  /**
    * The read-consistency bookmark header of a request: X-ArcadeDB-Read-After, the canonical request-side header (since v26.4.1), else
    * X-ArcadeDB-Commit-Index, accepted only as a legacy fallback because it is the response echo header. Null or empty when the request
    * carries none. Package-private for direct unit testing.
@@ -580,14 +569,21 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
   }
 
   /**
-   * The read consistency a request asks for: its X-ArcadeDB-Read-Consistency header, else {@code configuredDefault} (the value of
-   * {@code arcadedb.ha.readConsistency}). Null when the value names no level: no read-consistency context is set for it, so it is
+   * The read consistency a request asks for: its X-ArcadeDB-Read-Consistency header, else the default of the server
+   * ({@code arcadedb.ha.readConsistency}). Null when the value names no level: no read-consistency context is set for it, so it is
    * served as EVENTUAL. The one definition of the level, shared by the HA branch of {@link #execute} and by the gate that refuses a
    * read while the databases are not wrapped yet, so the two cannot disagree. Package-private for direct unit testing.
+   * <p>
+   * The default is a SCOPE.SERVER setting: {@code ALTER DATABASE} refuses it, and the configuration file and
+   * {@code SET SERVER SETTING} write the configuration of the server, which the configuration of a database never inherits. So it is
+   * read from {@code serverConfiguration}, which falls back to the process-wide value a system property or an environment variable
+   * sets, and not from {@code database.getConfiguration()}, which holds nothing an operator can put there. It is read only when the
+   * request carries no header, so a request that names its level pays no lookup.
    */
-  static Database.READ_CONSISTENCY requestedReadConsistency(final HeaderMap headers, final String configuredDefault) {
+  static Database.READ_CONSISTENCY requestedReadConsistency(final HeaderMap headers, final ContextConfiguration serverConfiguration) {
     final HeaderValues header = headers.get("X-ArcadeDB-Read-Consistency");
-    final String level = header != null && !header.isEmpty() ? header.getFirst() : configuredDefault;
+    final String level = header != null && !header.isEmpty() ? header.getFirst()
+        : serverConfiguration.getValueAsString(GlobalConfiguration.HA_READ_CONSISTENCY);
     if (level == null)
       return null;
     try {
@@ -603,8 +599,8 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
    * for. READ_YOUR_WRITES without a bookmark names no write to read, and EVENTUAL promises nothing about recency, even with a
    * bookmark: the wrapped database waits for neither, so they are served. Package-private for direct unit testing.
    */
-  static boolean asksForAConsistentRead(final HeaderMap headers, final String configuredDefault) {
-    final Database.READ_CONSISTENCY consistency = requestedReadConsistency(headers, configuredDefault);
+  static boolean asksForAConsistentRead(final HeaderMap headers, final ContextConfiguration serverConfiguration) {
+    final Database.READ_CONSISTENCY consistency = requestedReadConsistency(headers, serverConfiguration);
     if (consistency == Database.READ_CONSISTENCY.LINEARIZABLE)
       return true;
     if (consistency != Database.READ_CONSISTENCY.READ_YOUR_WRITES)
