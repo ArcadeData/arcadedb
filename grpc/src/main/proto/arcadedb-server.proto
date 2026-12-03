@@ -564,7 +564,7 @@ message ExecuteCommandResponse {
   bool  success = 1;
   string message = 2;
 
-  int64 affected_records = 3; // server-computed (elements + numeric scalars)
+  int64 affected_records = 3; // server-computed: one per row, or N for the single {count: N} row of an UPDATE or DELETE
   int64 execution_time_ms = 4;
 
   repeated GrpcRecord records = 5; // optional row payload if return_rows=true

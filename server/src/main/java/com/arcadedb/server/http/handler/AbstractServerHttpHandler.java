@@ -164,6 +164,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
   private static final String AUTHORIZATION_BASIC  = "Basic";
   private static final String AUTHORIZATION_BEARER = "Bearer";
+  // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
+  private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
   // Cached once: tryFromString scans/validates the header name, wasteful to repeat on every request.
   private static final HttpString REQUEST_ID_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REQUEST_ID);
   private static final HttpString REPLAY_PROTECTION_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REPLAY_PROTECTION);
@@ -1179,7 +1181,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     // rethrows a RuntimeException unchanged rather than re-wrapping it (#6201), so a failure arrives here either
     // as itself or under a single planner/commit wrapper. That is a coupling, not a coincidence - a change that
     // reintroduces double-wrapping has to deepen the walk here too, or the mapping it buries silently degrades to
-    // the generic 500 this method exists to stop producing.
+    // the generic 500 this method exists to stop producing. The control plane's import is such a route (issue #13942):
+    // classifyBuriedFailure answers what sits deeper, before the generic arms.
     final Throwable cause = e.getCause() != null && isGenericWrapper(e) ? e.getCause() : e;
 
     final Throwable security = isSecurityFailure(e) ? e : isSecurityFailure(cause) ? cause : null;
@@ -1668,6 +1671,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         && CauseChain.find(timeout.getCause(), TransactionException.class) == null)
       return new ErrorClassification(400, "Timeout", timeout, null, ErrorLogKind.USER);
 
+    // A refusal the arms above did not find because it sits more than one level under the generic wrapper (issue #13942)
+    final ErrorClassification buried = classifyBuriedFailure(e, cause);
+    if (buried != null)
+      return buried;
+
     // From here on nothing identified the failure as a client error, so the two generic wrappers answer for
     // whatever they carry. UNEXPECTED INTERNAL ERROR: log the FULL stack trace - passing the throwable is what
     // makes the logger emit one, and without it a BufferUnderflowException from a truncated record read was not
@@ -1853,6 +1861,55 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
         .log(this, getInternalErrorLogLevel(), "Error on transaction execution (%s)", reported,
             getClass().getSimpleName());
     }
+  }
+
+  /**
+   * The answer for a failure that sits more than one level under a generic wrapper, or {@code null} when there is none to give
+   * (issue #13942). {@link #classifyError} unwraps one level, which is enough while at most one wrapper is produced, and a control
+   * plane operation produces two: {@code import database} fails with a {@link CommandExecutionException} around the importer's own
+   * wrapper around the engine's refusal (the importer wraps once more for the record it could not load), so a schema, validation,
+   * parsing, not-found, already-exists or retryable refusal raised by the importer answered the generic 500, a server fault in a
+   * client's retry policy and in the log.
+   * <p>
+   * Taken only when {@link ErrorCategory} says the chain is not a server fault, so what the engine classifies stays the engine's
+   * verdict, and answered by {@link #classifyError} itself on each layer below the wrapper, so the status, the label and the log
+   * treatment are those of the arm the refusal would have met bare. The first layer that answers anything but the generic 500
+   * decides, which is how a refusal that carries a server fault under it (a {@link SchemaException} with a cause) keeps the 500.
+   * <p>
+   * Looks only through the layers that carry no classification of their own: the generic wrappers and the importer's. Any other
+   * layer is a failure the engine raised to say what failed, and it keeps the 500 it always had, whatever refusal sits under it:
+   * the {@code BACKUP} statement raises a {@link CommandExecutionException} around the reflective call into the integration
+   * module, around a {@code BackupException}, around the {@link IllegalArgumentException} of a path it refuses, and a failed backup
+   * is an execution error, not a 400 (issue #2244).
+   *
+   * @param e     the failure that reached the request boundary
+   * @param cause {@code e} unwrapped by one level when it is a generic wrapper, {@code e} itself otherwise
+   */
+  private ErrorClassification classifyBuriedFailure(final Throwable e, final Throwable cause) {
+    // Any other type is answered as itself, cause or no cause (see classifyError)
+    if (cause == e || ErrorCategory.of(e) == ErrorCategory.SERVER)
+      return null;
+
+    int depth = 0;
+    Throwable wrapper = cause;
+    for (Throwable layer = cause.getCause(); layer != null && depth++ < 16; wrapper = layer, layer = layer.getCause()) {
+      // The layer is only looked at through a wrapper: below anything else the failure is that layer's to describe
+      if (!isGenericWrapper(wrapper) && !isImporterWrapper(wrapper))
+        return null;
+
+      final ErrorClassification classification = classifyError(layer);
+      if (classification.status() != 500)
+        return classification;
+    }
+    return null;
+  }
+
+  /**
+   * Whether {@code e} is the exception the importer wraps every failure in. Named, not referenced: the server does not depend on
+   * the integration module, which it reaches by reflection (see {@code ServerControlPlane#runImport}).
+   */
+  private static boolean isImporterWrapper(final Throwable e) {
+    return IMPORTER_WRAPPER_CLASS.equals(e.getClass().getName());
   }
 
   /**
