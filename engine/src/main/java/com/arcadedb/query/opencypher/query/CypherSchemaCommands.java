@@ -98,7 +98,8 @@ public final class CypherSchemaCommands {
   static ResultSet execute(final DatabaseInternal database, final CypherShowSchemaStatement statement, final String query,
       final Map<String, Object> parameters) {
     final ShowCommandTail.Table untailed = table(database, statement, ShowCommandTail.hasTail(query));
-    final ShowCommandTail.Table table = ShowCommandTail.apply(database, query, untailed.fields(), untailed.rows(), parameters);
+    final ShowCommandTail.Table table = ShowCommandTail.apply(database, query, untailed.fields(), untailed.rows(), parameters,
+        untailed.defaultFields());
     final InternalResultSet resultSet = new InternalResultSet();
     for (final List<Object> row : table.rows()) {
       final ResultInternal result = new ResultInternal();
@@ -144,8 +145,9 @@ public final class CypherSchemaCommands {
       final boolean allColumns) {
     if (statement.getKind() == CypherShowSchemaStatement.Kind.CONSTRAINTS)
       return new ShowCommandTail.Table(allColumns ? CONSTRAINT_ALL_COLUMNS : CONSTRAINT_DEFAULT_COLUMNS,
-          constraintRows(database, statement, allColumns));
-    return new ShowCommandTail.Table(allColumns ? INDEX_ALL_COLUMNS : INDEX_DEFAULT_COLUMNS, indexRows(database, statement, allColumns));
+          constraintRows(database, statement, allColumns), CONSTRAINT_DEFAULT_COLUMNS);
+    return new ShowCommandTail.Table(allColumns ? INDEX_ALL_COLUMNS : INDEX_DEFAULT_COLUMNS, indexRows(database, statement, allColumns),
+        INDEX_DEFAULT_COLUMNS);
   }
 
   // ---------------------------------------------------------------------------------------------------------------- CONSTRAINTS
