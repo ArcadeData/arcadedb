@@ -352,12 +352,12 @@ final class CypherStepBuilder {
         case DELETE: {
           final DeleteClause deleteClause = entry.getTypedClause();
           if (!deleteClause.isEmpty()) {
-            // A MATCH here is never preceded by a WITH, an UNWIND, a LOAD CSV or a CALL (see
-            // CypherExecutionPlanner.shouldUseOptimizer()), so neither the walk of an earlier segment (issue #12254) nor a row
-            // source reaches this DELETE (issue #12521): what is left of the second is more than one relationship in the MATCH
             // A MERGE before it runs for every row before the DELETE removes what it looks up for the next one (issue #14502)
             if (currentStep != null && eagerness.needsBarrierAfterMerge(deleteClause))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
+            // A MATCH here is never preceded by a WITH, an UNWIND, a LOAD CSV or a CALL (see
+            // CypherExecutionPlanner.shouldUseOptimizer()), so neither the walk of an earlier segment (issue #12254) nor a row
+            // source reaches this DELETE (issue #12521): what is left of the second is more than one relationship in the MATCH
             final DeleteStep deleteStep = new DeleteStep(deleteClause, context,
                 EagerBarriers.matchClausesNeedEagerDelete(currentSegmentMatchClauses)
                     || EagerBarriers.detachDeleteNeedsEagerRead(deleteClause, currentSegmentMatchClauses, false)

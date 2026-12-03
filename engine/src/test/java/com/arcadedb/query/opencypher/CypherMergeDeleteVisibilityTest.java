@@ -38,6 +38,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author lvca (l.garulli@arcadedata.com)
  */
 class CypherMergeDeleteVisibilityTest {
+  private static final String EAGER = "+ EAGER (read/write barrier)";
+
   /** The database of a test, and the statements the nested classes run on it: each in a transaction of its own, and the plan it gets. */
   private abstract static class StatementRunner extends TestHelper {
     /** Runs a statement and answers the last {@code c} column it returned. */
@@ -111,6 +113,21 @@ class CypherMergeDeleteVisibilityTest {
           + "RETURN count(*) AS c")).isEqualTo(2L);
       assertThat(single("MATCH (n) RETURN count(n) AS c")).as("A {id: 1}, the two C of the subquery and the one the MERGE created")
           .isEqualTo(4L);
+    }
+
+    @Test
+    void twoRowsBindingTheSameNodeAfterASubqueryMergeBeforeTheNodeIsDeletedOnALargerGraph() {
+      // the graph and the statement of the second report on #14502: the raw RecordNotFoundException of the MERGE of the second row
+      drain("CREATE (n1:A {id: 1, v: 2}), (n2:A {id: 2, v: 3, w: 1}), (n3:A:B {id: 3, v: 3, w: 3}), (n4:B {id: 4, v: 3}), "
+          + "(n2)-[:R {w: 1}]->(n2), (n4)-[:S {w: 2}]->(n3), (n3)-[:S {w: 1}]->(n2), (n2)-[:S {w: 1}]->(n3), (n2)-[:R {w: 2}]->(n4), "
+          + "(n1)-[:R {w: 3}]->(n3)");
+
+      assertThat(single("UNWIND [4, 2, 2] AS i MATCH (x {id: i}) CALL (x) { CREATE (c:C {v: x.v}) RETURN c } "
+          + "MERGE (x)-[:S]->(:C {v: x.v}) DETACH DELETE x RETURN count(*) AS c")).isEqualTo(3L);
+      // A {id: 1} and A:B {id: 3} stay; the three C of the subquery and the two C the MERGE created (the third row matched the
+      // one the second row created) are left; x is deleted once for the two rows that bind it
+      assertThat(single("MATCH (n) RETURN count(n) AS c")).isEqualTo(7L);
+      assertThat(single("MATCH (n:A) WHERE n.id = 2 RETURN count(n) AS c")).isZero();
     }
 
     @Test
@@ -271,6 +288,4 @@ class CypherMergeDeleteVisibilityTest {
       return expected;
     }
   }
-
-  private static final String EAGER = "+ EAGER (read/write barrier)";
 }

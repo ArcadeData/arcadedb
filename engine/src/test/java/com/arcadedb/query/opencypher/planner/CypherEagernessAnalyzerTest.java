@@ -355,6 +355,40 @@ class CypherEagernessAnalyzerTest {
   }
 
   @Test
+  void aMergeThatCreatesNodesOfComputedLabelsIsFoundByAnyLabelledLookup() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    final NodePattern computedLabel = new NodePattern("n", List.of(), List.of(new LiteralExpression("L", "'L'")), Map.<String, Object>of(), null);
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(computedLabel)), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("C", "c", "g"))), NOTHING_BOUND))
+        .as("the label is known only when the row is evaluated, so any label may be the one created")
+        .isTrue();
+  }
+
+  @Test
+  void aMergeThatCreatesRelationshipsOfAnyTypeConflictsWithEveryRelationshipLookup() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    analyzer.observeMergeCreation(mergeOf(path(node(null, "a"), relationship(null, null), node(null, "b"))), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(path(node(null, "a"), relationship("S", null), node(null, "c"))),
+        Set.of("a"))).isTrue();
+  }
+
+  @Test
+  void aParameterMapNamesKeysThePlannerCannotKnowSoItIsNeverAnUpsert() {
+    final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
+    final NodePattern byParameter = new NodePattern("a", List.of("P"), null, "row");
+    analyzer.observeMergeCreation(mergeOf(new PathPattern(byParameter)), NOTHING_BOUND);
+
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(new NodePattern("b", List.of("P"), null, "row"))), NOTHING_BOUND))
+        .as("the keys of the two maps are not known to be the same")
+        .isTrue();
+    assertThat(analyzer.needsBarrierForCreatedReads(mergeOf(new PathPattern(node("P", "b", "id"))), NOTHING_BOUND))
+        .as("a map the lookup names against one the creator took from a parameter")
+        .isTrue();
+  }
+
+  @Test
   void aBarrierOrAnAggregationSpendsWhatAnEarlierMergeCreated() {
     final CypherEagernessAnalyzer analyzer = new CypherEagernessAnalyzer();
     analyzer.observeMergeCreation(mergeOf(new PathPattern(node("C", null, "id", "g"))), NOTHING_BOUND);
