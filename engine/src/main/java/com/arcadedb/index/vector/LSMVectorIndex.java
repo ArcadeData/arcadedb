@@ -8745,12 +8745,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * EUCLIDEAN scores as the reciprocal squared distance {@code 1 / d^2} (issue #14155), so the distance is the
    * reciprocal of the score: identical vectors score {@code +Infinity} and come back at distance {@code 0}, and a
    * score of {@code 0} - a squared distance that overflowed the float - reads back as {@code Float.MAX_VALUE}, as a
-   * non-positive score did before.
+   * non-positive score did before. A subnormal score (a squared distance within rounding of {@code Float.MAX_VALUE})
+   * whose reciprocal overflows reads back as {@code Float.MAX_VALUE} too, never as {@code +Infinity}.
    */
   static float scoreToDistance(final VectorSimilarityFunction similarityFunction, final float score) {
     return switch (similarityFunction) {
       case COSINE -> 2.0f * (1.0f - score);
-      case EUCLIDEAN -> score > 0.0f ? 1.0f / score : Float.MAX_VALUE;
+      case EUCLIDEAN -> score > 0.0f ? Math.min(1.0f / score, Float.MAX_VALUE) : Float.MAX_VALUE;
       case DOT_PRODUCT -> -score;
     };
   }

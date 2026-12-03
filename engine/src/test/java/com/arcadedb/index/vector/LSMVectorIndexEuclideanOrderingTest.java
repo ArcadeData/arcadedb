@@ -165,6 +165,17 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
     // Defensive branch: zero similarity (a squared distance that overflowed the float) must produce a max-distance sentinel
     assertThat(LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN, 0.0f))
         .isEqualTo(Float.MAX_VALUE);
+
+    // A subnormal score, whose reciprocal overflows the float, reads back as the same sentinel and never as +Infinity
+    assertThat(LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN, Float.MIN_VALUE))
+        .isEqualTo(Float.MAX_VALUE);
+
+    // The score of the largest squared distance a float holds reads back as a finite distance
+    final float largest = 1.0f / Float.MAX_VALUE;
+    assertThat(LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN, largest)).isFinite().isPositive();
+
+    // A score above 1 (squared distance below 1) is no special case: 1 / 1e6 back
+    assertThat(LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN, 1e6f)).isCloseTo(1e-6f, within(1e-12f));
   }
 
   /**
@@ -392,11 +403,15 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
         final LSMVectorIndex index = (LSMVectorIndex) bucketIndex;
         // Exact walk and the PQ walk reranked on the stored vectors: the distance is the squared distance itself
         for (final List<Pair<RID, Float>> answer : List.of(index.findNeighborsFromVector(query, 10),
-            index.findNeighborsFromVectorApproximate(query, 10, 100, 4)))
+            index.findNeighborsFromVectorApproximate(query, 10, 100, 4))) {
+          // Ordered nearest first on the exact squared distance, the reranked PQ answer included
+          for (int i = 1; i < answer.size(); i++)
+            assertThat(answer.get(i).getSecond()).as("ascending distances").isGreaterThanOrEqualTo(answer.get(i - 1).getSecond());
           for (final Pair<RID, Float> row : answer) {
             final double expected = sq(query, base[database.lookupByRID(row.getFirst(), true).asDocument().getInteger("n")]);
             assertThat((double) row.getSecond()).as("exact distance").isCloseTo(expected, within(1e-5 + expected * 1e-4));
           }
+        }
         // The PQ scores as they are: approximate, but on the squared-distance scale
         for (final Pair<RID, Float> row : index.findNeighborsFromVectorApproximate(query, 10, 100, 0)) {
           final double expected = sq(query, base[database.lookupByRID(row.getFirst(), true).asDocument().getInteger("n")]);
