@@ -23,6 +23,9 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.engine.timeseries.AggregationMetrics;
 import com.arcadedb.engine.timeseries.TimeSeriesNaN;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.OperationHeapLimit;
 import com.arcadedb.utility.TimeBoundRegex;
 import com.arcadedb.engine.timeseries.ColumnDefinition;
 import com.arcadedb.engine.timeseries.TagFilter;
@@ -76,7 +79,13 @@ public class PromQLEvaluator {
 
   private static final long DEFAULT_LOOKBACK_MS  = 5 * 60_000; // 5 minutes
   private static final int  MAX_RECURSION_DEPTH  = 64;
-  private static final long MAX_RANGE_STEPS      = 1_000_000;
+  // The intervals a range query may span, as Prometheus' own limit of 11,000 points per series: 11,000 intervals are 11,001 points
+  private static final long MAX_RANGE_STEPS      = 11_000;
+  // What a point of a matrix or of a range selector's window holds: its double[2] and its slot in the list
+  private static final long POINT_BYTES          = 40;
+  // What a series holds beside its labels: its key (the labels as text), its entry in the map that holds it, and the sample or the list
+  // that stands for it
+  private static final int  SERIES_BYTES         = 192;
 
   private final DatabaseInternal        database;
   private final long                    lookbackMs;
@@ -84,7 +93,7 @@ public class PromQLEvaluator {
   // PromQLEvaluator is created per top-level query (see SQLFunctionPromQL), never reused across executions the
   // way RegexExpression's AST nodes are cached by CypherStatementCache, so caching this as an instance field is
   // safe here (no stale-deadline-across-executions risk). Without it, evaluateRange()'s per-step loop - up to
-  // MAX_RANGE_STEPS = 1,000,000 steps - would let each step's evaluateVectorSelector()/evaluateMatrixSelector()
+  // MAX_RANGE_STEPS = 11,000 steps - would let each step's evaluateVectorSelector()/evaluateMatrixSelector()
   // compute its own fresh regexDeadline, reopening the N-times-timeout bypass one level up from the per-row
   // sharing those methods already do within a single step's scan.
   private Long                          regexDeadline;
@@ -155,14 +164,107 @@ public class PromQLEvaluator {
   }
 
   /**
+   * Makes the evaluation charge what it holds in memory to the query of {@code context}, which is what {@code promql()} of SQL passes:
+   * the heap budget the running queries share is then one budget for the SQL query and for the evaluation inside it. Without one, the
+   * evaluation is a query of its own, as the PromQL HTTP endpoints run it. Set it before evaluating.
+   */
+  public void setCommandContext(final CommandContext context) {
+    this.heapContext = context;
+  }
+
+  // What one evaluation holds in memory, counted against arcadedb.queryMaxHeapElementsAllowedPerOp and charged to the heap budget the
+  // running queries share (arcadedb.queryMaxHeapRAM), in two parts: the matrix a range query builds, which stays until the evaluation
+  // ends, and what the scans of one step hold (the series of a selector, the samples of a range selector's window), which is given back
+  // when the step ends. The two are held to the cap together, as they are held in memory together. A series and a point each count as one
+  // element.
+  private CommandContext     heapContext;
+  private OperationHeapLimit matrixHeap;
+  private OperationHeapLimit stepHeap;
+  private long               matrixElements;
+  private long               stepElements;
+
+  private OperationHeapLimit newHeapLimit() {
+    if (heapContext == null) {
+      final BasicCommandContext context = new BasicCommandContext();
+      context.setDatabase(database);
+      heapContext = context;
+    }
+    return OperationHeapLimit.of(heapContext, "PromQL evaluation");
+  }
+
+  private OperationHeapLimit matrixHeap() {
+    if (matrixHeap == null)
+      matrixHeap = newHeapLimit();
+    return matrixHeap;
+  }
+
+  private OperationHeapLimit stepHeap() {
+    if (stepHeap == null)
+      stepHeap = newHeapLimit();
+    return stepHeap;
+  }
+
+  // Each of the four is refused past the cap, or when the heap budget has no room for what the element takes, before the element is built
+
+  /** One more series of the matrix. */
+  private void holdSeriesInMatrix(final Map<String, String> labels) {
+    matrixHeap().add(++matrixElements + stepElements, labels, SERIES_BYTES);
+  }
+
+  /** One more point of the matrix. */
+  private void holdPointInMatrix() {
+    final OperationHeapLimit heap = matrixHeap();
+    heap.check(++matrixElements + stepElements);
+    heap.charge(POINT_BYTES);
+  }
+
+  /** One more series a scan of the current step answers. */
+  private void holdSeriesInStep(final Map<String, String> labels) {
+    stepHeap().add(++stepElements + matrixElements, labels, SERIES_BYTES);
+  }
+
+  /** One more sample of the window a scan of the current step reads. */
+  private void holdPointInStep() {
+    final OperationHeapLimit heap = stepHeap();
+    heap.check(++stepElements + matrixElements);
+    heap.charge(POINT_BYTES);
+  }
+
+  /** The step is over: what its scans read is no longer held. */
+  private void releaseStep() {
+    stepElements = 0L;
+    if (stepHeap != null)
+      stepHeap.release();
+  }
+
+  /** The evaluation is over: nothing it holds is charged any more, and the next one reads the settings again. */
+  private void releaseHeld() {
+    releaseStep();
+    stepHeap = null;
+    matrixElements = 0L;
+    if (matrixHeap != null) {
+      matrixHeap.release();
+      matrixHeap = null;
+    }
+  }
+
+  /**
    * Evaluate an instant query at a single timestamp.
    */
   public PromQLResult evaluateInstant(final PromQLExpr expr, final long evalTimeMs) {
-    return evaluate(expr, evalTimeMs, evalTimeMs, evalTimeMs, 0, 0);
+    try {
+      return evaluate(expr, evalTimeMs, evalTimeMs, evalTimeMs, 0, 0);
+    } finally {
+      releaseHeld();
+    }
   }
 
   /**
    * Evaluate a range query, returning a matrix result with values at each step.
+   * <p>
+   * A range of more than {@link #MAX_RANGE_STEPS} intervals is an {@link IllegalArgumentException}, and an evaluation that would hold
+   * more than {@code arcadedb.queryMaxHeapElementsAllowedPerOp} elements, or more than the heap budget has room for, fails with a
+   * {@code HeapLimitExceededException} or a {@code QueryHeapBudgetExceededException} before it holds them.
    */
   public PromQLResult evaluateRange(final PromQLExpr expr, final long startMs, final long endMs, final long stepMs) {
     if (endMs < startMs)
@@ -183,9 +285,9 @@ public class PromQLEvaluator {
     }
 
     // Tested BEFORE the +1, which would itself overflow to Long.MIN_VALUE for spanMs=Long.MAX_VALUE and
-    // stepMs=1 and turn the rejection into a silently empty result. Same threshold as `span/step + 1 > MAX`.
+    // stepMs=1 and turn the rejection into a silently empty result. A span of MAX_RANGE_STEPS intervals is allowed.
     final long stepsAfterFirst = spanMs / stepMs;
-    if (stepsAfterFirst >= MAX_RANGE_STEPS)
+    if (stepsAfterFirst > MAX_RANGE_STEPS)
       throw new IllegalArgumentException(
           "Range query would produce more than the maximum of " + MAX_RANGE_STEPS + " steps (" + stepsAfterFirst
               + " intervals of " + stepMs + "ms). Increase stepMs or reduce the time range");
@@ -198,6 +300,19 @@ public class PromQLEvaluator {
     if (expr instanceof StringLiteral)
       throw new IllegalArgumentException(invalidRangeQueryType("string"));
 
+    try {
+      return evaluateSteps(expr, startMs, endMs, stepMs, maxSteps);
+    } finally {
+      releaseHeld();
+    }
+  }
+
+  /**
+   * Evaluates {@code expr} at each of the {@code maxSteps} steps of a range and collects the answers into a matrix. Every point and
+   * series of the matrix is counted as it is added, so a range that would hold more than the cap fails before the memory is taken.
+   */
+  private MatrixResult evaluateSteps(final PromQLExpr expr, final long startMs, final long endMs, final long stepMs,
+      final long maxSteps) {
     // For range queries, evaluate at each step point and collect into MatrixResult
     final Map<String, List<double[]>> seriesMap = new LinkedHashMap<>();
     final Map<String, Map<String, String>> labelsMap = new LinkedHashMap<>();
@@ -219,23 +334,35 @@ public class PromQLEvaluator {
           // instead of a regular grid. Since issue #11990 the selector already stamps its elements with the
           // evaluation time, so this is the same value; lookback is decided by the scan window and staleness
           // by the sample value, neither by this timestamp.
-          seriesMap.computeIfAbsent(key, k -> new ArrayList<>()).add(new double[] { t, sample.value() });
-          labelsMap.putIfAbsent(key, sample.labels());
+          addPoint(seriesMap, labelsMap, key, sample.labels(), t, sample.value());
         }
-      } else if (result instanceof ScalarResult sr) {
-        final String key = "{}";
-        seriesMap.computeIfAbsent(key, k -> new ArrayList<>()).add(new double[] { t, sr.value() });
-        labelsMap.putIfAbsent(key, Map.of());
-      } else
+      } else if (result instanceof ScalarResult sr)
+        addPoint(seriesMap, labelsMap, "{}", Map.of(), t, sr.value());
+      else
         // a range vector (`m[5m]`) used to fall through both branches and answer an empty matrix (issue #9922). The type
         // of an expression does not depend on the step, so this fires on the first one, before any series is collected
         throw new IllegalArgumentException(invalidRangeQueryType(valueTypeName(expr, result)));
+      releaseStep();
     }
 
-    final List<MatrixSeries> series = new ArrayList<>();
+    final List<MatrixSeries> series = new ArrayList<>(seriesMap.size());
     for (final Map.Entry<String, List<double[]>> entry : seriesMap.entrySet())
       series.add(new MatrixSeries(labelsMap.get(entry.getKey()), entry.getValue()));
     return new MatrixResult(series);
+  }
+
+  /** Adds the point of one step to the series {@code key} of the matrix, which a series new to it is held for, and the point. */
+  private void addPoint(final Map<String, List<double[]>> seriesMap, final Map<String, Map<String, String>> labelsMap, final String key,
+      final Map<String, String> labels, final long timestampMs, final double value) {
+    List<double[]> points = seriesMap.get(key);
+    if (points == null) {
+      holdSeriesInMatrix(labels);
+      points = new ArrayList<>();
+      seriesMap.put(key, points);
+      labelsMap.put(key, labels);
+    }
+    holdPointInMatrix();
+    points.add(new double[] { timestampMs, value });
   }
 
   private PromQLResult evaluate(final PromQLExpr expr, final long evalTimeMs, final long queryStartMs, final long queryEndMs,
@@ -314,8 +441,12 @@ public class PromQLEvaluator {
         // the last row seen for a key was also the newest. "Latest" is decided on timestamp instead of on
         // scan order: keep whichever of the existing and the new sample is newer rather than always
         // overwriting.
+        final int seriesBefore = latestByLabels.size();
         latestByLabels.merge(key, new VectorSample(labels, value, ts),
             (existing, candidate) -> candidate.timestampMs() >= existing.timestampMs() ? candidate : existing);
+        // the selector answers one sample per series, so it is the series it holds that count, not the samples it visits
+        if (latestByLabels.size() != seriesBefore)
+          holdSeriesInStep(labels);
         return true;
       });
     } catch (final IOException e) {
@@ -391,8 +522,16 @@ public class PromQLEvaluator {
           return true;
         final Map<String, String> labels = extractLabels(row, columns, vs.metricName());
         final String key = labelKey(labels);
-        seriesByLabels.computeIfAbsent(key, k -> new ArrayList<>()).add(new double[] { (long) row[0], value });
-        labelsMap.putIfAbsent(key, labels);
+        // held, and refused past the cap, before the sample is: the window of a range selector is every sample of every series in it
+        List<double[]> points = seriesByLabels.get(key);
+        if (points == null) {
+          holdSeriesInStep(labels);
+          points = new ArrayList<>();
+          seriesByLabels.put(key, points);
+          labelsMap.put(key, labels);
+        }
+        holdPointInStep();
+        points.add(new double[] { (long) row[0], value });
         return true;
       });
     } catch (final IOException e) {
