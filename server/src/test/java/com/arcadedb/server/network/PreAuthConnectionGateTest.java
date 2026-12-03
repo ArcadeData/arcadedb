@@ -18,11 +18,16 @@
  */
 package com.arcadedb.server.network;
 
+import com.arcadedb.ContextConfiguration;
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.index.columnar.LogCapture;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import org.junit.jupiter.api.Test;
 
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
@@ -32,6 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Unit tests for the pre-authentication connection cap of issue #6412.
@@ -75,6 +81,49 @@ class PreAuthConnectionGateTest {
     final PreAuthConnectionGate.Ticket ticket = gate.accept();
     ticket.release();
     ticket.release();
+
+    assertThat(gate.accept()).isNotNull();
+    assertThat(gate.accept()).as("the cap is still 1, not 2").isNull();
+  }
+
+  @Test
+  void anAbandonedConnectionGivesItsPermitBackAndClosesItsSocket() throws Exception {
+    final PreAuthConnectionGate gate = new PreAuthConnectionGate("TEST", 1);
+
+    try (final Socket socket = new Socket()) {
+      final PreAuthConnectionGate.Ticket ticket = gate.accept(socket);
+      assertThat(ticket).isNotNull();
+      assertThat(gate.accept()).isNull();
+
+      ticket.abandon();
+
+      assertThat(socket.isClosed()).as("the socket handed to the ticket is closed").isTrue();
+      assertThat(ticket.isReleased()).isTrue();
+      assertThat(gate.getPending()).isZero();
+      assertThat(gate.accept()).as("the permit is back").isNotNull();
+    }
+  }
+
+  @Test
+  void aTlsSocketIsNotTakenByTheGate() throws Exception {
+    // the gate takes the plain socket a TLS layer is added on, never the TLS socket itself
+    final PreAuthConnectionGate gate = new PreAuthConnectionGate("TEST", 1, 500);
+
+    try (final SSLSocket socket = (SSLSocket) SSLContext.getDefault().getSocketFactory().createSocket()) {
+      assertThatThrownBy(() -> gate.accept(socket)).isInstanceOf(IllegalArgumentException.class);
+
+      assertThat(gate.getPending()).as("no permit is held for a socket the gate refused").isZero();
+      assertThat(socket.isClosed()).as("the caller owns the socket it was refused").isFalse();
+    }
+  }
+
+  @Test
+  void abandoningAfterTheReleaseAndATicketWithoutASocketAreHarmless() {
+    final PreAuthConnectionGate gate = new PreAuthConnectionGate("TEST", 1);
+
+    final PreAuthConnectionGate.Ticket ticket = gate.accept();
+    ticket.release();
+    ticket.abandon();
 
     assertThat(gate.accept()).isNotNull();
     assertThat(gate.accept()).as("the cap is still 1, not 2").isNull();
@@ -196,6 +245,26 @@ class PreAuthConnectionGateTest {
     }
   }
 
+  @Test
+  void theTextsOfAProtocolErrorAreRecordedOnOneLine() {
+    final PreAuthConnectionGate gate = new PreAuthConnectionGate("TEST", 0);
+    final Object source = new Object();
+    final List<String> records = new ArrayList<>();
+    try (final LogCapture capture = new LogCapture()) {
+      gate.accept().logProtocolError(source, "junk '%s' at %d", "first\r\nsecond", 7);
+
+      final PreAuthConnectionGate.Ticket authenticated = gate.accept();
+      authenticated.release();
+      authenticated.logProtocolError(source, "junk '%s' at %d", "third\nfourth", 8);
+
+      records.addAll(capture.messages(Level.WARNING, "junk"));
+    }
+
+    assertThat(records).hasSize(2);
+    assertThat(records.get(0)).startsWith("junk 'first  second' at 7 (connection not authenticated");
+    assertThat(records.get(1)).isEqualTo("junk 'third fourth' at 8");
+  }
+
   private static Logger countingLogger(final Object source, final AtomicInteger records) {
     final Logger delegate = new DefaultLogger();
     return new Logger() {
@@ -226,5 +295,40 @@ class PreAuthConnectionGateTest {
         delegate.flush();
       }
     };
+  }
+
+  // ------------------------------------------------------------------------------------------------------------
+  // Regression: #7233
+  // Issue #7233: {@code arcadedb.network.maxPreAuthConnections} is SCOPE.SERVER, so a value written into the server's
+  // {@link ContextConfiguration} - by the server configuration file, {@code SET SERVER SETTING} or the MCP tool - has
+  // to reach the gate. It used to be read off the {@link GlobalConfiguration} enum, which only a system property or
+  // an environment variable ever writes, so every listener ran on the compiled-in default instead.
+  //
+  // @author Luca Garulli (l.garulli@arcadedata.com)
+  // ------------------------------------------------------------------------------------------------------------
+
+  // Regression: #7233 the cap was read off the GlobalConfiguration enum only
+  @Test
+  void theCapComesFromTheServerConfiguration() {
+    final ContextConfiguration configuration = new ContextConfiguration();
+    configuration.setValue(GlobalConfiguration.NETWORK_MAX_PREAUTH_CONNECTIONS, 7);
+
+    assertThat(new PreAuthConnectionGate("TEST", configuration).getMaxConnections()).isEqualTo(7);
+  }
+
+  // Regression: #7233 the cap was read off the GlobalConfiguration enum only
+  @Test
+  void aServerConfigurationFileValueReachesTheCapToo() {
+    final ContextConfiguration configuration = new ContextConfiguration();
+    configuration.fromJSON("{\"configuration\":{\"network.maxPreAuthConnections\":11}}");
+
+    assertThat(new PreAuthConnectionGate("TEST", configuration).getMaxConnections()).isEqualTo(11);
+  }
+
+  // Regression: #7233 the cap was read off the GlobalConfiguration enum only
+  @Test
+  void anEmptyConfigurationStillReadsTheDefault() {
+    assertThat(new PreAuthConnectionGate("TEST", new ContextConfiguration()).getMaxConnections()).isEqualTo(
+        GlobalConfiguration.NETWORK_MAX_PREAUTH_CONNECTIONS.getValueAsInteger());
   }
 }

@@ -28,6 +28,8 @@ import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser.DATABASE_ACCESS;
 
 import java.util.HashSet;
 import java.util.Iterator;
@@ -112,14 +114,22 @@ public class CheckDatabaseStatement extends SimpleExecStatement {
   public CheckDatabaseStatement() {
   }
 
+  /**
+   * A check that repairs nothing reports on the node that runs it (issues #12347, #12348): on a replica it used to be forwarded to
+   * the leader like any write, so a replica whose record counter or index had drifted was reported clean, the leader's files
+   * being the ones inspected. FIX and COMPRESS write, so they keep going to the leader, whose repairs replicate.
+   */
+  @Override
+  public boolean inspectsTheLocalNode() {
+    return !fix && !compress;
+  }
+
   @Override
   public ResultSet executeSimple(final CommandContext context) {
     final ResultInternal result = new ResultInternal(context.getDatabase());
     result.setProperty("operation", "check database");
 
-    if (context.getDatabase().isTransactionActive())
-      context.getDatabase().rollback();
-
+    // No rollback of the caller's transaction (issue #11781): DatabaseChecker.check() runs outside it when one is open
     if (!records.isEmpty() && (!types.isEmpty() || !buckets.isEmpty()))
       // Checked HERE, before the RIDs are resolved, even though DatabaseChecker.check() guards it too: resolving
       // first means a scope whose RIDs do not resolve reports "none of them resolves to a RID" for a statement
@@ -139,12 +149,12 @@ public class CheckDatabaseStatement extends SimpleExecStatement {
       // Same refusal, same reason: RECLAIM UNREFERENCED FILES removes files and must say so explicitly.
       throw new IllegalArgumentException(RECLAIM_UNREFERENCED_FILES_WITHOUT_FIX_ERROR);
 
+    checkRepairAllowed(context);
+
     final DatabaseChecker checker = createChecker(context);
     checker.setVerboseLevel(0);
-    checker.setBuckets(buckets.stream().map(x -> x.getValue()).collect(Collectors.toSet()));
-    checker.setTypes(types.stream().map(x -> x.getStringValue().startsWith("\"") || x.getStringValue().startsWith("'") ?
-        x.getStringValue().substring(1, x.getStringValue().length() - 1) :
-        x.getStringValue()).collect(Collectors.toSet()));
+    checker.setBuckets(resolveBuckets(context));
+    checker.setTypes(resolveTypes(context));
     // Nulls are passed THROUGH rather than filtered here: toRecordId answers null for a RID form that evaluates to
     // nothing, and setRecords owns both the filtering and the refusal of a scope that resolves to nothing - it is
     // the last place that can tell "named records, none usable" from "named no records" (#5680).
@@ -175,6 +185,65 @@ public class CheckDatabaseStatement extends SimpleExecStatement {
     final InternalResultSet rs = new InternalResultSet();
     rs.add(result);
     return rs;
+  }
+
+  /**
+   * A check that repairs is a maintenance write, gated by {@link DATABASE_ACCESS#UPDATE_SCHEMA} like {@code REBUILD INDEX} and
+   * {@code COMPACT INDEX} (issue #11797): FIX rebuilds indexes, relinks edge lists and deletes records, COMPRESS rewrites pages,
+   * and the checker works on the wrapped database through the buckets, so no per-type grant is ever asked on the way. Asked HERE,
+   * before the checker exists, because nothing below this point asks. A check that only reports stays a read. No-op with no bound
+   * user (embedded, HA replication apply).
+   */
+  private void checkRepairAllowed(final CommandContext context) {
+    if (!fix && !compress)
+      return;
+
+    try {
+      context.getDatabase().checkPermissionsOnDatabase(DATABASE_ACCESS.UPDATE_SCHEMA);
+    } catch (final SecurityException ignored) {
+      // NOT CHAINED: THE HTTP LAYER APPENDS THE CAUSE'S MESSAGE TO THE DETAIL IT SENDS
+      throw new SecurityException(
+          "User '" + context.getDatabase().getCurrentUserName() + "' is not allowed to run CHECK DATABASE " + (fix ? "FIX" : "COMPRESS")
+              + ": it repairs the database whatever the user's per-type grants, so it requires the '"
+              + DATABASE_ACCESS.UPDATE_SCHEMA.name + "' database permission. CHECK DATABASE without FIX and COMPRESS only reports");
+    }
+  }
+
+  /**
+   * The names of the types the check is limited to. A type that does not exist is refused ({@code SchemaException}, as
+   * {@code TRUNCATE TYPE} does): the checker matches by name, so a typo scoped the check to nothing and reported a clean
+   * database (issue #12845).
+   */
+  private Set<String> resolveTypes(final CommandContext context) {
+    final Schema schema = context.getDatabase().getSchema();
+    final Set<String> names = new HashSet<>();
+    for (final Identifier type : types) {
+      final String text = type.getStringValue();
+      final String name = text.startsWith("\"") || text.startsWith("'") ? text.substring(1, text.length() - 1) : text;
+      names.add(schema.getType(name).getName());
+    }
+    return names;
+  }
+
+  /**
+   * The names of the buckets the check is limited to, which is what the checker matches: the {@link PInteger} it used to be
+   * handed for a bucket id never equalled a name, so the bucket it named was skipped, and a name that is no bucket reported a clean
+   * database (issue #12845). An input parameter (which the grammar does not produce today) is resolved to its bound value, an id
+   * when it is a number, rather than looked up by the text of the parser node.
+   */
+  private Set<Object> resolveBuckets(final CommandContext context) {
+    final Schema schema = context.getDatabase().getSchema();
+    final Set<Object> names = new HashSet<>();
+    for (final BucketIdentifier bucket : buckets) {
+      final Object value = bucket.inputParam != null ? bucket.inputParam.getValue(context.getInputParameters()) : bucket.getValue();
+      if (value instanceof PInteger id)
+        names.add(schema.getBucketById(id.getValue().intValue()).getName());
+      else if (value instanceof Number id)
+        names.add(schema.getBucketById(id.intValue()).getName());
+      else
+        names.add(schema.getBucketByName(String.valueOf(value)).getName());
+    }
+    return names;
   }
 
   /** Package-private seam for tests: lets a test inject a checker whose {@code check()} fails mid-run. */

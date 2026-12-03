@@ -29,6 +29,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -72,11 +73,20 @@ public class FinalProjectionStep extends AbstractExecutionStep {
       private final List<Result> buffer = new ArrayList<>();
       private int bufferIndex = 0;
       private boolean finished = false;
+      // The failure of an input row met after others were projected into the buffer: raised once those are consumed (issue #13683)
+      private RuntimeException pendingFailure;
 
       @Override
       public boolean hasNext() {
         if (bufferIndex < buffer.size()) {
           return true;
+        }
+
+        if (pendingFailure != null) {
+          final RuntimeException failure = pendingFailure;
+          pendingFailure = null;
+          finished = true;
+          throw failure;
         }
 
         if (finished) {
@@ -103,6 +113,24 @@ public class FinalProjectionStep extends AbstractExecutionStep {
           prevResults = prev.syncPull(context, nRecords);
         }
 
+        try {
+          fillBuffer(n);
+        } catch (final RuntimeException e) {
+          // The rows already projected are the consumer's first: the failure is raised when it reaches it, as a streaming executor does
+          // (issue #13683). A failure on the first row of the batch has nothing to hold back
+          if (buffer.isEmpty())
+            throw e;
+          pendingFailure = e;
+          return;
+        }
+
+        // A full buffer leaves the input unasked: asking it would read its next batch ahead of any demand (issue #11082)
+        if (buffer.size() < n)
+          finished = true;
+      }
+
+      /** Trims up to {@code n} rows of the previous step to the returned columns, into the buffer. */
+      private void fillBuffer(final int n) {
         while (buffer.size() < n && prevResults.hasNext()) {
           final Result inputResult = prevResults.next();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -117,10 +145,6 @@ public class FinalProjectionStep extends AbstractExecutionStep {
               cost += System.nanoTime() - begin;
           }
         }
-
-        // A full buffer leaves the input unasked: asking it would read its next batch ahead of any demand (issue #11082)
-        if (buffer.size() < n)
-          finished = true;
       }
 
       @Override
@@ -149,12 +173,32 @@ public class FinalProjectionStep extends AbstractExecutionStep {
     if (returnAll || starWithItems) {
       // RETURN * - pass through the query's own variables. Bindings the executor generated for
       // anonymous pattern elements are execution state, not variables the caller asked for, so they
-      // stay out of the row (issue #5444).
+      // stay out of the row (issue #5444). The variables are sorted by name, as Neo4j answers them and as
+      // ReturnScope declares them: the order the plan bound them in is not one a caller can rely on (issue #11557).
+      // The items written after a star whose scope is only known now follow them, in their written order.
+      final Set<String> inputNames = inputResult.getPropertyNames();
+      final String[] variables = new String[inputNames.size()];
+      int variableCount = 0;
+      for (final String prop : inputNames)
+        if (!InternalVariables.isInternal(prop) && !requestedProperties.contains(prop))
+          variables[variableCount++] = prop;
+      Arrays.sort(variables, 0, variableCount);
+
       Document singleDocument = null;
       int documentCount = 0;
       int projectedCount = 0;
-      for (final String prop : inputResult.getPropertyNames()) {
-        if (InternalVariables.isInternal(prop))
+      for (int i = 0; i < variableCount; i++) {
+        final Object value = inputResult.getProperty(variables[i]);
+        result.setProperty(variables[i], value);
+        projectedCount++;
+        if (value instanceof Document doc) {
+          result.setMetadata(PROJECTION_NAME_METADATA, variables[i]);
+          singleDocument = doc;
+          documentCount++;
+        }
+      }
+      for (final String prop : requestedProperties) {
+        if (!inputResult.hasProperty(prop))
           continue;
         final Object value = inputResult.getProperty(prop);
         result.setProperty(prop, value);
