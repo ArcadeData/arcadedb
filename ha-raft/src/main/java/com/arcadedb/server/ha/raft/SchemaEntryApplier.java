@@ -246,7 +246,7 @@ final class SchemaEntryApplier {
         if (decoded.schemaDelta() != null)
           applySchemaDelta(db, decoded);
         else if (!sealedOnlyEntry && decoded.schemaJson() != null && !decoded.schemaJson().isEmpty())
-          db.getSchema().getEmbedded().update(new JSONObject(decoded.schemaJson()));
+          db.getSchema().getEmbedded().update(LocalSchema.parseSchemaJSON(decoded.schemaJson()));
       }
 
       // File ids this entry wrote pages into. The incremental refresh below re-runs the load hooks of the
@@ -515,7 +515,7 @@ final class SchemaEntryApplier {
         "Applying a %d-char schema delta to database '%s' (leader base version %d, local version %d)",
         delta.deltaJson().length(), db.getName(), delta.baseVersion(), schema.getVersion());
 
-    final JSONObject merged = SchemaDelta.apply(schema.toJSON(), new JSONObject(delta.deltaJson()));
+    final JSONObject merged = SchemaDelta.apply(schema.toJSON(), LocalSchema.parseSchemaJSON(delta.deltaJson()));
 
     // The MERGED document is what this entry publishes, so it - not the empty schemaJson slot - is what the
     // #4083 cross-reference has to look at. Only reached at DETAILED.
@@ -538,7 +538,7 @@ final class SchemaEntryApplier {
       return;
 
     try {
-      final JSONObject root = new JSONObject(schemaJson);
+      final JSONObject root = LocalSchema.parseSchemaJSON(schemaJson);
       if (!root.has("types"))
         return;
       final JSONObject types = root.getJSONObject("types");
@@ -1069,7 +1069,7 @@ final class SchemaEntryApplier {
     if (schemaJson == null || !(schemaJson.contains(ContinuousAggregateImpl.INVALIDATED_FROM_KEY)
         || schemaJson.contains(ContinuousAggregateImpl.LATE_INVALIDATED_FROM_KEY)))
       return false;
-    final JSONObject aggregates = new JSONObject(schemaJson).getJSONObject("continuousAggregates", null);
+    final JSONObject aggregates = LocalSchema.parseSchemaJSON(schemaJson).getJSONObject("continuousAggregates", null);
     // the key elsewhere in the document (a property or type named after it) is no record: the entry stays a compaction's
     if (aggregates == null)
       return false;
