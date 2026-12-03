@@ -25,6 +25,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Edge;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.OperationType;
@@ -509,7 +510,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           .setUseCollectionSizeForEdges(false);
 
       final Set<RID> includedVertices = new HashSet<>();
-      final Set<RID> includedEdges = new HashSet<>();
+      final Set<Object> includedEdges = new HashSet<>();
       // The graph branch runs no edge-completion pass, so it does not distinguish query-result vertices from
       // edge endpoints: an unused set keeps the shared expansion helpers' signature uniform with the studio branch.
       final Set<RID> resultVertices = new HashSet<>();
@@ -529,9 +530,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           if (includedVertices.add(v.getIdentity()))
             vertices.put(serializerImpl.serializeGraphElement(v));
         } else if (row.isEdge()) {
-          final Edge e = row.getEdge().get();
-          if (includedEdges.add(e.getIdentity()))
-            edges.put(serializerImpl.serializeGraphElement(e));
+          addEdge(serializerImpl, includedEdges, edges, row.getEdge().get());
         } else if (analyzeResultContent(database, serializerImpl, includedVertices, resultVertices, includedEdges, vertices,
             edges, row, limit))
           expansionCut = true;
@@ -555,7 +554,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       serializerImpl.setIncludeTypeHints(includeTypeHints);
 
       final Set<RID> includedVertices = new HashSet<>();
-      final Set<RID> includedEdges = new HashSet<>();
+      final Set<Object> includedEdges = new HashSet<>();
       // Vertices the query returned in their own right (a vertex row, or a vertex reached through a non-element
       // row's property). The edge-completion pass below auto-connects only these - NOT the endpoints pulled in
       // just because a returned row was an edge - so an edge-only result set surfaces exactly the queried edges
@@ -582,8 +581,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
               vertices.put(serializerImpl.serializeGraphElement(v));
           } else if (row.isEdge()) {
             final Edge e = row.getEdge().get();
-            if (includedEdges.add(e.getIdentity())) {
-              edges.put(serializerImpl.serializeGraphElement(e));
+            if (addEdge(serializerImpl, includedEdges, edges, e)) {
               try {
                 if (includedVertices.add(e.getIn())) {
                   vertices.put(serializerImpl.serializeGraphElement(e.getInVertex()));
@@ -622,20 +620,14 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           final Vertex vertex = entry.asVertex(true);
 
           final Iterable<Edge> vEdgesOut = vertex.getEdges(Vertex.DIRECTION.OUT);
-          for (final Edge e : vEdgesOut) {
-            if (resultVertices.contains(e.getIn()) && !includedEdges.contains(e.getIdentity())) {
-              edges.put(serializerImpl.serializeGraphElement(e));
-              includedEdges.add(e.getIdentity());
-            }
-          }
+          for (final Edge e : vEdgesOut)
+            if (resultVertices.contains(e.getIn()))
+              addEdge(serializerImpl, includedEdges, edges, e);
 
           final Iterable<Edge> vEdgesIn = vertex.getEdges(Vertex.DIRECTION.IN);
-          for (final Edge e : vEdgesIn) {
-            if (resultVertices.contains(e.getOut()) && !includedEdges.contains(e.getIdentity())) {
-              edges.put(serializerImpl.serializeGraphElement(e));
-              includedEdges.add(e.getIdentity());
-            }
-          }
+          for (final Edge e : vEdgesIn)
+            if (resultVertices.contains(e.getOut()))
+              addEdge(serializerImpl, includedEdges, edges, e);
         } catch (RecordNotFoundException e) {
           LogManager.instance().log(this, Level.SEVERE, "Vertex %s not found during serialization", e.getRID());
         }
@@ -704,7 +696,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * nothing is left behind in the result set for {@link #isTruncated} to find.
    */
   protected boolean analyzeResultContent(final Database database, final JsonGraphSerializer serializerImpl,
-      final Set<RID> includedVertices, final Set<RID> resultVertices, final Set<RID> includedEdges,
+      final Set<RID> includedVertices, final Set<RID> resultVertices, final Set<Object> includedEdges,
       final JSONArray vertices, final JSONArray edges, final Result row, final int limit) {
     for (final String prop : row.getPropertyNames()) {
       try {
@@ -734,7 +726,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * {@link #analyzeResultContent}.
    */
   protected boolean analyzePropertyValue(final Database database, final JsonGraphSerializer serializerImpl,
-      final Set<RID> includedVertices, final Set<RID> resultVertices, final Set<RID> includedEdges,
+      final Set<RID> includedVertices, final Set<RID> resultVertices, final Set<Object> includedEdges,
       final JSONArray vertices, final JSONArray edges, final Object value, final int limit) {
     if (value instanceof Identifiable identifiable) {
 
@@ -754,8 +746,7 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
           vertices.put(serializerImpl.serializeGraphElement(((Identifiable) value).asVertex(true)));
       } else if (type instanceof LocalEdgeType) {
         final Edge edge = ((Identifiable) value).asEdge(true);
-        if (includedEdges.add(edge.getIdentity())) {
-          edges.put(serializerImpl.serializeGraphElement(edge));
+        if (addEdge(serializerImpl, includedEdges, edges, edge)) {
           try {
             if (includedVertices.add(edge.getIn())) {
               final Vertex inV = edge.getInVertex();
@@ -798,6 +789,25 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
       }
     }
     return false;
+  }
+
+  /**
+   * Appends {@code edge} to {@code edges} unless it is already there, and answers whether it did. A lightweight edge is
+   * keyed and sent under its element id ({@link LightEdgeRID#toElementId()}), not its RID: that is the {@code #bucket:-1}
+   * marker every lightweight edge of the type shares, so keyed by it parallel twins collapsed into one, and Studio, which
+   * keys its graph by {@code r}, drew one lightweight edge per type (issue #14915).
+   */
+  private static boolean addEdge(final JsonGraphSerializer serializerImpl, final Set<Object> includedEdges, final JSONArray edges,
+      final Edge edge) {
+    final RID rid = edge.getIdentity();
+    final String elementId = rid instanceof LightEdgeRID light ? light.toElementId() : null;
+    if (!includedEdges.add(elementId != null ? elementId : rid))
+      return false;
+    final JSONObject json = serializerImpl.serializeGraphElement(edge);
+    if (elementId != null)
+      json.put("r", elementId);
+    edges.put(json);
+    return true;
   }
 
   protected Object mapParams(Map<String, Object> paramMap) {
