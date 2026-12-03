@@ -569,6 +569,9 @@ public class PostgresNetworkExecutor extends Thread {
               case 'D' -> describeCommand();
               case 'C' -> closeCommand();
               case 'H' -> flushCommand();
+              // CopyData, CopyDone and CopyFail outside a COPY: a client that is still sending a COPY's data after the server failed it. PostgreSQL
+              // reads and ignores them, and the client then reads the error that ended the COPY; closing the connection lost that error.
+              case 'd', 'c', 'f' -> readBytes((int) length);
               case 'X' -> {
                 // TERMINATE
                 shutdown = true;
@@ -577,7 +580,7 @@ public class PostgresNetworkExecutor extends Thread {
               default -> throw new PostgresProtocolException("Message '" + type + "' not managed");
               }
 
-            }, 'P', 'B', 'E', 'Q', 'S', 'D', 'C', 'H', 'X'))
+            }, 'P', 'B', 'E', 'Q', 'S', 'D', 'C', 'H', 'X', 'd', 'c', 'f'))
               return;
 
           } catch (final Exception e) {
@@ -3720,7 +3723,10 @@ public class PostgresNetworkExecutor extends Thread {
       // a value left its $N to the engine, which reads a $N with nothing bound at its position as the variable of that name:
       // an UPDATE wrote NULL and answered success. The values are still read off the wire, but not deserialized.
       final String bindViolation;
-      if (paramFormatCount > 1 && paramFormatCount != paramValuesCount)
+      final Integer unsupportedParameterFormat = firstUnsupportedFormat(portal.parameterFormats);
+      if (unsupportedParameterFormat != null)
+        bindViolation = "unsupported format code: " + unsupportedParameterFormat;
+      else if (paramFormatCount > 1 && paramFormatCount != paramValuesCount)
         bindViolation = "bind message has " + paramFormatCount + " parameter formats but " + paramValuesCount + " parameters";
       else if (preparedStatement != null && paramValuesCount != requiredParameters(preparedStatement))
         bindViolation = "bind message supplies " + paramValuesCount + " parameters, but prepared statement \"" + sourcePreparedStatement
@@ -3835,10 +3841,12 @@ public class PostgresNetworkExecutor extends Thread {
         // pipelined behind the failing message gets no second ErrorResponse of its own.
         return;
 
-      if (bindViolation != null && preparedStatement != null) {
+      final Integer unsupportedResultFormat = firstUnsupportedFormat(portal.resultFormats);
+      if ((bindViolation != null || unsupportedResultFormat != null) && preparedStatement != null) {
         // Ahead of the aborted-block refusal, in PostgreSQL's order. A Bind from a missing statement is refused for that below
         setExtendedProtocolError();
-        writeError(ERROR_SEVERITY.ERROR, bindViolation, "08P01");
+        writeError(ERROR_SEVERITY.ERROR, bindViolation != null ? bindViolation : "unsupported format code: " + unsupportedResultFormat,
+            SQLSTATE_PROTOCOL_VIOLATION);
         return;
       }
 
@@ -3970,6 +3978,15 @@ public class PostgresNetworkExecutor extends Thread {
     setExtendedProtocolError();
     writeError(ERROR_SEVERITY.FATAL, message, "08P01");
     shutdown = true;
+  }
+
+  /** The first format code of a Bind that is neither text (0) nor binary (1), which PostgreSQL refuses with 08P01, or null. */
+  private static Integer firstUnsupportedFormat(final List<Integer> formats) {
+    if (formats != null)
+      for (final Integer format : formats)
+        if (format != 0 && format != 1)
+          return format;
+    return null;
   }
 
   private void parseCommand(final long messageBodyLength) {
@@ -5305,9 +5322,13 @@ public class PostgresNetworkExecutor extends Thread {
         }
 
         if (!valid) {
-          // READ TILL THE END OF THE MESSAGE
+          // READ TILL THE END OF THE MESSAGE (as much of it as a client that is about to be dropped is owed: closing a socket with unread
+          // data resets it, and the client then loses the error below)
           if (length > 4)
-            readBytes((int) (length - 4));
+            readBytes((int) Math.min(length - 4, 65536));
+          // Told to the client before the connection ends, as PostgreSQL does ("invalid frontend message type N", 08P01)
+          writeError(ERROR_SEVERITY.FATAL, "invalid frontend message type " + (int) type, SQLSTATE_PROTOCOL_VIOLATION);
+          fatalErrorSent = true;
           throw new PostgresProtocolException("Unexpected message type '" + type + "' for message " + messageName);
         }
       }
