@@ -1305,10 +1305,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (security == null)
       return;
 
-    final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
-    if (dbContext == null)
-      return;
-    final SecurityDatabaseUser user = dbContext.getCurrentUser();
+    final SecurityDatabaseUser user = getBoundUserIfOpen();
     if (user == null)
       return;
 
@@ -1323,10 +1320,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (security == null)
       return;
 
-    final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
-    if (dbContext == null)
-      return;
-    final SecurityDatabaseUser user = dbContext.getCurrentUser();
+    final SecurityDatabaseUser user = getBoundUserIfOpen();
     if (user == null)
       return;
 
@@ -1346,10 +1340,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     if (security == null)
       return;
 
-    final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
-    if (dbContext == null)
-      return;
-    final SecurityDatabaseUser user = dbContext.getCurrentUser();
+    final SecurityDatabaseUser user = getBoundUserIfOpen();
     if (user == null)
       return;
 
@@ -1357,6 +1348,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       return;
 
     throw new SecurityException("User '" + user.getName() + "' is not allowed to " + access.fullName + " on type '" + typeName + "'");
+  }
+
+  /**
+   * The user bound to the calling thread for this database, or {@code null} when none is bound: the permission checks then let the
+   * call through as the engine's own work (embedded use). That reading holds only while this instance is open. A close removes the
+   * context of EVERY thread ({@code DatabaseContext.removeAllContexts}), the user a server request bound included, and it clears the
+   * open flag before it does: a thread that finds no user on a closed instance is refused with the exception any other operation on
+   * a closed database gets, the retryable one when it was closed to be reopened.
+   */
+  private SecurityDatabaseUser getBoundUserIfOpen() {
+    final DatabaseContext.DatabaseContextTL dbContext = DatabaseContext.INSTANCE.getContextIfExists(databasePath);
+    final SecurityDatabaseUser user = dbContext != null ? dbContext.getCurrentUser() : null;
+    if (user == null && !open)
+      throw closedForReopen ? new DatabaseIsReopeningException(name) : DatabaseIsClosedException.of(name);
+    return user;
   }
 
   @Override
