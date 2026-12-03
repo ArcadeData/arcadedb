@@ -67,6 +67,7 @@ final class BoltSystemProcedures {
   private static final Pattern  WHITESPACE    = Pattern.compile("\\s+");
   private static final Pattern  SHOW_ROUTINES = Pattern.compile(
       "show (?:procedures?|(?:all |built in |user defined )?functions?)(?![a-z0-9_])");
+  private static final Pattern  SHOW_DATABASES = Pattern.compile("show databases?(?![a-z0-9_])");
   private static final Pattern  FOREIGN_CLAUSE = Pattern.compile(
       "(?<![\\w$.])(?:create|merge|set|delete|detach|remove|foreach|call|load|match|optional|union|use|finish|insert|drop|alter|grant|deny|revoke|start|stop|terminate|enable|rename)\\b");
   private static final String   LABELS        = DbLabels.NAME.toLowerCase(Locale.ROOT);
@@ -166,6 +167,17 @@ final class BoltSystemProcedures {
    */
   static boolean isShowRoutinesQuery(final String normalized) {
     return SHOW_ROUTINES.matcher(normalized).lookingAt();
+  }
+
+  /**
+   * Answers whether the normalized query is a {@code SHOW DATABASE} or {@code SHOW DATABASES} command: those two keywords and not a
+   * longer word that starts with them ({@code SHOW DATABASESX}). What follows them is not looked at here: the name the command
+   * selects and its tail are the engine's grammar to check.
+   *
+   * @param normalized a query normalized by {@link #normalize(String)}
+   */
+  static boolean isShowDatabasesQuery(final String normalized) {
+    return SHOW_DATABASES.matcher(normalized).lookingAt();
   }
 
   /**

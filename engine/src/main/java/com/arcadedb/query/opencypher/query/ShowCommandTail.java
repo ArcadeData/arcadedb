@@ -21,6 +21,9 @@ package com.arcadedb.query.opencypher.query;
 import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandParameterMissingException;
+import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser;
 import com.arcadedb.query.opencypher.parser.ParserUtils;
@@ -83,6 +86,47 @@ public final class ShowCommandTail {
    */
   public static boolean hasTail(final String query) {
     return query != null && tailOf(tokenize(query)) != null;
+  }
+
+  /**
+   * The database a {@code SHOW DATABASE[S] [name | $parameter]} command selects: what stands between the keywords and the
+   * {@code YIELD}/{@code WHERE} tail, which is checked against the grammar, so text that is no part of the command is refused
+   * rather than ignored.
+   *
+   * @param database   the database whose parse limits check the command
+   * @param query      the {@code SHOW DATABASE[S]} command as the client wrote it
+   * @param parameters the parameters the client bound, which name the database of {@code SHOW DATABASES $name}
+   *
+   * @return the name of the database the command selects, or null when it selects none and lists them all
+   *
+   * @throws CommandParsingException if what follows the command's keywords is not a single name or parameter, or the parameter is
+   *                                 bound to something that is not a string
+   * @throws CommandParameterMissingException if the parameter is not bound
+   */
+  public static String namedDatabase(final BasicDatabase database, final String query, final Map<String, Object> parameters) {
+    final List<Token> tokens = tokenize(query);
+    if (tokens.isEmpty())
+      return null;
+
+    // The head is the command itself: everything in front of the tail, or the whole text when it has none, less the semicolon that
+    // ends it. A UNION has no single tail (see tailOf) and so stays in the head, where the grammar refuses it
+    final List<Token> tail = tailOf(tokens);
+    final Token last = tokens.getLast();
+    final int end = tail != null ? charOffsetOf(query, tail.getFirst().getStartIndex()) :
+        last.getType() == Cypher25Lexer.SEMICOLON ? charOffsetOf(query, last.getStartIndex()) : query.length();
+
+    final Cypher25AntlrParser.ShowDatabaseTarget target = new Cypher25AntlrParser(database instanceof Database db ? db : null)
+        .parseShowDatabaseHead(query.substring(charOffsetOf(query, tokens.getFirst().getStartIndex()), end));
+    if (target == null || !target.parameter())
+      return target != null ? target.name() : null;
+
+    final Object value = parameters != null ? parameters.get(target.name()) : null;
+    if (value == null)
+      throw new CommandParameterMissingException(target.name());
+    if (!(value instanceof String name))
+      throw new CommandSemanticException(
+          "Parameter $" + target.name() + " names a database and must be a string, not a " + value.getClass().getSimpleName());
+    return name;
   }
 
   /**
@@ -308,7 +352,9 @@ public final class ShowCommandTail {
     int depth = 0;
     for (int i = 0; i < end; i++) {
       final Token token = tokens.get(i);
-      if (depth == 0 && (token.getType() == Cypher25Lexer.YIELD || token.getType() == Cypher25Lexer.WHERE))
+      // The keyword after a dollar sign is the name of a parameter ($where, $yield), not a clause
+      if (depth == 0 && (token.getType() == Cypher25Lexer.YIELD || token.getType() == Cypher25Lexer.WHERE)
+          && (i == 0 || tokens.get(i - 1).getType() != Cypher25Lexer.DOLLAR))
         return tokens.subList(i, end);
       depth = nextDepth(depth, token);
     }
@@ -369,7 +415,16 @@ public final class ShowCommandTail {
   private static String textOf(final String query, final List<Token> tokens) {
     if (tokens.isEmpty())
       return "";
-    return query.substring(tokens.get(0).getStartIndex(), tokens.get(tokens.size() - 1).getStopIndex() + 1);
+    final int from = charOffsetOf(query, tokens.getFirst().getStartIndex());
+    return query.substring(from, query.offsetByCodePoints(from, tokens.getLast().getStopIndex() + 1 - tokens.getFirst().getStartIndex()));
+  }
+
+  /**
+   * The index in {@code query} of the character a token index names. A token index counts code points, as the lexer reads the text,
+   * and a character outside the Basic Multilingual Plane (an emoji, in a comment or in a name) takes two chars of the string.
+   */
+  private static int charOffsetOf(final String query, final int codePointIndex) {
+    return query.offsetByCodePoints(0, codePointIndex);
   }
 
   private static List<Token> tokenize(final String query) {
