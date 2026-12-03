@@ -111,6 +111,14 @@ public class Issue14061BoltShowDatabasesNameIT extends BaseBoltServerTest {
       assertThat(byParameter).hasSize(1);
       assertThat(byParameter.getFirst().get("name").asString()).isEqualTo(name);
 
+      // a parameter named like a clause, and a character outside the Basic Multilingual Plane in front of the tail
+      assertThat(session.run("SHOW DATABASES $where YIELD name", Map.of("where", name)).list()).hasSize(1);
+      final String emoji = "😀";
+      assertThat(session.run("SHOW DATABASES /*" + emoji + "*/ " + name + ";").list()).hasSize(1);
+      final List<Record> afterEmoji = session.run("SHOW DATABASES /*" + emoji + "*/ " + name + " YIELD name WHERE name = '" + name + "'").list();
+      assertThat(afterEmoji).hasSize(1);
+      assertThat(afterEmoji.getFirst().get("name").asString()).isEqualTo(name);
+
       final List<Record> system = session.run("SHOW DATABASES system").list();
       assertThat(system).hasSize(1);
       assertThat(system.getFirst().get("name").asString()).isEqualTo("system");

@@ -58,6 +58,27 @@ class ShowDatabasesTargetTest extends TestHelper {
     assertThat(ShowCommandTail.namedDatabase(database, "// SHOW DATABASES wrong\nSHOW DATABASES right", Map.of())).isEqualTo("right");
   }
 
+  /** A keyword after the dollar sign is the name of the parameter, not the start of the tail. */
+  @Test
+  void aParameterNamedLikeAClauseIsAParameter() {
+    assertThat(ShowCommandTail.namedDatabase(database, "SHOW DATABASES $where", Map.of("where", "system"))).isEqualTo("system");
+    assertThat(ShowCommandTail.namedDatabase(database, "SHOW DATABASES $yield;", Map.of("yield", "system"))).isEqualTo("system");
+    assertThat(ShowCommandTail.namedDatabase(database, "SHOW DATABASES $yield YIELD name", Map.of("yield", "system"))).isEqualTo("system");
+    assertThat(ShowCommandTail.namedDatabase(database, "SHOW DATABASES $a WHERE name = $where", Map.of("a", "x", "where", "y")))
+        .isEqualTo("x");
+  }
+
+  /** A token index counts code points: a character outside the Basic Multilingual Plane takes two chars of the string. */
+  @Test
+  void aCharacterOutsideTheBasicPlaneDoesNotShiftTheHead() {
+    final String emoji = "😀";
+    assertThat(ShowCommandTail.namedDatabase(database, "SHOW DATABASES /*" + emoji + "*/ system;", Map.of())).isEqualTo("system");
+    assertThat(ShowCommandTail.namedDatabase(database, "SHOW DATABASES /*" + emoji + "*/ system", Map.of())).isEqualTo("system");
+    assertThat(ShowCommandTail.namedDatabase(database, "SHOW DATABASES /*" + emoji + "*/ system YIELD name", Map.of())).isEqualTo("system");
+    assertThat(ShowCommandTail.namedDatabase(database, "SHOW DATABASES `db" + emoji + "` WHERE name = 'x'", Map.of())).isEqualTo("db" + emoji);
+    assertThat(ShowCommandTail.namedDatabase(database, "/*" + emoji + emoji + "*/ SHOW DATABASES system;", Map.of())).isEqualTo("system");
+  }
+
   @Test
   void aParameterNamesTheDatabaseWithItsValue() {
     assertThat(ShowCommandTail.namedDatabase(database, "SHOW DATABASES $db", Map.of("db", "alpha"))).isEqualTo("alpha");

@@ -112,11 +112,11 @@ public final class ShowCommandTail {
     // ends it. A UNION has no single tail (see tailOf) and so stays in the head, where the grammar refuses it
     final List<Token> tail = tailOf(tokens);
     final Token last = tokens.getLast();
-    final int end = tail != null ? tail.getFirst().getStartIndex() :
-        last.getType() == Cypher25Lexer.SEMICOLON ? last.getStartIndex() : query.length();
+    final int end = tail != null ? charOffsetOf(query, tail.getFirst().getStartIndex()) :
+        last.getType() == Cypher25Lexer.SEMICOLON ? charOffsetOf(query, last.getStartIndex()) : query.length();
 
     final Cypher25AntlrParser.ShowDatabaseTarget target = new Cypher25AntlrParser(database instanceof Database db ? db : null)
-        .parseShowDatabaseHead(query.substring(tokens.getFirst().getStartIndex(), end));
+        .parseShowDatabaseHead(query.substring(charOffsetOf(query, tokens.getFirst().getStartIndex()), end));
     if (target == null || !target.parameter())
       return target != null ? target.name() : null;
 
@@ -352,7 +352,9 @@ public final class ShowCommandTail {
     int depth = 0;
     for (int i = 0; i < end; i++) {
       final Token token = tokens.get(i);
-      if (depth == 0 && (token.getType() == Cypher25Lexer.YIELD || token.getType() == Cypher25Lexer.WHERE))
+      // The keyword after a dollar sign is the name of a parameter ($where, $yield), not a clause
+      if (depth == 0 && (token.getType() == Cypher25Lexer.YIELD || token.getType() == Cypher25Lexer.WHERE)
+          && (i == 0 || tokens.get(i - 1).getType() != Cypher25Lexer.DOLLAR))
         return tokens.subList(i, end);
       depth = nextDepth(depth, token);
     }
@@ -413,7 +415,16 @@ public final class ShowCommandTail {
   private static String textOf(final String query, final List<Token> tokens) {
     if (tokens.isEmpty())
       return "";
-    return query.substring(tokens.getFirst().getStartIndex(), tokens.getLast().getStopIndex() + 1);
+    final int from = charOffsetOf(query, tokens.getFirst().getStartIndex());
+    return query.substring(from, query.offsetByCodePoints(from, tokens.getLast().getStopIndex() + 1 - tokens.getFirst().getStartIndex()));
+  }
+
+  /**
+   * The index in {@code query} of the character a token index names. A token index counts code points, as the lexer reads the text,
+   * and a character outside the Basic Multilingual Plane (an emoji, in a comment or in a name) takes two chars of the string.
+   */
+  private static int charOffsetOf(final String query, final int codePointIndex) {
+    return query.offsetByCodePoints(0, codePointIndex);
   }
 
   private static List<Token> tokenize(final String query) {
