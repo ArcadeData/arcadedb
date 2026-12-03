@@ -101,6 +101,22 @@ public class Expression extends SimpleNode {
     return value;
   }
 
+  /**
+   * Whether the expression is a bare read of one member of the record, a property or a record attribute, with no modifier: not a
+   * context variable, not a function or a method, not a traversal. Such a read is cheap, has no side effect and cannot throw.
+   */
+  public boolean isPlainMemberRead() {
+    return mathExpression != null && mathExpression.isPlainMemberRead();
+  }
+
+  /**
+   * Whether the expression is a {@link #isPlainMemberRead() plain member read} or a {@link #isLiteral(boolean) literal or a
+   * parameter}: an operand an equality can compare on any record without invoking anything (issue #13962).
+   */
+  public boolean isCheapOperand() {
+    return isPlainMemberRead() || isLiteral(true);
+  }
+
   public boolean isBaseIdentifier() {
     if (mathExpression != null) {
       return mathExpression.isBaseIdentifier();
