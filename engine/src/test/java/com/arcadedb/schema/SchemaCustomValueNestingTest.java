@@ -115,6 +115,22 @@ class SchemaCustomValueNestingTest extends TestHelper {
   }
 
   @Test
+  void aDocumentThatContainsItselfIsAcceptedAsItIsWrittenAsAReference() {
+    final DocumentType type = database.getSchema().createDocumentType("T");
+    database.getSchema().createDocumentType("Holder");
+
+    // the JSON of a document met again below itself is its reference, so the value ends
+    final MutableDocument document = database.newDocument("Holder");
+    final List<Object> members = new ArrayList<>();
+    document.set("members", members);
+    members.add(document);
+
+    type.setCustomValue("document", document);
+
+    assertThat(type.getCustomKeys()).containsExactly("document");
+  }
+
+  @Test
   void aStatementParameterNestedPastTheLimitIsRefused() {
     database.getSchema().createDocumentType("T");
 

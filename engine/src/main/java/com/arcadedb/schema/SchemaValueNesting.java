@@ -58,9 +58,13 @@ final class SchemaValueNesting {
 
   /**
    * @param depth the containers entered above {@code value}
-   * @param path  the containers entered above {@code value}, by identity: one met again below itself is a value that never ends
+   * @param path  the containers entered above {@code value}, by identity: one met again below itself is a value that never ends,
+   *              unless it is a document
    */
   private static boolean exceeds(final Object value, final int depth, final Set<Object> path) {
+    // a document met again below itself is written as its reference, not expanded again, so it holds no more levels
+    if (value instanceof Document && path.contains(value))
+      return false;
     final Iterable<?> members = membersOf(value);
     if (members == null)
       return false;
