@@ -984,4 +984,98 @@ class CypherCallClauseRegressionTest {
       return rows;
     }
   }
+
+  /**
+   * Issue #13929: a backtick-quoted name is the escaped spelling of the same identifier, and {@code CALL ... YIELD} kept the
+   * backticks of both the output name and the alias, so {@code YIELD `label`} was refused or left the variable unbound, and
+   * {@code YIELD label AS `x y`} bound a name nothing could read (the column of a terminal call carried the backticks).
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class CallYieldQuotedNames extends TestHelper {
+
+    @Override
+    public void beginTest() {
+      database.transaction(() -> {
+        database.getSchema().createVertexType("P13929");
+        database.getSchema().createEdgeType("K13929");
+      });
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedOutputNameIsTheSameNameAsTheBareOne() {
+      assertThat(strings("CALL db.labels() YIELD label RETURN label", "label")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD `label` RETURN label", "label")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD `label` RETURN `label`", "label")).containsExactly("P13929");
+      assertThat(strings("CALL db.relationshipTypes() YIELD `relationshipType` RETURN relationshipType", "relationshipType"))
+          .containsExactly("K13929");
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedOutputNameOfATerminalCallIsAColumnOfTheCall() {
+      final List<Result> rows = rows("CALL db.labels() YIELD `label`");
+      assertThat(rows).hasSize(1);
+      assertThat(rows.getFirst().getPropertyNames()).containsExactly("label");
+      assertThat((String) rows.getFirst().getProperty("label")).isEqualTo("P13929");
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedOutputNameWithAnAliasBindsTheAlias() {
+      assertThat(strings("CALL db.labels() YIELD `label` AS x RETURN x", "x")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD `label` AS `x` RETURN `x`", "x")).containsExactly("P13929");
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedAliasThatNeedsNoQuotingIsTheBareName() {
+      assertThat(strings("CALL db.labels() YIELD label AS `x` RETURN x", "x")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD label AS `x` RETURN `x`", "x")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD label AS `x` WHERE x = 'P13929' RETURN x", "x")).containsExactly("P13929");
+      assertThat(strings("CALL db.labels() YIELD label AS `x` WHERE x = 'nothing' RETURN x", "x")).isEmpty();
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedAliasThatNeedsQuotingBindsItsUnquotedName() {
+      assertThat(strings("CALL db.labels() YIELD label AS `my lab` RETURN `my lab`", "my lab")).containsExactly("P13929");
+      assertThat(strings("CALL { CALL db.labels() YIELD label AS `x y` RETURN `x y` } RETURN `x y`", "x y")).containsExactly("P13929");
+    }
+
+    // Regression: #13929
+    @Test
+    void theColumnOfATerminalCallCarriesNoBackticks() {
+      final List<Result> rows = rows("CALL db.labels() YIELD label AS `x y`");
+      assertThat(rows).hasSize(1);
+      assertThat(rows.getFirst().getPropertyNames()).containsExactly("x y");
+      assertThat((String) rows.getFirst().getProperty("x y")).isEqualTo("P13929");
+    }
+
+    // Regression: #13929
+    @Test
+    void aQuotedNameThatIsNotAnOutputIsStillRefusedByItsUnquotedName() {
+      // the message quotes the name once: it used to quote the backticks of the name as well (``nothing``)
+      assertThatThrownBy(() -> rows("CALL db.labels() YIELD `nothing`")).isInstanceOf(CommandParsingException.class)
+          .hasMessageContaining("Unknown procedure output: `nothing`.").hasMessageNotContaining("``");
+    }
+
+    private List<String> strings(final String cypher, final String column) {
+      final List<String> values = new ArrayList<>();
+      for (final Result row : rows(cypher))
+        values.add(row.getProperty(column));
+      return values;
+    }
+
+    private List<Result> rows(final String cypher) {
+      final List<Result> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", cypher)) {
+        while (rs.hasNext())
+          rows.add(rs.next());
+      }
+      return rows;
+    }
+  }
 }
