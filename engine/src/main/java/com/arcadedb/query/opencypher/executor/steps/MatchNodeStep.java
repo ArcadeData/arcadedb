@@ -1318,8 +1318,12 @@ public class MatchNodeStep extends AbstractExecutionStep {
       try {
         // Up to MAX_ENTRIES entries are read whole, as seekKeys does; a prefix is less selective than a whole key, so past
         // that the rest streams as the caller pulls and a LIMIT stops the read early
-        while ((readWhole || found.size() < ConsistentKeyLookup.MAX_ENTRIES) && cursor.hasNext())
+        // read whole, a range of any length is bounded by the command deadline too
+        final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+        while ((readWhole || found.size() < ConsistentKeyLookup.MAX_ENTRIES) && cursor.hasNext()) {
+          guard.check();
           found.add(cursor.next());
+        }
         if (cursor.hasNext())
           rest = cursor;
       } finally {

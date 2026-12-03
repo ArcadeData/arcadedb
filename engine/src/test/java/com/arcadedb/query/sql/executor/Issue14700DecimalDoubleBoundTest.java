@@ -245,6 +245,32 @@ class Issue14700DecimalDoubleBoundTest extends TestHelper {
     });
   }
 
+  @Test
+  void aCompositeDecimalIndexAnswersOpenCypherRangesAsTheScanDoes() {
+    for (final String type : new String[] { "CI", "CN" }) {
+      database.command("sql", "CREATE VERTEX TYPE " + type);
+      database.command("sql", "CREATE PROPERTY " + type + ".id INTEGER");
+      database.command("sql", "CREATE PROPERTY " + type + ".m DECIMAL");
+      database.command("sql", "CREATE PROPERTY " + type + ".j INTEGER");
+    }
+    database.command("sql", "CREATE INDEX ON CI (m, j) NOTUNIQUE");
+    database.transaction(() -> {
+      for (final String type : new String[] { "CI", "CN" })
+        for (int i = 0; i < DECIMALS.length; i++)
+          database.newVertex(type).set("id", i + 1, "m", DECIMALS[i], "j", i % 2).save();
+    });
+    SoftAssertions.assertSoftly(softly -> {
+      for (final String where : new String[] { "n.m > $p", "n.m >= $p", "n.m < $p", "n.m <= $p", "n.m = $p", "n.m >= $p AND n.m <= $p",
+          "n.m > $p AND n.m < $q", "n.m >= $p AND n.m < $q", "n.m = $p AND n.j = 1", "n.m >= $p AND n.j = 0" }) {
+        final String query = "MATCH (n:%s) WHERE " + where + " RETURN n.id AS id ORDER BY id";
+        softly.assertThat(cypherIds(query.formatted("CI"), "p", 0.3d, "q", 0.5d)).as(where)
+            .isEqualTo(cypherIds(query.formatted("CN"), "p", 0.3d, "q", 0.5d));
+      }
+      softly.assertThat(cypherIds("MATCH (n:CI) WHERE n.m >= $p AND n.m <= $p RETURN n.id AS id ORDER BY id", "p", 0.3d))
+          .containsExactly(1, 2, 7);
+    });
+  }
+
   private List<Integer> cypherIds(final String query, final Object... parameters) {
     final List<Integer> ids = new ArrayList<>();
     final Map<String, Object> params = new HashMap<>();
