@@ -89,12 +89,14 @@ public final class IdSeekValues {
     }
 
     if (where instanceof InExpression in && isIdOf(in.getExpression(), variable)) {
-      List<Expression> list = in.getList();
-      if (list == null || list.isEmpty())
+      final List<Expression> written = in.getList();
+      if (written == null || written.isEmpty())
         return null;
-      final boolean wholeList = list.size() == 1 && !(list.getFirst() instanceof ListExpression);
-      if (list.size() == 1 && list.getFirst() instanceof ListExpression listExpression)
-        list = listExpression.getElements();
+      final boolean wholeList = written.size() == 1 && !(written.getFirst() instanceof ListExpression);
+      // IN [a, b] is parsed as one list literal: its items are the values
+      final List<Expression> list = written.size() == 1 && written.getFirst() instanceof ListExpression listExpression ?
+          listExpression.getElements() :
+          written;
       for (final Expression element : list)
         if (!RowIndependentValues.isParameterDerived(element))
           return null;

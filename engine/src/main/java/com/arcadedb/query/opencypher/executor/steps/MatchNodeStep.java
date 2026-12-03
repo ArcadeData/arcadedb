@@ -686,8 +686,8 @@ public class MatchNodeStep extends AbstractExecutionStep {
         while (next == null && position < rids.size()) {
           guard.check();
           final RID rid = rids.get(position++);
-          if (!Labels.matches(context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId()), labels,
-              pattern.isLabelDisjunction()))
+          final DocumentType type = context.getDatabase().getSchema().getTypeByBucketId(rid.getBucketId());
+          if (!(type instanceof VertexType) || !Labels.matches(type, labels, pattern.isLabelDisjunction()))
             continue;
           try {
             next = context.getDatabase().lookupByRID(rid, true);
@@ -717,8 +717,15 @@ public class MatchNodeStep extends AbstractExecutionStep {
     // This is critical for performance when matching by ID (e.g., WHERE ID(a) = "#1:0")
     // Without this optimization, MATCH (a),(b) WHERE ID(a) = x AND ID(b) = y
     // would create a Cartesian product of ALL vertices before filtering
-    if (idSeek != null)
-      return lookUpIds(IdSeekValues.resolve(idSeek, context), resolveEffectiveLabels(currentInputResult));
+    if (idSeek != null) {
+      final List<String> idLabels = resolveEffectiveLabels(currentInputResult);
+      // The walk of the labels this lookup replaces is refused whatever the ids are (issues #12663, #12134)
+      for (int i = 0; i < idLabels.size(); i++) {
+        final String label = idLabels.get(i);
+        requireReadable(context.getDatabase().getSchema().getTypeOrNull(label), label);
+      }
+      return lookUpIds(IdSeekValues.resolve(idSeek, context), idLabels);
+    }
 
     if (dynamicIdExpression != null && currentInputResult != null) {
       final Object resolved = evaluator.evaluate(dynamicIdExpression, currentInputResult, context);

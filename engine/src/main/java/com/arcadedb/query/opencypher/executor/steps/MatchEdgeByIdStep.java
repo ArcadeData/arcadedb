@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.executor.steps;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.RecordNotFoundException;
@@ -34,6 +35,9 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityHelper;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -93,8 +97,10 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
       public boolean hasNext() {
         if (bufferIndex < buffer.size())
           return true;
-        if (rids == null)
+        if (rids == null) {
+          requireReadable(context);
           rids = IdSeekValues.resolve(ids, context);
+        }
         if (ridIndex >= rids.size())
           return false;
         fetchMore(nRecords > 0 ? nRecords : 100);
@@ -111,6 +117,7 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
       private void fetchMore(final int n) {
         buffer.clear();
         bufferIndex = 0;
+        final Schema schema = context.getDatabase().getSchema();
         while (buffer.size() < n && ridIndex < rids.size()) {
           guard.check();
           final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -119,6 +126,11 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
               rowCount++;
 
             final RID rid = rids.get(ridIndex++);
+            // The type is read from the bucket of the id: a record that is no relationship of the pattern's types is never loaded, as
+            // the walk of the edge lists never meets it
+            final DocumentType type = schema.getTypeByBucketId(rid.getBucketId());
+            if (!(type instanceof EdgeType) || !isOfPatternType(type))
+              continue;
             final Record record;
             try {
               record = context.getDatabase().lookupByRID(rid, true);
@@ -126,7 +138,7 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
               // no record at that address: no relationship has that id
               continue;
             }
-            if (!(record instanceof Edge edge) || !isOfPatternType(edge.getType()))
+            if (!(record instanceof Edge edge))
               continue;
 
             final ResultInternal result = MatchEdgeByIndexStep.bindEdge(edge, direction, sourceVariable, relationshipVariable,
@@ -145,6 +157,26 @@ public class MatchEdgeByIdStep extends AbstractExecutionStep {
         MatchEdgeByIdStep.this.close();
       }
     };
+  }
+
+  /**
+   * Refuses the user who may not read a relationship type of the pattern, or the label of an endpoint, as the walk this seek replaces
+   * does whatever the ids are (issues #12663, #12134), once per execution. The endpoints are bound from the RIDs the edge carries,
+   * without loading them, so the type of an endpoint would otherwise never be asked, and the rows of the relationships that end in a
+   * type the user may not read would be returned. The plan is not always built for the user who runs it (the cache of Cypher plans
+   * belongs to the database), so the check is the step's to make.
+   *
+   * @throws SecurityException when the current user may not read one of the types
+   */
+  private void requireReadable(final CommandContext context) {
+    final DatabaseInternal database = context.getDatabase();
+    final Schema schema = database.getSchema();
+    for (int i = 0; i < edgeTypes.size(); i++)
+      SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(edgeTypes.get(i)));
+    for (final String label : sourceFilter.labels())
+      SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(label));
+    for (final String label : targetFilter.labels())
+      SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(label));
   }
 
   /** A relationship pattern matches its types and their subtypes; with no type, any relationship. */

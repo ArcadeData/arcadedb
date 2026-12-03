@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * Issue #12134: a node or relationship the {@code WHERE} clause pins by {@code elementId()} / {@code id()} is fetched by RID, in
@@ -42,7 +43,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * ...]}) or a scan of every vertex with a walk of every edge list. Each test asserts the plan chosen and the answer; the answers
  * are also compared with the same predicate written so that no seek can take it.
  */
-class CypherIdSeekIssue12134Test {
+class CypherIdSeekTest {
   private static final int NODES = 40;
 
   private Database     database;
@@ -52,7 +53,7 @@ class CypherIdSeekIssue12134Test {
 
   @BeforeEach
   void setUp() {
-    database = new DatabaseFactory("./target/databases/cypher-id-seek-12134").create();
+    database = new DatabaseFactory("./target/databases/CypherIdSeekTest").create();
     database.command("sql", "CREATE VERTEX TYPE N");
     database.command("sql", "CREATE VERTEX TYPE Other");
     database.command("sql", "CREATE EDGE TYPE R");
@@ -250,6 +251,65 @@ class CypherIdSeekIssue12134Test {
     assertThat(ints(query, params)).hasSize(2);
     // a LIMIT stops the lookups: the step does not load every listed record before it returns the first row
     assertThat((long) database.getStats().get("readRecord") - before).isLessThan(NODES);
+  }
+
+  @Test
+  void anInOverAValueThatIsNotAListIsRefusedAsThePredicateRefusesIt() {
+    final Map<String, Object> params = Map.of("v", nodeIds.get(3));
+    for (final String query : new String[] { "MATCH (a:N) WHERE elementId(a) IN $v RETURN a.i AS i",
+        "WITH 1 AS seed MATCH (a:N) WHERE elementId(a) IN $v RETURN a.i AS i", "MATCH (a)-[r:R]->(b) WHERE elementId(r) IN $v RETURN a.i AS i" }) {
+      // the plan only names the ids, it does not evaluate the IN
+      assertThat(plan(query, params)).as(query).containsAnyOf("NodeByIdSeek", "[id: ", "BY ID");
+      final Throwable seek = catchThrowable(() -> ints(query, params));
+      final Throwable scan = catchThrowable(() -> ints(query.replace("elementId(a) IN $v", "(elementId(a) IN $v) = true")
+          .replace("elementId(r) IN $v", "(elementId(r) IN $v) = true"), params));
+      assertThat(seek).as(query).isNotNull();
+      assertThat(seek).as(query).hasSameClassAs(scan);
+    }
+  }
+
+  @Test
+  void aLightweightEdgeTypeCreatedAfterThePlanWasCachedTurnsTheIdSeekBackIntoTheWalk() {
+    final Database local = new DatabaseFactory("./target/databases/CypherIdSeekTest-lightweight").create();
+    try {
+      local.command("sql", "CREATE VERTEX TYPE V");
+      local.command("sql", "CREATE EDGE TYPE E");
+      local.transaction(() -> local.command("opencypher", "CREATE (:V {i: 0})-[:E]->(:V {i: 1})"));
+      final String edgeId;
+      try (final ResultSet rs = local.query("sql", "SELECT @rid AS id FROM E")) {
+        edgeId = rs.next().getProperty("id").toString();
+      }
+      final String query = "MATCH (a)-[r]->(b) WHERE elementId(r) IN $ids RETURN a.i AS i";
+      final Map<String, Object> params = Map.of("ids", List.of(edgeId));
+
+      // no edge type is lightweight: an untyped relationship is fetched by RID
+      assertThat(explain(local, query, params)).contains("BY ID");
+      assertThat(count(local, query, params)).isEqualTo(1);
+
+      // a lightweight edge has no record a RID fetches: the DDL drops the cached plan, and the next one walks the edge lists
+      local.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT");
+      assertThat(explain(local, query, params)).doesNotContain("BY ID");
+      assertThat(count(local, query, params)).isEqualTo(1);
+    } finally {
+      local.drop();
+    }
+  }
+
+  private static String explain(final Database db, final String query, final Map<String, Object> params) {
+    try (final ResultSet rs = db.query("opencypher", "EXPLAIN " + query, params)) {
+      return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
+  }
+
+  private static long count(final Database db, final String query, final Map<String, Object> params) {
+    long rows = 0;
+    try (final ResultSet rs = db.query("opencypher", query, params)) {
+      while (rs.hasNext()) {
+        rs.next();
+        rows++;
+      }
+    }
+    return rows;
   }
 
   private void assertSameAnswer(final String seek, final String scan, final Map<String, Object> params) {

@@ -31,6 +31,9 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -83,8 +86,12 @@ public class NodeByIdSeek extends AbstractPhysicalOperator {
       public boolean hasNext() {
         if (bufferIndex < buffer.size())
           return true;
-        if (rids == null)
+        if (rids == null) {
+          // The walk of the labels this seek replaces is refused whatever the ids are (issues #11904, #12134)
+          for (int i = 0; i < labels.size(); i++)
+            requireReadable(context, labels.get(i));
           rids = IdSeekValues.resolve(ids, context);
+        }
         if (ridIndex >= rids.size())
           return false;
         fetchMore(nRecords > 0 ? nRecords : 100);
@@ -101,9 +108,15 @@ public class NodeByIdSeek extends AbstractPhysicalOperator {
       private void fetchMore(final int n) {
         buffer.clear();
         bufferIndex = 0;
+        final Schema schema = context.getDatabase().getSchema();
         while (buffer.size() < n && ridIndex < rids.size()) {
           guard.check();
           final RID rid = rids.get(ridIndex++);
+          // The type is read from the bucket of the id: a record that is no vertex of the labels is never loaded, as the walk of the
+          // labels never meets it (issue #13156)
+          final DocumentType type = schema.getTypeByBucketId(rid.getBucketId());
+          if (!(type instanceof VertexType) || !Labels.matches(type, labels, labelDisjunction))
+            continue;
           final Record record;
           try {
             record = context.getDatabase().lookupByRID(rid, true);
@@ -111,7 +124,7 @@ public class NodeByIdSeek extends AbstractPhysicalOperator {
             // no record at that address: no node has that id
             continue;
           }
-          if (!(record instanceof Vertex vertex) || !Labels.matches(vertex, labels, labelDisjunction))
+          if (!(record instanceof Vertex vertex))
             continue;
 
           final ResultInternal result = new ResultInternal();
