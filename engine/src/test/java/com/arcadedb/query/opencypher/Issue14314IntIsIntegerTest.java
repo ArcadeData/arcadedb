@@ -26,6 +26,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Regression test for issue #14314: {@code x IS :: INT} was false for every Cypher integer, because {@code INT} was read as
@@ -113,5 +114,29 @@ class Issue14314IntIsIntegerTest extends TestHelper {
   void aVectorOfIntKeepsItsThirtyTwoBitCoordinate() {
     database.command("opencypher", "CREATE CONSTRAINT FOR (n:Embedding) REQUIRE n.e IS :: VECTOR<INT>(3)");
     assertThat(database.getSchema().getType("Embedding").getProperty("e").getType()).isEqualTo(Type.ARRAY_OF_INTEGERS);
+  }
+
+  @Test
+  void aVectorValueOfIntIsTheThirtyTwoBitArray() {
+    try (final ResultSet rs = database.query("opencypher",
+        "WITH vector([1, 2, 3], 3, INT) AS v RETURN v AS v, v IS :: VECTOR<INT>(3) AS asInt, v IS :: VECTOR<INT32>(3) AS asInt32, "
+            + "v IS :: VECTOR<INT8>(3) AS asByte")) {
+      final var row = rs.next();
+      assertThat(row.<Object>getProperty("v").getClass().getSimpleName()).isEqualTo("int[]");
+      assertThat(row.<Boolean>getProperty("asInt")).isTrue();
+      assertThat(row.<Boolean>getProperty("asInt32")).isTrue();
+      assertThat(row.<Boolean>getProperty("asByte")).isFalse();
+    }
+    // a coordinate beyond 32 bits is what the unsuffixed spelling of a vector still refuses
+    assertThatThrownBy(() -> database.query("opencypher", "RETURN vector([2147483648], 1, INT) AS v").next())
+        .hasMessageContaining("INT32");
+  }
+
+  @Test
+  void aListConstraintOfIntDeclaresTheSixtyFourBitElement() {
+    database.command("opencypher", "CREATE CONSTRAINT FOR (n:Series) REQUIRE n.values IS :: LIST<INT>");
+    final var property = database.getSchema().getType("Series").getProperty("values");
+    assertThat(property.getType()).isEqualTo(Type.LIST);
+    assertThat(property.getOfType()).isEqualTo(Type.LONG.name());
   }
 }

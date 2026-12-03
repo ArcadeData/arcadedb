@@ -21,6 +21,8 @@ package com.arcadedb.query.opencypher;
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -122,6 +124,51 @@ class Issue14038RepeatedPropertyKeyTest extends TestHelper {
   }
 
   @Test
+  void aRepeatedKeyOnAVariableLengthRelationshipKeepsEveryEntry() {
+    // the chain 1 -> 2 -> 3 of weight 1: every relationship of the path answers every entry of the map
+    chainTheLastNode();
+    assertThat(ids("MATCH (a:B {id: 1})-[r:R*1..2 {w: 1, w: 2}]->(b) RETURN count(*) AS v")).containsExactly(0L);
+    assertThat(ids("MATCH (a:B {id: 1})-[r:R*1..2 {w: 2, w: 1}]->(b) RETURN count(*) AS v")).containsExactly(0L);
+    assertThat(ids("MATCH (a:B {id: 1})-[r:R*1..2 {w: 1, w: 1}]->(b) RETURN count(*) AS v")).containsExactly(2L);
+  }
+
+  @Test
+  void aRepeatedKeyInAShortestPathKeepsEveryEntry() {
+    chainTheLastNode();
+    // the first entry no relationship answers: the last one alone, which the pattern kept before, finds the path
+    assertThat(ids("MATCH p = shortestPath((a:B {id: 1})-[:R*1..3 {w: 2, w: 1}]->(b:B {id: 3})) RETURN count(p) AS v"))
+        .containsExactly(0L);
+    assertThat(ids("MATCH p = allShortestPaths((a:B {id: 1})-[:R*1..3 {w: 2, w: 1}]->(b:B {id: 3})) RETURN count(p) AS v"))
+        .containsExactly(0L);
+    assertThat(ids("MATCH p = shortestPath((a:B {id: 1})-[:R*1..3 {w: 1, w: 2}]->(b:B {id: 3})) RETURN count(p) AS v"))
+        .containsExactly(0L);
+    assertThat(ids("MATCH p = shortestPath((a:B {id: 1})-[:R*1..3 {w: 1, w: 1}]->(b:B {id: 3})) RETURN count(p) AS v"))
+        .containsExactly(1L);
+  }
+
+  @Test
+  void aRepeatedKeyInAQuantifiedPatternKeepsEveryEntry() {
+    chainTheLastNode();
+    assertThat(ids("MATCH (a:B {id: 1}) ((x)-[r:R {w: 2, w: 1}]->(y)){1,2} (b) RETURN count(*) AS v")).containsExactly(0L);
+    assertThat(ids("MATCH (a:B {id: 1}) ((x)-[r:R {w: 1, w: 2}]->(y)){1,2} (b) RETURN count(*) AS v")).containsExactly(0L);
+    assertThat(ids("MATCH (a:B {id: 1}) ((x)-[r:R {w: 1, w: 1}]->(y)){1,2} (b) RETURN count(*) AS v")).containsExactly(2L);
+    assertThat(ids("MATCH (a:B {id: 1}) ((x)-[r:R]->(y:B {id: 3, id: 2})){1,1} (b) RETURN count(*) AS v")).containsExactly(0L);
+  }
+
+  @Test
+  void aRepeatedKeyOfAnIndexedPropertyKeepsEveryEntry() {
+    database.getSchema().getType("B").createProperty("id", Type.LONG);
+    database.getSchema().getType("B").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, true, "id");
+
+    // the guard of the test: the first entry of the map is what the index answers, so the second one has to be checked after it
+    assertThat(planOf("MATCH (b:B {id: 1, id: 2}) RETURN b.id AS v")).containsAnyOf("NodeIndexSeek", "[index: B[id]]");
+    assertThat(ids("MATCH (b:B {id: 1, id: 2}) RETURN b.id AS v")).isEmpty();
+    assertThat(ids("MATCH (b:B {id: 2, id: 1}) RETURN b.id AS v")).isEmpty();
+    assertThat(ids("MATCH (b:B {id: 2, id: 2}) RETURN b.id AS v")).containsExactly(2L);
+    assertThat(ids("MATCH (a:B) MATCH (b:B {id: a.id, id: a.id + 1}) RETURN b.id AS v")).isEmpty();
+  }
+
+  @Test
   void aRepeatedKeyInAPatternPredicateKeepsEveryEntry() {
     assertThat(ids("MATCH (a:B {id: 1}) WHERE (a)-[:R]->(:B {id: 3, id: 2}) RETURN a.id AS v")).isEmpty();
     assertThat(ids("MATCH (a:B {id: 1}) WHERE (a)-[:R]->(:B {id: 2, id: 2}) RETURN a.id AS v")).containsExactly(1L);
@@ -140,6 +187,19 @@ class Issue14038RepeatedPropertyKeyTest extends TestHelper {
 
     database.transaction(() -> database.command("opencypher", "MERGE (:M {a: 1, a: 2})"));
     assertThat(ids("MATCH (x:M) RETURN x.a AS v")).containsExactly(2L);
+  }
+
+  /** Adds the relationship {@code (2)-[:R {w: 1}]->(3)} to the {@code (1)-[:R {w: 1}]->(2)} of the fixture. */
+  private void chainTheLastNode() {
+    database.transaction(() -> database.command("opencypher", "MATCH (b:B {id: 2}), (c:B {id: 3}) CREATE (b)-[:R {w: 1}]->(c)"));
+  }
+
+  private String planOf(final String query) {
+    try (final ResultSet rs = database.query("opencypher", "PROFILE " + query)) {
+      while (rs.hasNext())
+        rs.next();
+      return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+    }
   }
 
   private List<Long> ids(final String query) {

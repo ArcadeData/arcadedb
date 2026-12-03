@@ -62,6 +62,29 @@ class Issue14476ForeachAfterForeachRowOrderTest extends TestHelper {
   }
 
   @Test
+  void aWithBetweenTheTwoForeachClausesKeepsTheRowOrder() {
+    assertThat(valueAfter("MATCH (n:T) UNWIND [1, 2] AS i " + FIRST_ON_ROW_2 + " WITH n, i " + SECOND_ON_ROW_1)).isEqualTo("first");
+  }
+
+  @Test
+  void anUnwindBetweenTheTwoForeachClausesKeepsTheRowOrder() {
+    assertThat(valueAfter("MATCH (n:T) UNWIND [1, 2] AS i " + FIRST_ON_ROW_2 + " UNWIND [1] AS j " + SECOND_ON_ROW_1))
+        .isEqualTo("first");
+  }
+
+  @Test
+  void aSetBeforeTheTwoForeachClausesKeepsTheRowOrder() {
+    assertThat(valueAfter("MATCH (n:T) UNWIND [1, 2] AS i SET n.z = i " + FIRST_ON_ROW_2 + " " + SECOND_ON_ROW_1)).isEqualTo("first");
+  }
+
+  @Test
+  void aNestedForeachBodyOfPropertyWritesKeepsTheRowOrder() {
+    assertThat(valueAfter("MATCH (n:T) UNWIND [1, 2] AS i "
+        + "FOREACH (_ IN CASE WHEN i = 2 THEN [1] ELSE [] END | FOREACH (__ IN [1] | SET n.v = 'first')) "
+        + "FOREACH (_ IN CASE WHEN i = 1 THEN [1] ELSE [] END | FOREACH (__ IN [1] | REMOVE n.v))")).isEqualTo("first");
+  }
+
+  @Test
   void aSetThatTheForeachReadsStillRunsForEveryRowFirst() {
     // the control of the issue, the shape of #13120: the SET reads n.v, so every SET runs before the first FOREACH
     assertThat(valueAfter("MATCH (n:T) UNWIND [1, 2] AS i SET n.v = CASE WHEN i = 2 THEN 'first' ELSE n.v END "
