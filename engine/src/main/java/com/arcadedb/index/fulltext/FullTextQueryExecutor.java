@@ -159,6 +159,15 @@ public class FullTextQueryExecutor {
   // tests run sequentially in one fork, as FullTextSearch's own test counter.
   private static final AtomicLong postingsRead = new AtomicLong();
 
+  /** The order {@link #collectFuzzyMatches} matches the expansions in: the escaped keys first, then the plain ones, in key order. */
+  private static final Comparator<FuzzyExpansion> INDEX_WALK_ORDER = (a, b) -> {
+    final boolean aEscaped = isEscapedKey(a.key());
+    final boolean bEscaped = isEscapedKey(b.key());
+    if (aEscaped != bEscaped)
+      return aEscaped ? -1 : 1;
+    return compareCodePoints(a.key(), b.key());
+  };
+
   static long getPostingsReadForTesting() {
     return postingsRead.get();
   }
@@ -1154,15 +1163,6 @@ public class FullTextQueryExecutor {
       recordDocumentFrequency(expansion.key(), live);
     }
   }
-
-  /** The order {@link #collectFuzzyMatches} matches the expansions in: the escaped keys first, then the plain ones, in key order. */
-  private static final Comparator<FuzzyExpansion> INDEX_WALK_ORDER = (a, b) -> {
-    final boolean aEscaped = isEscapedKey(a.key());
-    final boolean bEscaped = isEscapedKey(b.key());
-    if (aEscaped != bEscaped)
-      return aEscaped ? -1 : 1;
-    return compareCodePoints(a.key(), b.key());
-  };
 
   private static boolean isEscapedKey(final String key) {
     return !key.isEmpty() && key.charAt(0) == FullTextKeys.ESCAPE;
