@@ -30,6 +30,7 @@ import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
@@ -39,6 +40,7 @@ import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -259,6 +261,21 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       assertThat(database.countType(V, false)).isEqualTo(2);
       assertThat(database.countType(E, false)).isEqualTo(1);
       assertThat(database.getSchema().getType(V).existsProperty("id")).isTrue();
+    }
+
+    @Test
+    void aBucketATypeKeepsForItsOwnUseIsRefusedAs400() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      final String vertexBucket = database.getSchema().getType(V).getBuckets(false).getFirst().getName();
+      final String edgeList = InternalBucketNaming.outEdgesBucketName(vertexBucket);
+      final long segments = database.countBucket(edgeList);
+      assertThat(segments).isPositive();
+
+      assertAnswer("TRUNCATE BUCKET " + edgeList, 400, InvalidArgumentException.class, "'" + V + "'");
+      assertAnswer("TRUNCATE BUCKET " + edgeList + " UNSAFE", 400, InvalidArgumentException.class, "TRUNCATE TYPE " + V);
+
+      assertThat(database.countBucket(edgeList)).isEqualTo(segments);
+      assertThat(database.countType(E, false)).isEqualTo(1);
     }
 
     @Test

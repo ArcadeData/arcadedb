@@ -59,6 +59,7 @@ import com.arcadedb.exception.DatabaseNotFoundException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.GraphBatchInProgressException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.InvalidDatabaseInstanceException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
@@ -2484,12 +2485,21 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
 
   @Override
   public boolean deleteEdgeSkippingEndpoint(final Edge edge, final RID skipEndpoint, final Vertex.DIRECTION skipDirection) {
-    return executeInReadLock(() -> deleteRecordNoLock(edge, skipEndpoint, skipDirection));
+    return executeInReadLock(() -> deleteRecordNoLock(edge, skipEndpoint, skipDirection, false));
   }
 
   @Override
   public boolean deleteRecordNoLock(final Record record) {
-    return deleteRecordNoLock(record, null, null);
+    return deleteRecordNoLock(record, null, null, false);
+  }
+
+  /**
+   * Deletes a record the graph engine keeps for the edge lists of the vertices: a segment of an edge list, a stripe directory. Only the
+   * graph engine calls it, when the vertex or the edge list that owns the record goes; a record named by any other caller goes through
+   * {@link #deleteRecordNoLock(Record)} and is refused there while a type keeps its bucket.
+   */
+  public void deleteEdgeListRecord(final Record record) {
+    executeInReadLock(() -> deleteRecordNoLock(record, null, null, true));
   }
 
   /**
@@ -2520,12 +2530,23 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
    *                         {@link #deleteEdgeSkippingEndpoint(Edge, RID, Vertex.DIRECTION)}). Ignored for any other
    *                         record type, and always {@code null} on the ordinary delete path.
    * @param skipEdgeDirection  the one list of {@code skipEdgeEndpoint} to leave alone, {@code null} for both of them
+   * @param byTheGraphEngine   whether the graph engine is removing the storage of an edge list ({@link #deleteEdgeListRecord(Record)})
    */
   private boolean deleteRecordNoLock(final Record record, final RID skipEdgeEndpoint,
-      final Vertex.DIRECTION skipEdgeDirection) {
+      final Vertex.DIRECTION skipEdgeDirection, final boolean byTheGraphEngine) {
     markModified();
     if (record.getIdentity() == null)
       throw new IllegalArgumentException("Cannot delete a non persistent record");
+
+    // THE STORAGE OF AN EDGE LIST IS REMOVED BY THE GRAPH ENGINE, WITH THE VERTEX OR THE EDGE LIST THAT OWNS IT. Named by a caller it is refused: the
+    // grants of its bucket are those of the vertex type, which say nothing of the edge types the list holds. A bucket no type keeps any more
+    // (issue #11335) is cleaned up record by record, as any other
+    if (!byTheGraphEngine && (record instanceof MutableEdgeSegment || record instanceof StripeDirectory)) {
+      final DocumentType keptBy = schema.getInvolvedTypeByBucketId(record.getIdentity().getBucketId());
+      if (keptBy != null)
+        throw new InvalidArgumentException("Cannot delete the record " + record.getIdentity() + ": it belongs to the edge lists of the type '"
+            + keptBy.getName() + "'. Delete the vertices or the edges instead");
+    }
 
     // AN EDGE RECORD THIS TRANSACTION ALREADY DELETED IS NOT DELETED A SECOND TIME (issue #12253). GraphEngine.deleteEdge ignores
     // the not-found of its physical delete, so the -1 folded below would drift the persisted record count behind count(*) and the
