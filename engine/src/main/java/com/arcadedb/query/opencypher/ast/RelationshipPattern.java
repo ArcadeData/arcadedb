@@ -46,6 +46,8 @@ public class RelationshipPattern implements PatternElement {
   private final Integer minHops;
   private final Integer maxHops;
   private final BooleanExpression whereExpression;
+  // the Cypher 25 dynamic types ($(expr)) of a CREATE / MERGE relationship, evaluated per row (issue #13982); empty everywhere else
+  private final List<Expression> dynamicTypes;
 
   public RelationshipPattern(final String variable, final List<String> types, final Direction direction,
       final Map<String, Object> properties, final Integer minHops, final Integer maxHops) {
@@ -61,6 +63,13 @@ public class RelationshipPattern implements PatternElement {
   public RelationshipPattern(final String variable, final List<String> types, final Direction direction,
       final Map<String, Object> properties, final String propertiesParameterName, final Integer minHops,
       final Integer maxHops, final BooleanExpression whereExpression) {
+    this(variable, types, null, direction, properties, propertiesParameterName, minHops, maxHops, whereExpression);
+  }
+
+  public RelationshipPattern(final String variable, final List<String> types, final List<Expression> dynamicTypes,
+      final Direction direction, final Map<String, Object> properties, final String propertiesParameterName, final Integer minHops,
+      final Integer maxHops, final BooleanExpression whereExpression) {
+    this.dynamicTypes = dynamicTypes != null ? dynamicTypes : Collections.emptyList();
     this.variable = variable;
     this.types = types != null ? types : Collections.emptyList();
     this.direction = direction != null ? direction : Direction.BOTH;
@@ -137,6 +146,20 @@ public class RelationshipPattern implements PatternElement {
    */
   public boolean hasTypes() {
     return !types.isEmpty();
+  }
+
+  /** The dynamic type expressions of a write clause's relationship ({@code -[r:$($t)]->}), empty when it has none. */
+  public List<Expression> getDynamicTypes() {
+    return dynamicTypes;
+  }
+
+  public boolean hasDynamicTypes() {
+    return !dynamicTypes.isEmpty();
+  }
+
+  /** A copy whose types are {@code resolved} and which has no dynamic type left: what a write clause runs with once the row decided them. */
+  public RelationshipPattern withResolvedTypes(final List<String> resolved) {
+    return new RelationshipPattern(variable, resolved, null, direction, properties, propertiesParameterName, minHops, maxHops, whereExpression);
   }
 
   /**

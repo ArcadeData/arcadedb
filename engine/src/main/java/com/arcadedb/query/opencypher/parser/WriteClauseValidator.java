@@ -72,10 +72,10 @@ final class WriteClauseValidator {
     checkNoLabelDisjunction(path, "CREATE");
     for (final RelationshipPattern rel : path.getRelationships()) {
       // CREATE relationships must specify exactly one type
-      if (!rel.hasTypes())
+      if (!rel.hasTypes() && !rel.hasDynamicTypes())
         throw new CommandParsingException("NoSingleRelationshipType: Relationships must have a type in CREATE");
-      // CREATE relationships must not have multiple types
-      if (rel.getTypes().size() > 1)
+      // CREATE relationships must not have multiple types (a dynamic type is counted when its row has decided it)
+      if (rel.getTypes().size() + rel.getDynamicTypes().size() > 1)
         throw new CommandParsingException("NoSingleRelationshipType: Relationships must have exactly one type in CREATE, got: " + rel.getTypes());
       // CREATE relationships must be directed
       if (rel.getDirection() == Direction.BOTH)
@@ -90,10 +90,10 @@ final class WriteClauseValidator {
     checkNoLabelDisjunction(path, "MERGE");
     for (final RelationshipPattern rel : path.getRelationships()) {
       // MERGE relationships must specify exactly one type
-      if (!rel.hasTypes())
+      if (!rel.hasTypes() && !rel.hasDynamicTypes())
         throw new CommandParsingException("NoSingleRelationshipType: Relationships must have a type in MERGE");
-      // MERGE relationships must not have multiple types
-      if (rel.getTypes().size() > 1)
+      // MERGE relationships must not have multiple types (a dynamic type is counted when its row has decided it)
+      if (rel.getTypes().size() + rel.getDynamicTypes().size() > 1)
         throw new CommandParsingException("NoSingleRelationshipType: Relationships must have exactly one type in MERGE, got: " + rel.getTypes());
       // MERGE cannot use variable-length patterns
       if (rel.isVariableLength())

@@ -1360,6 +1360,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
   public RelationshipPattern visitRelationshipPattern(final Cypher25Parser.RelationshipPatternContext ctx) {
     String variable = null;
     List<String> types = null;
+    List<Expression> writeDynamicTypes = null;
     Map<String, Object> properties = null;
     Integer minHops = null;
     Integer maxHops = null;
@@ -1386,14 +1387,15 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       types = extractLabels(ctx.labelExpression());
       // [r:$(expr)] in a read pattern: no static type filter can say it, so the whole type list is checked per relationship
       // through its inline predicate, which every hop kind evaluates. A write clause keeps refusing it (issue #11776)
-      final List<Expression> dynamicTypes = writeClause == null ?
-          ParserUtils.parseDynamicLabels(ctx.labelExpression(), expressionBuilder::parseExpression) : null;
-      if (dynamicTypes != null) {
+      final List<Expression> dynamicTypes = ParserUtils.parseDynamicLabels(ctx.labelExpression(), expressionBuilder::parseExpression);
+      if (dynamicTypes != null && writeClause == null) {
         if (variable == null)
           variable = ParserUtils.newLabelExpressionVariable();
         labelCheck = ParserUtils.dynamicLabelCheckOn(variable, types, dynamicTypes, ctx.labelExpression());
         types = null;
-      }
+      } else if (dynamicTypes != null)
+        // CREATE / MERGE: the type is decided per row by the step (issue #13982)
+        writeDynamicTypes = dynamicTypes;
     }
 
     // Properties
@@ -1431,7 +1433,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       whereExpression = booleans.parsePredicate(ctx.expression());
     whereExpression = ParserUtils.andLabelCheck(labelCheck, whereExpression);
 
-    return new RelationshipPattern(variable, types, direction, properties, propertiesParameterName, minHops, maxHops,
+    return new RelationshipPattern(variable, types, writeDynamicTypes, direction, properties, propertiesParameterName, minHops, maxHops,
         whereExpression);
   }
 
