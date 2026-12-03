@@ -86,6 +86,8 @@ final class SchemaValueNesting {
       case Iterable<?> iterable -> iterable;
       case JsonObject json -> json.asMap().values();
       case Object[] array -> Arrays.asList(array);
+      // written as a JSON array too: a level that holds no more
+      case Object array when array.getClass().isArray() -> Collections.emptyList();
       case null, default -> null;
     };
   }

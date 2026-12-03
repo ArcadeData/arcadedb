@@ -5774,7 +5774,8 @@ public class LocalSchema implements Schema {
     if (failure != null && failure.previousCopyOffered())
       message.append("The previous version of the schema in '").append(getPreviousSchemaCopyFile())
           .append("' can be used instead: close the database, keep a copy of '").append(SCHEMA_FILE_NAME).append("', copy '")
-          .append(SCHEMA_PREV_FILE_NAME).append("' over it and open the database again");
+          .append(SCHEMA_PREV_FILE_NAME).append("' over it and open the database again. It is read with the same checks, and the open "
+              + "reports why if it cannot be read either");
     else
       message.append("There is no usable previous version of the schema ('").append(SCHEMA_PREV_FILE_NAME).append("')");
 

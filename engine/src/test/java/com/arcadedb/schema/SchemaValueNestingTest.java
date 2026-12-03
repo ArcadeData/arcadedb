@@ -60,6 +60,14 @@ class SchemaValueNestingTest {
   }
 
   @Test
+  void aPrimitiveArrayCountsAsALevel() {
+    assertThat(SchemaValueNesting.isTooDeep(new long[] { 1, 2 })).isFalse();
+    assertThat(SchemaValueNesting.isTooDeep(nested(MAX_DEPTH - 1, false, new int[] { 1 }))).isFalse();
+    assertThat(SchemaValueNesting.isTooDeep(nested(MAX_DEPTH, false, new int[] { 1 }))).isTrue();
+    assertThat(SchemaValueNesting.isTooDeep(nested(MAX_DEPTH, true, new byte[] { 1 }))).isTrue();
+  }
+
+  @Test
   void aValueFarPastTheLimitIsAnsweredWithoutRecursingToItsEnd() {
     assertThat(SchemaValueNesting.isTooDeep(nested(200_000, false))).isTrue();
     assertThat(SchemaValueNesting.isTooDeep(nested(200_000, true))).isTrue();
@@ -155,7 +163,11 @@ class SchemaValueNestingTest {
   }
 
   private static Object nested(final int depth, final boolean lists) {
-    Object value = "leaf";
+    return nested(depth, lists, "leaf");
+  }
+
+  private static Object nested(final int depth, final boolean lists, final Object leaf) {
+    Object value = leaf;
     for (int i = 0; i < depth; i++) {
       if (lists) {
         final List<Object> level = new ArrayList<>(1);
