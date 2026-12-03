@@ -113,6 +113,27 @@ class PromQLEvaluationLimitsTest extends TestHelper {
   }
 
   @Test
+  void theWindowOfAFunctionIsGivenBackBeforeTheNextOperandIsRead() throws Exception {
+    createSeries("limits_left", 1, 60);
+    createSeries("limits_right", 1, 60);
+    // each window is 60 samples and a series: 61 elements. Once the left function has answered, only its one sample is held, so the
+    // right window fits beside it
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 100L);
+    final PromQLEvaluator evaluator = new PromQLEvaluator(getDatabaseInternal());
+
+    final InstantVector sum = (InstantVector) evaluator.evaluateInstant(
+        new PromQLParser("sum_over_time(limits_left[1m]) + sum_over_time(limits_right[1m])").parse(), 60_000L);
+    assertThat(sum.samples()).hasSize(1);
+    assertThat(sum.samples().getFirst().value()).isEqualTo(2 * 1830.0);
+
+    // and a window alone is still refused past the cap
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 40L);
+    assertThatThrownBy(() -> evaluator.evaluateInstant(
+        new PromQLParser("sum_over_time(limits_left[1m]) + sum_over_time(limits_right[1m])").parse(), 60_000L))
+        .isInstanceOf(HeapLimitExceededException.class).hasMessageContaining(CAP_KEY);
+  }
+
+  @Test
   void theSamplesOfARangeSelectorAreBoundedByTheElementsCap() throws Exception {
     createSeries("limits_window", 1, 300);
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 100L);

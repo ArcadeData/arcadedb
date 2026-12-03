@@ -175,8 +175,8 @@ public class PromQLEvaluator {
   // What one evaluation holds in memory, counted against arcadedb.queryMaxHeapElementsAllowedPerOp and charged to the heap budget the
   // running queries share (arcadedb.queryMaxHeapRAM), in two parts: the matrix a range query builds, which stays until the evaluation
   // ends, and what the scans of one step hold (the series of a selector, the samples of a range selector's window), which is given back
-  // when the step ends. The two are held to the cap together, as they are held in memory together. A series and a point each count as one
-  // element.
+  // when the step ends, and the window of a range function as soon as the function has read it. The two are held to the cap together,
+  // as they are held in memory together. A series and a point each count as one element.
   private CommandContext     heapContext;
   private OperationHeapLimit matrixHeap;
   private OperationHeapLimit stepHeap;
@@ -228,6 +228,19 @@ public class PromQLEvaluator {
     final OperationHeapLimit heap = stepHeap();
     heap.check(++stepElements + matrixElements);
     heap.charge(POINT_BYTES);
+  }
+
+  /**
+   * A range function has read its window: what the scans held beyond {@code heldBefore} elements and {@code heldBytesBefore} bytes is
+   * given back, and the sample per series the function answered is held in its place. The operand that is read next is held to the cap
+   * beside what is still alive, not beside a window that is garbage.
+   */
+  private void replaceWindowByAnswer(final long heldBefore, final long heldBytesBefore, final List<VectorSample> answer) {
+    stepElements = heldBefore;
+    if (stepHeap != null)
+      stepHeap.release(stepHeap.getChargedBytes() - heldBytesBefore);
+    for (final VectorSample sample : answer)
+      holdSeriesInStep(sample.labels());
   }
 
   /** The step is over: what its scans read is no longer held. */
@@ -656,6 +669,8 @@ public class PromQLEvaluator {
     if (isRangeFunction(name)) {
       // every function isRangeFunction() lists takes exactly one argument; quantile_over_time or predict_linear would not
       checkArgumentCount(name, fn.args().size(), 1, 1);
+      final long heldBefore = stepElements;
+      final long heldBytesBefore = stepHeap == null ? 0L : stepHeap.getChargedBytes();
       final PromQLResult argResult = evaluate(fn.args().getFirst(), evalTimeMs, queryStartMs, queryEndMs, stepMs, depth);
       if (!(argResult instanceof RangeVector rv))
         throw new IllegalArgumentException("expected type range vector in call to function \"" + name + "\", got "
@@ -681,6 +696,7 @@ public class PromQLEvaluator {
         samples.add(new VectorSample(functionKeepsMetricName(name) ? series.labels() : withoutMetricName(series.labels()), value,
             evalTimeMs));
       }
+      replaceWindowByAnswer(heldBefore, heldBytesBefore, samples);
       return new InstantVector(samples);
     }
 
