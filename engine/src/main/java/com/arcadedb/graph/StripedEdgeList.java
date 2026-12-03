@@ -607,7 +607,7 @@ public class StripedEdgeList extends EdgeLinkedList {
     final TransactionContext tx = database.getTransactionIfExists();
     if (tx != null)
       tx.poisonEdgeAppendPage(directory.getIdentity());
-    directory.delete();
+    database.getGraphEngine().deleteEdgeListRecord(directory);
   }
 
   /**
