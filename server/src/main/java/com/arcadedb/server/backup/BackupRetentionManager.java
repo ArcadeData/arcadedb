@@ -62,8 +62,14 @@ public class BackupRetentionManager {
   /** How long a partial archive must have gone unwritten before it is taken for what a backup cut by a crash left. */
   static final long STALE_PARTIAL_MILLIS = TimeUnit.HOURS.toMillis(1);
 
-  private static final FilenameFilter PARTIAL_FILE_FILTER =
-      (dir, name) -> name.endsWith(".zip" + PARTIAL_SUFFIX) && name.contains("-backup-");
+  /**
+   * Any partial archive, whatever the name in front of the suffix. A complete archive is taken for a backup only under the
+   * default {@code <db>-backup-<timestamp>.zip} name, because the retention policy reads its age from that name; a partial one
+   * has no such reader. An on-demand backup may carry a name of the caller's own ({@code BACKUP DATABASE 'mybackup.zip'}), and
+   * the partial it leaves when it is killed is as unreachable as any other, so asking for the default name here left it on disk
+   * for good (issue #13533).
+   */
+  private static final FilenameFilter PARTIAL_FILE_FILTER = (dir, name) -> name.endsWith(".zip" + PARTIAL_SUFFIX);
 
   private final String                            backupDirectory;
   private final Map<String, DatabaseBackupConfig> databaseConfigs;
@@ -199,24 +205,42 @@ public class BackupRetentionManager {
    * of the directory takes them for backups, so neither does the policy above. A backup that is still running keeps writing
    * its partial archive, so one left unwritten for {@link #STALE_PARTIAL_MILLIS} belongs to no running backup. The age, not a
    * lock, is what spares the archive another server is writing into a shared directory.
+   * <p>
+   * Static, and independent of any retention policy or registration, on purpose (issue #12530): the on-demand backups ({@code
+   * trigger backup}, SQL {@code BACKUP DATABASE}) write partial archives whether or not auto-backup is enabled, and with it off
+   * (the default) no retention runs, so this is the only thing that can remove what a crashed one left. The caller must hold the
+   * database's BACKUP slot, which is what keeps it from running next to a backup of that database on this server.
+   * <p>
+   * Every file named {@code *.zip.partial} in the directory is a candidate, not only one under the default archive name (issue
+   * #13533): the directory is the one this server keeps the backups of that database in, and a backup given a name of its own
+   * writes its partial there too.
+   *
+   * @param dbBackupDir the backup directory of ONE database; a missing one is nothing to sweep
+   *
+   * @return the number of partial archives deleted
    */
-  private void deleteStalePartialArchives(final File dbBackupDir) {
+  public static int deleteStalePartialArchives(final File dbBackupDir) {
     final File[] partials = dbBackupDir.listFiles(PARTIAL_FILE_FILTER);
     if (partials == null)
-      return;
+      return 0;
 
+    int deleted = 0;
     final long staleBefore = System.currentTimeMillis() - STALE_PARTIAL_MILLIS;
     for (final File partial : partials) {
-      if (partial.lastModified() >= staleBefore)
+      if (partial.lastModified() >= staleBefore || !partial.isFile())
         continue;
       try {
-        if (Files.deleteIfExists(partial.toPath()))
-          LogManager.instance().log(this, Level.INFO, "Deleted '%s', left by a backup that did not complete", partial.getName());
+        if (Files.deleteIfExists(partial.toPath())) {
+          ++deleted;
+          LogManager.instance().log(BackupRetentionManager.class, Level.INFO, "Deleted '%s', left by a backup that did not complete",
+              partial.getName());
+        }
       } catch (final IOException e) {
-        LogManager.instance().log(this, Level.WARNING, "Failed to delete '%s', left by a backup that did not complete: %s",
-            partial.getName(), e.getMessage());
+        LogManager.instance().log(BackupRetentionManager.class, Level.WARNING,
+            "Failed to delete '%s', left by a backup that did not complete: %s", partial.getName(), e.getMessage());
       }
     }
+    return deleted;
   }
 
   // Maximum number of backup files to process to prevent unbounded memory usage

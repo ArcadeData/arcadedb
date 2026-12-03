@@ -274,7 +274,7 @@ public class SourceDiscovery {
    * The sibling of {@link #resolveDelimiter} one line up, and it used to be the unguarded half of the pair: the
    * detection arm assigned {@code settings.typeIdProperty = "id"} unconditionally, so recognising N-Triples silently
    * discarded an explicit choice that names a real schema artefact - the property, its index and the
-   * {@code newEdgeByKeys} lookup all follow it - and did so without the INFO line the discarded delimiter gets
+   * lookup of every term all follow it - and did so without the INFO line the discarded delimiter gets
    * (issue #7891).
    */
   static String resolveTypeIdProperty(final String userTypeIdProperty) {
@@ -706,14 +706,21 @@ public class SourceDiscovery {
         // CARRIES INSIDE ITS VALUES (ISSUE #6946)
         if (bestSeparator.getKey() == ' ' && userDelimiter == null) {
           // CHECK IF IS A VECTOR EMBEDDING TEXT FILE
-          final String line2 = parser.isAvailable() ? readLine(parser) : "";
+          // THE SECOND LINE IS THE NEXT ONE THAT HAS CONTENT: THE IMPORTER SKIPS BLANK LINES, SO A BLANK ONE RIGHT AFTER THE
+          // HEADER (ISSUE #12772) MUST NOT HIDE THE FIRST EMBEDDING FROM THE SNIFFING
+          String line2;
+          do {
+            line2 = parser.isAvailable() ? readLine(parser) : "";
+          } while (line2.isBlank() && parser.isAvailable());
 
-          final String[] fields1 = line.split(" ");
-          final String[] fields2 = line2.split(" ");
+          // COUNTED THE WAY THE IMPORTER SPLITS A ROW: A LEADING, DOUBLED OR TRAILING SEPARATOR IS NO FIELD. String.split(" ")
+          // KEPT THE EMPTY ONES, SO "2  3" WAS NO WORD2VEC HEADER AND TWO GLOVE ROWS SPACED DIFFERENTLY FELL BACK TO CSV
+          final int fields1 = countSpaceSeparatedTokens(line);
+          final int fields2 = countSpaceSeparatedTokens(line2);
 
-          if (fields1.length == 2 && fields2.length > 2)
+          if (fields1 == 2 && fields2 > 2)
             format = new Word2VecImporterFormat();
-          else if (fields1.length == fields2.length)
+          else if (fields1 == fields2)
             format = new GloVeImporterFormat();
         }
 
@@ -734,6 +741,26 @@ public class SourceDiscovery {
 
     // UNKNOWN
     throw new ImportException("Cannot determine the file type. If it is a CSV file, please specify the header via settings");
+  }
+
+  /**
+   * The number of non-empty space-separated tokens of {@code line}, which is how the text embeddings importer reads a row
+   * (issue #12772): a leading, doubled or trailing separator is no token, and neither is the carriage return of a CRLF line
+   * ending. Counted in place, no array of substrings is built.
+   */
+  static int countSpaceSeparatedTokens(final CharSequence line) {
+    int tokens = 0;
+    boolean insideToken = false;
+    for (int i = 0; i < line.length(); ++i) {
+      final char c = line.charAt(i);
+      if (c == ' ' || c == '\r')
+        insideToken = false;
+      else if (!insideToken) {
+        insideToken = true;
+        ++tokens;
+      }
+    }
+    return tokens;
   }
 
   /**
@@ -846,7 +873,10 @@ public class SourceDiscovery {
   /**
    * The index just past an {@code <IRI>} starting at {@code pos}, or {@code -1}. The characters refused inside the
    * brackets are the ones N-Triples itself forbids there, which is what keeps an XML tag - {@code <a>} followed by
-   * text and {@code </a>} - from passing as a predicate.
+   * text and {@code </a>} - from passing as a predicate. A backslash is refused too, unless it begins a complete
+   * {@code \}{@code u} (4 hexadecimal digits) or {@code \}{@code U} (8) escape, the one escape N-Triples allows in an IRI and
+   * the one {@link RDFImporterFormat} decodes: refusing it left a file whose
+   * first statement has one to the delimited-text reading (issue #12049).
    */
   private static int endOfIri(final CharSequence line, final int pos, final int end) {
     if (pos >= end || line.charAt(pos) != '<')
@@ -855,10 +885,24 @@ public class SourceDiscovery {
       final char c = line.charAt(i);
       if (c == '>')
         return i > pos + 1 ? i + 1 : -1;
-      if (c <= ' ' || c == '<' || c == '"' || c == '{' || c == '}' || c == '|' || c == '^' || c == '`' || c == '\\')
+      if (c == '\\') {
+        final char kind = i + 1 < end ? line.charAt(i + 1) : 0;
+        final int digits = kind == 'u' ? 4 : kind == 'U' ? 8 : 0;
+        // THE DIGITS AND THEN THE CLOSING '>' STILL HAVE TO FIT BEFORE THE END OF THE LINE
+        if (digits == 0 || i + 1 + digits >= end)
+          return -1;
+        for (int d = i + 2; d <= i + 1 + digits; ++d)
+          if (!isAsciiHexDigit(line.charAt(d)))
+            return -1;
+        i += 1 + digits;
+      } else if (c <= ' ' || c == '<' || c == '"' || c == '{' || c == '}' || c == '|' || c == '^' || c == '`')
         return -1;
     }
     return -1;
+  }
+
+  private static boolean isAsciiHexDigit(final char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
   }
 
   /** The index just past a {@code _:blank} node label starting at {@code pos}, or {@code -1}. */

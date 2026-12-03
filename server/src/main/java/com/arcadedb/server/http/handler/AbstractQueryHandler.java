@@ -29,6 +29,7 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.facet.FacetResults;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.ExecutionPlan;
@@ -42,15 +43,21 @@ import com.arcadedb.serializer.JsonGraphSerializer;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.serializer.json.NonFiniteNumbers;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.Headers;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.*;
+import java.util.function.Function;
 import java.util.logging.Level;
 
 import static com.arcadedb.schema.Property.RID_PROPERTY;
@@ -100,6 +107,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * the log: the leading characters are what identifies the query for an operator.
    */
   private static final int MAX_LOGGED_COMMAND_CHARS = 120;
+  /** How far past {@link #MAX_LOGGED_COMMAND_CHARS} the mask looks, for a value that starts before the cap and ends after it. */
+  private static final int LOGGED_COMMAND_MASKING_MARGIN = 256;
 
   /**
    * Outcome of serializing a {@link ResultSet} into an HTTP response: how many rows reached the response and
@@ -247,28 +256,34 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
   }
 
   /**
-   * Prepares a client-supplied command to be echoed in a log line: caps the length so a large payload cannot
-   * flood the log, and replaces control characters with a space so an embedded line break cannot forge log
+   * Prepares a client-supplied command to be echoed in a log line: masks the values after the keywords that introduce a
+   * credential ({@link RunningQuery#maskCredentials}), the way the running-query listing does, caps the length so a large
+   * payload cannot flood the log, and replaces control characters with a space so an embedded line break cannot forge log
    * lines of its own. Same concern - and same shape - as
-   * {@link AbstractServerHttpHandler#sanitizeRequestId(String)} for the {@code X-Request-Id} header; allocates
-   * only when the command actually needs cleaning. Package-private for direct unit testing.
+   * {@link AbstractServerHttpHandler#sanitizeRequestId(String)} for the {@code X-Request-Id} header. The mask is applied before
+   * the cap, to the start of the command and a margin past it, so the cap cannot split a value and leave its start in the line,
+   * and a command of any size costs the same; it allocates only when the command needs masking or cleaning. Package-private for
+   * direct unit testing.
    */
   static String abbreviateForLog(final String command) {
     if (command == null)
       return null;
-    final int len = Math.min(command.length(), MAX_LOGGED_COMMAND_CHARS);
+    final boolean partial = command.length() > MAX_LOGGED_COMMAND_CHARS + LOGGED_COMMAND_MASKING_MARGIN;
+    final String masked = RunningQuery.maskCredentials(
+        partial ? command.substring(0, MAX_LOGGED_COMMAND_CHARS + LOGGED_COMMAND_MASKING_MARGIN) : command);
+    final int len = Math.min(masked.length(), MAX_LOGGED_COMMAND_CHARS);
     StringBuilder cleaned = null;
     for (int i = 0; i < len; i++) {
-      final char c = command.charAt(i);
+      final char c = masked.charAt(i);
       if (c < 0x20 || c == 0x7F) {
         if (cleaned == null)
-          cleaned = new StringBuilder(len).append(command, 0, i);
+          cleaned = new StringBuilder(len).append(masked, 0, i);
         cleaned.append(' ');
       } else if (cleaned != null)
         cleaned.append(c);
     }
-    final String result = cleaned != null ? cleaned.toString() : command.substring(0, len);
-    return command.length() > MAX_LOGGED_COMMAND_CHARS ? result + "..." : result;
+    final String result = cleaned != null ? cleaned.toString() : masked.substring(0, len);
+    return partial || masked.length() > MAX_LOGGED_COMMAND_CHARS ? result + "..." : result;
   }
 
   /**
@@ -670,8 +685,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * <p>
    * That pending row comes from a different place on the two surfaces, and both are exact. The GET endpoint runs
    * the query as written, so a lazy result set still has rows of its own when the cap bites. The POST endpoints
-   * rewrite the command to push a LIMIT down, which would otherwise make the engine stop at exactly the cap and
-   * leave the truncation undetectable, so what they push down is one row above it (see
+   * hand the engine the cap as a bound on the rows the caller reads, which would otherwise make the engine stop at
+   * exactly the cap and leave the truncation undetectable, so what they hand over is one row above it (see
    * {@link PostCommandHandler#truncationProbeLimit(int)}).
    */
   private static boolean isTruncated(final ResultSet qResult, final int limit, final int serialized) {
@@ -810,13 +825,25 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
   private static final int MAX_TYPED_MARKER_DEPTH = 32;
 
   /**
-   * Decodes typed JSON markers ({@code $bytes}, {@code $int8}, {@code $date}) in {@code paramMap} into
-   * {@code byte[]} so HTTP/JSON clients can route int8 query vectors through the encoding-aware
-   * vector path (#4135). Returns the original map reference when nothing was rewritten.
-   * <p>
-   * {@code $bytes} accepts standard or URL-safe base64 (RFC 4648 sections 4 and 5); {@code $int8}
-   * accepts a {@link List} of {@link Number}, {@code float[]}, {@code double[]}, {@code int[]}, or
-   * {@code long[]} of values in {@code [-128, 127]}.
+   * Decodes typed JSON markers in {@code paramMap} into the Java value JSON cannot carry, so a parameter sent over HTTP
+   * is bound with the type the embedded API binds it with. Returns the original map reference when nothing was rewritten.
+   * <ul>
+   * <li>{@code $bytes}: standard or URL-safe base64 (RFC 4648 sections 4 and 5) to {@code byte[]}</li>
+   * <li>{@code $int8}: a {@link List} of {@link Number}, {@code float[]}, {@code double[]}, {@code int[]}, or
+   * {@code long[]} of values in {@code [-128, 127]} to {@code byte[]}, to route int8 query vectors through the
+   * encoding-aware vector path (#4135)</li>
+   * <li>{@code $date}: an ISO-8601 date to {@link LocalDate} (issue #10908)</li>
+   * <li>{@code $rid}: a record id ({@code #12:0}) to a {@link RID}, so it is bound as a link rather than as text</li>
+   * <li>{@code $decimal}: the decimal text of a {@link BigDecimal}, scale included, rather than a JSON number a parser reads
+   * as a double</li>
+   * <li>{@code $datetime}: epoch milliseconds to a {@link Date}</li>
+   * <li>{@code $double}, {@code $float}: {@code NaN}, {@code PosInfinity} or {@code NegInfinity} (the spelling of
+   * {@link NonFiniteNumbers}) to the non-finite {@link Double} or {@link Float}, which JSON has no number for</li>
+   * <li>{@code $localDateTime}, {@code $instant}, {@code $zonedDateTime}: ISO-8601 text to {@link LocalDateTime},
+   * {@link Instant} and {@link ZonedDateTime}, nanoseconds and zone kept</li>
+   * </ul>
+   * The last five are what the Java remote client sends for those types (issue #12187): as plain JSON they reached the engine
+   * as a STRING, a DOUBLE and LONG epoch milliseconds.
    * <p>
    * A marker that does not decode is refused with a {@link RequestRefusedBeforeExecutionException}: it is read from the request
    * alone, so it fails before a statement reaches the engine and must leave the session's transaction as it was (issue #9852).
@@ -849,6 +876,23 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         return decodeInt8Marker(only.getValue());
       if ("$date".equals(only.getKey()))
         return decodeDateMarker(only.getValue());
+      if ("$rid".equals(only.getKey()))
+        return decodeRidMarker(only.getValue());
+      if ("$decimal".equals(only.getKey()))
+        return decodeDecimalMarker(only.getValue());
+      if ("$datetime".equals(only.getKey()))
+        return decodeDateTimeMarker(only.getValue());
+      if ("$double".equals(only.getKey()))
+        return decodeNonFiniteMarker("$double", only.getValue());
+      if ("$float".equals(only.getKey()))
+        // Narrowing keeps the three values exactly: NaN stays NaN and an infinity keeps its sign
+        return decodeNonFiniteMarker("$float", only.getValue()).floatValue();
+      if ("$localDateTime".equals(only.getKey()))
+        return decodeTemporalMarker("$localDateTime", only.getValue(), LocalDateTime::parse);
+      if ("$instant".equals(only.getKey()))
+        return decodeTemporalMarker("$instant", only.getValue(), Instant::parse);
+      if ("$zonedDateTime".equals(only.getKey()))
+        return decodeTemporalMarker("$zonedDateTime", only.getValue(), ZonedDateTime::parse);
     }
     if (value instanceof Map<?, ?> m) {
       Map<String, Object> rewritten = null;
@@ -908,6 +952,73 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     } catch (final DateTimeParseException e) {
       throw new RequestRefusedBeforeExecutionException("Parameter '$date' is not a valid ISO-8601 date: " + e.getMessage(), e);
     }
+  }
+
+  private static RID decodeRidMarker(final Object payload) {
+    if (!(payload instanceof String text) || !RID.is(text))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '$rid' value must be a record id such as '#12:0', found " + describeMarkerPayload(payload));
+    try {
+      return new RID(text);
+    } catch (final NumberFormatException e) {
+      // RID.is() only checks for digit runs: a bucket id beyond an int or a position beyond a long gets here
+      throw new RequestRefusedBeforeExecutionException("Parameter '$rid' is not a valid record id: " + abbreviateMarkerText(text), e);
+    }
+  }
+
+  /**
+   * The decimal goes through the same limits as a JSON number token ({@link JSONObject#isSafeBigNumber(String)}): {@code 1E+999999999}
+   * is a few bytes that {@code :p + 1} would expand into a billion digits, and a request has no other way to say it.
+   */
+  private static BigDecimal decodeDecimalMarker(final Object payload) {
+    if (!(payload instanceof String text))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '$decimal' value must be the decimal number as a string, found " + describeMarkerPayload(payload));
+    if (!JSONObject.isSafeBigNumber(text))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '$decimal' is too large: " + text.length() + " characters or an exponent beyond 1000");
+    try {
+      return new BigDecimal(text);
+    } catch (final NumberFormatException e) {
+      throw new RequestRefusedBeforeExecutionException("Parameter '$decimal' is not a valid decimal number: " + abbreviateMarkerText(text), e);
+    }
+  }
+
+  /** {@code NaN}, {@code PosInfinity} or {@code NegInfinity}: the three doubles a JSON number cannot be, as {@link NonFiniteNumbers} spells them. */
+  private static Double decodeNonFiniteMarker(final String marker, final Object payload) {
+    final Double value = payload instanceof String text ? NonFiniteNumbers.decode(text) : null;
+    if (value == null)
+      throw new RequestRefusedBeforeExecutionException("Parameter '" + marker + "' value must be one of NaN, PosInfinity, NegInfinity, found "
+          + (payload instanceof String text ? abbreviateMarkerText(text) : describeMarkerPayload(payload)));
+    return value;
+  }
+
+  private static Date decodeDateTimeMarker(final Object payload) {
+    // A JSON integer beyond the long range is a BigDecimal, whose longValue() would keep only the low 64 bits
+    if (!(payload instanceof Integer || payload instanceof Long))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '$datetime' value must be epoch milliseconds as an integer, found " + describeMarkerPayload(payload));
+    return new Date(((Number) payload).longValue());
+  }
+
+  private static Object decodeTemporalMarker(final String marker, final Object payload, final Function<String, Object> parser) {
+    if (!(payload instanceof String text))
+      throw new RequestRefusedBeforeExecutionException(
+          "Parameter '" + marker + "' value must be an ISO-8601 string, found " + describeMarkerPayload(payload));
+    try {
+      return parser.apply(text);
+    } catch (final DateTimeParseException e) {
+      throw new RequestRefusedBeforeExecutionException("Parameter '" + marker + "' is not valid ISO-8601: " + e.getMessage(), e);
+    }
+  }
+
+  private static String describeMarkerPayload(final Object payload) {
+    return payload == null ? "null" : payload.getClass().getSimpleName();
+  }
+
+  /** A marker text as it goes into an error message: the request is bounded, but the answer need not repeat all of it. */
+  private static String abbreviateMarkerText(final String text) {
+    return text.length() <= 64 ? text : text.substring(0, 64) + "... (" + text.length() + " characters)";
   }
 
   private static byte[] decodeBytesMarker(final Object payload) {
