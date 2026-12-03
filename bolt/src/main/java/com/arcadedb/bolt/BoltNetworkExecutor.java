@@ -2083,6 +2083,7 @@ public class BoltNetworkExecutor extends Thread {
     if (stream.syntheticResults == null || !BoltSystemProcedures.isShowDatabasesQuery(BoltSystemProcedures.normalize(query)))
       return;
     final String named = ShowCommandTail.namedDatabase(database, query, params);
+    // The name is compared as spelled, the way the server looks a database up by name. The rows are the mutable list the listing built
     if (named != null)
       stream.syntheticResults.removeIf(row -> !named.equals(row.getFirst()));
   }
