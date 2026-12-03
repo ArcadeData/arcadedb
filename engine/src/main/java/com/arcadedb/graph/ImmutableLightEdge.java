@@ -95,8 +95,13 @@ public class ImmutableLightEdge extends ImmutableDocument implements LightEdge {
     return null;
   }
 
+  /**
+   * A lightweight edge has no record, so there is nothing to make mutable. A caller of {@code modify()} on an edge is about to
+   * change a property (SET, REMOVE, UPDATE, onMatchProps), and {@code modify()} cannot know that the change turns out to be empty,
+   * so it is refused like any property write on a lightweight edge (issue #12871).
+   */
   public MutableEdge modify() {
-    throw new IllegalStateException("Lightweight edges cannot be modified");
+    throw GraphEngine.lightweightEdgeCannotHaveProperties(getTypeName());
   }
 
 
@@ -159,6 +164,11 @@ public class ImmutableLightEdge extends ImmutableDocument implements LightEdge {
   @Override
   public Map<String, Object> toMap(final boolean includeMetadata) {
     return includeMetadata ? lightEdgeMetadata() : new LinkedHashMap<>();
+  }
+
+  @Override
+  public Map<String, Object> toMapReportingDamage(final String[] damage) {
+    return new LinkedHashMap<>();
   }
 
   @Override

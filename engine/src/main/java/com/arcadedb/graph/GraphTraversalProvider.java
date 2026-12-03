@@ -19,6 +19,7 @@
 package com.arcadedb.graph;
 
 import com.arcadedb.database.RID;
+import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.function.IntConsumer;
 
@@ -122,6 +123,19 @@ public interface GraphTraversalProvider {
    * Returns the name of this provider.
    */
   String getName();
+
+  /**
+   * Whether {@code user} may read every record this provider holds: the vertices and edges of every type it covers, in every
+   * bucket. A provider answers a query on behalf of the user who runs it without loading a record, so it skips the per-bucket
+   * read check the record path makes; it is offered only to a user who would pass that check for all of it, and any other user is
+   * answered from the records ({@link GraphTraversalProviderRegistry}). A {@code null} user (embedded use, an internal caller) may
+   * read everything.
+   * <p>
+   * The default allows only a {@code null} user: a provider that cannot tell what it holds is never served to a bound user.
+   */
+  default boolean isReadableBy(final SecurityDatabaseUser user) {
+    return user == null;
+  }
 
   /**
    * Returns true if this provider covers the given vertex type.
@@ -599,7 +613,10 @@ public interface GraphTraversalProvider {
   }
 
   /**
-   * Bulk degree computation: fills {@code degrees[nodeId]} with the edge count for each node.
+   * Bulk degree computation: fills {@code degrees[nodeId]} with the number of edges of {@code edgeTypes} (sub-types included,
+   * every edge type when none is given) each node has in {@code direction}. An edge is counted once, whichever of the types asked
+   * it matches, as {@link #countEdges} counts it: asked for a type and its sub-type, the sub-type's edges are not counted twice
+   * (issue #12075).
    * <p>
    * Default implementation calls {@link #countEdges} per node. CSR-backed providers override
    * this to compute degrees directly from offset arrays in a single pass, avoiding per-node
@@ -608,8 +625,8 @@ public interface GraphTraversalProvider {
    * For star-join queries (Q4/Q7), this reduces 5M × 150ns/call = 750ms to a single
    * array scan at ~5M × 2ns = 10ms per edge type.
    */
-  default void getDegrees(final int[] degrees, final Vertex.DIRECTION direction, final String edgeType) {
+  default void getDegrees(final int[] degrees, final Vertex.DIRECTION direction, final String... edgeTypes) {
     for (int v = 0; v < degrees.length; v++)
-      degrees[v] = (int) countEdges(v, direction, edgeType);
+      degrees[v] = (int) countEdges(v, direction, edgeTypes);
   }
 }

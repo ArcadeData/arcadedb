@@ -723,8 +723,11 @@ public class JSONObject implements Map<String, Object> {
    * a later {@code toBigInteger()}, {@code toPlainString()} or integer conversion would expand into gigabytes, and a token of
    * thousands of digits costs superlinear time to parse: beyond these limits the token is refused (a {@link JSONException}, HTTP 400)
    * rather than stored as an {@code Infinity} that the writers turn into {@code null}.
+   * <p>
+   * Public so that a decimal arriving by another road than a JSON number token (the {@code $decimal} marker of the HTTP query
+   * parameters) is held to the same limits instead of reaching {@code new BigDecimal(text)} unchecked.
    */
-  static boolean isSafeBigNumber(final String token) {
+  public static boolean isSafeBigNumber(final String token) {
     if (token.length() > MAX_BIG_NUMBER_TOKEN_LENGTH)
       return false;
     for (int i = 0; i < token.length(); i++) {
@@ -732,9 +735,10 @@ public class JSONObject implements Map<String, Object> {
       if (c == 'e' || c == 'E') {
         long exponent = 0;
         for (int j = i + 1; j < token.length(); j++) {
-          final char d = token.charAt(j);
-          if (d >= '0' && d <= '9') {
-            exponent = exponent * 10 + (d - '0');
+          // THE DIGITS OF EVERY SCRIPT, AS BigDecimal READS THEM
+          final int digit = Character.digit(token.charAt(j), 10);
+          if (digit >= 0) {
+            exponent = exponent * 10 + digit;
             // STOP BEFORE A LONG EXPONENT WRAPS AROUND TO A SMALL ONE (1e18446744073709551617) AND REACHES new BigDecimal(), WHICH REFUSES IT
             if (exponent > MAX_BIG_NUMBER_EXPONENT)
               return false;

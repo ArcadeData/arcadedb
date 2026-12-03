@@ -495,14 +495,16 @@ class PostgresCatalogTest {
     return PostgresCatalog.resolveProbe(query, database, USER, null, parameters);
   }
 
+  // Regression: #13730
   @Test
-  void aBoundParameterWithNoLiteralFormLeavesItsPredicateUnread() {
-    // A null parameter cannot be written inline, so the predicate around it is not read - and an unreadable
-    // predicate does not remove rows.
-    final PostgresCatalog.Answer answer = resolveRaw("SELECT relname FROM pg_class WHERE relname LIKE $1",
-        (Object) null);
-
-    assertThat(names(answer.rows, "relname")).containsExactly("Article", "Author");
+  void aBoundNullParameterIsTheValueNull() {
+    // A NULL the client bound used to be left in place as $1, which no predicate can be read around: this filter then kept every
+    // row, and the same parameter in a join refused the query. It is the value NULL, as PostgreSQL reads it: nothing is LIKE it
+    assertThat(resolveRaw("SELECT relname FROM pg_class WHERE relname LIKE $1", (Object) null).rows).isEmpty();
+    assertThat(names(resolveRaw("SELECT relname FROM pg_class WHERE $1 IS NULL OR relname LIKE $1", (Object) null).rows, "relname"))
+        .containsExactly("Article", "Author");
+    assertThat(names(resolveRaw("SELECT relname FROM pg_class WHERE relname = $1 OR $2 AND relname LIKE 'Art%'", null, true).rows,
+        "relname")).containsExactly("Article");
   }
 
   @Test

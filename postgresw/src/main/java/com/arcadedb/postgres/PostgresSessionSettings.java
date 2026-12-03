@@ -20,6 +20,7 @@ package com.arcadedb.postgres;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.server.ErrorConcealment;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -119,6 +120,9 @@ final class PostgresSessionSettings {
   private static final String  DEFAULT_DATE_ORDER  = "MDY";
   private static final Pattern DURATION            = Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*(us|ms|s|min|h|d)?", Pattern.CASE_INSENSITIVE);
   private static final Pattern DATESTYLE_SEPARATOR = Pattern.compile("[,\\s]+");
+  /** The most characters of one client text a log record shows, the mark of a cut included. */
+  static final int MAX_LOGGED_TEXT = 256;
+  private static final String TRUNCATED_MARK = "...";
 
   /**
    * A parsed {@code SET [SESSION | LOCAL] <name> = <value>}, {@code RESET <name>} or {@code RESET ALL}. A null
@@ -257,8 +261,24 @@ final class PostgresSessionSettings {
         resetValues.put(key, normalized);
       ++version;
     } catch (final SettingException e) {
-      LogManager.instance().log(this, Level.INFO, "Ignoring startup parameter %s='%s': %s", name, value, e.getMessage());
+      if (LogManager.instance().isLoggable(this, Level.FINE))
+        LogManager.instance()
+            .log(this, Level.FINE, "Ignoring startup parameter %s='%s': %s", loggedText(name), loggedText(value), loggedText(e.getMessage()));
     }
+  }
+
+  /**
+   * A text the client sent as a log record shows it: on one line and no longer than {@link #MAX_LOGGED_TEXT} characters, the
+   * cut marked. The same instance when there is nothing to change. Package-private so that a test states its limits.
+   */
+  static String loggedText(final String text) {
+    if (text == null || text.length() <= MAX_LOGGED_TEXT)
+      return ErrorConcealment.singleLine(text);
+
+    final int kept = MAX_LOGGED_TEXT - TRUNCATED_MARK.length();
+    // Never between the two halves of a surrogate pair
+    final int end = Character.isHighSurrogate(text.charAt(kept - 1)) ? kept - 1 : kept;
+    return ErrorConcealment.singleLine(text.substring(0, end)) + TRUNCATED_MARK;
   }
 
   /**
@@ -741,6 +761,8 @@ final class PostgresSessionSettings {
   private String parseDateOrder(final String value) {
     String order = null;
     boolean german = false;
+    // The first output style that is not applied: noted once for the whole value, whatever the number of its tokens
+    String unsupportedOutput = null;
     for (final String token : DATESTYLE_SEPARATOR.split(value.trim())) {
       final String style = token.toUpperCase(Locale.ENGLISH);
       switch (style) {
@@ -748,7 +770,8 @@ final class PostgresSessionSettings {
       }
       case "SQL", "POSTGRES", "GERMAN" -> {
         german |= "GERMAN".equals(style);
-        LogManager.instance().log(this, Level.INFO, "DateStyle output '%s' not supported, dates are sent as ISO", token);
+        if (unsupportedOutput == null)
+          unsupportedOutput = style;
       }
       case "MDY", "US", "NONEURO", "NONEUROPEAN" -> order = "MDY";
       case "DMY", "EURO", "EUROPEAN" -> order = "DMY";
@@ -756,6 +779,8 @@ final class PostgresSessionSettings {
       default -> throw new SettingException("invalid value for parameter \"DateStyle\": \"" + value + "\"", "22023"); // invalid_parameter_value
       }
     }
+    if (unsupportedOutput != null && LogManager.instance().isLoggable(this, Level.FINE))
+      LogManager.instance().log(this, Level.FINE, "DateStyle output '%s' not supported, dates are sent as ISO", unsupportedOutput);
     if (order != null)
       return order;
     return german ? "DMY" : currentDateOrder();

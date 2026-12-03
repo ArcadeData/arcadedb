@@ -101,6 +101,22 @@ public class Expression extends SimpleNode {
     return value;
   }
 
+  /**
+   * Whether the expression is a bare read of one member of the record, a property or a record attribute, with no modifier: not a
+   * context variable, not a function or a method, not a traversal. Such a read is cheap, has no side effect and cannot throw.
+   */
+  public boolean isPlainMemberRead() {
+    return mathExpression != null && mathExpression.isPlainMemberRead();
+  }
+
+  /**
+   * Whether the expression is a {@link #isPlainMemberRead() plain member read} or a {@link #isLiteral(boolean) literal or a
+   * parameter}: an operand an equality can compare on any record without invoking anything (issue #13962).
+   */
+  public boolean isCheapOperand() {
+    return isPlainMemberRead() || isLiteral(true);
+  }
+
   public boolean isBaseIdentifier() {
     if (mathExpression != null) {
       return mathExpression.isBaseIdentifier();
@@ -585,6 +601,15 @@ public class Expression extends SimpleNode {
     } else {
       throw new CommandExecutionException("Cannot apply REMOVE " + this);
     }
+  }
+
+  /**
+   * Stores {@code value} where this expression reads from, so the items {@code REMOVE <this> = <value>} took out of an array
+   * (ARRAY_OF_LONGS / ARRAY_OF_DOUBLES), which cannot lose items in place, are taken out of what is stored. Answers false, and
+   * stores nothing, when the expression does not name a place that can be written (issue #12896).
+   */
+  public boolean writeBack(final ResultInternal result, final Object value, final CommandContext context) {
+    return !isNull && rid == null && mathExpression != null && mathExpression.writeBack(result, value, context);
   }
 
   public boolean isCount() {
