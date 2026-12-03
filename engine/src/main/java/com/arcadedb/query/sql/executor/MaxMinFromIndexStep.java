@@ -145,7 +145,7 @@ public class MaxMinFromIndexStep extends AbstractExecutionStep {
     final RangeIndex index = part.index();
     // Reading the index's own key range directly never loads a record through its bucket, so apply the same
     // per-type read check a normal record load would go through.
-    SecurityHelper.checkAccessOnIndex((DatabaseInternal) context.getDatabase(), index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    checkReadAccess((DatabaseInternal) context.getDatabase(), index);
     // For MAX: iterate descending (false), for MIN: iterate ascending (true)
     // The first non-null key of a record of the target is the result
     final IndexCursor cursor = openCursor(index, part.max());
@@ -176,6 +176,21 @@ public class MaxMinFromIndexStep extends AbstractExecutionStep {
       // registered here would keep a retired file alive until the next database restart.
       if (cursor != null)
         cursor.close();
+    }
+  }
+
+  /**
+   * Asks the read grant on every bucket whose entries the step reads, the buckets of the target's subtypes included, as the scan
+   * the step replaces does. A sibling of the target is not asked: its entries are not read. Asked for the index of every MIN or
+   * MAX part: a row assembled from several indexes reads each of them.
+   */
+  private void checkReadAccess(final DatabaseInternal database, final RangeIndex index) {
+    if (bucketIds == null)
+      SecurityHelper.checkAccessOnIndexEntries(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    else {
+      SecurityHelper.checkAccessOnIndex(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+      for (final int bucketId : bucketIds)
+        database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.READ_RECORD);
     }
   }
 
@@ -218,5 +233,11 @@ public class MaxMinFromIndexStep extends AbstractExecutionStep {
   @Override
   public boolean canBeCached() {
     return true;
+  }
+
+  @Override
+  public ExecutionStep copy(final CommandContext context) {
+    // the parts are immutable and the constructor copies both arrays, so the copy shares nothing mutable with this step
+    return new MaxMinFromIndexStep(Arrays.asList(parts), typeName, bucketIds, context);
   }
 }

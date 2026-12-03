@@ -19,6 +19,7 @@
 package com.arcadedb.function.temporal;
 
 import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.cypher.CypherFunctionHelper.Clock;
 
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.StatelessFunction;
@@ -26,12 +27,14 @@ import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalTime;
 import com.arcadedb.query.opencypher.temporal.CypherTime;
+import com.arcadedb.query.opencypher.temporal.TemporalMapFields;
+import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.time.DateTimeException;
-import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.Map;
 
 /**
@@ -39,6 +42,22 @@ import java.util.Map;
  */
 @SuppressWarnings("unchecked")
 public class LocalTimeConstructorFunction implements StatelessFunction {
+  private final Clock clock;
+
+  /** The statement clock: {@code localtime()} and {@code localtime.statement()}. */
+  public LocalTimeConstructorFunction() {
+    this(Clock.STATEMENT);
+  }
+
+  /**
+   * @param clock {@code Clock.TRANSACTION} for {@code localtime.transaction()}, which answers the same instant in every statement of a transaction
+   *              (issue #13852), {@code Clock.REALTIME} for {@code localtime.realtime()}, which reads the wall clock at each evaluation
+   *              (issue #13853)
+   */
+  public LocalTimeConstructorFunction(final Clock clock) {
+    this.clock = clock;
+  }
+
   @Override
   public String getName() {
     return "localtime";
@@ -60,7 +79,7 @@ public class LocalTimeConstructorFunction implements StatelessFunction {
     // No argument means "now". checkArity() lets a null array through for a zero-minimum function, so treat it as empty
     // rather than dereferencing it (issue #5602).
     if (args == null || args.length == 0)
-      return CypherFunctionHelper.getStatementTime(context).get("localtime");
+      return CypherFunctionHelper.getClockValue(context, "localtime", clock);
     if (args[0] == null)
       return null;
     if (args[0] instanceof String) {
@@ -69,7 +88,7 @@ public class LocalTimeConstructorFunction implements StatelessFunction {
         return CypherLocalTime.parse(str);
       } catch (final Exception e) {
         try {
-          return new CypherLocalTime(CypherFunctionHelper.getStatementTime(context, ZoneId.of(str)).toLocalTime());
+          return new CypherLocalTime(CypherFunctionHelper.getClockTime(context, ZoneId.of(str), clock).toLocalTime());
         } catch (final Exception e2) {
           // Neither a valid local time nor a valid timezone: determined entirely by the supplied string, so it
           // is a client error (HTTP 400) rather than a CommandExecutionException (HTTP 500). See issue #5910.
@@ -77,24 +96,32 @@ public class LocalTimeConstructorFunction implements StatelessFunction {
         }
       }
     }
-    if (args[0] instanceof Map)
+    if (args[0] instanceof Map) {
+      final Map<String, Object> map = TemporalMapFields.canonicalKeys((Map<String, Object>) args[0]);
+      // A map holding only a timezone is the current localtime in that zone (issue #12297): it used to read as a map
+      // with no year, which defaulted to January 1 of the current year
       try {
-        return CypherLocalTime.fromMap((Map<String, Object>) args[0]);
+        if (map.size() == 1 && map.containsKey("timezone") && map.get("timezone") != null) {
+          final ZonedDateTime now = CypherFunctionHelper.getClockTime(context, TemporalUtil.parseZone(map.get("timezone").toString()), clock);
+          return new CypherLocalTime(now.toLocalTime());
+        }
+        return CypherLocalTime.fromMap(map);
       } catch (final DateTimeException | IllegalArgumentException e) {
         // A field outside its range (month 13, week 54 of any year, February 30, nanosecond 10^9) is the caller's error, not an
         // internal one. TemporalUtil range-checks the sub-second fields with an IllegalArgumentException (#11655)
         throw new CommandSemanticException("localtime() " + e.getMessage());
       }
-    if (args[0] instanceof CypherLocalTime)
-      return args[0];
-    if (args[0] instanceof CypherTime)
-      return new CypherLocalTime(((CypherTime) args[0]).getValue().toLocalTime());
-    if (args[0] instanceof CypherLocalDateTime)
-      return new CypherLocalTime(((CypherLocalDateTime) args[0]).getValue().toLocalTime());
-    if (args[0] instanceof CypherDateTime)
-      return new CypherLocalTime(((CypherDateTime) args[0]).getValue().toLocalTime());
-    if (args[0] instanceof LocalDateTime)
-      return new CypherLocalTime(((LocalDateTime) args[0]).toLocalTime());
+    }
+    // A native temporal (a parameter a driver sent, a value read off a map or a list) is the Cypher temporal its literal is (issue #13569)
+    final Object temporal = TemporalUtil.fromCoreJavaType(args[0]);
+    if (temporal instanceof CypherLocalTime)
+      return temporal;
+    if (temporal instanceof CypherTime)
+      return new CypherLocalTime(((CypherTime) temporal).getValue().toLocalTime());
+    if (temporal instanceof CypherLocalDateTime)
+      return new CypherLocalTime(((CypherLocalDateTime) temporal).getValue().toLocalTime());
+    if (temporal instanceof CypherDateTime)
+      return new CypherLocalTime(((CypherDateTime) temporal).getValue().toLocalTime());
     throw new CommandSemanticException("localtime() expects a string, map, or temporal argument");
   }
 }

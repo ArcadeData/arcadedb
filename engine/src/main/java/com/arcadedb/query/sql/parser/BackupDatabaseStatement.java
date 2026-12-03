@@ -23,15 +23,19 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.OutsideCallerTransaction;
 import com.arcadedb.engine.BackupDirectoryResolver;
 import com.arcadedb.engine.MaintenanceCoordinator;
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.MaintenanceCoordinator.Reservation;
 import com.arcadedb.engine.OperationProgress;
 import com.arcadedb.engine.OperationProgressRegistry;
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.OperationType;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -39,6 +43,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.utility.FileUtils;
 
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -85,11 +90,6 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
     if (targetUrl != null)
       result.setProperty("target", targetUrl);
 
-    if (context.getDatabase().isTransactionActive() && context.getDatabase().getTransaction().hasChanges()) {
-      LogManager.instance().log(this, Level.SEVERE, "Found pending transaction. Rolling it back before the backup...");
-      context.getDatabase().rollback();
-    }
-
     // TAKE THE PER-DATABASE MAINTENANCE SLOT (issue #7443). BACKUP DATABASE reads the whole database off disk and
     // writes an archive, exactly as the server's own 'trigger backup' and the auto-backup schedule do, but being a
     // SQL statement it is executed by the ENGINE and so could not reach the server's admission policy at all: a SQL
@@ -124,6 +124,16 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
 
         clazz.getMethod("setDirectory", String.class).invoke(backup, backupDirectory + context.getDatabase().getName());
         clazz.getMethod("setVerboseLevel", Integer.TYPE).invoke(backup, 0);
+
+        // A REQUEST TO STOP THIS STATEMENT IS HONOURED AT THE NEXT CHUNK THE BACKUP READS. THE ENTRY IS TAKEN HERE, ON THE
+        // CALLING THREAD: THE ARCHIVE MAY BE WRITTEN ON A THREAD OF ITS OWN (SEE OutsideCallerTransaction), WHICH HAS NO ENTRY
+        // PUBLISHED, AND THE CHECK ITSELF TOUCHES NO THREAD STATE. A STATEMENT THAT NOBODY REGISTERED - EVERY EMBEDDED CALL -
+        // HAS NOTHING TO ASK, SO THE BACKUP IS HANDED NO CHECK AND PAYS NOTHING
+        final RunningQuery runningQuery = context.getRunningQuery();
+        if (runningQuery != null) {
+          final Runnable stopCheck = () -> runningQuery.checkNotTerminated("BACKUP DATABASE");
+          clazz.getMethod("setAbortCheck", Runnable.class).invoke(backup, stopCheck);
+        }
 
         if (!settings.isEmpty()) {
           for (Map.Entry<Expression, Expression> entry : settings.entrySet()) {
@@ -166,7 +176,13 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
         }
 
         try {
-          final String backupFile = (String) clazz.getMethod("backupDatabase").invoke(backup);
+          // The archive holds the database as committed, never the caller's pending changes, so it is written outside the
+          // caller's transaction, which stays as it was (issue #11781): it used to be rolled back first, losing its writes
+          // Looked up here, not inside the lambda: native-image only registers a reflective lookup it can fold, and it
+          // cannot fold one whose Class arrives as a captured lambda field, so the method was missing from the image
+          final Method backupDatabase = clazz.getMethod("backupDatabase");
+          final String backupFile = OutsideCallerTransaction.call(context.getDatabase(), "BackupDatabase", false,
+              () -> (String) backupDatabase.invoke(backup));
 
           // PRUNE THE DIRECTORY JUST WRITTEN INTO (issue #9844). The statement is the other on-demand entry point next to the
           // control plane's 'trigger backup', which prunes since #7472, and it wrote into the same directory without ever
@@ -183,6 +199,12 @@ public class BackupDatabaseStatement extends SimpleExecStatement {
           rs.add(result);
           return rs;
         } catch (Exception e) {
+          // A BACKUP THAT WAS ASKED TO STOP REPORTS THAT, AS EVERY OTHER STATEMENT THAT IS STOPPED DOES, AND NOT AS A FAILURE OF
+          // THE BACKUP: ITS PARTIAL ARCHIVE IS ALREADY REMOVED, AND THE SLOT AND THE PROGRESS ENTRY ARE RELEASED BELOW
+          final QueryTerminatedException stopped = CauseChain.find(e, QueryTerminatedException.class);
+          if (stopped != null)
+            throw stopped;
+
           LogManager.instance().log(this, Level.SEVERE,
               String.format("Error on backup database '%s' to directory '%s'",
                   context.getDatabase().getName(), backupDirectory), e);

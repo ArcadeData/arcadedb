@@ -23,6 +23,8 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.DocumentValidator.ReadonlyDeferral;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.RID;
@@ -434,6 +436,9 @@ public class OrientDBImporter {
     reader.beginArray();
 
     final AtomicLong processedItems = new AtomicLong();
+    // THE COUNTER MEANS TWO THINGS: THE RECORD PASS COUNTS THE EDGE RECORDS IT LEAVES FOR THE EDGE PASS (createRecords()), THE
+    // EDGE PASS COUNTS THE EDGES IT DROPS FOR A MISSING VERTEX (createEdges()). THE RESET HERE IS WHAT MAKES THE REPORT CARRY
+    // THE SECOND ONLY (ISSUE #12047)
     context.skippedEdges.set(0);
     // Kept even though Importer.loadFromSource() now zeroes this counter on entry to every phase (issue #7342):
     // this importer is also a standalone CLI of its own (see main()), and that entry point never goes through
@@ -614,18 +619,39 @@ public class OrientDBImporter {
       // durable still has to come back off the counter.
       boolean completed = false;
 
+      final long danglingBefore = context.danglingLinks.get();
+
       try {
         for (RID rid : documentsWithLinksToUpdate) {
           final MutableDocument record = database.lookupByRID(rid, true).asDocument().modify();
           // The links are rewritten from this very record's reloaded content: no stale-read refusal (#8610)
           record.clearBasedOnStaleRead();
+          final DocumentType type = record.getType();
+          // The READONLY properties this pass rewrites, created only for a record that has one
+          Set<String> rewrittenReadonly = null;
+          // getPropertyNames() answers a copy, so a property left out below does not change the loop
           for (String pName : record.getPropertyNames()) {
             final Object pValue = record.get(pName);
-            final RID converted = convertRIDs(pValue);
-            if (converted != null)
-              record.set(pName, converted);
+            final Property property = type.getPolymorphicPropertyIfExists(pName);
+            final boolean rewritten = RID.is(pValue) ?
+                rewriteSingleLink(rid, record, pName, pValue, property) :
+                convertLinksInContainer(pValue);
+
+            if (rewritten && property != null && property.isReadonly()) {
+              if (rewrittenReadonly == null)
+                rewrittenReadonly = new HashSet<>();
+              rewrittenReadonly.add(pName);
+            }
           }
-          record.save();
+
+          if (rewrittenReadonly != null) {
+            // Rewriting a READONLY link to the RID the import gave its target is the second half of creating the record, not an
+            // alteration of it, as for the JSONL restore (#12722): the refusal is suspended for this one save, for these properties only
+            try (final ReadonlyDeferral ignored = DocumentValidator.deferReadonlyChecks(record, rewrittenReadonly)) {
+              record.save();
+            }
+          } else
+            record.save();
 
           context.updatedDocuments.incrementAndGet();
 
@@ -645,6 +671,13 @@ public class OrientDBImporter {
           ImporterTransactions.commitOwnTransaction(database, txOpen, ownTx[0]);
         completed = true;
         logger.logLine(1, "- Updated LINKs in %,d records", context.updatedDocuments.get());
+
+        final long dangling = context.danglingLinks.get() - danglingBefore;
+        if (dangling > 0) {
+          ++warnings;
+          logger.logLine(1, "- %,d LINK(s) point to records that are not in the export (deleted before it was taken, or of an excluded "
+              + "class): they are imported as null, or left out of a NOT NULL property", dangling);
+        }
       } finally {
         // In the finally rather than in a catch so that an Error - an OutOfMemoryError is the one a large import
         // can realistically raise - resolves the transaction too.
@@ -685,34 +718,81 @@ public class OrientDBImporter {
     return compressedRecordsRidMap.get(rid);
   }
 
-  private RID convertRIDs(final Object pValue) {
-    if (RID.is(pValue))
-      return convertRID(pValue);
-    else if (pValue instanceof List list) {
+  /**
+   * Rewrites a property that holds one link to the RID the import gave its target. A link to a record that is not in the export
+   * (deleted without cleaning the link, or of an excluded class such as OUser) used to keep the RID of the source database, which in
+   * this one names a bucket that does not exist or an unrelated record (#14236). It now becomes null, as the elements of a LINKLIST
+   * or a LINKMAP already did, and is left out of a NOT NULL property, which refuses the null. A string that only looks like a RID is
+   * text and stays as it is.
+   *
+   * @return whether the property changed
+   */
+  private boolean rewriteSingleLink(final RID record, final MutableDocument document, final String name, final Object link,
+      final Property property) {
+    final RID converted = convertRID(link);
+    if (converted != null) {
+      document.set(name, converted);
+      return true;
+    }
+
+    if (!(link instanceof RID))
+      return false;
+
+    if (property != null && property.isNotNull() && property.isMandatory()) {
+      // Neither a null nor an absent value is valid, so no value can replace the link. Failing the validation would roll back the
+      // whole LINK update pass: the source RID stays, and the import reports it as an error that names the record to fix
+      logger.errorLine("- ERROR: record %s: the LINK '%s' points to %s, a record that is not in the export, and the property is "
+          + "MANDATORY and NOT NULL: the RID of the source database is kept and has to be fixed after the import", record, name, link);
+      ++errors;
+      return false;
+    }
+
+    context.danglingLinks.incrementAndGet();
+    logger.logLine(2, "- Record %s: the LINK '%s' points to %s, a record that is not in the export", record, name, link);
+    if (property != null && property.isNotNull())
+      document.remove(name);
+    else
+      document.set(name, null);
+    return true;
+  }
+
+  /**
+   * Converts in place the links inside a list or a map, at any depth. A link to a record that is not in the export becomes null and
+   * is counted in the dangling links.
+   *
+   * @return whether any link was rewritten
+   */
+  private boolean convertLinksInContainer(final Object container) {
+    boolean changed = false;
+    if (container instanceof List list) {
       for (int i = 0; i < list.size(); i++) {
         final Object item = list.get(i);
-        if (RID.is(item))
-          list.set(i, convertRID(item));
-        else if (item instanceof List)
-          convertRIDs(item);
-        else if (item instanceof Map)
-          convertRIDs(item);
-
+        if (RID.is(item)) {
+          list.set(i, convertContainerLink(item));
+          changed = true;
+        } else if (item instanceof List || item instanceof Map)
+          changed |= convertLinksInContainer(item);
       }
-    } else if (pValue instanceof Map map) {
+    } else if (container instanceof Map map) {
       final List keys = new ArrayList(map.keySet());
       for (int i = 0; i < keys.size(); i++) {
         final Object key = keys.get(i);
         final Object value = map.get(key);
-        if (RID.is(value))
-          map.put(key, convertRID(value));
-        else if (value instanceof List)
-          convertRIDs(value);
-        else if (value instanceof Map)
-          convertRIDs(value);
+        if (RID.is(value)) {
+          map.put(key, convertContainerLink(value));
+          changed = true;
+        } else if (value instanceof List || value instanceof Map)
+          changed |= convertLinksInContainer(value);
       }
     }
-    return null;
+    return changed;
+  }
+
+  private RID convertContainerLink(final Object link) {
+    final RID converted = convertRID(link);
+    if (converted == null)
+      context.danglingLinks.incrementAndGet();
+    return converted;
   }
 
   private void createEdges(final AtomicLong processedItems, final Map<String, Object> attributes,
@@ -953,6 +1033,8 @@ public class OrientDBImporter {
     final RID newOut = compressedRecordsRidMap.get(out);
     if (newOut == null) {
       ++skippedEdgeBecauseMissingVertex;
+      // IN THE REPORT TOO, NOT ONLY IN THE LOG (ISSUE #12047)
+      context.skippedEdges.incrementAndGet();
       ++warnings;
 
       if (settings.verboseLevel < 3 && skippedEdgeBecauseMissingVertex == 100)
@@ -970,6 +1052,8 @@ public class OrientDBImporter {
     final RID newIn = compressedRecordsRidMap.get(in);
     if (newIn == null) {
       ++skippedEdgeBecauseMissingVertex;
+      // IN THE REPORT TOO, NOT ONLY IN THE LOG (ISSUE #12047)
+      context.skippedEdges.incrementAndGet();
       ++warnings;
 
       if (settings.verboseLevel < 3 && skippedEdgeBecauseMissingVertex == 100)
@@ -1538,11 +1622,18 @@ public class OrientDBImporter {
             logger.logLine(1, "- Ignoring the REGEXP of '%s.%s': %s", t.getName(), entry.getKey(), e.getMessage());
           }
 
-        if (orientdbProperty.defaultValue != null && setImportedDefaultValue(property, orientdbProperty.defaultValue))
-          logger.logLine(2,
-              "- Imported the default value '%s' of '%s.%s' as a string literal, because OrientDB stores a default as a"
-                  + " plain value while ArcadeDB evaluates it as an SQL expression", orientdbProperty.defaultValue,
-              t.getName(), entry.getKey());
+        // ...and so is a default the property's type cannot hold (#12040): the property stays, without the default that would
+        // have failed every record of the type
+        if (orientdbProperty.defaultValue != null)
+          try {
+            if (setImportedDefaultValue(property, orientdbProperty.defaultValue))
+              logger.logLine(2,
+                  "- Imported the default value '%s' of '%s.%s' as a string literal, because OrientDB stores a default as a"
+                      + " plain value while ArcadeDB evaluates it as an SQL expression", orientdbProperty.defaultValue,
+                  t.getName(), entry.getKey());
+          } catch (final SchemaException e) {
+            logger.logLine(1, "- Ignoring the DEFAULT of '%s.%s': %s", t.getName(), entry.getKey(), e.getMessage());
+          }
 
       } catch (final Exception e) {
         logger.logLine(1, "- Unknown type '%s', ignoring creation of property in the schema for '%s.%s'",

@@ -22,6 +22,7 @@ import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
+import com.arcadedb.query.opencypher.ast.ChainedPropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.ConditionalStatement;
 import com.arcadedb.query.opencypher.ast.CreateClause;
@@ -43,6 +44,7 @@ import com.arcadedb.query.opencypher.ast.OrderByClause;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathMode;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.RemoveClause;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
@@ -233,7 +235,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
   public List<WithClause> visitLetClause(final Cypher25Parser.LetClauseContext ctx) {
     final List<WithClause> clauses = new ArrayList<>(ctx.letItem().size());
     for (final Cypher25Parser.LetItemContext item : ctx.letItem()) {
-      if (booleans.findPatternExpressionRecursive(item.expression()) != null)
+      // A bare pattern is refused; the argument of a function-style exists(pattern) is a boolean check (issue #13466)
+      if (BooleanExpressionBuilder.findBarePatternExpression(item.expression()) != null)
         throw new CommandParsingException("UnexpectedSyntax: Pattern expressions are not allowed in LET");
       final Expression expression = expressionBuilder.parseExpression(item.expression());
       final String variable = stripBackticks(item.variable().getText());
@@ -323,9 +326,9 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
    * in front of it. Before this the clause was parsed and dropped: the {@code MATCH} answered every node of the label, and
    * a {@code SCORE AS} variable was undefined.
    * <p>
-   * The binding variable must be a node variable of the {@code MATCH}'s own pattern, as in Neo4j. An {@code OPTIONAL MATCH}
-   * with a {@code SEARCH} is refused rather than answered: the search runs in front of the {@code MATCH}, so an empty search
-   * would drop the row an {@code OPTIONAL MATCH} keeps.
+   * The binding variable must be a node or a relationship variable of the {@code MATCH}'s own pattern, as in Neo4j. An
+   * {@code OPTIONAL MATCH} with a {@code SEARCH} is refused rather than answered: the search runs in front of the
+   * {@code MATCH}, so an empty search would drop the row an {@code OPTIONAL MATCH} keeps.
    *
    * @param ctx   the {@code SEARCH} subclause
    * @param match the {@code MATCH} it belongs to, as {@link #visitMatchClause} built it
@@ -335,9 +338,12 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       throw new FeatureNotImplementedException("SEARCH is not supported in an OPTIONAL MATCH");
 
     final String variable = stripBackticks(ctx.variable().getText());
-    if (!isNodeVariableOf(match, variable))
+    if (isRelationshipOfShortestPath(match, variable))
+      throw new FeatureNotImplementedException("SEARCH: the binding variable '" + variable
+          + "' is a relationship of a shortestPath() pattern, which a search cannot restrict to the paths that contain it");
+    if (!isNodeVariableOf(match, variable) && !isRelationshipVariableOf(match, variable))
       throw new CommandSemanticException(
-          "SEARCH: the binding variable '" + variable + "' must be a node variable of the pattern of its MATCH");
+          "SEARCH: the binding variable '" + variable + "' must be a node or relationship variable of the pattern of its MATCH");
 
     final Cypher25Parser.SymbolicNameOrStringParameterContext indexCtx = ctx.indexSpecificationClause()
         .symbolicNameOrStringParameter();
@@ -352,7 +358,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     if (variable.equals(scoreVariable))
       throw new CommandSemanticException("SEARCH: the score variable '" + scoreVariable + "' is the binding variable");
 
-    return new SearchCallClause(variable, indexName, queryVector, where, limit, scoreVariable);
+    return new SearchCallClause(variable, indexName, queryVector, where, limit, scoreVariable,
+        !isNodeVariableOf(match, variable));
   }
 
   /**
@@ -364,6 +371,33 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       for (final NodePattern node : path.getNodes())
         if (variable.equals(node.getVariable()))
           return true;
+    return false;
+  }
+
+  /**
+   * Whether {@code variable} names a relationship of one of the {@code MATCH}'s path patterns, so that the vector index the
+   * search reads is one over a relationship type. A variable-length relationship is not one: there the variable is a list of
+   * relationships, which a vector search cannot bind.
+   */
+  private static boolean isRelationshipVariableOf(final MatchClause match, final String variable) {
+    for (final PathPattern path : match.getPathPatterns())
+      for (final RelationshipPattern relationship : path.getRelationships())
+        if (variable.equals(relationship.getVariable()) && !relationship.isVariableLength())
+          return true;
+    return false;
+  }
+
+  /**
+   * Whether {@code variable} names a relationship of a {@code shortestPath()} or {@code allShortestPaths()} pattern of the
+   * {@code MATCH}. The step that finds the path copies the row's bindings and never checks that the path holds the relationship the
+   * search bound there, so the row would carry a relationship the path does not use.
+   */
+  private static boolean isRelationshipOfShortestPath(final MatchClause match, final String variable) {
+    for (final PathPattern path : match.getPathPatterns())
+      if (path instanceof ShortestPathPattern)
+        for (final RelationshipPattern relationship : path.getRelationships())
+          if (variable.equals(relationship.getVariable()))
+            return true;
     return false;
   }
 
@@ -516,60 +550,58 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
 
     for (final Cypher25Parser.SetItemContext itemCtx : ctx.setItem()) {
       if (itemCtx instanceof Cypher25Parser.SetPropContext propCtx) {
-        // Pattern expressions (e.g., (n)-[:REL]->()) are not allowed in SET values
-        if (booleans.findPatternExpressionRecursive(propCtx.expression()) != null)
+        // Bare pattern expressions (e.g., (n)-[:REL]->()) are not allowed in SET values; one inside a
+        // function-style exists(pattern) is a boolean check and is (issue #13466)
+        if (BooleanExpressionBuilder.findBarePatternExpression(propCtx.expression()) != null)
           throw new CommandParsingException("UnexpectedSyntax: Pattern expressions are not allowed in SET values");
         final Cypher25Parser.PropertyExpressionContext propExprCtx = propCtx.propertyExpression();
         final Expression valueExpr = expressionBuilder.parseExpression(propCtx.expression());
-        // Build the property name from all property accessors (supports chained access like a.b.c)
-        final StringBuilder propertyName = new StringBuilder();
-        for (final Cypher25Parser.PropertyContext prop : propExprCtx.property())
-          if (propertyName.length() > 0)
-            propertyName.append('.').append(stripBackticks(prop.propertyKeyName().getText()));
-          else
-            propertyName.append(stripBackticks(prop.propertyKeyName().getText()));
+        // The last accessor is the property written. Any accessor before it reads the record to write from the base:
+        // SET m.n.q = v writes q on the node m.n, as SET (m.n).q = v does (issue #13048)
+        final List<Cypher25Parser.PropertyContext> accessors = propExprCtx.property();
+        final String propertyName = stripBackticks(accessors.getLast().propertyKeyName().getText());
         // Check if the base expression is a simple variable or a complex expression (e.g., CASE)
         final Cypher25Parser.Expression1Context baseExpr1 = propExprCtx.expression1();
-        if (baseExpr1.variable() != null) {
+        if (accessors.size() > 1) {
+          items.add(new SetClause.SetItem(chainedTarget(baseExpr1, accessors), propertyName, valueExpr));
+        } else if (baseExpr1.variable() != null) {
           // Simple variable: SET n.prop = value
-          items.add(new SetClause.SetItem(baseExpr1.variable().getText(), propertyName.toString(), valueExpr));
+          items.add(new SetClause.SetItem(stripBackticks(baseExpr1.variable().getText()), propertyName, valueExpr));
         } else if (baseExpr1.parenthesizedExpression() != null) {
-          // Check if the parenthesized expression contains just a variable
-          final String innerText = baseExpr1.parenthesizedExpression().expression().getText().trim();
           // Try to parse as a complex expression (e.g., CASE WHEN ... THEN t END)
           final Expression targetExpr = expressionBuilder.parseExpression(baseExpr1.parenthesizedExpression().expression());
           if (targetExpr instanceof VariableExpression) {
-            items.add(new SetClause.SetItem(((VariableExpression) targetExpr).getVariableName(), propertyName.toString(), valueExpr));
+            items.add(new SetClause.SetItem(((VariableExpression) targetExpr).getVariableName(), propertyName, valueExpr));
           } else {
-            items.add(new SetClause.SetItem(targetExpr, propertyName.toString(), valueExpr));
+            items.add(new SetClause.SetItem(targetExpr, propertyName, valueExpr));
           }
         } else {
           // Other expression types as base - parse as expression
           final Expression targetExpr = expressionBuilder.parseExpressionFromText(baseExpr1);
-          items.add(new SetClause.SetItem(targetExpr, propertyName.toString(), valueExpr));
+          items.add(new SetClause.SetItem(targetExpr, propertyName, valueExpr));
         }
       } else if (itemCtx instanceof Cypher25Parser.SetDynamicPropContext dynCtx) {
         // SET n[keyExpr] = value — dynamic property assignment (issue #5141)
-        if (booleans.findPatternExpressionRecursive(dynCtx.expression()) != null)
+        if (BooleanExpressionBuilder.findBarePatternExpression(dynCtx.expression()) != null)
           throw new CommandParsingException("UnexpectedSyntax: Pattern expressions are not allowed in SET values");
         final Cypher25Parser.DynamicPropertyExpressionContext dynPropExpr = dynCtx.dynamicPropertyExpression();
         final Expression keyExpr = expressionBuilder.parseExpression(dynPropExpr.dynamicProperty().expression());
         final Expression valueExpr = expressionBuilder.parseExpression(dynCtx.expression());
         final Cypher25Parser.Expression1Context baseExpr1 = dynPropExpr.expression1();
         if (baseExpr1.variable() != null) {
-          items.add(new SetClause.SetItem(baseExpr1.variable().getText(), null, keyExpr, valueExpr));
+          items.add(new SetClause.SetItem(stripBackticks(baseExpr1.variable().getText()), null, keyExpr, valueExpr));
         } else {
           final Expression targetExpr = expressionBuilder.parseExpressionFromText(baseExpr1);
           items.add(new SetClause.SetItem(null, targetExpr, keyExpr, valueExpr));
         }
       } else if (itemCtx instanceof Cypher25Parser.SetPropsContext propsCtx) {
         // SET n = {map} — replace all properties
-        final String variable = propsCtx.variable().getText();
+        final String variable = stripBackticks(propsCtx.variable().getText());
         final Expression valueExpr = expressionBuilder.parseExpression(propsCtx.expression());
         items.add(new SetClause.SetItem(variable, valueExpr, SetClause.SetType.REPLACE_MAP));
       } else if (itemCtx instanceof Cypher25Parser.AddPropContext addCtx) {
         // SET n += {map} — merge properties
-        final String variable = addCtx.variable().getText();
+        final String variable = stripBackticks(addCtx.variable().getText());
         final Expression valueExpr = expressionBuilder.parseExpression(addCtx.expression());
         items.add(new SetClause.SetItem(variable, valueExpr, SetClause.SetType.MERGE_MAP));
       } else if (itemCtx instanceof Cypher25Parser.SetLabelsContext labelsCtx) {
@@ -588,6 +620,29 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     }
 
     return new SetClause(items);
+  }
+
+  /**
+   * The record a chained SET or REMOVE target names: the base, read through every accessor but the last ({@code m.n}
+   * for {@code SET m.n.q = v} and for {@code REMOVE m.n.q}), built as the expression parser builds the same read
+   * (issue #13048).
+   */
+  private Expression chainedTarget(final Cypher25Parser.Expression1Context baseExpr1,
+      final List<Cypher25Parser.PropertyContext> accessors) {
+    Expression target;
+    if (baseExpr1.variable() != null)
+      target = new VariableExpression(stripBackticks(baseExpr1.variable().getText()));
+    else if (baseExpr1.parenthesizedExpression() != null)
+      target = expressionBuilder.parseExpression(baseExpr1.parenthesizedExpression().expression());
+    else
+      target = expressionBuilder.parseExpressionFromText(baseExpr1);
+    for (int i = 0; i < accessors.size() - 1; i++) {
+      final String name = stripBackticks(accessors.get(i).propertyKeyName().getText());
+      target = i == 0 && target instanceof VariableExpression variable ?
+          new PropertyAccessExpression(variable.getVariableName(), name) :
+          new ChainedPropertyAccessExpression(target, name);
+    }
+    return target;
   }
 
   @Override
@@ -646,22 +701,36 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     final List<RemoveClause.RemoveItem> items = new ArrayList<>();
 
     for (final Cypher25Parser.RemoveItemContext itemCtx : ctx.removeItem()) {
-      if (itemCtx instanceof Cypher25Parser.RemovePropContext) {
-        // REMOVE n.property
-        final Cypher25Parser.RemovePropContext propCtx = (Cypher25Parser.RemovePropContext) itemCtx;
-        final String propExpr = propCtx.propertyExpression().getText();
-
-        // Parse property expression: variable.property
-        if (propExpr.contains(".")) {
-          final String[] parts = propExpr.split("\\.", 2);
-          items.add(new RemoveClause.RemoveItem(parts[0], parts[1]));
-        }
+      if (itemCtx instanceof Cypher25Parser.RemovePropContext propCtx) {
+        // REMOVE n.property / REMOVE (expr).property. The base is read from the parse tree, as SET reads it: splitting
+        // the source text on its first '.' named a variable "(head(ns))" for REMOVE (head(ns)).s, which no row binds, so
+        // the clause silently did nothing (issue #11754)
+        final Cypher25Parser.PropertyExpressionContext propExprCtx = propCtx.propertyExpression();
+        // The last accessor is the property removed. Any accessor before it reads the record to remove it from, as it
+        // does for SET: joined into one name, REMOVE m.n.q looked for a property "n.q" on m and removed nothing, and
+        // REMOVE p.home.city left the field SET p.home.city had written in the embedded document (issue #13048)
+        final List<Cypher25Parser.PropertyContext> accessors = propExprCtx.property();
+        final String propertyName = stripBackticks(accessors.getLast().propertyKeyName().getText());
+        final Cypher25Parser.Expression1Context baseExpr1 = propExprCtx.expression1();
+        final Expression target = accessors.size() > 1 ? chainedTarget(baseExpr1, accessors) : removeTarget(baseExpr1);
+        if (target == null)
+          items.add(new RemoveClause.RemoveItem(stripBackticks(baseExpr1.variable().getText()), propertyName));
+        else if (target instanceof VariableExpression variable)
+          items.add(new RemoveClause.RemoveItem(variable.getVariableName(), propertyName));
+        else
+          items.add(new RemoveClause.RemoveItem(null, target, propertyName, null));
       } else if (itemCtx instanceof Cypher25Parser.RemoveDynamicPropContext dynCtx) {
-        // REMOVE n[keyExpr] — dynamic property removal (issue #5141)
+        // REMOVE n[keyExpr] — dynamic property removal (issue #5141), or REMOVE (expr)[keyExpr] (issue #11754)
         final Cypher25Parser.DynamicPropertyExpressionContext dynPropExpr = dynCtx.dynamicPropertyExpression();
-        final String variable = dynPropExpr.expression1().getText();
+        final Cypher25Parser.Expression1Context baseExpr1 = dynPropExpr.expression1();
         final Expression keyExpr = expressionBuilder.parseExpression(dynPropExpr.dynamicProperty().expression());
-        items.add(new RemoveClause.RemoveItem(variable, keyExpr));
+        final Expression target = removeTarget(baseExpr1);
+        if (target == null)
+          items.add(new RemoveClause.RemoveItem(stripBackticks(baseExpr1.variable().getText()), keyExpr));
+        else if (target instanceof VariableExpression variable)
+          items.add(new RemoveClause.RemoveItem(variable.getVariableName(), keyExpr));
+        else
+          items.add(new RemoveClause.RemoveItem(null, target, null, keyExpr));
       } else if (itemCtx instanceof Cypher25Parser.RemoveLabelsContext labelsCtx) {
         // REMOVE n:Label / REMOVE n:$(expr)
         final List<String> labels = new ArrayList<>();
@@ -682,6 +751,19 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     return new RemoveClause(items);
   }
 
+  /**
+   * The target of a REMOVE property item, read the way {@link #visitSetClause} reads the target of a SET property item:
+   * null for a plain variable ({@code REMOVE n.p}), otherwise the expression - a {@link VariableExpression} when a
+   * parenthesised one is only a variable ({@code REMOVE (n).p}).
+   */
+  private Expression removeTarget(final Cypher25Parser.Expression1Context baseExpr1) {
+    if (baseExpr1.variable() != null)
+      return null;
+    if (baseExpr1.parenthesizedExpression() != null)
+      return expressionBuilder.parseExpression(baseExpr1.parenthesizedExpression().expression());
+    return expressionBuilder.parseExpressionFromText(baseExpr1);
+  }
+
   @Override
   public MergeClause visitMergeClause(final Cypher25Parser.MergeClauseContext ctx) {
     final String previous = writeClause;
@@ -694,23 +776,20 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     }
     validateNoParameterProperties(List.of(pathPattern), "MERGE");
 
-    // Parse ON CREATE SET and ON MATCH SET actions
-    SetClause onCreateSet = null;
-    SetClause onMatchSet = null;
+    // Parse ON CREATE SET and ON MATCH SET actions: each repetition stays a SET of its own, applied in order
+    final List<SetClause> onCreateActions = new ArrayList<>(1);
+    final List<SetClause> onMatchActions = new ArrayList<>(1);
 
     for (final Cypher25Parser.MergeActionContext actionCtx : ctx.mergeAction()) {
       final SetClause setClause = visitSetClause(actionCtx.setClause());
 
-      if (actionCtx.CREATE() != null) {
-        // ON CREATE SET
-        onCreateSet = setClause;
-      } else if (actionCtx.MATCH() != null) {
-        // ON MATCH SET
-        onMatchSet = setClause;
-      }
+      if (actionCtx.CREATE() != null)
+        onCreateActions.add(setClause);
+      else if (actionCtx.MATCH() != null)
+        onMatchActions.add(setClause);
     }
 
-    return new MergeClause(pathPattern, onCreateSet, onMatchSet);
+    return new MergeClause(pathPattern, onCreateActions, onMatchActions);
   }
 
   @Override
@@ -832,8 +911,10 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       items.add(ReturnClause.ReturnItem.star());
     // Always process explicit return items (handles both "WITH expr" and "WITH *, expr AS alias")
     for (final Cypher25Parser.ReturnItemContext itemCtx : body.returnItems().returnItem()) {
-      // Pattern expressions (e.g., (n)-[]->()) are not allowed in WITH projections
-      if (booleans.findPatternExpressionRecursive(itemCtx.expression()) != null)
+      // Bare pattern expressions (e.g., (n)-[]->()) are not allowed in WITH projections; the argument of a
+      // function-style exists(pattern) is a boolean check, as in RETURN (issues #4993, #13466), and so is an operand of
+      // NOT, AND, OR or XOR or a CASE WHEN condition (issue #13616)
+      if (BooleanExpressionBuilder.findBarePatternExpression(itemCtx.expression()) != null)
         throw new CommandParsingException("UnexpectedSyntax: Pattern expressions are not allowed in WITH projections");
       final Expression expr = expressionBuilder.parseExpression(itemCtx.expression());
       final String alias = itemCtx.variable() != null ? stripBackticks(itemCtx.variable().getText()) : null;
@@ -849,25 +930,30 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     // Parse DISTINCT flag
     final boolean distinct = body.DISTINCT() != null;
 
-    // Parse WHERE clause (applied after projection)
+    boolean aggregating = false;
+    for (final ReturnClause.ReturnItem item : items)
+      if (!item.isStar() && item.getExpression().containsAggregation()) {
+        aggregating = true;
+        break;
+      }
+
+    // Parse WHERE clause (applied after projection). A WHERE that repeats a grouping key reads the projected column
+    // (issue #12245), as ORDER BY does below
+    // The rewrite runs on the predicate as written, before the canonicalization that may reorder it (1 < n.id becomes
+    // n.id > 1), so it still matches a projected expression written the same way
     WhereClause whereClause = null;
     if (ctx.whereClause() != null) {
-      whereClause = visitWhereClause(ctx.whereClause());
+      final BooleanExpression parsed = ProjectedOrderByNormalizer.normalizeWhere(booleans.parsePredicate(ctx.whereClause().expression()),
+          items, distinct || aggregating);
+      whereClause = new WhereClause((BooleanExpression) AST_REWRITER.rewrite(parsed));
     }
 
     // Parse ORDER BY, SKIP, LIMIT from returnBody
     OrderByClause orderByClause = null;
-    if (body.orderBy() != null) {
+    if (body.orderBy() != null)
       // An ORDER BY item that repeats a projected expression sorts on the projected column
       // (#5283 for DISTINCT, #5286 for aggregation)
-      boolean aggregating = false;
-      for (final ReturnClause.ReturnItem item : items)
-        if (item.getExpression().containsAggregation()) {
-          aggregating = true;
-          break;
-        }
       orderByClause = ProjectedOrderByNormalizer.normalize(visitOrderBy(body.orderBy()), items, distinct || aggregating);
-    }
 
     Expression skip = null;
     if (body.skip() != null) {
@@ -970,8 +1056,9 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       // Bare pattern expressions (e.g., (n)-[]->()) are not allowed in RETURN projections.
       // A pattern nested inside a function-style exists(pattern) predicate is allowed: it evaluates
       // to a boolean, not a projected path (issue #4993).
-      final Cypher25Parser.PatternExpressionContext patternInReturn = booleans.findPatternExpressionRecursive(itemCtx.expression());
-      if (patternInReturn != null && !booleans.isArgumentOfExistsFunction(patternInReturn))
+      // Every pattern of the item is checked, not only the first one (issue #13466).
+      // So is a pattern in any other boolean position: an operand of NOT, AND, OR or XOR, a CASE WHEN condition (#13616).
+      if (BooleanExpressionBuilder.findBarePatternExpression(itemCtx.expression()) != null)
         throw new CommandParsingException("UnexpectedSyntax: Pattern expressions are not allowed in RETURN projections");
       final Expression expr = expressionBuilder.parseExpression(itemCtx.expression());
       final String alias = itemCtx.variable() != null ? stripBackticks(itemCtx.variable().getText()) : null;
@@ -1015,8 +1102,9 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
   }
 
   public WhereClause visitWhereClause(final Cypher25Parser.WhereClauseContext ctx) {
-    // Parse the WHERE condition as a boolean expression, then simplify boolean constants
-    final BooleanExpression parsed = booleans.parseBooleanExpression(ctx.expression());
+    // Parse the WHERE condition as a boolean expression, check its operands, then simplify boolean constants
+    final BooleanExpression parsed = booleans.parsePredicate(ctx.expression());
+    BooleanOperandValidator.validateConditionOperands(parsed);
     final BooleanExpression condition = (BooleanExpression) AST_REWRITER.rewrite(parsed);
     return new WhereClause(condition);
   }
@@ -1029,7 +1117,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
    */
   public WhereClause visitFilterClause(final Cypher25Parser.FilterClauseContext ctx) {
     // Grammar: FILTER WHERE? expression
-    final BooleanExpression parsed = booleans.parseBooleanExpression(ctx.expression());
+    final BooleanExpression parsed = booleans.parsePredicate(ctx.expression());
+    BooleanOperandValidator.validateConditionOperands(parsed);
     final BooleanExpression condition = (BooleanExpression) AST_REWRITER.rewrite(parsed);
     return new WhereClause(condition);
   }
@@ -1220,7 +1309,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     // A negation, the wildcard or a mix of '&' and '|': the pattern keeps the labels every match must carry, so the
     // planner can still pick a label scan, and the whole expression is checked as a predicate on the node (#8992).
     BooleanExpression labelCheck = null;
-    final LabelPredicate labelPredicate = ParserUtils.buildLabelPredicate(ctx.labelExpression());
+    final LabelPredicate labelPredicate = ParserUtils.buildLabelPredicate(ctx.labelExpression(), expressionBuilder::parseExpression);
     if (labelPredicate != null) {
       rejectLabelExpressionInWriteClause(ctx.labelExpression());
       labels = labelPredicate.requiredLabels();
@@ -1231,11 +1320,20 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       // Label expression (static labels + Cypher 25 dynamic $(expression) labels)
       labels = extractLabels(ctx.labelExpression());
       labelDisjunction = ParserUtils.isLabelDisjunction(ctx.labelExpression());
-      final List<Cypher25Parser.ExpressionContext> dynCtxs = ParserUtils.collectDynamicLabelContexts(ctx.labelExpression());
-      if (!dynCtxs.isEmpty()) {
-        dynamicLabels = new ArrayList<>(dynCtxs.size());
-        for (final Cypher25Parser.ExpressionContext dynCtx : dynCtxs)
-          dynamicLabels.add(expressionBuilder.parseExpression(dynCtx));
+      dynamicLabels = ParserUtils.parseDynamicLabels(ctx.labelExpression(), expressionBuilder::parseExpression);
+      // A read pattern also checks the dynamic labels as a predicate on the node, which every consumer evaluates; the steps
+      // that read getDynamicLabels() (the anchor scan, the variable-length target) keep using them to narrow what they
+      // walk. A write clause resolves them itself (issue #11776)
+      if (dynamicLabels != null && writeClause == null) {
+        if (variable == null)
+          variable = ParserUtils.newLabelExpressionVariable();
+        labelCheck = ParserUtils.dynamicLabelCheckOn(variable, labels, dynamicLabels, ctx.labelExpression());
+        // (n:A|$(expr)): the static labels alone are not a filter, so they join the dynamic list. Every consumer that
+        // reads the static list (hop target, pattern comprehension) would otherwise reject what $(expr) admits
+        if (labelDisjunction && labels != null && !labels.isEmpty()) {
+          dynamicLabels = ParserUtils.staticLabelsFirst(labels, dynamicLabels);
+          labels = null;
+        }
       }
     }
 
@@ -1252,7 +1350,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     // by the grammar but silently discarded, so the predicate never filtered anything.
     BooleanExpression whereExpression = null;
     if (ctx.expression() != null)
-      whereExpression = booleans.parseBooleanExpression(ctx.expression());
+      whereExpression = booleans.parsePredicate(ctx.expression());
     whereExpression = ParserUtils.andLabelCheck(labelCheck, whereExpression);
 
     return new NodePattern(variable, labels, dynamicLabels, properties, propertiesParameterName, labelDisjunction,
@@ -1276,7 +1374,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     // variable-length relationship the predicate rides the inline WHERE, which every expansion evaluates per hop, so
     // each relationship of the path is checked (#9117).
     BooleanExpression labelCheck = null;
-    final LabelPredicate labelPredicate = ParserUtils.buildRelationshipTypePredicate(ctx.labelExpression());
+    final LabelPredicate labelPredicate = ParserUtils.buildRelationshipTypePredicate(ctx.labelExpression(), expressionBuilder::parseExpression);
     if (labelPredicate != null) {
       rejectLabelExpressionInWriteClause(ctx.labelExpression());
       final List<String> required = labelPredicate.requiredLabels();
@@ -1286,6 +1384,16 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       labelCheck = ParserUtils.labelCheckOn(variable, labelPredicate, ctx.labelExpression());
     } else if (ctx.labelExpression() != null) {
       types = extractLabels(ctx.labelExpression());
+      // [r:$(expr)] in a read pattern: no static type filter can say it, so the whole type list is checked per relationship
+      // through its inline predicate, which every hop kind evaluates. A write clause keeps refusing it (issue #11776)
+      final List<Expression> dynamicTypes = writeClause == null ?
+          ParserUtils.parseDynamicLabels(ctx.labelExpression(), expressionBuilder::parseExpression) : null;
+      if (dynamicTypes != null) {
+        if (variable == null)
+          variable = ParserUtils.newLabelExpressionVariable();
+        labelCheck = ParserUtils.dynamicLabelCheckOn(variable, types, dynamicTypes, ctx.labelExpression());
+        types = null;
+      }
     }
 
     // Properties
@@ -1320,7 +1428,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     // Inline WHERE predicate (e.g., [r:KNOWS WHERE r.since < 2019])
     BooleanExpression whereExpression = null;
     if (ctx.expression() != null)
-      whereExpression = booleans.parseBooleanExpression(ctx.expression());
+      whereExpression = booleans.parsePredicate(ctx.expression());
     whereExpression = ParserUtils.andLabelCheck(labelCheck, whereExpression);
 
     return new RelationshipPattern(variable, types, direction, properties, propertiesParameterName, minHops, maxHops,

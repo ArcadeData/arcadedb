@@ -39,6 +39,7 @@ import java.io.UnsupportedEncodingException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
+import java.math.BigDecimal;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -46,11 +47,15 @@ import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
@@ -67,6 +72,10 @@ public class FileUtils {
   public static final int    GIGABYTE = 1073741824;
   public static final long   TERABYTE = 1099511627776L;
   public static final String UTF8_BOM = "\uFEFF";
+  private static final BigDecimal LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
+  private static final BigDecimal LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+  /** Integer digits past which a decimal size mantissa is out of the long range whatever the unit (a long has 19). */
+  private static final int        MAX_INTEGER_DIGITS = 40;
 
   /** One warning per JVM when the file store cannot replace files atomically (see {@link #publishAtomically}). */
   private static final AtomicBoolean NON_ATOMIC_MOVE_REPORTED   = new AtomicBoolean();
@@ -194,31 +203,72 @@ public class FileUtils {
       size = size.toUpperCase(Locale.ENGLISH);
       int pos = size.indexOf("KB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * KILOBYTE);
+        return scaled(size.substring(0, pos), KILOBYTE);
 
       pos = size.indexOf("MB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * MEGABYTE);
+        return scaled(size.substring(0, pos), MEGABYTE);
 
       pos = size.indexOf("GB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * GIGABYTE);
+        return scaled(size.substring(0, pos), GIGABYTE);
 
       pos = size.indexOf("TB");
       if (pos > -1)
-        return (long) (string2number(size.substring(0, pos)).floatValue() * TERABYTE);
+        return scaled(size.substring(0, pos), TERABYTE);
 
       pos = size.indexOf('B');
       if (pos > -1)
-        return (long) string2number(size.substring(0, pos)).floatValue();
+        return scaled(size.substring(0, pos), 1);
 
       pos = size.indexOf('%');
       if (pos > -1)
-        return (long) (-1 * string2number(size.substring(0, pos)).floatValue());
+        return scaled(size.substring(0, pos), -1);
 
       // RE-THROW THE EXCEPTION
       throw new IllegalArgumentException("Size " + size + " has a unrecognizable format");
     }
+  }
+
+  /**
+   * {@code mantissa * unit} as a long, truncated toward zero and saturated at the long range. The product is computed exactly: a
+   * float mantissa rounds every size past 16 MiB to a multiple of a power of two ({@code 123456789B} read as 123456792, issue
+   * #12991).
+   */
+  private static long scaled(final String mantissa, final long unit) {
+    if (mantissa.indexOf('.') < 0) {
+      // A WHOLE MANTISSA (THE COMMON CASE: "64MB", "123456789B", "50%") NEEDS NO BigDecimal: A LONG PRODUCT IS EXACT
+      final long whole = Long.parseLong(mantissa);
+      try {
+        return Math.multiplyExact(whole, unit);
+      } catch (final ArithmeticException e) {
+        return (whole < 0) == (unit < 0) ? Long.MAX_VALUE : Long.MIN_VALUE;
+      }
+    }
+
+    BigDecimal decimal;
+    try {
+      // THE DECIMAL TEXT IS PARSED DIRECTLY: GOING THROUGH A DOUBLE WOULD ROUND "9007199254740993.0" AND "0.99999999999999999"
+      decimal = new BigDecimal(mantissa.trim());
+    } catch (final NumberFormatException e) {
+      // NOT PLAIN DECIMAL TEXT (E.G. "1.5f", HEX FLOAT): LET THE DOUBLE PARSER DECIDE
+      final double value = Double.parseDouble(mantissa);
+      if (!Double.isFinite(value))
+        return (long) (value * unit);
+      decimal = BigDecimal.valueOf(value);
+    }
+
+    // AN EXPONENT FAR OUTSIDE THE LONG RANGE ("1.0E999999999B") IS ANSWERED FROM ITS MAGNITUDE ALONE, SO THAT NO STEP BELOW CAN
+    // BE ASKED TO EXPAND IT INTO DIGITS: THE UNIT IS AT MOST 2^40, 13 DIGITS
+    if (decimal.signum() == 0)
+      return 0;
+    final long integerDigits = (long) decimal.precision() - decimal.scale();
+    if (integerDigits > MAX_INTEGER_DIGITS)
+      return (decimal.signum() < 0) == (unit < 0) ? Long.MAX_VALUE : Long.MIN_VALUE;
+    if (integerDigits < -MAX_INTEGER_DIGITS)
+      return 0;
+
+    return decimal.multiply(BigDecimal.valueOf(unit)).min(LONG_MAX).max(LONG_MIN).longValue();
   }
 
   public static Number string2number(final String iText) {
@@ -356,6 +406,49 @@ public class FileUtils {
     // A DRIVE ROOT IS EXACTLY THREE CHARACTERS: A LETTER, A COLON AND THE SEPARATOR. "C:/data/" IS NOT ONE, AND ITS
     // TRAILING SEPARATOR IS THE ORDINARY KIND
     return path.length() == 3 && path.charAt(1) == ':' && Character.isLetter(path.charAt(0));
+  }
+
+  /**
+   * Sums the sizes of the regular files under {@code directory}, reading each size from the attributes the walk already
+   * fetched. Background work (columnar segment replacement, WAL segments) creates and removes files there all the time, so a
+   * file or directory that disappears between being listed and being measured counts as 0 bytes instead of failing the sum
+   * (issue #12825). A missing {@code directory} measures 0. Any other I/O error is thrown.
+   */
+  public static long getDirectorySize(final Path directory) throws IOException {
+    final DirectorySizeVisitor visitor = new DirectorySizeVisitor();
+    Files.walkFileTree(directory, visitor);
+    return visitor.getTotal();
+  }
+
+  static class DirectorySizeVisitor extends SimpleFileVisitor<Path> {
+    private long total;
+
+    @Override
+    public FileVisitResult visitFile(final Path file, final BasicFileAttributes attrs) throws IOException {
+      if (attrs.isRegularFile())
+        total += attrs.size();
+      return FileVisitResult.CONTINUE;
+    }
+
+    @Override
+    public FileVisitResult visitFileFailed(final Path file, final IOException exc) throws IOException {
+      // REMOVED AFTER BEING LISTED: ITS ATTRIBUTES, OR THE DIRECTORY ITSELF, CANNOT BE OPENED ANY MORE
+      if (exc instanceof NoSuchFileException)
+        return FileVisitResult.CONTINUE;
+      throw exc;
+    }
+
+    @Override
+    public FileVisitResult postVisitDirectory(final Path dir, final IOException exc) throws IOException {
+      // THE DIRECTORY WAS REMOVED WHILE ITS ENTRIES WERE BEING READ
+      if (exc == null || exc instanceof NoSuchFileException)
+        return FileVisitResult.CONTINUE;
+      throw exc;
+    }
+
+    long getTotal() {
+      return total;
+    }
   }
 
   public static void deleteRecursively(final File rootFile) {
@@ -758,8 +851,9 @@ public class FileUtils {
    *
    * @param dir the directory to force; ignored when {@code null}
    *
-   * @return {@code true} when the directory was fsync'd, {@code false} when it could not be or fsync is off. Returned
-   * for the test that asserts the fsync actually happens on the platforms that support it - no caller acts on it
+   * @return {@code true} when the directory was fsync'd, {@code false} when it could not be or fsync is off
+   * ({@link #directoryForceSkipped()} tells the two apart). {@code FileManager} keeps a file's directory obligation owed
+   * after a failed force
    */
   public static boolean forceDirectory(final Path dir) {
     if (dir == null || NO_DIRECTORY_SYNC_ON_THIS_PLATFORM || !GlobalConfiguration.FILE_SYNC.getValueAsBoolean())
@@ -777,6 +871,14 @@ public class FileUtils {
       reportNoDirectorySync(dir);
       return false;
     }
+  }
+
+  /**
+   * Whether {@link #forceDirectory} skips every directory without trying: on a platform with no directory fsync, or while
+   * {@link GlobalConfiguration#FILE_SYNC} is off. Its {@code false} then is not a failure, and nothing is left to retry.
+   */
+  public static boolean directoryForceSkipped() {
+    return NO_DIRECTORY_SYNC_ON_THIS_PLATFORM || !GlobalConfiguration.FILE_SYNC.getValueAsBoolean();
   }
 
   /**

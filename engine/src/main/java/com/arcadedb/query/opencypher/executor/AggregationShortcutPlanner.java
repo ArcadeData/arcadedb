@@ -95,6 +95,7 @@ import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -1011,8 +1012,9 @@ final class AggregationShortcutPlanner {
       return null;
 
     // Find the single non-optional MATCH clause.
-    // Bail out if any OPTIONAL MATCH, WITH, or UNWIND exists — the optimization only
-    // works for simple MATCH...RETURN patterns without intermediate transformations.
+    // Bail out if the statement holds anything but that MATCH and the RETURN (OPTIONAL MATCH, WITH, UNWIND, a write, a CALL,
+    // FOREACH...): the step this builds replaces the whole chain, so the step of such a clause would be dropped, its writes
+    // never made and its rows never counted (issue #14150).
     MatchClause matchClause = null;
     int matchCount = 0;
     for (final ClauseEntry entry : clausesInOrder) {
@@ -1022,9 +1024,8 @@ final class AggregationShortcutPlanner {
           return null;
         matchClause = mc;
         matchCount++;
-      } else if (entry.getType() == ClauseEntry.ClauseType.WITH
-          || entry.getType() == ClauseEntry.ClauseType.UNWIND)
-        return null; // Intermediate WITH/UNWIND changes the result set shape
+      } else if (entry.getType() != ClauseEntry.ClauseType.RETURN)
+        return null;
     }
     if (matchCount != 1 || matchClause == null)
       return null;
@@ -1286,8 +1287,12 @@ final class AggregationShortcutPlanner {
     if (expr instanceof RegexExpression regex)
       return referencesOnlyVariable(regex.getExpression(), allowedVar)
           && referencesOnlyVariable(regex.getPattern(), allowedVar);
-    if (expr instanceof LabelCheckExpression labelCheck)
+    if (expr instanceof LabelCheckExpression labelCheck) {
+      for (final Expression dynamicLabel : labelCheck.getDynamicLabels())
+        if (!referencesOnlyVariable(dynamicLabel, allowedVar))
+          return false;
       return referencesOnlyVariable(labelCheck.getVariableExpression(), allowedVar);
+    }
     // Unknown boolean expression type: assume it may reference other variables
     return false;
   }
@@ -1465,16 +1470,18 @@ final class AggregationShortcutPlanner {
     if (returnClause.getReturnItems().size() > 1) {
       if (whereClause != null)
         return null;
-      final List<String> propertyNames = new ArrayList<>();
-      final List<Boolean> maxes = new ArrayList<>();
-      final List<String> aliases = new ArrayList<>();
-      for (final ReturnClause.ReturnItem item : returnClause.getReturnItems()) {
+      final List<ReturnClause.ReturnItem> items = returnClause.getReturnItems();
+      final String[] propertyNames = new String[items.size()];
+      final boolean[] maxes = new boolean[propertyNames.length];
+      final String[] aliases = new String[propertyNames.length];
+      for (int i = 0; i < propertyNames.length; i++) {
+        final ReturnClause.ReturnItem item = items.get(i);
         final PropertyAccessExpression access = indexedMinMaxArgument(item, nodePattern, type);
         if (access == null)
           return null;
-        propertyNames.add(access.getPropertyName());
-        maxes.add("max".equalsIgnoreCase(((FunctionCallExpression) item.getExpression()).getFunctionName()));
-        aliases.add(item.getOutputName());
+        propertyNames[i] = access.getPropertyName();
+        maxes[i] = "max".equalsIgnoreCase(((FunctionCallExpression) item.getExpression()).getFunctionName());
+        aliases[i] = item.getOutputName();
       }
       return new IndexMinMaxStep(typeName, propertyNames, maxes, aliases, context);
     }
@@ -1526,7 +1533,8 @@ final class AggregationShortcutPlanner {
           || index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX)
         return null;
       final IndexMetadata metadata = index.getMetadata();
-      if (metadata == null || metadata.isCaseInsensitive(0))
+      // An index that keys the text of a property declared after it ends on '7', not on 30 (issue #14484)
+      if (metadata == null || metadata.isCaseInsensitive(0) || SelectExecutionPlanner.holdsTextOfNonTextProperty(index))
         return null;
     } catch (final IndexException e) {
       return null;

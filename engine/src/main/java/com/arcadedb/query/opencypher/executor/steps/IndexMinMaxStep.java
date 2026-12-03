@@ -88,10 +88,9 @@ public final class IndexMinMaxStep extends AbstractExecutionStep {
    * Several aggregates of the whole label in one row ({@code RETURN min(n.k), max(n.k)}, issue #12284), each read from one end of
    * the index on its property.
    */
-  public IndexMinMaxStep(final String typeName, final List<String> propertyNames, final List<Boolean> maxes,
-      final List<String> outputAliases, final CommandContext context) {
-    this(typeName, propertyNames.toArray(new String[0]), toArray(maxes), outputAliases.toArray(new String[0]), null, null, null,
-        context);
+  public IndexMinMaxStep(final String typeName, final String[] propertyNames, final boolean[] maxes, final String[] outputAliases,
+      final CommandContext context) {
+    this(typeName, propertyNames, maxes, outputAliases, null, null, null, context);
   }
 
   private IndexMinMaxStep(final String typeName, final String[] propertyNames, final boolean[] maxes, final String[] outputAliases,
@@ -214,12 +213,5 @@ public final class IndexMinMaxStep extends AbstractExecutionStep {
       builder.append(")");
     }
     return builder.toString();
-  }
-
-  private static boolean[] toArray(final List<Boolean> values) {
-    final boolean[] array = new boolean[values.size()];
-    for (int i = 0; i < array.length; i++)
-      array[i] = values.get(i);
-    return array;
   }
 }

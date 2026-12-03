@@ -95,6 +95,128 @@ class BackupRetentionManagerTest {
       assertThat(files.get(i).exists()).isFalse();
   }
 
+  /**
+   * Issue #11736: a backup cut by a crash leaves its archive under the partial name. The policy never counts it, and the next
+   * prune deletes it once it has gone unwritten long enough to belong to no running backup.
+   */
+  @Test
+  void partialArchivesAreNeverCountedAndStaleOnesAreDeleted() throws Exception {
+    final List<File> files = createBackupFiles(3, LocalDateTime.now().minusDays(1));
+    final File stale = writeBackupFile(DATABASE_NAME + "-backup-" + LocalDateTime.now().minusDays(2).format(BACKUP_FORMAT) + ".zip"
+        + BackupRetentionManager.PARTIAL_SUFFIX);
+    assertThat(stale.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
+    final File running = writeBackupFile(DATABASE_NAME + "-backup-" + LocalDateTime.now().format(BACKUP_FORMAT) + ".zip"
+        + BackupRetentionManager.PARTIAL_SUFFIX);
+
+    final DatabaseBackupConfig config = new DatabaseBackupConfig(DATABASE_NAME);
+    final DatabaseBackupConfig.RetentionConfig retention = new DatabaseBackupConfig.RetentionConfig();
+    retention.setMaxFiles(2);
+    config.setRetention(retention);
+
+    assertThat(retentionManager.applyRetention(DATABASE_NAME, config)).isEqualTo(1);
+
+    assertThat(files.get(0)).doesNotExist();
+    assertThat(files.get(1)).exists();
+    assertThat(files.get(2)).exists();
+    assertThat(stale).as("left by a backup that was cut").doesNotExist();
+    assertThat(running).as("a backup may still be writing it").exists();
+    assertThat(retentionManager.getBackupCount(DATABASE_NAME)).isEqualTo(2);
+  }
+
+  /** Issue #11736: stale partial archives are pruned even when the database has no retention policy. */
+  @Test
+  void stalePartialArchivesAreDeletedWithoutRetentionPolicy() throws Exception {
+    final List<File> files = createBackupFiles(3, LocalDateTime.now().minusDays(1));
+    final File stale = writeBackupFile(DATABASE_NAME + "-backup-" + LocalDateTime.now().minusDays(2).format(BACKUP_FORMAT) + ".zip"
+        + BackupRetentionManager.PARTIAL_SUFFIX);
+    assertThat(stale.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
+    final File running = writeBackupFile(DATABASE_NAME + "-backup-" + LocalDateTime.now().format(BACKUP_FORMAT) + ".zip"
+        + BackupRetentionManager.PARTIAL_SUFFIX);
+
+    final DatabaseBackupConfig config = new DatabaseBackupConfig(DATABASE_NAME);
+
+    assertThat(retentionManager.applyRetention(DATABASE_NAME, config)).isZero();
+
+    assertThat(stale).as("left by a backup that was cut").doesNotExist();
+    assertThat(running).as("a backup may still be writing it").exists();
+    for (final File file : files)
+      assertThat(file).exists();
+  }
+
+  /**
+   * Issue #12530: the sweep of stale partial archives needs no retention manager, no registered database and no policy, because
+   * the on-demand backups that leave a partial behind run on servers with auto-backup off, where none of those exists.
+   */
+  @Test
+  void stalePartialArchivesAreSweptWithoutARetentionManager() throws Exception {
+    final List<File> files = createBackupFiles(2, LocalDateTime.now().minusDays(1));
+    final File stale = writeBackupFile(DATABASE_NAME + "-backup-" + LocalDateTime.now().minusDays(2).format(BACKUP_FORMAT) + ".zip"
+        + BackupRetentionManager.PARTIAL_SUFFIX);
+    assertThat(stale.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
+    final File running = writeBackupFile(DATABASE_NAME + "-backup-" + LocalDateTime.now().format(BACKUP_FORMAT) + ".zip"
+        + BackupRetentionManager.PARTIAL_SUFFIX);
+    // Not an archive this server writes, whatever its age: the sweep deletes only what its name says a backup left
+    final File foreign = writeBackupFile("notes.partial");
+    assertThat(foreign.setLastModified(System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000)).isTrue();
+
+    assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).isEqualTo(1);
+
+    assertThat(stale).as("left by a backup that was cut").doesNotExist();
+    assertThat(running).as("a backup may still be writing it").exists();
+    assertThat(foreign).as("not a backup archive").exists();
+    for (final File file : files)
+      assertThat(file).as("a complete archive is never the sweep's business").exists();
+
+    assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).as("nothing left to sweep").isZero();
+  }
+
+  /**
+   * Issue #13533: an on-demand backup may be given a name of its own ({@code BACKUP DATABASE 'mybackup.zip'}), and the partial
+   * archive it leaves when it is killed carries that name, not the default {@code <db>-backup-<timestamp>} one. No command can
+   * address it either, so the sweep must take it by what it is, a {@code .zip.partial} in the database's backup directory, and
+   * not by the spelling of the default name.
+   */
+  @Test
+  void stalePartialArchivesOfCustomNamedBackupsAreSwept() throws Exception {
+    final List<File> files = createBackupFiles(2, LocalDateTime.now().minusDays(1));
+    final long staleTime = System.currentTimeMillis() - BackupRetentionManager.STALE_PARTIAL_MILLIS - 60_000;
+
+    final List<File> stale = new ArrayList<>();
+    for (final String name : new String[] { "mybackup.zip", "sql-backup.zip", "test-backup.zip" }) {
+      final File partial = writeBackupFile(name + BackupRetentionManager.PARTIAL_SUFFIX);
+      assertThat(partial.setLastModified(staleTime)).isTrue();
+      stale.add(partial);
+    }
+    final File running = writeBackupFile("running.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
+    // A complete archive with a name of its own is not the sweep's to delete, however old (issue #12405 is about those)
+    final File customComplete = writeBackupFile("mybackup.zip");
+    assertThat(customComplete.setLastModified(staleTime)).isTrue();
+    // Not what a backup writes: no archive name in front of the suffix
+    final File foreign = writeBackupFile("notes.partial");
+    assertThat(foreign.setLastModified(staleTime)).isTrue();
+    // A directory is never a partial archive, whatever it is called
+    final File directory = new File(dbBackupDir, "folder.zip" + BackupRetentionManager.PARTIAL_SUFFIX);
+    assertThat(directory.mkdir()).isTrue();
+    assertThat(directory.setLastModified(staleTime)).isTrue();
+
+    assertThat(BackupRetentionManager.deleteStalePartialArchives(dbBackupDir)).isEqualTo(3);
+
+    for (final File partial : stale)
+      assertThat(partial).as("left by a custom-named backup that was cut").doesNotExist();
+    assertThat(running).as("a custom-named backup may still be writing it").exists();
+    assertThat(customComplete).as("a complete archive is never the sweep's business").exists();
+    assertThat(foreign).as("not a backup archive").exists();
+    assertThat(directory).as("not a file").exists();
+    for (final File file : files)
+      assertThat(file).as("a complete archive is never the sweep's business").exists();
+  }
+
+  /** Issue #12530: a database nobody ever backed up has no directory yet, which the sweep must take as nothing to do. */
+  @Test
+  void sweepOfAMissingDirectoryDoesNothing() {
+    assertThat(BackupRetentionManager.deleteStalePartialArchives(new File(tempDir.toFile(), "never-backed-up"))).isZero();
+  }
+
   @Test
   void tieredRetentionHourly() throws Exception {
     // Create backups for the last 48 hours (one per hour)

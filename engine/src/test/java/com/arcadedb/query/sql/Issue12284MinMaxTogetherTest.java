@@ -85,7 +85,18 @@ class Issue12284MinMaxTogetherTest extends TestHelper {
     assertSql("SELECT min(k), max(k) FROM %s", "T", "MIN FROM INDEX T[k], MAX FROM INDEX T[k]");
     assertSql("SELECT min(k) AS lo, max(k) AS hi FROM %s", "T", "MIN FROM INDEX T[k], MAX FROM INDEX T[k]");
     assertSql("SELECT max(k), min(s), max(s) FROM %s", "T", "MAX FROM INDEX T[k], MIN FROM INDEX T[s], MAX FROM INDEX T[s]");
-    assertSql("SELECT min(k), max(k) FROM %s LIMIT 1", "T", "MIN FROM INDEX T[k]");
+    assertSql("SELECT min(k), max(k) FROM %s LIMIT 1", "T", "MIN FROM INDEX T[k], MAX FROM INDEX T[k]");
+  }
+
+  /** The same aggregate twice, or two aggregates under one alias, fill the one column the scan fills. */
+  @Test
+  void repeatedAggregatesAndSharedAliasesAnswerLikeTheScan() {
+    assertSql("SELECT min(k), min(k) FROM %s", "T", "MIN FROM INDEX T[k]");
+    assertSql("SELECT min(k), max(k), min(k) FROM %s", "T", "MIN FROM INDEX T[k]");
+    assertSql("SELECT min(k) AS a, max(k) AS a FROM %s", "T", "T");
+    assertSql("SELECT max(k) AS a, min(k) AS a FROM %s", "T", "T");
+    assertSql("SELECT count(*) AS a, max(k) AS a FROM %s", "T", "T");
+    assertSql("SELECT count(*), count(*), max(k) FROM %s", "T", "MAX FROM INDEX T[k]");
   }
 
   @Test
@@ -112,7 +123,12 @@ class Issue12284MinMaxTogetherTest extends TestHelper {
     assertSql("SELECT min(k), max(k) + 1 FROM %s", "T", "FETCH FROM TYPE T");
     assertSql("SELECT min(k), k FROM %s", "T", "FETCH FROM TYPE T");
     assertSql("SELECT min(k), sum(k) FROM %s", "T", "FETCH FROM TYPE T");
-    assertSql("SELECT min(k), max(k) FROM %s WHERE plain > 10", "T", "T");
+    assertSql("SELECT min(k), max(k) FROM %s WHERE plain > 10", "T", "FETCH FROM TYPE T");
+    assertSql("SELECT min(k), max(k) FROM %s WHERE k > 10", "T", "T");
+    for (final String scanned : List.of("SELECT min(k), max(plain) FROM T", "SELECT min(k), max(k) + 1 FROM T", "SELECT min(k), k FROM T",
+        "SELECT min(k), sum(k) FROM T", "SELECT min(k), max(k) FROM T WHERE plain > 10", "SELECT min(k), max(k) FROM T WHERE k > 10",
+        "SELECT min(k), max(k) FROM T GROUP BY s", "SELECT DISTINCT min(k), max(k) FROM T"))
+      assertThat(plan(scanned)).as(scanned).doesNotContain("MIN FROM INDEX").doesNotContain("MAX FROM INDEX");
   }
 
   @Test
@@ -138,6 +154,11 @@ class Issue12284MinMaxTogetherTest extends TestHelper {
     // a count is not an end of an index: the scan answers, with the same row
     assertCypher("MATCH (n:%s) RETURN min(n.k), count(n)", null);
     assertCypher("MATCH (n:%s) WHERE n.k > 10 RETURN min(n.k), max(n.k)", null);
+    assertCypher("MATCH (n:%s) RETURN min(n.k) AS lo, min(n.k) AS again, max(n.k) AS hi", "MIN FROM INDEX V[k], MIN FROM INDEX V[k]");
+    for (final String scanned : List.of("MATCH (n:V) RETURN min(n.k), count(n)", "MATCH (n:V) WHERE n.k > 10 RETURN min(n.k), max(n.k)"))
+      try (final ResultSet rs = database.query("opencypher", "EXPLAIN " + scanned)) {
+        assertThat(rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2)).as(scanned).doesNotContain("FROM INDEX V[");
+      }
   }
 
   /** Runs {@code sql} on the indexed type and on its twin with no index: same row, and the indexed plan contains {@code step}. */

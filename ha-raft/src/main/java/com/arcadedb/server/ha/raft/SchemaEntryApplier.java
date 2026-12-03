@@ -28,6 +28,10 @@ import com.arcadedb.engine.timeseries.TimeSeriesSealedInstallLock;
 import com.arcadedb.engine.timeseries.TimeSeriesSealedStore;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.WALVersionGapException;
+import com.arcadedb.index.Index;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.ContinuousAggregateImpl;
 import com.arcadedb.schema.FullSchemaLoadReason;
@@ -51,6 +55,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.logging.Level;
@@ -67,6 +72,19 @@ import java.util.zip.CRC32;
  */
 final class SchemaEntryApplier {
   private final ArcadeStateMachine sm;
+
+  /**
+   * Per database, the ids of the files created by the delivery-only entries of a schema change still being delivered (issue
+   * #13484). A change too large for one Raft entry names the files it creates on its FIRST chunk only
+   * ({@link RaftTransactionBroker#splitSchemaEntry}), and a recording session that ships its WAL in instalments drains the files
+   * it created so far into each instalment: in both shapes the entry that publishes the change no longer names them, and it is
+   * the one that has to know which vector graphs the change shipped. Collected here and handed to the publishing entry, which
+   * takes them out, and a drop of the database forgets them ({@link #forgetUnpublishedChange}), so the map holds at most one
+   * change per database this node holds. A sequence cut short (a leadership change, a quarantine that skips the rest) leaves
+   * its ids until the next publishing entry of the database, which is harmless: a graph is certified only on its own evidence
+   * (see {@link LSMVectorIndex#certifyGraphShippedByReplicatedCompaction}).
+   */
+  private final Map<String, Set<Integer>> filesCreatedByUnpublishedChunks = new ConcurrentHashMap<>();
 
   SchemaEntryApplier(final ArcadeStateMachine sm) {
     this.sm = sm;
@@ -102,6 +120,25 @@ final class SchemaEntryApplier {
     }
 
     final DatabaseInternal db = sm.databaseFor(decoded.databaseName());
+
+    // Issue #11946: an entry the previous session of this node already applied to the copy on disk, coming back with the replay
+    // that follows a restart. Its schema document is older than the copy's, and writing it took out of the schema what later
+    // entries added - an index, which a transaction committed through this node meanwhile then left out of its pages, on every
+    // node - until the replay reached them again. Its files, its renames and its document are already there, or superseded:
+    // only its pages are applied, which their versions keep idempotent.
+    //
+    // The file-name check is the safeguard for a copy with no creation boundary on record. With one, an entry of an earlier
+    // incarnation never gets here (issue #11919: the state machine skips it), so a file id the copy holds under another name
+    // is the file of THIS incarnation, renamed by a later entry of the stretch being replayed (issue #9762): refusing the id
+    // sent the database to the quarantine at every restart that came after a type rename, on every node of a cluster restarted
+    // together, and with no healthy copy left to resync from.
+    final boolean appliedBefore = sm.appliedIndexes.appliedByPreviousSession(decoded.databaseName(), entryIndex)
+        && (sm.appliedIndexes.createdIndex(decoded.databaseName()) != null
+        || !createsAFileTheCopyHoldsUnderAnotherName(db, decoded.filesToAdd()));
+    if (appliedBefore)
+      HALog.log(sm, HALog.DETAILED,
+          "Schema entry %d of database '%s' was applied by the previous session: keeping the schema and the files of the copy",
+          entryIndex, decoded.databaseName());
 
     HALog.log(sm, HALog.DETAILED,
         "Applying schema entry to database '%s' (entryIndex=%d): filesToAdd=%d, filesToRemove=%d, schemaPayload=%s",
@@ -150,6 +187,9 @@ final class SchemaEntryApplier {
     // that would leave the new files unregistered in the schema.
     final boolean deliveryOnlyEntry = decoded.moreChunksFollow();
 
+    // The files the whole change creates, whichever of its entries named them (issue #13484): asked by the publishing entry below
+    final Set<Integer> filesCreatedByTheChange = filesCreatedByTheChange(decoded, deliveryOnlyEntry);
+
     final SchemaEntryRecorder schemaEntryRecorder = ArcadeStateMachine.TEST_SCHEMA_ENTRY_COUNTER;
     if (schemaEntryRecorder != null && !deliveryOnlyEntry)
       schemaEntryRecorder.record(entryIndex);
@@ -183,10 +223,12 @@ final class SchemaEntryApplier {
         sealedShardsOf(decoded), ArcadeStateMachine.SEALED_INSTALL_LOCK_TIMEOUT_MS)) {
       // Before anything that reads the schema this entry publishes: it names the renamed files by their new names
       // (issue #9762)
-      renameFiles(db, decoded.filesToRename());
+      if (!appliedBefore) {
+        renameFiles(db, decoded.filesToRename());
 
-      if (decoded.filesToAdd() != null)
-        sm.createNewFiles(db, decoded.filesToAdd());
+        if (decoded.filesToAdd() != null)
+          sm.createNewFiles(db, decoded.filesToAdd());
+      }
 
       // Install any TimeSeries sealed-store blobs BEFORE applying the WAL (issue #4382). The WAL
       // below carries the mutable-bucket clear; installing the sealed file first guarantees a query
@@ -199,10 +241,13 @@ final class SchemaEntryApplier {
       // data-loss window applySealedBlobs closes for a store that fits inline.
       applySealedChunks(db, decoded.sealedFileChunks());
 
-      if (decoded.schemaDelta() != null)
-        applySchemaDelta(db, decoded);
-      else if (!sealedOnlyEntry && decoded.schemaJson() != null && !decoded.schemaJson().isEmpty())
-        db.getSchema().getEmbedded().update(new JSONObject(decoded.schemaJson()));
+      // The copy of an entry applied before holds this document or a newer one
+      if (!appliedBefore) {
+        if (decoded.schemaDelta() != null)
+          applySchemaDelta(db, decoded);
+        else if (!sealedOnlyEntry && decoded.schemaJson() != null && !decoded.schemaJson().isEmpty())
+          db.getSchema().getEmbedded().update(new JSONObject(decoded.schemaJson()));
+      }
 
       // File ids this entry wrote pages into. The incremental refresh below re-runs the load hooks of the
       // already-registered components among them, which is what re-reads an LSM mutable index' page 0 - the full
@@ -264,14 +309,17 @@ final class SchemaEntryApplier {
       // "Invalid sub-index for index '...' (error=File with id 'NNN' was not found)" over a state that was
       // purely transient, and the old self-repair in LSMTreeIndexMutable.onAfterLoad then tried to DROP
       // the index - a schema write a replica may not perform - which failed the apply and escalated the
-      // whole database to a snapshot resync. Retiring last closes that window: by then page 0 already
-      // names the new file.
-      if (decoded.filesToRemove() != null)
-        for (final Map.Entry<Integer, String> fileEntry : decoded.filesToRemove().entrySet()) {
-          db.getPageManager().deleteFile(db, fileEntry.getKey());
-          db.getFileManager().dropFile(fileEntry.getKey());
-          db.getSchema().getEmbedded().removeFile(fileEntry.getKey());
-        }
+      // whole database to a snapshot resync.
+      //
+      // And only AFTER the reload below has published the generation that no longer reads them (issue #12358). The
+      // previous generation stays published for the whole of a full load, so the queries running meanwhile keep
+      // resolving its indexes (issue #7963) - and those indexes read through the files this entry retires. Deleted
+      // first, every lookup on them failed for the length of the load (up to 1.4 s on a database with many vector
+      // indexes) with "File with id NNN was not found". The load leaves them out of the components it builds instead,
+      // as if they were already gone, which keeps #4743 closed.
+      final Set<Integer> retiring = !appliedBefore && decoded.filesToRemove() != null ?
+          decoded.filesToRemove().keySet() :
+          Collections.emptySet();
 
       // Reload schema after WAL pages are on disk so new index files have valid content
       // and are correctly registered (page counts, type links, in-memory structures).
@@ -286,7 +334,7 @@ final class SchemaEntryApplier {
       // only the files this entry created or wrote to, and refuses - returning false, having changed nothing - for
       // every entry whose effect it cannot express (a retired file, a compacted index, a bloom filter, a new
       // dictionary), which is what keeps the ordering guarantees of #4743 and #5443 on the full-rebuild path.
-      if (!sealedOnlyEntry && !deliveryOnlyEntry && !walOnlyEntry) {
+      if (!appliedBefore && !sealedOnlyEntry && !deliveryOnlyEntry && !walOnlyEntry) {
         final LocalSchema schema = db.getSchema().getEmbedded();
         final IncrementalLoadRefusal refusal;
         if (!incrementalSchemaApplyEnabled())
@@ -302,11 +350,28 @@ final class SchemaEntryApplier {
               walTouchedFileIds);
 
         if (refusal != null)
-          loadSchemaInFull(schema, decoded, entryIndex, refusal);
+          loadSchemaInFull(schema, decoded, entryIndex, refusal, retiring);
 
         // The reload read the index and dictionary files again, on the apply thread (issue #11518): a copy that turns up
         // damaged here is quarantined before the next entry is applied to it, as the startup scan does for one found at open
         sm.quarantine.quarantineIfLocalCopyDamaged(decoded.databaseName(), db);
+
+        // A vector compaction shipped its graph without the manifest and the ordinal map that certify it (plain files next to
+        // it). This is the one moment the follower can certify it exactly, before a later entry writes on top of the rewrite
+        // (issue #13484): otherwise the first deletion sends every compacted piece to a rebuild from scratch on this node. After
+        // the damage check, and never on a quarantined copy: the resync replaces it, and what it holds certifies nothing
+        if (!filesCreatedByTheChange.isEmpty() && !sm.isDatabaseDiverged(decoded.databaseName()))
+          certifyGraphsShippedByCompaction(schema, filesCreatedByTheChange);
+      }
+
+      // Whichever path published above: the incremental refresh refuses every entry that retires a file (FILE_RETIRED), so a
+      // non-empty set here always follows a full load that left these ids out. A load that throws leaves them in place: the
+      // entry is not applied, so its retry or replay (appliedBefore false) retires them after its own load. Scans of the previous generation
+      // that still read them end with a retryable IndexReplacedException rather than a bad request.
+      for (final Integer fileId : retiring) {
+        db.getPageManager().deleteFile(db, fileId);
+        db.getFileManager().dropFile(fileId);
+        db.getSchema().getEmbedded().removeFile(fileId);
       }
 
     } catch (final IOException e) {
@@ -324,13 +389,13 @@ final class SchemaEntryApplier {
    * ({@code arcadedb.ha.schema.full_load}) are what a dashboard alerts on.
    */
   private void loadSchemaInFull(final LocalSchema schema, final RaftLogEntryCodec.DecodedEntry decoded, final long entryIndex,
-      final IncrementalLoadRefusal refusal) throws IOException {
+      final IncrementalLoadRefusal refusal, final Set<Integer> retiringFileIds) throws IOException {
     final SchemaFullLoadRecorder recorder = sm.schemaFullLoadRecorder;
     // Counted before the load, so one that throws is still seen
     recorder.started(refusal.reason());
 
     final long startNanos = System.nanoTime();
-    schema.load(ComponentFile.MODE.READ_WRITE, true);
+    schema.load(ComponentFile.MODE.READ_WRITE, true, false, retiringFileIds);
     final long elapsedNanos = System.nanoTime() - startNanos;
     recorder.completed(refusal.reason(), elapsedNanos);
 
@@ -340,6 +405,60 @@ final class SchemaEntryApplier {
             + "was re-instantiated on the apply thread in %d ms",
         entryIndex, decoded.databaseName(), refusal.reason().getDescription(), refusal, sizeOf(decoded.filesToAdd()),
         sizeOf(decoded.filesToRemove()), sizeOf(decoded.filesToRename()), TimeUnit.NANOSECONDS.toMillis(elapsedNanos));
+  }
+
+  /**
+   * The ids of the files the schema change {@code decoded} belongs to creates, over all of its entries (issue #13484). A
+   * delivery-only entry adds the files it names to those of its database's change in progress and answers an empty set: nothing
+   * is published yet. The publishing entry takes them out and answers them with its own.
+   */
+  // @VisibleForTesting
+  Set<Integer> filesCreatedByTheChange(final RaftLogEntryCodec.DecodedEntry decoded, final boolean deliveryOnlyEntry) {
+    final String databaseName = decoded.databaseName();
+    final Map<Integer, String> named = decoded.filesToAdd();
+    if (deliveryOnlyEntry) {
+      if (!isEmptyMap(named) && databaseName != null)
+        filesCreatedByUnpublishedChunks.computeIfAbsent(databaseName, k -> new HashSet<>()).addAll(named.keySet());
+      return Collections.emptySet();
+    }
+
+    final Set<Integer> delivered = databaseName != null ? filesCreatedByUnpublishedChunks.remove(databaseName) : null;
+    if (delivered == null)
+      return isEmptyMap(named) ? Collections.emptySet() : named.keySet();
+    if (!isEmptyMap(named))
+      delivered.addAll(named.keySet());
+    return delivered;
+  }
+
+  /**
+   * Forgets the files the delivery-only entries of a change of {@code databaseName} created, for a database being dropped, whose
+   * change will never be published (issue #13484). Without it the ids of a dropped database would stay for the life of the
+   * node, one set per name ever dropped mid-change.
+   */
+  void forgetUnpublishedChange(final String databaseName) {
+    if (databaseName != null)
+      filesCreatedByUnpublishedChunks.remove(databaseName);
+  }
+
+  /**
+   * Asks every vector index whose graph file the published change created to certify the graph that came with it (issue
+   * #13484), whether the change came in one entry or in several (see {@link #filesCreatedByTheChange}). An index whose graph
+   * file is not among them answers at once, so the cost is one look per vector index for a change that adds files. A failure
+   * here only costs the index a rebuild on first use, as before, and never fails the apply.
+   */
+  private void certifyGraphsShippedByCompaction(final LocalSchema schema, final Set<Integer> addedFileIds) {
+    try {
+      for (final Index index : schema.getIndexes())
+        if (index instanceof LSMVectorIndex vectorIndex)
+          vectorIndex.certifyGraphShippedByReplicatedCompaction(addedFileIds);
+        else if (index instanceof TypeIndex typeIndex)
+          for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+            if (bucketIndex instanceof LSMVectorIndex vectorIndex)
+              vectorIndex.certifyGraphShippedByReplicatedCompaction(addedFileIds);
+    } catch (final RuntimeException e) {
+      LogManager.instance().log(sm, Level.WARNING, "Could not certify the vector graphs a replicated compaction shipped: %s",
+          e.toString());
+    }
   }
 
   private static int sizeOf(final Map<?, ?> map) {
@@ -453,6 +572,27 @@ final class SchemaEntryApplier {
   }
 
   /**
+   * Whether {@code filesToAdd} names a file id the copy holds under another name (issue #11946). A replayed entry at or below the
+   * position the previous session reached is then not one that session applied to this copy: it is an entry of a previous
+   * incarnation of the database, dropped and created again since, and its pages name by file id files the current copy uses for
+   * others. Skipping its file creation and applying its pages would write them into those files whenever their versions line up,
+   * so such an entry takes the full apply, whose {@link ArcadeStateMachine#createNewFiles} refuses the id and sends the database
+   * to the quarantine and the resync, before any of its pages or its document is applied.
+   * <p>
+   * Asked only for a copy with no creation boundary on record (issue #14578): with one, the state machine has already skipped the
+   * entries of an earlier incarnation, and a file id held under another name is this incarnation's own file, renamed since.
+   */
+  private static boolean createsAFileTheCopyHoldsUnderAnotherName(final DatabaseInternal db, final Map<Integer, String> filesToAdd) {
+    if (filesToAdd == null)
+      return false;
+    for (final Map.Entry<Integer, String> file : filesToAdd.entrySet())
+      if (db.getFileManager().existsFile(file.getKey()) && !db.getFileManager().getFile(file.getKey()).getFileName()
+          .equals(file.getValue()))
+        return true;
+    return false;
+  }
+
+  /**
    * Moves the component files a schema entry renamed (issue #9762): a type rename on the leader moved its bucket and
    * index files under the new type name, and the schema this entry publishes names them so. Each file is renamed through
    * its component, the way the leader renamed it, so the component, the file manager and the file on disk all follow.
@@ -505,7 +645,7 @@ final class SchemaEntryApplier {
    * does not hold - for example a rolling upgrade shipping a type this node's build cannot construct - which is a
    * silent, permanent divergence on replicated data against one SEVERE log line.
    */
-  // Package-private rather than private so Issue6839TsSealedBlobRecoveryTest can drive the apply path directly:
+  // Package-private rather than private so SealedBlobRepairAndRefusalTest.EngineRepair can drive the apply path directly:
   // the recovery it pins is entirely inside this method, and a 3-node IT would only add flakiness to prove it.
   void applySealedBlobs(final DatabaseInternal db, final List<RaftLogEntryCodec.TsSealedBlob> blobs)
       throws IOException {
@@ -926,7 +1066,8 @@ final class SchemaEntryApplier {
    * for a sealed entry while a range is pending on the leader, which lasts until its next refresh.
    */
   static boolean carriesAContinuousAggregateRecordNotHeldHere(final DatabaseInternal db, final String schemaJson) {
-    if (schemaJson == null || !schemaJson.contains(ArcadeStateMachine.INVALIDATED_FROM_KEY))
+    if (schemaJson == null || !(schemaJson.contains(ContinuousAggregateImpl.INVALIDATED_FROM_KEY)
+        || schemaJson.contains(ContinuousAggregateImpl.LATE_INVALIDATED_FROM_KEY)))
       return false;
     final JSONObject aggregates = new JSONObject(schemaJson).getJSONObject("continuousAggregates", null);
     // the key elsewhere in the document (a property or type named after it) is no record: the entry stays a compaction's
@@ -935,19 +1076,38 @@ final class SchemaEntryApplier {
     final Schema schema = db.getSchema();
     for (final String name : aggregates.keySet()) {
       final JSONObject definition = aggregates.getJSONObject(name, null);
-      if (definition == null || !definition.has(ArcadeStateMachine.INVALIDATED_FROM_KEY) || !definition.has(ArcadeStateMachine.INVALIDATED_TO_KEY))
+      if (definition == null)
+        continue;
+      // the keys every build reads, and the ones of the late appends since #13049: the definition holds a range under each pair
+      final boolean carriesDeleted = definition.has(ContinuousAggregateImpl.INVALIDATED_FROM_KEY)
+          && definition.has(ContinuousAggregateImpl.INVALIDATED_TO_KEY);
+      final boolean carriesLate = definition.has(ContinuousAggregateImpl.LATE_INVALIDATED_FROM_KEY)
+          && definition.has(ContinuousAggregateImpl.LATE_INVALIDATED_TO_KEY);
+      if (!carriesDeleted && !carriesLate)
         continue;
       if (!schema.existsContinuousAggregate(name)
           || !(schema.getContinuousAggregate(name) instanceof ContinuousAggregateImpl held))
         return true;
-      final ContinuousAggregateImpl.Invalidation record = held.getInvalidation();
-      if (record == null || record.fromTs() != definition.getLong(ArcadeStateMachine.INVALIDATED_FROM_KEY, Long.MIN_VALUE)
-          || record.toTs() != definition.getLong(ArcadeStateMachine.INVALIDATED_TO_KEY, Long.MIN_VALUE))
+      // the record as this node would write it: compared with the leader's, key by key, so the two spell the same hull
+      final JSONObject heldDefinition = held.toJSON();
+      if (carriesDeleted && differsFromRecordHeld(heldDefinition, definition, ContinuousAggregateImpl.INVALIDATED_FROM_KEY,
+          ContinuousAggregateImpl.INVALIDATED_TO_KEY))
+        return true;
+      if (carriesLate && differsFromRecordHeld(heldDefinition, definition, ContinuousAggregateImpl.LATE_INVALIDATED_FROM_KEY,
+          ContinuousAggregateImpl.LATE_INVALIDATED_TO_KEY))
         return true;
     }
     // A record this node holds and the document does not is left alone: the leader cleared it with a refresh, whose plain schema save
     // is not shipped (issue #10634), and a promoted leader holding it only recomputes those buckets once more
     return false;
+  }
+
+  /** Whether the range {@code definition} holds under {@code fromKey} and {@code toKey} is not the one {@code heldDefinition} holds. */
+  private static boolean differsFromRecordHeld(final JSONObject heldDefinition, final JSONObject definition, final String fromKey,
+      final String toKey) {
+    return !heldDefinition.has(fromKey) || !heldDefinition.has(toKey)
+        || heldDefinition.getLong(fromKey, Long.MIN_VALUE) != definition.getLong(fromKey, Long.MIN_VALUE)
+        || heldDefinition.getLong(toKey, Long.MIN_VALUE) != definition.getLong(toKey, Long.MIN_VALUE);
   }
 
   private static boolean isEmptyMap(final Map<?, ?> map) {
@@ -967,7 +1127,7 @@ final class SchemaEntryApplier {
    * operator can turn the incremental refresh off on a running server and have the very next applied entry go back
    * to the full rebuild, without a restart.
    */
-  // @VisibleForTesting - Issue6988SchemaIncrementalApplySettingTest pins the "read per entry, never cached" half,
+  // @VisibleForTesting - SchemaIncrementalApplyGateTest pins the "read per entry, never cached" half,
   // which is the half a reader cannot tell from the call site and which HaSchemaDeltaReplicationFullRebuildIT cannot show
   // (it sets the value once, at server start).
   boolean incrementalSchemaApplyEnabled() {

@@ -97,6 +97,8 @@ class MissingObjectRefusalCensusTest {
 
   /** The reviewed constructions, as {@code class#method} relative to {@code com/arcadedb}, each with why it stays. */
   private static final Map<String, String> REVIEWED = new TreeMap<>(Map.ofEntries(//
+      Map.entry("bench/data/DatasetGenerator#loadWords",
+          "the word list the benchmark tool ships with is missing from its own jar: a packaging fault, not a name a caller looked up"),
       Map.entry("query/opencypher/query/OpenCypherQueryEngine#missingUser",
           "carries an IllegalArgumentException as its cause, which every protocol reads (VALIDATION), and keeps the message the "
               + "Cypher command() rewrap would otherwise replace"),
@@ -148,6 +150,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/ServerControlPlane#resolveBackupFile", FILE),
       Map.entry("server/monitor/ServerQueryProfiler#loadSavedRun", FILE),
       Map.entry("server/grpc/GrpcServerPlugin#resolveTlsCertKey", FILE),
+      Map.entry("server/grpc/GrpcServerPlugin#resolveTrustCertificate", FILE),
       Map.entry("utility/FileUtils#resolveAsTheFileSystemDoes", FILE),
       Map.entry("serializer/BinarySerializer#toClass", DEPLOYMENT),
       Map.entry("schema/trigger/JavaClassTriggerExecutor#<init>", DEPLOYMENT),
@@ -156,7 +159,7 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/backup/BackupTask#initializeReflection", DEPLOYMENT),
       Map.entry("server/backup/BackupTask#performBackup", DEPLOYMENT),
       Map.entry("server/http/handler/AbstractServerHttpHandler#static", DEPLOYMENT),
-      Map.entry("function/polyglot/JavascriptFunctionDefinition#execute",
+      Map.entry("function/polyglot/JavascriptFunctionDefinition#executeNested",
           "the body of a stored JavaScript function does not define the function it is named after: a broken definition"),
       Map.entry("server/http/handler/DatabaseAbstractHandler#setTransactionInThreadLocal", SESSION),
       Map.entry("server/http/handler/PostBatchHandler#resolveSession", SESSION),
@@ -178,6 +181,8 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/support/SupportBundleManager#lease", SERVER),
       Map.entry("mongo/MongoDBDatabaseWrapper#aggregateCollection",
           "a MongoServerError with code 26 NamespaceNotFound: the wire protocol's own answer for a missing collection"),
+      Map.entry("mongo/MongoDBDatabaseWrapper#resolveCollection",
+          "a MongoServerError with code 26 NamespaceNotFound: the wire protocol's own answer for a missing collection"),
       Map.entry("server/ServerControlPlane#dropDatabase", DATABASE),
       Map.entry("server/info/SchemaInfo#forUser", DATABASE),
       Map.entry("server/ai/AiSchemaDigest#forUser", DATABASE),
@@ -193,12 +198,16 @@ class MissingObjectRefusalCensusTest {
       Map.entry("server/ai/AiSchemaDigest#typeDetail", TOOL),
       Map.entry("mcp/tools/MCPToolUtils#unknownDatabase", TOOL),
       Map.entry("mcp/tools/SampleRecordsTool#resolveTypeNames", TOOL),
+      Map.entry("query/opencypher/parser/CypherSemanticValidator#validateYieldedOutputs",
+          "a column the YIELD names that the procedure (which exists) does not declare: the statement's own syntax error, worded "
+              + "as Neo4j words it (Unknown procedure output), not a missing procedure (issue #11975)"),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkExpressionScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkPatternPredicateVariables", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#checkVarNotShadowed", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateDeleteClauseScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateRemoveClauseScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateSetClauseScope", VARIABLE),
+      Map.entry("query/opencypher/parser/VariableScopeValidator#validateSubqueryBranchScope", VARIABLE),
       Map.entry("query/opencypher/parser/VariableScopeValidator#validateSubqueryScope", VARIABLE),
       Map.entry("query/sql/parser/CreateIndexStatement#executeDDL", VARIABLE),
       Map.entry("query/sql/parser/CreatePropertyStatement#resolveTypeName", VARIABLE),

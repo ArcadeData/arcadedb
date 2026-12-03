@@ -32,7 +32,6 @@ import com.arcadedb.schema.Type;
 import com.arcadedb.utility.TimeBoundRegex;
 import de.bwaldvogel.mongo.bson.BsonRegularExpression;
 import de.bwaldvogel.mongo.bson.Document;
-import de.bwaldvogel.mongo.bson.ObjectId;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -112,7 +111,7 @@ final class MongoFilter {
       this.matcher = null;
       this.properties = Set.of();
     } else {
-      this.normalized = normalizeQuery(filter, budget != null ? budget : RegexBudget.of(database), true);
+      this.normalized = normalizeQuery(filter, budget != null ? budget : RegexBudget.of(database));
       this.matcher = new MongoQueryMatcher();
       // a malformed filter is refused here, as mongod refuses it when it parses it, even when no document is ever tested
       this.matcher.validate(normalized);
@@ -191,12 +190,45 @@ final class MongoFilter {
       return;
 
     sqlText.append(" WHERE ");
-    if (idPart != null)
-      MongoDBToSqlTranslator.buildExpression(sqlText, params, idPart);
+    if (idPart != null) {
+      if (type != null && MongoKeys.hasIdKeyIndex(type)) {
+        // the unique index of the _id is on its derived key, exact for an equality (issue #12073): a superset of the candidates
+        // when the part has several conditions on the _id, the matcher tests them all
+        final List<String> keys = new ArrayList<>();
+        collectIdKeys(idPart, keys);
+        sqlText.append(Identifier.quote(MongoKeys.ID_KEY)).append(" IN (");
+        MongoDBToSqlTranslator.bindStored(sqlText, params, keys);
+        sqlText.append(')');
+      } else
+        MongoDBToSqlTranslator.buildExpression(sqlText, params, idPart);
+    }
     if (fields != null) {
       if (idPart != null)
         sqlText.append(" AND ");
       MongoDBToSqlTranslator.buildExpression(sqlText, params, fields);
+    }
+  }
+
+  /**
+   * The keys of the values the {@code _id} part of a filter compares the {@code _id} with: a plain value, {@code $eq} and the
+   * elements of {@code $in}, under {@code $and} and {@code $or} too (see {@link #narrows(Document)} for the shapes).
+   */
+  private static void collectIdKeys(final Document query, final List<String> keys) {
+    for (final Map.Entry<String, Object> entry : query.entrySet()) {
+      final Object value = entry.getValue();
+      if ("_id".equals(entry.getKey())) {
+        if (value instanceof Document operators && isOperatorDocument(operators)) {
+          if (operators.containsKey("$eq"))
+            keys.add(MongoKeys.key(operators.get("$eq")));
+          if (operators.get("$in") instanceof List<?> in)
+            for (final Object item : in)
+              keys.add(MongoKeys.key(item));
+        } else
+          keys.add(MongoKeys.key(value));
+      } else if (value instanceof List<?> items)
+        for (final Object item : items)
+          if (item instanceof Document document)
+            collectIdKeys(document, keys);
     }
   }
 
@@ -417,8 +449,9 @@ final class MongoFilter {
   }
 
   /**
-   * A regular expression operand (alone or in a list) is a pattern only the matcher evaluates, and an embedded document or a list
-   * is compared by SQL in ways (key order) not proven to match MongoDB's: SQL compares them as a value, so none of them narrows.
+   * A regular expression operand (alone or in a list) is evaluated by the matcher only, as a pattern or, under {@code $eq}, as a value
+   * compared with a stored regular expression; an embedded document or a list is compared by SQL in ways (key order) not proven to
+   * match MongoDB's: SQL compares them as a value, so none of them narrows.
    */
   private static boolean isNonScalarOperand(final Object operand) {
     if (operand instanceof BsonRegularExpression || operand instanceof Document)
@@ -465,10 +498,12 @@ final class MongoFilter {
   }
 
   /**
-   * Prepares a query document for the matcher: a regular expression, however it is spelled, becomes a {@link BoundedRegex}, and
-   * the {@code _id} operand takes the form the {@code _id} is stored in.
+   * Prepares a query document for the matcher: a regular expression, however it is spelled, becomes a {@link BoundedRegex}. The
+   * operands keep their BSON type, and so does the stored {@code _id} the matcher reads (an ObjectId is an ObjectId, a String a
+   * String, see {@link MongoDBToSqlTranslator#toMatchDocument}), so an ObjectId and the String with the same hex are two values
+   * (issue #12073).
    */
-  private static Document normalizeQuery(final Document query, final RegexBudget deadline, final boolean top) {
+  private static Document normalizeQuery(final Document query, final RegexBudget deadline) {
     final Document result = new Document();
     List<Object> lifted = null;
     for (final Map.Entry<String, Object> entry : query.entrySet()) {
@@ -480,7 +515,7 @@ final class MongoFilter {
           throw new IllegalArgumentException("Operator " + key + " requires an array");
         final List<Object> converted = new ArrayList<>(list.size());
         for (final Object item : list)
-          converted.add(logicalOperand(key, item, deadline, top));
+          converted.add(logicalOperand(key, item, deadline));
         result.put(key, converted);
         continue;
       }
@@ -497,14 +532,9 @@ final class MongoFilter {
         continue;
       }
 
-      // the _id operand takes its stored form first, then goes the way of any other field (its regular expressions are bounded too)
-      final Object operand = top && "_id".equals(key) ? MongoBsonValues.idFilter(value) : value;
-
-      if (operand instanceof BsonRegularExpression regex)
+      if (value instanceof BsonRegularExpression regex)
         result.put(key, new BoundedRegex(regex.getPattern(), regex.getOptions(), deadline));
-      else if (operand instanceof ObjectId objectId)
-        result.put(key, new Document("$in", bothForms(objectId)));
-      else if (operand instanceof Document document && isOperatorDocument(document)) {
+      else if (value instanceof Document document && isOperatorDocument(document)) {
         if (document.containsKey("$regex")) {
           final Document rest = withoutRegex(document);
           final BoundedRegex regex = BoundedRegex.of(document, deadline);
@@ -520,7 +550,7 @@ final class MongoFilter {
         } else
           result.put(key, normalizeOperators(document, deadline));
       } else
-        result.put(key, operand);
+        result.put(key, value);
     }
 
     if (lifted == null)
@@ -531,19 +561,10 @@ final class MongoFilter {
     return new Document("$and", all);
   }
 
-  private static Document logicalOperand(final String operator, final Object item, final RegexBudget deadline, final boolean top) {
+  private static Document logicalOperand(final String operator, final Object item, final RegexBudget deadline) {
     if (!(item instanceof Document document))
       throw new IllegalArgumentException("Operator " + operator + " requires an array of documents");
-    return normalizeQuery(document, deadline, top);
-  }
-
-  /**
-   * An ObjectId stored outside the {@code _id} is tagged, but data written before the tagging holds the bare hex string: both forms
-   * are the same value. Only for the operands that compare one value ({@code $eq}, {@code $ne}, {@code $in}, {@code $nin}, a plain
-   * equality): an array operand ({@code {refs: [oid]}}) and {@code $all} match the tagged form only.
-   */
-  private static List<Object> bothForms(final ObjectId objectId) {
-    return List.of(objectId, objectId.getHexData());
+    return normalizeQuery(document, deadline);
   }
 
   /**
@@ -563,12 +584,6 @@ final class MongoFilter {
         else
           result.put(operator, operand);
       }
-      case "$eq", "$ne" -> {
-        if (operand instanceof ObjectId objectId)
-          result.put("$eq".equals(operator) ? "$in" : "$nin", bothForms(objectId));
-        else
-          result.put(operator, operand);
-      }
       case "$in", "$nin", "$all" -> {
         if (operand instanceof List<?> list) {
           final List<Object> converted = new ArrayList<>(list.size());
@@ -578,12 +593,8 @@ final class MongoFilter {
             else if (item instanceof Document document && isOperatorDocument(document))
               // {$all: [{$elemMatch: ...}]}
               converted.add(normalizeOperators(document, deadline));
-            else {
+            else
               converted.add(item);
-              // not for $all, which asks for each element: the hex form of an ObjectId is not an extra one
-              if (item instanceof ObjectId objectId && !"$all".equals(operator))
-                converted.add(objectId.getHexData());
-            }
           result.put(operator, converted);
         } else
           result.put(operator, operand);
@@ -593,7 +604,7 @@ final class MongoFilter {
         if (operand instanceof List<?> list) {
           final List<Object> converted = new ArrayList<>(list.size());
           for (final Object item : list)
-            converted.add(logicalOperand(operator, item, deadline, false));
+            converted.add(logicalOperand(operator, item, deadline));
           result.put(operator, converted);
         } else
           result.put(operator, operand);
@@ -606,7 +617,7 @@ final class MongoFilter {
               throw new IllegalArgumentException("$regex directly inside $elemMatch is not supported, match a field of the element");
             result.put(operator, normalizeOperators(document, deadline));
           } else
-            result.put(operator, normalizeQuery(document, deadline, false));
+            result.put(operator, normalizeQuery(document, deadline));
         } else
           result.put(operator, operand);
       }
@@ -643,22 +654,31 @@ final class MongoFilter {
    * filter is, so every regular expression of the pipeline draws on one budget. The library evaluates no other regular expression: it has no
    * {@code $expr}, {@code $regexMatch} or {@code $regexFind}, and {@code $merge}/{@code $out} cannot resolve a collection here. The stages are copied, the pipeline of the request is
    * left as it is.
+   * <p>
+   * The top-level {@code $match} stages of a pipeline are tested with {@link MongoQueryMatcher} (see
+   * {@code MongoDBDatabaseWrapper#computeResult}), which reads a document that holds {@code $regex} among other fields as a value to
+   * compare with, exactly as a find filter does. Every other {@code $match} (the stages of a sub-pipeline, and the stages after a
+   * {@code $changeStream}) is tested by the library, which reads any document that holds {@code $regex} as a pattern: there
+   * {@link #requireBoundedRegexes} refuses the ones the preparation did not turn into a bounded expression.
    */
   static List<Document> boundPipeline(final List<Document> pipeline, final RegexBudget budget) {
+    final boolean libraryMatch = !pipeline.isEmpty() && pipeline.getFirst().containsKey("$changeStream");
     final List<Document> bounded = new ArrayList<>(pipeline.size());
     for (final Document stage : pipeline)
-      bounded.add(boundStage(stage, budget));
+      bounded.add(boundStage(stage, budget, libraryMatch));
     return bounded;
   }
 
-  private static Document boundStage(final Document stage, final RegexBudget budget) {
+  /**
+   * @param libraryMatch whether a {@code $match} of this stage is tested by the library
+   */
+  private static Document boundStage(final Document stage, final RegexBudget budget, final boolean libraryMatch) {
     final Document result = new Document();
     for (final Map.Entry<String, Object> entry : stage.entrySet()) {
       final String name = entry.getKey();
       final Object value = entry.getValue();
       switch (name) {
-      // inside a pipeline the _id is the one the previous stage produced, not the stored identity of a record: never the "top" form
-      case "$match" -> result.put(name, value instanceof Document query ? normalizeQuery(query, budget, false) : value);
+      case "$match" -> result.put(name, value instanceof Document query ? matchQuery(query, budget, libraryMatch) : value);
       case "$facet" -> {
         if (value instanceof Document branches) {
           final Document converted = new Document();
@@ -679,7 +699,7 @@ final class MongoFilter {
       case "$graphLookup" -> {
         if (value instanceof Document options && options.get("restrictSearchWithMatch") instanceof Document query) {
           final Document converted = new Document(options);
-          converted.put("restrictSearchWithMatch", normalizeQuery(query, budget, false));
+          converted.put("restrictSearchWithMatch", matchQuery(query, budget, true));
           result.put(name, converted);
         } else
           result.put(name, value);
@@ -690,16 +710,47 @@ final class MongoFilter {
     return result;
   }
 
+  /** The stages of a sub-pipeline: the library tests all of their {@code $match} queries. */
   private static Object boundStages(final Object stages, final RegexBudget budget) {
     if (!(stages instanceof List<?> list))
       return stages;
     final List<Object> converted = new ArrayList<>(list.size());
     for (final Object stage : list)
-      converted.add(stage instanceof Document document ? boundStage(document, budget) : stage);
+      converted.add(stage instanceof Document document ? boundStage(document, budget, true) : stage);
     return converted;
   }
 
-  private static boolean isOperatorDocument(final Document document) {
+  private static Document matchQuery(final Document query, final RegexBudget budget, final boolean libraryMatch) {
+    final Document prepared = normalizeQuery(query, budget);
+    if (libraryMatch)
+      requireBoundedRegexes(prepared, null);
+    return prepared;
+  }
+
+  /**
+   * Refuses a query of the library's matcher that still holds a document with a {@code $regex} key, at any depth: the library searches
+   * any such document as a pattern, whatever its other keys and wherever it sits, and only the expressions {@link #normalizeQuery}
+   * turned into a {@link BoundedRegex} are bounded by the time budget. That leaves the shapes MongoDB itself does not take as a
+   * pattern: a {@code $regex} after a plain key, as an item of {@code $in}, {@code $nin} or {@code $all}, or in the operand of
+   * {@code $not} and {@code $elemMatch}. The operand of {@code $expr} is an expression, which is evaluated and never searched, and
+   * whose {@code $literal} can hold any document: it is left alone.
+   *
+   * @param under the name the value is held under, to say where the refused condition is, or {@code null} at the top of the query
+   */
+  private static void requireBoundedRegexes(final Object value, final String under) {
+    if (value instanceof Document document) {
+      if (document.containsKey("$regex"))
+        throw new IllegalArgumentException(
+            under == null ? "$regex is not supported in this position" : "$regex is not supported in this position, under '" + under + "'");
+      for (final Map.Entry<String, Object> entry : document.entrySet())
+        if (!"$expr".equals(entry.getKey()))
+          requireBoundedRegexes(entry.getValue(), entry.getKey());
+    } else if (value instanceof List<?> list)
+      for (final Object item : list)
+        requireBoundedRegexes(item, under);
+  }
+
+  static boolean isOperatorDocument(final Document document) {
     return !document.isEmpty() && document.keySet().iterator().next().startsWith("$");
   }
 
