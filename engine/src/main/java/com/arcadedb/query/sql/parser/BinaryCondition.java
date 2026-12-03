@@ -274,6 +274,18 @@ public class BinaryCondition extends BooleanExpression {
   }
 
   /**
+   * An equality or an inequality between {@link Expression#isCheapOperand() cheap operands}: the equality operators answer
+   * "not equal" for values of incompatible kinds instead of throwing. An ordering operator is not one of these: it refuses
+   * two values that have no order (issue #11893), so it could throw on a row a conjunct written before it would have rejected.
+   */
+  @Override
+  public boolean isCheapAndInfallible() {
+    return (operator instanceof EqualsCompareOperator || operator instanceof NeOperator || operator instanceof NeqOperator
+        || operator instanceof NullSafeEqualsCompareOperator) && left != null && right != null && left.isCheapOperand()
+        && right.isCheapOperand();
+  }
+
+  /**
    * A bare call of a function that sets {@code $score} on either side sets it, as evaluating the condition runs both sides:
    * the full-text searches, and the more-like-this functions that answer from no index (issue #11773).
    */
