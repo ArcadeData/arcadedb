@@ -345,6 +345,8 @@ public class ArcadeDBServer {
    * until startup concludes that no HA plugin is coming and the node runs standalone.
    */
   private volatile    boolean                               awaitingHAWrapper;
+  // A wrapper is installed and the databases opened before it have not been re-wrapped yet (setDatabaseWrapper .. rewrapDatabases)
+  private volatile    boolean                               rewrapPending;
   // Micrometer's global composite registry, the meter binders and the per-tuple timer caches of
   // MicrometerQueryMetricsRecorder/AbstractServerHttpHandler are JVM-wide, while a start()/stop() pair is
   // not: a start that adds a backing registry and a stop that removes none grows the composite by one
@@ -2187,6 +2189,25 @@ public class ArcadeDBServer {
   }
 
   /**
+   * Validates a name about to be given to a NEW database: {@link #checkDatabaseNameIsValid} and one more refusal (issue #14612).
+   * <p>
+   * A {@code ?} is refused here and not in the shared check. The HTTP server decodes the path of a request before it matches the
+   * {@code /{database}} template, and the template ends its parameter at the first {@code ?} of the decoded path, so no request can
+   * name such a database, whatever its encoding: it is not found, or, worse, the request runs on the database named by what precedes
+   * the {@code ?}. The shared check is also the gate of every open, backup and drop, which a database that was created with such a
+   * name before this refusal still needs, so only the commands that create a database ask this one.
+   *
+   * @throws IllegalArgumentException if the name is refused by {@link #checkDatabaseNameIsValid} or holds a {@code ?}
+   */
+  public void checkNewDatabaseNameIsValid(final String databaseName) {
+    checkDatabaseNameIsValid(databaseName);
+
+    if (databaseName.indexOf('?') > -1)
+      throw new IllegalArgumentException("Database name '" + databaseName
+          + "' contains a '?', which no HTTP request can address: the path of a request ends at it");
+  }
+
+  /**
    * Registers a database the caller opened itself, and returns the handle the server serves it through.
    * <p>
    * The instance goes through the same step as every database the server opens or creates (issue #8281): on a node
@@ -2406,15 +2427,31 @@ public class ArcadeDBServer {
   }
 
   /**
+   * Whether this server is configured for high availability and its databases have not been wrapped by the HA plugin yet: they are
+   * plain, unreplicated instances that refuse writes but serve reads from whatever the crash recovery left on disk, before the
+   * Raft log has been replayed over it.
+   */
+  public boolean isAwaitingHAWrapper() {
+    // Read in this order: setDatabaseWrapper() sets rewrapPending before it clears awaitingHAWrapper, so a cleared flag read first
+    // guarantees the pending one is seen. The window between the two used to let a read through, answered unchecked
+    return awaitingHAWrapper || rewrapPending;
+  }
+
+  /**
    * Sets a custom database wrapper function used by HA plugins (e.g., Raft) to wrap
    * LocalDatabase instances with a replicated database implementation.
    */
   public void setDatabaseWrapper(final Function<LocalDatabase, DatabaseInternal> wrapper) {
     this.databaseWrapper = wrapper;
-    if (wrapper != null)
+    if (wrapper != null) {
+      // Until rewrapDatabases() has wrapped the databases opened before the wrapper existed they are still plain instances: a read
+      // that asks for LINEARIZABLE must keep being refused for that window too
+      rewrapPending = true;
       // From here on every database opened is wrapped at open time; the ones opened before are wrapped - and their
       // write refusal lifted - by rewrapDatabases().
       awaitingHAWrapper = false;
+    } else
+      rewrapPending = false;
   }
 
   /**
@@ -2499,6 +2536,9 @@ public class ArcadeDBServer {
         LogManager.instance().log(this, Level.INFO, "Re-wrapped database '%s' with HA wrapper", entry.getKey());
       }
     }
+    // Only once every database is wrapped: a rewrap that fails part way leaves plain instances behind, and a read that needs the Raft
+    // log to be answered correctly must go on being refused for them rather than be served from a copy it was never replayed over
+    rewrapPending = false;
   }
 
   public ServerSecurity getSecurity() {

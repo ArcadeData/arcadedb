@@ -1196,7 +1196,7 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers and the eager \
-      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, or the record addresses an index range reads ahead of a write to its key. Every \
+      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
@@ -1217,7 +1217,8 @@ public enum GlobalConfiguration {
       or when the heap the running queries hold reserved is above arcadedb.queryAdmissionHeapWatermark, waits in a queue \
       and starts in arrival order (FIFO) as soon as both allow it, instead of running at once and risking a refusal from \
       arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it (except \
-      for a large Bolt PULL, which takes a slot for each batch of rows it reads), and a query started from inside a \
+      for a result read over several messages: a large Bolt PULL and a gRPC stream take a slot for each batch of rows they \
+      read, and hold none while they wait for the client), and a query started from inside a \
       running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
       or that finds arcadedb.queryQueueMaxSize requests already waiting, fails with a QueryAdmissionException, which is \
       transient (HTTP answers it with 503). Waiting requests park the thread that received them, so keep \
@@ -3637,7 +3638,8 @@ public enum GlobalConfiguration {
 
   BOLT_WEBSOCKET_MAX_FRAME_SIZE("arcadedb.bolt.websocket.maxFrameSize", SCOPE.SERVER,
       "Maximum payload size in bytes accepted for a single BOLT WebSocket frame. Frames declaring a larger size are rejected before allocation, "
-          + "since the length is read off the wire before authentication. The connection is closed after such a frame. Default is 16MB",
+          + "since the length is read off the wire before authentication. The connection is closed after such a frame. Until the connection "
+          + "has authenticated, frames above 2MB are rejected whatever this setting is. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
 
   // The three *_SIZE/*_LENGTH settings below are defense in depth at different layers of the same BOLT ingest
@@ -3650,7 +3652,8 @@ public enum GlobalConfiguration {
       Maximum total size in bytes accepted for a single BOLT protocol message after chunk reassembly. BOLT frames \
       a message as a sequence of chunks terminated by a zero-length chunk; without a bound on the reassembled \
       total, a client that never sends the terminator grows the reassembly buffer unbounded, before the BOLT \
-      handshake or authentication. A larger message is refused and the connection is closed. Default is 16MB""",
+      handshake or authentication. A larger message is refused and the connection is closed. Until the connection \
+      has authenticated, messages above 2MB are refused whatever this setting is. Default is 16MB""",
       Integer.class, 16 * 1024 * 1024),
 
   BOLT_PACKSTREAM_MAX_VALUE_LENGTH("arcadedb.bolt.packstream.maxValueLength", SCOPE.SERVER, """
@@ -3715,6 +3718,19 @@ public enum GlobalConfiguration {
 
   GRPC_TLS_KEY("arcadedb.grpc.tls.key", SCOPE.SERVER,
       "Path of the PEM private key served by the gRPC endpoint when arcadedb.grpc.tls.enabled is true", String.class, null),
+
+  GRPC_TLS_CLIENT_AUTH("arcadedb.grpc.tls.clientAuth", SCOPE.SERVER, """
+      Whether the TLS gRPC endpoint asks connecting clients for a certificate (mutual TLS): 'NONE' never asks, 'OPTIONAL' \
+      asks and verifies a certificate the client presents but also accepts a client that presents none, 'REQUIRE' refuses \
+      the handshake of a client without a certificate chaining to arcadedb.grpc.tls.trustCertificate. Applies to the \
+      standard and the xDS server. Any value other than 'NONE' needs arcadedb.grpc.tls.enabled=true and \
+      arcadedb.grpc.tls.trustCertificate, otherwise the plugin refuses to start. The client certificate secures the \
+      transport only: the user name and password are still required. Default is 'NONE'""",
+      String.class, "NONE"),
+
+  GRPC_TLS_TRUST_CERTIFICATE("arcadedb.grpc.tls.trustCertificate", SCOPE.SERVER, """
+      Path of the PEM bundle of CA certificates a client certificate must chain to when arcadedb.grpc.tls.clientAuth is \
+      'OPTIONAL' or 'REQUIRE'""", String.class, null),
 
   GRPC_MAX_MESSAGE_SIZE("arcadedb.grpc.maxMessageSize", SCOPE.SERVER,
       "Maximum gRPC message size, in megabytes (minimum 1): the largest message the server accepts, and the largest result it "

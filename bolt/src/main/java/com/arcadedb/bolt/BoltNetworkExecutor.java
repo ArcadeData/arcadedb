@@ -175,6 +175,8 @@ public class BoltNetworkExecutor extends Thread {
    */
   private final PreAuthConnectionGate.Ticket preAuthTicket;
   private       BoltChunkedInput    input;
+  // The WebSocket framing under input, when the client upgraded: its frame limit follows the one of input
+  private       BoltWebSocketInputStream webSocketInput;
   private       BoltChunkedOutput   output;
   private final boolean             debug;
   private final BoltNetworkListener listener; // For notifying when connection closes
@@ -483,6 +485,7 @@ public class BoltNetworkExecutor extends Thread {
           : connectionSocket.getInputStream();
       this.input = new BoltChunkedInput(inputStream, server.getConfiguration());
       this.output = new BoltChunkedOutput(connectionSocket.getOutputStream());
+      applyReadLimits(true);
       return true;
 
     } catch (final Exception e) {
@@ -512,11 +515,11 @@ public class BoltNetworkExecutor extends Thread {
         completeWebSocketUpgrade(headers);
 
         // Reinitialize I/O with WebSocket framing and read Bolt magic from WebSocket stream
-        input = new BoltChunkedInput(
-            new BoltWebSocketInputStream(socket.getInputStream(),
-                server.getConfiguration().getValueAsInteger(GlobalConfiguration.BOLT_WEBSOCKET_MAX_FRAME_SIZE)),
-            server.getConfiguration());
+        webSocketInput = new BoltWebSocketInputStream(socket.getInputStream(),
+            server.getConfiguration().getValueAsInteger(GlobalConfiguration.BOLT_WEBSOCKET_MAX_FRAME_SIZE));
+        input = new BoltChunkedInput(webSocketInput, server.getConfiguration());
         output = new BoltChunkedOutput(new BoltWebSocketOutputStream(socket.getOutputStream()));
+        applyReadLimits(true);
         try {
           magic = input.readRaw(4);
         } catch (final EOFException e) {
@@ -991,6 +994,7 @@ public class BoltNetworkExecutor extends Thread {
       // issue #7946, so SHOW DATABASES WHERE name = $dbName - Neo4j's bootstrap existence check - answered with
       // every database on the server no matter what was bound.
       try {
+        applyShowDatabasesTarget(query, params, stream);
         applySystemQueryTail(query, params, stream, statementTimeoutMs);
       } catch (final CommandParsingException e) {
         stream.close(this, "RUN failure");
@@ -1220,14 +1224,26 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
-   * Checks the {@code bookmarks} of a BEGIN or an auto-commit RUN: each must be one this server issued ({@link #generateBookmark()}).
-   * Answers FAILURE {@code InvalidBookmark} for the first that is not, as Neo4j does for one it cannot parse (issue #13680), and
-   * leaves the connection FAILED for the client's RESET; the transaction or statement is not started. Empty bookmarks are ignored.
+   * Checks the {@code bookmarks} of a BEGIN or an auto-commit RUN (and, through {@link #acceptsBookmarkList}, of a ROUTE, issue
+   * #13938): each must be one this server issued ({@link #generateBookmark()}). Answers FAILURE {@code InvalidBookmark} for the first
+   * that is not, as Neo4j does for one it cannot parse (issue #13680), and leaves the connection FAILED for the client's RESET; the
+   * transaction or statement is not started. Empty bookmarks are ignored.
    *
    * @return true when the request may go on
    */
   private boolean acceptsBookmarks(final Map<String, Object> extra) throws IOException {
-    final Object bookmarks = extra.get("bookmarks");
+    return acceptsBookmarkList(extra.get("bookmarks"));
+  }
+
+  /**
+   * The check of {@link #acceptsBookmarks(Map)} on the {@code bookmarks} value itself, for the ROUTE message, which carries the list
+   * as a field of its own and not in an extra map.
+   *
+   * @param bookmarks the list of bookmarks, or null when the request carries none
+   *
+   * @return true when the request may go on
+   */
+  private boolean acceptsBookmarkList(final Object bookmarks) throws IOException {
     if (bookmarks == null)
       return true;
     // Anything but a list is no bookmark list at all: refused like a bookmark that is not ours, rather than read as "none"
@@ -1718,6 +1734,11 @@ public class BoltNetworkExecutor extends Thread {
    * Handle ROUTE message - return routing table for cluster-aware drivers.
    */
   private void handleRoute(final RouteMessage message) throws IOException {
+    // The bookmarks of a ROUTE are parsed as those of a BEGIN or an auto-commit RUN are, and refused the same way (issue #13938). Before
+    // anything else is asked of the message, as Neo4j decodes them with the message itself
+    if (!acceptsBookmarkList(message.getBookmarks()))
+      return;
+
     // Issue #12551: a node of a cluster that cannot take traffic yet (still starting, its HA layer not registered, out of
     // the cluster, its replication stopped) refuses the table instead of describing one. Before, a starting node had no
     // HA plugin yet and took the single-node branch below, naming ITSELF as the writer, and a driver that refreshed its
@@ -2057,6 +2078,20 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
+   * Narrows the rows of {@code SHOW DATABASES <name>} to the database it names, as {@code SHOW DATABASES WHERE name = <name>} would
+   * (issue #14061), and refuses text after the keywords that is no name, which {@link #handleSystemQuery} answered as the whole
+   * listing. The tail of the command is applied to the rows that are left. Any other system query is not touched.
+   */
+  private void applyShowDatabasesTarget(final String query, final Map<String, Object> params, final BoltQueryStream stream) {
+    if (stream.syntheticResults == null || !BoltSystemProcedures.isShowDatabasesQuery(BoltSystemProcedures.normalize(query)))
+      return;
+    final String named = ShowCommandTail.namedDatabase(database, query, params);
+    // The name is compared as spelled, the way the server looks a database up by name. The rows are the mutable list the listing built
+    if (named != null)
+      stream.syntheticResults.removeIf(row -> !named.equals(row.getFirst()));
+  }
+
+  /**
    * Applies a system query's {@code YIELD}/{@code WHERE} tail to the rows {@link #handleSystemQuery} produced.
    * <p>
    * Every intercepted command goes through here, not just {@code SHOW DATABASES}: the tail belongs to the
@@ -2082,13 +2117,14 @@ public class BoltNetworkExecutor extends Thread {
       runningQuery.setStatement("opencypher", query);
       try (final RunningQuery.Binding binding = runningQuery.bind()) {
         publishStatementTimeout(statementTimeoutMs);
-        table = ShowCommandTail.apply(database, query, stream.fields, stream.syntheticResults, params);
+        table = ShowCommandTail.apply(database, query, stream.fields, stream.syntheticResults, params, stream.syntheticDefaultFields);
       } finally {
         CommandTimeoutOverride.clear();
       }
     }
 
     stream.fields = table.fields();
+    stream.syntheticDefaultFields = null;
     // Copied into a list PULL may consume destructively: it removes each row as it sends it.
     stream.syntheticResults = new ArrayList<>(table.rows());
   }
@@ -2121,7 +2157,7 @@ public class BoltNetworkExecutor extends Thread {
       stream.syntheticResults.add(List.of("Neo4j Kernel", List.of("5.26.0"), "community"));
       return true;
 
-    } else if (normalized.startsWith("show database") || BoltSystemProcedures.isSystemCall(normalized, "dbms.showdatabase")
+    } else if (BoltSystemProcedures.isShowDatabasesQuery(normalized) || BoltSystemProcedures.isSystemCall(normalized, "dbms.showdatabase")
         || BoltSystemProcedures.isSystemCall(normalized, "dbms.listdatabases")) {
       // SHOW DATABASES or CALL dbms.listDatabases()
       stream.fields = List.of("name", "type", "aliases", "access", "address", "role",
@@ -2188,6 +2224,7 @@ public class BoltNetworkExecutor extends Thread {
       if (table == null)
         return false;
       stream.fields = table.fields();
+      stream.syntheticDefaultFields = table.defaultFields();
       stream.syntheticResults = BoltSystemProcedures.withBoltProcedures(table.fields(), table.rows());
       return true;
 
@@ -2212,6 +2249,7 @@ public class BoltNetworkExecutor extends Thread {
       if (table == null)
         return false;
       stream.fields = table.fields();
+      stream.syntheticDefaultFields = table.defaultFields();
       stream.syntheticResults = new ArrayList<>(table.rows());
       return true;
 
@@ -2506,6 +2544,7 @@ public class BoltNetworkExecutor extends Thread {
    */
   private void markAuthenticated() {
     releasePreAuthTicket();
+    applyReadLimits(false);
     try {
       socket.setSoTimeout(0);
     } catch (final SocketException e) {
@@ -2514,6 +2553,18 @@ public class BoltNetworkExecutor extends Thread {
       // connection dies on its next read/write either way.
       LogManager.instance().log(this, Level.FINE, "BOLT unable to lift the idle read timeout after authentication", e);
     }
+  }
+
+  /**
+   * Bounds what the next messages are read against: the configured limits once the connection has authenticated, and the smaller
+   * one of {@link BoltChunkedInput#PRE_AUTH_MAX_MESSAGE_SIZE} and them until it has - which is also what a LOGOFF takes it back to.
+   * Both layers follow the same rule, the WebSocket frames under the chunked messages included.
+   */
+  private void applyReadLimits(final boolean preAuthentication) {
+    if (input != null)
+      input.setPreAuthentication(preAuthentication);
+    if (webSocketInput != null)
+      webSocketInput.setPreAuthentication(preAuthentication);
   }
 
   /**
@@ -2541,6 +2592,7 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   private void markUnauthenticated() {
+    applyReadLimits(true);
     final int handshakeTimeout = server.getConfiguration().getValueAsInteger(GlobalConfiguration.NETWORK_SOCKET_TIMEOUT);
     try {
       socket.setSoTimeout(Math.max(handshakeTimeout, 0));

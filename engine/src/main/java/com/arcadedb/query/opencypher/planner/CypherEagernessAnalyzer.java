@@ -1388,8 +1388,32 @@ public final class CypherEagernessAnalyzer {
             || reads.setIsRead(mergeClause.getOnCreateSet()) || reads.setIsRead(mergeClause.getOnMatchSet())
             || (next != null && next.getType() == ClauseEntry.ClauseType.SET && reads.setIsRead(next.getTypedClause()));
       }
+      case FOREACH -> {
+        // only a body of property writes is run row by row (issue #14476): any other body keeps the drain
+        final ForeachClause foreachClause = write.getTypedClause();
+        if (!bodyOnlySetsAndRemoves(foreachClause))
+          yield true;
+        // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
+        // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them
+        reads.rowUniqueVariables.clear();
+        yield reads.needsBarrierForPropertyWrites(foreachClause) || reads.needsBarrier(foreachClause, EVERY_NAME_BOUND);
+      }
       default -> true;
     };
+  }
+
+  /** Whether the body of a FOREACH, at any nesting depth, holds nothing but SET and REMOVE clauses. */
+  private static boolean bodyOnlySetsAndRemoves(final ForeachClause foreachClause) {
+    for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
+      final boolean propertyWrite = switch (innerClause.getType()) {
+        case SET, REMOVE -> true;
+        case FOREACH -> bodyOnlySetsAndRemoves(innerClause.getTypedClause());
+        default -> false;
+      };
+      if (!propertyWrite)
+        return false;
+    }
+    return true;
   }
 
   private boolean setIsRead(final SetClause setClause) {
