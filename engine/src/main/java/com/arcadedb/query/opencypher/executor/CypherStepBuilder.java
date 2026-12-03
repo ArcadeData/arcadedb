@@ -166,6 +166,8 @@ final class CypherStepBuilder {
       set.streamRowsOneAtATime();
     else if (write instanceof RemoveStep remove)
       remove.streamRowsOneAtATime();
+    else if (write instanceof ForeachStep foreach)
+      foreach.streamRowsOneAtATime();
     else if (write instanceof MergeStep merge) {
       // A MERGE writes a row when the step after it asks whether there is one, and a WITH or an UNWIND asks for the next row
       // before it hands the current one on: with one of them before the next write, the MERGE keeps draining
@@ -1051,6 +1053,9 @@ final class CypherStepBuilder {
         final ForeachStep foreachStep =
             new ForeachStep(foreachClause, context, functionFactory, foreachEagerMaterialize, foreachEagerExecution,
                 selectionBefore(clausesInOrder, foreachClause));
+        // A body of property writes that no clause after it reads runs the rows in order, as a SET does (issue #14476)
+        if (currentStep != null && !foreachEagerMaterialize && streamsOneRowAtATime(foreachStep, clausesInOrder, entryIndex))
+          rowOrderWrite = foreachStep;
         if (currentStep != null) {
           foreachStep.setPrevious(currentStep);
         }
