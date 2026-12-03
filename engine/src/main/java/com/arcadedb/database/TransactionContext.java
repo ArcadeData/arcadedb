@@ -1781,6 +1781,19 @@ public class TransactionContext implements Transaction {
   }
 
   /**
+   * {@link #setAttachment(String, Object)} for state that is the same whichever way the statement that attached it ends, so that
+   * attaching it does not make the statement one that cannot be taken back (see {@link StatementSavepoint}): a failed statement is
+   * rolled back to its savepoint and the attachment stays, which is what the next statement of the transaction has to find. The
+   * Cypher transaction clock ({@code datetime.transaction()}) is the case: an instant pinned for the whole transaction (issue
+   * #13852). State a statement's failure should undo does not belong here.
+   */
+  public void setAttachmentOutsideStatements(final String key, final Object value) {
+    if (attachments == null)
+      attachments = new HashMap<>(4);
+    attachments.put(key, value);
+  }
+
+  /**
    * Whether the CLIENT opened this transaction - a Postgres {@code BEGIN}, an HTTP {@code /begin}, a Bolt {@code BEGIN},
    * a gRPC {@code BeginTransaction} - and so decides with its own {@code COMMIT} or {@code ROLLBACK} what becomes of every
    * statement it sends meanwhile, as opposed to a transaction a server opened around one request on the client's behalf
