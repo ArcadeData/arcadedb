@@ -18,6 +18,7 @@
  */
 package com.arcadedb.server.grpc;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.exception.QueryAdmissionException;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
@@ -227,18 +228,21 @@ class GrpcAdmissionInterceptor implements ServerInterceptor {
      * now: that work belongs to calls that hold a slot of their own while they wait for this stream to end, so the queue could
      * hold this one back until one of them gave up.
      *
+     * @param abandoned says that the client of the call has cancelled it: the wait for a slot ends then, and the call is not
+     *                  refused, there being nobody to answer
      * @return false when no slot could be had: the call waited too long for one, found the queue full, was interrupted, or
-     * had to take one at once and none was free. {@link #refusal()} says why
+     * had to take one at once and none was free ({@link #refusal()} says why), or its client cancelled it while it waited
      */
-    boolean admitAgain() {
+    boolean admitAgain(final BooleanSupplier abandoned) {
       if (ended || held.get() != null)
         return true;
       final QueryAdmissionGate.Ticket ticket;
       try {
         final QueryAdmissionGate gate = QueryAdmissionGate.getInstance();
-        ticket = waitedFor.getAsBoolean() ? gate.admit(0) : gate.admit();
+        ticket = gate.admit(waitedFor.getAsBoolean() ? 0 : GlobalConfiguration.QUERY_QUEUE_TIMEOUT.getValueAsLong(), abandoned);
       } catch (final QueryAdmissionException e) {
-        refusal = e;
+        if (!abandoned.getAsBoolean())
+          refusal = e;
         return false;
       }
       if (!held.compareAndSet(null, ticket)) {

@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * Decides when a query a remote client sent starts, across every database of the JVM (issue #9518): at once when fewer than
@@ -129,6 +130,20 @@ public final class QueryAdmissionGate {
    * @throws QueryAdmissionException when the query waited too long, found the queue full, or was interrupted while waiting
    */
   public Ticket admit(final long timeoutMs) {
+    return admit(timeoutMs, null);
+  }
+
+  /**
+   * Admits a query, waiting in the queue up to {@code timeoutMs} as {@link #admit(long)} does, and leaving it, refused, as soon
+   * as {@code abandoned} says the caller no longer wants the slot: the client of the request went away while it waited. The
+   * flag is read on every poll of the wait, every {@link #POLL_NANOS} for the head of the queue and for the others alike, with
+   * the gate's lock held: it must be a plain read. A query that can start at once starts, whatever the flag says: the caller
+   * checks it after. Without a flag ({@code null}) a waiter that is not the head sleeps until it is signalled or its time is up.
+   *
+   * @throws QueryAdmissionException when the query waited too long, found the queue full, was interrupted while waiting, or was
+   *                                 abandoned while waiting
+   */
+  public Ticket admit(final long timeoutMs, final BooleanSupplier abandoned) {
     final int maxConcurrent = GlobalConfiguration.QUERY_MAX_CONCURRENT.getValueAsInteger();
     if (maxConcurrent <= 0)
       return NOT_GATED;
@@ -151,7 +166,7 @@ public final class QueryAdmissionGate {
       // A QUERY THAT ARRIVES WHILE OTHERS WAIT QUEUES BEHIND THEM EVEN WHEN IT COULD START: ARRIVAL ORDER
       if (queue.isEmpty() && blocker(maxConcurrent) == Blocker.NONE)
         return admitLocked();
-      return waitForTurn(timeoutMs);
+      return waitForTurn(timeoutMs, abandoned);
     } finally {
       lock.unlock();
     }
@@ -348,7 +363,7 @@ public final class QueryAdmissionGate {
   }
 
   /** Queues the query and parks it until it is the head of the queue and can start. Called with the lock held. */
-  private Ticket waitForTurn(final long timeoutMs) {
+  private Ticket waitForTurn(final long timeoutMs, final BooleanSupplier abandoned) {
     final int maxQueued = GlobalConfiguration.QUERY_QUEUE_MAX_SIZE.getValueAsInteger();
     if (timeoutMs <= 0 || maxQueued <= 0)
       throw refuse("it cannot start at once and does not wait (" + GlobalConfiguration.QUERY_QUEUE_TIMEOUT.getKey() + "=" + timeoutMs
@@ -385,9 +400,11 @@ public final class QueryAdmissionGate {
         final long remaining = deadline - System.nanoTime();
         if (remaining <= 0)
           throw refuse("it waited " + timeoutMs + "ms in the queue (" + GlobalConfiguration.QUERY_QUEUE_TIMEOUT.getKey() + ")");
+        if (abandoned != null && abandoned.getAsBoolean())
+          throw refuse("its client did not wait for it any more");
 
-        // ONLY THE HEAD POLLS: THE OTHERS WAIT TO BECOME IT, WHICH SIGNALS THEM
-        turn.awaitNanos(head ? Math.min(remaining, POLL_NANOS) : remaining);
+        // ONLY THE HEAD POLLS: THE OTHERS WAIT TO BECOME IT, WHICH SIGNALS THEM. A WAITER THAT CAN BE ABANDONED POLLS TOO, TO SEE IT
+        turn.awaitNanos(head || abandoned != null ? Math.min(remaining, POLL_NANOS) : remaining);
       }
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();

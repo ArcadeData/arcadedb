@@ -37,8 +37,10 @@ import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -61,6 +63,8 @@ import static org.awaitility.Awaitility.await;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 class GrpcAdmissionInterceptorTest {
+  private static final BooleanSupplier NEVER = () -> false;
+
   private final QueryAdmissionGate gate = QueryAdmissionGate.getInstance();
 
   @BeforeEach
@@ -170,13 +174,13 @@ class GrpcAdmissionInterceptorTest {
               final int waiting = gate.getRunning();
               final boolean othersServed = anotherThreadIsAdmitted();
 
-              admission.admitAgain();
-              admission.admitAgain();
+              admission.admitAgain(NEVER);
+              admission.admitAgain(NEVER);
               final int again = gate.getRunning();
               final boolean othersRefused = !anotherThreadIsAdmitted();
 
               admission.giveBack();
-              admission.admitAgain();
+              admission.admitAgain(NEVER);
               c.close(Status.OK, new Metadata());
               observed.set(running + "," + waiting + "," + othersServed + "," + again + "," + othersRefused + "," + call.runningWhenClosed);
             }
@@ -206,7 +210,7 @@ class GrpcAdmissionInterceptorTest {
               final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
               admission.giveBack();
               try (final QueryAdmissionGate.Ticket ignored = holdTheSlotOnAnotherThread()) {
-                admittedAgain.set(admission.admitAgain());
+                admittedAgain.set(admission.admitAgain(NEVER));
                 refusal.set(admission.refusal());
                 runningWhenRefused.set(gate.getRunning());
               }
@@ -244,9 +248,9 @@ class GrpcAdmissionInterceptorTest {
               admission.waitedForBy(() -> true);
               admission.giveBack();
               try (final QueryAdmissionGate.Ticket ignored = holdTheSlotOnAnotherThread()) {
-                whileHeld.set(admission.admitAgain());
+                whileHeld.set(admission.admitAgain(NEVER));
               }
-              whileFree.set(admission.admitAgain());
+              whileFree.set(admission.admitAgain(NEVER));
               c.close(Status.OK, new Metadata());
             }
           });
@@ -284,7 +288,7 @@ class GrpcAdmissionInterceptorTest {
                 occupant.close();
               }, "closer").start();
               try {
-                admission.admitAgain();
+                admission.admitAgain(NEVER);
               } catch (final RuntimeException e) {
                 failure.set(e);
               }
@@ -299,6 +303,47 @@ class GrpcAdmissionInterceptorTest {
     assertThat(gate.getRunning()).as("a slot granted after the call was closed").isZero();
   }
 
+  /**
+   * The client cancels the call while the stream waits in the queue for a slot: the wait ends at once, the stream is not
+   * refused, there being nobody to answer, and it holds nothing. The queue's own timeout is the test's longest wait.
+   */
+  @Test
+  @Timeout(20)
+  void aStreamWhoseClientCancelledLeavesTheQueueWithoutBeingRefused() throws Exception {
+    GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(600_000L);
+    final StreamCall call = new StreamCall();
+    final AtomicBoolean cancelled = new AtomicBoolean();
+    final AtomicReference<Boolean> admittedAgain = new AtomicReference<>();
+    final AtomicReference<Throwable> refusal = new AtomicReference<>();
+    CompletableFuture.runAsync(() -> {
+      final ServerCall.Listener<StreamQueryRequest> listener = new GrpcAdmissionInterceptor(null).interceptCall(call, new Metadata(),
+          (c, h) -> new ServerCall.Listener<>() {
+            @Override
+            public void onHalfClose() {
+              final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
+              admission.giveBack();
+              // Another request takes the slot, and the stream queues for it until its client cancels
+              try (final QueryAdmissionGate.Ticket ignored = holdTheSlotOnAnotherThread()) {
+                new Thread(() -> {
+                  await().atMost(Duration.ofSeconds(15)).until(() -> gate.getQueued() == 1);
+                  cancelled.set(true);
+                }, "canceller").start();
+                admittedAgain.set(admission.admitAgain(cancelled::get));
+                refusal.set(admission.refusal());
+              }
+              c.close(Status.CANCELLED, new Metadata());
+            }
+          });
+      listener.onMessage(StreamQueryRequest.getDefaultInstance());
+      listener.onHalfClose();
+    }).get(15, TimeUnit.SECONDS);
+
+    assertThat(admittedAgain.get()).isFalse();
+    assertThat(refusal.get()).as("a cancelled call is not refused").isNull();
+    assertThat(gate.getQueued()).isZero();
+    assertThat(gate.getRunning()).isZero();
+  }
+
   @Test
   void aHandlerOutsideAnAdmittedStreamHoldsNothingAndTakesNothing() throws Exception {
     // A thread of its own: a thread that holds a slot shares it with what it admits next
@@ -306,7 +351,7 @@ class GrpcAdmissionInterceptorTest {
       final GrpcAdmissionInterceptor.CallAdmission admission = GrpcAdmissionInterceptor.currentAdmission();
       assertThat(admission).isSameAs(GrpcAdmissionInterceptor.CallAdmission.NONE);
       admission.giveBack();
-      admission.admitAgain();
+      admission.admitAgain(NEVER);
       assertThat(gate.getRunning()).isZero();
     }).get(30, TimeUnit.SECONDS);
   }

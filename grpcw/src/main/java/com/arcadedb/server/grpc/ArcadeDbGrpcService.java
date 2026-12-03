@@ -2890,8 +2890,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     for (int i = 0; i < all.size(); i += batchSize) {
       if (cancelled.get())
         return;
-      // The query has run: the rows are all here, and handing them out is no work for the admission gate, so the slot given back
-      // for a wait is not taken again
+      // The query has run, under the slot the call was admitted with, which is held until the first wait for the client: the rows
+      // are all here, and handing them out is no work for the admission gate, so the slot given back for a wait is not taken again
       waitUntilReady(scso, cancelled, serverTimedOut, admission, false);
       // The wait may have just flagged a server timeout (or observed a client cancel); bail out before
       // building/emitting another batch against an aborted stream.
@@ -2979,7 +2979,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       return;
     }
 
-    if (producesMore && !cancelled.get() && !admission.admitAgain())
+    if (producesMore && !cancelled.get() && !admission.admitAgain(cancelled::get))
       cancelled.set(true);
   }
 
@@ -4524,8 +4524,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       emitted++;
 
       if (timeSeriesBatchIsFull(batch.size(), batchBytes, batchSize)) {
-        // More rows follow: they are read from the engine under a slot, taken again once the client reads on
-        emitTimeSeriesBatch(call, cancelled, serverTimedOut, admission, true, TimeSeriesQueryResult.newBuilder()
+        // More rows follow when they are read lazily, which a stream with no limit of its own does: they are read from the engine
+        // under a slot, taken again once the client reads on. A stream with a limit holds its rows already
+        emitTimeSeriesBatch(call, cancelled, serverTimedOut, admission, !clientLimited, TimeSeriesQueryResult.newBuilder()
             .setType(req.getType())
             .addAllColumns(columnNames)
             .addAllRows(batch)

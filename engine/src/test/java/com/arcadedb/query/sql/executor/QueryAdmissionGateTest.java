@@ -31,6 +31,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -216,6 +217,75 @@ class QueryAdmissionGateTest {
     second.get(30, TimeUnit.SECONDS);
     assertThat(gate.getRunning()).isZero();
     assertThat(gate.getQueued()).isZero();
+  }
+
+  /**
+   * A waiter whose caller gave up leaves the queue at once, wherever it stands in it, and refused: neither the head nor the
+   * waiters behind it sleep until their own time is up. The timeout is far longer than the test, which is bounded by its class
+   * as a hang detector only.
+   */
+  @Test
+  void aWaiterWhoseCallerGaveUpLeavesTheQueueWhereverItStands() throws Exception {
+    GlobalConfiguration.QUERY_MAX_CONCURRENT.setValue(1);
+    GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(600_000L);
+
+    final QueryAdmissionGate.Ticket first = gate.admit();
+    final AtomicBoolean headGaveUp = new AtomicBoolean();
+    final AtomicBoolean secondGaveUp = new AtomicBoolean();
+    final CompletableFuture<Throwable> head = new CompletableFuture<>();
+    final CompletableFuture<Throwable> second = new CompletableFuture<>();
+    startWaiter(() -> waitAndReport(headGaveUp, head));
+    await().atMost(Duration.ofSeconds(30)).until(() -> gate.getQueued() == 1);
+    startWaiter(() -> waitAndReport(secondGaveUp, second));
+    await().atMost(Duration.ofSeconds(30)).until(() -> gate.getQueued() == 2);
+
+    // The one behind the head gives up first: it does not wait to become the head to see that
+    secondGaveUp.set(true);
+    assertThat(second.get(30, TimeUnit.SECONDS)).isInstanceOf(QueryAdmissionException.class);
+    assertThat(gate.getQueued()).isEqualTo(1);
+
+    headGaveUp.set(true);
+    assertThat(head.get(30, TimeUnit.SECONDS)).isInstanceOf(QueryAdmissionException.class);
+    assertThat(gate.getQueued()).isZero();
+    assertThat(gate.getRefused()).isEqualTo(2);
+
+    first.close();
+    assertThat(gate.getRunning()).isZero();
+  }
+
+  @Test
+  void aWaiterWhoseCallerDidNotGiveUpIsAdmittedWhenASlotFrees() throws Exception {
+    GlobalConfiguration.QUERY_MAX_CONCURRENT.setValue(1);
+    GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(600_000L);
+
+    final QueryAdmissionGate.Ticket first = gate.admit();
+    final CompletableFuture<Throwable> waiter = new CompletableFuture<>();
+    startWaiter(() -> waitAndReport(new AtomicBoolean(), waiter));
+    await().atMost(Duration.ofSeconds(30)).until(() -> gate.getQueued() == 1);
+
+    first.close();
+
+    assertThat(waiter.get(30, TimeUnit.SECONDS)).as("admitted, not refused").isNull();
+    assertThat(gate.getRunning()).isZero();
+    assertThat(gate.getRefused()).isZero();
+  }
+
+  @Test
+  void aQueryThatCanStartAtOnceStartsWhateverItsCallerSays() {
+    try (final QueryAdmissionGate.Ticket ignored = gate.admit(1_000L, () -> true)) {
+      assertThat(gate.getRunning()).isEqualTo(1);
+    }
+    assertThat(gate.getRunning()).isZero();
+  }
+
+  /** Waits for a slot, gives it back at once, and reports what it met: null when it was admitted. */
+  private void waitAndReport(final AtomicBoolean gaveUp, final CompletableFuture<Throwable> outcome) {
+    try {
+      gate.admit(GlobalConfiguration.QUERY_QUEUE_TIMEOUT.getValueAsLong(), gaveUp::get).close();
+      outcome.complete(null);
+    } catch (final Throwable t) {
+      outcome.complete(t);
+    }
   }
 
   @Test
