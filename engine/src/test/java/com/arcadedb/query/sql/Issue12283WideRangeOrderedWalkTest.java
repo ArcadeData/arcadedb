@@ -46,12 +46,15 @@ class Issue12283WideRangeOrderedWalkTest extends TestHelper {
     database.command("sql", "CREATE DOCUMENT TYPE T BUCKETS 4");
     database.command("sql", "CREATE PROPERTY T.id INTEGER");
     database.command("sql", "CREATE PROPERTY T.score INTEGER");
+    database.command("sql", "CREATE PROPERTY T.e STRING");
     database.command("sql", "CREATE INDEX ON T (id) UNIQUE");
     database.command("sql", "CREATE INDEX ON T (score) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON T (e) NOTUNIQUE");
     database.transaction(() -> {
       for (int i = 0; i < RECORDS; i++)
         // distinct scores, none on every 97th record: the walk of score's index does not hold those
-        database.newDocument("T").set("id", i).set("score", i % 97 == 0 ? null : (i * 7919) % 1_000_003).save();
+        database.newDocument("T").set("id", i).set("score", i % 97 == 0 ? null : (i * 7919) % 1_000_003)
+            .set("e", i % 10 == 0 ? "y" : "x").save();
     });
     database.transaction(() -> database.command("sql", "DELETE FROM T WHERE score = (SELECT max(score) AS m FROM T).m[0]"));
   }
@@ -64,6 +67,53 @@ class Issue12283WideRangeOrderedWalkTest extends TestHelper {
     assertWalked("SELECT id, score FROM T WHERE id BETWEEN 5 AND 19990 ORDER BY score DESC LIMIT 20", Map.of(),
         i -> i >= 5 && i <= 19_990, 20);
     assertWalked("SELECT id, score FROM T WHERE id > 10 ORDER BY score DESC SKIP 5 LIMIT 10", Map.of(), i -> i > 10, 15);
+  }
+
+  @Test
+  void anInclusiveRangeWalksTheSortKeyIndex() {
+    assertWalked("SELECT id, score FROM T WHERE id >= 10 AND id <= 19990 ORDER BY score DESC LIMIT 10", Map.of(),
+        i -> i >= 10 && i <= 19_990, 10);
+    assertWalked("SELECT id, score FROM T WHERE id <= 19990 ORDER BY score DESC LIMIT 10", Map.of(), i -> i <= 19_990, 10);
+  }
+
+  @Test
+  void aWideEqualityWalksTheNullableSortKeyIndexDescending() {
+    // the records with no score come last descending, so a walk of score's index that stops at the LIMIT never scans for them
+    assertWalked("SELECT id, score FROM T WHERE e = 'x' ORDER BY score DESC LIMIT 10", Map.of(), i -> i % 10 != 0, 10);
+  }
+
+  @Test
+  void aBoundNotKnownAtPlanningTimeKeepsTheRange() {
+    assertKept("SELECT id, score FROM T WHERE id > abs(-10) ORDER BY score DESC LIMIT 10", i -> i > 10, 10);
+  }
+
+  @Test
+  void aWideRangeOfRecordsWithNoSortKeyStillAnswersThemLast() {
+    // the walk of score's index reads past every scored record of the range before the scan for the records with no score
+    database.command("sql", "CREATE DOCUMENT TYPE U BUCKETS 4");
+    database.command("sql", "CREATE PROPERTY U.id INTEGER");
+    database.command("sql", "CREATE PROPERTY U.score INTEGER");
+    database.command("sql", "CREATE INDEX ON U (id) UNIQUE");
+    database.command("sql", "CREATE INDEX ON U (score) NOTUNIQUE");
+    database.transaction(() -> {
+      for (int i = 0; i < RECORDS; i++)
+        database.newDocument("U").set("id", i).set("score", i < 1_000 || i % 5_000 == 0 ? i : null).save();
+    });
+
+    final String sql = "SELECT id, score FROM U WHERE id >= 1000 ORDER BY score DESC LIMIT 10";
+    try (final ResultSet rs = database.query("sql", sql)) {
+      final List<Map<String, Object>> rows = rs.stream().map(r -> Map.<String, Object>of("id", r.getProperty("id"),
+          "score", String.valueOf(r.<Integer>getProperty("score")))).toList();
+      final String plan = rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      assertThat(plan).as("%s walks score's index:%n%s", sql, plan).contains("FETCH FROM INDEX VALUES DESC U[score]");
+      // the three scored records of the range first, then records of the range with no score, any of them: they tie
+      assertThat(rows.subList(0, 3)).containsExactly(Map.of("id", 15_000, "score", "15000"), Map.of("id", 10_000, "score", "10000"),
+          Map.of("id", 5_000, "score", "5000"));
+      assertThat(rows.subList(3, rows.size())).hasSize(7).allSatisfy(row -> {
+        assertThat((Integer) row.get("id")).isGreaterThanOrEqualTo(1_000);
+        assertThat(row.get("score")).isEqualTo("null");
+      });
+    }
   }
 
   @Test

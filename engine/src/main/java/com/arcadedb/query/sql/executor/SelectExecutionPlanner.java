@@ -5744,7 +5744,8 @@ public class SelectExecutionPlanner {
    * <p>
    * The current plan is kept without a LIMIT, with several sort keys or a sort on an expression, with an aggregation, when the search
    * already returns the rows in order (a composite index on (e, k)), when no index leads with the sort key, and when the matches
-   * of the search cannot be counted from the statement (anything but equalities, or one IN, on literals and bound parameters).
+   * of the search cannot be counted from the statement (anything but equalities, or one IN, on literals and bound parameters, or a
+   * range of the one property of the index, issue #12283).
    *
    * @return the search on the sort key's index, {@link #WALK_WHOLE_ORDER_INDEX} when no condition on the sort key reaches its
    * index, or null to keep {@code chosen}
