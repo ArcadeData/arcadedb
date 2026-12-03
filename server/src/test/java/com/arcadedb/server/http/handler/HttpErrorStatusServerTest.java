@@ -540,4 +540,65 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       }
     }
   }
+
+  // Regression: #14550 a script that changed the schema is not run again after a duplicated key: the caller is told about the duplicate
+  /**
+   * Issue #14550: the auto-commit retry of the HTTP handler runs a script a second time after a duplicated key, and the schema statements of
+   * the first attempt are not rolled back, so the second attempt failed on them and the caller was told "Type already exists" instead of
+   * the duplicate. A script that changed the schema is not replayed.
+   */
+  @Nested
+  class ScriptThatChangedTheSchemaAndHitADuplicate {
+    private static final String T = "Issue14550T";
+
+    @BeforeEach
+    void createSchema() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + T);
+      database.command("sql", "CREATE PROPERTY " + T + ".k INTEGER");
+      database.command("sql", "CREATE INDEX ON " + T + " (k) UNIQUE");
+    }
+
+    @Test
+    void aCreatedTypeDoesNotHideTheDuplicate() throws Exception {
+      assertDuplicate("CREATE DOCUMENT TYPE Issue14550Q");
+      assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsType("Issue14550Q")).isTrue();
+    }
+
+    @Test
+    void aCreatedPropertyDoesNotHideTheDuplicate() throws Exception {
+      assertDuplicate("CREATE PROPERTY " + T + ".z STRING");
+      assertThat(getServerDatabase(0, getDatabaseName()).getSchema().getType(T).existsProperty("z")).isTrue();
+    }
+
+    /** A duplicate of a script with no schema statement keeps the one retry it was given. */
+    @Test
+    void aScriptWithoutSchemaStatementsStillAnswersTheDuplicate() throws Exception {
+      assertDuplicate("SELECT 1");
+    }
+
+    private void assertDuplicate(final String firstStatement) throws Exception {
+      final String script = firstStatement + "; INSERT INTO " + T + " SET k = 1; INSERT INTO " + T + " SET k = 1;";
+      final HttpURLConnection connection = (HttpURLConnection) new URI(
+          getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName())).toURL().openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      formatPayload(connection, "sqlscript", script, null, Map.of());
+      connection.connect();
+      try {
+        assertThat(connection.getResponseCode()).as(script).isEqualTo(409);
+        final String body;
+        try (final InputStream in = connection.getErrorStream()) {
+          body = FileUtils.readStreamAsString(in, "UTF-8");
+        }
+        final JSONObject answer = new JSONObject(body);
+        assertThat(answer.getString("exception", "")).as(script).isEqualTo(DuplicatedKeyException.class.getName());
+        assertThat(answer.getString("detail", "")).as(script).contains("Duplicated key");
+      } finally {
+        connection.disconnect();
+      }
+      assertThat(getServerDatabase(0, getDatabaseName()).countType(T, true)).as("the failed script wrote nothing").isZero();
+    }
+  }
 }

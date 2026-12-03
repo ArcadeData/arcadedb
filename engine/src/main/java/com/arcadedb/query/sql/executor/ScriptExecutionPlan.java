@@ -147,8 +147,12 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
 
     if (batchableAsOneSchemaSession()) {
       final DatabaseInternal database = context.getDatabase();
+      final long schemaChanges = DDLExecutionPlan.schemaChangesOf(database);
       try (final AsyncQuiesce asyncPaused = database.quiesceAsync()) {
         database.getSchema().bulkChange(() -> doExecuteInternal(n));
+      } finally {
+        // The schema is saved when the frame ends, so the statements inside it cannot tell (issue #14550)
+        DDLExecutionPlan.reportSchemaChangeSince(database, schemaChanges);
       }
     } else
       doExecuteInternal(n);

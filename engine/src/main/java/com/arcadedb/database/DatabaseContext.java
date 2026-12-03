@@ -652,6 +652,16 @@ public class DatabaseContext extends ThreadLocal<Map<String, DatabaseContext.Dat
         transactions.get(i).reportWriteCommittedByAnotherNode();
     }
 
+    /**
+     * Records on EVERY transaction stacked on this thread a schema change a statement made (issue #14550). See
+     * {@link TransactionContext#reportSchemaChange()}. All of them, for the reason {@link #reportWriteCommittedByAnotherNode()} gives:
+     * a retry loop samples the context that was open when its block started, which a nested commit may have popped since.
+     */
+    public void reportSchemaChange() {
+      for (int i = 0; i < transactions.size(); ++i)
+        transactions.get(i).reportSchemaChange();
+    }
+
     /** Whether any transaction stacked on this thread is still active. */
     public boolean hasActiveTransaction() {
       for (int i = transactions.size() - 1; i > -1; --i)
