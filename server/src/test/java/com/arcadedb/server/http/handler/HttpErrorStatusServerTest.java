@@ -30,14 +30,17 @@ import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReopeningException;
 import com.arcadedb.exception.DatabaseNotAvailableException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.ObjectInUseException;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.UnknownFunctionException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.InternalBucketNaming;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.BaseGraphServerTest;
@@ -261,6 +264,21 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
     }
 
     @Test
+    void aBucketATypeKeepsForItsOwnUseIsRefusedAs400() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      final String vertexBucket = database.getSchema().getType(V).getBuckets(false).getFirst().getName();
+      final String edgeList = InternalBucketNaming.outEdgesBucketName(vertexBucket);
+      final long segments = database.countBucket(edgeList);
+      assertThat(segments).isPositive();
+
+      assertAnswer("TRUNCATE BUCKET " + edgeList, 400, InvalidArgumentException.class, "'" + V + "'");
+      assertAnswer("TRUNCATE BUCKET " + edgeList + " UNSAFE", 400, InvalidArgumentException.class, "TRUNCATE TYPE " + V);
+
+      assertThat(database.countBucket(edgeList)).isEqualTo(segments);
+      assertThat(database.countType(E, false)).isEqualTo(1);
+    }
+
+    @Test
     void alterPropertyTypeIsRefusedWithoutAdviceThatAlsoFails() throws Exception {
       // the bare word used to be refused for its value, with the advice to quote it, and the quoted form then for the setting
       final JSONObject bare = assertAnswer("ALTER PROPERTY " + V + ".s TYPE LONG", 400, CommandSQLParsingException.class,
@@ -339,6 +357,54 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       formatPayload(connection, "sql", statement, null, Map.of());
       connection.connect();
       return connection;
+    }
+  }
+
+  // Regression: #12923 a statement stopped by its TIMEOUT clause is a 400 "Timeout", not a 500
+  /**
+   * Issue #12923: a statement that ran out of the time its TIMEOUT clause gave it answered 500, the status of a server fault,
+   * because no arm named the {@link TimeoutException}. It is the caller's limit, so a 400 with a label and an exception field that
+   * tell it from the other 400s.
+   */
+  @Nested
+  class StatementTimeout {
+    private static final String T = "Issue12923T";
+
+    @BeforeEach
+    void createRecords() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + T);
+      // enough of them that sorting takes far longer than the 1 ms of the clause
+      database.transaction(() -> {
+        for (int i = 0; i < 50_000; i++)
+          database.newDocument(T).set("k", i).set("s", "s" + (i % 97)).save();
+      });
+    }
+
+    @Test
+    void aStatementStoppedByItsTimeoutClauseIs400() throws Exception {
+      for (final String endpoint : List.of("command", "query")) {
+        final HttpURLConnection connection = (HttpURLConnection) new URI(
+            getServerHttpUrl(0, "/api/v1/" + endpoint + "/" + getDatabaseName())).toURL().openConnection();
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("Authorization",
+            "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+        formatPayload(connection, "sql", "SELECT FROM " + T + " ORDER BY s, k DESC LIMIT 5 TIMEOUT 1", null, Map.of());
+        connection.connect();
+        try {
+          assertThat(connection.getResponseCode()).as(endpoint).isEqualTo(400);
+          final String body;
+          try (final InputStream in = connection.getErrorStream()) {
+            body = FileUtils.readStreamAsString(in, "UTF-8");
+          }
+          final JSONObject answer = new JSONObject(body);
+          assertThat(answer.getString("error", "")).as(endpoint).isEqualTo("Timeout");
+          assertThat(answer.getString("exception", "")).as(endpoint).isEqualTo(TimeoutException.class.getName());
+          assertThat(answer.getString("detail", "")).as(endpoint).contains("TIMEOUT clause of 1ms");
+        } finally {
+          connection.disconnect();
+        }
+      }
     }
   }
 
@@ -489,6 +555,67 @@ class HttpErrorStatusServerTest extends BaseGraphServerTest {
       } finally {
         connection.disconnect();
       }
+    }
+  }
+
+  // Regression: #14550 a script that changed the schema is not run again after a duplicated key: the caller is told about the duplicate
+  /**
+   * Issue #14550: the auto-commit retry of the HTTP handler runs a script a second time after a duplicated key, and the schema statements of
+   * the first attempt are not rolled back, so the second attempt failed on them and the caller was told "Type already exists" instead of
+   * the duplicate. A script that changed the schema is not replayed.
+   */
+  @Nested
+  class ScriptThatChangedTheSchemaAndHitADuplicate {
+    private static final String T = "Issue14550T";
+
+    @BeforeEach
+    void createSchema() {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.command("sql", "CREATE DOCUMENT TYPE " + T);
+      database.command("sql", "CREATE PROPERTY " + T + ".k INTEGER");
+      database.command("sql", "CREATE INDEX ON " + T + " (k) UNIQUE");
+    }
+
+    @Test
+    void aCreatedTypeDoesNotHideTheDuplicate() throws Exception {
+      assertDuplicate("CREATE DOCUMENT TYPE Issue14550Q");
+      assertThat(getServerDatabase(0, getDatabaseName()).getSchema().existsType("Issue14550Q")).isTrue();
+    }
+
+    @Test
+    void aCreatedPropertyDoesNotHideTheDuplicate() throws Exception {
+      assertDuplicate("CREATE PROPERTY " + T + ".z STRING");
+      assertThat(getServerDatabase(0, getDatabaseName()).getSchema().getType(T).existsProperty("z")).isTrue();
+    }
+
+    /** A duplicate of a script with no schema statement keeps the one retry it was given. */
+    @Test
+    void aScriptWithoutSchemaStatementsStillAnswersTheDuplicate() throws Exception {
+      assertDuplicate("SELECT 1");
+    }
+
+    private void assertDuplicate(final String firstStatement) throws Exception {
+      final String script = firstStatement + "; INSERT INTO " + T + " SET k = 1; INSERT INTO " + T + " SET k = 1;";
+      final HttpURLConnection connection = (HttpURLConnection) new URI(
+          getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName())).toURL().openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      formatPayload(connection, "sqlscript", script, null, Map.of());
+      connection.connect();
+      try {
+        assertThat(connection.getResponseCode()).as(script).isEqualTo(409);
+        final String body;
+        try (final InputStream in = connection.getErrorStream()) {
+          body = FileUtils.readStreamAsString(in, "UTF-8");
+        }
+        final JSONObject answer = new JSONObject(body);
+        assertThat(answer.getString("exception", "")).as(script).isEqualTo(DuplicatedKeyException.class.getName());
+        assertThat(answer.getString("detail", "")).as(script).contains("Duplicated key");
+      } finally {
+        connection.disconnect();
+      }
+      assertThat(getServerDatabase(0, getDatabaseName()).countType(T, true)).as("the failed script wrote nothing").isZero();
     }
   }
 }

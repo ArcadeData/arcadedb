@@ -19,6 +19,7 @@
 package com.arcadedb.server.grpc;
 
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.DuplicatedKeyException;
 import io.grpc.InternalMetadata;
 import io.grpc.InternalStatus;
 import io.grpc.Metadata;
@@ -101,6 +102,69 @@ class GrpcErrorDescriptionLengthTest {
     assertBoundedPrefix("\n".repeat(10_000));
     assertBoundedPrefix("%".repeat(10_000));
     assertBoundedPrefix("SQL syntax error\n" + "a%\n~".repeat(5_000));
+  }
+
+  // Regression: #13440
+  @Test
+  @DisplayName("A duplicated key too long for the metadata limit is left out of the trailers, never cut")
+  void aLongDuplicatedKeyIsLeftOutOfTheTrailers() {
+    final StatusRuntimeException sre = GrpcErrorMapper.toStatusRuntimeException(
+        new DuplicatedKeyException("Person[name]", "[" + "表".repeat(20_000) + "]", null), null);
+
+    assertThat(sre.getStatus().getCode()).isEqualTo(Status.Code.ALREADY_EXISTS);
+    assertThat(sre.getTrailers().get(GrpcErrorMapper.EXCEPTION_CLASS_KEY)).isEqualTo(DuplicatedKeyException.class.getName());
+    // The index name fits and is still what the client rebuilds the exception with
+    assertThat(sre.getTrailers().get(GrpcErrorMapper.DUP_INDEX_KEY)).isEqualTo(GrpcErrorMapper.encodeTrailer("Person[name]"));
+    assertThat(sre.getTrailers().containsKey(GrpcErrorMapper.DUP_KEYS_KEY)).isFalse();
+    assertThat(trailersLength(sre)).isLessThanOrEqualTo(MAX_TRAILERS);
+  }
+
+  // Regression: #13440
+  @Test
+  @DisplayName("An index name too long for the metadata limit is left out, and the key that fits is still sent")
+  void aLongIndexNameIsLeftOutOfTheTrailers() {
+    final StatusRuntimeException sre = GrpcErrorMapper.toStatusRuntimeException(
+        new DuplicatedKeyException("x".repeat(100_000) + "[name]", "[John]", null), null);
+
+    assertThat(sre.getStatus().getCode()).isEqualTo(Status.Code.ALREADY_EXISTS);
+    assertThat(sre.getTrailers().containsKey(GrpcErrorMapper.DUP_INDEX_KEY)).isFalse();
+    assertThat(sre.getTrailers().get(GrpcErrorMapper.DUP_KEYS_KEY)).isEqualTo(GrpcErrorMapper.encodeTrailer("[John]"));
+    assertThat(trailersLength(sre)).isLessThanOrEqualTo(MAX_TRAILERS);
+  }
+
+  // Regression: #13440
+  @Test
+  @DisplayName("The two duplicated-key trailers share one budget")
+  void theDuplicatedKeyTrailersShareOneBudget() {
+    // Each fits alone, the two together do not: the index name is the one kept
+    final String index = "i".repeat(450);
+    final StatusRuntimeException sre = GrpcErrorMapper.toStatusRuntimeException(
+        new DuplicatedKeyException(index, "[" + "k".repeat(450) + "]", null), null);
+
+    assertThat(sre.getTrailers().get(GrpcErrorMapper.DUP_INDEX_KEY)).isEqualTo(GrpcErrorMapper.encodeTrailer(index));
+    assertThat(sre.getTrailers().containsKey(GrpcErrorMapper.DUP_KEYS_KEY)).isFalse();
+  }
+
+  /**
+   * What a failed call's metadata may take in all, description included, under the 8 KB a stock grpc-java client accepts:
+   * the rest is left to the status and to the trailers the interceptors add.
+   */
+  private static final int MAX_TRAILERS = 7 * 1024 + 512;
+
+  /**
+   * The size of the trailers as HTTP/2 counts it against the peer's limit: name, value and 32 bytes for each entry, with the
+   * description as its {@code grpc-message} entry.
+   */
+  private static int trailersLength(final StatusRuntimeException sre) {
+    final Metadata trailers = new Metadata();
+    trailers.merge(sre.getTrailers());
+    trailers.put(InternalStatus.MESSAGE_KEY, sre.getStatus().getDescription());
+
+    int size = 0;
+    final byte[][] serialized = InternalMetadata.serialize(trailers);
+    for (int i = 0; i < serialized.length; i += 2)
+      size += serialized[i].length + serialized[i + 1].length + 32;
+    return size;
   }
 
   /**

@@ -382,6 +382,15 @@ public class BaseExpression extends MathExpression {
   }
 
   /**
+   * @see Expression#isPlainMemberRead()
+   */
+  @Override
+  public boolean isPlainMemberRead() {
+    return identifier != null && modifier == null && identifier.levelZero == null && identifier.suffix != null
+        && identifier.suffix.isMemberAccess();
+  }
+
+  /**
    * @see Expression#isEarlyCalculated(CommandContext) for what "early calculated" does and does not promise.
    */
   @Override
@@ -644,6 +653,11 @@ public class BaseExpression extends MathExpression {
   public void extractSubQueries(final SubQueryCollector collector) {
     if (this.identifier != null)
       this.identifier.extractSubQueries(collector);
+    // A PARENTHESIZED EXPRESSION ((SELECT max(x) FROM U)[0].m + 1) OR A MAP LITERAL: ITS
+    // SUB-QUERIES RAN ONCE PER ROW, UNSEEN BY THE PLANNER (ISSUE #12714). CASE BRANCHES AND ARRAY ITEMS ARE NOT REACHED
+    // THROUGH HERE: THEIR NODES DO NOT LIFT, SO A BRANCH NOT TAKEN STILL RUNS NOTHING
+    if (this.expression != null)
+      this.expression.extractSubQueries(collector);
   }
 
   /**

@@ -367,7 +367,8 @@ final class HopEdgeTrackingAnalyzer {
 
   /**
    * The properties of each variable a top-level {@code v.key IN <list>} conjunct of a {@code WHERE} keys, when the list is one
-   * an index seek takes: a parameter, or a non-empty list literal of literals and parameters (issue #11715).
+   * an index seek takes: a parameter, a non-empty list literal of literals and parameters (issue #11715), or a constant list
+   * expression such as {@code range(1, 3)} (issue #11890).
    */
   static Map<String, Set<String>> whereInListKeys(final WhereClause where) {
     if (where == null || where.getConditionExpression() == null)
@@ -377,13 +378,17 @@ final class HopEdgeTrackingAnalyzer {
       if (!(conjunct instanceof InExpression in) || !(in.getExpression() instanceof PropertyAccessExpression property))
         continue;
       List<Expression> list = in.getList();
-      if (list != null && list.size() == 1 && list.getFirst() instanceof ListExpression literal)
-        list = literal.getElements();
       if (list == null || list.isEmpty())
+        continue;
+      final boolean constantList = list.size() == 1 && InExpression.isConstantList(list.getFirst());
+      if (list.size() == 1 && list.getFirst() instanceof ListExpression literal)
+        list = literal.getElements();
+      if (list.isEmpty())
         continue;
       boolean seekable = true;
       for (final Expression element : list)
         seekable &= RowIndependentValues.isSeekable(element);
+      seekable |= constantList;
       if (seekable)
         keys.computeIfAbsent(property.getVariableName(), k -> new HashSet<>()).add(property.getPropertyName());
     }

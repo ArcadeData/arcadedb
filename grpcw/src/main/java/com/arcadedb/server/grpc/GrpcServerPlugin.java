@@ -25,6 +25,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.ServerPlugin;
 import com.arcadedb.utility.StringUtils;
+import com.arcadedb.server.http.ClusterAuthSessionResolver;
 import com.arcadedb.server.http.HttpAuthSessionManager;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.network.MultiAddressServerSocket;
@@ -41,14 +42,20 @@ import io.grpc.TlsServerCredentials;
 import io.grpc.health.v1.HealthCheckResponse;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
+import io.grpc.netty.shaded.io.netty.handler.ssl.SslContextBuilder;
 import io.grpc.protobuf.services.HealthStatusManager;
 import io.grpc.protobuf.services.ProtoReflectionService;
 import io.grpc.xds.XdsServerBuilder;
 import io.micrometer.core.instrument.Metrics;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
@@ -68,6 +75,8 @@ import java.util.logging.Level;
  * - grpc.tls.enabled: Enable TLS (default: false)
  * - grpc.tls.cert: Path to TLS certificate
  * - grpc.tls.key: Path to TLS private key
+ * - grpc.tls.clientAuth: Client certificate (mutual TLS): NONE, OPTIONAL or REQUIRE (default: NONE)
+ * - grpc.tls.trustCertificate: Path to the PEM CA bundle client certificates must chain to
  * - grpc.maxMessageSize: Max message size in MB (default: 100)
  * - grpc.reflection.enabled: Enable gRPC reflection (default: true)
  * - grpc.health.enabled: Enable health checking (default: true)
@@ -107,6 +116,9 @@ public class GrpcServerPlugin implements ServerPlugin {
     String mode = getConfigString(config, GlobalConfiguration.GRPC_MODE).toLowerCase(Locale.ROOT);
 
     try {
+      // Validated before any listener exists, so a mutual-TLS request that cannot be honoured on any path refuses to start
+      resolveClientAuth(config);
+
       switch (mode) {
       case "standard" -> startStandardServer(config);
       case "xds" -> startXdsServer(config);
@@ -186,6 +198,9 @@ public class GrpcServerPlugin implements ServerPlugin {
 
     if (getConfigBoolean(config, GlobalConfiguration.GRPC_TLS_ENABLED)) {
       status.append(", TLS enabled");
+      final TlsServerCredentials.ClientAuth clientAuth = resolveClientAuth(config);
+      if (clientAuth != TlsServerCredentials.ClientAuth.NONE)
+        status.append(", client certificate ").append(clientAuth);
     }
 
     status.append(", compression: ");
@@ -259,8 +274,8 @@ public class GrpcServerPlugin implements ServerPlugin {
     // Create the Admin service
     ArcadeDbGrpcAdminService adminService = new ArcadeDbGrpcAdminService(arcadeServer, new DefaultCredentialsValidator());
 
-    // Add the Admin service
-    serverBuilder.addService(adminService);
+    // Add the Admin service. The size of a decoded request is limited for it and for the health and reflection services below
+    serverBuilder.addService(GrpcRequestSizeLimit.limit(adminService.bindService(), GrpcRequestSizeLimit.MAX_REQUEST_BYTES));
 
     // Add health service if enabled. Reuse a single manager across both server builders (issue #5050).
     if (getConfigBoolean(config, GlobalConfiguration.GRPC_HEALTH_ENABLED)) {
@@ -273,12 +288,14 @@ public class GrpcServerPlugin implements ServerPlugin {
             HealthCheckResponse.ServingStatus.SERVING
         );
       }
-      serverBuilder.addService(healthManager.getHealthService());
+      serverBuilder.addService(GrpcRequestSizeLimit.limit(healthManager.getHealthService().bindService(),
+          GrpcRequestSizeLimit.MAX_REQUEST_BYTES));
     }
 
     // Add reflection service if enabled
     if (getConfigBoolean(config, GlobalConfiguration.GRPC_REFLECTION_ENABLED)) {
-      serverBuilder.addService(ProtoReflectionService.newInstance());
+      serverBuilder.addService(GrpcRequestSizeLimit.limit(ProtoReflectionService.newInstance().bindService(),
+          GrpcRequestSizeLimit.MAX_REQUEST_BYTES));
     }
 
     // Issue #9782: arcadedb.grpc.compression.enabled decides what the endpoint understands and offers. Off, both registries are
@@ -345,15 +362,25 @@ public class GrpcServerPlugin implements ServerPlugin {
     final ServerSecurity serverSecurity = arcadeServer.getSecurity();
     if (serverSecurity != null) {
       HttpAuthSessionManager authSessionManager = null;
+      ClusterAuthSessionResolver clusterResolver = null;
       final HttpServer httpServer = arcadeServer.getHttpServer();
       if (httpServer != null) {
         authSessionManager = httpServer.getAuthSessionManager();
+        clusterResolver = httpServer.getClusterAuthSessionResolver();
       } else {
         LogManager.instance().log(this, Level.INFO,
             "HTTP server not available - token authentication disabled for gRPC");
       }
-      serverBuilder.intercept(new GrpcAuthInterceptor(serverSecurity, authSessionManager));
+      serverBuilder.intercept(new GrpcAuthInterceptor(serverSecurity, authSessionManager, clusterResolver));
     }
+
+    // Answers a request refused by the size limit of the admin, health and reflection services above. Added after the authentication
+    // interceptor, so that it runs before it
+    serverBuilder.intercept(GrpcRequestSizeLimit.interceptor());
+
+    // Bounds the description of every status to what a client's metadata limit lets through (issue #13440). LAST, so it runs
+    // outside every interceptor above and sees the status whichever of them, or the handler, closed the call with
+    serverBuilder.intercept(new GrpcDescriptionBoundInterceptor());
   }
 
   /** What the endpoint can compress its responses with: everything gRPC ships with, or nothing when compression is disabled (#9782). */
@@ -373,17 +400,20 @@ public class GrpcServerPlugin implements ServerPlugin {
 
   private NettyServerBuilder configureStandardTls(final String host, final int port, final ContextConfiguration config) {
     final File[] certKey = resolveTlsCertKey(config);
+    final TlsServerCredentials.ClientAuth clientAuth = resolveClientAuth(config);
+    final File trustCertificate = resolveTrustCertificate(config, clientAuth);
     try {
       // Configure Netty with TLS using SslContext
-      return newListeningBuilder(host, port)
-          .sslContext(GrpcSslContexts
-              .forServer(certKey[0], certKey[1])
-              .build());
+      final SslContextBuilder sslContext = GrpcSslContexts.forServer(certKey[0], certKey[1]);
+      if (trustCertificate != null)
+        sslContext.trustManager(trustCertificate).clientAuth(ClientAuth.valueOf(clientAuth.name()));
+      return newListeningBuilder(host, port).sslContext(sslContext.build());
     } catch (final Exception e) {
       // Fail closed: TLS was explicitly requested, so refuse to start rather than downgrade to cleartext.
       throw new SecurityException(
           "gRPC TLS is enabled but the SSL context could not be built from cert '" + certKey[0] + "' and key '" + certKey[1]
-              + "'. Refusing to start with cleartext.", e);
+              + "'" + (trustCertificate != null ? " and trust certificate '" + trustCertificate + "'" : "")
+              + ". Refusing to start with cleartext.", e);
     }
   }
 
@@ -412,14 +442,83 @@ public class GrpcServerPlugin implements ServerPlugin {
 
   private ServerCredentials configureTlsCredentials(ContextConfiguration config) {
     final File[] certKey = resolveTlsCertKey(config);
+    final TlsServerCredentials.ClientAuth clientAuth = resolveClientAuth(config);
+    final File trustCertificate = resolveTrustCertificate(config, clientAuth);
     try {
-      return TlsServerCredentials.create(certKey[0], certKey[1]);
+      final TlsServerCredentials.Builder credentials = TlsServerCredentials.newBuilder().keyManager(certKey[0], certKey[1]);
+      if (trustCertificate != null)
+        credentials.trustManager(trustCertificate).clientAuth(clientAuth);
+      return credentials.build();
     } catch (final Exception e) {
       // Fail closed: TLS was explicitly requested, so refuse to start rather than downgrade to cleartext.
       throw new SecurityException(
           "gRPC TLS is enabled but TLS server credentials could not be built from cert '" + certKey[0] + "' and key '"
-              + certKey[1] + "'. Refusing to start with cleartext.", e);
+              + certKey[1] + "'" + (trustCertificate != null ? " and trust certificate '" + trustCertificate + "'" : "")
+              + ". Refusing to start with cleartext.", e);
     }
+  }
+
+  /**
+   * Resolves {@code grpc.tls.clientAuth} (issue #14480). Fails closed: a value that is not NONE, OPTIONAL or REQUIRE, or a
+   * client-certificate request on an endpoint without TLS, refuses to start instead of serving connections the operator
+   * believes are verified.
+   */
+  TlsServerCredentials.ClientAuth resolveClientAuth(final ContextConfiguration config) {
+    final String text = getConfigString(config, GlobalConfiguration.GRPC_TLS_CLIENT_AUTH);
+    if (text == null || text.isBlank())
+      return TlsServerCredentials.ClientAuth.NONE;
+
+    final TlsServerCredentials.ClientAuth clientAuth;
+    try {
+      clientAuth = TlsServerCredentials.ClientAuth.valueOf(text.trim().toUpperCase(Locale.ROOT));
+    } catch (final IllegalArgumentException e) {
+      throw new ConfigurationException(
+          "Invalid value for " + GlobalConfiguration.GRPC_TLS_CLIENT_AUTH.getKey() + ": '" + text + "', expected NONE, OPTIONAL or REQUIRE");
+    }
+
+    if (clientAuth != TlsServerCredentials.ClientAuth.NONE && !getConfigBoolean(config, GlobalConfiguration.GRPC_TLS_ENABLED))
+      throw new SecurityException(
+          GlobalConfiguration.GRPC_TLS_CLIENT_AUTH.getKey() + "=" + clientAuth + " requests client certificates, which needs "
+              + GlobalConfiguration.GRPC_TLS_ENABLED.getKey() + "=true. Refusing to start without client certificate verification.");
+    return clientAuth;
+  }
+
+  /**
+   * Resolves the CA bundle client certificates must chain to, or null when {@code clientAuth} is NONE. Fails closed: a
+   * client-certificate request without a readable trust certificate refuses to start.
+   */
+  private File resolveTrustCertificate(final ContextConfiguration config, final TlsServerCredentials.ClientAuth clientAuth) {
+    if (clientAuth == TlsServerCredentials.ClientAuth.NONE)
+      return null;
+
+    final String path = getConfigString(config, GlobalConfiguration.GRPC_TLS_TRUST_CERTIFICATE);
+    if (path == null || path.isBlank())
+      throw new SecurityException(
+          GlobalConfiguration.GRPC_TLS_CLIENT_AUTH.getKey() + "=" + clientAuth + " but the trust certificate ("
+              + GlobalConfiguration.GRPC_TLS_TRUST_CERTIFICATE.getKey()
+              + ") is not configured. Refusing to start without client certificate verification.");
+
+    final File trustFile = new File(path);
+    if (!trustFile.isFile() || !trustFile.canRead())
+      throw new SecurityException("The gRPC trust certificate file does not exist or is not readable ("
+          + GlobalConfiguration.GRPC_TLS_TRUST_CERTIFICATE.getKey() + "='" + path
+          + "'). Refusing to start without client certificate verification.");
+
+    // Parsed here, on every path: the xDS credentials only read the bytes, so a bundle that holds no certificate would otherwise
+    // start a listener whose every handshake fails, rather than refuse to start
+    final int certificates;
+    try (final InputStream in = new FileInputStream(trustFile)) {
+      certificates = CertificateFactory.getInstance("X.509").generateCertificates(in).size();
+    } catch (final IOException | CertificateException e) {
+      throw new SecurityException("The gRPC trust certificate file is not a PEM certificate bundle ("
+          + GlobalConfiguration.GRPC_TLS_TRUST_CERTIFICATE.getKey() + "='" + path
+          + "'). Refusing to start without client certificate verification.", e);
+    }
+    if (certificates == 0)
+      throw new SecurityException("The gRPC trust certificate file holds no certificate ("
+          + GlobalConfiguration.GRPC_TLS_TRUST_CERTIFICATE.getKey() + "='" + path
+          + "'). Refusing to start without client certificate verification.");
+    return trustFile;
   }
 
   /**
@@ -449,10 +548,11 @@ public class GrpcServerPlugin implements ServerPlugin {
 
   /**
    * Derives the XDS server credentials from {@code grpc.tls.*}. When TLS is enabled the credentials are built
-   * fail-closed from the configured cert/key; when TLS is disabled the XDS transport is intentionally insecure and
-   * relies on the service mesh to provide mTLS at the transport layer.
+   * fail-closed from the configured cert/key, and ask for a client certificate as {@code grpc.tls.clientAuth} says; when TLS
+   * is disabled the XDS transport is intentionally insecure and relies on the service mesh to provide mTLS at the transport
+   * layer.
    */
-  private ServerCredentials resolveXdsCredentials(ContextConfiguration config) {
+  ServerCredentials resolveXdsCredentials(ContextConfiguration config) {
     if (getConfigBoolean(config, GlobalConfiguration.GRPC_TLS_ENABLED))
       return configureTlsCredentials(config);
     return InsecureServerCredentials.create();
