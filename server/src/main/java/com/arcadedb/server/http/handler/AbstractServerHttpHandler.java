@@ -164,6 +164,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
 
   private static final String AUTHORIZATION_BASIC  = "Basic";
   private static final String AUTHORIZATION_BEARER = "Bearer";
+  // The importer's wrapper (the integration module is reached by name, as ServerControlPlane reaches the importer)
+  private static final String IMPORTER_WRAPPER_CLASS = "com.arcadedb.integration.importer.ImportException";
   // Cached once: tryFromString scans/validates the header name, wasteful to repeat on every request.
   private static final HttpString REQUEST_ID_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REQUEST_ID);
   private static final HttpString REPLAY_PROTECTION_HEADER = HttpString.tryFromString(IdempotencyCache.HEADER_REPLAY_PROTECTION);
@@ -1873,6 +1875,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    * verdict, and answered by {@link #classifyError} itself on each layer below the wrapper, so the status, the label and the log
    * treatment are those of the arm the refusal would have met bare. The first layer that answers anything but the generic 500
    * decides, which is how a refusal that carries a server fault under it (a {@link SchemaException} with a cause) keeps the 500.
+   * <p>
+   * Looks only through the layers that carry no classification of their own: the generic wrappers and the importer's. Any other
+   * layer is a failure the engine raised to say what failed, and it keeps the 500 it always had, whatever refusal sits under it:
+   * the {@code BACKUP} statement raises a {@link CommandExecutionException} around the reflective call into the integration
+   * module, around a {@code BackupException}, around the {@link IllegalArgumentException} of a path it refuses, and a failed backup
+   * is an execution error, not a 400 (issue #2244).
    *
    * @param e     the failure that reached the request boundary
    * @param cause {@code e} unwrapped by one level when it is a generic wrapper, {@code e} itself otherwise
@@ -1883,12 +1891,25 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
       return null;
 
     int depth = 0;
-    for (Throwable layer = cause.getCause(); layer != null && depth++ < 16; layer = layer.getCause()) {
+    Throwable wrapper = cause;
+    for (Throwable layer = cause.getCause(); layer != null && depth++ < 16; wrapper = layer, layer = layer.getCause()) {
+      // The layer is only looked at through a wrapper: below anything else the failure is that layer's to describe
+      if (!isGenericWrapper(wrapper) && !isImporterWrapper(wrapper))
+        return null;
+
       final ErrorClassification classification = classifyError(layer);
       if (classification.status() != 500)
         return classification;
     }
     return null;
+  }
+
+  /**
+   * Whether {@code e} is the exception the importer wraps every failure in. Named, not referenced: the server does not depend on
+   * the integration module, which it reaches by reflection (see {@code ServerControlPlane#runImport}).
+   */
+  private static boolean isImporterWrapper(final Throwable e) {
+    return IMPORTER_WRAPPER_CLASS.equals(e.getClass().getName());
   }
 
   /**

@@ -1126,7 +1126,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         beganHere = true;
       }
 
-      long affected = 0L;
+      // the rows the statement answered, and the number the {count: N} row of an UPDATE or DELETE carries when it is the first one
+      long rowCount = 0L;
+      long updateCount = -1L;
 
       final boolean returnRows = req.getReturnRows();
       // The configured ceiling that bounds ExecuteQuery (0 or -1 = unlimited) also bounds ExecuteCommand: a request
@@ -1170,17 +1172,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               if (emitted == 0)
                 out.addAllColumnNames(projectionColumns(result));
 
-              if (result.isElement()) {
-                affected++;
-              } else {
-
-                for (String p : result.getPropertyNames()) {
-                  Object v = result.getProperty(p);
-                  if (v instanceof Number n) {
-                    affected += n.longValue();
-                  }
-                }
-              }
+              if (rowCount++ == 0L)
+                updateCount = updateCountOf(result);
 
               final long serRowStart = System.nanoTime();
               // Convert Result to GrpcRecord, preserving aliases and all properties
@@ -1205,16 +1198,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
             // Not returning rows: still consume to compute 'affected'
             while (rs.hasNext()) {
-              Result r = rs.next();
-              if (r.isElement()) {
-                affected++;
-              } else {
-                for (String p : r.getPropertyNames()) {
-                  Object v = r.getProperty(p);
-                  if (v instanceof Number n)
-                    affected += n.longValue();
-                }
-              }
+              final Result r = rs.next();
+              if (rowCount++ == 0L)
+                updateCount = updateCountOf(r);
             }
           }
 
@@ -1265,7 +1251,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       final long ms = (System.nanoTime() - t0) / 1_000_000L;
       final long serFinalStart = System.nanoTime();
-      out.setAffectedRecords(affected).setExecutionTimeMs(ms);
+      out.setAffectedRecords(rowCount == 1L && updateCount >= 0L ? updateCount : rowCount).setExecutionTimeMs(ms);
       if (facets != null)
         out.setFacets(FacetProtocol.toProto(facets, this::toGrpcValue));
       if (writeStats != null && writeStats.containsUpdates())
@@ -7118,6 +7104,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   GrpcRecord convertResultToGrpcRecord(Result result, Database db, ProjectionConfig projectionConfig) {
     return convertResultToGrpcRecord(result, db, projectionConfig, newEncodingBudget());
+  }
+
+  /**
+   * The number an UPDATE or a DELETE without a RETURN clause answers: one row, {@code {count: N}}, which is not a record and
+   * carries how many records the statement changed. {@code ExecuteCommandResponse.affected_records} reports N for it and one per
+   * row for every other answer, so a projection of the user's own values ({@code RETURN AFTER v}, {@code RETURN k * 100 AS z}) is
+   * not added up as if it were a count (issue #14813).
+   *
+   * @return N when the row has that shape, -1 for any other row
+   */
+  private static long updateCountOf(final Result result) {
+    if (result.isElement())
+      return -1L;
+    final Set<String> names = result.getPropertyNames();
+    if (names.size() == 1 && result.getProperty("count") instanceof Number count && count.longValue() >= 0L)
+      return count.longValue();
+    return -1L;
   }
 
   /**
