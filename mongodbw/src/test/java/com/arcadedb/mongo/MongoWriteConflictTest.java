@@ -24,13 +24,17 @@ import com.arcadedb.event.BeforeRecordCreateListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.event.BeforeRecordUpdateListener;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.network.binary.ServerIsNotTheLeaderException;
 import com.arcadedb.schema.DocumentType;
 import com.mongodb.MongoClient;
 import com.mongodb.MongoClientOptions;
 import com.mongodb.MongoCommandException;
 import com.mongodb.MongoCredential;
 import com.mongodb.ServerAddress;
+import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.client.MongoCollection;
+import com.mongodb.client.model.UpdateOneModel;
 import com.mongodb.client.model.UpdateOptions;
 import com.mongodb.client.result.UpdateResult;
 import org.bson.Document;
@@ -40,6 +44,9 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -175,6 +182,47 @@ class MongoWriteConflictTest extends BaseMongoServerTest {
     assertThat(collection.countDocuments(eq("v", 1))).isZero();
   }
 
+  /** A follower's refusal of leader-only work is a retryable failure for a client that can go to the leader, not for this node. */
+  @Test
+  void aRefusalThatHoldsOnThisNodeIsNotRunAgain() {
+    insert("a");
+    final AtomicInteger attempts = new AtomicInteger();
+    serverType().getEvents().registerListener((BeforeRecordUpdateListener) record -> {
+      attempts.incrementAndGet();
+      throw new ServerIsNotTheLeaderException("simulated refusal", "leader:2424", true);
+    });
+
+    final MongoCommandException failure = catchThrowableOfType(MongoCommandException.class,
+        () -> collection.updateOne(eq("name", "a"), new Document("$set", new Document("v", 1))));
+
+    assertThat(failure).isNotNull();
+    assertThat(failure.getErrorCode()).as("NotWritablePrimary").isEqualTo(10107);
+    assertThat(attempts.get()).as("the refusal was not run again").isEqualTo(1);
+  }
+
+  /**
+   * Two upserts of one command that each lose the creation of their document to another writer: the engine refuses each at the
+   * commit with a duplicated key, which a listener throwing it once per document stands for. The second used to be reported as a
+   * duplicate key (code 11000) although it is an upsert of a document that exists by then.
+   */
+  @Test
+  void upsertsOfOneCommandThatEachLoseTheCreationOfTheirDocumentAreRunAgain() {
+    final Set<Object> lost = ConcurrentHashMap.newKeySet();
+    serverType().getEvents().registerListener((BeforeRecordCreateListener) record -> {
+      final Object id = record.asDocument().get("_id");
+      if (lost.add(id))
+        throw new DuplicatedKeyException("writes[_id]", String.valueOf(id), null);
+      return true;
+    });
+
+    final BulkWriteResult result = collection.bulkWrite(List.of(
+        new UpdateOneModel<>(eq("_id", "first"), new Document("$set", new Document("v", 1)), new UpdateOptions().upsert(true)),
+        new UpdateOneModel<>(eq("_id", "second"), new Document("$set", new Document("v", 1)), new UpdateOptions().upsert(true))));
+
+    assertThat(result.getUpserts()).hasSize(2);
+    assertThat(collection.countDocuments(eq("v", 1))).isEqualTo(2L);
+  }
+
   @Test
   void concurrentIncrementsOfOneDocumentAreAllApplied() throws Exception {
     collection.insertOne(new Document("_id", "counter").append("n", 0));
@@ -210,6 +258,33 @@ class MongoWriteConflictTest extends BaseMongoServerTest {
     assertThat(failed.get()).as("calls answered with an error").isZero();
     assertThat(collection.countDocuments(new Document("_id", "upserted"))).isEqualTo(1);
     assertThat(collection.find(new Document("_id", "upserted")).first().get("n")).isEqualTo(THREADS * PER_THREAD);
+  }
+
+  /**
+   * Upserts of a key no document has yet all miss it and all create it: the unique {@code _id} index lets one commit, and the others
+   * must find its document and update it, as {@code mongod} does, where they used to be answered a duplicate key (code 11000). Each
+   * round races on a key of its own, since only the first writers of a key can lose this way.
+   */
+  @Test
+  void concurrentUpsertsOfAKeyNoDocumentHasYetNeverAnswerADuplicateKey() throws Exception {
+    final int rounds = 60;
+    final AtomicInteger failed = new AtomicInteger();
+    final CyclicBarrier start = new CyclicBarrier(THREADS);
+    runConcurrently(thread -> {
+      for (int i = 0; i < rounds; i++) {
+        start.await(60, TimeUnit.SECONDS);
+        try {
+          collection.updateOne(new Document("_id", "key" + i), new Document("$inc", new Document("n", 1)), new UpdateOptions().upsert(true));
+        } catch (final RuntimeException e) {
+          failed.incrementAndGet();
+        }
+      }
+      return null;
+    });
+
+    assertThat(failed.get()).as("calls answered with an error").isZero();
+    assertThat(collection.countDocuments()).isEqualTo(rounds);
+    assertThat(collection.countDocuments(eq("n", THREADS))).as("keys every upsert was applied to").isEqualTo(rounds);
   }
 
   @Test

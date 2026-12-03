@@ -22,9 +22,11 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.TransactionRetryPolicy;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.utility.RetryBackoff;
 
+import java.util.concurrent.locks.Lock;
 import java.util.function.Supplier;
 
 /**
@@ -37,6 +39,11 @@ import java.util.function.Supplier;
  * The attempts are separated by the randomized backoff the engine's own retry loops use ({@link GlobalConfiguration#TX_RETRY_DELAY}),
  * and are bounded so that a conflict that does not go away, a lock held for good by a writer of another protocol, is still answered
  * to the client as the {@code WriteConflict} it is.
+ * <p>
+ * What a retried command pays again, and what it does not get back: the record listeners are called again for the records of the
+ * attempt that was rolled back (what they wrote in the transaction went with it, only state they keep outside it sees the call
+ * twice), and the regular expression time of the command ({@code arcadedb.command.regexTimeout}) is one budget for all the attempts,
+ * since it bounds what one command may cost the server, however many times it had to start over.
  */
 final class MongoWriteConflicts {
   /** The attempts of one transaction: more than the engine's default of {@link GlobalConfiguration#TX_RETRIES}, which a hot document runs out of. */
@@ -48,20 +55,38 @@ final class MongoWriteConflicts {
   /**
    * Runs {@code transaction} until it commits, or until it has conflicted {@link #MAX_ATTEMPTS} times.
    *
-   * @param transaction one whole transaction: it begins it, commits it, and leaves none open when it fails. Nothing it did is left
-   *                    behind by a failed attempt, so running it again starts from the same state
+   * @param held        the lock of the collection's unique indexes the caller holds, or {@code null} when it holds none. It is given
+   *                    back while an attempt waits for the next one, and taken again before it: no transaction is open then, and a
+   *                    waiting retry must not keep whoever builds an index of the collection (and, behind it, every other write of
+   *                    the collection) waiting with it
+   * @param upserts     whether the transaction may create a document its filter did not find. Two such upserts of one key both miss
+   *                    it and both create it, and the unique index refuses the second at its commit with a duplicated key, not with
+   *                    a conflict: it is run again once, as {@code mongod} does, and finds the document to update. A genuine
+   *                    duplicate fails again the same way and is reported
+   * @param transaction one whole transaction: it MUST begin its own, commit it, and leave none open when it fails. Nothing it did
+   *                    is left behind by a failed attempt, so running it again starts from the same state. Work done in a
+   *                    transaction the caller holds would not be undone, and must not be passed here
    */
-  static <T> T retry(final Database database, final Supplier<T> transaction) {
+  static <T> T retry(final Database database, final Lock held, final boolean upserts, final Supplier<T> transaction) {
     final ContextConfiguration configuration = database.getConfiguration();
     final TransactionRetryPolicy policy = TransactionRetryPolicy.onThisNode();
     for (int attempt = 1; ; attempt++)
       try {
         return transaction.get();
-      } catch (final NeedRetryException e) {
+      } catch (final NeedRetryException | DuplicatedKeyException e) {
+        if (e instanceof DuplicatedKeyException && !upserts)
+          throw e;
         if (attempt >= MAX_ATTEMPTS || !policy.mayRetry(e))
           throw e;
-        RetryBackoff.sleep(attempt - 1, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY_BASE),
-            configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY));
+        if (held != null)
+          held.unlock();
+        try {
+          RetryBackoff.sleep(attempt - 1, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY_BASE),
+              configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY));
+        } finally {
+          if (held != null)
+            held.lock();
+        }
       }
   }
 }

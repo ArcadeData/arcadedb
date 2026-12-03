@@ -1283,7 +1283,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
       try {
         // one regex budget for the whole command, whatever the number of entries
         final MongoFilter.RegexBudget budget = MongoFilter.RegexBudget.of(database);
-        n = MongoWriteConflicts.retry(database, () -> deleteInOwnTransaction(collectionName, deletes, budget));
+        n = MongoWriteConflicts.retry(database, indexLock, false, () -> deleteInOwnTransaction(collectionName, deletes, budget));
       } finally {
         indexLock.unlock();
       }
@@ -1444,7 +1444,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
         // (issue #9977)
         RuntimeException refused = null;
         try {
-          final Applied applied = MongoWriteConflicts.retry(database,
+          final Applied applied = MongoWriteConflicts.retry(database, indexLock, upserts,
               () -> applyInOwnTransaction(collectionName, updates, 0, updates.size(), budget, locked));
           n = applied.n();
           nModified = applied.modified();
@@ -1468,7 +1468,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
           for (int i = 0; i < updates.size(); i++) {
             final int index = i;
             try {
-              final Applied applied = MongoWriteConflicts.retry(database,
+              final Applied applied = MongoWriteConflicts.retry(database, indexLock, upserts,
                   () -> applyInOwnTransaction(collectionName, updates, index, index + 1, budget, locked));
               n += applied.n();
               nModified += applied.modified();
