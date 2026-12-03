@@ -2951,8 +2951,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    *
    * @param producesMore true when the stream has more to compute once the client reads on: it takes a slot again before it does,
    *                     and stops, flagging {@code cancelled}, when none can be had: the call ends with the status of any other
-   *                     refused request, whatever its transaction holds untouched. False when only what is already in hand is
-   *                     left to send
+   *                     refused request, whatever its transaction holds untouched; a statement terminated meanwhile fails as
+   *                     terminated. False when only what is already in hand is left to send
    */
   private void waitUntilReady(final ServerCallStreamObserver<?> scso, final AtomicBoolean cancelled,
       final AtomicBoolean serverTimedOut, final CallAdmission admission, final boolean producesMore) {
@@ -2979,8 +2979,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       return;
     }
 
-    if (producesMore && !cancelled.get() && !admission.admitAgain(cancelled::get))
-      cancelled.set(true);
+    if (producesMore && !cancelled.get()) {
+      // The wait for a slot ends when the client cancels, and when the statement is terminated: this thread runs the stream, so
+      // its entry is the one the statement was listed with
+      final RunningQuery running = RunningQuery.current();
+      final BooleanSupplier abandoned = running != null ? () -> cancelled.get() || running.isTerminated() : cancelled::get;
+      if (!admission.admitAgain(abandoned)) {
+        // A terminated statement fails as it does when the engine notices it
+        if (running != null)
+          running.checkNotTerminated("the stream");
+        cancelled.set(true);
+      }
+    }
   }
 
   /**

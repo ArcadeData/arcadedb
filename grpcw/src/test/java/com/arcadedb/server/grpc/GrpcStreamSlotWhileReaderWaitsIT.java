@@ -272,6 +272,37 @@ public class GrpcStreamSlotWhileReaderWaitsIT extends BaseGrpcServerTest {
   }
 
   /**
+   * A statement terminated by an administrator while its stream waits in the queue for the slot of its next batch leaves the
+   * queue at once and ends as a terminated statement does.
+   */
+  @Test
+  void aStreamQueryTerminatedWhileItWaitsForASlotLeavesTheQueue() throws Exception {
+    GlobalConfiguration.QUERY_QUEUE_TIMEOUT.setValue(600_000L);
+    final int baseline = gate.getRunning();
+    final ReadingClient<StreamQueryRequest, QueryResult> client = new ReadingClient<>(QueryResult::getRecordsCount);
+    stub.streamQuery(streamQuery("SELECT FROM " + DOCUMENT_TYPE, StreamQueryRequest.RetrievalMode.CURSOR, null), client);
+    assertWaitsWithoutASlot(client, baseline);
+
+    try (final QueryAdmissionGate.Ticket ignored = gate.admit(0)) {
+      client.resume();
+      await().atMost(Duration.ofSeconds(30)).until(() -> gate.getQueued() == 1);
+
+      assertThat(getServer(0).getRunningQueries().getRunning()).hasSize(1);
+      getServer(0).getRunningQueries().getRunning().iterator().next().terminate("an administrator");
+
+      await().atMost(Duration.ofSeconds(10)).untilAsserted(
+          () -> assertThat(gate.getQueued()).as("the terminated stream still waits for a slot").isZero());
+      assertThat(client.closed.await(30, TimeUnit.SECONDS)).as("the client saw its call end").isTrue();
+      assertThat(client.terminal.getCode()).isEqualTo(Status.Code.CANCELLED);
+    }
+
+    await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+      assertThat(getServer(0).getRunningQueries().getRunning()).as("the terminated stream is still listed").isEmpty();
+      assertThat(gate.getRunning()).as("the terminated stream left a slot behind").isEqualTo(baseline);
+    });
+  }
+
+  /**
    * A commit of the transaction the stream runs in takes the slot the stream gave back, and waits for the stream on the
    * transaction's thread. The stream, once its client reads on, has to take a slot for its next batch: it must not queue for the
    * one the commit holds, or the two wait for each other until the queue gives up. It ends ABORTED at once, and what the
