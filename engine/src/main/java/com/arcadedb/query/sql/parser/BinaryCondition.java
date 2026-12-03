@@ -305,6 +305,11 @@ public class BinaryCondition extends BooleanExpression {
       if (info.getField().equals(left.getDefaultAlias().getStringValue())) {
         if (right.isIndexKeyResolvable(info.getContext())) {
           if (operator instanceof EqualsCompareOperator) {
+            // A key read from the outer row ($parent) takes another value on each outer row, and the subquery plan chosen
+            // for the first one is reused for the next ones (LetQueryStep's template), so the answer must not read the
+            // value: a BY ITEM index cannot serve a later row that holds a list, so it is not used at all (issue #12286)
+            if (info.isIndexByItem() && !right.isEarlyCalculated(info.getContext()))
+              return false;
             final Object vl = this.right.execute((Result) null, info.getContext());
             // an array but a byte[] (BINARY) is the list it holds, as "=" compares it (issue #10736)
             final boolean sequenceArray = MultiValue.isSequenceArray(vl);

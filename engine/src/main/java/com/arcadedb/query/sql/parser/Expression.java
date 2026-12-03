@@ -179,6 +179,7 @@ public class Expression extends SimpleNode {
     else if (this.whereCondition != null)
       return false;
     else if (this.arrayConcatExpression != null)
+      // deliberately the record-free answer: a concatenation that reads $parent is not taken as an index key
       return this.arrayConcatExpression.isEarlyCalculated(context);
     else if (booleanValue != null)
       return true;
