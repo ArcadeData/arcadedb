@@ -1157,6 +1157,17 @@ public class LSMVectorIndex implements Index, IndexInternal {
     }
   }
 
+  /**
+   * Delete a graph file that a compaction replaced: the component as {@link #dropReplacedComponent} does, and the manifest and
+   * ordinal map beside it, the way {@link #drop()} takes them. They are plain files no component owns, named after the graph
+   * file, so dropping the component alone left both behind for good: neither a later {@code DROP INDEX} (it knows the new graph
+   * file only) nor a reopen reads or removes them.
+   */
+  private void dropReplacedGraphFile(final LSMVectorIndexGraphFile replaced) {
+    dropReplacedComponent(replaced);
+    replaced.getManifest().invalidate();
+  }
+
   private static OrdinalLookup lookupOf(final int[] map) {
     int live = 0;
     for (final int vectorId : map)
@@ -5065,7 +5076,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // write or commit failure above from deleting the one persisted graph the index still has. An uncertified
           // replacement (its pages not on the disk yet) keeps it too, and the catch below can still fall back to it.
           if (staleGraphFileFromCompaction != null && graphCertified)
-            dropReplacedComponent(staleGraphFileFromCompaction);
+            dropReplacedGraphFile(staleGraphFileFromCompaction);
 
           // When storeVectorsInGraph is enabled, reload the graph as OnDiskGraphIndex so the
           // current session benefits from inline vector storage immediately. This is safe because
@@ -5160,7 +5171,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             // null again and retries under the current one.
             if (staleGraphFileFromCompaction != null) {
               this.graphFile = staleGraphFileFromCompaction;
-              dropReplacedComponent(gf);
+              dropReplacedGraphFile(gf);
             }
           }
           // THE EXCEPTION IS THE THROWABLE OF THE CALL, NOT A SURPLUS FORMAT ARGUMENT: THE STACK TRACE GOES WHEREVER THE
