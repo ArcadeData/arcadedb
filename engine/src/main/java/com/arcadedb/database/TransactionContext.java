@@ -2883,16 +2883,6 @@ public class TransactionContext implements Transaction {
   }
 
   /**
-   * Records that this transaction deleted the edge-list segment {@code segment}, and which segment the chain now goes on
-   * with in its place: the one the segment in front of it was relinked to, or {@code null} when the whole list was deleted
-   * (issue #11234).
-   * <p>
-   * The relink is written on the transaction's copy of the segment in front, and a walk of the list that is still going
-   * may hold an older one, read before the relink: an iterator reads a segment as it stood when it reached it, see
-   * {@code ResettableIteratorBase.walkable}. Its pointer then names a segment that is gone, and {@link
-   * #resolveDeletedEdgeSegment} takes the walk where the chain goes now.
-   */
-  /**
    * Where the removal walks of this transaction found the entries of long edge lists (issue #13490), or {@code null} when none
    * recorded any and {@code create} is false.
    */
@@ -2902,6 +2892,16 @@ public class TransactionContext implements Transaction {
     return edgeEntryLocator;
   }
 
+  /**
+   * Records that this transaction deleted the edge-list segment {@code segment}, and which segment the chain now goes on
+   * with in its place: the one the segment in front of it was relinked to, or {@code null} when the whole list was deleted
+   * (issue #11234).
+   * <p>
+   * The relink is written on the transaction's copy of the segment in front, and a walk of the list that is still going
+   * may hold an older one, read before the relink: an iterator reads a segment as it stood when it reached it, see
+   * {@code ResettableIteratorBase.walkable}. Its pointer then names a segment that is gone, and {@link
+   * #resolveDeletedEdgeSegment} takes the walk where the chain goes now.
+   */
   public void edgeSegmentDeleted(final RID segment, final RID relinkedTo) {
     if (deletedEdgeSegments == null)
       deletedEdgeSegments = new HashMap<>();
