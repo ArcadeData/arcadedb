@@ -235,7 +235,7 @@ class PromQLEvaluatorIntegrationTest extends TestHelper {
   void rangeQuerySharesOneTimeoutBudgetAcrossAllSteps() {
     // Issue #5886, 12th review pass: evaluateVectorSelector()/evaluateMatrixSelector() already share one
     // deadline across every row within a single step's scan, but evaluateRange() calls evaluate() once per
-    // step (up to MAX_RANGE_STEPS = 1,000,000), and each of those calls used to compute its own fresh deadline -
+    // step (up to MAX_RANGE_STEPS = 11,000), and each of those calls used to compute its own fresh deadline -
     // the same N-times-timeout shape closed at the row level, reopened here at the step level. The deadline is
     // now cached on the PromQLEvaluator instance itself (safe here since a fresh evaluator is created per
     // top-level query - see SQLFunctionPromQL - never reused across executions the way RegexExpression's AST

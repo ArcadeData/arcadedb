@@ -18,6 +18,8 @@
  */
 package com.arcadedb.server.http.handler;
 
+import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import org.junit.jupiter.api.Test;
@@ -86,6 +88,46 @@ class Issue6807PromQLParameterValidationIT extends BaseGraphServerTest {
   }
 
   @Test
+  void aRangeOfMoreThanTheMaximumStepsIsAnswered400() throws Exception {
+    testEachServer(serverIndex -> {
+      // 100,000 one-second steps, which the previous maximum let through
+      assertBadData(serverIndex, "/query_range?query=up&start=0&end=100000&step=1");
+      // 11,001 steps: one more than Prometheus accepts
+      assertBadData(serverIndex, "/query_range?query=up&start=0&end=11001&step=1");
+      // and 11,000, the most it accepts, is answered
+      assertThat(get(serverIndex, "/query_range?query=up&start=0&end=11000&step=1")).isEqualTo(200);
+    });
+  }
+
+  @Test
+  void aRangeOrASelectorThatWouldHoldMoreThanTheCapIsAnswered400() throws Exception {
+    final Database database = getServerDatabase(0, getDatabaseName());
+    database.command("sql", "CREATE TIMESERIES TYPE prom_cap TIMESTAMP ts TAGS (host STRING) FIELDS (value DOUBLE)");
+    database.transaction(() -> {
+      for (int second = 1; second <= 5; second++)
+        for (final String host : new String[] { "a", "b" })
+          database.command("sql", "INSERT INTO prom_cap SET ts = " + second * 1000 + ", host = '" + host + "', value = 1.0");
+    });
+
+    final long cap = database.getConfiguration().getValueAsLong(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP);
+    try {
+      // the controls: both fit the cap
+      assertThat(get(0, "/query_range?query=prom_cap&start=1&end=5&step=1")).isEqualTo(200);
+      assertThat(get(0, "/query?query=prom_cap%5B10s%5D&time=5")).isEqualTo(200);
+
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, 5L);
+      // two series at each of five steps
+      assertBadData(0, "/query_range?query=prom_cap&start=1&end=5&step=1",
+          GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
+      // the ten samples of the window of a range selector
+      assertBadData(0, "/query?query=prom_cap%5B10s%5D&time=5",
+          GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey());
+    } finally {
+      database.getConfiguration().setValue(GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP, cap);
+    }
+  }
+
+  @Test
   void wellFormedParametersStillSucceed() throws Exception {
     testEachServer(serverIndex -> {
       // Control: the validation must not reject a legitimate request. The metric does not exist, so the
@@ -100,6 +142,10 @@ class Issue6807PromQLParameterValidationIT extends BaseGraphServerTest {
   }
 
   private void assertBadData(final int serverIndex, final String query) throws Exception {
+    assertBadData(serverIndex, query, "");
+  }
+
+  private void assertBadData(final int serverIndex, final String query, final String messagePart) throws Exception {
     final HttpURLConnection connection = open(serverIndex, query);
     connection.connect();
     try {
@@ -107,7 +153,7 @@ class Issue6807PromQLParameterValidationIT extends BaseGraphServerTest {
       final JSONObject body = new JSONObject(readBody(connection));
       assertThat(body.getString("status")).isEqualTo("error");
       assertThat(body.getString("errorType")).as("errorType of %s", query).isEqualTo("bad_data");
-      assertThat(body.getString("error", "")).as("error message of %s", query).isNotBlank();
+      assertThat(body.getString("error", "")).as("error message of %s", query).isNotBlank().contains(messagePart);
     } finally {
       connection.disconnect();
     }
