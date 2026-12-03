@@ -6406,6 +6406,10 @@ public class SelectExecutionPlanner {
       if (hasExpandedProperty(properties))
         return -1;
 
+      // p IS NOT NULL reads the whole index (issue #12285)
+      if (blocks.size() == 1 && blocks.getFirst() instanceof IsNotNullCondition)
+        return countAllEntries(index, cap);
+
       if (blocks.size() == 1 && properties.size() == 1 && blocks.getFirst() instanceof InCondition in) {
         if (in.getRightParam() == null && (in.getRightMathExpression() == null || !in.getRightMathExpression().isLiteral(true)))
           return -1;
@@ -7059,8 +7063,8 @@ public class SelectExecutionPlanner {
    *
    * @return null when the block has no such condition or the index cannot answer it
    */
-  private IndexSearchDescriptor buildIsNotNullDescriptor(final TypeIndex index, final AndBlock block,
-      final DocumentType clazz) {
+  private IndexSearchDescriptor buildIsNotNullDescriptor(final CommandContext context, final TypeIndex index,
+      final AndBlock block, final DocumentType clazz) {
     final String propertyName;
     try {
       propertyName = isNotNullIndexProperty(index, clazz);
@@ -7075,6 +7079,8 @@ public class SelectExecutionPlanner {
     for (final Iterator<BooleanExpression> it = remaining.getSubBlocks().iterator(); it.hasNext(); ) {
       final BooleanExpression conjunct = it.next();
       if (conjunct instanceof IsNotNullCondition notNull && isPropertyReference(notNull.expression, propertyName)) {
+        if (!isSparseInType(context, index, clazz))
+          return null;
         it.remove();
         final AndBlock key = new AndBlock();
         key.getSubBlocks().add(conjunct.copy());
@@ -7082,6 +7088,42 @@ public class SelectExecutionPlanner {
       }
     }
     return null;
+  }
+
+  /**
+   * How much smaller than its type the entries of an index must be for {@code p IS NOT NULL} to walk the index rather than scan the
+   * type (issue #12285). The walk loads each record in key order, the scan reads the pages in physical order, so a walk of most of
+   * the type costs more than the scan it replaces. The same share bounds the range seek of openCypher's count push-down
+   * ({@code CypherExecutionPlan.RANGE_ANCHOR_LABEL_SHARE}), measured there against a scan of the label.
+   */
+  private static final int IS_NOT_NULL_INDEX_TYPE_SHARE = 4;
+
+  /**
+   * Whether the index of a {@code p IS NOT NULL} holds fewer entries than {@link #IS_NOT_NULL_INDEX_TYPE_SHARE} of the records of
+   * the type. The entries are counted up to that share, and no record is loaded. The answer reads the size of the data, so the plan
+   * is made again for every execution, as {@link #cheaperOrderedWalk} does.
+   */
+  private boolean isSparseInType(final CommandContext context, final TypeIndex index, final DocumentType type) {
+    planDependsOnInputParameters = true;
+    final long cap = context.getDatabase().countType(type.getName(), true) / IS_NOT_NULL_INDEX_TYPE_SHARE;
+    if (cap <= 0)
+      return false;
+    final long entries = countAllEntries(index, cap);
+    return entries >= 0 && entries < cap;
+  }
+
+  /** The entries of the whole index, counted up to {@code cap}, or -1 when it was dropped or rebuilt while counting. */
+  private static long countAllEntries(final TypeIndex index, final long cap) {
+    try {
+      return countUpTo(index.iterator(true), cap);
+    } catch (final IndexException e) {
+      return -1;
+    } catch (final RuntimeException e) {
+      // the same, read as the page manager's "File with id n was not found" when a drop deletes the files under the cursor
+      if (TypeIndex.isStaleRead(index, e))
+        return -1;
+      throw e;
+    }
   }
 
   /**
@@ -7130,7 +7172,7 @@ public class SelectExecutionPlanner {
     // Only when no key condition reaches an index: walking a whole index for IS NOT NULL never beats a lookup (issue #12285)
     if (descriptors.isEmpty())
       for (final TypeIndex index : indexes) {
-        final IndexSearchDescriptor notNull = buildIsNotNullDescriptor(index, block, clazz);
+        final IndexSearchDescriptor notNull = buildIsNotNullDescriptor(context, index, block, clazz);
         if (notNull != null)
           return notNull;
       }

@@ -25,6 +25,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.function.Predicate;
@@ -43,17 +44,23 @@ class Issue12285IsNotNullIndexTest extends TestHelper {
   @Override
   protected void beginTest() {
     database.command("sql", "CREATE VERTEX TYPE V BUCKETS 4");
-    database.command("sql", "CREATE PROPERTY V.k INTEGER");
+    database.command("sql", "CREATE PROPERTY V.k INTEGER (mandatory true, notnull true)");
     database.command("sql", "CREATE PROPERTY V.sp INTEGER");
     database.command("sql", "CREATE PROPERTY V.ni STRING");
     database.command("sql", "CREATE PROPERTY V.c1 STRING");
     database.command("sql", "CREATE PROPERTY V.c2 STRING");
     database.command("sql", "CREATE PROPERTY V.tags LIST OF STRING");
+    database.command("sql", "CREATE PROPERTY V.dp INTEGER");
+    database.command("sql", "CREATE PROPERTY V.mp INTEGER");
+    database.command("sql", "CREATE PROPERTY V.ns STRING");
     database.command("sql", "CREATE INDEX ON V (k) UNIQUE");
     database.command("sql", "CREATE INDEX ON V (sp) NOTUNIQUE NULL_STRATEGY SKIP");
     database.command("sql", "CREATE INDEX ON V (ni) NOTUNIQUE NULL_STRATEGY INDEX");
     database.command("sql", "CREATE INDEX ON V (c1, c2) NOTUNIQUE NULL_STRATEGY SKIP");
     database.command("sql", "CREATE INDEX ON V (tags BY ITEM) NOTUNIQUE");
+    database.command("sql", "CREATE INDEX ON V (dp) NOTUNIQUE NULL_STRATEGY SKIP");
+    database.command("sql", "CREATE INDEX ON V (mp) NOTUNIQUE NULL_STRATEGY SKIP");
+    database.command("sql", "CREATE INDEX ON V (ns) NOTUNIQUE NULL_STRATEGY SKIP");
     // the subtype inherits the indexes, and a polymorphic query reads its records through them
     database.command("sql", "CREATE VERTEX TYPE W EXTENDS V");
 
@@ -70,6 +77,14 @@ class Issue12285IsNotNullIndexTest extends TestHelper {
           v.set("c2", "b" + (i % 4));
         if (i % 25 == 0)
           v.set("tags", i % 2 == 0 ? List.of("x", "y") : List.of());
+        // dense: on 9 records in 10
+        if (i % 10 != 0)
+          v.set("dp", i % 9);
+        // one record in 5: under a quarter of the type, but too many for a page of 10 sorted on k
+        if (i % 5 == 0)
+          v.set("mp", i % 11);
+        if (i % 60 == 0)
+          v.set("ns", "s" + (i % 13));
         v.save();
       }
     });
@@ -88,6 +103,72 @@ class Issue12285IsNotNullIndexTest extends TestHelper {
     assertSql("SELECT k FROM W WHERE sp IS NOT NULL", null, d -> spSet.test(d) && d.getType().getName().equals("W"));
     try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM V WHERE sp IS NOT NULL")) {
       assertThat(rs.next().<Long>getProperty("c")).isEqualTo(expected(spSet).size());
+    }
+  }
+
+  @Test
+  void sqlReadsAStringIndexThatSkipsNulls() {
+    assertSql("SELECT k FROM V WHERE ns IS NOT NULL", "FETCH FROM INDEX V[ns]", d -> d.get("ns") != null);
+  }
+
+  @Test
+  void sqlKeepsTheScanWhenMostRecordsHaveTheProperty() {
+    // walking an index that holds 9 records in 10 loads them in key order: the scan reads the same records in physical order
+    assertSql("SELECT k FROM V WHERE dp IS NOT NULL", "FETCH FROM TYPE V", d -> d.get("dp") != null);
+  }
+
+  @Test
+  void sqlBoundOnTheSamePropertyWins() {
+    assertSql("SELECT k FROM V WHERE sp IS NOT NULL AND sp > 0", "FETCH FROM INDEX V[sp]",
+        d -> d.get("sp") != null && d.getInteger("sp") > 0);
+    assertSql("SELECT k FROM V WHERE sp > 0 AND sp IS NOT NULL", "FETCH FROM INDEX V[sp]",
+        d -> d.get("sp") != null && d.getInteger("sp") > 0);
+  }
+
+  @Test
+  void sqlOrderByTheIndexedProperty() {
+    for (final String direction : List.of("ASC", "DESC")) {
+      final String sql = "SELECT k, sp FROM V WHERE sp IS NOT NULL ORDER BY sp " + direction;
+      try (final ResultSet rs = database.query("sql", sql)) {
+        final List<Integer> values = rs.stream().map(r -> r.<Integer>getProperty("sp")).toList();
+        final List<Integer> sorted = new ArrayList<>(values);
+        sorted.sort(direction.equals("ASC") ? Comparator.naturalOrder() : Comparator.reverseOrder());
+        assertThat(values).as(sql).hasSize(expected(d -> d.get("sp") != null).size()).containsExactlyElementsOf(sorted);
+      }
+    }
+  }
+
+  @Test
+  void sqlPageSortedOnAnotherIndexStillWalksThatIndex() {
+    // 600 records have mp: reading them all to keep the first 10 by k costs more than walking the index of k, which cannot be null,
+    // in order and stopping at the 10th record that has mp
+    final String sql = "SELECT k FROM V WHERE mp IS NOT NULL ORDER BY k LIMIT 10";
+    try (final ResultSet rs = database.query("sql", sql)) {
+      final List<Integer> keys = rs.stream().map(r -> r.<Integer>getProperty("k")).toList();
+      final String plan = rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      assertThat(plan).as("%s (issue #12285):%n%s", sql, plan).doesNotContain("FETCH FROM INDEX V[mp]");
+      final List<Integer> expected = new ArrayList<>(keysOf(expected(d -> d.get("mp") != null)));
+      expected.sort(Comparator.naturalOrder());
+      assertThat(keys).containsExactlyElementsOf(expected.subList(0, 10));
+    }
+  }
+
+  @Test
+  void sqlUpdateAndDeleteThroughTheIndex() {
+    final List<Document> withSp = expected(d -> d.get("sp") != null);
+    database.begin();
+    try {
+      try (final ResultSet rs = database.command("sql", "UPDATE V SET sp = sp + 10 WHERE sp IS NOT NULL")) {
+        assertThat(rs.next().<Long>getProperty("count")).isEqualTo(withSp.size());
+      }
+      // every record moved once, not again when its new key came up later in the walk
+      assertThat(expected(d -> d.get("sp") != null && d.getInteger("sp") >= 10 && d.getInteger("sp") < 13)).hasSize(withSp.size());
+      try (final ResultSet rs = database.command("sql", "DELETE FROM V WHERE sp IS NOT NULL")) {
+        assertThat(rs.next().<Long>getProperty("count")).isEqualTo(withSp.size());
+      }
+      assertThat(expected(d -> d.get("sp") != null)).isEmpty();
+    } finally {
+      database.rollback();
     }
   }
 
@@ -130,6 +211,13 @@ class Issue12285IsNotNullIndexTest extends TestHelper {
     try (final ResultSet rs = database.query("opencypher", "MATCH (n:V) WHERE n.sp IS NOT NULL RETURN count(n) AS c")) {
       assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(expected(spSet).size());
     }
+  }
+
+  @Test
+  void cypherBoundOnTheSamePropertyWins() {
+    final Predicate<Document> positive = d -> d.get("sp") != null && d.getInteger("sp") > 0;
+    assertCypher("MATCH (n:V) WHERE n.sp IS NOT NULL AND n.sp > 0 RETURN n.k AS k", "NodeIndexRangeScan", positive);
+    assertCypher("MATCH (n:V) WHERE n.sp > 0 AND n.sp IS NOT NULL RETURN n.k AS k", "NodeIndexRangeScan", positive);
   }
 
   @Test
