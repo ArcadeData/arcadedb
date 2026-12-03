@@ -20,7 +20,6 @@ package com.arcadedb.index.vector;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
-import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
 import com.arcadedb.schema.Type;
@@ -97,6 +96,7 @@ class Issue11938SparseVectorIndexScansOnceTest extends TestHelper {
   /** The lines the vector index logged while {@code action} ran, at every level. */
   private static List<LogLine> capture(final Runnable action) {
     final List<LogLine> lines = new CopyOnWriteArrayList<>();
+    final Logger previous = LogManager.instance().getLogger();
     LogManager.instance().setLogger(new Logger() {
       @Override
       public void log(final Object requester, final Level level, final String message, final Throwable exception,
@@ -122,7 +122,7 @@ class Issue11938SparseVectorIndexScansOnceTest extends TestHelper {
     try {
       action.run();
     } finally {
-      LogManager.instance().setLogger(new DefaultLogger());
+      LogManager.instance().setLogger(previous);
     }
     return lines;
   }

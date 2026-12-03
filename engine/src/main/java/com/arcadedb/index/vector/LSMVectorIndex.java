@@ -4071,12 +4071,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
           LogManager.instance().log(this, Level.INFO,
               "After document scan fallback: %d active vectors for graph build (was %d from pages only)",
               ridToLatestVector.size(), activeVectorIds.length);
-          if (ridToLatestVector.size() == pageParsed)
+          // Only a minted id is a vector the pages lost: a record taken over from the location index is a commit in flight
+          // (issue #13148), which neither calls for a WARNING nor for the scan to run again on the next build
+          if (mintedIds.isEmpty())
             documentScanFoundNothing = true;
           else
             LogManager.instance().log(this, Level.WARNING,
                 "Document scan of index %s recovered %d vectors missing from its pages (%d parsed, %d records in the bucket)",
-                indexName, ridToLatestVector.size() - pageParsed, pageParsed, docCount);
+                indexName, mintedIds.size(), pageParsed, docCount);
         }
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.WARNING,
@@ -15267,6 +15269,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   void setAfterPagesParsedForTest(final Runnable hook) {
     afterPagesParsedForTest = hook;
+  }
+
+  /**
+   * Visible for tests: re-arms the issue #3722 document scan as a fresh load of the index does. A test that makes the pages lose
+   * an entry after the index was loaded models what a load would find (issue #11938).
+   */
+  void rearmDocumentScanForTest() {
+    documentScanFoundNothing = false;
   }
 
   /** The bound of {@link #removedDuringRebuild}, which a test cannot reach with a million removals. */
