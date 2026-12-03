@@ -1292,6 +1292,16 @@ public class MathExpression extends SimpleNode {
     return false;
   }
 
+  /**
+   * @see Expression#isPlainMemberRead()
+   */
+  public boolean isPlainMemberRead() {
+    if (this.childExpressions != null && childExpressions.size() == 1)
+      return childExpressions.getFirst().isPlainMemberRead();
+
+    return false;
+  }
+
   public boolean isExpand() {
     for (final MathExpression expr : this.childExpressions) {
       if (expr.isExpand()) {

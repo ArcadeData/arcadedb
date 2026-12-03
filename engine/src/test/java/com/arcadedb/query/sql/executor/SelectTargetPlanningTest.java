@@ -957,7 +957,9 @@ class SelectTargetPlanningTest extends TestHelper {
     });
     try {
       final List<Result> rows = new ArrayList<>();
-      try (final ResultSet rs = database.query("sql", "SELECT FROM " + TYPE + " WHERE " + PROBE + "() = true AND grp = 0")) {
+      // "grp + 0 = 0" and not "grp = 0": a bare equality would be evaluated before the probe (issue #13962), and the probe has to
+      // see the records the WHERE clause rejects
+      try (final ResultSet rs = database.query("sql", "SELECT FROM " + TYPE + " WHERE " + PROBE + "() = true AND grp + 0 = 0")) {
         while (rs.hasNext())
           rows.add(rs.next());
       }
