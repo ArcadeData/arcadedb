@@ -31,6 +31,7 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.TempIndexCursor;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.FullTextSearch;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.index.fulltext.MoreLikeThisConfig;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -134,7 +135,7 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
       // unique across the database, so a name that is an index is not a logical one, and the walk of the types is paid only by a
       // name that is not
       final List<TypeIndex> logical = schema.existsIndex(indexName) ? null : MultiTypeIndexes.resolve(schema, indexName);
-      final List<Index> bucketIndexes = new ArrayList<>();
+      final List<TypeIndex> typeIndexes = new ArrayList<>();
       if (logical != null) {
         if (logical.isEmpty())
           throw new CommandExecutionException("Index '" + indexName + "' has no full-text index left");
@@ -145,7 +146,7 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
           final Index[] memberBuckets = member.getIndexesOnBuckets();
           if (memberBuckets.length == 0 || !(memberBuckets[0] instanceof LSMTreeFullTextIndex))
             throw new InvalidArgumentException("Index '" + member.getName() + "' is not a full-text index");
-          bucketIndexes.addAll(Arrays.asList(memberBuckets));
+          typeIndexes.add(member);
         }
       } else {
         final Index index = schema.getIndexByName(indexName);
@@ -160,7 +161,7 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
 
         if (buckets.length == 0 || !(buckets[0] instanceof LSMTreeFullTextIndex))
           throw new InvalidArgumentException("Index '" + indexName + "' is not a full-text index");
-        bucketIndexes.addAll(Arrays.asList(buckets));
+        typeIndexes.add(typeIndex);
       }
 
       // Validate source RIDs exist
@@ -169,26 +170,25 @@ public class SQLFunctionSearchIndexMore extends SQLFunctionAbstract {
           throw new RecordNotFoundException("Record " + rid + " not found", rid);
       }
 
-      // Execute MLT search across all bucket indexes, stopping when the statement is terminated or past its deadline (#9894)
+      // Execute MLT search on each type index, its terms selected once from the statistics of all its buckets (#14748), stopping
+      // when the statement is terminated or past its deadline (#9894)
       final WorkGuard guard = WorkGuard.forCommandDeadline(iContext);
       float maxScore = 0f;
 
-      for (final Index bucketIndex : bucketIndexes) {
-        if (bucketIndex instanceof final LSMTreeFullTextIndex ftIndex) {
-          try (final IndexCursor cursor = ftIndex.searchMoreLikeThis(sourceRids, config, guard)) {
-            while (cursor.hasNext()) {
-              final Identifiable match = cursor.next();
-              final float score = (float) cursor.getScore();
+      for (final TypeIndex typeIndex : typeIndexes) {
+        try (final IndexCursor cursor = FullTextSearch.searchMoreLikeThis(typeIndex, sourceRids, config, guard)) {
+          while (cursor.hasNext()) {
+            final Identifiable match = cursor.next();
+            final float score = (float) cursor.getScore();
 
-              allResults.compute(match.getIdentity(), (k, v) -> {
-                if (v == null) return new float[] { score, 0f };
-                v[0] += score;
-                return v;
-              });
+            allResults.compute(match.getIdentity(), (k, v) -> {
+              if (v == null) return new float[] { score, 0f };
+              v[0] += score;
+              return v;
+            });
 
-              if (score > maxScore)
-                maxScore = score;
-            }
+            if (score > maxScore)
+              maxScore = score;
           }
         }
       }
