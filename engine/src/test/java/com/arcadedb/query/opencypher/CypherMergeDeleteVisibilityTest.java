@@ -22,6 +22,8 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -133,6 +135,136 @@ class CypherMergeDeleteVisibilityTest {
     @Test
     void aMatchOfNothingButBoundNodesAfterADeleteNeedsNoBarrier() {
       assertThat(explain("MATCH (a:A) DELETE a WITH a MATCH (a) RETURN count(*) AS c")).doesNotContain(EAGER);
+    }
+
+    private long single(final String cypher) {
+      return inTransaction(cypher, true);
+    }
+
+    private void drain(final String cypher) {
+      inTransaction(cypher, false);
+    }
+
+    private long inTransaction(final String cypher, final boolean readCount) {
+      final long[] value = { -1L };
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", cypher)) {
+          while (rs.hasNext()) {
+            final Object c = rs.next().getProperty("c");
+            if (readCount && c instanceof Number number)
+              value[0] = number.longValue();
+          }
+        }
+      });
+      return value[0];
+    }
+
+    private String explain(final String cypher) {
+      try (final ResultSet rs = database.command("opencypher", "EXPLAIN " + cypher)) {
+        return rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+      }
+    }
+  }
+
+  /**
+   * Issue #14569: a MERGE that looks up a label an earlier MERGE of the same statement creates matched only the nodes created so
+   * far, so past 200 rows (two pull batches) the answer depended on how many rows the statement carried.
+   */
+  @Nested
+  class Issue14569MergeReadsWhatAnEarlierMergeCreated extends TestHelper {
+    private static final String LOOKUP_OF_MERGED_LABEL =
+        "UNWIND range(1, %d) AS i MERGE (:C {id: i, g: i %% 4}) WITH i MERGE (c:C {g: i %% 4}) RETURN count(*) AS c";
+
+    @ParameterizedTest
+    @ValueSource(ints = { 1, 12, 200, 201, 250, 1000 })
+    void theSecondMergeMatchesEveryNodeTheFirstOneCreated(final int rows) {
+      assertThat(single(String.format(LOOKUP_OF_MERGED_LABEL, rows))).isEqualTo(expectedRows(rows));
+      assertThat(single("MATCH (c:C) RETURN count(c) AS c")).as("the second MERGE created nothing").isEqualTo(rows);
+    }
+
+    @Test
+    void theLookupThroughADistinctWithMatchesEveryNodeTheFirstOneCreated() {
+      assertThat(single("UNWIND range(1, 250) AS i MERGE (:C {id: i, g: i % 4}) WITH DISTINCT i MERGE (c:C {g: i % 4}) RETURN count(*) AS c"))
+          .isEqualTo(expectedRows(250));
+    }
+
+    @Test
+    void theLookupWithAnOnMatchSetMatchesAndWritesEveryNodeTheFirstOneCreated() {
+      assertThat(single("UNWIND range(1, 250) AS i MERGE (:C {id: i, g: i % 4}) WITH i "
+          + "MERGE (c:C {g: i % 4}) ON MATCH SET c.seen = true RETURN count(*) AS c")).isEqualTo(expectedRows(250));
+      assertThat(single("MATCH (c:C) WHERE c.seen = true RETURN count(c) AS c")).isEqualTo(250L);
+    }
+
+    @Test
+    void aLookupOfTheRelationshipsTheFirstMergeCreatesMatchesAllOfThem() {
+      // every row merges its own X-R->Y pair; the second MERGE then looks up the pairs of its group: 250 rows, 4 groups of 62 or 63
+      assertThat(single("UNWIND range(1, 250) AS i MERGE (:X {id: i, g: i % 4})-[:R]->(:Y {id: i}) WITH i "
+          + "MERGE (x:X {g: i % 4})-[r:R]->(y:Y) RETURN count(*) AS c")).isEqualTo(expectedRows(250));
+    }
+
+    @Test
+    void theLookupAfterAMatchMatchesEveryNodeTheFirstMergeCreated() {
+      drain("UNWIND range(1, 250) AS i CREATE (:Seed {i: i})");
+
+      assertThat(single("MATCH (s:Seed) MERGE (:C {id: s.i, g: s.i % 4}) WITH s MERGE (c:C {g: s.i % 4}) RETURN count(*) AS c"))
+          .isEqualTo(expectedRows(250));
+    }
+
+    @Test
+    void theBarrierIsPlannedBetweenTheTwoMerges() {
+      assertThat(explain(String.format(LOOKUP_OF_MERGED_LABEL, 250))).contains(EAGER);
+    }
+
+    @Test
+    void aMergeOfAnotherLabelKeepsStreaming() {
+      final String statement = "UNWIND range(1, 250) AS i MERGE (:C {id: i, g: i % 4}) WITH i MERGE (d:D {g: i % 4}) RETURN count(*) AS c";
+
+      assertThat(explain(statement)).doesNotContain(EAGER);
+      assertThat(single(statement)).isEqualTo(250L);
+      assertThat(single("MATCH (d:D) RETURN count(d) AS c")).isEqualTo(4L);
+    }
+
+    @Test
+    void aMergeOfTheSameLabelByTheSameKeysKeepsStreaming() {
+      // a unique key finds the one node whichever MERGE created it: the bulk load that upserts both ends of an edge
+      final String statement = "UNWIND range(1, 250) AS i MERGE (a:P {id: i}) MERGE (b:P {id: i + 1}) RETURN count(*) AS c";
+
+      assertThat(explain(statement)).doesNotContain(EAGER);
+      assertThat(single(statement)).isEqualTo(250L);
+      assertThat(single("MATCH (p:P) RETURN count(p) AS c")).isEqualTo(251L);
+    }
+
+    @Test
+    void anUpsertOfBothEndsOfARelationshipKeepsStreaming() {
+      assertThat(explain("UNWIND $rows AS row MERGE (a:P {id: row.src}) MERGE (b:P {id: row.dst}) MERGE (a)-[:R]->(b)"))
+          .doesNotContain(EAGER);
+    }
+
+    @Test
+    void aMergeOfTheSameLabelByTheSameKeysWithAnActionPlansTheBarrier() {
+      // the node a row creates is the one a later row matches, and the ON CREATE SET of the MERGE that created it is the one that
+      // ran: only one node of the 251 is created by the second MERGE when the first one has run for every row
+      final String statement = "UNWIND range(1, 250) AS i MERGE (a:P {id: i}) MERGE (b:P {id: i + 1}) ON CREATE SET b.x = 1 RETURN count(*) AS c";
+
+      assertThat(explain(statement)).contains(EAGER);
+      assertThat(single(statement)).isEqualTo(250L);
+      assertThat(single("MATCH (p:P) WHERE p.x = 1 RETURN count(p) AS c")).isEqualTo(1L);
+    }
+
+    @Test
+    void aMergeAfterAnAggregationNeedsNoBarrier() {
+      assertThat(explain("UNWIND range(1, 250) AS i MERGE (:C {id: i, g: i % 4}) WITH count(*) AS n MERGE (c:C {g: n % 4}) RETURN count(*) AS c"))
+          .doesNotContain(EAGER);
+    }
+
+    private static long expectedRows(final int rows) {
+      final long[] perGroup = new long[4];
+      for (int i = 1; i <= rows; i++)
+        perGroup[i % 4]++;
+      long expected = 0;
+      for (int i = 1; i <= rows; i++)
+        expected += perGroup[i % 4];
+      return expected;
     }
 
     private long single(final String cypher) {

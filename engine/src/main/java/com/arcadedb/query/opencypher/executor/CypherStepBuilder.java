@@ -387,8 +387,10 @@ final class CypherStepBuilder {
 
         case MERGE: {
           final MergeClause mergeClause = entry.getTypedClause();
+          // A MERGE before it that hands its rows out while it writes creates what this one looks up for the rows after them (issue #14569)
           if (eagerness.needsBarrier(mergeClause, optimizerBoundVariables) || eagerness.needsBarrierAfterMerge(mergeClause)
-              || eagerness.needsBarrierForPropertyWrites(mergeClause) || eagerness.needsBarrierForLabelWrites(mergeClause))
+              || eagerness.needsBarrierForPropertyWrites(mergeClause) || eagerness.needsBarrierForLabelWrites(mergeClause)
+              || eagerness.needsBarrierForCreatedReads(mergeClause, optimizerBoundVariables))
             currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final MergeStep mergeStep = new MergeStep(mergeClause, context, functionFactory, selectionThrough(clausesInOrder, mergeClause));
           if (streamsOneRowAtATime(mergeStep, clausesInOrder, entryIndex))
@@ -397,6 +399,7 @@ final class CypherStepBuilder {
           currentStep = mergeStep;
           eagerness.observeWriteClause();
           eagerness.observeMergeRead(mergeClause);
+          eagerness.observeMergeCreation(mergeClause, optimizerBoundVariables);
           eagerness.observeClause(entry, false, optimizerBoundVariables);
           EagerBarriers.collectPatternVariables(List.of(mergeClause.getPathPattern()), optimizerBoundVariables);
           break;
@@ -897,9 +900,10 @@ final class CypherStepBuilder {
 
       case MERGE:
         final MergeClause mergeClause = entry.getTypedClause();
+        // A MERGE before it that hands its rows out while it writes creates what this one looks up for the rows after them (issue #14569)
         if (currentStep != null && (eagerness.needsBarrier(mergeClause, boundVariables)
             || eagerness.needsBarrierAfterMerge(mergeClause) || eagerness.needsBarrierForPropertyWrites(mergeClause)
-            || eagerness.needsBarrierForLabelWrites(mergeClause)))
+            || eagerness.needsBarrierForLabelWrites(mergeClause) || eagerness.needsBarrierForCreatedReads(mergeClause, boundVariables)))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         // A MERGE that starts the statement runs its lookup once: no later write can change what it finds (issue #10889)
         final boolean mergeRunsPerRow = currentStep != null && currentStep != singleRowSource;
@@ -912,8 +916,10 @@ final class CypherStepBuilder {
         }
         currentStep = mergeStep;
         eagerness.observeWrite(mergeClause);
-        if (mergeRunsPerRow)
+        if (mergeRunsPerRow) {
           eagerness.observeMergeRead(mergeClause);
+          eagerness.observeMergeCreation(mergeClause, boundVariables);
+        }
         eagerness.observeClause(entry, false, boundVariables);
         // What the MERGE binds is as much a bound name as what a MATCH binds: a MATCH after it that ends at one of them
         // starts from that entity instead of scanning the side it leaves open (issue #10515)

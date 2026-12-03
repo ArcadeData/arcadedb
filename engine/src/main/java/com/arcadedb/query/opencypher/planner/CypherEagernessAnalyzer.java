@@ -147,6 +147,12 @@ public final class CypherEagernessAnalyzer {
   // Whether a DELETE has been planned since the last barrier: a read that starts after it scans the entities the rows not pulled
   // yet had not deleted (issue #14502)
   private       boolean     deletePending          = false;
+  // What the MERGE clauses that hand their rows out while they write planned since the last barrier create: one entry per node
+  // pattern that is not a reference to a bound variable, and the relationship types. A MERGE after them looks the entities of its
+  // pattern up once per row, so it finds only what the rows before it created (issue #14569)
+  private final List<MergedNode>     mergedNodes;
+  private final Set<String>          mergedRelationshipTypes;
+  private       boolean              mergesAnyRelationshipType = false;
   // The property reads of the clauses planned since the last barrier that evaluate an expression per row (a WITH, an UNWIND,
   // the right-hand side of a SET, ...): a later write of one of those keys runs for one row before the read of the next row
   // (issue #11005). A MATCH's own pattern and WHERE are not among them, see observeClause()
@@ -195,6 +201,8 @@ public final class CypherEagernessAnalyzer {
       nonRecordVariables = new HashSet<>();
       projectedProperties = new HashMap<>();
       mergeKeyPairs = new HashSet<>();
+      mergedNodes = new ArrayList<>();
+      mergedRelationshipTypes = new HashSet<>();
     } else {
       pendingPropertyReads = Collections.emptySet();
       pendingMatchReads = Collections.emptySet();
@@ -203,6 +211,8 @@ public final class CypherEagernessAnalyzer {
       nonRecordVariables = Collections.emptySet();
       projectedProperties = Collections.emptyMap();
       mergeKeyPairs = Collections.emptySet();
+      mergedNodes = Collections.emptyList();
+      mergedRelationshipTypes = Collections.emptySet();
     }
   }
 
@@ -228,6 +238,15 @@ public final class CypherEagernessAnalyzer {
       this(variable, key, null);
     }
   }
+
+  /**
+   * A node pattern a MERGE creates when it finds no match: its labels (null when it has none or computes them per row, which a
+   * lookup of any label can find) and the property keys it is merged by when the MERGE is a single node pattern, or null when the
+   * node is one of a longer pattern or its map is a parameter.
+   */
+  private record MergedNode(Set<String> labels, Set<String> upsertKeys) {
+  }
+
   /**
    * Folds one MATCH (or OPTIONAL MATCH) clause into the read footprint. A node pattern with no static and
    * no dynamic label matches every vertex, and a relationship pattern with no type matches every edge, so
@@ -386,6 +405,9 @@ public final class CypherEagernessAnalyzer {
     mergeKeyPairs.clear();
     mergePending = false;
     deletePending = false;
+    mergedNodes.clear();
+    mergedRelationshipTypes.clear();
+    mergesAnyRelationshipType = false;
     pendingPropertyReads.clear();
     pendingMatchReads.clear();
     pendingLabelReads.clear();
@@ -609,6 +631,108 @@ public final class CypherEagernessAnalyzer {
           return true;
     }
     return false;
+  }
+
+  /**
+   * Folds into the footprint {@link #needsBarrierForCreatedReads} weighs a later MERGE against what a MERGE creates when it finds
+   * no match: the labels of its nodes and the types of its relationships, the ones its pattern names as a reference to an entity
+   * bound before excepted. Called only for a MERGE that can receive more than one row, and that hands its rows out while it
+   * writes: a MERGE with an {@code ON CREATE SET} or an {@code ON MATCH SET} followed by another clause runs for its whole input
+   * before it hands out a row ({@code MergeStep.drainsBeforeHandingOut}), so what it created is there before the next one starts.
+   */
+  public void observeMergeCreation(final MergeClause mergeClause, final Set<String> boundVariables) {
+    if (!tracksPropertyReads || mergeClause == null || mergeClause.getPathPattern() == null || mergeClause.hasOnCreateSet()
+        || mergeClause.hasOnMatchSet())
+      return;
+    final PathPattern pathPattern = mergeClause.getPathPattern();
+    final boolean singleNode = pathPattern.isSingleNode();
+    for (final NodePattern node : pathPattern.getNodes()) {
+      if (isBound(node.getVariable(), boundVariables))
+        continue;
+      final boolean labelled = node.hasLabels() && !node.hasDynamicLabels();
+      mergedNodes.add(new MergedNode(labelled ? new HashSet<>(node.getLabels()) : null, singleNode ? upsertKeysOf(node) : null));
+    }
+    for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+      if (isBound(relationship.getVariable(), boundVariables))
+        continue;
+      if (relationship.hasTypes())
+        mergedRelationshipTypes.addAll(relationship.getTypes());
+      else
+        mergesAnyRelationshipType = true;
+    }
+  }
+
+  /**
+   * True when a MERGE needs the barrier in FRONT of it: its pattern looks up a label or a relationship type that a MERGE before it
+   * creates for the rows it has handed over, with no barrier since. Cypher runs a clause for every row before the next one
+   * starts, so the lookup of each row finds every entity the MERGE before it created. The pull model streams the rows in batches
+   * of 100: the lookup of the first rows runs while the MERGE is still creating the entities of the later ones, and finds only
+   * the ones created so far. {@code UNWIND range(1, 250) AS i MERGE (:C {id: i, g: i % 4}) WITH i MERGE (c:C {g: i % 4}) RETURN
+   * count(*)} answered 14376 rows where Neo4j answers 15626 (issue #14569).
+   * <p>
+   * A pattern element that names a bound variable is a reference to an entity that exists, and conflicts with nothing. A node
+   * with no label is found by a scan when it starts the pattern, and by walking the relationship it hangs on otherwise: the
+   * relationship is weighed by its type. One exception keeps the bulk load streaming: a MERGE of one node by the very labels and
+   * property keys a single-node MERGE before it merges by ({@code MERGE (a:P {id: row.src}) MERGE (b:P {id: row.dst})}), neither of
+   * them with an action. A node is created there only when none with the key exists, so each key finds the one node whichever
+   * of the two created it, and the graph left is the same.
+   *
+   * @param boundVariables the names already bound when this clause runs
+   */
+  public boolean needsBarrierForCreatedReads(final MergeClause mergeClause, final Set<String> boundVariables) {
+    if (mergeClause == null || mergeClause.getPathPattern() == null
+        || (mergedNodes.isEmpty() && mergedRelationshipTypes.isEmpty() && !mergesAnyRelationshipType))
+      return false;
+    final PathPattern pathPattern = mergeClause.getPathPattern();
+    final boolean upsert = pathPattern.isSingleNode() && !mergeClause.hasOnCreateSet() && !mergeClause.hasOnMatchSet();
+    boolean startsPattern = true;
+    for (final NodePattern node : pathPattern.getNodes()) {
+      final boolean starts = startsPattern;
+      startsPattern = false;
+      if (isBound(node.getVariable(), boundVariables))
+        continue;
+      if (node.hasDynamicLabels() || !node.hasLabels()) {
+        if (starts && !mergedNodes.isEmpty())
+          return true;
+        continue;
+      }
+      if (mergedNodes.isEmpty())
+        continue;
+      final Set<String> labels = new HashSet<>(node.getLabels());
+      final Set<String> upsertKeys = upsert ? upsertKeysOf(node) : null;
+      for (final MergedNode merged : mergedNodes) {
+        if (merged.labels() == null)
+          return true;
+        if (Collections.disjoint(merged.labels(), labels))
+          continue;
+        if (upsertKeys != null && upsertKeys.equals(merged.upsertKeys()) && labels.equals(merged.labels()))
+          continue;
+        return true;
+      }
+    }
+    for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+      if (isBound(relationship.getVariable(), boundVariables))
+        continue;
+      if (mergesAnyRelationshipType)
+        return true;
+      if (!relationship.hasTypes()) {
+        if (!mergedRelationshipTypes.isEmpty())
+          return true;
+        continue;
+      }
+      for (final String type : relationship.getTypes())
+        if (mergedRelationshipTypes.contains(type))
+          return true;
+    }
+    return false;
+  }
+
+  /** The property keys a node pattern is merged by, or null when a parameter map names keys the planner cannot know. */
+  private static Set<String> upsertKeysOf(final NodePattern node) {
+    if (node.getPropertiesParameterName() != null)
+      return null;
+    final Map<String, Object> properties = node.getProperties();
+    return properties == null ? Set.of() : new HashSet<>(properties.keySet());
   }
 
   private static boolean isBound(final String variable, final Set<String> boundVariables) {
