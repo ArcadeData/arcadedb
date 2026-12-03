@@ -43,6 +43,7 @@ import com.arcadedb.serializer.JsonGraphSerializer;
 import com.arcadedb.serializer.JsonSerializer;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.serializer.json.NonFiniteNumbers;
 import com.arcadedb.server.http.HttpServer;
 import com.arcadedb.server.http.RequestRefusedBeforeExecutionException;
 import io.undertow.server.HttpServerExchange;
@@ -836,6 +837,8 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * <li>{@code $decimal}: the decimal text of a {@link BigDecimal}, scale included, rather than a JSON number a parser reads
    * as a double</li>
    * <li>{@code $datetime}: epoch milliseconds to a {@link Date}</li>
+   * <li>{@code $double}, {@code $float}: {@code NaN}, {@code PosInfinity} or {@code NegInfinity} (the spelling of
+   * {@link NonFiniteNumbers}) to the non-finite {@link Double} or {@link Float}, which JSON has no number for</li>
    * <li>{@code $localDateTime}, {@code $instant}, {@code $zonedDateTime}: ISO-8601 text to {@link LocalDateTime},
    * {@link Instant} and {@link ZonedDateTime}, nanoseconds and zone kept</li>
    * </ul>
@@ -879,6 +882,11 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         return decodeDecimalMarker(only.getValue());
       if ("$datetime".equals(only.getKey()))
         return decodeDateTimeMarker(only.getValue());
+      if ("$double".equals(only.getKey()))
+        return decodeNonFiniteMarker("$double", only.getValue());
+      if ("$float".equals(only.getKey()))
+        // Narrowing keeps the three values exactly: NaN stays NaN and an infinity keeps its sign
+        return decodeNonFiniteMarker("$float", only.getValue()).floatValue();
       if ("$localDateTime".equals(only.getKey()))
         return decodeTemporalMarker("$localDateTime", only.getValue(), LocalDateTime::parse);
       if ("$instant".equals(only.getKey()))
@@ -974,6 +982,15 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     } catch (final NumberFormatException e) {
       throw new RequestRefusedBeforeExecutionException("Parameter '$decimal' is not a valid decimal number: " + abbreviateMarkerText(text), e);
     }
+  }
+
+  /** {@code NaN}, {@code PosInfinity} or {@code NegInfinity}: the three doubles a JSON number cannot be, as {@link NonFiniteNumbers} spells them. */
+  private static Double decodeNonFiniteMarker(final String marker, final Object payload) {
+    final Double value = payload instanceof String text ? NonFiniteNumbers.decode(text) : null;
+    if (value == null)
+      throw new RequestRefusedBeforeExecutionException("Parameter '" + marker + "' value must be one of NaN, PosInfinity, NegInfinity, found "
+          + (payload instanceof String text ? abbreviateMarkerText(text) : describeMarkerPayload(payload)));
+    return value;
   }
 
   private static Date decodeDateTimeMarker(final Object payload) {

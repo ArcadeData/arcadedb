@@ -19,23 +19,33 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.query.QuerySession;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.executor.steps.ExpandIntoStep;
 import com.arcadedb.query.opencypher.optimizer.plan.AnchorSelection;
 import com.arcadedb.query.opencypher.optimizer.plan.PhysicalPlan;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.ExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultSet;
-
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,9 +53,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 /**
- * EXPLAIN and PROFILE: leading comments, plan locale, runtime errors and write statements without RETURN.
+ * EXPLAIN and PROFILE: leading comments, plan locale, runtime errors, write statements without RETURN, an EXPLAIN of a command
+ * that must not run it, and a profiled execution that stays streaming.
  * <p>
- * Each nested class holds the regression tests of the GitHub issue its name carries.
+ * Each nested class holds the regression tests of the GitHub issue its name or its Javadoc carries.
  */
 class CypherExplainProfileTest {
   /**
@@ -427,6 +438,315 @@ class CypherExplainProfileTest {
     private long count(final String query) {
       try (final ResultSet rs = database.query("opencypher", query)) {
         return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+  }
+
+  /**
+   * Issue #13927: an EXPLAIN of a schema or user command was dispatched to the executor that runs it, so {@code EXPLAIN CREATE INDEX} created the
+   * index, {@code EXPLAIN DROP INDEX} dropped it and {@code EXPLAIN CREATE USER} created the user, and the answer carried no plan. Neo4j answers a plan
+   * and changes nothing. The same holds for every statement {@code command()} runs directly instead of planning: a SESSION statement and
+   * SHOW INDEXES/CONSTRAINTS and SHOW PROCEDURES/FUNCTIONS.
+   */
+  @Nested
+  class ExplainDoesNotExecuteCommands extends TestHelper {
+    private static final String[] SCHEMA_COMMANDS = { "EXPLAIN CREATE INDEX new_ix FOR (n:Fresh) ON (n.a)",
+        "EXPLAIN CREATE CONSTRAINT new_cs FOR (n:Fresh) REQUIRE n.b IS UNIQUE", "EXPLAIN DROP INDEX keep_ix", "EXPLAIN DROP CONSTRAINT keep_cs" };
+
+    // Regression: #13927
+    @Test
+    void anExplainOfASchemaCommandChangesNoSchema() {
+      createTheSchemaToKeep();
+
+      for (final String statement : SCHEMA_COMMANDS)
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          assertDescribedNotExecuted(rs, statement);
+        }
+
+      assertTheSchemaIsUnchanged();
+    }
+
+    // Regression: #13927
+    /** {@code query()} answers the same plan as {@code command()}: an EXPLAIN is idempotent whatever it wraps. */
+    @Test
+    void anExplainOfASchemaCommandThroughQueryChangesNoSchema() {
+      createTheSchemaToKeep();
+
+      for (final String statement : SCHEMA_COMMANDS)
+        try (final ResultSet rs = database.query("opencypher", statement)) {
+          assertDescribedNotExecuted(rs, statement);
+        }
+
+      assertTheSchemaIsUnchanged();
+    }
+
+    // Regression: #13927
+    /**
+     * A user or transactions command is not handed to the security manager: in an embedded database, which has none, the bare
+     * command is refused, and its EXPLAIN still answers a plan. The plan names the kind of the command and none of its arguments.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = { "EXPLAIN CREATE USER bob SET PASSWORD 'bob-pw-12345' CHANGE NOT REQUIRED", "EXPLAIN DROP USER alice",
+        "EXPLAIN CREATE OR REPLACE USER alice SET PASSWORD 'other-pw-1234' CHANGE NOT REQUIRED", "EXPLAIN SHOW USERS",
+        "EXPLAIN TERMINATE TRANSACTIONS 'tx-1'" })
+    void anExplainOfAUserOrTransactionsCommandAnswersAPlan(final String statement) {
+      try (final ResultSet rs = database.command("opencypher", statement)) {
+        assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).as(statement).contains("ADMIN ").doesNotContain("pw-");
+        assertDescribedNotExecuted(rs, statement);
+      }
+      try (final ResultSet rs = database.query("opencypher", statement)) {
+        assertDescribedNotExecuted(rs, statement);
+      }
+    }
+
+    // Regression: #13927
+    @Test
+    void anExplainOfASessionStatementLeavesTheSessionAsItIs() {
+      final Map<String, Object> parameters = new HashMap<>();
+      final boolean[] closed = new boolean[1];
+      final QuerySession session = new QuerySession() {
+        @Override
+        public void setParameter(final String name, final Object value) {
+          parameters.put(name, value);
+        }
+
+        @Override
+        public Map<String, Object> getParameters() {
+          return parameters;
+        }
+
+        @Override
+        public void reset() {
+          parameters.clear();
+        }
+
+        @Override
+        public void close() {
+          closed[0] = true;
+        }
+      };
+      // Attached to this thread's database context, the way the server does for a request
+      final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.init((DatabaseInternal) database);
+      context.setQuerySession(session);
+      try {
+        database.command("opencypher", "SESSION SET $kept = 1").close();
+
+        for (final String statement : new String[] { "EXPLAIN SESSION SET $added = 2", "EXPLAIN SESSION RESET", "EXPLAIN SESSION CLOSE" })
+          try (final ResultSet rs = database.command("opencypher", statement)) {
+            assertDescribedNotExecuted(rs, statement);
+          }
+
+        assertThat(parameters).containsOnlyKeys("kept");
+        assertThat(closed[0]).isFalse();
+      } finally {
+        context.setQuerySession(null);
+      }
+    }
+
+    // Regression: #13927
+    @Test
+    void anExplainOfAShowSchemaCommandAnswersAPlanAndNoRow() {
+      createTheSchemaToKeep();
+
+      for (final String statement : new String[] { "EXPLAIN SHOW INDEXES", "EXPLAIN SHOW CONSTRAINTS", "EXPLAIN SHOW PROCEDURES",
+          "EXPLAIN SHOW FUNCTIONS" })
+        try (final ResultSet rs = database.command("opencypher", statement)) {
+          assertDescribedNotExecuted(rs, statement);
+        }
+    }
+
+    // Regression: #13927
+    @Test
+    void theCommandsStillRunWithoutExplain() {
+      database.command("opencypher", "CREATE INDEX real_ix FOR (n:Real) ON (n.a)").close();
+      assertThat(names("SHOW INDEXES YIELD name RETURN name")).contains("real_ix");
+    }
+
+    private void createTheSchemaToKeep() {
+      database.command("opencypher", "CREATE INDEX keep_ix FOR (n:Keep) ON (n.a)").close();
+      database.command("opencypher", "CREATE CONSTRAINT keep_cs FOR (n:Keep) REQUIRE n.b IS UNIQUE").close();
+    }
+
+    private void assertTheSchemaIsUnchanged() {
+      assertThat(names("SHOW INDEXES YIELD name RETURN name")).contains("keep_ix").doesNotContain("new_ix");
+      assertThat(names("SHOW CONSTRAINTS YIELD name RETURN name")).contains("keep_cs").doesNotContain("new_cs");
+      assertThat(database.getSchema().existsType("Fresh")).isFalse();
+    }
+
+    private static void assertDescribedNotExecuted(final ResultSet rs, final String statement) {
+      assertThat(rs.getExecutionPlan()).as(statement).isPresent();
+      assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).as(statement).contains("not executed");
+      // The one row of an EXPLAIN is the plan itself: no row of the command
+      assertThat(rs.next().getPropertyNames()).as(statement).containsExactlyInAnyOrder("executionPlan", "executionPlanAsString");
+      assertThat(rs.hasNext()).as(statement).isFalse();
+    }
+
+    private List<String> names(final String query) {
+      final List<String> names = new ArrayList<>();
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        while (rs.hasNext())
+          names.add(rs.next().getProperty("name"));
+      }
+      return names;
+    }
+  }
+
+  /**
+   * The {@code $profileExecution} flag - injected by the HTTP handler for Studio's {@code profileExecution: "detailed"},
+   * and by {@code ServerDatabase} for every statement while the server profiler is recording - asks for a statement to
+   * be TIMED, not for it to be run differently.
+   * <p>
+   * It used to reroute every OpenCypher statement onto {@code CypherExecutionPlan.profile()}, which drains the whole
+   * plan into heap before returning. The number the profiler then reported was the cost of a materialising execution
+   * the statement never performs otherwise, and turning the diagnostic on made every Cypher read on the server
+   * materialise in heap for the length of the recording window (issue #7330).
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class ProfiledExecutionIsStreaming {
+    private static final int    ROWS         = 500;
+    private static final String DATABASE_DIR = "./target/databases/testcypher-profiled-streaming-7330";
+
+    private Database database;
+
+    @BeforeEach
+    void setup() {
+      database = new DatabaseFactory(DATABASE_DIR).create();
+      database.getSchema().createVertexType("Item");
+      database.transaction(() -> {
+        for (int i = 0; i < ROWS; i++)
+          database.newVertex("Item").set("idx", i).save();
+      });
+    }
+
+    @AfterEach
+    void cleanup() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    // Regression: #7330
+    /**
+     * The point of the issue: with the flag on, the statement must still stream. Pulling a single row out of
+     * {@link #ROWS} and then reading the plan must report one row returned, because that is all the caller asked for -
+     * the eager reroute reported all {@link #ROWS} of them, having produced every one before {@code query()} returned.
+     */
+    @Test
+    void profiledExecutionStreamsInsteadOfDrainingThePlan() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (i:Item) RETURN i.idx AS idx",
+          Map.of("$profileExecution", true))) {
+
+        assertThat(rs.hasNext()).isTrue();
+        rs.next();
+
+        final Optional<ExecutionPlan> plan = rs.getExecutionPlan();
+        assertThat(plan).isPresent();
+        assertThat(plan.get().prettyPrint(0, 2)).contains("Rows Returned: 1");
+      }
+    }
+
+    // Regression: #7330
+    /**
+     * Timing the statement must not change the answer it gives.
+     */
+    @Test
+    void profiledExecutionReturnsTheSameRowsAsAnUnprofiledOne() {
+      final long profiled = countRows(Map.of("$profileExecution", true));
+      final long plain = countRows(Map.of());
+
+      assertThat(profiled).isEqualTo(ROWS);
+      assertThat(plain).isEqualTo(ROWS);
+    }
+
+    // Regression: #7330
+    /**
+     * And the diagnostic itself must still work: the plan is there, and it is built from the live step chain, so the
+     * elapsed it reports grows with what the caller actually consumed rather than being frozen before the first row.
+     */
+    @Test
+    void profiledExecutionStillCarriesAnExecutionPlanWithTheStepsThatRan() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (i:Item) RETURN i.idx AS idx",
+          Map.of("$profileExecution", true))) {
+
+        long consumed = 0;
+        while (rs.hasNext()) {
+          rs.next();
+          ++consumed;
+        }
+        assertThat(consumed).isEqualTo(ROWS);
+
+        final Optional<ExecutionPlan> plan = rs.getExecutionPlan();
+        assertThat(plan).isPresent();
+
+        final String text = plan.get().prettyPrint(0, 2);
+        assertThat(text).contains("OpenCypher Query Profile");
+        assertThat(text).contains("Rows Returned: " + ROWS);
+        assertThat(plan.get().getSteps()).isNotEmpty();
+      }
+    }
+
+    // Regression: #7330
+    /**
+     * The plan is a reading, not a snapshot: a caller free to inspect progress mid-stream must still get the whole
+     * run when it asks again at the end. Asking cannot be what ends the run's clock.
+     * <p>
+     * Asserted as a monotonic relation between the two readings rather than against a wall-clock bound, which a
+     * shared-JVM suite could never hold to.
+     */
+    @Test
+    void inspectingThePlanMidStreamDoesNotFreezeWhatALaterAskReports() {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (i:Item) RETURN i.idx AS idx",
+          Map.of("$profileExecution", true))) {
+
+        assertThat(rs.hasNext()).isTrue();
+        rs.next();
+        final long midStreamElapsed = rs.getExecutionPlan().orElseThrow().toResult().getProperty("cost");
+
+        long consumed = 1;
+        while (rs.hasNext()) {
+          rs.next();
+          ++consumed;
+        }
+        assertThat(consumed).isEqualTo(ROWS);
+
+        final ExecutionPlan finalPlan = rs.getExecutionPlan().orElseThrow();
+        assertThat(finalPlan.prettyPrint(0, 2))
+            .as("the second ask must describe the whole run, not the one row the first ask saw")
+            .contains("Rows Returned: " + ROWS);
+        final long finalElapsed = finalPlan.toResult().getProperty("cost");
+        assertThat(finalElapsed)
+            .as("the run kept going after the first ask, so its elapsed cannot have gone backwards")
+            .isGreaterThanOrEqualTo(midStreamElapsed);
+      }
+    }
+
+    // Regression: #7330
+    /**
+     * The explicit {@code PROFILE <statement>} keyword is a different request - the user asking, in the statement
+     * itself, for the whole execution to be run and summarised - and keeps the eager path. Neo4j's PROFILE executes
+     * fully too, so this is also the parity behaviour.
+     */
+    @Test
+    void theExplicitProfileKeywordStillExecutesEagerly() {
+      try (final ResultSet rs = database.query("opencypher", "PROFILE MATCH (i:Item) RETURN i.idx AS idx")) {
+        final Optional<ExecutionPlan> plan = rs.getExecutionPlan();
+        assertThat(plan).isPresent();
+        // Nothing has been pulled by this caller yet, and the profile already knows every row: that is the drain.
+        assertThat(plan.get().prettyPrint(0, 2)).contains("Rows Returned: " + ROWS);
+      }
+    }
+
+    private long countRows(final Map<String, Object> parameters) {
+      try (final ResultSet rs = database.query("opencypher", "MATCH (i:Item) RETURN i.idx AS idx", parameters)) {
+        long rows = 0;
+        while (rs.hasNext()) {
+          rs.next();
+          ++rows;
+        }
+        return rows;
       }
     }
   }

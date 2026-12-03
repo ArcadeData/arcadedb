@@ -192,6 +192,9 @@ public class BoltNetworkExecutor extends Thread {
   // The access mode and the timeout BEGIN declared for the explicit transaction (issue #11392). Set by every BEGIN and read
   // only while explicitTransaction holds, so a value left from an earlier transaction is never consulted
   private boolean transactionReadOnly;
+  // Whether BEGIN declared the explicit transaction of tx_type IMPLICIT, the auto-commit transaction of a driver (issue #13913).
+  // Set by every BEGIN and read only while explicitTransaction holds, as transactionReadOnly
+  private boolean transactionOfImplicitType;
   // System.nanoTime() past which the explicit transaction has timed out, or 0 for no timeout
   private long    transactionDeadlineNanos;
 
@@ -238,6 +241,8 @@ public class BoltNetworkExecutor extends Thread {
   private static final int PULL_BATCH_BYTES = 64 * 1024;
   /** What every bookmark this server issues starts with; a bookmark that does not is refused (issue #13680). */
   private static final String BOOKMARK_PREFIX = "arcade:tx:";
+  /** The last bookmark handed out by any connection of this server: the next one is above it (see {@link #generateBookmark()}). */
+  private static final AtomicLong LAST_BOOKMARK = new AtomicLong();
   /** How {@code SHOW TRANSACTIONS} and {@code list queries} name this connection (issue #9689). */
   private final String connectionId = "bolt-" + LAST_CONNECTION_ID.incrementAndGet();
 
@@ -986,6 +991,7 @@ public class BoltNetworkExecutor extends Thread {
       // issue #7946, so SHOW DATABASES WHERE name = $dbName - Neo4j's bootstrap existence check - answered with
       // every database on the server no matter what was bound.
       try {
+        applyShowDatabasesTarget(query, params, stream);
         applySystemQueryTail(query, params, stream, statementTimeoutMs);
       } catch (final CommandParsingException e) {
         stream.close(this, "RUN failure");
@@ -1088,12 +1094,12 @@ public class BoltNetworkExecutor extends Thread {
       // In READ access mode a statement the analyzer could not classify runs as a read: query() reports what is wrong with it,
       // and refuses it if it does write (QueryNotIdempotentException, answered as the access-mode refusal below)
       if (runAsWrite && !(readAccessMode && writeQuery == null)) {
-        stream.resultSet = runWrite(query, params);
-        // Neo4j refuses a write of a key a UNIQUE constraint holds when the statement writes it, not at COMMIT: a driver turns the
-        // failure of a statement into the client's unique-constraint error and cannot tell the failure of a COMMIT from any other, and
-        // later statements of the transaction would answer rows that are about to be rolled back (issue #13573). The engine checks a
-        // key against its own transaction at the write and against the committed index only at commit, so it is asked here, once the
-        // statement has run to its end
+        if (explicitTransaction && transactionOfImplicitType)
+          endImplicitOnceItHoldsEarlierWrites();
+        // A CALL { ... } IN TRANSACTIONS commits its batches on their own: run again, it would apply them twice. A statement the
+        // analysis could not read counts as one
+        stream.resultSet = runWrite(query, params, typedStatement == null || typedStatement.hasSubqueryInTransactions());
+        // Neo4j refuses a write of a key a UNIQUE constraint holds when the statement writes it, not at COMMIT (issue #13573)
         if (explicitTransaction)
           checkUniqueKeysOfStatement();
       } else {
@@ -1218,14 +1224,26 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
-   * Checks the {@code bookmarks} of a BEGIN or an auto-commit RUN: each must be one this server issued ({@link #generateBookmark()}).
-   * Answers FAILURE {@code InvalidBookmark} for the first that is not, as Neo4j does for one it cannot parse (issue #13680), and
-   * leaves the connection FAILED for the client's RESET; the transaction or statement is not started. Empty bookmarks are ignored.
+   * Checks the {@code bookmarks} of a BEGIN or an auto-commit RUN (and, through {@link #acceptsBookmarkList}, of a ROUTE, issue
+   * #13938): each must be one this server issued ({@link #generateBookmark()}). Answers FAILURE {@code InvalidBookmark} for the first
+   * that is not, as Neo4j does for one it cannot parse (issue #13680), and leaves the connection FAILED for the client's RESET; the
+   * transaction or statement is not started. Empty bookmarks are ignored.
    *
    * @return true when the request may go on
    */
   private boolean acceptsBookmarks(final Map<String, Object> extra) throws IOException {
-    final Object bookmarks = extra.get("bookmarks");
+    return acceptsBookmarkList(extra.get("bookmarks"));
+  }
+
+  /**
+   * The check of {@link #acceptsBookmarks(Map)} on the {@code bookmarks} value itself, for the ROUTE message, which carries the list
+   * as a field of its own and not in an extra map.
+   *
+   * @param bookmarks the list of bookmarks, or null when the request carries none
+   *
+   * @return true when the request may go on
+   */
+  private boolean acceptsBookmarkList(final Object bookmarks) throws IOException {
     if (bookmarks == null)
       return true;
     // Anything but a list is no bookmark list at all: refused like a bookmark that is not ours, rather than read as "none"
@@ -1272,13 +1290,19 @@ public class BoltNetworkExecutor extends Thread {
    * auto-commit statement (#10190). Nothing the client received from the transaction depends on what the refused attempt read,
    * so the fresh transaction is indistinguishable from it to the client; a driver's managed transaction would otherwise re-send
    * the whole transaction after a backoff of a second or more. A statement after the transaction's first write keeps its single
-   * attempt: the refusal goes to the client, whose transaction it is.
+   * attempt: the refusal goes to the client, whose transaction it is. So does a statement that may commit batches on its own
+   * ({@code CALL { ... } IN TRANSACTIONS}, which only a BEGIN of tx_type IMPLICIT runs, issue #13913): the batches committed
+   * before the refusal would be applied a second time, so it has one attempt, as the engine gives it in auto-commit.
+   *
+   * @param commitsInBatches whether the statement may hold a {@code CALL { ... } IN TRANSACTIONS}
    */
-  private ResultSet runWrite(final String query, final Map<String, Object> params) {
+  private ResultSet runWrite(final String query, final Map<String, Object> params, final boolean commitsInBatches) {
     if (!explicitTransaction || !openStreams.isEmpty())
       return database.command("opencypher", query, params);
     final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
     if (tx == null || tx.hasChanges() || tx.getIsolationLevel() != Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED)
+      return database.command("opencypher", query, params);
+    if (commitsInBatches && tx.isImplicit())
       return database.command("opencypher", query, params);
 
     final ContextConfiguration configuration = database.getConfiguration();
@@ -1295,9 +1319,8 @@ public class BoltNetworkExecutor extends Thread {
         RetryBackoff.sleep(attempt, configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY_BASE),
             configuration.getValueAsInteger(GlobalConfiguration.TX_RETRY_DELAY));
         database.begin();
-        // As BEGIN opened it (issue #10040)
-        ((DatabaseInternal) database).getTransaction().setClientManaged(true);
-        ((DatabaseInternal) database).getTransaction().armEarlyUniqueCheck();
+        // As BEGIN opened it (issues #10040 and #13913)
+        declareBegunTransaction();
         // The deadline BEGIN's tx_timeout set is the transaction's, not the attempt's: no attempt starts past it, and one that starts
         // before it has what is left, not the budget the RUN began with. The transaction has run out, so the client is told so
         // (TransactionTimedOut, as for a RUN that finds the deadline past), not that the statement lost a conflict it should run again:
@@ -1315,11 +1338,58 @@ public class BoltNetworkExecutor extends Thread {
     }
   }
 
+  /**
+   * Declares the transaction just begun for the explicit transaction of this connection what its BEGIN said it is, at BEGIN and
+   * again when a refused first write is run in a fresh one ({@link #runWrite}).
+   * <p>
+   * A BEGIN of tx_type IMPLICIT opens an unconstrained transaction, what a driver sends for one auto-commit statement (the neo4j
+   * JDBC driver does for every statement of a connection in auto-commit mode): it is the auto-commit transaction of that
+   * statement, so a {@code CALL { ... } IN TRANSACTIONS} runs in it, as in Neo4j (issue #13913). The client still ends it with its
+   * own COMMIT/ROLLBACK, which an HA replica has to know (issue #10040) without the transaction ceasing to be implicit: that is
+   * what "ended as one block" says. Any other BEGIN opens the client's own transaction.
+   */
+  private void declareBegunTransaction() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    if (transactionOfImplicitType) {
+      tx.setImplicit(true);
+      tx.setEndedAsOneBlock(true);
+    } else
+      tx.setClientManaged(true);
+    // A key a statement writes to a UNIQUE index is asked of the committed index when the statement ends (issue #13573)
+    tx.armEarlyUniqueCheck();
+  }
+
   /** Asks the committed UNIQUE indexes for the keys the statement that has just run wrote into the explicit transaction. */
   private void checkUniqueKeysOfStatement() {
     final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
     if (tx != null)
       tx.checkClaimedUniqueKeys();
+  }
+
+  /**
+   * Stops the transaction of a BEGIN of tx_type IMPLICIT from being implicit once it holds the writes of an earlier RUN, before the
+   * next write statement runs. The type promises one auto-commit statement, but nothing stops a client from sending several RUNs:
+   * a {@code CALL { ... } IN TRANSACTIONS} commits the implicit transaction before its first batch, which would make the writes of
+   * the earlier RUNs durable where the client's ROLLBACK can no longer undo them. It is refused instead, as in any transaction
+   * holding earlier writes: what the Postgres executor does for the implicit block of a pipeline (issue #13222). A transaction
+   * nothing has written into yet stays implicit: a lone CALL, or one following reads, or an earlier CALL whose batches committed
+   * on their own.
+   * <p>
+   * A CALL that committed the writes its own statement made before it left a fresh transaction behind, declared implicit only:
+   * that it ends as one block is said again here, for the HA replica (issue #10040).
+   */
+  private void endImplicitOnceItHoldsEarlierWrites() {
+    final TransactionContext tx = ((DatabaseInternal) database).getTransactionIfExists();
+    if (tx == null || !tx.isActive())
+      return;
+    tx.setEndedAsOneBlock(true);
+    if (tx.isImplicit() && !tx.hasChangedNothing())
+      tx.setImplicit(false);
+  }
+
+  /** True for a BEGIN whose extra map carries {@code tx_type: "IMPLICIT"}. */
+  private static boolean isImplicitTransactionType(final Map<String, Object> extra) {
+    return extra != null && extra.get("tx_type") instanceof String type && "IMPLICIT".equalsIgnoreCase(type);
   }
 
   /** Whether the Bolt {@code mode} of a BEGIN or an auto-commit RUN asks for READ access ({@code "r"}; the default is write). */
@@ -1549,6 +1619,10 @@ public class BoltNetworkExecutor extends Thread {
       if (stats.isPresent() && stats.get().containsUpdates())
         metadata.put("stats", BoltResultStats.toStatsMap(stats.get()));
     }
+    // The summary that ends an auto-commit transaction carries its bookmark, as Neo4j's does (issue #11511); inside an explicit
+    // transaction the COMMIT answers it
+    if (!explicitTransaction)
+      metadata.put("bookmark", generateBookmark());
     closeStream(stream, phase);
     return metadata;
   }
@@ -1570,10 +1644,8 @@ public class BoltNetworkExecutor extends Thread {
 
     try {
       database.begin();
-      // The client ends this transaction with its own COMMIT/ROLLBACK: an HA replica runs its writes in it (issue #10040)
-      ((DatabaseInternal) database).getTransaction().setClientManaged(true);
-      // A key a statement writes to a UNIQUE index is asked of the committed index when the statement ends (issue #13573)
-      ((DatabaseInternal) database).getTransaction().armEarlyUniqueCheck();
+      transactionOfImplicitType = isImplicitTransactionType(beginMessage.getExtra());
+      declareBegunTransaction();
       explicitTransaction = true;
       nextQid = 0; // qids are numbered per explicit transaction
       // What session.executeRead and TransactionConfig.withTimeout send (issue #11392): enforced by RUN and COMMIT
@@ -1671,6 +1743,11 @@ public class BoltNetworkExecutor extends Thread {
    * Handle ROUTE message - return routing table for cluster-aware drivers.
    */
   private void handleRoute(final RouteMessage message) throws IOException {
+    // The bookmarks of a ROUTE are parsed as those of a BEGIN or an auto-commit RUN are, and refused the same way (issue #13938). Before
+    // anything else is asked of the message, as Neo4j decodes them with the message itself
+    if (!acceptsBookmarkList(message.getBookmarks()))
+      return;
+
     // Issue #12551: a node of a cluster that cannot take traffic yet (still starting, its HA layer not registered, out of
     // the cluster, its replication stopped) refuses the table instead of describing one. Before, a starting node had no
     // HA plugin yet and took the single-node branch below, naming ITSELF as the writer, and a driver that refreshed its
@@ -2010,6 +2087,20 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
+   * Narrows the rows of {@code SHOW DATABASES <name>} to the database it names, as {@code SHOW DATABASES WHERE name = <name>} would
+   * (issue #14061), and refuses text after the keywords that is no name, which {@link #handleSystemQuery} answered as the whole
+   * listing. The tail of the command is applied to the rows that are left. Any other system query is not touched.
+   */
+  private void applyShowDatabasesTarget(final String query, final Map<String, Object> params, final BoltQueryStream stream) {
+    if (stream.syntheticResults == null || !BoltSystemProcedures.isShowDatabasesQuery(BoltSystemProcedures.normalize(query)))
+      return;
+    final String named = ShowCommandTail.namedDatabase(database, query, params);
+    // The name is compared as spelled, the way the server looks a database up by name. The rows are the mutable list the listing built
+    if (named != null)
+      stream.syntheticResults.removeIf(row -> !named.equals(row.getFirst()));
+  }
+
+  /**
    * Applies a system query's {@code YIELD}/{@code WHERE} tail to the rows {@link #handleSystemQuery} produced.
    * <p>
    * Every intercepted command goes through here, not just {@code SHOW DATABASES}: the tail belongs to the
@@ -2035,13 +2126,14 @@ public class BoltNetworkExecutor extends Thread {
       runningQuery.setStatement("opencypher", query);
       try (final RunningQuery.Binding binding = runningQuery.bind()) {
         publishStatementTimeout(statementTimeoutMs);
-        table = ShowCommandTail.apply(database, query, stream.fields, stream.syntheticResults, params);
+        table = ShowCommandTail.apply(database, query, stream.fields, stream.syntheticResults, params, stream.syntheticDefaultFields);
       } finally {
         CommandTimeoutOverride.clear();
       }
     }
 
     stream.fields = table.fields();
+    stream.syntheticDefaultFields = null;
     // Copied into a list PULL may consume destructively: it removes each row as it sends it.
     stream.syntheticResults = new ArrayList<>(table.rows());
   }
@@ -2074,7 +2166,7 @@ public class BoltNetworkExecutor extends Thread {
       stream.syntheticResults.add(List.of("Neo4j Kernel", List.of("5.26.0"), "community"));
       return true;
 
-    } else if (normalized.startsWith("show database") || BoltSystemProcedures.isSystemCall(normalized, "dbms.showdatabase")
+    } else if (BoltSystemProcedures.isShowDatabasesQuery(normalized) || BoltSystemProcedures.isSystemCall(normalized, "dbms.showdatabase")
         || BoltSystemProcedures.isSystemCall(normalized, "dbms.listdatabases")) {
       // SHOW DATABASES or CALL dbms.listDatabases()
       stream.fields = List.of("name", "type", "aliases", "access", "address", "role",
@@ -2141,6 +2233,7 @@ public class BoltNetworkExecutor extends Thread {
       if (table == null)
         return false;
       stream.fields = table.fields();
+      stream.syntheticDefaultFields = table.defaultFields();
       stream.syntheticResults = BoltSystemProcedures.withBoltProcedures(table.fields(), table.rows());
       return true;
 
@@ -2165,6 +2258,7 @@ public class BoltNetworkExecutor extends Thread {
       if (table == null)
         return false;
       stream.fields = table.fields();
+      stream.syntheticDefaultFields = table.defaultFields();
       stream.syntheticResults = new ArrayList<>(table.rows());
       return true;
 
@@ -2322,10 +2416,12 @@ public class BoltNetworkExecutor extends Thread {
   }
 
   /**
-   * Generate a bookmark for the current transaction.
+   * Generate a bookmark for the current transaction. Strictly increasing across the server, so two transactions that finish in the
+   * same millisecond (an auto-commit pair, which a client chains through {@code Session.lastBookmarks()}) never share one.
    */
-  private String generateBookmark() {
-    return BOOKMARK_PREFIX + System.currentTimeMillis();
+  private static String generateBookmark() {
+    // A lambda that captures nothing is one shared instance: no allocation per call, on the path of every completed statement
+    return BOOKMARK_PREFIX + LAST_BOOKMARK.accumulateAndGet(System.currentTimeMillis(), (last, now) -> Math.max(last + 1, now));
   }
 
   /**
