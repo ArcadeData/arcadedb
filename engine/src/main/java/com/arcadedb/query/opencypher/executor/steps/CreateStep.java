@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DeferredExistenceChecks;
 import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
@@ -224,7 +225,8 @@ public class CreateStep extends AbstractExecutionStep {
                 }
 
                 final Result createdResult = createPatterns(inputResult);
-                buffer.add(createdResult);
+                if (createdResult != null)
+                  buffer.add(createdResult);
               } finally {
                 if (context.isProfiling())
                   cost += System.nanoTime() - begin;
@@ -244,7 +246,8 @@ public class CreateStep extends AbstractExecutionStep {
                 rowCount++;
 
               final Result createdResult = createPatterns(null);
-              buffer.add(createdResult);
+              if (createdResult != null)
+                buffer.add(createdResult);
               createdStandalone = true;
             } finally {
               if (context.isProfiling())
@@ -267,7 +270,7 @@ public class CreateStep extends AbstractExecutionStep {
    * Uses database.transaction() to get automatic retry on MVCC conflicts.
    *
    * @param inputResult input result from previous step (may be null for standalone CREATE)
-   * @return result containing all created elements
+   * @return result containing all created elements, or null when a listener vetoed a node of the row (see {@link #createPath})
    */
   private Result createPatterns(final Result inputResult) {
     final Database database = context.getDatabase();
@@ -290,12 +293,7 @@ public class CreateStep extends AbstractExecutionStep {
         }
       }
 
-      // Create each path pattern
-      for (final PathPattern pathPattern : createClause.getPathPatterns()) {
-        createPath(pathPattern, result);
-      }
-
-      resultRef.set(result);
+      resultRef.set(createAllPaths(result) ? result : null);
     }, true);
 
     return resultRef.get();
@@ -331,16 +329,26 @@ public class CreateStep extends AbstractExecutionStep {
           }
         }
 
-        // Create each path pattern
-        for (final PathPattern pathPattern : createClause.getPathPatterns()) {
-          createPath(pathPattern, result);
-        }
-
-        createdResults.add(result);
+        if (createAllPaths(result))
+          createdResults.add(result);
       }
     }, true);
 
     return createdResults;
+  }
+
+  /**
+   * Creates every path pattern of the clause for one row, and stops at the first one whose node a listener vetoed: the row is
+   * dropped, so the clauses after this one never see a node that does not exist, and the patterns after it would find its variable
+   * unbound. What the patterns before it created stays, as each record of a SQL INSERT of several rows does (issue #14698).
+   *
+   * @return false when the row is dropped
+   */
+  private boolean createAllPaths(final ResultInternal result) {
+    for (final PathPattern pathPattern : createClause.getPathPatterns())
+      if (!createPath(pathPattern, result))
+        return false;
+    return true;
   }
 
   /**
@@ -350,18 +358,25 @@ public class CreateStep extends AbstractExecutionStep {
    * the statement's business until the statement ends - a {@code SET} of the same statement may be what supplies
    * the property (issue #7945). See {@link DeferredExistenceChecks#patternCreate}.
    */
-  private void createPath(final PathPattern pathPattern, final ResultInternal result) {
+  private boolean createPath(final PathPattern pathPattern, final ResultInternal result) {
     try (final DeferredExistenceChecks.PatternCreate ignored = DeferredExistenceChecks.patternCreate(
         (DatabaseInternal) context.getDatabase())) {
-      createPathElements(pathPattern, result);
+      return createPathElements(pathPattern, result);
     }
   }
 
-  private void createPathElements(final PathPattern pathPattern, final ResultInternal result) {
+  /**
+   * @return false when a listener vetoed the node of a single-node pattern. A node of a path that a listener vetoes fails the
+   * statement with {@link RecordVetoedException}: a relationship needs both of its nodes, and a vetoed relationship fails it the
+   * same way ({@code GraphEngine.newEdge}).
+   */
+  private boolean createPathElements(final PathPattern pathPattern, final ResultInternal result) {
     if (pathPattern.isSingleNode()) {
       // Simple node creation: CREATE (n:Person {name: 'Alice'})
       final NodePattern nodePattern = pathPattern.getFirstNode();
       final Vertex vertex = createVertex(nodePattern, result);
+      if (vertex.getIdentity() == null)
+        return false;
       if (nodePattern.getVariable() != null)
         result.setProperty(nodePattern.getVariable(), vertex);
     } else {
@@ -382,6 +397,8 @@ public class CreateStep extends AbstractExecutionStep {
         // Create vertex if not found
         if (vertex == null) {
           vertex = createVertex(nodePattern, result);
+          if (vertex.getIdentity() == null)
+            throw RecordVetoedException.ofCreate(vertex.getTypeName());
           if (nodePattern.getVariable() != null) {
             result.setProperty(nodePattern.getVariable(), vertex);
           }
@@ -420,6 +437,7 @@ public class CreateStep extends AbstractExecutionStep {
         result.setProperty(pathPattern.getPathVariable(), path);
       }
     }
+    return true;
   }
 
   /**
@@ -476,6 +494,11 @@ public class CreateStep extends AbstractExecutionStep {
       assignedBySet = 0;
       vertex.save();
     }
+
+    // A LISTENER VETOED THE NODE (issue #14698): nothing was created, so nothing is counted, and the caller tells the vetoed node by
+    // its missing identity
+    if (vertex.getIdentity() == null)
+      return vertex;
 
     final QueryStatistics stats = context.getStatistics();
     stats.incNodesCreated();

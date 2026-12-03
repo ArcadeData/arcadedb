@@ -30,6 +30,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
@@ -1967,6 +1968,11 @@ public class MergeStep extends AbstractExecutionStep {
       assignedBySet = 0;
       vertex.save();
     }
+
+    // A LISTENER VETOED THE NODE (issue #14698): MERGE binds the node it creates, so it cannot answer "none", as GraphEngine.newEdge
+    // cannot for a vetoed relationship
+    if (vertex.getIdentity() == null)
+      throw RecordVetoedException.ofCreate(typeName);
 
     final QueryStatistics stats = context.getStatistics();
     stats.incNodesCreated();
