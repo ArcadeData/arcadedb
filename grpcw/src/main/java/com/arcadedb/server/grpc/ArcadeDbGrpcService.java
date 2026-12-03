@@ -129,6 +129,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -1125,7 +1126,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         beganHere = true;
       }
 
-      long affected = 0L;
+      // the rows the statement answered, and the number the {count: N} row of an UPDATE or DELETE carries when it is the first one
+      long rowCount = 0L;
+      long updateCount = -1L;
 
       final boolean returnRows = req.getReturnRows();
       // The configured ceiling that bounds ExecuteQuery (0 or -1 = unlimited) also bounds ExecuteCommand: a request
@@ -1161,7 +1164,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
             int emitted = 0;
             // the rows go out in one response: they share what it may encode
-            final GrpcEncodingBudget encodingBudget = newEncodingBudget();
+            final GrpcEncodingBudget encodingBudget = newRecordEncodingBudget();
 
             while (rs.hasNext()) {
 
@@ -1169,17 +1172,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               if (emitted == 0)
                 out.addAllColumnNames(projectionColumns(result));
 
-              if (result.isElement()) {
-                affected++;
-              } else {
-
-                for (String p : result.getPropertyNames()) {
-                  Object v = result.getProperty(p);
-                  if (v instanceof Number n) {
-                    affected += n.longValue();
-                  }
-                }
-              }
+              if (rowCount++ == 0L)
+                updateCount = updateCountOf(result);
 
               final long serRowStart = System.nanoTime();
               // Convert Result to GrpcRecord, preserving aliases and all properties
@@ -1204,16 +1198,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
             // Not returning rows: still consume to compute 'affected'
             while (rs.hasNext()) {
-              Result r = rs.next();
-              if (r.isElement()) {
-                affected++;
-              } else {
-                for (String p : r.getPropertyNames()) {
-                  Object v = r.getProperty(p);
-                  if (v instanceof Number n)
-                    affected += n.longValue();
-                }
-              }
+              final Result r = rs.next();
+              if (rowCount++ == 0L)
+                updateCount = updateCountOf(r);
             }
           }
 
@@ -1264,7 +1251,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       final long ms = (System.nanoTime() - t0) / 1_000_000L;
       final long serFinalStart = System.nanoTime();
-      out.setAffectedRecords(affected).setExecutionTimeMs(ms);
+      out.setAffectedRecords(rowCount == 1L && updateCount >= 0L ? updateCount : rowCount).setExecutionTimeMs(ms);
       if (facets != null)
         out.setFacets(FacetProtocol.toProto(facets, this::toGrpcValue));
       if (writeStats != null && writeStats.containsUpdates())
@@ -2730,7 +2717,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     QueryResult.Builder batch = QueryResult.newBuilder();
     int inBatch = 0;
     // the rows of a batch go out in one message: they share what it may encode
-    GrpcEncodingBudget encodingBudget = newEncodingBudget();
+    GrpcEncodingBudget encodingBudget = newRecordEncodingBudget();
     // A completed full batch is held back one step: it is emitted (non-terminal) only once the next row
     // proves more data follows; otherwise it is the terminal batch and is marked is_last_batch=true at the
     // end. This keeps is_last_batch correct when the total row count is an exact multiple of batchSize
@@ -2777,7 +2764,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           pending = batch.setTotalRecordsInBatch(inBatch).setRunningTotalEmitted(running).setIsLastBatch(false).build();
           batch = QueryResult.newBuilder();
           inBatch = 0;
-          encodingBudget = newEncodingBudget();
+          encodingBudget = newRecordEncodingBudget();
         }
       }
       // a cancel after the last row: nobody reads the facets any more, so they are not computed
@@ -2807,7 +2794,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private static QueryResult.Builder withFacets(final QueryResult.Builder terminalBatch, final FacetResults facets) {
     if (facets != null)
       // the values encoded as the rows' scalars are
-      terminalBatch.setFacets(FacetProtocol.toProto(facets, GrpcTypeConverter::toGrpcValue));
+      terminalBatch.setFacets(FacetProtocol.toProto(facets, GrpcTypeConverter::toGrpcFacetValue));
     return terminalBatch;
   }
 
@@ -2827,7 +2814,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     final List<GrpcRecord> all = new ArrayList<>();
     // the whole result is held in memory before it goes out: it shares what one message may encode
-    final GrpcEncodingBudget encodingBudget = newEncodingBudget();
+    final GrpcEncodingBudget encodingBudget = newRecordEncodingBudget();
 
     // MATERIALIZE_ALL buffers the whole result before emitting, so bound it: a limitless query in this mode
     // would otherwise build an unbounded list and exhaust heap (DoS). Exceeding the cap fails the call with
@@ -5394,14 +5381,15 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   // Merge incoming values onto the matched record (explicit update_columns, else all non-key props).
-  // Skips @-fields and absent/null columns (so a field cannot be nulled here), and edge out/in -
-  // writing those via set() would bypass the graph engine's vertex edge-list bookkeeping.
+  // Skips the record's metadata (@rid, @type...; any other @-prefixed name is an ordinary property), absent/null columns (so a
+  // field cannot be nulled here), and edge out/in - writing those via set() would bypass the graph engine's vertex edge-list
+  // bookkeeping.
   private void applyConflictUpdates(final InsertContext ctx, final GrpcRecord r, final boolean isEdge,
       final MutableDocument existing) {
     final boolean mergeAll = ctx.updateCols.isEmpty();
     final Iterable<String> cols = mergeAll ? r.getPropertiesMap().keySet() : ctx.updateCols;
     for (final String col : cols) {
-      if (col.startsWith("@"))
+      if (MutableDocument.isReservedName(col))
         continue;
       if (mergeAll && ctx.keyColsSet.contains(col))
         continue;
@@ -5430,14 +5418,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   // MutableVertex and MutableEdge both extend MutableDocument, so asDocument().modify() returns the
   // record's real mutable subtype; saveReportingVeto() therefore persists a vertex/edge through its own path.
   private UpsertOutcome tryUpsertByRecord(final InsertContext ctx, final GrpcRecord r, final boolean isEdge) {
-    final List<String> keys = ctx.keyCols;
-    if (keys.isEmpty())
+    if (ctx.keyCols.isEmpty())
       return UpsertOutcome.NO_MATCH;
 
-    final String where = String.join(" AND ", keys.stream().map(k -> quoteName(k) + " = ?").toList());
-    final Object[] params = keys.stream().map(k -> recordValue(r, k)).toArray();
-
-    try (final ResultSet rs = ctx.db.query("sql", "SELECT FROM " + quoteName(ctx.opts.getTargetClass()) + " WHERE " + where, params)) {
+    try (final ResultSet rs = ctx.db.query("sql", ctx.keyLookupSql(), keyValues(ctx, r))) {
       if (!rs.hasNext())
         return UpsertOutcome.NO_MATCH;
 
@@ -5468,10 +5452,39 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   private boolean keyExistsByRecord(final InsertContext ctx, final GrpcRecord r) {
     if (ctx.keyCols.isEmpty())
       return false;
-    final String where = String.join(" AND ", ctx.keyCols.stream().map(k -> quoteName(k) + " = ?").toList());
-    final Object[] params = ctx.keyCols.stream().map(k -> recordValue(r, k)).toArray();
-    try (final ResultSet rs = ctx.db.query("sql", "SELECT FROM " + quoteName(ctx.opts.getTargetClass()) + " WHERE " + where, params)) {
+    try (final ResultSet rs = ctx.db.query("sql", ctx.keyLookupSql(), keyValues(ctx, r))) {
       return rs.hasNext();
+    }
+  }
+
+  /**
+   * The values of the key columns of a row as the columns STORE them, which is what a key lookup has to compare. The insert applies the
+   * declared type of each column to the value it writes: a DATETIME keeps milliseconds, a DATETIME_SECOND seconds, a DATETIME_MICROS
+   * microseconds. A key looked up as the row sent it, an {@link java.time.Instant} with nanoseconds, equals no stored value, so an
+   * upsert (CONFLICT_UPDATE) or an ignore (CONFLICT_IGNORE) of a row it has stored already did not find it and inserted it again on every
+   * send.
+   * <p>
+   * The type and its properties are read from the schema for every row, as the insert reads them: a stream outlives the schema
+   * it started with, and a property resolved once would convert the key by a declaration the column no longer has.
+   */
+  private Object[] keyValues(final InsertContext ctx, final GrpcRecord r) {
+    final DocumentType type = ctx.db.getSchema().getType(ctx.opts.getTargetClass());
+    final Object[] values = new Object[ctx.keyCols.size()];
+    for (int i = 0; i < values.length; i++) {
+      final String column = ctx.keyCols.get(i);
+      final Object value = recordValue(r, column);
+      final Property property = value == null ? null : type.getPolymorphicPropertyIfExists(column);
+      values[i] = property == null ? value : storedValue(ctx.db, value, property);
+    }
+    return values;
+  }
+
+  private static Object storedValue(final Database db, final Object value, final Property property) {
+    try {
+      return Type.convert(db, value, property.getType().getJavaImplementation(db), property);
+    } catch (final RuntimeException e) {
+      // A value the column cannot hold matches nothing, and the insert that follows refuses it with the engine's own message
+      return value;
     }
   }
 
@@ -5747,8 +5760,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   private void applyGrpcRecord(MutableDocument doc, GrpcRecord r) {
     r.getPropertiesMap().forEach((k, grpcVal) -> {
-      // Skip system fields
-      if (k.startsWith("@"))
+      // Skip the record's metadata, not every @-prefixed name: `@special` is an ordinary property
+      if (MutableDocument.isReservedName(k))
         return;
       Object javaVal = fromGrpcValue(grpcVal);
       if (LogManager.instance().isLoggable(this, Level.FINE))
@@ -5760,8 +5773,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   private void applyGrpcRecord(MutableVertex vertex, GrpcRecord r) {
     r.getPropertiesMap().forEach((k, grpcVal) -> {
-      // Skip system fields
-      if (k.startsWith("@"))
+      // Skip the record's metadata, not every @-prefixed name: `@special` is an ordinary property
+      if (MutableDocument.isReservedName(k))
         return;
       Object javaVal = fromGrpcValue(grpcVal);
       if (LogManager.instance().isLoggable(this, Level.FINE))
@@ -5778,8 +5791,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final Object[] pairs = new Object[properties.size() * 2];
     int used = 0;
     for (final Map.Entry<String, GrpcValue> entry : properties.entrySet()) {
-      // Skip system fields
-      if (entry.getKey().startsWith("@"))
+      // Skip the record's metadata (@rid, @type, @cat, @in, @out...), which a row read from the database carries: any other
+      // @-prefixed name is an ordinary property (MutableDocument.isReservedName)
+      if (MutableDocument.isReservedName(entry.getKey()))
         continue;
       final Object javaVal = fromGrpcValue(entry.getValue());
       if (LogManager.instance().isLoggable(this, Level.FINE))
@@ -5854,19 +5868,50 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return dbgDec("fromGrpcValue", v, null, null);
   }
 
+  /**
+   * The collection {@link #fromGrpcValue} built, with every nested float_array_value (a {@code float[]}) replaced by the list of its
+   * elements: a STRING property then writes it as its content, as it writes the top-level one and a nested double_array_value,
+   * where the engine refuses a nested {@code float[]} (issue #14919). The list and maps are the mutable ones fromGrpcValue made.
+   */
+  @SuppressWarnings("unchecked")
+  private static Object nestedFloatArraysAsLists(final Object value) {
+    if (value instanceof float[] floats) {
+      final List<Float> list = new ArrayList<>(floats.length);
+      for (final float f : floats)
+        list.add(f);
+      return list;
+    }
+    if (value instanceof List<?> list) {
+      final ListIterator<Object> it = ((List<Object>) list).listIterator();
+      while (it.hasNext())
+        it.set(nestedFloatArraysAsLists(it.next()));
+    } else if (value instanceof Map<?, ?> map)
+      ((Map<Object, Object>) map).replaceAll((k, e) -> nestedFloatArraysAsLists(e));
+    return value;
+  }
+
   /** A budget for one outgoing message, sized by the server's {@code arcadedb.grpc.maxMessageSize}. */
   private GrpcEncodingBudget newEncodingBudget() {
     return GrpcEncodingBudget.of(serverConfiguration());
   }
 
-  /** A value that is a message of its own (a facet value): it gets a budget of its own. */
+  /**
+   * A budget for a message that holds its records itself (a batch of StreamQuery, ExecuteCommandResponse, LookupByRidResponse):
+   * their values sit one level less deep than in an ExecuteQueryResponse, so one more level of them is one a client reads.
+   */
+  private GrpcEncodingBudget newRecordEncodingBudget() {
+    return newEncodingBudget().valuesAt(GrpcEncodingBudget.RECORD_VALUE_DEPTH);
+  }
+
+  /** A facet value: it gets a budget of its own, counting its nesting from where a facet bucket places it. */
   private GrpcValue toGrpcValue(final Object o) {
-    return toGrpcValue(o, null, newEncodingBudget());
+    return toGrpcValue(o, null, newEncodingBudget().valuesAt(GrpcEncodingBudget.FACET_VALUE_DEPTH));
   }
 
   /**
    * Encodes {@code o} for the client, charging every value to {@code budget}, the one of the outgoing message the value goes
-   * out in. The encoding stops with {@code RESOURCE_EXHAUSTED} once the message would be larger than the server accepts.
+   * out in. The encoding stops with {@code RESOURCE_EXHAUSTED} once the message would be larger than the server accepts, or would nest
+   * deeper than a protobuf decoder reads (see {@link GrpcEncodingBudget#MAX_MESSAGE_DEPTH}).
    */
   private GrpcValue toGrpcValue(final Object o, final ProjectionConfig pc, final GrpcEncodingBudget budget) {
 
@@ -5894,8 +5939,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       GrpcEmbedded.Builder eb = GrpcEmbedded.newBuilder();
       if (edoc.getType() != null)
         eb.setType(edoc.getTypeName());
-      for (String k : edoc.getPropertyNames()) {
-        eb.putFields(k, toGrpcValue(edoc.get(k), pc, budget));
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+      try {
+        for (String k : edoc.getPropertyNames()) {
+          eb.putFields(k, toGrpcValue(edoc.get(k), pc, budget));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
       }
       return dbgEnc(debug, o, GrpcValue.newBuilder().setEmbeddedValue(eb.build()).build());
     }
@@ -5911,17 +5961,21 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (debug)
             LogManager.instance()
                 .log(this, Level.FINE, "GRPC-ENC [toGrpcValue] DOC-NON-PROJECTION -> LINK rid=%s", doc.getIdentity());
-          return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-              .setLogicalType("rid").build();
+          return linkTo(doc, budget);
         }
         // No identity → treat as EMBEDDED-like MAP
         if (debug)
           LogManager.instance().log(this, Level.FINE, "GRPC-ENC [toGrpcValue] DOC-NON-PROJECTION (no rid) -> MAP");
         GrpcMap.Builder mb = GrpcMap.newBuilder();
-        if (doc.getType() != null)
-          mb.putEntries("@type", GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
-        for (String k : doc.getPropertyNames()) {
-          mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+        budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+        try {
+          if (doc.getType() != null)
+            mb.putEntries("@type", budget.placed(GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build()));
+          for (String k : doc.getPropertyNames()) {
+            mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+          }
+        } finally {
+          budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
         }
         return GrpcValue.newBuilder().setMapValue(mb.build()).build();
       }
@@ -5935,8 +5989,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           if (debug)
             LogManager.instance().log(this, Level.FINE, "GRPC-ENC [toGrpcValue] PROJECTION -> LINK rid=%s",
                 doc.getIdentity());
-          return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-              .setLogicalType("rid").build();
+          return linkTo(doc, budget);
         }
         // No rid: fall back to MAP
         if (debug)
@@ -5952,38 +6005,43 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   "null");
         GrpcMap.Builder mb = GrpcMap.newBuilder();
 
-        // meta: the keys the top-level record carries (issue #13545), each one counted by the soft limit and by the budget of
-        // the message
-        if (doc.getIdentity() != null && doc.getIdentity().isValid())
-          putProjectedMeta(mb, pc, budget, Property.RID_PROPERTY, ridValue(doc.getIdentity()));
-        if (doc.getType() != null)
-          putProjectedMeta(mb, pc, budget, Property.TYPE_PROPERTY, GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
+        budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+        try {
+          // meta: the keys the top-level record carries (issue #13545), each one counted by the soft limit and by the budget of
+          // the message
+          if (doc.getIdentity() != null && doc.getIdentity().isValid())
+            putProjectedMeta(mb, pc, budget, Property.RID_PROPERTY, ridValue(doc.getIdentity()));
+          if (doc.getType() != null)
+            putProjectedMeta(mb, pc, budget, Property.TYPE_PROPERTY, GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
 
-        putProjectedMeta(mb, pc, budget, Property.CAT_PROPERTY, categoryOf(doc));
+          putProjectedMeta(mb, pc, budget, Property.CAT_PROPERTY, categoryOf(doc));
 
-        if (doc instanceof Edge edge) {
-          if (edge.getOut() != null)
-            putProjectedMeta(mb, pc, budget, Property.OUT_PROPERTY, ridValue(edge.getOut()));
-          if (edge.getIn() != null)
-            putProjectedMeta(mb, pc, budget, Property.IN_PROPERTY, ridValue(edge.getIn()));
-        }
-
-        for (String k : doc.getPropertyNames()) {
-          GrpcValue child = toGrpcValue(doc.get(k), pc, budget); // recurse with config
-          int add = GrpcTypeConverter.bytesOf(k) + child.getSerializedSize();
-          if (pc.wouldExceed(add)) {
-            if (debug)
-              LogManager.instance()
-                  .log(this, Level.FINE, """
-                          GRPC-ENC [toGrpcValue] PROJECTION MAP soft-limit hit; skipping '%s' \
-                          (limit=%s, used~%s)""",
-                      k,
-                      pc.softLimitBytes, pc.used.get());
-            pc.truncated = true;
-            break;
+          if (doc instanceof Edge edge) {
+            if (edge.getOut() != null)
+              putProjectedMeta(mb, pc, budget, Property.OUT_PROPERTY, ridValue(edge.getOut()));
+            if (edge.getIn() != null)
+              putProjectedMeta(mb, pc, budget, Property.IN_PROPERTY, ridValue(edge.getIn()));
           }
-          budget.charge(k.length());
-          mb.putEntries(k, child);
+
+          for (String k : doc.getPropertyNames()) {
+            GrpcValue child = toGrpcValue(doc.get(k), pc, budget); // recurse with config
+            int add = GrpcTypeConverter.bytesOf(k) + child.getSerializedSize();
+            if (pc.wouldExceed(add)) {
+              if (debug)
+                LogManager.instance()
+                    .log(this, Level.FINE, """
+                            GRPC-ENC [toGrpcValue] PROJECTION MAP soft-limit hit; skipping '%s' \
+                            (limit=%s, used~%s)""",
+                        k,
+                        pc.softLimitBytes, pc.used.get());
+              pc.truncated = true;
+              break;
+            }
+            budget.charge(k.length());
+            mb.putEntries(k, child);
+          }
+        } finally {
+          budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
         }
 
         return GrpcValue.newBuilder().setMapValue(mb.build()).build();
@@ -6025,8 +6083,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   pc.softLimitBytes);
             // Prefer a RID fallback if we have one
             if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
-              return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-                  .setLogicalType("rid").build();
+              return linkTo(doc, budget);
             } else {
               jsonBytes = "{\"__truncated\":true}".getBytes(StandardCharsets.UTF_8);
             }
@@ -6051,16 +6108,19 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
           GrpcMap.Builder mb = GrpcMap.newBuilder();
 
-          if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
-            mb.putEntries("@rid", GrpcValue.newBuilder()
-                .setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build()).setLogicalType("rid"
-                ).build());
-          }
-          if (doc.getType() != null) {
-            mb.putEntries("@type", GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build());
-          }
-          for (String k : doc.getPropertyNames()) {
-            mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+          budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+          try {
+            if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
+              mb.putEntries("@rid", linkTo(doc, budget));
+            }
+            if (doc.getType() != null) {
+              mb.putEntries("@type", budget.placed(GrpcValue.newBuilder().setStringValue(doc.getTypeName()).build()));
+            }
+            for (String k : doc.getPropertyNames()) {
+              mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+            }
+          } finally {
+            budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
           }
 
           return GrpcValue.newBuilder().setMapValue(mb.build()).build();
@@ -6073,14 +6133,18 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             .log(this, Level.FINE, "GRPC-ENC [toGrpcValue] PROJECTION unknown encoding %s; falling back to LINK/STRING",
                 enc.name());
       if (doc.getIdentity() != null && doc.getIdentity().isValid()) {
-        return GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(doc.getIdentity().toString()).build())
-            .setLogicalType("rid").build();
+        return linkTo(doc, budget);
       }
 
       // else small MAP fallback
       GrpcMap.Builder mb = GrpcMap.newBuilder();
-      for (String k : doc.getPropertyNames())
-        mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+      try {
+        for (String k : doc.getPropertyNames())
+          mb.putEntries(k, toGrpcValue(doc.get(k), pc, budget));
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
+      }
       return GrpcValue.newBuilder().setMapValue(mb.build()).build();
     }
 
@@ -6102,43 +6166,45 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     // RID/Identifiable string fallback
     if (o instanceof Identifiable id)
-      return dbgEnc(debug, o, GrpcValue.newBuilder()
-          .setLinkValue(GrpcLink.newBuilder().setRid(id.getIdentity().toString()).build()).setLogicalType("rid").build());
+      return dbgEnc(debug, o, linkTo(id, budget));
 
     // Support ArcadeDB Result/ResultInternal as structural MAP
     if (o instanceof Result res) {
       GrpcMap.Builder mb = GrpcMap.newBuilder();
-      if (res.isElement()) {
-        final Document element = res.toElement();
-        // A nested SELECT *, !@rid row keeps its exclusions too, as the top-level row does in convertResultToGrpcRecord (issue #11942)
-        final Set<String> excluded = res instanceof ResultInternal internal ? internal.getProjectionExcludes() : null;
-        // A result that is just a record (a sub-query row) is that record, encoded as the request asks for records
-        if (excluded == null && res.getPropertyNames().equals(element.getPropertyNames()))
-          return toGrpcValue(element, pc, budget);
-        // A row with columns of its own besides the record (SELECT *, name AS alias; a Cypher RETURN n row): its columns, with the
-        // record's @rid, @type, @cat and, for an edge, @out and @in, as the HTTP serializer sends it (issue #13545)
-        if (!isExcluded(excluded, Property.CAT_PROPERTY))
-          mb.putEntries(Property.CAT_PROPERTY, chargedCategoryOf(element, budget));
-        if (element instanceof Edge edge) {
-          if (edge.getOut() != null && !isExcluded(excluded, Property.OUT_PROPERTY))
-            mb.putEntries(Property.OUT_PROPERTY, chargedRidValue(edge.getOut(), budget));
-          if (edge.getIn() != null && !isExcluded(excluded, Property.IN_PROPERTY))
-            mb.putEntries(Property.IN_PROPERTY, chargedRidValue(edge.getIn(), budget));
-        }
-        if (element.getIdentity() != null && element.getIdentity().isValid() && !isExcluded(excluded, Property.RID_PROPERTY))
-          mb.putEntries(Property.RID_PROPERTY, GrpcValue.newBuilder()
-              .setLinkValue(GrpcLink.newBuilder().setRid(element.getIdentity().toString()).build()).setLogicalType("rid").build());
-        if (element.getType() != null && !isExcluded(excluded, Property.TYPE_PROPERTY))
-          mb.putEntries(Property.TYPE_PROPERTY, GrpcValue.newBuilder().setStringValue(element.getTypeName()).build());
-      }
+      final Document element = res.isElement() ? res.toElement() : null;
+      // A nested SELECT *, !@rid row keeps its exclusions too, as the top-level row does in convertResultToGrpcRecord (issue #11942)
+      final Set<String> excluded = element != null && res instanceof ResultInternal internal ? internal.getProjectionExcludes() : null;
+      // A result that is just a record (a sub-query row) is that record, encoded as the request asks for records. Ahead of the
+      // descend below: the record's own arm counts the levels it writes, and counting them here too refused a row a client reads
+      if (element != null && excluded == null && res.getPropertyNames().equals(element.getPropertyNames()))
+        return toGrpcValue(element, pc, budget);
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
       try {
+        if (element != null) {
+          // A row with columns of its own besides the record (SELECT *, name AS alias; a Cypher RETURN n row): its columns, with
+          // the record's @rid, @type, @cat and, for an edge, @out and @in, as the HTTP serializer sends it (issue #13545)
+          if (!isExcluded(excluded, Property.CAT_PROPERTY))
+            mb.putEntries(Property.CAT_PROPERTY, chargedCategoryOf(element, budget));
+          if (element instanceof Edge edge) {
+            if (edge.getOut() != null && !isExcluded(excluded, Property.OUT_PROPERTY))
+              mb.putEntries(Property.OUT_PROPERTY, chargedRidValue(edge.getOut(), budget));
+            if (edge.getIn() != null && !isExcluded(excluded, Property.IN_PROPERTY))
+              mb.putEntries(Property.IN_PROPERTY, chargedRidValue(edge.getIn(), budget));
+          }
+          if (element.getIdentity() != null && element.getIdentity().isValid() && !isExcluded(excluded, Property.RID_PROPERTY))
+            mb.putEntries(Property.RID_PROPERTY, linkTo(element, budget));
+          if (element.getType() != null && !isExcluded(excluded, Property.TYPE_PROPERTY))
+            mb.putEntries(Property.TYPE_PROPERTY, budget.placed(GrpcValue.newBuilder().setStringValue(element.getTypeName()).build()));
+        }
         // ONE PASS OVER THE RECORD BEHIND THE ROW, NOT ONE PER PROPERTY (issue #11738)
         for (final Map.Entry<String, Object> property : ResultInternal.propertiesOf(res).entrySet())
           mb.putEntries(property.getKey(), toGrpcValue(property.getValue(), pc, budget));
       } catch (final StatusRuntimeException e) {
-        // the message is too large: a row that stopped here would answer fewer columns than it has
+        // the message is too large or too deep: a row that stopped here would answer fewer columns than it has
         throw e;
       } catch (Throwable ignore) {
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
       }
 
       return dbgEnc(debug, o, GrpcValue.newBuilder().setMapValue(mb.build()).build());
@@ -6152,6 +6218,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               summarizeJava(o));
 
     return dbgEnc(debug, o, budget.chargeScalar(GrpcTypeConverter.toGrpcString(o)));
+  }
+
+  /** The link a record is sent as, refused when it would sit deeper in the message than a client reads (issue #14141). */
+  private static GrpcValue linkTo(final Identifiable record, final GrpcEncodingBudget budget) {
+    return budget.placed(
+        GrpcValue.newBuilder().setLinkValue(GrpcLink.newBuilder().setRid(record.getIdentity().toString()).build()).setLogicalType("rid")
+            .build());
   }
 
   private InsertOptions defaults(InsertOptions in) {
@@ -6219,6 +6292,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // The user the stream authenticated as, resolved again by refreshUser() before each chunk: txUser alone is the user as
     // it stood on the first chunk. Null when the server authenticates nobody
     private final GrpcCallUser user;
+
+    // The statement of the key lookup of CONFLICT_UPDATE / CONFLICT_IGNORE. It depends on the options alone, so it is built
+    // for the first row and bound again for every other one, instead of being assembled row by row
+    private String keyLookupSql;
+
+    String keyLookupSql() {
+      if (keyLookupSql == null) {
+        final StringBuilder sql = new StringBuilder("SELECT FROM ").append(quoteName(opts.getTargetClass())).append(" WHERE ");
+        for (int i = 0; i < keyCols.size(); i++) {
+          if (i > 0)
+            sql.append(" AND ");
+          sql.append(quoteName(keyCols.get(i))).append(" = ?");
+        }
+        keyLookupSql = sql.toString();
+      }
+      return keyLookupSql;
+    }
 
     InsertContext(InsertOptions opts) {
 
@@ -7017,6 +7107,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   /**
+   * The number an UPDATE or a DELETE without a RETURN clause answers: one row, {@code {count: N}}, which is not a record and
+   * carries how many records the statement changed. {@code ExecuteCommandResponse.affected_records} reports N for it and one per
+   * row for every other answer, so a projection of the user's own values ({@code RETURN AFTER v}, {@code RETURN k * 100 AS z}) is
+   * not added up as if it were a count (issue #14813).
+   *
+   * @return N when the row has that shape, -1 for any other row
+   */
+  private static long updateCountOf(final Result result) {
+    if (result.isElement())
+      return -1L;
+    final Set<String> names = result.getPropertyNames();
+    if (names.size() == 1 && result.getProperty("count") instanceof Number count && count.longValue() >= 0L)
+      return count.longValue();
+    return -1L;
+  }
+
+  /**
    * The column names of a projection row in projection order, which GrpcRecord.properties (a protobuf map) cannot carry (issue #13464).
    * A row that is a single node or relationship (RETURN n) goes out as that record, whose properties are not columns: its one column
    * is named by the projection, so a client can wrap the record under it. A record row a projection reshaped (SELECT *, x AS y) goes
@@ -7149,7 +7256,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
   private GrpcRecord convertToGrpcRecord(Record dbRecord, Database db) {
 
-    final GrpcEncodingBudget budget = newEncodingBudget();
+    // its one caller is LookupByRid, whose response holds the record itself
+    final GrpcEncodingBudget budget = newRecordEncodingBudget();
     GrpcRecord.Builder builder = GrpcRecord.newBuilder().setRid(dbRecord.getIdentity().toString());
 
     if (dbRecord instanceof Document doc) {
@@ -7280,6 +7388,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // The text a list_value of the same elements gives, not the array's identity hash
           case FLOAT_ARRAY_VALUE -> Arrays.toString(GrpcPackedArrays.toFloats(v.getFloatArrayValue()));
           case DOUBLE_ARRAY_VALUE -> Arrays.toString(GrpcPackedArrays.toDoubles(v.getDoubleArrayValue()));
+          // Not String.valueOf(byte[]), which is the identity hash ("[B@1b2c3d"): the engine refuses a byte[] for a STRING property
+          // as well, on the bulk, stream and parameter paths
+          case BYTES_VALUE -> throw cannotConvert(propName, t, v);
+          // Handed to the engine as the collection it is, not as its text: String.valueOf embedded a nested bytes_value as its
+          // identity hash ("[[B@7885776b]"), where the engine refuses it as it refuses the top-level one (issue #14919)
+          case LIST_VALUE, MAP_VALUE, EMBEDDED_VALUE -> nestedFloatArraysAsLists(fromGrpcValue(v));
           default -> String.valueOf(fromGrpcValue(v));
         };
 
@@ -7620,7 +7734,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   /** A link charged to {@code budget} as a value of the message. */
   private static GrpcValue chargedRidValue(final RID rid, final GrpcEncodingBudget budget) {
     budget.chargeValue();
-    return ridValue(rid);
+    return budget.placed(ridValue(rid));
   }
 
   /**
@@ -7655,7 +7769,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     }
     budget.charge(key.length() + GrpcEncodingBudget.VALUE_COST);
     budget.chargeScalar(value);
-    mb.putEntries(key, value);
+    mb.putEntries(key, budget.placed(value));
   }
 
   /**
@@ -7712,7 +7826,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           } catch (ArithmeticException ignore) {
           }
         }
-        return b.setDecimalValue(GrpcTypeConverter.toGrpcDecimal(bd)).build();
+        return budget.placed(b.setDecimalValue(GrpcTypeConverter.toGrpcDecimal(bd)).build());
       }
       final String text = p.getAsString();
       budget.charge(text.length());
@@ -7721,8 +7835,13 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     if (n.isJsonArray()) {
       GrpcList.Builder lb = GrpcList.newBuilder();
-      for (JsonElement e : n.getAsJsonArray()) {
-        lb.addValues(gsonToGrpc(e, budget));
+      budget.descend(GrpcEncodingBudget.LIST_LEVELS);
+      try {
+        for (JsonElement e : n.getAsJsonArray()) {
+          lb.addValues(gsonToGrpc(e, budget));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.LIST_LEVELS);
       }
       return b.setListValue(lb.build()).build();
     }
@@ -7730,9 +7849,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (n.isJsonObject()) {
       GrpcMap.Builder mb = GrpcMap.newBuilder();
       JsonObject obj = n.getAsJsonObject();
-      for (var entry : obj.entrySet()) {
-        budget.charge(entry.getKey().length());
-        mb.putEntries(entry.getKey(), gsonToGrpc(entry.getValue(), budget));
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+      try {
+        for (var entry : obj.entrySet()) {
+          budget.charge(entry.getKey().length());
+          mb.putEntries(entry.getKey(), gsonToGrpc(entry.getValue(), budget));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
       }
       return b.setMapValue(mb.build()).build();
     }

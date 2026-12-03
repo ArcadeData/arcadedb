@@ -873,6 +873,17 @@ class CypherEdgeIndexTest {
     }
 
     @Test
+    void anUndirectedHopPinnedByIdAnswersBothOrdersOfItsEndpoints() {
+      // The seek by id (#12134) shares its binding with the seek by index: an undirected hop gets both orders there too
+      final String id = (String) database.query("opencypher", "MATCH ()-[e:RELATES_TO]->() WHERE e.uuid = 'e1' RETURN elementId(e) AS i")
+          .next().getProperty("i");
+      final String seek = "MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE elementId(e) = '" + id + "' RETURN n.name + m.name AS r";
+      final String scan = "MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity) WHERE elementId(e) + '' = '" + id + "' RETURN n.name + m.name AS r";
+      assertThat(rows(seek)).containsExactlyInAnyOrder("ab", "ba");
+      assertThat(rows(scan)).containsExactlyInAnyOrder("ab", "ba");
+    }
+
+    @Test
     void anUndirectedHopNoIndexAnswersKeepsItsPlan() {
       // Plenty of edges and no index on them: a labelled hop whose WHERE requires a property of the relationship could start from
       // a scan of the edge type when it is written directed (#11874). The undirected hop is not planned that way, and answers

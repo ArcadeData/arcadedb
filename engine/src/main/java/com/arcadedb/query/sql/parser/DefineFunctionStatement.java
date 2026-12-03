@@ -57,6 +57,14 @@ public class DefineFunctionStatement extends SimpleExecStatement {
           "DEFINE FUNCTION " + libraryName.getStringValue() + "." + functionName.getStringValue()
               + " requires a LANGUAGE (sql, js or opencypher)");
 
+    // A call by the name of a built-in always runs the built-in: the definition is refused before anything is built. The schema
+    // checks it again, as it does the language below
+    try {
+      FunctionLibraryFactory.checkNotBuiltInName(libraryName.getStringValue(), functionName.getStringValue());
+    } catch (final IllegalArgumentException e) {
+      throw new CommandSQLParsingException(e.getMessage());
+    }
+
     // Only built here, so an unknown language is reported as a parse error. It is registered by the schema, and
     // only once the function has been accepted into it.
     final FunctionLibraryDefinition newLibrary;
