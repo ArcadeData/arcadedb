@@ -95,8 +95,8 @@ class CypherTypeConversionTest {
     @CsvSource({
         "INT8, BYTE", "INTEGER8, BYTE",
         "INT16, SHORT", "INTEGER16, SHORT",
-        "INT32, INTEGER", "INTEGER32, INTEGER", "INT, INTEGER",
-        "INT64, LONG", "INTEGER64, LONG", "INTEGER, LONG", "SIGNED INTEGER, LONG",
+        "INT32, INTEGER", "INTEGER32, INTEGER",
+        "INT, LONG", "INT64, LONG", "INTEGER64, LONG", "INTEGER, LONG", "SIGNED INTEGER, LONG",
         "FLOAT32, FLOAT",
         "FLOAT64, DOUBLE", "FLOAT, DOUBLE" })
     void gqlNumericTypeMapsToArcadeWidth(final String gqlType, final Type expected) {
@@ -131,7 +131,7 @@ class CypherTypeConversionTest {
       }
     }
 
-    // ---- INT is the 32-bit alias (consistent with the IS TYPED read side) ------------------------
+    // ---- INT32 is the 32-bit integer, INT is the 64-bit one as in Neo4j (issue #14314) ------------
 
     @ParameterizedTest
     @CsvSource({
