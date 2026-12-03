@@ -59,6 +59,7 @@ class RemoteGrpcServerOptionalClientTlsIT extends MutualTlsServerFixture {
   /**
    * OPTIONAL makes the certificate optional, not its verification: a certificate the client does present (an authority named
    * like the trusted one gets past the client's issuer filter) is checked, and refused when it does not chain to the bundle.
+   * Asserted loosely because the server answers with the generic {@code internal_error} alert (issue #15221).
    */
   @Test
   void aPresentedCertificateFromAnAuthorityImpersonatingTheTrustedOneIsRefused() {
