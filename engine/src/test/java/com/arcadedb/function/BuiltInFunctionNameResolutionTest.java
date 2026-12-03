@@ -20,6 +20,7 @@ package com.arcadedb.function;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.function.java.JavaClassFunctionLibraryDefinition;
 import com.arcadedb.function.sql.SQLFunctionDefinition;
 import com.arcadedb.function.sql.SQLFunctionLibraryDefinition;
 import com.arcadedb.query.sql.executor.Result;
@@ -162,6 +163,23 @@ class BuiltInFunctionNameResolutionTest extends TestHelper {
     assertThat(markers()).isZero();
   }
 
+  /** A library of native Java code is the application's own: it registers as it always did, and a call by a built-in name runs the built-in */
+  public static class JavaHashes {
+    public static String md5(final String value) {
+      return "java";
+    }
+  }
+
+  @Test
+  void aLibraryOfJavaCodeStillRegistersAndTheBuiltInAnswersItsName() throws Exception {
+    database.getSchema().registerFunctionLibrary(new JavaClassFunctionLibraryDefinition("util", JavaHashes.class));
+
+    assertThat(database.getSchema().getFunctionLibrary("util").hasFunction("md5")).isTrue();
+    try (final ResultSet rs = database.command("sql", "SELECT util.md5('x') AS r")) {
+      assertThat(rs.next().<String>getProperty("r")).isEqualTo(MD5_OF_X);
+    }
+  }
+
   @Test
   void aSchemaHoldingABuiltInNameStillLoadsWithoutThatFunction() {
     final JSONObject root = new JSONObject().put("functions", new JSONObject().put("util", new JSONObject().put("language", "sql")
@@ -170,7 +188,10 @@ class BuiltInFunctionNameResolutionTest extends TestHelper {
             .put("helper", functionJSON("SELECT 'helper' AS result")))));
 
     for (final LocalSchema.SchemaMemberSource source : LocalSchema.SchemaMemberSource.values()) {
-      database.getSchema().getEmbedded().restoreSchemaMembersFromJSON(root, source);
+      final int failures = database.getSchema().getEmbedded().restoreSchemaMembersFromJSON(root, source);
+
+      // an import reports the function it skipped, the schema file of the database itself loads as it is
+      assertThat(failures).as(source.name()).isEqualTo(source == LocalSchema.SchemaMemberSource.IMPORTED_FILE ? 1 : 0);
 
       assertThat(database.getSchema().hasFunctionLibrary("util")).as(source.name()).isTrue();
       assertThat(database.getSchema().getFunctionLibrary("util").hasFunction("helper")).as(source.name()).isTrue();
@@ -190,7 +211,8 @@ class BuiltInFunctionNameResolutionTest extends TestHelper {
   }
 
   private long markers() {
-    try (final ResultSet rs = database.query("sql", "SELECT count(*) AS c FROM Marker")) {
+    // count(@rid) walks the records: count(*) answers a cached counter, not the ground truth this asserts
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM Marker")) {
       return rs.next().<Number>getProperty("c").longValue();
     }
   }

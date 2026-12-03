@@ -6688,10 +6688,11 @@ public class LocalSchema implements Schema {
     if (library instanceof PolyglotFunctionLibraryDefinition)
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
 
-    // The functions of a library written to the schema file take the names DEFINE FUNCTION may take. A library of native Java code
-    // is the application's own, and a name of it that a built-in answers is simply answered by the built-in
-    final FunctionLibraryDefinition<?> persisted = library;
-    for (final FunctionDefinition function : persisted.getFunctions())
+    // Only a library written to the schema file (the early return above took every library of native Java code) holds functions
+    // with the names DEFINE FUNCTION may take. A native Java library is the application's own, and a name of it that a built-in
+    // answers is simply answered by the built-in. The typed reference reads the elements of the raw type as functions
+    final FunctionLibraryDefinition<?> typedLibrary = library;
+    for (final FunctionDefinition function : typedLibrary.getFunctions())
       FunctionLibraryFactory.checkNotBuiltInName(library.getName(), function.getName());
 
     recordFileChanges(() -> {
