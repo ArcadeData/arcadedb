@@ -145,6 +145,13 @@ class CypherParallelLabelScanTest extends TestHelper {
     assertThat(column("MATCH (n:T) WHERE n.k < 100 RETURN sum(n.k) AS c")).containsExactly(4950);
     assertThat(column("MATCH (n:T) WHERE n.k < 100 RETURN n.k AS k ORDER BY n.h DESC, k LIMIT 3")).containsExactly(96, 95, 94);
     assertThat(column("MATCH (n:T) WHERE n.k < 100 AND n.h < 10 RETURN count(n) AS c")).containsExactly(13L);
+    // A SKIP and a LIMIT after the aggregation or the top-K, served through the step that took the rows over
+    assertThat(column("MATCH (n:T) WHERE n.k < 100 RETURN n.k AS k ORDER BY n.h DESC, k SKIP 2 LIMIT 3")).containsExactly(94, 93, 92);
+    assertThat(column("MATCH (n:T) WHERE n.k < 100 RETURN count(n) AS c SKIP 0 LIMIT 1")).containsExactly(100L);
+    assertThat(column("MATCH (n:T) WHERE n.k < 100 RETURN count(n) AS c SKIP 1")).isEmpty();
+    for (final String query : new String[] { "MATCH (n:T) WHERE n.k < 100 RETURN sum(n.k) AS c",
+        "MATCH (n:T) WHERE n.k < 100 RETURN n.k AS k ORDER BY n.h DESC, k SKIP 2 LIMIT 3" })
+      assertThat(column(query)).as(query).isEqualTo(sequential(query));
   }
 
   // Regression: #13761

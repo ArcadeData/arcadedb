@@ -187,8 +187,12 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * When this execution is served sequentially after the range was read to decide, the rows that serve it, the entries that
    * read holds included, go to {@code sequentialRows}: the caller owns them from then on, serves the statement from them and
    * closes them, so the range is read once (issue #13761). Without them the sequential execution read it a second time.
+   * They are opened before the first pull, so they take no {@code nRecords} from it: that number only sizes the batches the
+   * rows are fetched in, never which rows or how many, and the default batch serves the same rows.
    *
-   * @param skip           the rows the sequential execution passes over, as {@link #execute(CommandContext, int, int)} does
+   * @param skip           the rows the sequential execution passes over, as {@link #execute(CommandContext, int, int)} does. A
+   *                       plan passes a SKIP to the scan only when it reads the index in key order, which serves nothing in
+   *                       parallel, so it is 0 today; it is taken so the rows handed over stay the ones the step would open
    * @param sequentialRows takes the rows of the sequential execution when the deciding read already started it
    *
    * @return the scan, or {@code null} when this execution is served sequentially: the range is better served by the index, a
