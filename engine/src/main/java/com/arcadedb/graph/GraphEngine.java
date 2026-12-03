@@ -117,6 +117,9 @@ public class GraphEngine {
   // THE ENTRIES THE EDGE LIST OF THE NEAR END OF A BOUND PAIR IS WALKED ALONE BEFORE THE FAR END IS LOOKED AT, SEE
   // shorterFarEnd(): A SHORT LIST ANSWERS WITHOUT LOADING THE OTHER VERTEX OR ITS LIST (ISSUE #11699)
   private static final int              BOUND_PAIR_HEAD_START = 64;
+  private static final String[]           ANY_EDGE_TYPE = new String[0];
+  private static final Vertex.DIRECTION[] ONLY_OUT      = { Vertex.DIRECTION.OUT };
+  private static final Vertex.DIRECTION[] ONLY_IN       = { Vertex.DIRECTION.IN };
 
   // THE ENTRIES OF A VERTEX WITH NO EDGE LIST IN A DIRECTION
   private static final EdgeEntryRIDIterator NO_ENTRIES = new EdgeEntryRIDIterator() {
@@ -3070,7 +3073,7 @@ public class GraphEngine {
     // resolution belongs here.
     final VertexInternal source = getMostUpdatedVertex(vertex);
 
-    final VertexInternal farEnd = shorterFarEnd(source, direction, targetRID, edgeTypes);
+    final VertexInternal farEnd = shorterFarEnd(source, direction, targetRID, edgeTypes, false);
     if (farEnd != null)
       return edgesConnectedTo(farEnd, mirror(direction), source.getIdentity(), edgeTypes, true);
     return edgesConnectedTo(source, direction, targetRID, edgeTypes, false);
@@ -3125,15 +3128,20 @@ public class GraphEngine {
    * list of either end whose head, or the head of one of whose stripes, is present but cannot be loaded (a concurrent
    * commit not yet fully published, see {@link #getEdgeHeadChunkForWrite}): read as empty or as short, it would win the
    * race and hide the edges the unreadable part holds.
+   * <p>
+   * With {@code neighbourKeyed} each end counts only the entries a neighbour-keyed probe of its list reads
+   * ({@link EdgeLinkedList#containsVertex}, used by {@link #isVertexConnectedTo}): on a striped super-node list that is one
+   * stripe per generation, not the whole list, so two striped hubs race over what each probe would cost rather than over
+   * their whole lists (issue #14851).
    */
   private VertexInternal shorterFarEnd(final VertexInternal source, final Vertex.DIRECTION direction, final RID targetRID,
-      final String[] edgeTypes) {
+      final String[] edgeTypes, final boolean neighbourKeyed) {
     // A SELF-LOOP HAS ONE VERTEX TO READ IT OFF, AND A UNIDIRECTIONAL TYPE IS STORED ON ITS SOURCE ONLY (#8625)
     if (targetRID == null || targetRID.equals(source.getIdentity())
         || IncomingEdgeLookup.isAnyUnidirectional(database.getSchema(), edgeTypes))
       return null;
 
-    final Iterator<RID> nearEntries = entriesOf(source, direction);
+    final Iterator<RID> nearEntries = neighbourKeyed ? probedEntriesOf(source, direction, targetRID) : entriesOf(source, direction);
     if (nearEntries == null)
       return null;
     for (int i = 0; i < BOUND_PAIR_HEAD_START; i++) {
@@ -3151,7 +3159,9 @@ public class GraphEngine {
       return null;
     }
 
-    final Iterator<RID> farEntries = entriesOf(far, mirror(direction));
+    final Iterator<RID> farEntries = neighbourKeyed ?
+        probedEntriesOf(far, mirror(direction), source.getIdentity()) :
+        entriesOf(far, mirror(direction));
     if (farEntries == null)
       return null;
     while (true) {
@@ -3212,6 +3222,37 @@ public class GraphEngine {
     if (edges != null)
       return edges.wholeEntryRidIterator();
     return hasNoEdgeList(vertex, direction) ? Collections.emptyIterator() : null;
+  }
+
+  /**
+   * The entries a neighbour-keyed probe for {@code neighbour} reads in the list(s) of {@code vertex} in {@code direction},
+   * one per step, no record read: the chains {@link EdgeLinkedList#chainsForNeighbourProbe} selects. Null where
+   * {@link #entriesOf} answers null, and when a stripe head the selection needs is not visible yet.
+   */
+  private Iterator<RID> probedEntriesOf(final VertexInternal vertex, final Vertex.DIRECTION direction, final RID neighbour) {
+    final MultiIterator<RID> entries = new MultiIterator<>();
+    try {
+      for (final Vertex.DIRECTION d : listsOf(direction)) {
+        final EdgeLinkedList edges = getEdgeHeadChunk(vertex, d);
+        if (edges != null) {
+          for (final EdgeLinkedList chain : edges.chainsForNeighbourProbe(neighbour))
+            entries.addIterator(chain.entryRidIterator());
+        } else if (!hasNoEdgeList(vertex, d))
+          return null;
+      }
+    } catch (final ConcurrentModificationException e) {
+      return null;
+    }
+    return entries;
+  }
+
+  /** The single lists {@code direction} reads, without allocating. */
+  private static Vertex.DIRECTION[] listsOf(final Vertex.DIRECTION direction) {
+    return switch (direction) {
+      case OUT -> ONLY_OUT;
+      case IN -> ONLY_IN;
+      case BOTH -> OUT_AND_IN;
+    };
   }
 
   /** Whether {@code vertex} names no head chunk in {@code direction}: false too when the vertex itself cannot be read. */
@@ -3504,15 +3545,7 @@ public class GraphEngine {
     if (toVertex == null)
       throw new IllegalArgumentException("Destination vertex is null");
 
-    // Read the edge-list head from the instance this transaction holds; see getMostUpdatedVertex.
-    final VertexInternal source = getMostUpdatedVertex(vertex);
-
-    final EdgeLinkedList outEdges = getEdgeHeadChunk(source, Vertex.DIRECTION.OUT);
-    if (outEdges != null && outEdges.containsVertex(toVertex.getIdentity(), null))
-      return true;
-
-    final EdgeLinkedList inEdges = getEdgeHeadChunk(source, Vertex.DIRECTION.IN);
-    return inEdges != null && inEdges.containsVertex(toVertex.getIdentity(), null);
+    return isConnectedOnShorterEnd(vertex, toVertex, Vertex.DIRECTION.BOTH, ANY_EDGE_TYPE, null);
   }
 
   public boolean isVertexConnectedTo(final VertexInternal vertex, final Identifiable toVertex,
@@ -3523,21 +3556,7 @@ public class GraphEngine {
     if (direction == null)
       throw new IllegalArgumentException("Direction is null");
 
-    // Read the edge-list head from the instance this transaction holds; see getMostUpdatedVertex.
-    final VertexInternal source = getMostUpdatedVertex(vertex);
-
-    if (direction == Vertex.DIRECTION.OUT || direction == Vertex.DIRECTION.BOTH) {
-      final EdgeLinkedList outEdges = getEdgeHeadChunk(source, Vertex.DIRECTION.OUT);
-      if (outEdges != null && outEdges.containsVertex(toVertex.getIdentity(), null))
-        return true;
-    }
-
-    if (direction == Vertex.DIRECTION.IN || direction == Vertex.DIRECTION.BOTH) {
-      final EdgeLinkedList inEdges = getEdgeHeadChunk(source, Vertex.DIRECTION.IN);
-      return inEdges != null && inEdges.containsVertex(toVertex.getIdentity(), null);
-    }
-
-    return false;
+    return isConnectedOnShorterEnd(vertex, toVertex, direction, ANY_EDGE_TYPE, null);
   }
 
   public boolean isVertexConnectedTo(final VertexInternal vertex, final Identifiable toVertex,
@@ -3552,21 +3571,40 @@ public class GraphEngine {
     if (edgeType == null)
       throw new IllegalArgumentException("Edge type is null");
 
-    // Read the edge-list head from the instance this transaction holds; see getMostUpdatedVertex.
-    final VertexInternal source = getMostUpdatedVertex(vertex);
-
-    final int[] bucketFilter = source.getDatabase().getSchema().getType(edgeType).getBuckets(true).stream()
+    final int[] bucketFilter = database.getSchema().getType(edgeType).getBuckets(true).stream()
         .mapToInt(x -> x.getFileId()).toArray();
 
-    if (direction == Vertex.DIRECTION.OUT || direction == Vertex.DIRECTION.BOTH) {
-      final EdgeLinkedList outEdges = getEdgeHeadChunk(source, Vertex.DIRECTION.OUT);
-      if (outEdges != null && outEdges.containsVertex(toVertex.getIdentity(), bucketFilter))
+    return isConnectedOnShorterEnd(vertex, toVertex, direction, new String[] { edgeType }, bucketFilter);
+  }
+
+  /**
+   * Every edge joining two vertices sits in the edge list of both, so the probe reads whichever end's list is the
+   * shorter (issue #14851), as {@link #getEdgesConnectedTo} does (issue #11699): {@code a} OUT to {@code b} is
+   * {@code b} IN to {@code a}. A Cypher pattern predicate {@code WHERE (hub)-[:R]->(leaf)} used to walk the hub's list
+   * once per row. The head pointers are read from the instances the running transaction holds, see
+   * {@link #getMostUpdatedVertex}.
+   */
+  private boolean isConnectedOnShorterEnd(final VertexInternal vertex, final Identifiable toVertex,
+      final Vertex.DIRECTION direction, final String[] edgeTypes, final int[] bucketFilter) {
+    final VertexInternal source = getMostUpdatedVertex(vertex);
+    final RID targetRID = toVertex.getIdentity();
+    final VertexInternal far = shorterFarEnd(source, direction, targetRID, edgeTypes, true);
+    if (far != null)
+      return listsContainVertex(far, mirror(direction), source.getIdentity(), bucketFilter);
+    return listsContainVertex(source, direction, targetRID, bucketFilter);
+  }
+
+  private boolean listsContainVertex(final VertexInternal owner, final Vertex.DIRECTION direction, final RID neighbour,
+      final int[] bucketFilter) {
+    if (direction != Vertex.DIRECTION.IN) {
+      final EdgeLinkedList outEdges = getEdgeHeadChunk(owner, Vertex.DIRECTION.OUT);
+      if (outEdges != null && outEdges.containsVertex(neighbour, bucketFilter))
         return true;
     }
 
-    if (direction == Vertex.DIRECTION.IN || direction == Vertex.DIRECTION.BOTH) {
-      final EdgeLinkedList inEdges = getEdgeHeadChunk(source, Vertex.DIRECTION.IN);
-      return inEdges != null && inEdges.containsVertex(toVertex.getIdentity(), bucketFilter);
+    if (direction != Vertex.DIRECTION.OUT) {
+      final EdgeLinkedList inEdges = getEdgeHeadChunk(owner, Vertex.DIRECTION.IN);
+      return inEdges != null && inEdges.containsVertex(neighbour, bucketFilter);
     }
 
     return false;
