@@ -93,6 +93,9 @@ public class DDLExecutionPlan implements InternalExecutionPlan {
    * How many times the schema of {@code database} was asked to be saved, or -1 when there is no database, to hand to
    * {@link #reportSchemaChangeSince}. Not the version of the schema, which moves when the file is written and an open transaction
    * postpones that to its commit.
+   * <p>
+   * The counter belongs to the schema, not to the thread: a save another thread asks for while the statement runs is counted too, and
+   * the block then loses its retry for a change it did not make. That is the safe direction, a retry refused and never one replayed.
    */
   static long schemaChangesOf(final DatabaseInternal database) {
     return database != null ? database.getSchema().getEmbedded().getSaveRequests() : -1L;
