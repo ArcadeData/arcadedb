@@ -869,7 +869,7 @@ public class EdgeLinkedList {
       if (tx != null)
         tx.poisonEdgeAppendPage(current.getIdentity());
       updateRewrittenSegment(database, prevBrowsed);
-      current.delete();
+      database.getGraphEngine().deleteEdgeListRecord(current);
       // A WALK OF THIS LIST STILL GOING MAY HOLD THE SEGMENT IN FRONT AS IT WAS BEFORE THE RELINK: IT GOES ON WHERE THE CHAIN NOW
       // GOES (#11234)
       if (tx != null)
@@ -900,7 +900,8 @@ public class EdgeLinkedList {
   }
 
   public void deleteAll() {
-    final TransactionContext tx = ((DatabaseInternal) vertex.getDatabase()).getTransactionIfExists();
+    final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final TransactionContext tx = database.getTransactionIfExists();
     EdgeSegment current = lastSegment;
     final ChainCycleGuard guard = newExactCycleGuard();
     final char walkMark = walkMark();
@@ -911,7 +912,7 @@ public class EdgeLinkedList {
       // (uniformly enforces the "every non-append edge-list write poisons its page" invariant).
       if (tx != null)
         tx.poisonEdgeAppendPage(current.getIdentity());
-      current.delete();
+      database.getGraphEngine().deleteEdgeListRecord(current);
       // THE WHOLE LIST GOES: A WALK OF IT STILL GOING ENDS WHERE IT WOULD HAVE STEPPED ONTO A DELETED SEGMENT (#11234)
       if (tx != null)
         tx.edgeSegmentDeleted(current.getIdentity(), null);

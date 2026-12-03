@@ -39,8 +39,10 @@ import com.arcadedb.server.http.HttpSession;
 import com.arcadedb.server.http.HttpSessionEndedException;
 import com.arcadedb.server.http.HttpSessionException;
 import com.arcadedb.server.http.HttpSessionManager;
+import com.arcadedb.server.http.RetryLaterException;
 import com.arcadedb.server.security.ServerSecurityUser;
 import io.undertow.server.HttpServerExchange;
+import io.undertow.util.HeaderMap;
 import io.undertow.util.HeaderValues;
 import io.undertow.util.HttpString;
 
@@ -132,6 +134,10 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
     final int retries;
 
     DatabaseContext.DatabaseContextTL current;
+
+    // Read BEFORE the database is resolved: a database resolved while the flag is false is the HA wrapped one, and one resolved while
+    // it is true may be the plain instance, which a read that asks for more than EVENTUAL consistency must not be served from
+    final boolean haWrapperPending = httpServer.getServer().isAwaitingHAWrapper();
 
     if (requiresDatabase()) {
       final Deque<String> databaseName = exchange.getQueryParameters().get("database");
@@ -250,19 +256,23 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
       keepsTheLeadersAnswer = haDbForRead != null && activeSession == null && commandForwardIsWholeRequest();
       if (keepsTheLeadersAnswer)
         ForwardedRequestIdContext.armCommittedWriteAnswer();
+      // A server that is configured for HA but whose HA plugin has not wrapped the databases yet serves them as plain instances, from
+      // what the crash recovery left on disk and before the Raft log was replayed over it: a read that needs the Raft log to be
+      // answered correctly (LINEARIZABLE, or READ_YOUR_WRITES with a bookmark) would be answered from a copy that misses acknowledged
+      // writes. The configuration is read only inside the window, so a request outside it pays two volatile reads. The refusal is a
+      // RetryLaterException, like the ReadIndex one of the Raft layer: the 503 asks the client to wait a second instead of retrying at
+      // once, because the window lasts until the HA plugin has started Raft
+      if (database != null && haDbForRead == null && haWrapperPending
+          && asksForAConsistentRead(exchange.getRequestHeaders(), httpServer.getServer().getConfiguration()))
+        throw new RetryLaterException("This server is starting: its database is not part of the Raft cluster yet, so a read that asks for "
+            + "LINEARIZABLE or READ_YOUR_WRITES consistency cannot be answered. Retry in a moment", 1L);
       // Set read consistency context for HA follower reads.
       // Must be inside the try block so the finally always clears the ThreadLocal.
       if (haDbForRead != null) {
-        final HeaderValues readConsistencyHeader = exchange.getRequestHeaders().get("X-ArcadeDB-Read-Consistency");
-        // X-ArcadeDB-Read-After is the canonical request-side bookmark header (since v26.4.1).
-        // X-ArcadeDB-Commit-Index is accepted only as a legacy fallback; it is the response echo header.
-        HeaderValues bookmarkHeader = exchange.getRequestHeaders().get("X-ArcadeDB-Read-After");
-        if (bookmarkHeader == null || bookmarkHeader.isEmpty())
-          bookmarkHeader = exchange.getRequestHeaders().get("X-ArcadeDB-Commit-Index");
+        final HeaderMap requestHeaders = exchange.getRequestHeaders();
+        final HeaderValues bookmarkHeader = readBookmarkHeader(requestHeaders);
 
-        final String consistencyStr = readConsistencyHeader != null && !readConsistencyHeader.isEmpty()
-            ? readConsistencyHeader.getFirst()
-            : database.getConfiguration().getValueAsString(GlobalConfiguration.HA_READ_CONSISTENCY);
+        final Database.READ_CONSISTENCY consistency = requestedReadConsistency(requestHeaders, httpServer.getServer().getConfiguration());
 
         final long bookmarkIndex;
         try {
@@ -273,12 +283,9 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
           return new ExecutionResponse(400, "{ \"error\" : \"Invalid read-consistency bookmark header\" }");
         }
 
-        try {
-          final Database.READ_CONSISTENCY consistency = Database.READ_CONSISTENCY.valueOf(consistencyStr.toUpperCase(Locale.ROOT));
+        // A value that names no level sets no context: the read is served as EVENTUAL
+        if (consistency != null)
           haDbForRead.setReadConsistencyContext(consistency, bookmarkIndex);
-        } catch (final IllegalArgumentException ignored) {
-          // Invalid consistency level, skip
-        }
       }
       boolean finalAtomicTransaction = atomicTransaction;
       // A label that cannot be one was refused with the request envelope, before the request could take a slot it would
@@ -550,6 +557,59 @@ public abstract class DatabaseAbstractHandler extends AbstractServerHttpHandler 
     } catch (final NumberFormatException e) {
       throw new IllegalArgumentException("Invalid read-consistency bookmark header value");
     }
+  }
+
+  /**
+   * The read-consistency bookmark header of a request: X-ArcadeDB-Read-After, the canonical request-side header (since v26.4.1), else
+   * X-ArcadeDB-Commit-Index, accepted only as a legacy fallback because it is the response echo header. Null or empty when the request
+   * carries none. Package-private for direct unit testing.
+   */
+  static HeaderValues readBookmarkHeader(final HeaderMap headers) {
+    final HeaderValues readAfter = headers.get("X-ArcadeDB-Read-After");
+    if (readAfter != null && !readAfter.isEmpty())
+      return readAfter;
+    return headers.get("X-ArcadeDB-Commit-Index");
+  }
+
+  /**
+   * The read consistency a request asks for: its X-ArcadeDB-Read-Consistency header, else the default of the server
+   * ({@code arcadedb.ha.readConsistency}). Null when the value names no level: no read-consistency context is set for it, so it is
+   * served as EVENTUAL. The one definition of the level, shared by the HA branch of {@link #execute} and by the gate that refuses a
+   * read while the databases are not wrapped yet, so the two cannot disagree. Package-private for direct unit testing.
+   * <p>
+   * The default is a SCOPE.SERVER setting: {@code ALTER DATABASE} refuses it, and the configuration file and
+   * {@code SET SERVER SETTING} write the configuration of the server, which the configuration of a database never inherits. So it is
+   * read from {@code serverConfiguration}, which falls back to the process-wide value a system property or an environment variable
+   * sets, and not from {@code database.getConfiguration()}, which holds nothing an operator can put there. It is read only when the
+   * request carries no header, so a request that names its level pays no lookup.
+   */
+  static Database.READ_CONSISTENCY requestedReadConsistency(final HeaderMap headers, final ContextConfiguration serverConfiguration) {
+    final HeaderValues header = headers.get("X-ArcadeDB-Read-Consistency");
+    final String level = header != null && !header.isEmpty() ? header.getFirst()
+        : serverConfiguration.getValueAsString(GlobalConfiguration.HA_READ_CONSISTENCY);
+    if (level == null)
+      return null;
+    try {
+      return Database.READ_CONSISTENCY.valueOf(level.toUpperCase(Locale.ROOT));
+    } catch (final IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Whether the request needs the Raft log to be answered correctly, which a database that is not wrapped by the HA plugin cannot do:
+   * its effective consistency (see {@link #requestedReadConsistency}) is LINEARIZABLE, or READ_YOUR_WRITES with a bookmark to wait
+   * for. READ_YOUR_WRITES without a bookmark names no write to read, and EVENTUAL promises nothing about recency, even with a
+   * bookmark: the wrapped database waits for neither, so they are served. Package-private for direct unit testing.
+   */
+  static boolean asksForAConsistentRead(final HeaderMap headers, final ContextConfiguration serverConfiguration) {
+    final Database.READ_CONSISTENCY consistency = requestedReadConsistency(headers, serverConfiguration);
+    if (consistency == Database.READ_CONSISTENCY.LINEARIZABLE)
+      return true;
+    if (consistency != Database.READ_CONSISTENCY.READ_YOUR_WRITES)
+      return false;
+    final HeaderValues bookmark = readBookmarkHeader(headers);
+    return bookmark != null && !bookmark.isEmpty() && !bookmark.getFirst().isBlank();
   }
 
   /**

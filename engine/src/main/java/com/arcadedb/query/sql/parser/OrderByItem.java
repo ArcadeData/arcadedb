@@ -108,7 +108,9 @@ public class OrderByItem {
    */
   public Object extractKey(final Result row, final CommandContext context) {
     Object value = null;
-    if (recordAttr != null) {
+    // A record attribute the planner projected into a generated column keeps its attribute (the scan-order checks read it) and gets
+    // the alias of that column: the projected row has no identity, so the key is the column, not the attribute (issue #14745)
+    if (recordAttr != null && alias == null) {
       // a column of the attribute's name the row carries first, a null one included, then the attribute of the row itself, as
       // the projection reads it (issue #11131: only @rid was read back, ORDER BY @type compared nulls and left the rows
       // unordered). Not @this: a whole record has no order of its own

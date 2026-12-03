@@ -129,6 +129,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -1125,7 +1126,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         beganHere = true;
       }
 
-      long affected = 0L;
+      // the rows the statement answered, and the number the {count: N} row of an UPDATE or DELETE carries when it is the first one
+      long rowCount = 0L;
+      long updateCount = -1L;
 
       final boolean returnRows = req.getReturnRows();
       // The configured ceiling that bounds ExecuteQuery (0 or -1 = unlimited) also bounds ExecuteCommand: a request
@@ -1169,17 +1172,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
               if (emitted == 0)
                 out.addAllColumnNames(projectionColumns(result));
 
-              if (result.isElement()) {
-                affected++;
-              } else {
-
-                for (String p : result.getPropertyNames()) {
-                  Object v = result.getProperty(p);
-                  if (v instanceof Number n) {
-                    affected += n.longValue();
-                  }
-                }
-              }
+              if (rowCount++ == 0L)
+                updateCount = updateCountOf(result);
 
               final long serRowStart = System.nanoTime();
               // Convert Result to GrpcRecord, preserving aliases and all properties
@@ -1204,16 +1198,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
             // Not returning rows: still consume to compute 'affected'
             while (rs.hasNext()) {
-              Result r = rs.next();
-              if (r.isElement()) {
-                affected++;
-              } else {
-                for (String p : r.getPropertyNames()) {
-                  Object v = r.getProperty(p);
-                  if (v instanceof Number n)
-                    affected += n.longValue();
-                }
-              }
+              final Result r = rs.next();
+              if (rowCount++ == 0L)
+                updateCount = updateCountOf(r);
             }
           }
 
@@ -1264,7 +1251,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
       final long ms = (System.nanoTime() - t0) / 1_000_000L;
       final long serFinalStart = System.nanoTime();
-      out.setAffectedRecords(affected).setExecutionTimeMs(ms);
+      out.setAffectedRecords(rowCount == 1L && updateCount >= 0L ? updateCount : rowCount).setExecutionTimeMs(ms);
       if (facets != null)
         out.setFacets(FacetProtocol.toProto(facets, this::toGrpcValue));
       if (writeStats != null && writeStats.containsUpdates())
@@ -5881,6 +5868,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     return dbgDec("fromGrpcValue", v, null, null);
   }
 
+  /**
+   * The collection {@link #fromGrpcValue} built, with every nested float_array_value (a {@code float[]}) replaced by the list of its
+   * elements: a STRING property then writes it as its content, as it writes the top-level one and a nested double_array_value,
+   * where the engine refuses a nested {@code float[]} (issue #14919). The list and maps are the mutable ones fromGrpcValue made.
+   */
+  @SuppressWarnings("unchecked")
+  private static Object nestedFloatArraysAsLists(final Object value) {
+    if (value instanceof float[] floats) {
+      final List<Float> list = new ArrayList<>(floats.length);
+      for (final float f : floats)
+        list.add(f);
+      return list;
+    }
+    if (value instanceof List<?> list) {
+      final ListIterator<Object> it = ((List<Object>) list).listIterator();
+      while (it.hasNext())
+        it.set(nestedFloatArraysAsLists(it.next()));
+    } else if (value instanceof Map<?, ?> map)
+      ((Map<Object, Object>) map).replaceAll((k, e) -> nestedFloatArraysAsLists(e));
+    return value;
+  }
+
   /** A budget for one outgoing message, sized by the server's {@code arcadedb.grpc.maxMessageSize}. */
   private GrpcEncodingBudget newEncodingBudget() {
     return GrpcEncodingBudget.of(serverConfiguration());
@@ -7098,6 +7107,23 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
   }
 
   /**
+   * The number an UPDATE or a DELETE without a RETURN clause answers: one row, {@code {count: N}}, which is not a record and
+   * carries how many records the statement changed. {@code ExecuteCommandResponse.affected_records} reports N for it and one per
+   * row for every other answer, so a projection of the user's own values ({@code RETURN AFTER v}, {@code RETURN k * 100 AS z}) is
+   * not added up as if it were a count (issue #14813).
+   *
+   * @return N when the row has that shape, -1 for any other row
+   */
+  private static long updateCountOf(final Result result) {
+    if (result.isElement())
+      return -1L;
+    final Set<String> names = result.getPropertyNames();
+    if (names.size() == 1 && result.getProperty("count") instanceof Number count && count.longValue() >= 0L)
+      return count.longValue();
+    return -1L;
+  }
+
+  /**
    * The column names of a projection row in projection order, which GrpcRecord.properties (a protobuf map) cannot carry (issue #13464).
    * A row that is a single node or relationship (RETURN n) goes out as that record, whose properties are not columns: its one column
    * is named by the projection, so a client can wrap the record under it. A record row a projection reshaped (SELECT *, x AS y) goes
@@ -7365,6 +7391,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           // Not String.valueOf(byte[]), which is the identity hash ("[B@1b2c3d"): the engine refuses a byte[] for a STRING property
           // as well, on the bulk, stream and parameter paths
           case BYTES_VALUE -> throw cannotConvert(propName, t, v);
+          // Handed to the engine as the collection it is, not as its text: String.valueOf embedded a nested bytes_value as its
+          // identity hash ("[[B@7885776b]"), where the engine refuses it as it refuses the top-level one (issue #14919)
+          case LIST_VALUE, MAP_VALUE, EMBEDDED_VALUE -> nestedFloatArraysAsLists(fromGrpcValue(v));
           default -> String.valueOf(fromGrpcValue(v));
         };
 
