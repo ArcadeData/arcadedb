@@ -67,6 +67,10 @@ final class VariableScopeValidator {
       open = true;
     }
 
+    boolean isOpen() {
+      return open;
+    }
+
     @Override
     public boolean contains(final Object name) {
       return open || super.contains(name);
@@ -115,10 +119,10 @@ final class VariableScopeValidator {
             checkBooleanExpressionScope(matchClause.getWhereClause().getConditionExpression(), scope);
           break;
         case CREATE:
-          validateCreateClauseScope(entry.getTypedClause(), scope, shadowed);
+          validateCreateClauseScope(entry.getTypedClause(), scope, shadowed, true);
           break;
         case MERGE:
-          validateMergeClauseScope(entry.getTypedClause(), scope, shadowed);
+          validateMergeClauseScope(entry.getTypedClause(), scope, shadowed, true);
           break;
         case UNWIND:
           final UnwindClause unwindClause = entry.getTypedClause();
@@ -345,8 +349,8 @@ final class VariableScopeValidator {
         case SET -> validateSetClauseScope(entry.getTypedClause(), scope);
         case REMOVE -> validateRemoveClauseScope(entry.getTypedClause(), scope);
         case DELETE -> validateDeleteClauseScope(entry.getTypedClause(), scope);
-        case CREATE -> validateCreateClauseScope(entry.getTypedClause(), scope, shadowed);
-        case MERGE -> validateMergeClauseScope(entry.getTypedClause(), scope, shadowed);
+        case CREATE -> validateCreateClauseScope(entry.getTypedClause(), scope, shadowed, false);
+        case MERGE -> validateMergeClauseScope(entry.getTypedClause(), scope, shadowed, false);
         case FOREACH -> validateForeachClauseScope(entry.getTypedClause(), scope, shadowed);
         default -> {
           // The parser rejects any other clause kind inside a FOREACH body before this runs.
@@ -355,8 +359,13 @@ final class VariableScopeValidator {
     }
   }
 
+  /**
+   * @param declaresNew whether the clause may only declare names the scope does not hold yet (issue #14161): a clause of the
+   *                    statement or of a {@code CALL { }} body is, the body of a {@code FOREACH} is not, whose loop Neo4j lets
+   *                    write against a name of the statement
+   */
   private static void validateCreateClauseScope(final CreateClause createClause, final Set<String> scope,
-      final Set<String> shadowed) {
+      final Set<String> shadowed, final boolean declaresNew) {
     if (createClause == null || createClause.isEmpty())
       return;
     for (final PathPattern path : createClause.getPathPatterns()) {
@@ -367,15 +376,27 @@ final class VariableScopeValidator {
       for (final RelationshipPattern rel : path.getRelationships())
         if (rel.hasProperties())
           checkPropertyValuesScope(rel.getProperties(), scope);
+      if (declaresNew && namesAreKnown(scope))
+        VariableBindingValidator.checkCreateRebinding(path, scope);
       checkPatternVarsNotShadowed(path, scope, shadowed);
       VariableBindingValidator.addBoundVarsFromPattern(path, scope);
     }
   }
 
+  /**
+   * Whether {@code scope} says which names are bound, which it does not after a {@code CALL ... YIELD *} of a call with no declared
+   * signature: every name is taken as defined there (see {@link Scope}), which is no reason to refuse one a clause declares.
+   */
+  private static boolean namesAreKnown(final Set<String> scope) {
+    return !(scope instanceof Scope open) || !open.isOpen();
+  }
+
   private static void validateMergeClauseScope(final MergeClause mergeClause, final Set<String> scope,
-      final Set<String> shadowed) {
+      final Set<String> shadowed, final boolean declaresNew) {
     if (mergeClause == null)
       return;
+    if (declaresNew && namesAreKnown(scope))
+      VariableBindingValidator.checkMergeRebinding(mergeClause.getPathPattern(), scope);
     checkPatternVarsNotShadowed(mergeClause.getPathPattern(), scope, shadowed);
     VariableBindingValidator.addBoundVarsFromPattern(mergeClause.getPathPattern(), scope);
     // Validate ON CREATE SET / ON MATCH SET variables
