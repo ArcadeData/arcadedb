@@ -1573,6 +1573,8 @@ final class CypherStepBuilder {
           // By reference, never copied - see the note in matchSteps.buildMatchStep().
           final Set<String> matchVariables = new HashSet<>();
           final Set<String> clauseRelVariables = HopEdgeTrackingAnalyzer.clauseRelationshipVariables(matchClause);
+          // Kept out of matchVariables, the clause's relationship-uniqueness scope (issue #14996)
+          final List<String> shortestPathVariables = new ArrayList<>(0);
           final boolean isOptional = matchClause.isOptional();
           // The WHERE conjuncts a node step of this clause already decides (issue #11102)
           final Set<BooleanExpression> pushedConjuncts = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -1643,13 +1645,14 @@ final class CypherStepBuilder {
                   statement.getWhereClause();
               final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
                   shortestPathPattern, FilterPushdown.extractShortestPathPredicate(pathWhere, pathVariable,
-                  legacyBoundVariables, matchVariables), context);
+                  legacyBoundVariables, MatchStepBuilder.withShortestPathVariables(matchVariables, shortestPathVariables)),
+                  context);
               if (currentStep != null) {
                 shortestStep.setPrevious(currentStep);
               }
               currentStep = shortestStep;
               if (pathVariable != null)
-                matchVariables.add(pathVariable);
+                shortestPathVariables.add(pathVariable);
 
               if (isOptional && matchChainStart == null) {
                 matchChainStart = shortestStep;
@@ -1878,7 +1881,8 @@ final class CypherStepBuilder {
             // Pass matchChainStart (first step) for feeding input and currentStep (last step)
             // for pulling results through the entire chain including any filter steps
             final OptionalMatchStep optionalStep =
-                new OptionalMatchStep(matchChainStart, currentStep, matchVariables, context);
+                new OptionalMatchStep(matchChainStart, currentStep,
+                    MatchStepBuilder.withShortestPathVariables(matchVariables, shortestPathVariables), context);
             matchSteps.rememberOptionalMatches(optionalStep, matchClause);
 
             // OptionalMatchStep pulls from stepBeforeMatch
@@ -1892,6 +1896,7 @@ final class CypherStepBuilder {
 
           // Update bound variables with newly bound variables from this MATCH
           legacyBoundVariables.addAll(matchVariables);
+          legacyBoundVariables.addAll(shortestPathVariables);
         } else {
           // Phase 1: Use raw pattern string - create a simple stub
           final ResultInternal stubResult = new ResultInternal();

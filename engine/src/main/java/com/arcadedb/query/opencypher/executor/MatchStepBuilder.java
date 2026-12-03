@@ -140,6 +140,9 @@ final class MatchStepBuilder {
     final Set<String> matchVariables = new HashSet<>();
     // The other half of the relationship-uniqueness scope: see HopEdgeTrackingAnalyzer.clauseRelationshipVariables().
     final Set<String> clauseRelVariables = HopEdgeTrackingAnalyzer.clauseRelationshipVariables(matchClause);
+    // The path variables of this clause's shortestPath()/allShortestPaths() patterns, kept out of matchVariables: see
+    // withShortestPathVariables()
+    final List<String> shortestPathVariables = new ArrayList<>(0);
     final boolean isOptional = matchClause.isOptional();
     // The WHERE conjuncts a node step of this clause already decides on every row it passes on: a later node step does not take
     // them again, and the clause's filter applies only the rest (issue #11102). By identity: the conjuncts are the parsed nodes.
@@ -303,13 +306,13 @@ final class MatchStepBuilder {
         // may answer, not only the one it found first (issue #13574)
         final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
             shortestPathPattern, FilterPushdown.extractShortestPathPredicate(whereClause, pathVariable, boundVariables,
-            matchVariables), context);
+            withShortestPathVariables(matchVariables, shortestPathVariables)), context);
         if (currentStep != null) {
           shortestStep.setPrevious(currentStep);
         }
         currentStep = shortestStep;
         if (pathVariable != null)
-          matchVariables.add(pathVariable);
+          shortestPathVariables.add(pathVariable);
 
         if (isOptional && matchChainStart == null) {
           matchChainStart = shortestStep;
@@ -629,7 +632,8 @@ final class MatchStepBuilder {
     // Wrap in OptionalMatchStep if this is an OPTIONAL MATCH
     if (isOptional && matchChainStart != null) {
       final OptionalMatchStep optionalStep =
-          new OptionalMatchStep(matchChainStart, currentStep, matchVariables, context);
+          new OptionalMatchStep(matchChainStart, currentStep, withShortestPathVariables(matchVariables, shortestPathVariables),
+              context);
       rememberOptionalMatches(optionalStep, matchClause);
 
       if (stepBeforeMatch != null) {
@@ -640,8 +644,26 @@ final class MatchStepBuilder {
 
     // Update bound variables with newly bound variables from this MATCH
     boundVariables.addAll(matchVariables);
+    boundVariables.addAll(shortestPathVariables);
 
     return currentStep;
+  }
+
+  /**
+   * The variables a MATCH clause binds: {@code matchVariables} plus the path variables of its shortestPath() /
+   * allShortestPaths() patterns, or {@code matchVariables} itself when the clause has none.
+   * <p>
+   * The shortest-path variables are kept out of {@code matchVariables} because that live set is also the clause's
+   * relationship-uniqueness scope its hop steps check: a shortest path does not take part in relationship uniqueness
+   * with the other patterns of the clause (in either order), so a hop written after it must still be able to bind an
+   * edge of the path (issue #14996).
+   */
+  static Set<String> withShortestPathVariables(final Set<String> matchVariables, final List<String> shortestPathVariables) {
+    if (shortestPathVariables.isEmpty())
+      return matchVariables;
+    final Set<String> all = new HashSet<>(matchVariables);
+    all.addAll(shortestPathVariables);
+    return all;
   }
 
   /**
