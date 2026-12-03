@@ -23,6 +23,8 @@ import com.arcadedb.database.DatabaseRID;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
@@ -34,6 +36,8 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.apache.lucene.search.FuzzyQuery;
@@ -87,17 +91,18 @@ public class FullTextSearch {
    * independently, so the array is still materialized once per call.
    *
    * @throws com.arcadedb.exception.SchemaException if no index carries that name
-   * @throws CommandExecutionException              if the index exists but is not a full-text type index
+   * @throws InvalidArgumentException               if the index exists but is not a full-text type index: the caller named the wrong
+   *                                                index (issue #12809)
    */
   public static TypeIndex resolveFullTextIndex(final Database database, final String indexName) {
     final Index index = database.getSchema().getIndexByName(indexName);
 
     if (!(index instanceof final TypeIndex typeIndex))
-      throw new CommandExecutionException("Index '" + indexName + "' is not a type index");
+      throw new InvalidArgumentException("Index '" + indexName + "' is not a type index");
 
     final IndexInternal[] bucketIndexes = typeIndex.getIndexesOnBuckets();
     if (bucketIndexes.length == 0 || !(bucketIndexes[0] instanceof LSMTreeFullTextIndex))
-      throw new CommandExecutionException("Index '" + indexName + "' is not a full-text index");
+      throw new InvalidArgumentException("Index '" + indexName + "' is not a full-text index");
 
     return typeIndex;
   }
@@ -107,8 +112,8 @@ public class FullTextSearch {
    * a {@code CREATE FULLTEXT INDEX ... FOR (n:A|B)} spans, which SQL and openCypher resolve alike (issues #10914 and #11014).
    *
    * @throws com.arcadedb.exception.SchemaException if no index carries that name
-   * @throws CommandExecutionException              if the index exists but is not a full-text type index, or is a logical index
-   *                                                none of whose per-type indexes is left
+   * @throws InvalidArgumentException               if the index exists but is not a full-text type index
+   * @throws CommandExecutionException              if the name is a logical index none of whose per-type indexes is left
    */
   public static List<TypeIndex> resolveFullTextIndexes(final Database database, final String indexName) {
     // An index name is unique across the database, so a name that is an index is not a logical one: the lookup of the logical
@@ -144,7 +149,7 @@ public class FullTextSearch {
    * index name on hand, such as the SEARCH_INDEX SQL function, whose per-row boolean semantics need the full match set.
    *
    * @throws com.arcadedb.exception.SchemaException if no index carries that name
-   * @throws CommandExecutionException              if the index exists but is not a full-text type index
+   * @throws InvalidArgumentException               if the index exists but is not a full-text type index
    */
   public static Map<RID, Float> search(final Database database, final String indexName, final String queryText) {
     return search(resolveFullTextIndex(database, indexName), queryText, -1);
@@ -201,6 +206,15 @@ public class FullTextSearch {
    */
   public static Map<RID, Float> search(final TypeIndex typeIndex, final String queryText, final int limit,
       final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter) {
+    return search(typeIndex, queryText, limit, guard, restrictedFields, ridFilter, null);
+  }
+
+  /**
+   * {@link #search(TypeIndex, String, int, WorkGuard, List, RIDFilter)} taking the postings of a disjunction of terms from
+   * {@code reuse} when an earlier search of the same statement read them, and leaving them there when it reads them.
+   */
+  public static Map<RID, Float> search(final TypeIndex typeIndex, final String queryText, final int limit,
+      final WorkGuard guard, final List<String> restrictedFields, final RIDFilter ridFilter, final FullTextPostingsReuse reuse) {
     final int effectiveLimit = limit < 1 ? -1 : limit;
     final List<LSMTreeFullTextIndex> bucketIndexes = getBucketIndexes(typeIndex);
     if (bucketIndexes.isEmpty() || (ridFilter != null && ridFilter.acceptsNothing()))
@@ -209,7 +223,7 @@ public class FullTextSearch {
     // A disjunction of terms is answered from the postings alone, read once, with one top-k threshold shared by the buckets
     // (issue #12458); every other query shape matches first and scores after
     final Map<RID, Float> disjunction = FullTextTopKSearch.search(bucketIndexes, queryText, effectiveLimit, guard, restrictedFields,
-        ridFilter);
+        ridFilter, reuse);
     if (disjunction != null)
       return disjunction;
 
@@ -338,6 +352,16 @@ public class FullTextSearch {
    * stay type-wide within each of those lookups, which is what keeps the scores comparable (issue #6414).
    */
   public static IndexCursor searchSimple(final TypeIndex typeIndex, final Object[] keys, final int limit) {
+    // A caller with no command context: the guard stops a terminated statement (issue #9894)
+    return searchSimple(typeIndex, keys, limit, WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * {@link #searchSimple(TypeIndex, Object[], int)} stopping through {@code guard} - checked while the postings are walked, the
+   * matches of the properties intersected and the answer ranked - when the statement it runs for is terminated or past its
+   * deadline. The lookup is complete before its first entry is returned, so no check between rows reaches it.
+   */
+  public static IndexCursor searchSimple(final TypeIndex typeIndex, final Object[] keys, final int limit, final WorkGuard guard) {
     final List<LSMTreeFullTextIndex> bucketIndexes = getBucketIndexes(typeIndex);
     if (bucketIndexes.isEmpty())
       return new TempIndexCursor(List.of());
@@ -345,8 +369,6 @@ public class FullTextSearch {
       throw new IllegalArgumentException("searchSimple requires a BM25 full-text index");
 
     final int effectiveLimit = limit < 1 ? -1 : limit;
-    // The literal lookup behind CONTAINSTEXT has no command context: the guard stops a terminated statement (issue #9894)
-    final WorkGuard guard = WorkGuard.forCommandDeadline(null);
 
     final List<Object[]> perProperty = LSMTreeFullTextIndex.splitPositionalKey(typeIndex.getPropertyNames(), keys);
     if (perProperty != null) {
@@ -370,8 +392,8 @@ public class FullTextSearch {
 
       return LSMTreeFullTextIndex.rankedCursor(
           LSMTreeFullTextIndex.intersectPerProperty(perProperty, propertyKey -> scoreAcrossBuckets(bucketIndexes,
-              tokensByProperty.get(propertyKey), propertyKey, -1, scoringContext, guard)),
-          keys, effectiveLimit);
+              tokensByProperty.get(propertyKey), propertyKey, -1, scoringContext, guard), guard),
+          keys, effectiveLimit, guard);
     }
 
     final Map<String, Float> scoringTokens = bucketIndexes.getFirst().getSimpleQueryTokenBoosts(keys);
@@ -393,7 +415,7 @@ public class FullTextSearch {
     for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
       mergeCursor(allResults, ftIndex.scoreBM25WithContext(null, scoringTokens, keys, limit, scoringContext, guard), guard);
 
-    return LSMTreeFullTextIndex.rankedCursor(allResults, keys, limit);
+    return LSMTreeFullTextIndex.rankedCursor(allResults, keys, limit, guard);
   }
 
   /**
@@ -409,15 +431,24 @@ public class FullTextSearch {
    * properties (see {@link #search(TypeIndex, String, int, WorkGuard, List, RIDFilter)}).
    */
   public static JSONObject explainScoring(final TypeIndex typeIndex, final String queryText, final List<String> restrictedFields) {
+    return explainScoring(typeIndex, queryText, restrictedFields, WorkGuard.forCommandDeadline(null));
+  }
+
+  /**
+   * {@link #explainScoring(TypeIndex, String, List)} stopping through {@code guard} while the terms are expanded and their
+   * postings counted, when the statement it runs for is terminated or past its deadline.
+   */
+  public static JSONObject explainScoring(final TypeIndex typeIndex, final String queryText, final List<String> restrictedFields,
+      final WorkGuard guard) {
     final List<LSMTreeFullTextIndex> bucketIndexes = getBucketIndexes(typeIndex);
     if (bucketIndexes.isEmpty() || !bucketIndexes.getFirst().isBM25())
       return null;
 
     final Map<String, Float> allTokens = collectScoringTokens(bucketIndexes, queryText, restrictedFields,
-        FullTextQueryExecutor.MAX_EXPANDED_SCORING_TERMS);
+        FullTextQueryExecutor.MAX_EXPANDED_SCORING_TERMS, guard);
     final Map<String, Float> shownTokens = firstTokens(allTokens, MAX_EXPLAIN_TERMS);
     final BM25ScoringContext context = createScoringContext(bucketIndexes,
-        scanDocumentFrequencies(bucketIndexes, shownTokens, WorkGuard.forCommandDeadline(null)));
+        scanDocumentFrequencies(bucketIndexes, shownTokens, guard));
     final FullTextIndexMetadata metadata = bucketIndexes.getFirst().getFullTextMetadata();
 
     final boolean wholeCorpus = bucketIndexes.getFirst().isCorpusReadable();
@@ -466,9 +497,8 @@ public class FullTextSearch {
   }
 
   private static Map<String, Float> collectScoringTokens(final List<LSMTreeFullTextIndex> bucketIndexes,
-      final String queryText, final List<String> restrictedFields, final int maxTerms) {
+      final String queryText, final List<String> restrictedFields, final int maxTerms, final WorkGuard guard) {
     final TreeMap<String, Float> tokens = new TreeMap<>();
-    final WorkGuard guard = WorkGuard.forCommandDeadline(null);
     final Map<FuzzyQuery, Set<String>> fuzzyExpansions = FullTextQueryExecutor.selectFuzzyExpansions(bucketIndexes, queryText, guard,
         restrictedFields);
     for (final LSMTreeFullTextIndex ftIndex : bucketIndexes)
@@ -573,16 +603,75 @@ public class FullTextSearch {
   }
 
   /**
-   * Returns the sorted names of every full-text index in the database.
+   * Returns the sorted names of the full-text indexes of the database the caller may see: those of the types the user bound to the
+   * database's context may read. No bound user (embedded usage or an internal caller) sees every index.
    */
   public static List<String> listFullTextIndexes(final Database database) {
     final List<String> names = new ArrayList<>();
+    final SecurityDatabaseUser user = SecurityHelper.currentUser(database);
 
     for (final Index index : database.getSchema().getIndexes())
-      if (index instanceof final TypeIndex typeIndex && typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT)
+      if (index instanceof final TypeIndex typeIndex && typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT
+          && SecurityHelper.canAccessIndex(database, user, typeIndex))
         names.add(typeIndex.getName());
 
     Collections.sort(names);
     return names;
+  }
+
+  /**
+   * Like {@link #resolveFullTextIndex(Database, String)}, for a caller that answers the name to whoever supplied it: an index of a
+   * type the user bound to the database's context may not read is answered as one that does not exist, whatever its kind.
+   *
+   * @throws SchemaException          if no index the caller may see carries that name
+   * @throws InvalidArgumentException if the index exists but is not a full-text type index
+   */
+  public static TypeIndex resolveReadableFullTextIndex(final Database database, final String indexName) {
+    final TypeIndex typeIndex;
+    try {
+      typeIndex = resolveFullTextIndex(database, indexName);
+    } catch (final CommandExecutionException e) {
+      throwIfNotVisible(database, indexName);
+      throw e;
+    }
+    if (!SecurityHelper.isReadable(database, typeIndex))
+      throw indexNotFound(indexName);
+    return typeIndex;
+  }
+
+  /**
+   * Like {@link #resolveFullTextIndexes(Database, String)}, with the rule of {@link #resolveReadableFullTextIndex}: a name that
+   * designates only indexes of types the caller may not read, one index or an index over several types, is answered as missing.
+   * An index over several types of which the caller may read at least one keeps all of its per-type indexes.
+   *
+   * @throws SchemaException           if no index the caller may see carries that name
+   * @throws InvalidArgumentException  if the index exists but is not a full-text type index
+   * @throws CommandExecutionException if the name is a logical index none of whose per-type indexes is left
+   */
+  public static List<TypeIndex> resolveReadableFullTextIndexes(final Database database, final String indexName) {
+    final List<TypeIndex> typeIndexes;
+    try {
+      typeIndexes = resolveFullTextIndexes(database, indexName);
+    } catch (final CommandExecutionException e) {
+      throwIfNotVisible(database, indexName);
+      throw e;
+    }
+    if (!SecurityHelper.isAnyReadable(database, typeIndexes))
+      throw indexNotFound(indexName);
+    return typeIndexes;
+  }
+
+  /** Raises the refusal of a missing index when {@code indexName} designates only indexes of types the caller may not read. */
+  private static void throwIfNotVisible(final Database database, final String indexName) {
+    final Schema schema = database.getSchema();
+    final List<? extends Index> designated = schema.existsIndex(indexName) ?
+        List.of(schema.getIndexByName(indexName)) :
+        MultiTypeIndexes.resolve(schema, indexName);
+    if (designated != null && !SecurityHelper.isAnyReadable(database, designated))
+      throw indexNotFound(indexName);
+  }
+
+  private static SchemaException indexNotFound(final String indexName) {
+    return new SchemaException("Index with name '" + indexName + "' was not found");
   }
 }

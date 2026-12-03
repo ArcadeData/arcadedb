@@ -23,10 +23,13 @@ import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
 import com.arcadedb.query.opencypher.ast.ListIndexExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.ParameterExpression;
 import com.arcadedb.query.opencypher.ast.PathPattern;
+import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
+import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
@@ -94,6 +97,25 @@ public final class RowIndependentValues {
     return false;
   }
 
+  /**
+   * Whether {@code expression}, the whole right side of an IN, is a list the statement computes ({@code range(0, $max)}, a list
+   * comprehension, a variable bound to one) rather than one the caller wrote out or passed: a parameter or a part of one, or a list
+   * literal of such values ({@code ['a', $b]}). A computed list can be far longer than the type it is matched against, and is read
+   * by a scan of the type rather than built into one key per item when it is (issues #11890, #13966); the caller's list is already
+   * in memory, and is sought.
+   */
+  public static boolean isComputedList(final Expression expression) {
+    if (isParameterDerived(expression))
+      return false;
+    if (expression instanceof ListExpression literal) {
+      for (final Expression element : literal.getElements())
+        if (!isParameterDerived(element))
+          return true;
+      return false;
+    }
+    return true;
+  }
+
   /** Whether {@code expression} can be evaluated once, without a row, and stand for its value on every row of the statement. */
   public static boolean isRowIndependent(final Expression expression) {
     if (expression == null)
@@ -114,6 +136,12 @@ public final class RowIndependentValues {
    * graph at the moment it is evaluated. A value evaluated once for a seek and once more by a filter must be one.
    */
   public static boolean isDeterministic(final Expression expression) {
+    // The shapes nearly every predicate value is written with (a literal, $param, e.src_id): a leaf has nothing to walk, and this runs
+    // once per input row of UNWIND ... MATCH (a:T) WHERE a.id = e.src_id, so it must not allocate a visitor for them
+    if (expression instanceof LiteralExpression || expression instanceof ParameterExpression
+        || expression instanceof VariableExpression || expression instanceof PropertyAccessExpression)
+      return true;
+
     final boolean[] dependent = new boolean[1];
     CypherExpressionWalker.walk(expression, new CypherExpressionWalker.Visitor() {
       @Override

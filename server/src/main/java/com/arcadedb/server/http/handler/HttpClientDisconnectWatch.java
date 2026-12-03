@@ -51,12 +51,29 @@ import java.util.logging.Level;
  * sending the request and still waits for the response cannot be told from one that left, and is taken for one that
  * left; {@code arcadedb.server.httpTerminateOnClientDisconnect=false} turns the watch off for such clients.
  * <p>
+ * The read timeout is lifted only where the watch arms, and that is not where it is needed for a TLS connection or an
+ * HTTP/2 one. Over TLS with HTTP/1.1 Undertow suspends reads while the request runs, so no read timer fires and a long
+ * statement is answered. An HTTP/2 connection keeps reading frames while a stream waits, so a client that speaks it, with
+ * no frame to send until the answer arrives, loses the connection to the read timeout one {@code socketTimeout} into the
+ * statement (issue #12442). The follower-to-leader forwards of a cluster are therefore sent on HTTP/1.1
+ * ({@link LeaderDial#FORWARD_HTTP_VERSION}).
+ * <p>
  * <b>Why the swap is safe.</b> Undertow suspends reads on the connection once it has parsed the request and resumes them
  * only when the exchange completes, and the watch is disarmed before that, under the same monitor its reads take: when
  * the statement's entry closes, before a buffered response is written, or - for an answer the handler streams itself,
  * which completes the exchange inside the handler - by an exchange-completion listener, which Undertow runs before it
  * hands the connection to the next request. No read of the watch can therefore overlap Undertow's own, and bytes the
  * watch did read are back in the connection before Undertow looks for the next request.
+ * <p>
+ * <b>Never without a listener.</b> The connection is handed back with a listener that does nothing rather than with none,
+ * even though none is what the watch finds on it: Undertow removes the listener once a request body has been read. XNIO
+ * answers a read event on a channel without a listener by suspending its reads, on the I/O thread, and it looks the listener
+ * up when the event is dispatched, which can be well after the selector reported it: a key selected while another connection
+ * of the same I/O thread was being closed is dispatched one turn later. Since the watch resumes reads while the request
+ * runs, such an event can be on its way when the watch is disarmed. Finding no listener, the I/O thread suspended the reads,
+ * and when it did so after Undertow had resumed them for the next request, that request was never read: it stayed in the
+ * socket with the connection open and the I/O thread idle, until the client gave up (issue #14296). Undertow sets its own
+ * listener before every resume, so the one that does nothing is never the one a request is waited for with.
  * <p>
  * <b>The read timeout.</b> The connection carries {@code arcadedb.network.socketTimeout} as its read timeout, which
  * Undertow enforces with a timer while reads are resumed: once that much time passes with no byte from the client, it fails
@@ -79,6 +96,14 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 final class HttpClientDisconnectWatch implements ChannelListener<ConduitStreamSourceChannel> {
+  /**
+   * What the connection is handed back with when it had no listener: see "Never without a listener" in the class comment.
+   * Reads are suspended when it is installed and Undertow replaces it before it resumes them, so the only events it can
+   * receive are the ones dispatched late, which have nothing to do.
+   */
+  private static final ChannelListener<ConduitStreamSourceChannel> NO_LISTENER = ignored -> {
+  };
+
   private final HttpServerConnection                                   connection;
   private final ConduitStreamSourceChannel                             channel;
   private final StreamSourceConduit                                    socket;
@@ -96,7 +121,9 @@ final class HttpClientDisconnectWatch implements ChannelListener<ConduitStreamSo
     this.connection = connection;
     this.channel = connection.getChannel().getSourceChannel();
     this.socket = connection.getOriginalSourceConduit();
-    this.previous = channel.getReadListener();
+    // Null once Undertow has read a request body: never put back as such, a read event dispatched late would suspend reads
+    final ChannelListener<? super ConduitStreamSourceChannel> current = channel.getReadListener();
+    this.previous = current != null ? current : NO_LISTENER;
     this.runningQuery = runningQuery;
   }
 

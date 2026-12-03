@@ -44,6 +44,7 @@ import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.utility.LRUCache;
@@ -51,6 +52,7 @@ import com.arcadedb.utility.LongHashSet;
 import com.arcadedb.utility.LongObjectHashMap;
 
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -199,6 +201,12 @@ public class GraphBatch implements AutoCloseable {
    */
   private static final int DEFAULT_MAX_DEFERRED_INCOMING_EDGES = 5_000_000;
 
+  /**
+   * Edges the per-edge buffers have room for when the batch is built. They double from here up to the batch size, as edges
+   * are handed over.
+   */
+  private static final int INITIAL_EDGE_BUFFER_CAPACITY = 4_096;
+
   /** {@link #declaredPropertyFlags}: the edge type declares at least one property, own or inherited. */
   private static final int TYPE_DECLARES_PROPERTIES = 1;
 
@@ -257,7 +265,7 @@ public class GraphBatch implements AutoCloseable {
   private final AtomicInteger incomingEdgeCommitAttempt = new AtomicInteger(0);
 
   // --- Edge buffer: flat arrays for minimal GC pressure ---
-  // Each edge occupies one slot across these parallel arrays.
+  // Each edge occupies one slot across these parallel arrays. They grow up to batchSize, see growEdgeBuffers().
   private int[]      edgeSrcBucketIds;
   private long[]     edgeSrcPositions;
   private int[]      edgeDstBucketIds;
@@ -477,32 +485,23 @@ public class GraphBatch implements AutoCloseable {
     this.preAllocateEdgeChunks = preAllocateEdgeChunks;
     this.parallelFlush = parallelFlush;
 
-    // Allocate edge buffers
-    edgeSrcBucketIds = new int[batchSize];
-    edgeSrcPositions = new long[batchSize];
-    edgeDstBucketIds = new int[batchSize];
-    edgeDstPositions = new long[batchSize];
-    edgeTypeBucketIds = new int[batchSize];
-    edgeHasProperties = new boolean[batchSize];
-    edgeIsLightweight = new boolean[batchSize];
-    edgeIsBidirectional = new boolean[batchSize];
-    edgeEndpointHints = new byte[batchSize];
-    edgeProperties = new Object[batchSize][];
-    sortIndex = new int[batchSize];
-    mergeTmp = new int[batchSize / 2 + 1];
+    // Allocate edge buffers: the batch size is when to flush, not what to set aside before any edge has arrived
+    final int capacity = Math.min(batchSize, INITIAL_EDGE_BUFFER_CAPACITY);
+    edgeSrcBucketIds = new int[capacity];
+    edgeSrcPositions = new long[capacity];
+    edgeDstBucketIds = new int[capacity];
+    edgeDstPositions = new long[capacity];
+    edgeTypeBucketIds = new int[capacity];
+    edgeHasProperties = new boolean[capacity];
+    edgeIsLightweight = new boolean[capacity];
+    edgeIsBidirectional = new boolean[capacity];
+    edgeEndpointHints = new byte[capacity];
+    edgeProperties = new Object[capacity][];
+    sortIndex = new int[capacity];
+    mergeTmp = new int[capacity / 2 + 1];
     edgeCount = 0;
 
-    // Allocate deferred incoming edge buffers (start with batchSize, grows dynamically)
-    if (bidirectional) {
-      final int initialInCapacity = batchSize;
-      inEdgeBucketIds = new int[initialInCapacity];
-      inEdgePositions = new long[initialInCapacity];
-      inVertexBucketIds = new int[initialInCapacity];
-      inVertexPositions = new long[initialInCapacity];
-      inDstBucketIds = new int[initialInCapacity];
-      inDstPositions = new long[initialInCapacity];
-      inDstHasNoInEdges = new boolean[initialInCapacity];
-    }
+    // The deferred incoming edge buffers are allocated by the first flush that has something to defer
     inEdgeCount = 0;
 
     // Allocate temp arrays for vectorized segment writes
@@ -534,7 +533,7 @@ public class GraphBatch implements AutoCloseable {
       savedThreadWALFlush = tx.getThreadWALFlush();
     } else {
       savedUseWAL = database.getConfiguration().getValueAsBoolean(GlobalConfiguration.TX_WAL);
-      savedWALFlush = WALFile.getWALFlushType(database.getConfiguration().getValueAsInteger(GlobalConfiguration.TX_WAL_FLUSH));
+      savedWALFlush = WALFile.getWALFlushType(database.getConfiguration());
       savedThreadUseWAL = null;
       savedThreadWALFlush = null;
     }
@@ -875,19 +874,10 @@ public class GraphBatch implements AutoCloseable {
           + "' does not declare LIGHTWEIGHT, so a batch built with withLightEdges(true) cannot store its property-less edges as light edges. "
           + "Declare the type with CREATE EDGE TYPE " + edgeTypeName + " LIGHTWEIGHT, or build the batch without withLightEdges(true)");
 
-    final int idx = edgeCount;
-    edgeSrcBucketIds[idx] = sourceVertexRID.getBucketId();
-    edgeSrcPositions[idx] = sourceVertexRID.getPosition();
-    edgeDstBucketIds[idx] = destVertexRID.getBucketId();
-    edgeDstPositions[idx] = destVertexRID.getPosition();
-    edgeTypeBucketIds[idx] = typeBucketId;
-
     // an empty Map is how a caller sends no properties, as on Vertex.newEdge() (issue #8934)
     final boolean hasProps = GraphEngine.describesProperties(edgeProperties);
     if (typeIsLightweight && hasProps)
-      throw new IllegalArgumentException("Edge type '" + edgeTypeName
-          + "' is declared LIGHTWEIGHT, so its edges cannot have properties. Use a regular edge type if the edge "
-          + "needs to carry data");
+      throw GraphEngine.lightweightEdgeCannotHaveProperties(edgeTypeName);
 
     // A LIGHTWEIGHT type is stored lightweight whatever the builder was told: the storage shape belongs to the
     // schema, and withLightEdges() is only the legacy per-batch override for types that do not declare one.
@@ -895,13 +885,30 @@ public class GraphBatch implements AutoCloseable {
     // edge without properties too (issue #9019). Types with only optional properties keep their compact property-less edges.
     final boolean isLightweight = typeIsLightweight || (lightEdges && !hasProps && !typeAppliesSchemaToEmptyEdge(edgeTypeName));
 
-    // A light edge allocates no record, so the bulk record writer never checks CREATE_RECORD for it (issue #9619): refused
-    // here, BEFORE it is buffered, so nothing is left for a later flush to write. Checked per edge, not cached per batch: the
-    // user bound to the thread can change between two calls, and the check (a no-op without security, a context lookup
-    // and an array read with it) costs about what the type-cache lookups above already do.
-    if (isLightweight)
-      database.checkPermissionsOnFile(typeBucketId, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+    // A light edge allocates no record, so the bulk record writer never checks CREATE_RECORD for it (issue #9619), and that
+    // writer asks for a record-backed edge only when the flush reaches it: refused here, BEFORE the edge is buffered, so
+    // nothing is left for a later flush to write. Checked per edge, not cached per batch: the user bound to the thread can
+    // change between two calls, and the check (a no-op without security, a context lookup and an array read with it) costs
+    // about what the type-cache lookups above already do.
+    database.checkPermissionsOnFile(typeBucketId, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
 
+    // The edge is linked into the edge lists of its endpoints, which belong to their vertex types: the same update grant an
+    // edge created one at a time through Vertex.newEdge() needs on them, asked here for the same reason as the create grant
+    // above. Only a bidirectional type keeps an incoming side, so only then is the destination written.
+    database.checkPermissionsOnFile(sourceVertexRID.getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+    if (typeIsBidirectional && destVertexRID.getBucketId() != sourceVertexRID.getBucketId())
+      database.checkPermissionsOnFile(destVertexRID.getBucketId(), SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
+
+    // After the check: only an edge that is going to be buffered makes the buffers grow
+    if (edgeCount == edgeSrcBucketIds.length)
+      growEdgeBuffers();
+
+    final int idx = edgeCount;
+    edgeSrcBucketIds[idx] = sourceVertexRID.getBucketId();
+    edgeSrcPositions[idx] = sourceVertexRID.getPosition();
+    edgeDstBucketIds[idx] = destVertexRID.getBucketId();
+    edgeDstPositions[idx] = destVertexRID.getPosition();
+    edgeTypeBucketIds[idx] = typeBucketId;
     edgeHasProperties[idx] = hasProps;
     this.edgeProperties[idx] = hasProps ? propertyPairs(edgeProperties) : null;
     edgeIsLightweight[idx] = isLightweight;
@@ -912,6 +919,60 @@ public class GraphBatch implements AutoCloseable {
 
     if (edgeCount >= batchSize)
       flush();
+  }
+
+  /**
+   * Doubles the per-edge buffers, up to {@link #batchSize}.
+   * <p>
+   * {@code edgeSrcBucketIds} is replaced last: its length is what {@link #newEdgeWithHints} compares against, so an
+   * allocation that fails leaves the capacity as it was.
+   */
+  private void growEdgeBuffers() {
+    final int capacity = (int) Math.min(batchSize, edgeSrcBucketIds.length * 2L);
+
+    edgeSrcPositions = Arrays.copyOf(edgeSrcPositions, capacity);
+    edgeDstBucketIds = Arrays.copyOf(edgeDstBucketIds, capacity);
+    edgeDstPositions = Arrays.copyOf(edgeDstPositions, capacity);
+    edgeTypeBucketIds = Arrays.copyOf(edgeTypeBucketIds, capacity);
+    edgeHasProperties = Arrays.copyOf(edgeHasProperties, capacity);
+    edgeIsLightweight = Arrays.copyOf(edgeIsLightweight, capacity);
+    edgeIsBidirectional = Arrays.copyOf(edgeIsBidirectional, capacity);
+    edgeEndpointHints = Arrays.copyOf(edgeEndpointHints, capacity);
+    edgeProperties = Arrays.copyOf(edgeProperties, capacity);
+
+    // Scratch space of a flush: nothing to carry over
+    sortIndex = new int[capacity];
+    if (mergeTmp.length < capacity / 2 + 1)
+      mergeTmp = new int[capacity / 2 + 1];
+
+    edgeSrcBucketIds = Arrays.copyOf(edgeSrcBucketIds, capacity);
+  }
+
+  /**
+   * Refuses a RID that does not name an existing vertex, for a caller that takes the endpoints of its edges from outside
+   * (an HTTP or gRPC payload naming {@code #bucket:position}) and has to answer a bad one as a client error BEFORE the edge
+   * is buffered. {@link #newEdge} takes its endpoints on trust ("must be already persisted"), and a flush or the close of a
+   * batch that was handed one that is not leaves the whole batch behind it unreachable: the edge records exist (the record
+   * count answers for them), no vertex's edge list leads to them, and the failure surfaces as a raw
+   * {@link RecordNotFoundException} or {@link ClassCastException} from deep inside the connect pass (issue #12895).
+   * <p>
+   * Not called by {@link #newEdge} itself: the endpoints of a payload's own temporary ids are vertices this batch created,
+   * and one record lookup per endpoint of every edge of a load of millions would be paid for nothing.
+   *
+   * @throws RecordNotFoundException  when the record does not exist: what every protocol answers as a missing record, so a
+   *                                  caller whose RID came from its client re-raises it as the client error it is (the record
+   *                                  the request names is not the resource it addresses)
+   * @throws IllegalArgumentException when the RID is null or the record is not a vertex
+   */
+  public void requireVertex(final RID rid) {
+    if (rid == null)
+      throw new IllegalArgumentException("Vertex RID is null");
+    if (!database.existsRecord(rid))
+      throw new RecordNotFoundException("Vertex " + rid + " does not exist", rid);
+    final DocumentType type = database.getSchema().getTypeByBucketId(rid.getBucketId());
+    if (!(type instanceof VertexType))
+      throw new IllegalArgumentException(
+          "Record " + rid + " is not a vertex" + (type != null ? ": it belongs to the " + type.getName() + " type" : ""));
   }
 
   /**
@@ -999,6 +1060,10 @@ public class GraphBatch implements AutoCloseable {
     flushDurableOutRanges = null;
 
     try {
+      // The user bound to the thread is not necessarily the one that buffered these edges: the update grant of the vertex types
+      // they connect is asked again before anything is written or committed, so a refusal leaves nothing behind
+      checkBufferedEndpointGrants();
+
       // --- PHASE 1: Create edge records for edges that need them (non-light) ---
       // Hoisted out of PHASE 1 so the failure paths in PHASE 3 can reclaim the records this flush created but
       // never linked (issue #6083 item 2).
@@ -1106,6 +1171,33 @@ public class GraphBatch implements AutoCloseable {
       edgeCount = 0;
       throw e;
     }
+  }
+
+  /**
+   * Asks the update grant of every vertex type the buffered edges write to: the source vertices, whose out edge lists they join,
+   * and the destination vertices of the edges of a bidirectional type, whose incoming edge lists they join. Once per bucket.
+   */
+  private void checkBufferedEndpointGrants() {
+    final BitSet asked = new BitSet();
+    for (int i = 0; i < edgeCount; i++) {
+      askEndpointGrantOnce(asked, edgeSrcBucketIds[i]);
+      if (edgeIsBidirectional[i])
+        askEndpointGrantOnce(asked, edgeDstBucketIds[i]);
+    }
+  }
+
+  /** The same, for the destination vertices of the first {@code count} deferred incoming edges. */
+  private void checkDeferredIncomingGrants(final int count) {
+    final BitSet asked = new BitSet();
+    for (int i = 0; i < count; i++)
+      askEndpointGrantOnce(asked, inDstBucketIds[i]);
+  }
+
+  private void askEndpointGrantOnce(final BitSet asked, final int bucketId) {
+    if (asked.get(bucketId))
+      return;
+    asked.set(bucketId);
+    database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
   }
 
   /**
@@ -1407,8 +1499,13 @@ public class GraphBatch implements AutoCloseable {
       final Object value = props[p * 2 + 1];
       // A null carries the null tag: the declared tag would promise bytes that never follow
       byte type = value == null ? BinaryTypes.TYPE_NULL : template.typeFlags[p];
-      if (type == -1)
+      if (type == -1) {
         type = BinaryTypes.getTypeFromValue(value, null);
+        if (type == -1)
+          // A VALUE THE SERIALIZER CANNOT WRITE (getTypeFromValue LOGGED IT): THE PROPERTY IS ALREADY IN THE HEADER, SO IT IS STORED AS
+          // NULL, AS A LIST OR MAP ENTRY OF THAT KIND IS. WRITING THE -1 TAG LEFT A RECORD NO READ COULD DECODE (ISSUE #12624)
+          type = BinaryTypes.TYPE_NULL;
+      }
 
       // Write type tag + value
       buffer.putByte(type);
@@ -1522,6 +1619,10 @@ public class GraphBatch implements AutoCloseable {
     // empty, silently breaking the contract of small primary records (issue #9814). Such a type takes the ordinary save() path,
     // the one a multi-type flush already takes.
     if (singleBucket && (bucketTypeFlags.get(firstBucket) & TYPE_DECLARES_EXTERNAL) == 0) {
+      // Asked again before the buffer is serialized: the user bound to the thread when the edges were buffered is not
+      // necessarily the one flushing them
+      database.checkPermissionsOnFile(firstBucket, SecurityDatabaseUser.ACCESS.CREATE_RECORD);
+
       // Serialize all edge records using templates
       final Binary[] serializedBuffers = new Binary[nonLightCount];
 
@@ -1712,6 +1813,12 @@ public class GraphBatch implements AutoCloseable {
         // Batch-update all vertex head chunk pointers in one pass
         if (!deferredHeads.isEmpty())
           batchUpdateVertexHeadChunks();
+      } catch (final RuntimeException | Error e) {
+        // Whatever transaction a failed step above left open is the batch's own: close() refuses a caller's transaction
+        // while anything is pending, and with nothing pending none of the steps above runs. Each step rolls back what
+        // it opened itself, this covers what they did not catch (an Error)
+        rollbackOpenTransaction(e);
+        throw e;
       } finally {
         // Restore database settings, even on an exceptional exit (issue #5378)
         restoreDatabaseSettings();
@@ -1950,33 +2057,51 @@ public class GraphBatch implements AutoCloseable {
     final long[] sortedKeys = deferredHeads.keys();
     Arrays.parallelSort(sortedKeys);
 
-    beginTx();
-    int updated = 0;
-
+    // Asked for every bucket before the first vertex is written, so a refusal leaves no vertex updated. The keys are sorted, and
+    // the bucket is their high part: the vertices of one bucket are consecutive
+    int askedBucket = -1;
     for (final long vertexKey : sortedKeys) {
       final int bucketId = (int) (vertexKey >>> 40);
-      final long position = vertexKey & 0xFFFFFFFFFFL;
-
-      MutableVertex vertex = ((Vertex) database.lookupByRID(new RID(bucketId, position), true)).modify();
-
-      final RID outHead = deferredHeads.getOut(vertexKey);
-      if (outHead != null)
-        vertex.setOutEdgesHeadChunk(outHead);
-
-      final RID inHead = deferredHeads.getIn(vertexKey);
-      if (inHead != null)
-        vertex.setInEdgesHeadChunk(inHead);
-
-      database.updateRecord(vertex);
-      updated++;
-
-      if (commitEvery > 0 && updated % commitEvery == 0) {
-        database.commit();
-        beginTx();
+      if (bucketId != askedBucket) {
+        askedBucket = bucketId;
+        database.checkPermissionsOnFile(bucketId, SecurityDatabaseUser.ACCESS.UPDATE_RECORD);
       }
     }
 
-    database.commit();
+    beginTx();
+    int updated = 0;
+
+    try {
+      for (final long vertexKey : sortedKeys) {
+        final int bucketId = (int) (vertexKey >>> 40);
+        final long position = vertexKey & 0xFFFFFFFFFFL;
+
+        MutableVertex vertex = ((Vertex) database.lookupByRID(new RID(bucketId, position), true)).modify();
+
+        final RID outHead = deferredHeads.getOut(vertexKey);
+        if (outHead != null)
+          vertex.setOutEdgesHeadChunk(outHead);
+
+        final RID inHead = deferredHeads.getIn(vertexKey);
+        if (inHead != null)
+          vertex.setInEdgesHeadChunk(inHead);
+
+        database.updateRecord(vertex);
+        updated++;
+
+        if (commitEvery > 0 && updated % commitEvery == 0) {
+          database.commit();
+          beginTx();
+        }
+      }
+
+      database.commit();
+    } catch (final RuntimeException | Error e) {
+      // The transaction is the batch's own (see close()): it must not outlive the failure on the caller's thread. The deferred
+      // heads are kept, and writing all of them again is idempotent
+      rollbackOpenTransaction(e);
+      throw e;
+    }
     deferredHeads.clear();
     knownNewVertexKeys.clear();
 
@@ -1997,6 +2122,21 @@ public class GraphBatch implements AutoCloseable {
     final TransactionContext tx = database.getTransaction();
     tx.setUseWALForThisTransaction(useWAL);
     tx.setWALFlush(walFlush);
+  }
+
+  /**
+   * Rolls back the transaction a failed step of the batch left open on this thread, so the failure does not leave it behind for
+   * the next caller of the thread. Only for a step that ran in a transaction the batch began itself. A failure of the rollback
+   * itself is attached to {@code failure}, which is the one the caller has to see.
+   */
+  private void rollbackOpenTransaction(final Throwable failure) {
+    if (!database.isTransactionActive())
+      return;
+    try {
+      database.rollback();
+    } catch (final RuntimeException rollbackError) {
+      failure.addSuppressed(rollbackError);
+    }
   }
 
   /**
@@ -2205,10 +2345,10 @@ public class GraphBatch implements AutoCloseable {
       final boolean throughSortIndex) {
     if (from >= to)
       return;
-    // An earlier in-flush drain (issue #5664) frees these arrays at the end of connectDeferredIncomingEdges();
-    // re-allocate at the same initial size the constructor would have used.
+    // Allocated by the first flush, and again after a drain released them (issue #5664 frees these arrays at the end of
+    // connectDeferredIncomingEdges()): as big as the edge buffers, which hold every range a flush can pass here.
     if (inEdgeBucketIds == null) {
-      final int initialInCapacity = batchSize;
+      final int initialInCapacity = edgeSrcBucketIds.length;
       inEdgeBucketIds = new int[initialInCapacity];
       inEdgePositions = new long[initialInCapacity];
       inVertexBucketIds = new int[initialInCapacity];
@@ -2274,6 +2414,11 @@ public class GraphBatch implements AutoCloseable {
     // of the loop below, against their own freshly-built index.
     while (inEdgeCount > 0) {
       final int prefix = inEdgesDrainPrefix > 0 ? inEdgesDrainPrefix : inEdgeCount;
+
+      // The incoming edge lists of the destination vertices are written from here on, by whichever user is bound now, which is
+      // not necessarily the one that buffered the edges: asked before the first segment is written, and before the pin below
+      checkDeferredIncomingGrants(prefix);
+
       inEdgesDrainPrefix = prefix;
 
       LogManager.instance().log(this, Level.INFO,
@@ -2447,6 +2592,9 @@ public class GraphBatch implements AutoCloseable {
         // Just an accelerator cache - evicting is always safe, forces a fallback to the IN side of deferredHeads or the disk.
         inChunkRIDCache.remove(key);
       });
+      // The transaction is the batch's own (flush() and close() refuse a caller's): it must not outlive the failure on the
+      // caller's thread
+      rollbackOpenTransaction(e);
       throw e;
     }
   }
@@ -3839,7 +3987,12 @@ public class GraphBatch implements AutoCloseable {
 
   public static class Builder {
     private static final int MIN_BATCH_SIZE = 100_000;
-    private static final int MAX_BATCH_SIZE = 5_000_000;
+
+    /**
+     * Largest batch size {@link #withExpectedEdgeCount(int)} picks, and the largest one the server protocols take from a
+     * client. An embedded application can ask for more with {@link #withBatchSize(int)}.
+     */
+    public static final int MAX_BATCH_SIZE = 5_000_000;
 
     private final DatabaseInternal database;
     private final LocalDatabase    guardOwner;
@@ -3868,7 +4021,8 @@ public class GraphBatch implements AutoCloseable {
 
     /**
      * Maximum number of edges buffered before an automatic flush. Default: 100,000.
-     * Overrides any auto-tuning from {@link #withExpectedEdgeCount(int)}.
+     * Overrides any auto-tuning from {@link #withExpectedEdgeCount(int)}. The buffers grow as edges arrive: a batch
+     * that receives fewer edges does not take the memory of this size.
      */
     public Builder withBatchSize(final int batchSize) {
       if (batchSize <= 0)

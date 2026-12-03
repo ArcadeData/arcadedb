@@ -719,6 +719,13 @@ public class EdgeLinkedList {
     if (tx != null && tx.getWrittenRecord(chunkRID) instanceof EdgeSegment written)
       return written;
     final LocalBucket bucket = (LocalBucket) database.getSchema().getBucketById(chunkRID.getBucketId());
+    // #12644: a chunk the committed page has and the transaction's own image of its page does not (the image predates the commit
+    // that created it) can be read, but not written: the write goes through that image. Refused here, at the statement, rather
+    // than at the commit, and with the reason: a retry starts from the current page
+    if (bucket.isRecordHiddenByOwnPageImage(chunkRID))
+      throw new ConcurrentModificationException(
+          "Edge list " + direction + " chunk " + chunkRID + " of vertex " + vertex.getIdentity()
+              + " is not in the transaction's own copy of its page, which predates the commit that created it. Please retry the operation");
     try {
       bucket.fetchPageInTransaction(chunkRID);
       // Read THROUGH the anchored page, bypassing the record cache: a cached copy read before the anchor can be
@@ -862,7 +869,7 @@ public class EdgeLinkedList {
       if (tx != null)
         tx.poisonEdgeAppendPage(current.getIdentity());
       updateRewrittenSegment(database, prevBrowsed);
-      current.delete();
+      database.getGraphEngine().deleteEdgeListRecord(current);
       // A WALK OF THIS LIST STILL GOING MAY HOLD THE SEGMENT IN FRONT AS IT WAS BEFORE THE RELINK: IT GOES ON WHERE THE CHAIN NOW
       // GOES (#11234)
       if (tx != null)
@@ -893,7 +900,8 @@ public class EdgeLinkedList {
   }
 
   public void deleteAll() {
-    final TransactionContext tx = ((DatabaseInternal) vertex.getDatabase()).getTransactionIfExists();
+    final DatabaseInternal database = (DatabaseInternal) vertex.getDatabase();
+    final TransactionContext tx = database.getTransactionIfExists();
     EdgeSegment current = lastSegment;
     final ChainCycleGuard guard = newExactCycleGuard();
     final char walkMark = walkMark();
@@ -904,7 +912,7 @@ public class EdgeLinkedList {
       // (uniformly enforces the "every non-append edge-list write poisons its page" invariant).
       if (tx != null)
         tx.poisonEdgeAppendPage(current.getIdentity());
-      current.delete();
+      database.getGraphEngine().deleteEdgeListRecord(current);
       // THE WHOLE LIST GOES: A WALK OF IT STILL GOING ENDS WHERE IT WOULD HAVE STEPPED ONTO A DELETED SEGMENT (#11234)
       if (tx != null)
         tx.edgeSegmentDeleted(current.getIdentity(), null);

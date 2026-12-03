@@ -75,7 +75,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Staying up must not mean honouring credentials the operator has just revoked, which is the other half of the
  * fix: {@code ServerSecurity.applyReplicatedUsers} publishes the new list in memory BEFORE reporting the write
  * failure, so the revocation is effective here immediately and only its durability is outstanding. That half is
- * covered by {@code Issue7137ReplicatedUsersAppliedOnWriteFailureTest} in the server module; this class covers
+ * covered by {@code ReplicatedSecurityEntryTest.UsersAppliedOnWriteFailure} in the server module; this class covers
  * the node not halting.
  * <p>
  * The empty {@code databaseName} the codec gives this entry is what routed the failure into the node-wide
@@ -138,7 +138,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * a users entry, so nothing about it repairs the users document. Issue #7252 pinned that outcome as the behaviour; this
  * pins the replacement. The failure is reported through {@code ServerSecurity.isReplicatedDocumentDurable}, answered
  * here from the same flag the fake's write flips, so the test exercises the state machine's reading of it rather than
- * the file layer, which {@code Issue7752ReplicatedSecurityReplayTest} in the {@code server} module covers.
+ * the file layer, which {@code ReplicatedSecurityEntryTest.ReplayAfterFailedWrite} in the {@code server} module covers.
  */
 class SecurityEntryApplyFailureTest {
 
@@ -733,14 +733,13 @@ class SecurityEntryApplyFailureTest {
   /**
    * A forced seed the leader could not fully commit is retried like a transient failure, so the catch-up's bounded
    * backoff asks again instead of the node waiting, with its stale files, for a trigger a quiet cluster may never send.
-   * An ordinary catch-up with failed seeds stays answered: retrying it would only resubmit what the leader reported.
+   * Since issue #13447 an ordinary catch-up with failed seeds is retried the same way: the answer no longer depends on
+   * whether the seed was forced.
    */
   @Test
   void aForcedSeedTheLeaderCouldNotCommitIsRetried() {
-    assertThat(SecurityCatchUp.outcomeOfAnswer(true, List.of("users"))).isEqualTo(SecurityCatchUp.Outcome.TRANSIENT_FAILURE);
-    assertThat(SecurityCatchUp.outcomeOfAnswer(true, List.of())).isEqualTo(SecurityCatchUp.Outcome.ASKED);
-    assertThat(SecurityCatchUp.outcomeOfAnswer(false, List.of("users"))).isEqualTo(SecurityCatchUp.Outcome.ASKED);
-    assertThat(SecurityCatchUp.outcomeOfAnswer(false, List.of())).isEqualTo(SecurityCatchUp.Outcome.ASKED);
+    assertThat(SecurityCatchUp.outcomeOfAnswer(List.of("users"))).isEqualTo(SecurityCatchUp.Outcome.TRANSIENT_FAILURE);
+    assertThat(SecurityCatchUp.outcomeOfAnswer(List.of())).isEqualTo(SecurityCatchUp.Outcome.ASKED);
   }
 
   // Regression for #7752: the forced seed survives a restart

@@ -30,6 +30,7 @@ import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.ValidationException;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -665,7 +666,7 @@ class PropertyDefinitionRulesTest {
 
       // the stored value is checked against the new bound, and a value that is no array is reported, not a crash
       assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY T.p ARRAY_OF_FLOATS (max 3)")).isInstanceOf(
-          CommandExecutionException.class).hasMessageContaining("not an array");
+          ValidationException.class).hasMessageContaining("not an array");
       assertThat(database.getSchema().getType("T").existsProperty("p")).isFalse();
     }
 
@@ -692,7 +693,7 @@ class PropertyDefinitionRulesTest {
       database.command("sql", "CREATE PROPERTY T.p ARRAY_OF_INTEGERS");
       database.transaction(() -> database.newDocument("T").set("p", new int[] { 1, 2, 3 }).save());
 
-      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY T.p MAX 2")).isInstanceOf(CommandExecutionException.class);
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY T.p MAX 2")).isInstanceOf(ValidationException.class);
       assertThat(database.getSchema().getType("T").getProperty("p").getMax()).isNull();
 
       database.command("sql", "ALTER PROPERTY T.p MAX 3");
@@ -702,13 +703,14 @@ class PropertyDefinitionRulesTest {
     @Test
     void createPropertyWithUnreadableIntegerBoundIsRefused() {
       database.command("sql", "CREATE DOCUMENT TYPE T");
+      // the setter's refusal, passed on as it is rather than under a wrapper repeating its message (issue #12809)
       assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY T.p INTEGER (max 'abc')")).isInstanceOf(
-          CommandExecutionException.class).hasMessageContaining("abc");
+          IllegalArgumentException.class).hasMessageContaining("abc");
       assertThat(database.getSchema().getType("T").existsProperty("p")).isFalse();
 
       // a bound the write path would parse as an int, not just one convert() could round
       assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY T.p INTEGER (min '3.5')")).isInstanceOf(
-          CommandExecutionException.class);
+          IllegalArgumentException.class);
       assertThat(database.getSchema().getType("T").existsProperty("p")).isFalse();
 
       database.command("sql", "CREATE PROPERTY T.p INTEGER (max 3)");
@@ -719,7 +721,7 @@ class PropertyDefinitionRulesTest {
     void createPropertyWithUnreadableDateBoundIsRefused() {
       database.command("sql", "CREATE DOCUMENT TYPE T");
       assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY T.p DATETIME (min 'yesterday')")).isInstanceOf(
-          CommandExecutionException.class).hasMessageContaining("yesterday");
+          IllegalArgumentException.class).hasMessageContaining("yesterday");
       assertThat(database.getSchema().getType("T").existsProperty("p")).isFalse();
 
       database.command("sql", "CREATE PROPERTY T.p DATETIME (min '2020-01-01 00:00:00')");
@@ -841,6 +843,229 @@ class PropertyDefinitionRulesTest {
       assertThat(p.getMax()).isNull();
       assertThat(d.getMin()).isNull();
       database.transaction(() -> database.newDocument("T").set("p", 1).set("d", "2026-10-03 10:00:00").save());
+    }
+  }
+
+  /**
+   * Regression for #12958: a CREATE PROPERTY refused for its OF type registered the property name in the dictionary first (a
+   * commit of its own), so the refused statement still changed the database: an append-only dictionary entry no type declares,
+   * and on a Raft leader a page change that quarantined the node. The OF type is now checked before the name is registered.
+   */
+  @Nested
+  class RefusedOfTypeRegistersNoName extends TestHelper {
+
+    @Test
+    void aPropertyOfAMissingTypeIsRefusedBeforeItsNameReachesTheDictionary() {
+      final DocumentType doc = database.getSchema().createDocumentType("Doc12958");
+
+      assertThatThrownBy(() -> doc.createProperty("emb12958", Type.EMBEDDED, "NoSuchType12958")).isInstanceOf(SchemaException.class)
+          .hasMessageContaining("NoSuchType12958");
+      assertThatThrownBy(() -> doc.createProperty("link12958", Type.LINK, "NoSuchType12958")).isInstanceOf(SchemaException.class);
+      assertThatThrownBy(() -> doc.createProperty("list12958", Type.LIST, "NoSuchType12958")).isInstanceOf(SchemaException.class);
+      assertThatThrownBy(() -> doc.createProperty("map12958", Type.MAP, "NoSuchType12958")).isInstanceOf(SchemaException.class);
+      assertThatThrownBy(() -> database.command("sql", "CREATE PROPERTY Doc12958.sql12958 EMBEDDED OF NoSuchType12958"))
+          .hasStackTraceContaining("NoSuchType12958");
+
+      for (final String name : new String[] { "emb12958", "link12958", "list12958", "map12958", "sql12958" }) {
+        assertThat(doc.existsProperty(name)).as("property %s", name).isFalse();
+        assertThat(database.getSchema().getDictionary().getIdByName(name, false)).as("dictionary entry of %s", name).isEqualTo(-1);
+      }
+    }
+
+    @Test
+    void aScalarOfIsStillNormalisedAndAnExistingTypeStillAccepted() {
+      final DocumentType doc = database.getSchema().createDocumentType("Doc12958");
+      database.getSchema().createDocumentType("Sub12958");
+
+      assertThat(doc.createProperty("tags", Type.LIST, "string").getOfType()).isEqualTo("STRING");
+      assertThat(doc.createProperty("sub", Type.EMBEDDED, "Sub12958").getOfType()).isEqualTo("Sub12958");
+    }
+  }
+
+  /**
+   * Issue #12930: a rename moves the property's constraints to the new name and leaves the values under the old one (#7589), so
+   * renaming a MANDATORY property of a type with records left every record violating it and refused every later update of them. The
+   * rename is refused like {@code ALTER PROPERTY ... MANDATORY true} over the same records, and is still accepted when no stored
+   * record would violate the constraints under the new name.
+   */
+  @Nested
+  class RenameConstrainedProperty extends TestHelper {
+
+    // Regression: #12930
+    @Test
+    void aMandatoryPropertyWithRecordsIsNotRenamed() {
+      database.command("sql", "CREATE DOCUMENT TYPE R");
+      database.command("sql", "CREATE PROPERTY R.old INTEGER (mandatory true)");
+      database.transaction(() -> database.command("sql", "INSERT INTO R SET old = 1"));
+      assertThat(dictionaryIdOf("new")).as("no record and no property holds the new name yet").isNegative();
+
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY R.old NAME new")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("Cannot rename property 'R.old' to 'new': record #").hasMessageContaining("violates it")
+          .hasMessageContaining("property 'R.new' is mandatory");
+
+      assertSchemaUnchanged("old", "new");
+      assertThat(database.getSchema().getType("R").getProperty("old").isMandatory()).isTrue();
+      // registering a name commits a page change of its own, which on a Raft leader quarantined it (#12958, #13092): a refused
+      // rename must leave none behind
+      assertThat(dictionaryIdOf("new")).as("the refused rename registered nothing in the dictionary").isNegative();
+      // the records can still be updated, which the accepted rename made impossible
+      database.transaction(() -> database.command("sql", "UPDATE R SET z = 1"));
+      assertNoViolation();
+    }
+
+    // Regression: #12930
+    @Test
+    void theJavaApiRefusesTheSameRename() {
+      database.command("sql", "CREATE DOCUMENT TYPE R");
+      database.command("sql", "CREATE PROPERTY R.old INTEGER (mandatory true)");
+      database.transaction(() -> database.command("sql", "INSERT INTO R SET old = 1"));
+
+      assertThatThrownBy(() -> database.getSchema().getType("R").getProperty("old").rename("new"))
+          .isInstanceOf(ValidationException.class).hasMessageContaining("Cannot rename property 'R.old' to 'new'");
+      assertSchemaUnchanged("old", "new");
+      assertThat(dictionaryIdOf("new")).isNegative();
+    }
+
+    // Regression: #12930
+    @Test
+    void aSubTypeRecordThatInheritsTheConstrainedPropertyRefusesTheRename() {
+      // the scan is polymorphic: the only record lives in the sub type, which inherits the MANDATORY property from the super type
+      database.command("sql", "CREATE DOCUMENT TYPE S");
+      database.command("sql", "CREATE PROPERTY S.old INTEGER (mandatory true)");
+      database.command("sql", "CREATE DOCUMENT TYPE R EXTENDS S");
+      database.transaction(() -> database.command("sql", "INSERT INTO R SET old = 1"));
+
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY S.old NAME new")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("Cannot rename property 'S.old' to 'new': record #").hasMessageContaining("is mandatory");
+
+      final DocumentType superType = database.getSchema().getType("S");
+      assertThat(superType.existsProperty("old")).isTrue();
+      assertThat(superType.existsProperty("new")).isFalse();
+      assertThat(database.getSchema().getType("R").existsPolymorphicProperty("old")).isTrue();
+      assertThat(dictionaryIdOf("new")).isNegative();
+      database.transaction(() -> database.command("sql", "UPDATE R SET z = 1"));
+      assertNoViolation();
+    }
+
+    // Regression: #12930
+    @Test
+    void aSubTypeRecordThatHoldsTheValueUnderTheNewNameLetsTheRenameThrough() {
+      database.command("sql", "CREATE DOCUMENT TYPE S");
+      database.command("sql", "CREATE PROPERTY S.old INTEGER (mandatory true, max 10)");
+      database.command("sql", "CREATE DOCUMENT TYPE R EXTENDS S");
+      database.transaction(() -> database.command("sql", "INSERT INTO R SET old = 1, new = 1"));
+
+      database.command("sql", "ALTER PROPERTY S.old NAME new");
+
+      assertThat(database.getSchema().getType("S").existsProperty("new")).isTrue();
+      assertThat(database.getSchema().getType("R").getPolymorphicProperty("new").isMandatory()).isTrue();
+      assertNoViolation();
+    }
+
+    // Regression: #12930
+    @Test
+    void aNotNullPropertyIsNotRenamedOverARecordThatHoldsNullUnderTheNewName() {
+      database.command("sql", "CREATE DOCUMENT TYPE R");
+      database.command("sql", "CREATE PROPERTY R.old INTEGER (notnull true)");
+      database.transaction(() -> database.command("sql", "INSERT INTO R SET old = 1, new = null"));
+
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY R.old NAME new")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("Cannot rename property 'R.old' to 'new': record #").hasMessageContaining("cannot be null");
+      assertSchemaUnchanged("old", "new");
+    }
+
+    // Regression: #12930
+    @Test
+    void aNotNullPropertyIsRenamedOverRecordsThatLackTheNewName() {
+      // NOTNULL refuses a null value, not a missing one: a record without the new name violates nothing
+      database.command("sql", "CREATE DOCUMENT TYPE R");
+      database.command("sql", "CREATE PROPERTY R.old INTEGER (notnull true)");
+      database.transaction(() -> database.command("sql", "INSERT INTO R SET old = 1"));
+
+      database.command("sql", "ALTER PROPERTY R.old NAME new");
+
+      assertSchemaUnchanged("new", "old");
+      assertThat(database.getSchema().getType("R").getProperty("new").isNotNull()).isTrue();
+      assertNoViolation();
+    }
+
+    // Regression: #12930
+    @Test
+    void aMaxIsCheckedAgainstTheValuesAlreadyStoredUnderTheNewName() {
+      database.command("sql", "CREATE DOCUMENT TYPE R");
+      database.command("sql", "CREATE PROPERTY R.old INTEGER (max 10)");
+      database.transaction(() -> database.command("sql", "INSERT INTO R SET old = 1, new = 20"));
+
+      assertThatThrownBy(() -> database.command("sql", "ALTER PROPERTY R.old NAME new")).isInstanceOf(ValidationException.class)
+          .hasMessageContaining("Cannot rename property 'R.old' to 'new': record #").hasMessageContaining("'R.new'");
+      assertSchemaUnchanged("old", "new");
+
+      // values copied under the new name first, as the message advises: the rename goes through
+      database.transaction(() -> database.command("sql", "UPDATE R SET new = old"));
+      database.command("sql", "ALTER PROPERTY R.old NAME new");
+      assertSchemaUnchanged("new", "old");
+      assertNoViolation();
+    }
+
+    // Regression: #12930
+    @Test
+    void aMandatoryPropertyIsRenamedOnceTheValuesAreCopiedUnderTheNewName() {
+      database.command("sql", "CREATE DOCUMENT TYPE R");
+      database.command("sql", "CREATE PROPERTY R.old INTEGER (mandatory true)");
+      database.transaction(() -> database.command("sql", "INSERT INTO R SET old = 1"));
+      database.transaction(() -> database.command("sql", "UPDATE R SET new = old"));
+
+      database.command("sql", "ALTER PROPERTY R.old NAME new");
+
+      assertSchemaUnchanged("new", "old");
+      assertNoViolation();
+    }
+
+    // Regression: #12930
+    @Test
+    void aPropertyWithoutConstraintsIsStillRenamed() {
+      database.command("sql", "CREATE DOCUMENT TYPE R");
+      database.command("sql", "CREATE PROPERTY R.old INTEGER");
+      database.transaction(() -> database.command("sql", "INSERT INTO R SET old = 1"));
+
+      database.command("sql", "ALTER PROPERTY R.old NAME new");
+
+      assertSchemaUnchanged("new", "old");
+      try (final ResultSet rs = database.query("sql", "SELECT old FROM R")) {
+        assertThat(rs.next().<Integer>getProperty("old")).as("the value stays under the old name (#7589)").isEqualTo(1);
+      }
+      assertNoViolation();
+    }
+
+    // Regression: #12930
+    @Test
+    void aMandatoryPropertyOfAnEmptyTypeIsRenamed() {
+      database.command("sql", "CREATE DOCUMENT TYPE R");
+      database.command("sql", "CREATE PROPERTY R.old INTEGER (mandatory true, notnull true, max 10)");
+
+      database.command("sql", "ALTER PROPERTY R.old NAME new");
+
+      assertSchemaUnchanged("new", "old");
+      final Property renamed = database.getSchema().getType("R").getProperty("new");
+      assertThat(renamed.isMandatory()).isTrue();
+      assertThat(renamed.isNotNull()).isTrue();
+      assertThat(renamed.getMax()).isEqualTo("10");
+    }
+
+    private void assertSchemaUnchanged(final String present, final String absent) {
+      final DocumentType type = database.getSchema().getType("R");
+      assertThat(type.existsProperty(present)).isTrue();
+      assertThat(type.existsProperty(absent)).isFalse();
+    }
+
+    private int dictionaryIdOf(final String name) {
+      return database.getSchema().getDictionary().getIdByName(name, false);
+    }
+
+    private void assertNoViolation() {
+      try (final ResultSet check = database.command("sql", "CHECK DATABASE")) {
+        assertThat((Long) check.next().getProperty("totalConstraintViolations")).isEqualTo(0L);
+      }
     }
   }
 }

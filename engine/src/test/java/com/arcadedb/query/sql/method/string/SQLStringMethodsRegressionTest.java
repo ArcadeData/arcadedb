@@ -327,7 +327,9 @@ class SQLStringMethodsRegressionTest {
     @Test
     void splitByAnEmojiKeepsTheEmptyTrailingPieceLikeOpenCypher() {
       assertThat(sql("SELECT :s.split(:c) AS v", "s", "a" + P, "c", P)).isEqualTo(List.of("a", ""));
-      assertThat(sql("SELECT text.split(:s, :c) AS v", "s", "a" + P, "c", P)).isEqualTo(List.of("a", ""));
+      // text.split() is apoc.text.split() (issue #12104): its default limit 0 drops the trailing empty piece, -1 keeps it
+      assertThat(sql("SELECT text.split(:s, :c) AS v", "s", "a" + P, "c", P)).isEqualTo(List.of("a"));
+      assertThat(sql("SELECT text.split(:s, :c, -1) AS v", "s", "a" + P, "c", P)).isEqualTo(List.of("a", ""));
       assertThat(cypher("RETURN split($s, $c) AS v", "s", "a" + P, "c", P)).isEqualTo(List.of("a", ""));
     }
 
@@ -379,14 +381,19 @@ class SQLStringMethodsRegressionTest {
       assertThat(sql("SELECT 'abc'.replace('b', '') AS v")).isEqualTo("ac");
     }
 
-    /** The two languages, and the function and the method of each, answer one way. */
+    /**
+     * The two languages, and the function and the method of each, answer one way. text.split() is apoc.text.split() (issue #12104): it
+     * keeps the trailing empty pieces with the limit -1, and the empty regex matches at the end too, so it is asked without a limit.
+     */
     @Test
     void sqlAndOpenCypherAgree() {
       for (final String s : new String[] { "", "a", "a,", ",a", "a" + P, P + P, "a" + P + "b" + Q + "c" }) {
         for (final String d : new String[] { "", ",", P, "b" }) {
           final Object cypher = cypher("RETURN split($s, $d) AS v", "s", s, "d", d);
+          final String limit = d.isEmpty() ? "" : ", -1";
           assertThat(sql("SELECT :s.split(:d) AS v", "s", s, "d", d)).as("method split '%s' by '%s'", s, d).isEqualTo(cypher);
-          assertThat(sql("SELECT text.split(:s, :d) AS v", "s", s, "d", d)).as("text.split '%s' by '%s'", s, d).isEqualTo(cypher);
+          assertThat(sql("SELECT text.split(:s, :d" + limit + ") AS v", "s", s, "d", d)).as("text.split '%s' by '%s'", s, d)
+              .isEqualTo(cypher);
           assertThat(new SplitFunction().execute(new Object[] { s, d }, null)).as("split() '%s' by '%s'", s, d).isEqualTo(cypher);
           assertThat(sql("SELECT :s.replace(:d, '-') AS v", "s", s, "d", d)).as("method replace '%s' by '%s'", s, d)
               .isEqualTo(cypher("RETURN replace($s, $d, '-') AS v", "s", s, "d", d));
@@ -413,6 +420,56 @@ class SQLStringMethodsRegressionTest {
       for (int i = 0; i < keyValues.length; i += 2)
         map.put((String) keyValues[i], keyValues[i + 1]);
       return map;
+    }
+  }
+
+  /**
+   * Issue #12836: {@code append()}, {@code indexOf()}, {@code lastIndexOf()} and {@code normalize()} removed one pair of
+   * surrounding quotes from the VALUE of their argument, which the SQL parser had already unquoted: text that legitimately starts
+   * and ends with a quote character was silently changed ({@code 'x'.append("'q'")} was {@code xq}).
+   */
+  @Nested
+  class ArgumentQuotes extends TestHelper {
+    // Regression: #12836
+    @Test
+    void appendKeepsTheQuotesOfItsArgument() {
+      assertThat(value("SELECT 'x'.append(\"'q'\") AS v")).isEqualTo("x'q'");
+      assertThat(value("SELECT 'x'.append('a', \"\\\"b\\\"\") AS v")).isEqualTo("xa\"b\"");
+      // the same value reaches the method as a bound parameter
+      assertThat(value("SELECT 'x'.append(:s) AS v", Map.of("s", "`q`"))).isEqualTo("x`q`");
+      // the siblings that never stripped
+      assertThat(value("SELECT 'x'.prefix(\"'q'\") AS v")).isEqualTo("'q'x");
+    }
+
+    // Regression: #12836
+    @Test
+    void indexOfAndLastIndexOfSearchTheExactText() {
+      assertThat(value("SELECT \"'q'\".indexOf(\"'q'\") AS v")).isEqualTo(0);
+      assertThat(value("SELECT \"'q'\".lastIndexOf(\"'q'\") AS v")).isEqualTo(0);
+      assertThat(value("SELECT \"it's 'x'\".indexOf(:n) AS v", Map.of("n", "'x'"))).isEqualTo(5);
+      assertThat(value("SELECT \"it's 'x'\".lastIndexOf(:n) AS v", Map.of("n", "'x'"))).isEqualTo(5);
+      // a text that is not quoted is searched as before
+      assertThat(value("SELECT 'abcabc'.indexOf('c') AS v")).isEqualTo(2);
+      assertThat(value("SELECT 'abcabc'.lastIndexOf('c') AS v")).isEqualTo(5);
+    }
+
+    // Regression: #12836
+    @Test
+    void normalizeReadsItsRemovalPatternAsGiven() {
+      // the pattern 'b' (quotes included) matches nothing in "abc"
+      assertThat(value("SELECT 'abc'.normalize('NFC', \"'b'\") AS v")).isEqualTo("abc");
+      assertThat(value("SELECT 'abc'.normalize('NFC', 'b') AS v")).isEqualTo("ac");
+      assertThat(value("SELECT 'é'.normalize('NFD') AS v")).isEqualTo("e");
+    }
+
+    private Object value(final String sql) {
+      return value(sql, Map.of());
+    }
+
+    private Object value(final String sql, final Map<String, Object> params) {
+      try (final ResultSet rs = database.query("sql", sql, params)) {
+        return rs.next().getProperty("v");
+      }
     }
   }
 }

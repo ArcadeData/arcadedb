@@ -40,6 +40,15 @@ public final class BoltErrorCodes {
   public static final String INDEX_ALREADY_EXISTS_ERROR       = "Neo.ClientError.Schema.IndexWithNameAlreadyExists";
   public static final String CONSTRAINT_ALREADY_EXISTS_ERROR  = "Neo.ClientError.Schema.ConstraintWithNameAlreadyExists";
   public static final String SCHEMA_RULE_ALREADY_EXISTS_ERROR = "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists";
+  // A DROP INDEX / DROP CONSTRAINT that failed, of a name nothing holds among them (issue #13686): the DatabaseError titles Neo4j
+  // answers them with, which clients catch as such (langchain-neo4j drops the index it is about to create inside an
+  // "except DatabaseError"). Every other schema error stays the SemanticError of a statement the schema cannot answer
+  public static final String INDEX_DROP_FAILED_ERROR      = "Neo.DatabaseError.Schema.IndexDropFailed";
+  public static final String CONSTRAINT_DROP_FAILED_ERROR = "Neo.DatabaseError.Schema.ConstraintDropFailed";
+  // An index or a constraint whose definition exists already under another name (issue #13664): what Neo4j answers when the
+  // name asked for is free and the rule is not. The same rule asked for twice under one name is SCHEMA_RULE_ALREADY_EXISTS_ERROR
+  public static final String INDEX_DEFINITION_ALREADY_EXISTS_ERROR      = "Neo.ClientError.Schema.IndexAlreadyExists";
+  public static final String CONSTRAINT_DEFINITION_ALREADY_EXISTS_ERROR = "Neo.ClientError.Schema.ConstraintAlreadyExists";
   // A statement that parses and is semantically valid but references a $parameter the client never bound.
   // Neo4j gives this its own title, and drivers/tools key off it to tell "your query is wrong" apart from
   // "you forgot to send a value", so it must not collapse into SyntaxError.
@@ -67,6 +76,12 @@ public final class BoltErrorCodes {
   // A CALL of a procedure nothing answers (UnknownProcedureException): Neo4j's own title for it, where a function nothing answers
   // is a SyntaxError. It was the generic DatabaseError, an unexplained server fault to a driver (issue #11384)
   public static final String PROCEDURE_NOT_FOUND_ERROR = "Neo.ClientError.Procedure.ProcedureNotFound";
+  // An APOC procedure or function that raised (a ProcedureCallFailedException, today the apoc.util.validate guard): Neo4j's own title
+  // for a failed call, with the text "Failed to invoke procedure `x`: Caused by: java.lang.RuntimeException: <message>" that clients decode
+  public static final String PROCEDURE_CALL_FAILED_ERROR = "Neo.ClientError.Procedure.ProcedureCallFailed";
+  // An external resource the statement names - a LOAD CSV URL - that cannot be opened or read (ExternalResourceException):
+  // Neo4j's own title for it. It was the generic DatabaseError, an unexplained server fault to a driver (issue #11974)
+  public static final String EXTERNAL_RESOURCE_FAILED_ERROR = "Neo.ClientError.Statement.ExternalResourceFailed";
 
   // Transaction errors
   public static final String TRANSACTION_ERROR = "Neo.ClientError.Transaction.TransactionNotFound";
@@ -92,6 +107,9 @@ public final class BoltErrorCodes {
   // longer timeout" - a caller decision, not an automatic driver retry, but still not the
   // generic DatabaseError a driver reads as an unexplained server fault.
   public static final String TRANSACTION_TIMED_OUT_ERROR = "Neo.ClientError.Transaction.TransactionTimedOut";
+
+  // A bookmark in BEGIN or an auto-commit RUN that this server did not issue (issue #13680): Neo4j refuses one it cannot parse with this code.
+  public static final String INVALID_BOOKMARK_ERROR = "Neo.ClientError.Transaction.InvalidBookmark";
 
   // A write sent in a transaction or an auto-commit query the client opened in READ access mode (BEGIN or RUN with
   // mode "r", what session.executeRead and a READ session send): refused before it runs, as Neo4j does (issue #11392).

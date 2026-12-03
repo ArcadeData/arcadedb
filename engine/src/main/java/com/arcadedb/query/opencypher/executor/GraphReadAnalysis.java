@@ -29,6 +29,7 @@ import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.CollectExpression;
 import com.arcadedb.query.opencypher.ast.CountExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
+import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.ast.DeleteClause;
 import com.arcadedb.query.opencypher.ast.ExistsExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -58,6 +59,7 @@ import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.ast.ShortestPathExpression;
 import com.arcadedb.query.opencypher.ast.StringMatchExpression;
 import com.arcadedb.query.opencypher.ast.TernaryLogicalExpression;
+import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.steps.CallStep;
@@ -81,33 +83,6 @@ final class GraphReadAnalysis {
   private GraphReadAnalysis() {
   }
 
-  /**
-   * Attempts to optimize a linear chain MATCH with {@code RETURN count(*)} into a
-   * CSR count-push-down step that avoids materializing intermediate rows.
-   * <p>
-   * Detects pattern:
-   * <pre>
-   *   MATCH (a:A)-[:T1]->(b:B)-[:T2]->(c:C) ... RETURN count(*) AS alias
-   * </pre>
-   * <p>
-   * Requirements:
-   * <ul>
-   *   <li>Exactly one non-optional MATCH clause with exactly one path pattern</li>
-   *   <li>No WHERE clause (neither MATCH-level nor statement-level)</li>
-   *   <li>RETURN has exactly one item: count(*)</li>
-   *   <li>At least one relationship in the path (otherwise use TypeCountStep)</li>
-   *   <li>All relationships are fixed-length and anonymous (no edge variables)</li>
-   *   <li>No path variable</li>
-   *   <li>No other clauses (WITH, CREATE, etc.)</li>
-   * </ul>
-   *
-   * @return optimized CountChainPathsStep if pattern matches, null otherwise
-   */
-  /**
-   * Checks if the clause at the given index in the clause list is followed by a RETURN clause
-   * that contains only count(*) aggregations (no property access needed from procedure results).
-   * Used to enable the count-only fast path in CallStep.
-   */
   /**
    * Tells whether any clause after {@code clauseIndex} reads the graph, which makes the updating
    * clause at {@code clauseIndex} eager with respect to that read (issue #6922).
@@ -144,7 +119,31 @@ final class GraphReadAnalysis {
   static boolean graphReadFollows(final List<ClauseEntry> clausesInOrder, final int clauseIndex) {
     if (clauseIndex < 0)
       return false;
-    for (int i = clauseIndex + 1; i < clausesInOrder.size(); i++) {
+    return clausesReadGraph(clausesInOrder, clauseIndex + 1);
+  }
+
+  /**
+   * Tells whether the body of a {@code CALL { }} subquery reads the graph, on the terms of {@link #graphReadFollows}: a MATCH,
+   * a MERGE, a procedure call, a nested subquery, or an expression that goes back to the graph, in any branch of a UNION. A body
+   * that kept no clause order cannot be inspected and counts as a read (issue #13653).
+   */
+  static boolean subqueryBodyReadsGraph(final CypherStatement body) {
+    if (body == null)
+      return false;
+    if (body instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        if (subqueryBodyReadsGraph(branch))
+          return true;
+      return false;
+    }
+    final List<ClauseEntry> clauses = body.getClausesInOrder();
+    if (clauses == null || clauses.isEmpty())
+      return true;
+    return clausesReadGraph(clauses, 0);
+  }
+
+  private static boolean clausesReadGraph(final List<ClauseEntry> clausesInOrder, final int fromIndex) {
+    for (int i = fromIndex; i < clausesInOrder.size(); i++) {
       final ClauseEntry laterClause = clausesInOrder.get(i);
       switch (laterClause.getType()) {
       case MATCH:
@@ -206,10 +205,11 @@ final class GraphReadAnalysis {
     return false;
   }
 
-  /** {@link #setItemsReadGraph(SetClause)}, for the dynamic key and dynamic label of a REMOVE clause. */
+  /** {@link #setItemsReadGraph(SetClause)}, for the target expression, dynamic key and dynamic label of a REMOVE clause. */
   private static boolean removeItemsReadGraph(final RemoveClause removeClause) {
     for (final RemoveClause.RemoveItem removeItem : removeClause.getItems())
       if (expressionReadsGraph(removeItem.getKeyExpression())
+          || expressionReadsGraph(removeItem.getTargetExpression())
           || expressionsReadGraph(removeItem.getLabelExpressions()))
         return true;
     return false;
@@ -350,7 +350,7 @@ final class GraphReadAnalysis {
       }
       // The general expression parser builds this for a top-level AND/OR/XOR/NOT, so it is far too
       // common to leave to the conservative visitUnknown default: doing so would arm the eager mode
-      // behind every `RETURN a AND b` following a FOREACH, whether or not anything there reads.
+      // behind every `RETURN a AND b` following an updating clause, whether or not anything there reads.
       if (expression instanceof TernaryLogicalExpression ternary) {
         rewrite(ternary.getLeft());
         if (!found)
@@ -365,7 +365,7 @@ final class GraphReadAnalysis {
      * dispatch does not know is treated as a possible read rather than waved through.
      * <p>
      * For the rewriters the base class was written for, an unreached subtree costs an optimization.
-     * Here it costs correctness - a missed read leaves the FOREACH streaming and the query answers
+     * Here it costs correctness - a missed read leaves the updating clause streaming and the query answers
      * from a batch-boundary snapshot - so the two defaults have to differ. This also covers
      * {@code ChainedPropertyAccessExpression} (which the base dispatch has no arm for) and any
      * {@code Expression} subtype added later, which would otherwise each need their own fix to this class.

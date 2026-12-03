@@ -44,6 +44,16 @@ public interface QueryEngine {
     }
 
     /**
+     * Whether the statement is a transaction control (SQL {@code BEGIN}, {@code COMMIT}, {@code ROLLBACK}, openCypher
+     * {@code START TRANSACTION}, {@code COMMIT}, {@code ROLLBACK}), which an entry point refuses as a request of its own outside the
+     * caller's transaction or session (issues #12202, #12232). A statement that asks for an isolation level the engine cannot
+     * provide is not one: its execution refuses it with its own words (issue #10386). False unless the language says otherwise.
+     */
+    default boolean isTransactionControl() {
+      return false;
+    }
+
+    /**
      * Whether the statement reports on the files of the node that runs it and writes nothing, so a replica runs it itself instead
      * of forwarding it to the leader, which would answer for its own files (issues #12347, #12348). False unless the language says
      * otherwise.
@@ -66,6 +76,22 @@ public interface QueryEngine {
         return CollectionUtils.singletonSet(OperationType.READ);
       // Fallback: non-idempotent, non-DDL commands that don't override this method
       return Set.of(OperationType.CREATE, OperationType.UPDATE, OperationType.DELETE);
+    }
+
+    /**
+     * Whether executing the statement writes nothing, anywhere: it is {@linkplain #isIdempotent() idempotent}, is not a DDL and
+     * declares no operation type but {@link OperationType#READ}.
+     * <p>
+     * {@link #isIdempotent()} alone is not that. It says the statement mutates no record, which is what lets {@code query()} run
+     * it, and a statement can answer true while still writing outside the records: {@code BACKUP DATABASE} writes an archive to
+     * the server's file system, and says so through {@link #getOperationTypes()}. A caller that offers read-only access to text
+     * it did not write asks this instead.
+     */
+    default boolean writesNothing() {
+      if (!isIdempotent() || isDDL())
+        return false;
+      final Set<OperationType> operations = getOperationTypes();
+      return operations.size() == 1 && operations.contains(OperationType.READ);
     }
 
     /**

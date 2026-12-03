@@ -95,11 +95,14 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1076,9 +1079,11 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
     final RaftProperties properties = RaftPropertiesBuilder.build(configuration);
 
-    // Read by the leader's log appenders, which Ratis builds itself (issue #11458)
+    // Read by the leader's log appenders, which Ratis builds itself (issue #11458). The budget is resolved over THIS
+    // node's heap: it is what this node applies as a leader and what it advertises as a follower, and a follower is held
+    // to the smaller of the two (issue #11508)
     applyBackPressure = new ApplyBackPressure(ApplyBackPressure.resolveBudgetBytes(configuration, Runtime.getRuntime().maxMemory()),
-        peerCapabilities::freshAppliedIndexOf);
+        peerCapabilities::freshAppliedIndexOf, peerCapabilities::freshApplyBacklogBudgetOf);
     ApplyBackPressure.register(localPeerId.toString(), applyBackPressure);
 
     final File storageDir = storageFiles.getRaftStorageDir();
@@ -2093,6 +2098,11 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    */
   public void stop() {
     shutdownRequested = true;
+    // First, while every monitor, the Raft client and the follower links are still up (issue #12240): the hand-off
+    // ranks its candidates on the lag and reachability those keep current, and sends the transfer through the client.
+    // After shutdownRequested is raised, so no channel recovery or in-place restart starts while it runs.
+    CodeUtils.executeIgnoringExceptions(this::handOffLeadershipOnShutdown,
+        "Error on handing off the leadership before shutdown", true);
     final ApplyBackPressure backPressure = applyBackPressure;
     if (backPressure != null) {
       ApplyBackPressure.unregister(localPeerId.toString(), backPressure);
@@ -2207,6 +2217,107 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     }
 
     LogManager.instance().log(this, Level.INFO, "RaftHAServer stopped");
+  }
+
+  /** What the leadership hand-off of {@link #stop()} did (issue #12240). */
+  enum ShutdownHandOff {
+    /** {@code arcadedb.ha.leaderHandOffOnShutdown} is false, or its budget is 0 or less. */
+    DISABLED,
+    /** This node was not the leader, or Raft was not running: nothing to hand off. */
+    NOT_LEADER,
+    /** This node is the only voter: there is nobody to hand the leadership to. */
+    SOLE_VOTER,
+    /** Leadership settled on another peer before Raft was closed. */
+    HANDED_OFF,
+    /** No follower was eligible, or none took the leadership within the budget: the shutdown went on without it. */
+    NOT_HANDED_OFF
+  }
+
+  private volatile ShutdownHandOff shutdownHandOff;
+
+  /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
+  ShutdownHandOff getShutdownHandOff() {
+    return shutdownHandOff;
+  }
+
+  /**
+   * Hands this leader's leadership to a caught-up, reachable follower before {@link #stop()} closes Raft (issue #12240),
+   * so a graceful shutdown of the leader (a Kubernetes node drain, a rolling restart) does not leave the cluster without
+   * a leader for a whole election timeout.
+   * <p>
+   * The targeted path only ({@code transferLeadership(budget, false)}: the candidates of
+   * {@link StepDownTargets#selectStepDownTargets}, each with a slice of the budget): a bare step-down is the leaderless
+   * election timeout this exists to avoid (#8557). It moves the leadership and nothing else: the node stays a member of
+   * the configuration (#5275). When no follower is eligible or the budget runs out, it logs and returns, and the
+   * shutdown goes on as it would without it.
+   */
+  ShutdownHandOff handOffLeadershipOnShutdown() {
+    final long budgetMs = configuration.getValueAsLong(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS);
+    final ShutdownHandOff outcome;
+    if (!configuration.getValueAsBoolean(GlobalConfiguration.HA_LEADER_HAND_OFF_ON_SHUTDOWN) || budgetMs <= 0)
+      outcome = ShutdownHandOff.DISABLED;
+    else if (raftServer == null || raftClient == null || !isLeader())
+      outcome = ShutdownHandOff.NOT_LEADER;
+    else if (isSoleVoter())
+      outcome = ShutdownHandOff.SOLE_VOTER;
+    else {
+      LogManager.instance().log(this, Level.INFO, "Shutting down the leader: handing off the leadership first (budget %d ms)",
+          budgetMs);
+      final long start = System.currentTimeMillis();
+      // The budget plus the settle waits the transfer may add after it (one in the targeted transfer, one in the
+      // candidate loop), which is the bound the setting's description promises.
+      final long boundMs = budgetMs + 2 * clusterManager.leaderConfirmGraceMs;
+      final Boolean handedOff = runHandOffWithinBound(() -> transferLeadership(budgetMs, false), boundMs);
+      if (handedOff == null) {
+        outcome = ShutdownHandOff.NOT_HANDED_OFF;
+        LogManager.instance().log(this, Level.WARNING,
+            "The leadership hand-off before shutdown did not return within %d ms (the transfer RPC got no answer): "
+                + "abandoning it, the followers elect a new leader after their election timeout", boundMs);
+      } else if (handedOff) {
+        outcome = ShutdownHandOff.HANDED_OFF;
+        LogManager.instance().log(this, Level.INFO, "Leadership handed off to %s before shutdown in %d ms", getLeaderId(),
+            System.currentTimeMillis() - start);
+      } else {
+        outcome = ShutdownHandOff.NOT_HANDED_OFF;
+        LogManager.instance().log(this, Level.WARNING,
+            "Could not hand off the leadership before shutdown within %d ms (no caught-up, reachable follower took it): "
+                + "the followers elect a new leader after their election timeout", budgetMs);
+      }
+    }
+    shutdownHandOff = outcome;
+    return outcome;
+  }
+
+  /**
+   * Runs the shutdown hand-off on its own daemon thread and waits for it at most {@code boundMs} (review of PR
+   * #13981). The deadline checks inside the transfer run only between its attempts: the call itself goes through the
+   * shared Raft client, whose {@link #DATA_CLIENT_RETRY_POLICY} re-issues an RPC that gets no answer up to 60 times,
+   * each waiting {@link #CLIENT_REQUEST_TIMEOUT_MS} plus the transfer timeout. A transport that stalls would then hold
+   * {@link #stop()} for minutes, past the time the process is given to stop. An abandoned transfer is interrupted, and
+   * the {@code raftClient.close()} that {@link #stop()} runs next ends any RPC it is still waiting on.
+   *
+   * @return the transfer's answer; {@code false} when it threw; {@code null} when it did not return within
+   *         {@code boundMs}
+   */
+  static Boolean runHandOffWithinBound(final BooleanSupplier transfer, final long boundMs) {
+    final FutureTask<Boolean> task = new FutureTask<>(transfer::getAsBoolean);
+    final Thread thread = new Thread(task, "arcadedb-raft-shutdown-hand-off");
+    thread.setDaemon(true);
+    thread.start();
+    try {
+      return task.get(boundMs, TimeUnit.MILLISECONDS);
+    } catch (final TimeoutException e) {
+      task.cancel(true);
+      return null;
+    } catch (final InterruptedException e) {
+      task.cancel(true);
+      Thread.currentThread().interrupt();
+      return null;
+    } catch (final ExecutionException e) {
+      LogManager.instance().log(RaftHAServer.class, Level.WARNING, "Error on handing off the leadership before shutdown",
+          e.getCause());
+      return false;
+    }
   }
 
   /**
@@ -3074,6 +3185,54 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   }
 
   @Override
+  public boolean isRatisCloseStuck() {
+    final Thread closer = stuckRatisClose;
+    return closer != null && closer.isAlive();
+  }
+
+  /**
+   * Why this node's replication has stopped while nothing is recovering it, or {@code null} when it has not (issue
+   * #12552): its StateMachineUpdater thread has terminated, so it applies no committed entry whatever its division
+   * reports; the close of a previous Ratis server never finished, so no in-place restart can run beside it; or the
+   * health monitor that runs those restarts has died or is stuck inside one tick. Each is a node that answered ready for
+   * an hour while out of the cluster. {@code null} while shutting down: the threads read here end on purpose then.
+   * <p>
+   * Read by {@link TrafficReadiness#isReadyForTraffic(long)} and, through {@code RaftHAPlugin}, by the readiness probe
+   * whether or not {@code arcadedb.server.readinessRequiresHA} is on, like a critical halt: the node is not behind, it
+   * has stopped.
+   * <p>
+   * A Raft layer that was stopped is reported as such and nothing else is read: the threads above end on purpose then. On
+   * a server shutting down the probe answers with the server status before it gets here; on a server that stays up, the
+   * one {@code disconnect cluster} leaves behind, this is what keeps it out of the Service.
+   */
+  public String getReplicationFailureReason() {
+    if (shutdownRequested)
+      return "the Raft layer of this node has been stopped: it is no longer a member of the cluster";
+    final String deadUpdater = getDeadStateMachineUpdater();
+    if (deadUpdater != null)
+      return "Raft state machine cannot apply entries: " + deadUpdater;
+    final Thread closer = stuckRatisClose;
+    if (closer != null && closer.isAlive())
+      return "the close of the previous Ratis server is still running on thread '" + closer.getName()
+          + "': the Raft layer cannot be restarted until it ends, and the server stops once "
+          + GlobalConfiguration.HA_RATIS_RESTART_MAX_RETRIES.getKey() + " restart attempts have failed";
+    final HealthMonitor monitor = healthMonitor;
+    return monitor != null ? monitor.describeTickLoopFailure(healthMonitorStallBoundMs()) : null;
+  }
+
+  /**
+   * How long the health monitor may go without ending a tick before it counts as stalled (issue #12552). One tick can
+   * hold an in-place restart, whose close of the old server and swap of the state machine are each bounded by
+   * {@code arcadedb.ha.ratisCloseTimeoutMs}, so the bound covers two of those plus a margin, and never less than ten
+   * tick intervals. A close timeout of 0 (no bound) leaves only the interval floor and a fixed margin.
+   */
+  long healthMonitorStallBoundMs() {
+    final long interval = configuration.getValueAsLong(GlobalConfiguration.HA_HEALTH_CHECK_INTERVAL);
+    final long closeTimeout = Math.max(0L, configuration.getValueAsLong(GlobalConfiguration.HA_RATIS_CLOSE_TIMEOUT_MS));
+    return Math.max(10L * interval, 2L * closeTimeout + 60_000L);
+  }
+
+  @Override
   public boolean hasPersistedCrashLoopEscalation() {
     return storageFiles.crashLoopEscalationMarker().isFile();
   }
@@ -3523,11 +3682,21 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
         .setRaftGroup(group)
         .setProperties(properties)
         .setParameters(parameters != null ? parameters : new Parameters())
-        .setRetryPolicy(RetryPolicies.retryUpToMaximumCountWithFixedSleep(60, TimeDuration.valueOf(1, TimeUnit.SECONDS)));
+        .setRetryPolicy(DATA_CLIENT_RETRY_POLICY);
     if (knownLeaderId != null)
       builder.setLeaderId(knownLeaderId);
     return builder.build();
   }
+
+  /**
+   * The per-call retry policy of the shared {@link #raftClient}, the one every group-committed entry goes through:
+   * {@code RetryLimited(60, 1s)}, a data write waiting out an election, wrapped so the committer learns which entries an
+   * earlier attempt of may have reached a log. The refusal of a leader stepping down for a leadership transfer is a
+   * definite outcome only for an entry with no such attempt (issue #11951, see {@code RaftGroupCommitter.refusedBeforeAppend}).
+   * Stateless, so one instance serves every client this node builds.
+   */
+  static final RetryPolicy DATA_CLIENT_RETRY_POLICY = RaftGroupCommitter.recordingResends(
+      RetryPolicies.retryUpToMaximumCountWithFixedSleep(60, TimeDuration.valueOf(1, TimeUnit.SECONDS)));
 
   /**
    * The per-call retry policy of the membership-change client (issues #7539, #7561).
@@ -3768,6 +3937,11 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     return appliedWaits.fetchReadIndex(expectSelfIsLeader);
   }
 
+  /** As {@link #fetchReadIndex(boolean)}, giving up after {@code timeoutMs} (issue #11739). */
+  public long fetchReadIndex(final boolean expectSelfIsLeader, final long timeoutMs) {
+    return appliedWaits.fetchReadIndex(expectSelfIsLeader, timeoutMs);
+  }
+
   /**
    * Lenient overload (READ_YOUR_WRITES / bookmark wait): on timeout it logs and returns,
    * allowing the read to proceed against possibly-stale local state. Never used by the
@@ -3812,6 +3986,11 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     appliedWaits.awaitAppliedIndex(databaseName, targetIndex, throwOnTimeout, null);
   }
 
+  /** As {@link #waitForAppliedIndex(long, boolean)}, giving up after {@code timeoutMs} instead of the quorum timeout (issue #11739). */
+  public void waitForAppliedIndex(final long targetIndex, final boolean throwOnTimeout, final long timeoutMs) {
+    appliedWaits.awaitAppliedIndex(null, targetIndex, throwOnTimeout, null, timeoutMs);
+  }
+
   /**
    * The wait of a consistent read: as {@link #waitForAppliedIndex(String, long, boolean)}, strict for
    * {@code LINEARIZABLE} and lenient for {@code READ_YOUR_WRITES}, but refused retryably as soon as this node is no
@@ -3828,6 +4007,19 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
   public void waitForAppliedIndexForRead(final String databaseName, final long targetIndex,
       final Database.READ_CONSISTENCY consistency) {
     appliedWaits.awaitAppliedIndex(databaseName, targetIndex, consistency == Database.READ_CONSISTENCY.LINEARIZABLE, consistency);
+  }
+
+  /**
+   * The byte budget this node resolved for its own Raft apply backlog ({@code arcadedb.ha.applyBacklogMax} over its own
+   * heap), which it advertises on the capability poll so its leader does not size the backlog from the leader's heap
+   * (issue #11508). {@code -1} when Raft is not started or the budget is disabled here.
+   */
+  public long getApplyBacklogBudgetBytes() {
+    final ApplyBackPressure backPressure = applyBackPressure;
+    if (backPressure == null)
+      return -1L;
+    final long budget = backPressure.getBudgetBytes();
+    return budget > 0 ? budget : -1L;
   }
 
   @Override
@@ -4144,6 +4336,12 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
     @Override
     public long triggerSnapshot(final long creationGap) {
+      // The data files are forced here first, on the scheduler's thread (issue #11989): the checkpoint forces them again on
+      // the apply thread, where every commit of the node waits for it, and only what was written in between is left there.
+      // Not when Ratis is going to skip the checkpoint (below the creation gap): that tick stays free
+      final ArcadeStateMachine sm = stateMachine;
+      if (sm != null)
+        sm.syncDataFilesAheadOfCheckpoint(creationGap);
       return takeLocalSnapshot(creationGap);
     }
 
@@ -4270,6 +4468,17 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   void refreshPeerCapabilities() {
     capabilityMonitor.refreshPeerCapabilities();
+  }
+
+  /**
+   * Runs again the security seed this node could not commit, if one is owed and nothing stands in its way any longer
+   * (issue #13447). See {@link MembershipSecuritySeeder#rerunOwedSeedIfDue}.
+   *
+   * @return whether a re-run was started
+   */
+  boolean rerunOwedSecuritySeedIfDue() {
+    final ArcadeStateMachine sm = getStateMachine();
+    return sm != null && sm.getMembershipSecuritySeeder().rerunOwedSeedIfDue();
   }
 
   public boolean allPeersSupport(final String capability) {
