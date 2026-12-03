@@ -19,7 +19,6 @@
 package com.arcadedb.function.sql.vector;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.util.Arrays;
@@ -44,10 +43,19 @@ public class SQLFunctionVectorNormalizeScores extends SQLFunctionVectorAbstract 
   }
 
   @Override
+  public int getMinArgs() {
+    return 1;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 1;
+  }
+
+  @Override
   public Object execute(final Object self, final Identifiable currentRecord, final Object currentResult, final Object[] params,
       final CommandContext context) {
-    if (params == null || params.length == 0)
-      throw new CommandSQLParsingException(getSyntax());
+    checkArity(params);
 
     final Object scoresObj = params[0];
     if (scoresObj == null)
@@ -75,12 +83,12 @@ public class SQLFunctionVectorNormalizeScores extends SQLFunctionVectorAbstract 
       return result;
     }
 
-    // Normalize to [0, 1]
+    // Normalize to [0, 1]. In double: max - min of two finite floats can overflow a float (-3e38 .. 3e38), which made every
+    // score but the minimum come out NaN or 0
     final float[] normalized = new float[scores.length];
-    final float range = max - min;
-    for (int i = 0; i < scores.length; i++) {
-      normalized[i] = (scores[i] - min) / range;
-    }
+    final double range = (double) max - min;
+    for (int i = 0; i < scores.length; i++)
+      normalized[i] = (float) (((double) scores[i] - min) / range);
 
     return normalized;
   }

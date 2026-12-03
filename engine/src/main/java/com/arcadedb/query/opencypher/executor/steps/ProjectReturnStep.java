@@ -25,6 +25,8 @@ import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ReturnClause;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.operators.ParallelSafeExpressions;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.HeapEstimator;
@@ -88,6 +90,8 @@ public class ProjectReturnStep extends AbstractExecutionStep {
       private final List<Result> buffer = new ArrayList<>();
       private int bufferIndex = 0;
       private boolean finished = false;
+      // The failure of a row met after others were projected into the buffer: raised once those are consumed (issue #13683)
+      private RuntimeException pendingFailure;
       private final Set<GroupKeyValues> seenResults = distinct ? new HashSet<>() : null;
       // THE KEYS OF CONSECUTIVE ROWS: A VALUE THE ROW BEFORE HELD AS WELL IS NOT CANONICALIZED AND HASHED AGAIN (ISSUE #10254)
       private GroupKeyValues.Builder distinctKeys;
@@ -97,6 +101,13 @@ public class ProjectReturnStep extends AbstractExecutionStep {
       public boolean hasNext() {
         if (bufferIndex < buffer.size()) {
           return true;
+        }
+
+        if (pendingFailure != null) {
+          final RuntimeException failure = pendingFailure;
+          pendingFailure = null;
+          finish();
+          throw failure;
         }
 
         if (finished) {
@@ -125,6 +136,34 @@ public class ProjectReturnStep extends AbstractExecutionStep {
           prevResults = prev.syncPull(context, nRecords);
         }
 
+        try {
+          fillBuffer(n);
+        } catch (final RuntimeException e) {
+          // The rows projected before the failing one are the consumer's first: the failure is raised when it reaches it, as a
+          // streaming executor does (issue #13683). A failure on the first row of the batch has nothing to hold back
+          if (buffer.isEmpty())
+            throw e;
+          pendingFailure = e;
+          return;
+        }
+
+        // A full buffer leaves the input unasked: asking it would read its next batch ahead of any demand (issue #11082)
+        if (buffer.size() < n)
+          finish();
+      }
+
+      // No more input row: the DISTINCT keys are not needed anymore, even if the consumer keeps the result set open
+      private void finish() {
+        finished = true;
+        if (seenResults != null) {
+          seenResults.clear();
+          distinctKeys = null;
+          distinctLimit.release();
+        }
+      }
+
+      /** Projects up to {@code n} rows of the previous step into the buffer. */
+      private void fillBuffer(final int n) {
         // Fetch up to n results from previous step
         while (buffer.size() < n && prevResults.hasNext()) {
           final Result inputResult = prevResults.next();
@@ -151,7 +190,12 @@ public class ProjectReturnStep extends AbstractExecutionStep {
               }
               if (distinctKeys == null)
                 distinctKeys = new GroupKeyValues.Builder(names.size() * 2);
-              final GroupKeyValues key = distinctKeys.build(names, projectedResult::getProperty);
+              // A node a label write replaced is keyed by its original identity, so the rows projected before and after the
+              // write are one row (issue #10614)
+              final LabelReplacements replacements = LabelReplacements.existing(context);
+              final GroupKeyValues key = replacements == null ?
+                  distinctKeys.build(names, projectedResult::getProperty) :
+                  distinctKeys.build(names, name -> replacements.distinctKey(projectedResult.getProperty(name)));
               if (!seenResults.add(key))
                 continue;
               distinctLimit.add(seenResults.size(), key.canonicalValues(), HeapEstimator.HASH_ENTRY_BYTES);
@@ -161,17 +205,6 @@ public class ProjectReturnStep extends AbstractExecutionStep {
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
-          }
-        }
-
-        // A full buffer leaves the input unasked: asking it would read its next batch ahead of any demand (issue #11082)
-        if (buffer.size() < n) {
-          finished = true;
-          // No more input row: the DISTINCT keys are not needed anymore, even if the consumer keeps the result set open
-          if (seenResults != null) {
-            seenResults.clear();
-            distinctKeys = null;
-            distinctLimit.release();
           }
         }
       }
@@ -197,10 +230,41 @@ public class ProjectReturnStep extends AbstractExecutionStep {
   }
 
   /**
+   * Whether the workers of a parallel scan binding only {@code variable} can run this projection on their rows, as an
+   * ORDER BY with a LIMIT above it does (issue #11873): no DISTINCT, whose keys are the step's, and every item an expression
+   * {@link ParallelSafeExpressions} accepts.
+   */
+  boolean isParallelSafe(final String variable) {
+    if (returnClause == null || returnClause.isDistinct() || evaluator.getFunctionFactory() == null)
+      return false;
+    for (final ReturnClause.ReturnItem item : returnClause.getReturnItems())
+      if (!item.isStar() && !ParallelSafeExpressions.isParallelSafe(item.getExpression(), variable))
+        return false;
+    return true;
+  }
+
+  /** The columns a projected row holds besides the input row's own: the output name of every item but a star. */
+  Set<String> projectedColumns() {
+    final Set<String> columns = new HashSet<>();
+    if (returnClause != null)
+      for (final ReturnClause.ReturnItem item : returnClause.getReturnItems())
+        if (!item.isStar())
+          columns.add(item.getOutputName());
+    return columns;
+  }
+
+  private ResultInternal projectResult(final Result inputResult) {
+    return projectResult(inputResult, context);
+  }
+
+  /**
    * Projects a result according to the RETURN clause.
    * Note: Preserves original variables for ORDER BY access.
+   *
+   * @param evaluationContext the context the items are evaluated in: a worker's, when the workers of a parallel scan project
+   *                          their rows
    */
-  private ResultInternal projectResult(final Result inputResult) {
+  ResultInternal projectResult(final Result inputResult, final CommandContext evaluationContext) {
     final ResultInternal result = new ResultInternal();
 
     // IMPORTANT: Copy all original properties first
@@ -225,7 +289,7 @@ public class ProjectReturnStep extends AbstractExecutionStep {
         final String outputName = item.getOutputName();
 
         // Evaluate expression
-        final Object value = evaluator.evaluate(expr, inputResult, context);
+        final Object value = evaluator.evaluate(expr, inputResult, evaluationContext);
         result.setProperty(outputName, value);
       }
       return result;

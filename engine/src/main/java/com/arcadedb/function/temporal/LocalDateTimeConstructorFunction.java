@@ -19,6 +19,7 @@
 package com.arcadedb.function.temporal;
 
 import com.arcadedb.function.cypher.CypherFunctionHelper;
+import com.arcadedb.function.cypher.CypherFunctionHelper.Clock;
 
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.StatelessFunction;
@@ -26,12 +27,14 @@ import com.arcadedb.query.opencypher.temporal.CypherDate;
 import com.arcadedb.query.opencypher.temporal.CypherDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherLocalDateTime;
 import com.arcadedb.query.opencypher.temporal.CypherTime;
+import com.arcadedb.query.opencypher.temporal.TemporalMapFields;
+import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
 
 import java.time.DateTimeException;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.Map;
 
 /**
@@ -39,6 +42,22 @@ import java.util.Map;
  */
 @SuppressWarnings("unchecked")
 public class LocalDateTimeConstructorFunction implements StatelessFunction {
+  private final Clock clock;
+
+  /** The statement clock: {@code localdatetime()} and {@code localdatetime.statement()}. */
+  public LocalDateTimeConstructorFunction() {
+    this(Clock.STATEMENT);
+  }
+
+  /**
+   * @param clock {@code Clock.TRANSACTION} for {@code localdatetime.transaction()}, which answers the same instant in every statement of a transaction
+   *              (issue #13852), {@code Clock.REALTIME} for {@code localdatetime.realtime()}, which reads the wall clock at each evaluation
+   *              (issue #13853)
+   */
+  public LocalDateTimeConstructorFunction(final Clock clock) {
+    this.clock = clock;
+  }
+
   @Override
   public String getName() {
     return "localdatetime";
@@ -60,7 +79,7 @@ public class LocalDateTimeConstructorFunction implements StatelessFunction {
     // No argument means "now". checkArity() lets a null array through for a zero-minimum function, so treat it as empty
     // rather than dereferencing it (issue #5602).
     if (args == null || args.length == 0)
-      return CypherFunctionHelper.getStatementTime(context).get("localdatetime");
+      return CypherFunctionHelper.getClockValue(context, "localdatetime", clock);
     if (args[0] == null)
       return null;
     if (args[0] instanceof String) {
@@ -69,7 +88,7 @@ public class LocalDateTimeConstructorFunction implements StatelessFunction {
         return CypherLocalDateTime.parse(str);
       } catch (final Exception e) {
         try {
-          return new CypherLocalDateTime(CypherFunctionHelper.getStatementTime(context, ZoneId.of(str)).toLocalDateTime());
+          return new CypherLocalDateTime(CypherFunctionHelper.getClockTime(context, ZoneId.of(str), clock).toLocalDateTime());
         } catch (final Exception e2) {
           // Neither a valid local datetime nor a valid timezone: determined entirely by the supplied string, so
           // it is a client error (HTTP 400) rather than a CommandExecutionException (HTTP 500). See issue #5910.
@@ -77,26 +96,32 @@ public class LocalDateTimeConstructorFunction implements StatelessFunction {
         }
       }
     }
-    if (args[0] instanceof Map)
+    if (args[0] instanceof Map) {
+      final Map<String, Object> map = TemporalMapFields.canonicalKeys((Map<String, Object>) args[0]);
+      // A map holding only a timezone is the current localdatetime in that zone (issue #12297): it used to read as a map
+      // with no year, which defaulted to January 1 of the current year
       try {
-        return CypherLocalDateTime.fromMap((Map<String, Object>) args[0]);
+        if (map.size() == 1 && map.containsKey("timezone") && map.get("timezone") != null) {
+          final ZonedDateTime now = CypherFunctionHelper.getClockTime(context, TemporalUtil.parseZone(map.get("timezone").toString()), clock);
+          return new CypherLocalDateTime(now.toLocalDateTime());
+        }
+        return CypherLocalDateTime.fromMap(map);
       } catch (final DateTimeException | IllegalArgumentException e) {
         // A field outside its range (month 13, week 54 of any year, February 30, nanosecond 10^9) is the caller's error, not an
         // internal one. TemporalUtil range-checks the sub-second fields with an IllegalArgumentException (#11655)
         throw new CommandSemanticException("localdatetime() " + e.getMessage());
       }
-    if (args[0] instanceof CypherLocalDateTime)
-      return args[0];
-    if (args[0] instanceof CypherDateTime)
-      return new CypherLocalDateTime(((CypherDateTime) args[0]).getValue().toLocalDateTime());
-    if (args[0] instanceof CypherDate)
-      return new CypherLocalDateTime(((CypherDate) args[0]).getValue().atStartOfDay());
-    if (args[0] instanceof LocalDateTime)
-      return new CypherLocalDateTime((LocalDateTime) args[0]);
-    if (args[0] instanceof LocalDate)
-      return new CypherLocalDateTime(((LocalDate) args[0]).atStartOfDay());
-    if (args[0] instanceof CypherTime)
-      return new CypherLocalDateTime(LocalDateTime.of(((CypherDate) CypherFunctionHelper.getStatementTime(context).get("date")).getValue(), ((CypherTime) args[0]).getValue().toLocalTime()));
+    }
+    // A native temporal (a parameter a driver sent, a value read off a map or a list) is the Cypher temporal its literal is (issue #13569)
+    final Object temporal = TemporalUtil.fromCoreJavaType(args[0]);
+    if (temporal instanceof CypherLocalDateTime)
+      return temporal;
+    if (temporal instanceof CypherDateTime)
+      return new CypherLocalDateTime(((CypherDateTime) temporal).getValue().toLocalDateTime());
+    if (temporal instanceof CypherDate)
+      return new CypherLocalDateTime(((CypherDate) temporal).getValue().atStartOfDay());
+    if (temporal instanceof CypherTime)
+      return new CypherLocalDateTime(LocalDateTime.of(((CypherDate) CypherFunctionHelper.getStatementTime(context).get("date")).getValue(), ((CypherTime) temporal).getValue().toLocalTime()));
     throw new CommandSemanticException("localdatetime() expects a string, map, or temporal argument");
   }
 }

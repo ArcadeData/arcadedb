@@ -30,11 +30,24 @@ import java.util.List;
 import java.util.Map;
 
 public class AndBlock extends BooleanExpression {
-  private static final boolean[] NO_SCORING_CHILD = new boolean[0];
+  private static final byte[] NO_SCORING_CHILD = new byte[0];
+  private static final byte   SETS_SCORE       = 1;
+  private static final byte   SETS_SIMILARITY  = 2;
 
   public final List<BooleanExpression> subBlocks;
-  // Which children set $score, worked out on the first evaluation
-  private boolean[] scoringChildren;
+  // What each child sets ($score, $similarity), worked out on the first evaluation: one array, so a concurrent execution sees
+  // either nothing or all of it
+  private byte[] scoringChildren;
+  // The order the children are evaluated in, worked out on the first evaluation (issue #13962)
+  private transient EvaluationOrder evaluationOrder;
+
+  /**
+   * The children in the order they are evaluated: the {@link BooleanExpression#isCheapAndInfallible() cheap and infallible} ones
+   * first, then the others, each group in the order it was written. {@code indexes} is null when that is the written order.
+   * {@code size} is the number of children it was worked out for.
+   */
+  private record EvaluationOrder(int size, int[] indexes) {
+  }
 
   public AndBlock() {
     this.subBlocks = new ArrayList<>();
@@ -52,47 +65,121 @@ public class AndBlock extends BooleanExpression {
     if (getSubBlocks() == null)
       return true;
 
-    final boolean[] scoring = scoringChildren(context);
+    final byte[] scoring = scoringChildren(context);
+    final int[] order = evaluationOrder();
     Float kept = null;
+    Float keptSimilarity = null;
     Boolean hasNull = false;
-    for (int i = 0; i < subBlocks.size(); i++) {
+    for (int k = 0; k < subBlocks.size(); k++) {
+      final int i = order == null ? k : order[k];
       final Boolean result = subBlocks.get(i).evaluate(currentRecord, context);
       if (result == null) {
         hasNull = true;
       } else if (!result) {
         return false;
-      } else if (scoring != NO_SCORING_CHILD && scoring[i])
-        kept = keepScore(kept, context);
+      } else if (scoring != NO_SCORING_CHILD && scoring[i] != 0) {
+        kept = keep(kept, "$score", context);
+        if ((scoring[i] & SETS_SIMILARITY) != 0)
+          keptSimilarity = keep(keptSimilarity, "$similarity", context);
+      }
     }
     // If any operand was null and none were false, return null (SQL three-valued logic)
     return hasNull ? null : true;
   }
 
   /**
-   * A scoring child that matched through an arm that does not score (a nested OR) leaves 0 in {@code $score}: it must not
-   * wipe the score a sibling scoring child already set for the record.
+   * A scoring child that matched through an arm that does not score (a nested OR) leaves 0 in {@code $score}, and in
+   * {@code $similarity} when it holds a more-like-this arm: it must not wipe the value a sibling child already set for the
+   * record (issue #11773 for the similarity).
    *
-   * @return the score the record has after this child
+   * @return the value the record has after this child
    */
-  private static Float keepScore(final Float kept, final CommandContext context) {
-    if (!(context.getVariable("$score") instanceof Number score))
+  private static Float keep(final Float kept, final String variable, final CommandContext context) {
+    if (!(context.getVariable(variable) instanceof Number value))
       return kept;
-    final float current = score.floatValue();
+    final float current = value.floatValue();
     if (kept != null && current == 0f && kept > 0f) {
-      context.setVariable("$score", kept);
+      context.setVariable(variable, kept);
       return kept;
     }
     return current;
   }
 
-  /** Which children set {@code $score}, worked out once: {@link #NO_SCORING_CHILD} when none does. */
-  private boolean[] scoringChildren(final CommandContext context) {
-    boolean[] children = scoringChildren;
+  /**
+   * The indexes of the children in the order to evaluate them, or null for the written order (issue #13962). A conjunct that only
+   * compares or null-tests plain property reads is evaluated before the ones written ahead of it, so {@code costly(x) AND kind =
+   * 'a'} does not pay {@code costly(x)} for the rows {@code kind = 'a'} rejects. Only such a conjunct moves: it has no side effect
+   * and cannot throw, so it cannot fail on a row an earlier conjunct guarded it from, and the others keep their written order
+   * among themselves, so {@code x.size() > 0 AND risky(x)} still guards. The answer does not move either: an AND is false as soon
+   * as one conjunct is, and UNKNOWN only when none is false, whatever the order.
+   */
+  private int[] evaluationOrder() {
+    EvaluationOrder current = evaluationOrder;
+    final int size = subBlocks.size();
+    if (current == null || current.size != size) {
+      // benign race: a concurrent execution computes the same value
+      current = new EvaluationOrder(size, cheapFirst());
+      evaluationOrder = current;
+    }
+    return current.indexes;
+  }
+
+  private int[] cheapFirst() {
+    final int size = subBlocks.size();
+    boolean[] cheap = null;
+    boolean costlyBefore = false;
+    boolean reordered = false;
+    for (int i = 0; i < size; i++) {
+      final BooleanExpression child = subBlocks.get(i);
+      if (child != null && child.isCheapAndInfallible()) {
+        if (cheap == null)
+          cheap = new boolean[size];
+        cheap[i] = true;
+        if (costlyBefore)
+          reordered = true;
+      } else
+        costlyBefore = true;
+    }
+    if (!reordered)
+      return null;
+
+    final int[] indexes = new int[size];
+    int next = 0;
+    for (int i = 0; i < size; i++)
+      if (cheap[i])
+        indexes[next++] = i;
+    for (int i = 0; i < size; i++)
+      if (!cheap[i])
+        indexes[next++] = i;
+    return indexes;
+  }
+
+  /**
+   * An AND of cheap and infallible conjuncts is cheap and infallible too (issue #13962).
+   */
+  @Override
+  public boolean isCheapAndInfallible() {
+    if (subBlocks.isEmpty())
+      return false;
+    for (final BooleanExpression child : subBlocks)
+      if (child == null || !child.isCheapAndInfallible())
+        return false;
+    return true;
+  }
+
+  /** What each child sets, worked out once: {@link #NO_SCORING_CHILD} when no child sets {@code $score}. */
+  private byte[] scoringChildren(final CommandContext context) {
+    byte[] children = scoringChildren;
     if (children == null) {
-      children = new boolean[subBlocks.size()];
+      children = new byte[subBlocks.size()];
       boolean any = false;
-      for (int i = 0; i < children.length; i++)
-        any |= children[i] = subBlocks.get(i).setsScore(context);
+      for (int i = 0; i < children.length; i++) {
+        final BooleanExpression child = subBlocks.get(i);
+        if (child.setsScore(context)) {
+          children[i] = (byte) (SETS_SCORE | (child.setsSimilarity(context) ? SETS_SIMILARITY : 0));
+          any = true;
+        }
+      }
       // benign race: a concurrent execution computes the same value
       scoringChildren = children = any ? children : NO_SCORING_CHILD;
     }
@@ -105,17 +192,23 @@ public class AndBlock extends BooleanExpression {
       return true;
 
     // UNKNOWN AND FALSE is FALSE: a later false operand still decides the result (SQL three-valued logic)
-    final boolean[] scoring = scoringChildren(context);
+    final byte[] scoring = scoringChildren(context);
+    final int[] order = evaluationOrder();
     Float kept = null;
+    Float keptSimilarity = null;
     boolean hasNull = false;
-    for (int i = 0; i < subBlocks.size(); i++) {
+    for (int k = 0; k < subBlocks.size(); k++) {
+      final int i = order == null ? k : order[k];
       final Boolean result = subBlocks.get(i).evaluate(currentRecord, context);
       if (result == null)
         hasNull = true;
       else if (!result)
         return false;
-      else if (scoring != NO_SCORING_CHILD && scoring[i])
-        kept = keepScore(kept, context);
+      else if (scoring != NO_SCORING_CHILD && scoring[i] != 0) {
+        kept = keep(kept, "$score", context);
+        if ((scoring[i] & SETS_SIMILARITY) != 0)
+          keptSimilarity = keep(keptSimilarity, "$similarity", context);
+      }
     }
     return hasNull ? null : true;
   }
@@ -152,6 +245,14 @@ public class AndBlock extends BooleanExpression {
   public boolean setsScore(final CommandContext context) {
     for (final BooleanExpression block : subBlocks)
       if (block.setsScore(context))
+        return true;
+    return false;
+  }
+
+  @Override
+  public boolean setsSimilarity(final CommandContext context) {
+    for (final BooleanExpression block : subBlocks)
+      if (block.setsSimilarity(context))
         return true;
     return false;
   }

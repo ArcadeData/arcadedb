@@ -76,6 +76,7 @@ class SchemaPresentationReadableWalkCensusTest {
   private static final Map<String, String> ALLOWED = new TreeMap<>(Map.ofEntries(//
       // THE READABLE WALK ITSELF
       Map.entry("security/SecurityHelper#readableTypes", "the readable walk itself: every type, filtered for the bound user"),
+      Map.entry("security/SecurityHelper#canReadEveryType", "answers a yes/no on the grants of the user: describes no type"),
       Map.entry("server/security/ServerSecurityDatabaseUser#withFileAccess", "derives the per-type permissions themselves"),
       // SCHEMA
       Map.entry("schema/Schema#hasUnidirectionalEdgeTypes", "answers a yes/no for the engine's own edge handling"),
@@ -92,14 +93,16 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("query/opencypher/query/CypherConstraintRegistry#findIndexOwner", "resolves the constraint owning an index for DDL"),
       Map.entry("query/opencypher/query/CypherSchemaCommands#dropUnrecordedConstraint", "resolves the type a dropped constraint belongs to: DDL"),
       Map.entry("query/sql/parser/DropTypeStatement#hasLightweightEdges", "DDL: checks what a DROP TYPE would leave behind"),
+      Map.entry("schema/LocalEdgeType#findLightweightEdge",
+          "DDL: looks for the lightweight edges an ALTER TYPE ... lightweight = false or unique = true would strand or duplicate (issue #12248)"),
       // MAINTENANCE
       Map.entry("database/DatabaseComparator#compareTypes", MAINTENANCE),
       Map.entry("database/DatabaseComparatorErrorsReporter#compareTypes", MAINTENANCE),
       Map.entry("database/DocumentValidator#findUnsatisfiableDateRegexps", MAINTENANCE),
       Map.entry("database/DocumentValidator#requireDateConstraintsSatisfiableUnder", MAINTENANCE),
-      Map.entry("engine/DatabaseChecker#check", MAINTENANCE),
       Map.entry("engine/DatabaseChecker#checkExternalProperties", MAINTENANCE),
       Map.entry("engine/DatabaseChecker#checkIndexes", MAINTENANCE),
+      Map.entry("engine/DatabaseChecker#checkOutsideAnyTransaction", MAINTENANCE),
       Map.entry("graph/GraphDatabaseChecker#collectEdgeSegmentBucketIds", MAINTENANCE),
       Map.entry("graph/GraphDatabaseChecker#collectEdgesToReconnect", MAINTENANCE),
       Map.entry("graph/GraphDatabaseChecker#reclaimOrphanedEdgeSegments", MAINTENANCE),
@@ -117,6 +120,11 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/olap/CSRBuilder#concreteEdgeTypes", GAV_INTERNAL),
       Map.entry("graph/olap/CSRBuilder#concreteVertexTypes", GAV_INTERNAL),
       Map.entry("graph/olap/GraphAnalyticalView#coversEdgeType", GAV_INTERNAL),
+      Map.entry("graph/olap/GraphAnalyticalViewAutoCreate#createIfEligible",
+          "runs when a database opens: counts the vertices and edges of every type to decide whether the automatic view fits its "
+              + "limits (issue #11439): the totals go to the server log, answers no caller"),
+      Map.entry("graph/olap/GraphAnalyticalView#coveredBucketIds",
+          "resolves the buckets of the types the view covers, to check the bound user against each: answers a yes/no, describes no type"),
       Map.entry("graph/olap/GraphAnalyticalView#coversEveryEdge", GAV_INTERNAL),
       Map.entry("graph/olap/GraphAnalyticalView#holdsJoinedEdgeTypes", GAV_INTERNAL),
       Map.entry("graph/olap/GraphAnalyticalView#joinedVertexTypes", GAV_INTERNAL),
@@ -124,14 +132,26 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/olap/GraphAnalyticalView#unlistedVertexBuckets", GAV_INTERNAL),
       // QUERY PLANNING AND EXECUTION
       Map.entry("query/opencypher/Labels#matchingVertexTypes", PLANNER),
-      Map.entry("query/opencypher/executor/CypherExecutionPlan#labelsAreTypeDisjoint", PLANNER),
-      Map.entry("query/opencypher/executor/CypherExecutionPlan$PairJoinStatistics#vertices", PLANNER),
+      Map.entry("query/opencypher/executor/HopEdgeTrackingAnalyzer#labelsAreTypeDisjoint", PLANNER),
+      Map.entry("query/opencypher/executor/IdSeekValues#relationshipsHaveRecords",
+          "query planning: answers whether any edge type holds lightweight edges, which a RID cannot fetch, to choose the id seek "
+              + "or the walk; describes no type to the caller (issue #12134)"),
+      Map.entry("query/opencypher/executor/CountStarShapeDetector$PairJoinStatistics#vertices", PLANNER),
+      Map.entry("query/opencypher/executor/MatchStepBuilder#isTypeScanCheaperThanWalk",
+          "query planning: sums the vertices of every vertex type into a cost estimate that picks a plan, answers no caller "
+              + "(issue #11874)"),
       Map.entry("query/opencypher/executor/operators/GAVEdgeRef#trackedEdgeTypes", PLANNER),
+      Map.entry("query/opencypher/executor/steps/MatchNodeStep#countOfLabels",
+          "query planning: sums the vertices of the labels, or of every vertex type for a node with none, into the number of records "
+              + "the scan reads, to weigh an index seek of a computed IN list against it (issue #13966): a count that picks a plan, "
+              + "answers no caller"),
       Map.entry("query/opencypher/executor/steps/PairHashJoinOp#executeOLTP", PLANNER),
       Map.entry("query/opencypher/executor/steps/PartitionedTriangleOp#executeOLTP", PLANNER),
       Map.entry("query/opencypher/executor/steps/TypeCountStep#countAllVertices", "counts each type through countType, which refuses a denied type"),
       Map.entry("query/opencypher/optimizer/statistics/StatisticsProvider#calculateAverageDegree", PLANNER),
       Map.entry("query/sql/executor/FetchFromLightweightEdgeTypeStep#init", PLANNER),
+      Map.entry("query/sql/executor/MatchExecutionPlanner#createRootPlan",
+          "the untyped MATCH root scans every vertex bucket through the per-bucket gate, which refuses a denied type as MATCH (n) does"),
       Map.entry("query/sql/parser/FindReferencesStatement#resolveTypesToScan", READ_THROUGH_GATE),
       // GREMLIN
       Map.entry("gremlin/ArcadeCountGlobalStep#processNextStart", "a traversal: the count reads every bucket through the per-bucket gate, which refuses a denied type"),
@@ -143,7 +163,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("integration/exporter/format/JsonlExporterFormat#exportDatabase", IMPORT_EXPORT),
       Map.entry("integration/importer/format/AbstractImporterFormat#countRecordsOfKind", IMPORT_EXPORT),
       Map.entry("integration/importer/format/CSVImporterFormat#findVertexByKey", IMPORT_EXPORT),
-      Map.entry("console/Console#executeInfo", CLIENT)));
+      Map.entry("console/Console#executeInfo", CLIENT),
+      Map.entry("remote/RemoteDocumentType#getBuckets", CLIENT),
+      Map.entry("remote/RemoteDocumentType#isSuperTypeOf", CLIENT)));
 
   @Test
   void everyWalkOfTheTypesThatAnswersACallerIsTheReadableOne() throws Exception {

@@ -53,15 +53,16 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
       }
       ((ResultInternal) item).setMetadata("$depth", 0);
 
-      final List stack = new ArrayList();
-      item.getIdentity().ifPresent(x -> stack.add(x));
+      TraverseHops stack = TraverseHops.emptyStack();
+      if (item.getIdentity().isPresent())
+        stack = stack.with(item.getIdentity().get());
       ((ResultInternal) item).setMetadata("$stack", stack);
 
-      final List<Identifiable> path = new ArrayList<>();
+      TraverseHops path = TraverseHops.emptyPath();
       if (item.getIdentity().isPresent()) {
-        path.add(item.getIdentity().get());
+        path = path.with(item.getIdentity().get());
       } else if (item.getProperty(RID_PROPERTY) != null) {
-        path.add(item.getProperty(RID_PROPERTY));
+        path = path.with(item.getProperty(RID_PROPERTY));
       }
       ((ResultInternal) item).setMetadata("$path", path);
 
@@ -79,19 +80,22 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
   protected void fetchNextResults(final CommandContext context, final int nRecords) {
     if (!this.entryPoints.isEmpty()) {
       final TraverseResult item = (TraverseResult) this.entryPoints.removeFirst();
+      // A row emitted stays charged until it is handed downstream; one filtered out leaves the frontier here
       if (postFilter == null || postFilter.matchesFilters(item, context))
         this.results.add(item);
+      else
+        releaseFrontier(item);
       // Test the depth first: the projection (an out() loads the vertex and its edge segment) must not run on vertices that can no longer expand
       final Integer depth = item.depth != null ? item.depth : (Integer) item.getMetadata("$depth");
       if (this.maxDepth == null || this.maxDepth.getValue().intValue() > depth)
         for (final TraverseProjectionItem proj : projections) {
           final Object nextStep = proj.execute(item, context);
-          addNextEntryPoints(nextStep, depth + 1, (List) item.getMetadata("$path"), (List) item.getMetadata("$stack"), context);
+          addNextEntryPoints(nextStep, depth + 1, (TraverseHops) item.getMetadata("$path"), (TraverseHops) item.getMetadata("$stack"), context);
         }
     }
   }
 
-  private void addNextEntryPoints(final Object nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoints(final Object nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
     if (nextStep instanceof Identifiable identifiable) {
       addNextEntryPoint(identifiable, depth, path, stack, context);
@@ -100,18 +104,18 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
     } else if (nextStep instanceof Map map) {
       addNextEntryPoints(map.values().iterator(), depth, path, stack, context);
     } else if (nextStep instanceof Result result) {
-      addNextEntryPoint(result, depth, path, stack, context);
+      addNextEntryPoint(result, depth, path, context);
     }
   }
 
-  private void addNextEntryPoints(final Iterator nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoints(final Iterator nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
     while (nextStep.hasNext()) {
       addNextEntryPoints(nextStep.next(), depth, path, stack, context);
     }
   }
 
-  private void addNextEntryPoint(final Identifiable nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoint(final Identifiable nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
     if (this.traversed.contains(nextStep.getIdentity())) {
       return;
@@ -120,22 +124,13 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
     res.depth = depth;
     res.setMetadata("$depth", depth);
 
-    final List<Identifiable> newPath = new ArrayList<>(path);
-    newPath.add(res.getIdentity().get());
-    res.setMetadata("$path", newPath);
-
-    final List newStack = new ArrayList();
-    newStack.add(res.getIdentity().get());
-    newStack.addAll(stack);
-    //    for (int i = 0; i < newPath.size(); i++) {
-    //      newStack.offerLast(newPath.get(i));
-    //    }
-    res.setMetadata("$stack", newStack);
+    res.setMetadata("$path", path.with(res.getIdentity().get()));
+    res.setMetadata("$stack", stack.with(res.getIdentity().get()));
 
     tryAddEntryPoint(res, context);
   }
 
-  private void addNextEntryPoint(final Result nextStep, final int depth, final List<Identifiable> path, final List<Identifiable> stack,
+  private void addNextEntryPoint(final Result nextStep, final int depth, final TraverseHops path,
       final CommandContext context) {
     if (!nextStep.isElement())
       return;
@@ -146,28 +141,18 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
     if (nextStep instanceof TraverseResult result) {
       result.depth = depth;
       result.setMetadata("$depth", depth);
-      final List<Identifiable> newPath = new ArrayList<>(path);
-      nextStep.getIdentity().ifPresent(x -> newPath.add(x.getIdentity()));
+      final TraverseHops newPath = nextStep.getIdentity().isPresent() ? path.with(nextStep.getIdentity().get().getIdentity()) : path;
       result.setMetadata("$path", newPath);
-
-      final List reverseStack = new ArrayList(newPath);
-      Collections.reverse(reverseStack);
-      final List newStack = new ArrayList(reverseStack);
-      result.setMetadata("$stack", newStack);
+      result.setMetadata("$stack", newPath.reversed());
 
       tryAddEntryPoint(nextStep, context);
     } else {
       final TraverseResult res = new TraverseResult(nextStep.getElement().get());
       res.depth = depth;
       res.setMetadata("$depth", depth);
-      final List<Identifiable> newPath = new ArrayList<>(path);
-      nextStep.getIdentity().ifPresent(x -> newPath.add(x.getIdentity()));
+      final TraverseHops newPath = nextStep.getIdentity().isPresent() ? path.with(nextStep.getIdentity().get().getIdentity()) : path;
       res.setMetadata("$path", newPath);
-
-      final List reverseStack = new ArrayList(newPath);
-      Collections.reverse(reverseStack);
-      final List newStack = new ArrayList(reverseStack);
-      res.setMetadata("$stack", newStack);
+      res.setMetadata("$stack", newPath.reversed());
       tryAddEntryPoint(res, context);
     }
   }
@@ -175,6 +160,7 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
   private void tryAddEntryPoint(final Result res, final CommandContext context) {
     if (whileClause == null || whileClause.matchesFilters(res, context)) {
       this.entryPoints.addLast(res);
+      chargeFrontier(res);
     }
 
     if (res.isElement()) {
@@ -187,6 +173,7 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
   private void tryAddEntryPointAtTheEnd(final Result res, final CommandContext context) {
     if (whileClause == null || whileClause.matchesFilters(res, context)) {
       this.entryPoints.add(res);
+      chargeFrontier(res);
     }
 
     if (res.isElement()) {

@@ -619,6 +619,22 @@
       ]
     },
     {
+      "type": "com.arcadedb.integration.backup.Backup",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": [
+            "com.arcadedb.database.Database",
+            "java.lang.String"
+          ]
+        },
+        {
+          "name": "backupDatabase",
+          "parameterTypes": []
+        }
+      ]
+    },
+    {
       "type": "com.arcadedb.log.LogFormatter",
       "methods": [
         {
@@ -4420,6 +4436,15 @@
     },
     {
       "type": "org.apache.lucene.analysis.sr.SerbianAnalyzer",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": []
+        }
+      ]
+    },
+    {
+      "type": "com.arcadedb.index.fulltext.TextTrigramAnalyzer",
       "methods": [
         {
           "name": "<init>",

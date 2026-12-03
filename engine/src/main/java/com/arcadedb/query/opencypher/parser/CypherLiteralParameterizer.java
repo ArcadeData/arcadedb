@@ -105,7 +105,8 @@ public class CypherLiteralParameterizer extends LiteralParameterizer<ParsedQuery
     return scan;
   }
 
-  private static boolean isCandidate(final Token token) {
+  /** Whether a token is a literal the scan records; the parser counts the same ones (issue #12605). */
+  static boolean isCandidate(final Token token) {
     return switch (token.getType()) {
       case Cypher25Lexer.UNSIGNED_DECIMAL_INTEGER, Cypher25Lexer.DECIMAL_DOUBLE, Cypher25Lexer.UNSIGNED_HEX_INTEGER,
            Cypher25Lexer.UNSIGNED_OCTAL_INTEGER -> true;
@@ -219,7 +220,7 @@ public class CypherLiteralParameterizer extends LiteralParameterizer<ParsedQuery
   protected Object literalValue(final String text, final int start, final int end, final boolean withMinus,
       final boolean patternProperty) {
     final String token = text.substring(start, end);
-    final Object value = CypherExpressionBuilder.tryParseLiteral(withMinus ? "-" + token : token);
+    final Object value = LiteralParser.tryParseLiteral(withMinus ? "-" + token : token);
     if (value == null)
       throw new CommandParsingException("Not a literal: " + token);
     // the parser stores an inline pattern property that fits an int as an Integer (CypherASTBuilder.visitMap)

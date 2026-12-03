@@ -1078,8 +1078,10 @@ public final class PropagateChainOp implements CountOp {
         return;
       }
     }
-    // OLTP fallback
-    expandLoaded((Vertex) db.lookupByRID(vertexRid, true), direction, edgeType, targetBuckets, consumer);
+    // OLTP fallback: a vertex a commit deleted since the scan or the adjacency named it adds no path
+    final Vertex vertex = CSRCountUtils.lookupVertexOrNull(db, vertexRid);
+    if (vertex != null)
+      expandLoaded(vertex, direction, edgeType, targetBuckets, consumer);
   }
 
   /** The same expansion, from a vertex the caller already holds. */

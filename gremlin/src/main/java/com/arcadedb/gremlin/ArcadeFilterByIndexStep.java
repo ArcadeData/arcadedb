@@ -18,6 +18,7 @@
  */
 package com.arcadedb.gremlin;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -32,7 +33,9 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.SelectExecutionPlanner;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.LongHashSet;
+import com.arcadedb.utility.ScanPressureReporter;
 import org.apache.tinkerpop.gremlin.process.traversal.Compare;
 import org.apache.tinkerpop.gremlin.process.traversal.Contains;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
@@ -142,8 +145,10 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
         return false; // A FULL_TEXT INDEX ANSWERS BY TOKEN AND MISSES A VALUE WITH NONE (#8439)
       if (predicate == Compare.eq)
         return true;
-      // A HASH INDEX ANSWERS EQUALITY ONLY (#9144); A COLLATE ci INDEX HOLDS LOWER-CASED KEYS, ITS RANGE LOSES ROWS (#9302)
-      return index.supportsOrderedIterations() && !SelectExecutionPlanner.holdsFoldedKeys(index);
+      // A HASH INDEX ANSWERS EQUALITY ONLY (#9144); A COLLATE ci INDEX HOLDS LOWER-CASED KEYS, ITS RANGE LOSES ROWS (#9302); AN
+      // INDEX OF THE TEXT OF AN UNDECLARED PROPERTY ORDERS 12 BEFORE 7, SO ITS RANGE OF 7 READS NO KEY ABOVE IT (#14484); A
+      // DURATION INDEX ORDERS ITS KEYS BY COMPONENT, NOT BY LENGTH, SO ITS RANGE ANSWERS OTHER ROWS THAN THE SCAN (#14253)
+      return index.supportsOrderedIterations() && !SelectExecutionPlanner.keysOrderOtherThanValues(index);
     } catch (final IndexException e) {
       return false;
     }
@@ -177,7 +182,10 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
    * Opens the cursor, or returns null when no key can satisfy the predicate. A bound no key of an integral index equals (29.5)
    * is moved onto the key that bounds the same keys, inclusive (the {@code HasStep} after the step re-checks the exact
    * predicate): the index would otherwise truncate it toward zero and drop a match for {@code lt} above zero and {@code gt}
-   * below zero (#9206).
+   * below zero (#9206). A strict bound at zero that the entries of the zero key can satisfy is read inclusive too (#12027): Gremlin
+   * orders -0.0 below 0 and 0.0, as {@link Double#compare} does, where the index reads every zero as one key, so {@code gt(-0.0)}
+   * skipped the 0 of an integral index and {@code lt(0)} the -0.0 of a floating one. See
+   * {@link #isStrictBoundReadingTheZeroKey}.
    */
   private IndexCursor openCursor(final TypeIndex index) {
     if (predicate == Compare.eq)
@@ -188,7 +196,8 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
     Object[] bound = keys;
 
     final Type[] keyTypes = index.getKeyTypes();
-    final byte leadingKeyType = IntegralKeyBound.binaryTypeOf(keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null);
+    final Type leadingType = keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null;
+    final byte leadingKeyType = IntegralKeyBound.binaryTypeOf(leadingType);
     // isInexact is true only for a Number, so the cast below is safe
     if (bound.length > 0 && IntegralKeyBound.isInexact(leadingKeyType, bound[0])) {
       final Number mapped = lowerBound ?
@@ -199,8 +208,34 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
       bound = bound.clone();
       bound[0] = mapped;
       inclusive = true;
-    }
+    } else if (!inclusive && bound.length > 0 && isStrictBoundReadingTheZeroKey(lowerBound, bound[0], leadingType))
+      inclusive = true;
     return index.iterator(lowerBound, bound, inclusive);
+  }
+
+  /**
+   * Whether a strict bound at zero must be opened inclusive. Gremlin orders -0.0 below 0 and 0.0 ({@link Double#compare}), while
+   * the index holds the integer 0, 0.0 and -0.0 under one key, so the entries of the zero key can satisfy the strict predicate
+   * even though the bound lands on that very key. Only two bounds can have them do so, and every other strict bound at zero keeps
+   * the exclusive cursor, which matters because a candidate costs a record load before the {@code HasStep} drops it, and
+   * {@code gt(0)} and {@code lt(0)} are the common predicates:
+   * <ul>
+   *   <li>{@code gt} of a negative zero, whatever the key type: the 0 or the 0.0 of the zero key is above -0.0;</li>
+   *   <li>{@code lt} of a zero that is not negative, when the key type is floating (or not known) and so can hold a -0.0: it is
+   *   below 0. An integral key cannot hold one, and the 0 it holds is not below anything at zero.</li>
+   * </ul>
+   * A bound is read by its double value, so a decimal too small for a double, which the key conversion makes a zero as well, is a
+   * zero here with the sign it has.
+   */
+  private static boolean isStrictBoundReadingTheZeroKey(final boolean lowerBound, final Object bound, final Type leadingType) {
+    if (!(bound instanceof Number number))
+      return false;
+    final double value = number.doubleValue();
+    if (value != 0.0)
+      return false;
+    if (Double.doubleToRawLongBits(value) < 0)
+      return lowerBound;
+    return !lowerBound && (leadingType == null || leadingType == Type.DOUBLE || leadingType == Type.FLOAT);
   }
 
   /**
@@ -224,6 +259,9 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
   private Iterator<E> openIterator() {
     final ArcadeGraph graph = (ArcadeGraph) getTraversal().getGraph().get();
     final Schema schema = graph.getDatabase().getSchema();
+    // The read permission of the type and of its subtypes is asked before the cursor is opened, as the walk of their buckets does
+    if (graph.getDatabase() instanceof DatabaseInternal database)
+      SecurityHelper.checkReadOnTypeAndSubTypes(database, schema.getTypeOrNull(typeName));
     final TypeIndex current = currentIndex(schema);
     if (current == null)
       return new CandidateIterator(graph, null, null, null, null);
@@ -390,12 +428,27 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
       return result;
     }
 
+    /** Whether {@code step} opened this scan: a clone shares the scan of the running step it was cloned from, which is not its to close. */
+    boolean isOpenedBy(final Object step) {
+      return step == ArcadeFilterByIndexStep.this;
+    }
+
     @Override
     public void close() {
       if (!closed) {
         closed = true;
-        if (cursor != null)
-          cursor.close();
+        // DROPPED, NOT ONLY RELEASED: A CLOSED TRAVERSAL THAT IS KEPT MUST NOT KEEP THE BATCH THE SCAN HAD READ
+        final Iterator<Record> scan = typeScan;
+        typeScan = null;
+        try {
+          if (cursor != null)
+            cursor.close();
+        } finally {
+          // #11639: A SCAN OF THE TYPE HOLDS THE BATCH IT READ AHEAD, TAKEN FROM THE JVM-WIDE POOL OF READ-AHEAD: GIVEN BACK NOW, NOT
+          // WHEN THE GARBAGE COLLECTOR FINDS A SCAN THE CALLER STOPPED BEFORE ITS END. THE SCAN IS NOT AutoCloseable
+          if (scan instanceof ScanPressureReporter reporter)
+            reporter.releaseReadAhead();
+        }
       }
     }
   }
@@ -476,7 +529,10 @@ public class ArcadeFilterByIndexStep<S, E extends Element> extends AbstractStep<
   @Override
   public void reset() {
     super.reset();
-    // NOT CLOSED HERE: AbstractStep.clone() RESETS THE CLONE WHILE IT STILL SHARES THIS STEP'S ITERATOR
+    // A RESET DROPS THE SCAN IN HAND: GIVE IT BACK NOW INSTEAD OF WHEN THE GARBAGE COLLECTOR FINDS IT (#11639). ONLY A SCAN THIS STEP
+    // OPENED: AbstractStep.clone() RESETS THE CLONE WHILE IT STILL SHARES THE ITERATOR OF THE STEP IT WAS CLONED FROM
+    if (this.iterator instanceof ArcadeFilterByIndexStep<?, ?>.CandidateIterator scan && scan.isOpenedBy(this))
+      scan.close();
     this.head = null;
     this.done = false;
     this.iterator = EmptyIterator.instance();

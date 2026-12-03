@@ -20,14 +20,13 @@ package com.arcadedb.query.sql.method.conversion;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSQLParsingException;
-import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 import com.arcadedb.schema.Type;
 
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Locale;
-import java.util.logging.Level;
 
 /**
  * Converts a value to another type in Java or ArcadeDB's supported types.
@@ -60,27 +59,59 @@ public class SQLMethodConvert extends AbstractSQLMethod {
     // implies - instead of aborting the whole query at the first row that does not fit. Only a WRITE refuses; see
     // the strict/lenient split in Type.convertOrNull's Javadoc (issue #8090). An unknown TYPE NAME is a different
     // thing and still fails loudly below: that is a query to fix, not a row that does not match.
-    if (destType.contains(".")) {
-      try {
-        return Type.convertOrNull(context.getDatabase(), value, Class.forName(destType));
-      } catch (final ClassNotFoundException e) {
-        LogManager.instance().log(this, Level.SEVERE, "Type for destination type was not found", e);
-      }
-    } else {
-      // Type is an enum: valueOf() throws IllegalArgumentException for an unknown name and NEVER returns null, so the
-      // guard that used to stand here was dead code and an unknown type name escaped as a raw JDK exception. Answer
-      // with a typed parsing error that names the valid types instead (issue #6389).
-      final Type arcadeType;
-      try {
-        arcadeType = Type.valueOf(destType.toUpperCase(Locale.ENGLISH));
-      } catch (final IllegalArgumentException e) {
+    if (destType.indexOf('.') >= 0) {
+      final Class<?> targetClass = resolveTargetClass(destType, value);
+      if (targetClass == null)
         throw new CommandSQLParsingException(
-            "Unknown type '" + destType + "' in convert(): expected one of " + Arrays.toString(Type.values())
-                + " or a fully qualified Java class name", e);
-      }
-      return Type.convertOrNull(context.getDatabase(), value, arcadeType.getDefaultJavaType());
+            "Unsupported class '" + destType + "' in convert(): expected one of " + Arrays.toString(Type.values())
+                + " or the fully qualified name of a Java class a value of the database can be converted to");
+      return convertOrNull(context, value, targetClass);
     }
 
-    return null;
+    // Type is an enum: valueOf() throws IllegalArgumentException for an unknown name and NEVER returns null, so the
+    // guard that used to stand here was dead code and an unknown type name escaped as a raw JDK exception. Answer
+    // with a typed parsing error that names the valid types instead (issue #6389).
+    final Type arcadeType;
+    try {
+      arcadeType = Type.valueOf(destType.toUpperCase(Locale.ENGLISH));
+    } catch (final IllegalArgumentException e) {
+      throw new CommandSQLParsingException(
+          "Unknown type '" + destType + "' in convert(): expected one of " + Arrays.toString(Type.values())
+              + " or a fully qualified Java class name", e);
+    }
+    return convertOrNull(context, value, arcadeType.getDefaultJavaType());
+  }
+
+  /**
+   * The class a fully qualified name stands for when it is a class {@link Type#convert} can convert to, otherwise {@code null}.
+   * The class is loaded but not initialized, so naming a class that is no target of the conversion never runs its static
+   * initializer. A class is a target when the value already is an instance of it, when it is a collection, or when it is a value
+   * class of one of the database types; an enum is not, as converting to one initializes it.
+   */
+  private static Class<?> resolveTargetClass(final String className, final Object value) {
+    final Class<?> clazz;
+    try {
+      clazz = Class.forName(className, false, SQLMethodConvert.class.getClassLoader());
+    } catch (final ClassNotFoundException | LinkageError e) {
+      return null;
+    }
+
+    if (clazz.isInstance(value))
+      return clazz;
+    if (clazz.isEnum())
+      return null;
+    return Collection.class.isAssignableFrom(clazz) || Type.getTypeByClass(clazz) != null ? clazz : null;
+  }
+
+  /**
+   * {@link Type#convertOrNull} with the range of a LONG target held: the plain conversion has no range check for LONG, which it
+   * keeps for the comparison callers that rely on it, so a BigInteger or BigDecimal beyond 64 bits would wrap to its low 64 bits
+   * and a Double or Float would saturate, where INTEGER, SHORT and BYTE answer null (issue #13029). The range is the one a LONG
+   * property holds ({@link Type#isBeyondLongRange}).
+   */
+  private static Object convertOrNull(final CommandContext context, final Object value, final Class<?> targetClass) {
+    if ((targetClass == Long.class || targetClass == Long.TYPE) && value instanceof Number number && Type.isBeyondLongRange(number))
+      return null;
+    return Type.convertOrNull(context.getDatabase(), value, targetClass);
   }
 }
