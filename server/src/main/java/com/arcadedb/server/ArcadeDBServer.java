@@ -2187,6 +2187,25 @@ public class ArcadeDBServer {
   }
 
   /**
+   * Validates a name about to be given to a NEW database: {@link #checkDatabaseNameIsValid} and one more refusal (issue #14612).
+   * <p>
+   * A {@code ?} is refused here and not in the shared check. The HTTP server decodes the path of a request before it matches the
+   * {@code /{database}} template, and the template ends its parameter at the first {@code ?} of the decoded path, so no request can
+   * name such a database, whatever its encoding: it is not found, or, worse, the request runs on the database named by what precedes
+   * the {@code ?}. The shared check is also the gate of every open, backup and drop, which a database that was created with such a
+   * name before this refusal still needs, so only the commands that create a database ask this one.
+   *
+   * @throws IllegalArgumentException if the name is refused by {@link #checkDatabaseNameIsValid} or holds a {@code ?}
+   */
+  public void checkNewDatabaseNameIsValid(final String databaseName) {
+    checkDatabaseNameIsValid(databaseName);
+
+    if (databaseName.indexOf('?') > -1)
+      throw new IllegalArgumentException("Database name '" + databaseName
+          + "' contains a '?', which no HTTP request can address: the path of a request ends at it");
+  }
+
+  /**
    * Registers a database the caller opened itself, and returns the handle the server serves it through.
    * <p>
    * The instance goes through the same step as every database the server opens or creates (issue #8281): on a node
