@@ -420,6 +420,9 @@ public class LSMTreeIndexCompactor {
       if (testHook != null)
         testHook.afterSeriesWritten(newCompacted);
 
+      // Issue #14462: the swap drops the source files, so the new file must be on the disk first. A failure here is before the
+      // swap and drops the new file below
+      mainIndex.makeCompactedFileDurable(newCompacted, 0);
       mainIndex.splitIndex(lastPageToMerge + 1, newCompacted);
       releaseMutableFileLock(database);
       newCompacted.setEntryCount(streamWriter.getWrittenEntries());
@@ -498,6 +501,8 @@ public class LSMTreeIndexCompactor {
     long totalMergedValues = 0;
 
     final LSMTreeIndexCompactedStreamWriter streamWriter = new LSMTreeIndexCompactedStreamWriter(mainIndex, compactedIndex);
+    // the series of this round are appended from here on (issue #14462)
+    final int firstWrittenPage = compactedIndex.getTotalPages();
 
     int pagesToCompact;
     int compactedPages = 0;
@@ -674,6 +679,9 @@ public class LSMTreeIndexCompactor {
     final String oldMutableFileName = mutableIndex.getName();
     final int oldMutableFileId = mutableIndex.getFileId();
 
+    // Issue #14462: the swap drops the previous mutable file, so the series written above must be on the disk first. A failure
+    // here is before the swap and rolls the round back (compactPages). The pages before the round were forced by their own
+    mainIndex.makeCompactedFileDurable(compactedIndex, firstWrittenPage);
     final LSMTreeIndexMutable newIndex = mainIndex.splitIndex(lastPageToMerge + 1, compactedIndex);
     releaseMutableFileLock(database);
     compactedIndex.addEntries(streamWriter.getWrittenEntries());
