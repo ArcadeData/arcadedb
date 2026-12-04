@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.Date;
@@ -54,6 +55,8 @@ class Issue14649AsDateTimeZonedInstantTest extends TestHelper {
     assertThat(value("SELECT '2024-01-01 10:00:30'.asDateTime() AS v")).isEqualTo(ZONED);
     assertThat(value("SELECT date(:ms) AS v")).isEqualTo(ZONED);
     assertThat(value("SELECT sysdate() AS v")).isInstanceOf(ZonedDateTime.class);
+    // a value already in the configured class keeps its zone
+    assertThat(((ZonedDateTime) value("SELECT sysdate('Europe/Rome') AS v")).getZone()).isEqualTo(ZoneId.of("Europe/Rome"));
     assertThat(value("SELECT :ms.asDateTime().format('yyyy-MM-dd HH:mm') AS v")).isEqualTo("2024-01-01 10:00");
   }
 
