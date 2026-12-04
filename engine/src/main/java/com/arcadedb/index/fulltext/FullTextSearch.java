@@ -91,7 +91,8 @@ public class FullTextSearch {
    *
    * @throws com.arcadedb.exception.SchemaException if no index carries that name
    * @throws InvalidArgumentException               if the index exists but is not a full-text type index: the caller named the wrong
-   *                                                index (issue #12809)
+   *                                                index (issue #12809). A Cypher TEXT index is not one (see
+   *                                                {@link #requireNotTextIndex})
    */
   public static TypeIndex resolveFullTextIndex(final Database database, final String indexName) {
     final Index index = database.getSchema().getIndexByName(indexName);
@@ -103,7 +104,23 @@ public class FullTextSearch {
     if (bucketIndexes.length == 0 || !(bucketIndexes[0] instanceof LSMTreeFullTextIndex))
       throw new InvalidArgumentException("Index '" + indexName + "' is not a full-text index");
 
+    requireNotTextIndex(typeIndex, indexName);
     return typeIndex;
+  }
+
+  /**
+   * Refuses a Cypher TEXT index, which is a FULL_TEXT index over case-sensitive trigrams ({@link TextTrigramAnalyzer#isTextIndex}) and
+   * no full-text index for a search: a BM25 search of its trigrams answers every row that shares any three characters with the query,
+   * and no row for a query of one or two characters (issues #13934 and #15231). It is the one refusal of every surface that resolves a
+   * full-text index by name, so the SQL functions, the full-text and hybrid search services and the openCypher procedures answer the
+   * same name alike.
+   *
+   * @throws InvalidArgumentException if {@code typeIndex} is a TEXT index
+   */
+  public static void requireNotTextIndex(final TypeIndex typeIndex, final String indexName) {
+    if (TextTrigramAnalyzer.isTextIndex(typeIndex))
+      throw new InvalidArgumentException("Index '" + indexName
+          + "' is a TEXT index, not a full-text index: in openCypher query it with CONTAINS, STARTS WITH or ENDS WITH");
   }
 
   /**
@@ -650,7 +667,9 @@ public class FullTextSearch {
 
   /**
    * Returns the sorted names of the full-text indexes of the database the caller may see: those of the types the user bound to the
-   * database's context may read. No bound user (embedded usage or an internal caller) sees every index.
+   * database's context may read. No bound user (embedded usage or an internal caller) sees every index. A Cypher TEXT index is not
+   * listed: it is no full-text index to search (see {@link #requireNotTextIndex}), so a search that picks "the full-text index of the
+   * type" never picks it, and a refusal never offers it as an alternative (issue #15231).
    */
   public static List<String> listFullTextIndexes(final Database database) {
     final List<String> names = new ArrayList<>();
@@ -658,7 +677,7 @@ public class FullTextSearch {
 
     for (final Index index : database.getSchema().getIndexes())
       if (index instanceof final TypeIndex typeIndex && typeIndex.getType() == Schema.INDEX_TYPE.FULL_TEXT
-          && SecurityHelper.canAccessIndex(database, user, typeIndex))
+          && !TextTrigramAnalyzer.isTextIndex(typeIndex) && SecurityHelper.canAccessIndex(database, user, typeIndex))
         names.add(typeIndex.getName());
 
     Collections.sort(names);

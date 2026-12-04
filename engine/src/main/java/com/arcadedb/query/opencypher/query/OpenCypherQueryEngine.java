@@ -76,6 +76,7 @@ import com.arcadedb.query.opencypher.parser.Cypher25AntlrParser.ParsedQuery;
 import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.query.opencypher.planner.CypherExecutionPlanner;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.DDLExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -965,30 +966,38 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final Schema schema = database.getSchema();
     final QueryStatistics stats = new QueryStatistics();
 
-    switch (ddl.getKind()) {
-    case CREATE_CONSTRAINT:
-      // One constraint statement at a time per database: a name is checked, then the schema is changed, then the name is
-      // recorded, and two statements interleaving those steps could both take one name or both find no equivalent (#9706)
-      synchronized (CypherConstraintRegistry.lockFor(database)) {
-        executeCreateConstraint(ddl, schema, stats);
+    // What the statement changes in the schema no rollback takes back, so the retry of the block that ran it must not replay it
+    // (issue #15233, as #14550 for the SQL schema statements). Reported also when the statement failed half way. A statement that
+    // finds the schema as it wants it (CREATE ... IF NOT EXISTS of what is there) saves nothing and reports nothing
+    final long schemaChanges = DDLExecutionPlan.schemaChangesOf(database);
+    try {
+      switch (ddl.getKind()) {
+      case CREATE_CONSTRAINT:
+        // One constraint statement at a time per database: a name is checked, then the schema is changed, then the name is
+        // recorded, and two statements interleaving those steps could both take one name or both find no equivalent (#9706)
+        synchronized (CypherConstraintRegistry.lockFor(database)) {
+          executeCreateConstraint(ddl, schema, stats);
+        }
+        break;
+      case DROP_CONSTRAINT:
+        synchronized (CypherConstraintRegistry.lockFor(database)) {
+          executeDropConstraint(ddl, schema, stats);
+        }
+        break;
+      case CREATE_INDEX:
+        // Under the constraint lock too: an index name is checked against the constraint names before it is taken (#9705)
+        synchronized (CypherConstraintRegistry.lockFor(database)) {
+          executeCreateIndex(ddl, schema, stats, parameters);
+        }
+        break;
+      case DROP_INDEX:
+        synchronized (CypherConstraintRegistry.lockFor(database)) {
+          executeDropIndex(ddl, schema, stats);
+        }
+        break;
       }
-      break;
-    case DROP_CONSTRAINT:
-      synchronized (CypherConstraintRegistry.lockFor(database)) {
-        executeDropConstraint(ddl, schema, stats);
-      }
-      break;
-    case CREATE_INDEX:
-      // Under the constraint lock too: an index name is checked against the constraint names before it is taken (#9705)
-      synchronized (CypherConstraintRegistry.lockFor(database)) {
-        executeCreateIndex(ddl, schema, stats, parameters);
-      }
-      break;
-    case DROP_INDEX:
-      synchronized (CypherConstraintRegistry.lockFor(database)) {
-        executeDropIndex(ddl, schema, stats);
-      }
-      break;
+    } finally {
+      DDLExecutionPlan.reportSchemaChangeSince(database, schemaChanges);
     }
 
     final InternalResultSet result = new InternalResultSet();
