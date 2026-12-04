@@ -30,6 +30,8 @@ import io.github.jbellis.jvector.graph.ListRandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.RandomAccessVectorValues;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.quantization.PQVectors;
+import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
@@ -44,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.ForkJoinPool;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
@@ -249,15 +252,31 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
     assertRecallAtSmallCoordinateScales("G", true);
   }
 
+  /**
+   * The same recall on a PRODUCT-quantized graph (issue #15216): once the index holds more rows than {@code pqClusters}, the
+   * build scores on the PQ codes, and jvector's PQ score {@code 1 / (1 + d^2)} saturates at these scales exactly as its exact
+   * one did, so the build walk and the diversity pruning tie and the edges degrade. The search re-ranks on the stored vectors
+   * (the default), so only the graph's edges decide the recall here.
+   */
+  @Test
+  void productQuantizedEuclideanRecallAtSmallCoordinateScalesOnABuiltGraph() {
+    assertRecallAtSmallCoordinateScales("Q", true, true);
+  }
+
   private void assertRecallAtSmallCoordinateScales(final String prefix, final boolean buildGraph) {
+    assertRecallAtSmallCoordinateScales(prefix, buildGraph, false);
+  }
+
+  private void assertRecallAtSmallCoordinateScales(final String prefix, final boolean buildGraph, final boolean productQuantized) {
     for (final double scale : new double[] { 1.0, 1e-3, 1e-4 }) {
       final String type = prefix + (int) (-Math.log10(scale) + 1);
       database.transaction(() -> {
-        database.command("sql", "CREATE VERTEX TYPE " + type);
+        // One bucket, so the one bucket index holds every row and the PQ codebook (256 clusters) can be trained
+        database.command("sql", "CREATE VERTEX TYPE " + type + (productQuantized ? " BUCKETS 1" : ""));
         database.command("sql", "CREATE PROPERTY " + type + ".v ARRAY_OF_FLOATS");
         database.command("sql", "CREATE PROPERTY " + type + ".n INTEGER");
-        database.command("sql",
-            "CREATE INDEX ON " + type + " (v) LSM_VECTOR METADATA {dimensions: 2, similarity: 'EUCLIDEAN'}");
+        database.command("sql", "CREATE INDEX ON " + type + " (v) LSM_VECTOR METADATA {dimensions: 2, similarity: 'EUCLIDEAN'"
+            + (productQuantized ? ", quantization: 'PRODUCT'" : "") + "}");
       });
       final Random rnd = new Random(3);
       final int n = 2000;
@@ -281,8 +300,11 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
           final LSMVectorIndex index = (LSMVectorIndex) bucketIndex;
           index.buildVectorGraphNow();
           graphNodes += ((Number) index.getStats().get("graphNodeCount")).intValue();
-          assertThat(((Number) index.getStats().get("deltaVectorsCount")).intValue())
-              .as("no row is left to the exact delta scan at coordinate scale %s", scale).isZero();
+          if (productQuantized)
+            assertThat(index.isPQSearchAvailable()).as("PQ codes at coordinate scale %s", scale).isTrue();
+          else
+            assertThat(((Number) index.getStats().get("deltaVectorsCount")).intValue())
+                .as("no row is left to the exact delta scan at coordinate scale %s", scale).isZero();
         }
         assertThat(graphNodes).as("the graphs hold every row at coordinate scale %s", scale).isEqualTo(n);
       }
@@ -305,7 +327,10 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
         recall += hit / 5.0;
       }
       recall /= queries;
-      assertThat(recall).as("recall@5 vs brute force at coordinate scale %s", scale).isGreaterThanOrEqualTo(0.9);
+      // A 2-D vector quantized to one byte loses more than the exact graph does at any scale (0.95 to 1.0 measured at all three
+      // scales): the PQ bar is lower, but far above what a saturated PQ build reached at 1e-4 (0.07)
+      assertThat(recall).as("recall@5 vs brute force at coordinate scale %s", scale)
+          .isGreaterThanOrEqualTo(productQuantized ? 0.8 : 0.9);
     }
   }
 
@@ -363,9 +388,9 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
   }
 
   /**
-   * A PRODUCT-quantized EUCLIDEAN index still builds and walks on jvector's PQ scores, {@code 1 / (1 + d^2)}, while every exact
-   * score is the engine's {@code 1 / d^2} (issue #14155). Each path must convert its score on its own scale: at squared
-   * distances below 1 a conversion on the wrong one is off by 1, far beyond the PQ error.
+   * Every path of a PRODUCT-quantized EUCLIDEAN index reports the squared distance: the exact walk, the PQ walk re-ranked on
+   * the stored vectors, and the PQ scores alone, which are on the engine's {@code 1 / d^2} scale too since issue #15216. A
+   * score read back on the wrong scale is off by 1 at squared distances below 1, far beyond the PQ error.
    */
   @Test
   void productQuantizedEuclideanDistancesAreSquaredDistancesOnEveryPath() {
@@ -423,6 +448,72 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
     assertThat(pqRows).isPositive();
     // The rows lie around a squared distance of 0.13 from their query: the PQ error is a fraction of that, the wrong scale 1
     assertThat(pqAbsoluteError / pqRows).as("mean absolute error of the PQ distances").isLessThan(0.1);
+  }
+
+  /**
+   * The PQ distances of a search without a re-rank keep their meaning at small coordinate scales (issue #15216). jvector's PQ
+   * score {@code 1 / (1 + d^2)} rounds to {@code 1.0f} below a squared distance of about 6e-8, so every row of such an answer
+   * read back at distance 0, in no particular order. The same data at coordinate scale 1 and 1e-4 must come back with the
+   * same relative error: k-means is scale-equivariant, so the PQ error scales with the data, and only a saturated score
+   * makes the small scale worse. Covers the walk and the pre-filter plan of a narrow allow-list, which score on the same PQ
+   * function.
+   */
+  @Test
+  void productQuantizedEuclideanDistancesWithoutRerankKeepTheirScaleBelowTheSaturation() {
+    final double largeScaleError = pqRelativeErrorWithoutRerank("PqL", 0.07);
+    final double smallScaleError = pqRelativeErrorWithoutRerank("PqS", 0.07e-4);
+    assertThat(largeScaleError).as("relative error of the PQ distances at coordinate scale 1").isLessThan(0.5);
+    assertThat(smallScaleError).as("relative error of the PQ distances at coordinate scale 1e-4").isLessThan(0.5)
+        .isLessThan(largeScaleError * 2 + 0.05);
+  }
+
+  private double pqRelativeErrorWithoutRerank(final String type, final double scale) {
+    final int dimensions = 32;
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE " + type + " BUCKETS 1");
+      database.command("sql", "CREATE PROPERTY " + type + ".n INTEGER");
+      database.command("sql", "CREATE PROPERTY " + type + ".v ARRAY_OF_FLOATS");
+      database.command("sql", "CREATE INDEX ON " + type + " (v) LSM_VECTOR METADATA { \"dimensions\": " + dimensions
+          + ", \"similarity\": \"EUCLIDEAN\", \"quantization\": \"PRODUCT\" }");
+    });
+    final Random rnd = new Random(15216);
+    final int n = 3000;
+    final float[][] base = new float[n][dimensions];
+    final Set<RID> allowList = new HashSet<>();
+    database.transaction(() -> {
+      for (int i = 0; i < n; i++) {
+        for (int j = 0; j < dimensions; j++)
+          base[i][j] = (float) (rnd.nextGaussian() * scale);
+        final RID rid = database.newDocument(type).set("n", i).set("v", base[i]).save().getIdentity();
+        if (i % 100 == 0)
+          allowList.add(rid);
+      }
+    });
+    final LSMVectorIndex index = (LSMVectorIndex) ((TypeIndex) database.getSchema().getIndexByName(type + "[v]"))
+        .getIndexesOnBuckets()[0];
+    index.buildVectorGraphNow();
+    assertThat(index.isPQSearchAvailable()).isTrue();
+
+    double absoluteError = 0;
+    double expectedSum = 0;
+    for (int q = 0; q < 20; q++) {
+      final float[] query = base[rnd.nextInt(n)];
+      // The walk, and the pre-filter plan of an allow-list of 1 row in 100 (PQ-scored too: no re-rank)
+      final List<Pair<RID, Float>> walked = index.findNeighborsFromVectorApproximate(query, 10, 100, 0);
+      final List<Pair<RID, Float>> preFiltered = index.findNeighborsFromVectorApproximate(query, 10, allowList);
+      assertThat(allowList).containsAll(preFiltered.stream().map(Pair::getFirst).toList());
+      for (final List<Pair<RID, Float>> answer : List.of(walked, preFiltered)) {
+        assertThat(answer).hasSize(10);
+        for (int i = 1; i < answer.size(); i++)
+          assertThat(answer.get(i).getSecond()).as("ascending distances").isGreaterThanOrEqualTo(answer.get(i - 1).getSecond());
+        for (final Pair<RID, Float> row : answer) {
+          final double expected = sq(query, base[database.lookupByRID(row.getFirst(), true).asDocument().getInteger("n")]);
+          absoluteError += Math.abs(row.getSecond() - expected);
+          expectedSum += expected;
+        }
+      }
+    }
+    return absoluteError / expectedSum;
   }
 
   /**
@@ -495,6 +586,91 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
     assertThat(saturated.similarityTo(1)).as("jvector's score saturates").isEqualTo(saturated.similarityTo(2));
     final ScoreFunction engineScore = LSMVectorIndex.euclideanBuildScoreProvider(closeValues).searchProviderFor(0).scoreFunction();
     assertThat(engineScore.similarityTo(1)).isGreaterThan(engineScore.similarityTo(2));
+  }
+
+  /**
+   * The PQ scores of a EUCLIDEAN index are jvector's PQ scores on the engine's scale (issue #15216). Checked against jvector's
+   * own PQ provider and decoder by value: wherever jvector's {@code 1 / (1 + d^2)} has not saturated, the engine's score is
+   * {@code 1 / d^2} of the same PQ squared distance, through the query decoder, the build search from a node, and the
+   * diversity function; the provider is as approximate as jvector's and has its centroid. A jvector release that changes how
+   * it lays out or sums the codebooks turns this red.
+   */
+  @Test
+  void theEuclideanPQScoresAreJVectorsPQScoresOnTheEngineScale() {
+    final int dimensions = 8;
+    final int n = 600;
+    final Random rnd = new Random(15216);
+    final List<VectorFloat<?>> list = new ArrayList<>(n);
+    for (int i = 0; i < n; i++) {
+      final float[] v = new float[dimensions];
+      for (int j = 0; j < dimensions; j++)
+        v[j] = (float) (rnd.nextGaussian() + 0.5);
+      list.add(VTS.createFloatVector(v));
+    }
+    final RandomAccessVectorValues ravv = new ListRandomAccessVectorValues(list, dimensions);
+    final ProductQuantization pq = ProductQuantization.compute(ravv, 3, 32, true);
+    final PQVectors codes = PQVectors.encodeAndBuild(pq, n, ravv, ForkJoinPool.commonPool());
+
+    final BuildScoreProvider jvector = BuildScoreProvider.pqBuildScoreProvider(VectorSimilarityFunction.EUCLIDEAN, codes);
+    final BuildScoreProvider engine = EuclideanPQScores.buildScoreProvider(codes);
+    assertThat(engine.isExact()).isEqualTo(jvector.isExact()).isFalse();
+    final VectorFloat<?> jvectorCentroid = jvector.approximateCentroid();
+    final VectorFloat<?> engineCentroid = engine.approximateCentroid();
+    for (int j = 0; j < dimensions; j++)
+      assertThat(engineCentroid.get(j)).isEqualTo(jvectorCentroid.get(j));
+
+    for (int anchor = 0; anchor < n; anchor += 37) {
+      final VectorFloat<?> query = list.get((anchor * 7 + 1) % n);
+      final ScoreFunction[] jvectorFunctions = { codes.precomputedScoreFunctionFor(query, VectorSimilarityFunction.EUCLIDEAN),
+          jvector.searchProviderFor(query).scoreFunction(), jvector.diversityScoreFunctionFor(anchor),
+          jvector.diversityProviderFor(anchor).scoreFunction() };
+      final ScoreFunction[] engineFunctions = { EuclideanPQScores.scoreFunctionFor(codes, query),
+          engine.searchProviderFor(query).scoreFunction(), engine.diversityScoreFunctionFor(anchor),
+          engine.diversityProviderFor(anchor).scoreFunction() };
+      for (int f = 0; f < engineFunctions.length; f++) {
+        assertThat(engineFunctions[f].isExact()).isFalse();
+        for (int i = 0; i < n; i++) {
+          final double squared = 1.0 / jvectorFunctions[f].similarityTo(i) - 1.0;
+          final float score = engineFunctions[f].similarityTo(i);
+          if (f >= 2 && i == anchor)
+            continue;
+          assertThat((double) score).as("1 / d^2 of the PQ squared distance, function %d, from %d to %d", f, anchor, i)
+              .isCloseTo(1.0 / squared, within(1e-3 / squared));
+        }
+      }
+      // The build search from a node scores the node's reconstruction, as jvector's does
+      final ScoreFunction jvectorFromNode = jvector.searchProviderFor(anchor).scoreFunction();
+      final ScoreFunction engineFromNode = engine.searchProviderFor(anchor).scoreFunction();
+      for (int i = 0; i < n; i++) {
+        final double jvectorScore = jvectorFromNode.similarityTo(i);
+        if (jvectorScore < 1.0f) {
+          final double squared = 1.0 / jvectorScore - 1.0;
+          assertThat((double) engineFromNode.similarityTo(i)).isCloseTo(1.0 / squared, within(1e-3 / squared));
+        }
+      }
+    }
+
+    // Where jvector's PQ score saturates the engine's still ranks: the same data scaled by 1e-5, codes and all
+    final List<VectorFloat<?>> tiny = new ArrayList<>(n);
+    for (final VectorFloat<?> v : list) {
+      final VectorFloat<?> t = v.copy();
+      for (int j = 0; j < dimensions; j++)
+        t.set(j, v.get(j) * 1e-5f);
+      tiny.add(t);
+    }
+    final RandomAccessVectorValues tinyValues = new ListRandomAccessVectorValues(tiny, dimensions);
+    final PQVectors tinyCodes = PQVectors.encodeAndBuild(ProductQuantization.compute(tinyValues, 3, 32, true), n, tinyValues,
+        ForkJoinPool.commonPool());
+    final ScoreFunction saturated = tinyCodes.precomputedScoreFunctionFor(tiny.get(0), VectorSimilarityFunction.EUCLIDEAN);
+    final ScoreFunction engineScore = EuclideanPQScores.scoreFunctionFor(tinyCodes, tiny.get(0));
+    final Set<Float> jvectorScores = new HashSet<>();
+    final Set<Float> engineScores = new HashSet<>();
+    for (int i = 0; i < n; i++) {
+      jvectorScores.add(saturated.similarityTo(i));
+      engineScores.add(engineScore.similarityTo(i));
+    }
+    assertThat(jvectorScores).as("jvector's PQ score saturates").containsExactly(1.0f);
+    assertThat(engineScores.size()).as("distinct engine PQ scores").isGreaterThan(n / 10);
   }
 
   /** A source that answers every read in the same reused vector, as a page-backed source does. */
