@@ -254,6 +254,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   static final int DEFAULT_SEARCH_BEAM_FLOOR = 100;
 
+  /**
+   * The {@code threshold} and {@code rerankFloor} of a k-NN walk (issue #14506). JVector admits a node into the answer only when its
+   * score is at least the threshold, and re-ranks only the candidates whose approximate score is at least the floor (it drops the
+   * others). Its similarity is in [0, 1] for EUCLIDEAN and COSINE, so 0 accepts everything there, but DOT_PRODUCT scores
+   * {@code (1 + dot) / 2}, which is below 0 for every vector whose dot product with the query is below -1: with a floor of 0, the
+   * walk over vectors that are not unit length never returned them, and a search for more neighbours than the other vectors
+   * came back short. A threshold that is not above 0 also keeps JVector off its threshold early-termination path, as 0 did.
+   */
+  static final float NO_SCORE_FLOOR = Float.NEGATIVE_INFINITY;
+
   // Ceiling on how far findNeighborsFromVectorGrouped will resume a search that has not yet opened `limit` distinct
   // groups, expressed in beams (issue #5761). How far it *needs* to go is a property of the data - a group whose
   // members are all closer to the query than any other group's nearest member has to be walked past before a second
@@ -489,6 +499,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
   // WARNING per streak (issue #11497), since every query that reaches the missing graph is refused the same way while the
   // heap stays that full, and the second line of a streak tells the operator nothing the first did not.
   private volatile boolean searchBuildRefusalLogged = false;
+  // Whether the issue #3722 document scan of a build found no vector missing from the pages (issue #11938). An index on a
+  // property only some records carry always parses fewer vectors than its bucket has records, so the cross-check would
+  // scan the whole bucket on every build to recover nothing. What the scan guards against is pages written by an older
+  // version, which a load finds or does not, so a scan that recovered nothing is not repeated until the index is loaded
+  // again; one that did recover something keeps the cross-check on every build.
+  private volatile boolean documentScanFoundNothing = false;
   // Heap figures pinned by a test in place of the live readings the search-build heap gate takes, -1 when not pinned
   private volatile long    pinnedAvailableHeapForTest   = -1L;
   private volatile long    pinnedReclaimableCacheForTest = -1L;
@@ -1149,6 +1165,24 @@ public class LSMVectorIndex implements Index, IndexInternal {
       LogManager.instance().log(this, Level.WARNING, "Error dropping the file replaced by the compaction of '%s': %s",
           indexName, e.getMessage());
     }
+  }
+
+  /**
+   * Drops a graph file that {@code replacement} takes over, after recording the swap (issue #14474). A commit locks every file of
+   * the index it wrote to ({@link #getFileIds()} names the graph file), and one that resolved the id of {@code replaced} before
+   * the swap finds it gone when it takes its locks. {@code TransactionContext.lockFilesInOrder} absorbs that only for a file with
+   * a migration on record, as the data file has had since the compaction swaps it: without one the commit of a single writer
+   * failed with "File with id 'N' has been removed", a retryable error that nothing but the compaction had caused.
+   * <p>
+   * The graph file is written by the build's own transaction and never by the commits that lock it, so the migration only
+   * re-points their lock set, and a page of the dropped file in a transaction is still refused by the version check as ever.
+   * Registered in memory only: the graph is persisted without the WAL, so no log entry names the dropped file.
+   */
+  private void dropReplacedGraphFile(final LSMVectorIndexGraphFile replaced, final LSMVectorIndexGraphFile replacement) {
+    final DatabaseInternal database = getDatabase();
+    if (database.isOpen())
+      ((LocalSchema) database.getSchema()).setMigratedFileId(replaced.getFileId(), replacement.getFileId(), false);
+    dropReplacedComponent(replaced);
   }
 
   private static OrdinalLookup lookupOf(final int[] map) {
@@ -4009,12 +4043,15 @@ public class LSMVectorIndex implements Index, IndexInternal {
       try {
         final Bucket bucket = database.getSchema().getBucketById(metadata.associatedBucketId);
         final long docCount = database.countBucket(bucket.getName());
-        if (ridToLatestVector.size() < docCount * 8 / 10) {
-          LogManager.instance().log(this, Level.WARNING,
+        if (!documentScanFoundNothing && ridToLatestVector.size() < docCount * 8 / 10) {
+          // FINE: an index on a property only some records carry gets here too, and the scan finds nothing to recover there
+          // (issue #11938). What it does recover is reported after it, at WARNING.
+          LogManager.instance().log(this, Level.FINE,
               """
               Page-parsed vectors (%d) significantly less than document count (%d) for index %s. \
               Falling back to document scan to recover missing vectors.""",
               ridToLatestVector.size(), docCount, indexName);
+          final int pageParsed = ridToLatestVector.size();
 
           // Scan all documents in the associated bucket to find vectors missing from the page-parsed set
           final String vectorProp =
@@ -4062,6 +4099,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
           LogManager.instance().log(this, Level.INFO,
               "After document scan fallback: %d active vectors for graph build (was %d from pages only)",
               ridToLatestVector.size(), activeVectorIds.length);
+          // Only a minted id is a vector the pages lost: a record taken over from the location index is a commit in flight
+          // (issue #13148), which neither calls for a WARNING nor for the scan to run again on the next build
+          if (mintedIds.isEmpty())
+            documentScanFoundNothing = true;
+          else
+            LogManager.instance().log(this, Level.WARNING,
+                "Document scan of index %s recovered %d vectors missing from its pages (%d parsed, %d records in the bucket)",
+                indexName, mintedIds.size(), pageParsed, docCount);
         }
       } catch (final Exception e) {
         LogManager.instance().log(this, Level.WARNING,
@@ -5048,7 +5093,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // write or commit failure above from deleting the one persisted graph the index still has. An uncertified
           // replacement (its pages not on the disk yet) keeps it too, and the catch below can still fall back to it.
           if (staleGraphFileFromCompaction != null && graphCertified)
-            dropReplacedComponent(staleGraphFileFromCompaction);
+            dropReplacedGraphFile(staleGraphFileFromCompaction, gf);
 
           // When storeVectorsInGraph is enabled, reload the graph as OnDiskGraphIndex so the
           // current session benefits from inline vector storage immediately. This is safe because
@@ -5143,7 +5188,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
             // null again and retries under the current one.
             if (staleGraphFileFromCompaction != null) {
               this.graphFile = staleGraphFileFromCompaction;
-              dropReplacedComponent(gf);
+              dropReplacedGraphFile(gf, staleGraphFileFromCompaction);
             }
           }
           // THE EXCEPTION IS THE THROWABLE OF THE CALL, NOT A SURPLUS FORMAT ARGUMENT: THE STACK TRACE GOES WHEREVER THE
@@ -8801,6 +8846,26 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * The scorer of the graph ordinals of a PQ search without a re-rank (issue #14506): the walk's own memory-resident PQ score
+   * function, so the rows a {@link #bruteForceScan} adds to the walk's answer are on the walk's scale and read no vector. Graph
+   * ordinals only: the delta rows of a PQ search are put on the PQ scale by {@link #mergeWithDeltaScanApproximate}, which
+   * quantizes them through the codebook pinned with the codes, and the scan never scores the buffer.
+   */
+  private static CandidateScorer approximateScorer(final ScoreFunction.ApproximateScoreFunction scoreFunction) {
+    return new CandidateScorer() {
+      @Override
+      public float ordinal(final int ordinal) {
+        return scoreFunction.similarityTo(ordinal);
+      }
+
+      @Override
+      public float delta(final DeltaVectorEntry entry) {
+        throw new IllegalStateException("The PQ scorer of a graph scan scores graph ordinals only");
+      }
+    };
+  }
+
+  /**
    * The scorer of a search: the BINARY one for a BINARY index, else {@link #exactScorer}.
    *
    * @param ordinalMap the ordinals the scorer resolves, the snapshot the search pins with its graph
@@ -10019,10 +10084,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     boolean walked = false;
     try {
       final DefaultSearchScoreProvider ssp = scoreProviderFor(searcher, pinnedGraph, queryVectorFloat, scoreFunction, reranker);
-      // JVector 4.0's search method uses (scoreProvider, topK, Bits) signature
-      final SearchResult searchResult = wideBeam ?
-          searcher.search(ssp, k, rerankK, 0.0f, 0.0f, bitsFilter) :
-          searcher.search(ssp, k, bitsFilter);
+      // No score floor (issue #14506): see NO_SCORE_FLOOR. The narrow beam is the same walk with rerankK = k
+      final SearchResult searchResult = searcher.search(ssp, k, wideBeam ? rerankK : k, NO_SCORE_FLOOR, NO_SCORE_FLOOR, bitsFilter);
       walked = true;
       return searchResult;
     } finally {
@@ -10052,7 +10115,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // are scored again on the stored vectors; any other graph is walked on the stored vectors (issue #10514), or on the
       // one-bit codes of a BINARY index (issue #10968)
       final DefaultSearchScoreProvider ssp = scoreProviderFor(searcher, pooledGraph, queryVectorFloat, scoreFunction);
-      final SearchResult searchResult = searcher.search(ssp, k, beam, 0.0f, 0.0f, bitsFilter);
+      final SearchResult searchResult = searcher.search(ssp, k, beam, NO_SCORE_FLOOR, NO_SCORE_FLOOR, bitsFilter);
       walked = true;
       return searchResult;
     } finally {
@@ -10611,60 +10674,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
         mergeWithDeltaScan(scorer, k, allowedRIDs, results, deltaView, guard);
 
         // Issue #3722: if graph search + delta merge could not fill the request, fall back to a brute-force scan.
-        // This handles degraded graph quality after rebuilds with corrupted pages.
-        // The budget is the LIVE vector count, not the ordinal map length: a tombstone-heavy graph carries ordinals
-        // no query can ever return, and sizing the expectation on them asked for results that do not exist. It also
-        // closes the case of a single surviving vector, where the old "less than 80% of what is available" guard
-        // evaluated to `0 < 0` and suppressed the fallback that was the only thing left to answer the query.
-        // VectorLocationIndex.size() is the live count only while the map does not evict, which since #5568 it never
-        // does. On a bounded backend it is a lower bound, so this would under-estimate the budget and could leave the
-        // fallback unfired when it should run - acceptable, since an evicting location map already makes the whole
-        // index approximate, and the same assumption is what the auto-compaction ratio rests on.
-        //
-        // Issue #8057: the rows the calling transaction removed or rewrote are still in vectorIndex().size() - the
-        // tombstones are written only when commit() replays the queued REMOVEs - but the walk, the loop above and the
-        // scan below all exclude them, so counting them expected rows no search can return, and every search of the
-        // transaction paid a full scan that found nothing and logged a WARNING about a healthy graph. They are netted
-        // out only once a shortfall is seen, so a search that is not short never pays for resolving them. The rows the
-        // transaction wrote are added to the budget in the same step: the merge above returns them, so leaving them out
-        // lets each one hide a row of the graph the walk did not reach.
-        //
-        // Issue #13128: the live count also holds the vectors still in the delta buffer that no graph build has absorbed
-        // (no ordinal), which the scan below cannot reach - it walks graph ordinals, and the merge above has already
-        // covered the buffer. The budget used to be capped by the number of ordinals to keep a search left short only by
-        // delta vectors from paying for a scan that finds nothing new, but the cap also let each delta-only row, which the
-        // answer does count, hide a node of the graph the walk had not reached: an exhaustive search answered one record
-        // short after one insert. The cap is now the ordinals plus the delta-only rows the search can return, which is
-        // what the answer can hold when the graph is complete, and it is worked out only once the answer is short of
-        // the live count, so a search that is not short pays nothing for it.
-        final int live = vectorIndex().size();
-        final int pending = pendingCount(overlay);
-        int availableVectors = live + pending;
-        int requested = Math.min(k, availableVectors);
-        int expectedResults = capByAllowList(requested, allowedRIDs);
-        if (results.size() < expectedResults && overlay != null) {
-          // Counting stops at the rows the answer is short of: past that the netted budget can no longer exceed it
-          availableVectors = live + pending - countSupersededLive(overlay, live + pending - results.size());
-          requested = Math.min(k, availableVectors);
-          expectedResults = capByAllowList(requested, allowedRIDs);
-        }
-        if (results.size() < expectedResults) {
-          // Still short of the rows the index holds: the scan can complete only the nodes of the graph, so the budget
-          // is what the graph and the buffer can hold between them
-          availableVectors = Math.min(availableVectors, ordinalMap.length + countDeltaOnlyRows(deltaView, ordinalMap, guard));
-          requested = Math.min(k, availableVectors);
-          expectedResults = capByAllowList(requested, allowedRIDs);
-        }
-        // Issue #13149: a member of a plain allow-list that has no vector here (a sparse property, which only some records carry)
-        // can never be answered, so the list's size is a budget no complete answer meets. Still short, the budget is capped by the
-        // members the index can answer, counted only up to the budget itself
-        int answerableMembers = -1;
-        if (results.size() < expectedResults && isPlainAllowList(allowedRIDs)) {
-          answerableMembers = countAnswerableMembers(allowedRIDs, overlay, expectedResults, guard);
-          expectedResults = Math.min(expectedResults, answerableMembers);
-        }
-        if (results.size() < expectedResults) {
-          logShortfallCompletion(results.size(), expectedResults, availableVectors, allowedRIDs, requested, answerableMembers);
+        // This handles degraded graph quality after rebuilds with corrupted pages. What the answer is short of is worked out by
+        // answerBudget, which the PQ search shares
+        final AnswerBudget budget = answerBudget(results.size(), k, allowedRIDs, overlay, ordinalMap, () -> deltaView, guard);
+        if (results.size() < budget.expectedResults()) {
+          logShortfallCompletion(results.size(), budget.expectedResults(), budget.availableVectors(), allowedRIDs, budget.requested(),
+              budget.answerableMembers());
           metrics.incrementBruteForceScans();
           bruteForceScan(scorer, k, allowedRIDs, results, ordinalMap, overlay, guard);
         }
@@ -10680,6 +10695,80 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final long elapsed = System.currentTimeMillis() - startTime;
       metrics.addSearchLatency(elapsed);
     }
+  }
+
+  /**
+   * What a complete answer of one search holds, and the figures the log line of a shortfall quotes: {@code expectedResults} is
+   * the rows the answer must have for the search not to be short, {@code availableVectors} the live rows the budget was
+   * counted on, {@code requested} the rows asked of this index before the allow-list capped them, {@code answerableMembers}
+   * the members of a plain allow-list this index can answer, or -1 when they were not counted.
+   */
+  private record AnswerBudget(int expectedResults, int availableVectors, int requested, int answerableMembers) {
+  }
+
+  /**
+   * The rows a search of {@code k} neighbours has to return for its answer to be complete, given the {@code found} rows its graph
+   * walk and delta merge produced; a search that found fewer is short, and the caller completes it with a brute-force scan of the
+   * graph, scored as its walk scored its rows (the PQ search on the PQ codes when it does not re-rank).
+   * <p>
+   * The budget is the LIVE vector count, not the ordinal map length: a tombstone-heavy graph carries ordinals
+   * no query can ever return, and sizing the expectation on them asked for results that do not exist. It also
+   * closes the case of a single surviving vector, where the old "less than 80% of what is available" guard
+   * evaluated to `0 < 0` and suppressed the fallback that was the only thing left to answer the query.
+   * VectorLocationIndex.size() is the live count only while the map does not evict, which since #5568 it never
+   * does. On a bounded backend it is a lower bound, so this would under-estimate the budget and could leave the
+   * fallback unfired when it should run - acceptable, since an evicting location map already makes the whole
+   * index approximate, and the same assumption is what the auto-compaction ratio rests on.
+   * <p>
+   * Issue #8057: the rows the calling transaction removed or rewrote are still in vectorIndex().size() - the
+   * tombstones are written only when commit() replays the queued REMOVEs - but the walk, the merge and the
+   * scan all exclude them, so counting them expected rows no search can return, and every search of the
+   * transaction paid a full scan that found nothing and logged a WARNING about a healthy graph. They are netted
+   * out only once a shortfall is seen, so a search that is not short never pays for resolving them. The rows the
+   * transaction wrote are added to the budget in the same step: the merge returns them, so leaving them out
+   * lets each one hide a row of the graph the walk did not reach.
+   * <p>
+   * Issue #13128: the live count also holds the vectors still in the delta buffer that no graph build has absorbed
+   * (no ordinal), which the scan cannot reach - it walks graph ordinals, and the merge has already
+   * covered the buffer. The budget used to be capped by the number of ordinals to keep a search left short only by
+   * delta vectors from paying for a scan that finds nothing new, but the cap also let each delta-only row, which the
+   * answer does count, hide a node of the graph the walk had not reached: an exhaustive search answered one record
+   * short after one insert. The cap is now the ordinals plus the delta-only rows the search can return, which is
+   * what the answer can hold when the graph is complete, and it is worked out only once the answer is short of
+   * the live count, so a search that is not short pays nothing for it.
+   *
+   * @param found      the rows the answer holds
+   * @param deltaView  the delta buffer the merge saw, asked for only once the answer is short
+   */
+  private AnswerBudget answerBudget(final int found, final int k, final Set<RID> allowedRIDs, final TransactionVectorOverlay overlay,
+      final int[] ordinalMap, final Supplier<List<DeltaVectorEntry>> deltaView, final WorkGuard guard) {
+    final int live = vectorIndex().size();
+    final int pending = pendingCount(overlay);
+    int availableVectors = live + pending;
+    int requested = Math.min(k, availableVectors);
+    int expectedResults = capByAllowList(requested, allowedRIDs);
+    if (found < expectedResults && overlay != null) {
+      // Counting stops at the rows the answer is short of: past that the netted budget can no longer exceed it
+      availableVectors = live + pending - countSupersededLive(overlay, live + pending - found);
+      requested = Math.min(k, availableVectors);
+      expectedResults = capByAllowList(requested, allowedRIDs);
+    }
+    if (found < expectedResults) {
+      // Still short of the rows the index holds: the scan can complete only the nodes of the graph, so the budget
+      // is what the graph and the buffer can hold between them
+      availableVectors = Math.min(availableVectors, ordinalMap.length + countDeltaOnlyRows(deltaView.get(), ordinalMap, guard));
+      requested = Math.min(k, availableVectors);
+      expectedResults = capByAllowList(requested, allowedRIDs);
+    }
+    // Issue #13149: a member of a plain allow-list that has no vector here (a sparse property, which only some records carry)
+    // can never be answered, so the list's size is a budget no complete answer meets. Still short, the budget is capped by the
+    // members the index can answer, counted only up to the budget itself
+    int answerableMembers = -1;
+    if (found < expectedResults && isPlainAllowList(allowedRIDs)) {
+      answerableMembers = countAnswerableMembers(allowedRIDs, overlay, expectedResults, guard);
+      expectedResults = Math.min(expectedResults, answerableMembers);
+    }
+    return new AnswerBudget(expectedResults, availableVectors, requested, answerableMembers);
   }
 
   /**
@@ -12004,6 +12093,23 @@ public class LSMVectorIndex implements Index, IndexInternal {
             mergeWithDeltaScan(queryVectorFloat, k, allowedRIDs, results, overlay, guard);
           else
             mergeWithDeltaScanApproximate(queryVectorFloat, k, allowedRIDs, results, overlay, pinnedCodes.quantization(), guard);
+
+          // A walk that does not reach every node leaves the answer short of the rows the index holds (a graph over many identical
+          // vectors has nodes a beam as wide as the graph still does not return). The exact search completes such an answer with
+          // a brute-force scan of the graph (issue #3722) and this walk has no scan of its own, so a request for more rows than
+          // the walk found, which the index holds, was answered short and silently (issue #14506). The answer is completed here,
+          // under the same pinned graph, map and codes, with a scan of the graph's ordinals scored as the walk scored its rows: on
+          // the stored vectors when the search re-ranks, on the PQ codes otherwise, which keeps the rerank-0 answer on one scale
+          // and free of vector reads, and pays no second walk
+          final AnswerBudget budget = answerBudget(results.size(), k, allowedRIDs, overlay, pinnedOrdinalMap, () -> mergedDelta(overlay),
+              guard);
+          if (results.size() < budget.expectedResults()) {
+            logShortfallCompletion(results.size(), budget.expectedResults(), budget.availableVectors(), allowedRIDs, budget.requested(),
+                budget.answerableMembers());
+            metrics.incrementBruteForceScans();
+            bruteForceScan(rerank ? exactScorer(queryVectorFloat, exactVectors) : approximateScorer(scoreFunction), k, allowedRIDs,
+                results, pinnedOrdinalMap, overlay, guard);
+          }
 
           // Log performance metrics. FINE, not INFO (issue #6559 item 3): this path's entire reason to exist is
           // microsecond latency, so an unconditional per-query INFO line - on the query rate this path is built for -
@@ -13400,7 +13506,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
       // scheduleCompaction() inside async().compact() flips AVAILABLE -> COMPACTION_SCHEDULED, so a second commit
       // arriving while one is still pending is a no-op instead of a queue of redundant rewrites.
-      ((DatabaseAsyncExecutorImpl) getDatabase().async()).compact(this);
+      DatabaseAsyncExecutorImpl.compactUnlessClosing(getDatabase(), this);
     } catch (final Exception e) {
       // Scheduling must never fail the commit that just succeeded - the file simply stays as it is and the next
       // commit, or an explicit COMPACT INDEX, picks it up. On a closing database (the async executor is already
@@ -15252,6 +15358,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   void setAfterPagesParsedForTest(final Runnable hook) {
     afterPagesParsedForTest = hook;
+  }
+
+  /**
+   * Visible for tests: re-arms the issue #3722 document scan as a fresh load of the index does. A test that makes the pages lose
+   * an entry after the index was loaded models what a load would find (issue #11938).
+   */
+  void rearmDocumentScanForTest() {
+    documentScanFoundNothing = false;
   }
 
   /** The bound of {@link #removedDuringRebuild}, which a test cannot reach with a million removals. */

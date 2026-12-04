@@ -1854,8 +1854,9 @@ class BucketChunkChainTest {
 
   /**
    * Issue #12370: the walk of a multi-page record keeps each chunk until it assembles the record into a buffer of its exact
-   * size. A chunk is kept as the view of its page only when it fills at least half of the array that view holds: a view of a
-   * small chunk would keep its whole page reachable until the walk ends, even once the page cache has evicted the page.
+   * size. Past the first four chunks of a chain (#13244), a chunk is kept as the view of its page only when it fills at least
+   * half of the array that view holds: a view of a small chunk would keep its whole page reachable until the walk ends, even once
+   * the page cache has evicted the page.
    */
   // #12370
   @Nested
@@ -1901,7 +1902,8 @@ class BucketChunkChainTest {
 
     @Test
     void aRecordOfManyChunksGrowsTheKeptChunksAndReadsBackWhole() {
-      // MORE CHUNKS THAN THE EIGHT THE WALK KEEPS ROOM FOR AT FIRST
+      // MORE CHUNKS THAN THE TWO THE WALK KEEPS ROOM FOR AT FIRST, AND THAN THE FOUR IT KEEPS AS VIEWS (#13244): THE CHUNKS PAST
+      // THEM GO THROUGH keptChunk AND MUST COME OUT IN THE SAME ORDER AS THE ONES BEFORE THEM
       readsBackWholeIntoAnExactBuffer(800_003);
     }
 

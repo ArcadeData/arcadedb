@@ -41,7 +41,7 @@ import java.util.stream.Collectors;
 public class InCondition extends BooleanExpression {
   public Expression            left;
   public BinaryCompareOperator operator;
-  public SelectStatement       rightStatement;
+  public Statement             rightStatement;
   public InputParameter        rightParam;
   public MathExpression        rightMathExpression;
   /**
@@ -278,7 +278,7 @@ public class InCondition extends BooleanExpression {
     return left.execute(currentRecord, context);
   }
 
-  protected static Object executeQuery(final SelectStatement rightStatement, final CommandContext context) {
+  protected static Object executeQuery(final Statement rightStatement, final CommandContext context) {
     // THE ENCLOSING CONTEXT IS THE PARENT, SO A VARIABLE OF IT ($matched, $parent...) IS VISIBLE TO THE SUBQUERY
     try (final ResultSet result = rightStatement.execute(context.getDatabase(), context.getInputParameters(), context)) {
       return result.stream()
@@ -621,7 +621,7 @@ public class InCondition extends BooleanExpression {
     this.left = left;
   }
 
-  public SelectStatement getRightStatement() {
+  public Statement getRightStatement() {
     return rightStatement;
   }
 

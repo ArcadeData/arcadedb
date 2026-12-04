@@ -25,7 +25,6 @@ import com.arcadedb.function.sql.SQLFunctionAbstract;
 import com.arcadedb.utility.DateUtils;
 
 import java.time.DateTimeException;
-import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -60,9 +59,9 @@ public class SQLFunctionDate extends SQLFunctionAbstract {
       // the instant as a UTC wall clock, which is how the engine stores a DATETIME - the same reading as sysdate() (issue #8892)
       date = LocalDateTime.now(ZoneOffset.UTC);
     else if (params[0] instanceof Number number)
-      // issue #10850: a whole number of milliseconds - longValue() read 1.9 as 1. Read as a UTC wall clock, like sysdate() above
-      // and a DATETIME property, not in the JVM zone: getDate() converts it back as UTC, so date(n).asLong() is n (issue #14606)
-      date = LocalDateTime.ofInstant(Instant.ofEpochMilli(requireWholeLongArgument(NAME, number, "millis")), ZoneOffset.UTC);
+      // issue #10850: a whole number of milliseconds - longValue() read 1.9 as 1. Issue #14649: the instant as a UTC wall
+      // clock, as date() and number.asDateTime() read it; the JVM's zone moved it by that zone's offset
+      date = DateUtils.localDateTimeFromEpochMillis(requireWholeLongArgument(NAME, number, "millis"));
     else if (params[0] instanceof String dateAsString) {
       try {
         // params[1] can be a format string (positional) or a full options map { format, timezone }.

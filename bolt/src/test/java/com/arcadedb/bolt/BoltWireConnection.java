@@ -177,6 +177,16 @@ public final class BoltWireConnection implements AutoCloseable {
     out.writeMessage(writer.toByteArray());
   }
 
+  /** Writes a Bolt 4.4+ ROUTE: an empty routing context, {@code bookmarks}, and the extra map naming {@code database}. */
+  public void sendRoute(final List<?> bookmarks, final String database) throws IOException {
+    final PackStreamWriter writer = new PackStreamWriter();
+    writer.writeStructureHeader(BoltMessage.ROUTE, 3);
+    writer.writeMap(Map.of());
+    writer.writeList(bookmarks);
+    writer.writeMap(Map.of("db", database));
+    out.writeMessage(writer.toByteArray());
+  }
+
   public void pull(final long n, final long qid) throws IOException {
     sendMap(BoltMessage.PULL, streamSelector(n, qid));
   }
