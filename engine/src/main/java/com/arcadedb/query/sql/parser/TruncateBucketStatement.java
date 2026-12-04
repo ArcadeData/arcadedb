@@ -109,15 +109,6 @@ public class TruncateBucketStatement extends DDLStatement {
       }
     }
 
-    // The edge-list buckets of a vertex type belong to no type, so the guard above does not see them, yet every vertex of the type
-    // points into them: emptying one leaves the edges of the vertices unreadable. Refused like the vertex bucket itself.
-    if (type == null && !unsafe) {
-      final VertexType edgeListOwner = vertexTypeOwningEdgeListBucket(schema, resolvedBucketName);
-      if (edgeListOwner != null && db.countBucket(resolvedBucketName) > 0)
-        throw new ObjectInUseException("'TRUNCATE BUCKET' command cannot be used on the not empty edge-list bucket of the vertices of type '"
-            + edgeListOwner.getName() + "'. Apply the 'UNSAFE' keyword to force it (at your own risk)");
-    }
-
     // Delete all records in the bucket. Who owns the transaction decides whether the deletion may be split into
     // small committed batches - see TruncateRecordDeleter: inside a caller's transaction it may not, or a later
     // ROLLBACK would put back only the last, uncommitted batch (issue #6220).

@@ -26,10 +26,6 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.DDLExecutionPlan;
 import com.arcadedb.query.sql.executor.InternalExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultSet;
-import com.arcadedb.schema.DocumentType;
-import com.arcadedb.schema.InternalBucketNaming;
-import com.arcadedb.schema.Schema;
-import com.arcadedb.schema.VertexType;
 
 import java.util.Map;
 
@@ -198,18 +194,4 @@ public abstract class DDLStatement extends Statement {
     return true;
   }
 
-  /**
-   * The vertex type whose vertices keep their edge lists in the bucket named {@code bucketName}, or {@code null} when the bucket
-   * is not the {@code _out_edges} / {@code _in_edges} bucket of a vertex bucket that a vertex type owns. Those buckets belong to
-   * no type, so the guards that protect the buckets of a type do not see them, yet every vertex of the type points into them:
-   * dropping or emptying one leaves the edges of the vertices unreadable ({@code CHECK DATABASE} reports them missing) and the
-   * traversals answer fewer edges than exist.
-   */
-  protected static VertexType vertexTypeOwningEdgeListBucket(final Schema schema, final String bucketName) {
-    final String vertexBucket = InternalBucketNaming.vertexBucketOfEdgeListBucket(bucketName);
-    if (vertexBucket == null || !schema.existsBucket(vertexBucket))
-      return null;
-    final DocumentType owner = schema.getTypeByBucketName(vertexBucket);
-    return owner instanceof VertexType vertexType ? vertexType : null;
-  }
 }
