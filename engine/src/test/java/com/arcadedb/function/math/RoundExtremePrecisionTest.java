@@ -114,4 +114,26 @@ class RoundExtremePrecisionTest extends TestHelper {
       return rs.next().<Number>getProperty("r").doubleValue();
     }
   }
+
+  /*
+   * Regression test for #11627: round(x) went through Math.round(double), which saturates at the long range, so every
+   * |x| >= 2^63 (Double.MAX_VALUE among them, an extreme value of Neo4j's ExtremeValuesLibrary) rounded to +-9.223372036854776E18.
+   */
+  // Regression: #11627
+  @Test
+  void aDoubleBeyondTheLongRangeRoundsToItself() {
+    for (final double value : new double[] { 1.0e19, -1.0e19, 9.3e18, Double.MAX_VALUE, -Double.MAX_VALUE, 0x1p63, 0x1p52 + 1 })
+      assertThat(roundBeyondLongRange(value)).as("round(%s)", value).isEqualTo(value);
+    // below 2^52 a double may have a fraction, which rounds half up as before
+    assertThat(roundBeyondLongRange(0x1p51 + 0.5)).isEqualTo(0x1p51 + 1);
+    assertThat(roundBeyondLongRange(2.5)).isEqualTo(3.0);
+    assertThat(roundBeyondLongRange(-2.5)).isEqualTo(-2.0);
+    assertThat(roundBeyondLongRange(-0.4)).isEqualTo(0.0);
+  }
+
+  private double roundBeyondLongRange(final double value) {
+    try (final ResultSet rs = database.query("opencypher", "RETURN round($v) AS r", Map.of("v", value))) {
+      return rs.next().<Number>getProperty("r").doubleValue();
+    }
+  }
 }

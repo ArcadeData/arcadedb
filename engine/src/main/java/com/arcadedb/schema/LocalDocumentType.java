@@ -87,7 +87,9 @@ public class LocalDocumentType implements DocumentType {
    * a future caller that locks this and then calls {@code rename()} for a nested call, and never published its rename.
    * <p>
    * Lock hierarchy: this lock is taken BEFORE the database write lock, never after. No path may hold the database
-   * write lock and then call {@code rename()} (today only {@code ALTER TYPE} does, without holding it).
+   * write lock and then call {@code rename()} (today only {@code ALTER TYPE} does, without holding it). {@link LocalSchema#dropType}
+   * takes it the same way, so a drop never runs in the middle of the moves of the files of a rename (#14340): from inside a schema
+   * frame, which already owns the write lock, it only tries the lock and refuses the drop when a rename holds it.
    */
   final ReentrantLock renameLock = new ReentrantLock();
 
@@ -918,6 +920,11 @@ public class LocalDocumentType implements DocumentType {
     // capturing a name the first is in the middle of replacing and racing it over the same bucket files (#7937).
     renameLock.lock();
     try {
+      // A DROP OF THE TYPE THAT RAN WHILE THIS RENAME WAITED FOR THE LOCK (OR BEFORE IT WAS CALLED, ON A TYPE RESOLVED EARLIER) LEFT THIS
+      // OBJECT OUT OF THE SCHEMA, WITH NO BUCKET: PUBLISHED UNDER THE NEW NAME IT WOULD BRING BACK A TYPE THAT CANNOT HOLD A RECORD (#14340).
+      // A drop cannot start from here to the end of the rename: it takes this lock first
+      if (schema.typeMap().get(name) != this)
+        throw new SchemaException("Type with name '" + name + "' was not found");
       renameAndPublish(newName);
     } finally {
       renameLock.unlock();
@@ -2459,9 +2466,18 @@ public class LocalDocumentType implements DocumentType {
 
   @Override
   public int getBucketIndexByKeys(final List<String> propertyNames, final Object[] keys, final boolean async) {
+    // No bucket holds no record, so there is no bucket to prune to: -1 lets the caller read all of them, that is none. A refusal
+    // here failed every polymorphic lookup through a parent (an insert into the parent, its partition pruned query) as soon as
+    // one sub type had no bucket left (#14177).
     if (buckets.isEmpty())
-      throw new SchemaException(
-          "Cannot retrieve a bucket for keys '" + Arrays.toString(keys) + "' because there are no buckets associated");
+      return -1;
+    // A stale partition mapping cannot tell: some records sit outside the bucket their keys hash to now. The type's own
+    // callers check the flag first, but a SUB type reached by the polymorphic lookup of its parent (the parent's index, the
+    // planner's partition pruning) is only asked here, and pruning it to the hashed bucket missed its stale records (#14177).
+    if (needsRepartition.get()) {
+      warnIfNeedsRepartition();
+      return -1;
+    }
     return bucketSelectionStrategy.getBucketIdByKeys(propertyNames, keys, async);
   }
 
@@ -3926,6 +3942,8 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public Object setCustomValue(final String key, final Object value) {
     checkForSchemaMutation();
+    if (SchemaValueNesting.isTooDeep(value))
+      throw SchemaValueNesting.refusal("the custom value '" + key + "' of type '" + name + "'");
     return recordFileChanges(() -> {
       final Map<String, Object> copy = new HashMap<>(custom);
       final Object previous = value == null ? copy.remove(key) : copy.put(key, value);
