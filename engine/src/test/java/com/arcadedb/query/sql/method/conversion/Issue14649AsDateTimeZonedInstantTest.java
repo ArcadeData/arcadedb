@@ -31,6 +31,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.Date;
 import java.util.Map;
+import java.util.TimeZone;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -65,6 +66,26 @@ class Issue14649AsDateTimeZonedInstantTest extends TestHelper {
     assertThat(value("SELECT date(:ms) AS v")).isEqualTo(INSTANT);
     assertThat(value("SELECT sysdate() AS v")).isInstanceOf(Instant.class);
     assertThat(value("SELECT :ms.asDateTime().asLong() AS v")).isEqualTo(MILLIS);
+  }
+
+  /**
+   * {@code date(millis)} read the number in the JVM's zone while {@code date()}, {@code sysdate()} and
+   * {@code number.asDateTime()} read an instant as a UTC wall clock, so on any JVM not in UTC it named another instant, under
+   * every {@code dateTimeImplementation}.
+   */
+  @Test
+  void dateOfMillisIsTheSameInstantOnAnyJvmZone() {
+    final TimeZone previousZone = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("Asia/Seoul"));
+      assertThat(value("SELECT date(:ms) AS v")).isEqualTo(LocalDateTime.ofInstant(INSTANT, ZoneOffset.UTC));
+      assertThat(value("SELECT date(:ms).asLong() AS v")).isEqualTo(MILLIS);
+
+      ((DatabaseInternal) database).getSerializer().setDateTimeImplementation(Instant.class);
+      assertThat(value("SELECT date(:ms) AS v")).isEqualTo(INSTANT);
+    } finally {
+      TimeZone.setDefault(previousZone);
+    }
   }
 
   @Test
