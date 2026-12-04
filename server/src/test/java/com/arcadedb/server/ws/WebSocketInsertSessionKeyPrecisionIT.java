@@ -124,6 +124,29 @@ class WebSocketInsertSessionKeyPrecisionIT extends BaseGraphServerTest {
     }
   }
 
+  /**
+   * A timestamp sent as a number, the epoch milliseconds, is finer than a DATETIME_SECOND column too: the conversion of a number
+   * kept its milliseconds in memory, which the column drops when the record is written, so the key never matched the stored row.
+   */
+  @Test
+  void anEpochMillisecondsKeyFinerThanItsColumnMatchesTheRowTheFirstSendStored() throws Throwable {
+    final String type = typeOf(Type.DATETIME_SECOND);
+    final long epochMillis = 1705314030123L;
+
+    assertThat(send(type, "update", new JSONObject().put("k", epochMillis).put("v", 1)).getLong("inserted", -1)).isEqualTo(1);
+
+    final JSONObject updated = send(type, "update", new JSONObject().put("k", epochMillis).put("v", 2));
+    assertThat(updated.getLong("inserted", -1)).as("an update inserts nothing").isZero();
+    assertThat(updated.getLong("updated", -1)).isEqualTo(1);
+
+    final JSONObject ignored = send(type, "ignore", new JSONObject().put("k", epochMillis).put("v", 3));
+    assertThat(ignored.getLong("inserted", -1)).as("an ignore inserts nothing").isZero();
+    assertThat(ignored.getLong("ignored", -1)).isEqualTo(1);
+
+    assertThat(database.countType(type, false)).isEqualTo(1);
+    assertThat(onlyRow(type).<Integer>get("v")).isEqualTo(2);
+  }
+
   /** The key a column holds already, a millisecond one on a DATETIME, matched before: it must keep matching. */
   @Test
   void aKeyAtTheColumnPrecisionStillMatches() throws Throwable {
