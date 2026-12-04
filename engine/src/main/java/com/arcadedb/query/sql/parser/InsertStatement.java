@@ -91,9 +91,14 @@ public class InsertStatement extends Statement {
     }
   }
 
+  /**
+   * The answer used to be a constant {@code false}: a nested INSERT that reads the outer row
+   * ({@code SELECT (INSERT INTO Log SET who = $parent.$current.name) FROM Person}) was planned as a global LET, ran once before
+   * the first row and stored a null where the outer value belongs.
+   */
   @Override
   public boolean refersToParent() {
-    return false;
+    return namesParentVariable();
   }
 
   @Override

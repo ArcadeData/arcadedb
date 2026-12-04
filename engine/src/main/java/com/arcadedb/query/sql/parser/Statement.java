@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.IndexException;
@@ -56,6 +57,9 @@ public class Statement extends SimpleNode {
    * of them plans without the key indexes of the types it reads (issue #9615), see {@link #openResultSetPlanningAgainOnStaleIndex}.
    */
   protected static final int STALE_INDEX_PLAN_MAX_ATTEMPTS = 3;
+
+  /** The variable a sub-query reads the enclosing query through. */
+  private static final String PARENT_VARIABLE = "$parent";
 
   // Only for internal use!!! (caching)
   public Statement originalStatement;
@@ -339,13 +343,60 @@ public class Statement extends SimpleNode {
   }
 
   /**
-   * Whether this statement, used as a sub-query, reads the record of the enclosing query ({@code $parent}). SELECT, MATCH, TRAVERSE,
-   * INSERT and the statements that wrap another one answer from their own parts; every other kind (UPDATE, DELETE, CREATE VERTEX,
-   * CREATE EDGE, DDL, script statements) is correlated when its text names {@code $parent}. A kind that answered nothing used to
-   * end a {@code LET $x = (...)}, a projection or a WHERE that holds it in an {@code UnsupportedOperationException}.
+   * Whether this statement, used as a sub-query, reads the record of the enclosing query ({@code $parent}): the planner asks it
+   * of every statement between parentheses in a projection, a WHERE or a LET, to run it once or once per row.
+   * <p>
+   * Only the kinds whose plan runs when its rows are pulled answer: SELECT, MATCH, TRAVERSE, the statements that wrap one of
+   * them, and INSERT, CREATE VERTEX and CREATE EDGE, which share a plan that executes on its first pull. The plan of every
+   * other kind (UPDATE, DELETE, MOVE VERTEX, DDL, script statements) only runs through its own {@code executeInternal()}:
+   * pulled as a sub-query it answers no row and writes nothing, so such a statement is refused here, with an error that says
+   * what a sub-query takes, rather than accepted and silently skipped. It used to end in a bare
+   * {@code UnsupportedOperationException("Implement XStatement.refersToParent()")}.
    */
   public boolean refersToParent() {
-    return toString().toLowerCase(Locale.ROOT).contains("$parent");
+    throw new CommandExecutionException(
+        "This statement cannot be used as a sub-query, only SELECT, MATCH, TRAVERSE, INSERT, CREATE VERTEX and CREATE EDGE can: " + this);
+  }
+
+  /**
+   * The answer to {@link #refersToParent()} for the kinds that do not walk their own parts: correlated when the rendered text
+   * names the {@code $parent} variable outside a string literal.
+   * <p>
+   * The text is the authority rather than a walk of the parts, because the walk is only as complete as its least complete
+   * node (an array selector, an UPDATE item and an INSERT body answer nothing), and the two mistakes do not cost the same: a
+   * reference that is missed plans the statement as a global LET, where it runs once without the outer row, while one that
+   * is seen where there is none only runs the statement once per row. It is asked while planning, never per record.
+   */
+  protected boolean namesParentVariable() {
+    return namesParentVariable(toString());
+  }
+
+  /**
+   * True when {@code text}, a rendered statement, names the {@code $parent} variable. A quoted string literal is skipped, so
+   * {@code SET note = 'see $parent'} names nothing, and so is a longer variable that only starts with it ({@code $parentId}).
+   * A literal left open means the text was not read the way the parser reads it: the answer is then the cautious one.
+   */
+  static boolean namesParentVariable(final String text) {
+    final int length = text.length();
+    char quote = 0;
+    for (int i = 0; i < length; i++) {
+      final char c = text.charAt(i);
+      if (quote == '\'' || quote == '"') {
+        if (c == '\\')
+          i++;
+        else if (c == quote)
+          quote = 0;
+      } else if (c == '`')
+        quote = quote == '`' ? 0 : '`';
+      else if (quote == 0 && (c == '\'' || c == '"'))
+        quote = c;
+      else if (c == '$' && text.regionMatches(true, i, PARENT_VARIABLE, 0, PARENT_VARIABLE.length())) {
+        final int end = i + PARENT_VARIABLE.length();
+        if (end == length || !Character.isJavaIdentifierPart(text.charAt(end)))
+          return true;
+      }
+    }
+    return (quote == '\'' || quote == '"') && text.toLowerCase(Locale.ROOT).contains(PARENT_VARIABLE);
   }
 
   /**
