@@ -4443,6 +4443,10 @@ public class ArcadeStateMachine extends BaseStateMachine {
     return quarantine.quarantineDatabasesWithIncompleteRecovery();
   }
 
+  List<String> quarantineDatabasesWithAnOpenSchemaSession() {
+    return quarantine.quarantineDatabasesWithAnOpenSchemaSession();
+  }
+
   boolean recheckOpenedDatabase(final String dbName, final DatabaseInternal db) {
     return quarantine.recheckOpenedDatabase(dbName, db);
   }

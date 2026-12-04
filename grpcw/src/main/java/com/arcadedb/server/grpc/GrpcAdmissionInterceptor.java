@@ -76,6 +76,13 @@ import java.util.function.BooleanSupplier;
 class GrpcAdmissionInterceptor implements ServerInterceptor {
   /** The peer of a client-streaming load, for the entry its handler opens ({@link StreamingLoadEntry}, issue #9962). */
   static final Context.Key<RunningQuery.Client> CLIENT_KEY = Context.key("arcadedb-client");
+  /**
+   * Who terminated a statement whose client gave up on the call. An instance of its own on purpose, which is what
+   * {@link StringBuilder#toString()} answers, never the interned literal: {@link #stoppedByItsClient} recognises it by
+   * reference, so no name an administrator's terminate records - a user may be called anything, this text included - is taken
+   * for a client that gave up (issue #14732).
+   */
+  private static final String CLIENT_GAVE_UP = new StringBuilder("client (call cancelled)").toString();
   /** The admission of the server-streaming RPC being served, for its handler to give the slot back while it waits for its client. */
   private static final Context.Key<CallAdmission> ADMISSION_KEY = Context.key("arcadedb-admission");
   private static final Metadata.Key<String> DATABASE_HEADER = Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER);
@@ -142,7 +149,7 @@ class GrpcAdmissionInterceptor implements ServerInterceptor {
           if (runningQuery != null) {
             // A cancelled call cancels its Context at once, on a thread of its own, while the handler still runs here
             final RunningQuery listed = runningQuery;
-            onCancel = cancelled -> listed.terminate("client (call cancelled)");
+            onCancel = cancelled -> listed.terminate(CLIENT_GAVE_UP);
             context.addListener(onCancel, Runnable::run);
           }
           super.onHalfClose();
@@ -160,6 +167,18 @@ class GrpcAdmissionInterceptor implements ServerInterceptor {
         }
       }
     };
+  }
+
+  /**
+   * Tells whether {@code runningQuery} was stopped by this interceptor because the client of its call gave up - it cancelled
+   * the call, its deadline expired, its connection dropped - and not by anybody else: the first terminate wins and is the one
+   * the entry records, so a statement an administrator terminated before its client went away answers {@code false}. A read
+   * stopped this way keeps its transaction (issue #14732).
+   */
+  @SuppressWarnings("StringEquality")
+  static boolean stoppedByItsClient(final RunningQuery runningQuery) {
+    // BY REFERENCE: THE TEXT ALONE COULD BE THE NAME OF THE USER WHO TERMINATED THE STATEMENT
+    return runningQuery.getTerminatedBy() == CLIENT_GAVE_UP;
   }
 
   /**
