@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -111,9 +112,10 @@ public class MergeNode implements CypherProcedure {
 
     // Extract arguments
     final List<String> labels = extractLabels(args[0]);
-    final Map<String, Object> matchProps = extractMap(args[1], "matchProps");
-    final Map<String, Object> createProps = optionalMapArg(args, 2, "createProps");
-    final Map<String, Object> onMatchProps = optionalMapArg(args, 3, "onMatchProps");
+    final Map<String, Object> rawMatchProps = extractMap(args[1], "matchProps");
+    final Map<String, Object> matchProps = MergeProperties.identifying(rawMatchProps, getName(), "node");
+    final Map<String, Object> rawCreateProps = optionalMapArg(args, 2, "createProps");
+    final Map<String, Object> rawOnMatchProps = optionalMapArg(args, 3, "onMatchProps");
 
     if (labels.isEmpty()) {
       throw new IllegalArgumentException(getName() + "(): at least one label is required");
@@ -128,16 +130,22 @@ public class MergeNode implements CypherProcedure {
     Labels.ensureCompositeType(database.getSchema(), labels);
 
     // Try to find existing node matching the criteria
-    final Vertex existingNode = findMatchingNode(database, typeName, labels, matchProps);
+    final Vertex existingNode = findMatchingNode(database, typeName, labels, matchProps, rawMatchProps);
 
     if (existingNode != null) {
+      // Each map is brought to stored values on the branch that uses it only, as ON CREATE SET and ON MATCH SET are
+      final Map<String, Object> onMatchProps = MergeProperties.toMatch(rawOnMatchProps);
       // Apply onMatchProps to the existing node, mirroring how createProps is applied on the create branch
       if (onMatchProps != null && !onMatchProps.isEmpty()) {
         final MutableVertex mutableNode = existingNode.modify();
         // onMatchProps are constants, not computed from the node read above: nothing for the stale-read refusal (#8610)
         mutableNode.clearBasedOnStaleRead();
         for (final Map.Entry<String, Object> entry : onMatchProps.entrySet()) {
-          mutableNode.set(entry.getKey(), entry.getValue());
+          // SET n += {k: null} removes the property
+          if (entry.getValue() == null)
+            mutableNode.remove(entry.getKey());
+          else
+            mutableNode.set(entry.getKey(), entry.getValue());
         }
         mutableNode.save();
         return createResultStream(mutableNode);
@@ -147,6 +155,7 @@ public class MergeNode implements CypherProcedure {
     }
 
     // Create new node with both matchProps and createProps
+    final Map<String, Object> createProps = MergeProperties.toCreate(rawCreateProps);
     final MutableVertex newNode = database.newVertex(typeName);
 
     // Apply matchProps
@@ -180,7 +189,8 @@ public class MergeNode implements CypherProcedure {
    * (issue #8072).
    */
   private Vertex findMatchingNode(final Database database, final String typeName,
-                                  final List<String> labels, final Map<String, Object> matchProps) {
+                                  final List<String> labels, final Map<String, Object> matchProps,
+                                  final Map<String, Object> rawMatchProps) {
     // Build query to find matching node
     final StringBuilder query = new StringBuilder("SELECT FROM ");
     query.append(Identifier.quote(typeName));
@@ -200,18 +210,30 @@ public class MergeNode implements CypherProcedure {
       }
     }
 
-    query.append(" LIMIT 1");
-
+    // No LIMIT: the SQL = compares a stored number with a temporal as epoch milliseconds, so a candidate is checked the way a MATCH compares an
+    // inline property (a number is not a temporal) and the first one that passes is the match. The result set is read lazily: the walk
+    // stops at it, as LIMIT 1 did
     try (final ResultSet resultSet = database.query("sql", query.toString(), queryParams.toArray())) {
-      if (resultSet.hasNext()) {
+      while (resultSet.hasNext()) {
         final Result result = resultSet.next();
         if (result.isVertex()) {
-          return result.getVertex().get();
+          final Vertex candidate = result.getVertex().get();
+          if (matchesIdentifyingProperties(candidate, rawMatchProps))
+            return candidate;
         }
       }
     }
 
     return null;
+  }
+
+  private static boolean matchesIdentifyingProperties(final Vertex candidate, final Map<String, Object> rawMatchProps) {
+    if (rawMatchProps == null)
+      return true;
+    for (final Map.Entry<String, Object> entry : rawMatchProps.entrySet())
+      if (!InlineProperties.matchesProperty(candidate, entry.getKey(), entry.getValue()))
+        return false;
+    return true;
   }
 
   private Stream<Result> createResultStream(final Vertex node) {
