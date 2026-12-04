@@ -19,15 +19,18 @@
 package com.arcadedb.index.vector;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.RID;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.utility.Pair;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -140,6 +143,37 @@ class ProductSearchShortfallTest extends TestHelper {
       for (int search = 0; search < 3; search++)
         assertThat(searchIds(type + "[v]", query, 1000, "{rerank: " + rerank + "}")).as("index %d, search %d", seed, search)
             .hasSize(300);
+    }
+  }
+
+  /**
+   * An allow-list too wide for the pre-filter plan sends the search down the filtered walk, and the answer a short walk is completed
+   * to is every member of the list.
+   */
+  @Test
+  void aShortSearchWithAnAllowListAnswersEveryMember() {
+    database.command("sql", "create document type Dup buckets 1");
+    database.command("sql", "create property Dup.v ARRAY_OF_FLOATS");
+    final Random random = new Random(3);
+    final float[][] distinct = { gaussian(random), gaussian(random), gaussian(random) };
+    final Set<RID> allowed = new HashSet<>();
+    database.transaction(() -> {
+      for (int i = 0; i < 600; i++) {
+        final RID rid = database.newDocument("Dup").set("v", distinct[i % 3]).save().getIdentity();
+        if (i % 2 == 0)
+          allowed.add(rid);
+      }
+    });
+    database.command("sql", "create index on Dup (v) LSM_VECTOR METADATA {dimensions: " + DIMENSIONS + ", quantization: 'PRODUCT'}");
+    final LSMVectorIndex index = (LSMVectorIndex) ((TypeIndex) database.getSchema().getType("Dup").getPolymorphicIndexByProperties("v"))
+        .getIndexesOnBuckets()[0];
+
+    for (int search = 0; search < 3; search++) {
+      final List<Pair<RID, Float>> answer = index.findNeighbors(distinct[0], 1000, -1, 0, allowed, WorkGuard.forCommandDeadline(null));
+      final Set<RID> rids = new HashSet<>();
+      for (final Pair<RID, Float> row : answer)
+        rids.add(row.getFirst());
+      assertThat(rids).as("search %d", search).isEqualTo(allowed);
     }
   }
 
