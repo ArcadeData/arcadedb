@@ -52,6 +52,7 @@ import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
+import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
@@ -10503,10 +10504,12 @@ public class LSMVectorIndex implements Index, IndexInternal {
       lock.readLock().lock();
       try {
         return search.call();
-      } catch (final QueryTerminatedException | TimeoutException | CommandExecutionException | NeedRetryException e) {
+      } catch (final QueryTerminatedException | TimeoutException | CommandExecutionException | NeedRetryException
+          | QueryNotIdempotentException e) {
         // The guard stopped the search (issue #9896), or the engine reported a conflict its caller retries, such as a page of a file
         // dropped under the read (issue #12139): the statement's own answer, not a failure of the index. Wrapped, it would reach the
-        // client as an IndexException, which no retry loop retries
+        // client as an IndexException, which no retry loop retries. So is the refusal of a write the condition of the search asked
+        // for while a query runs it (issue #15253): the caller's mistake, which is neither logged nor reported as the index's
         throw e;
       } catch (final Exception e) {
         // Whatever a search reads from a file a schema change has just retired fails in a way that says nothing about the index:
@@ -12399,8 +12402,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
           return this;
         }
       };
-    } catch (final NeedRetryException e) {
-      // A conflict the caller retries (a retired file, issue #13296), not a failure of the index: wrapped, no retry loop retries it
+    } catch (final NeedRetryException | QueryNotIdempotentException e) {
+      // A conflict the caller retries (a retired file, issue #13296), or a write refused under a query (issue #15253): not a failure
+      // of the index. Wrapped, no retry loop retries the first and the second is reported as the index's own
       throw e;
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.SEVERE, "Error performing vector search", e);
