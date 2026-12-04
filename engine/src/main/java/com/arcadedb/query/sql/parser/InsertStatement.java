@@ -37,6 +37,8 @@ import java.util.Objects;
 import java.util.Set;
 
 public class InsertStatement extends Statement {
+  /** The keywords that open a statement nested between parentheses. */
+  private static final String[] SUB_QUERY_KEYWORDS = { "SELECT", "MATCH", "TRAVERSE", "INSERT", "CREATE" };
 
   public Identifier      targetType;
   public Identifier      targetBucketName;
@@ -186,8 +188,6 @@ public class InsertStatement extends Statement {
     final int end = start + PARENT_VARIABLE.length();
     return end == text.length() || !Character.isJavaIdentifierPart(text.charAt(end)) ? end : -1;
   }
-
-  private static final String[] SUB_QUERY_KEYWORDS = { "SELECT", "MATCH", "TRAVERSE", "INSERT", "CREATE" };
 
   /** Whether the text after an open parenthesis starts a statement: a sub-query. */
   private static boolean opensStatement(final String text, int from) {
