@@ -20,12 +20,17 @@ package com.arcadedb.engine;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.Record;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.sql.executor.ResultSet;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.Iterator;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -129,6 +134,66 @@ class Issue14518NegativeRecordPositionTest extends TestHelper {
     });
     assertThat(scanned()).isEqualTo(11);
     assertThat(database.countType("D", false)).isEqualTo(11);
+  }
+
+  /**
+   * The gRPC DeleteRecord builds the record without loading it, and a vertex or an edge is then deleted through the graph engine
+   * (the edge lists of its endpoints, a lightweight edge being told by its negative position) instead of the plain document path:
+   * the refusal has to be the same one there, and the graph has to be as it was.
+   */
+  @ParameterizedTest
+  @ValueSource(longs = { -1, -5, -2049, Long.MIN_VALUE })
+  void aDeleteOfANegativePositionOfAVertexOrAnEdgeIsRefusedAndLeavesTheGraphIntact(final long position) {
+    createGraph();
+    for (final String type : new String[] { "V", "E" }) {
+      final RID rid = new RID(firstBucketOf(type).getFileId(), position);
+      assertThatThrownBy(() -> database.transaction(() -> database.lookupByRID(rid, false).delete())).as(type)
+          .isInstanceOf(RecordNotFoundException.class);
+    }
+    assertGraphIsIntact();
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = { 1L << 31, 1L << 32, (1L << 32) + 1 })
+  void aDeletePastTheAddressablePagesOfAVertexOrAnEdgeIsRefusedAndLeavesTheGraphIntact(final long page) {
+    createGraph();
+    for (final String type : new String[] { "V", "E" }) {
+      final Bucket bucket = firstBucketOf(type);
+      final RID rid = new RID(bucket.getFileId(), page * ((LocalBucket) bucket).getMaxRecordsInPage());
+      assertThatThrownBy(() -> database.transaction(() -> database.lookupByRID(rid, false).delete())).as(type)
+          .isInstanceOf(RecordNotFoundException.class);
+    }
+    assertGraphIsIntact();
+  }
+
+  private Bucket firstBucketOf(final String type) {
+    return database.getSchema().getType(type).getBuckets(false).getFirst();
+  }
+
+  /** A path of 10 vertices joined by 9 edges. */
+  private void createGraph() {
+    database.transaction(() -> {
+      database.getSchema().buildVertexType().withName("V").withTotalBuckets(1).create();
+      database.getSchema().buildEdgeType().withName("E").withTotalBuckets(1).create();
+      MutableVertex previous = database.newVertex("V").set("x", 0).save();
+      for (int i = 1; i < 10; i++) {
+        final MutableVertex vertex = database.newVertex("V").set("x", i).save();
+        previous.newEdge("E", vertex);
+        previous = vertex;
+      }
+    });
+    assertGraphIsIntact();
+  }
+
+  private void assertGraphIsIntact() {
+    assertThat(database.countType("V", false)).isEqualTo(10);
+    assertThat(database.countType("E", false)).isEqualTo(9);
+    // the edge lists of the vertices, not only the records, are what a wrong delete would have broken
+    long linked = 0;
+    final Iterator<Record> vertices = database.iterateType("V", false);
+    while (vertices.hasNext())
+      linked += vertices.next().asVertex().countEdges(Vertex.DIRECTION.OUT, "E");
+    assertThat(linked).isEqualTo(9);
   }
 
   private int scanned() {

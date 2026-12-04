@@ -30,6 +30,7 @@ import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -467,6 +468,42 @@ public class ArcadeDbGrpcServiceExtendedTest extends BaseGrpcServerTest {
     // Try to delete again
     assertThatThrownBy(() -> authenticatedStub.deleteRecord(deleteRequest))
         .isInstanceOf(StatusRuntimeException.class);
+  }
+
+  @Test
+  void deleteRecordOfANegativePositionIsNotFoundAndDeletesNothing() {
+    // Issue #14518: the record is built from the RID without being loaded, and a negative position was split into page 0 and a
+    // slot of the page HEADER: the delete zeroed the record count of the first page and answered deleted:true
+    final List<String> rids = new ArrayList<>();
+    for (int i = 0; i < 3; i++)
+      rids.add(authenticatedStub.createRecord(CreateRecordRequest.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setCredentials(credentials())
+          .setType("Person")
+          .setRecord(GrpcRecord.newBuilder().setType("Person").putProperties("name", stringValue("Survivor" + i)).build())
+          .build()).getRid());
+
+    final String bucket = rids.getFirst().substring(0, rids.getFirst().indexOf(':'));
+    for (final long position : new long[] { -1, -5, -2049, Long.MIN_VALUE }) {
+      final DeleteRecordRequest request = DeleteRecordRequest.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setCredentials(credentials())
+          .setRid(bucket + ":" + position)
+          .build();
+
+      assertThatThrownBy(() -> authenticatedStub.deleteRecord(request)).as("position %d", position)
+          .isInstanceOfSatisfying(StatusRuntimeException.class,
+              e -> assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.NOT_FOUND));
+    }
+
+    for (int i = 0; i < rids.size(); i++) {
+      final LookupByRidResponse found = authenticatedStub.lookupByRid(LookupByRidRequest.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setCredentials(credentials())
+          .setRid(rids.get(i))
+          .build());
+      assertThat(found.getRecord().getPropertiesMap().get("name").getStringValue()).isEqualTo("Survivor" + i);
+    }
   }
 
   // ========== Transaction Edge Cases ==========

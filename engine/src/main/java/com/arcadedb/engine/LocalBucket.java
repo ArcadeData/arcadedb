@@ -7872,6 +7872,9 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    *             the committed image's break against the one it met itself rather than merely agree with it (#6282).
    */
   private String findBrokenChunkChainInNewestCommitted(final RID rid, final ChunkChainWalk walk) throws IOException {
+    if (namesNoSlot(rid.getPosition()))
+      // #14518: NO RECORD TO WALK. A "broken" answer is escalated to a FORCE delete, so it is never given for a slot read in the header
+      return null;
     final int pageNumber = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
     if (pageNumber >= getReadablePageCount())
