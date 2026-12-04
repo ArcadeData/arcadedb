@@ -120,7 +120,7 @@ public class CreateVertexStatement extends Statement {
     }
   }
 
-  /** Its plan is the one of an INSERT, which runs on its first pull: nested, it runs once, or once per outer row it reads. */
+  /** Its plan is the one of an INSERT, which runs on its first pull: nested, it runs once, or once per outer row when it names it. */
   @Override
   public boolean refersToParent() {
     return namesParentVariable();

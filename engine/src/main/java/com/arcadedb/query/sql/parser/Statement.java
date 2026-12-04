@@ -347,7 +347,8 @@ public class Statement extends SimpleNode {
    * of every statement between parentheses in a projection, a WHERE or a LET, to run it once or once per row.
    * <p>
    * Only the kinds whose plan runs when its rows are pulled answer: SELECT, MATCH, TRAVERSE, the statements that wrap one of
-   * them, and INSERT, CREATE VERTEX and CREATE EDGE, which share a plan that executes on its first pull. The plan of every
+   * them, and INSERT, CREATE VERTEX and CREATE EDGE, which share a plan that executes on its first pull (the INSERT
+   * always answers {@code false}, as it did: nested, it runs once). The plan of every
    * other kind (UPDATE, DELETE, MOVE VERTEX, DDL, script statements) only runs through its own {@code executeInternal()}:
    * pulled as a sub-query it answers no row and writes nothing, so such a statement is refused here, with an error that says
    * what a sub-query takes, rather than accepted and silently skipped. It used to end in a bare
@@ -365,7 +366,9 @@ public class Statement extends SimpleNode {
    * The text is the authority rather than a walk of the parts, because the walk is only as complete as its least complete
    * node (an array selector, an UPDATE item and an INSERT body answer nothing), and the two mistakes do not cost the same: a
    * reference that is missed plans the statement as a global LET, where it runs once without the outer row, while one that
-   * is seen where there is none only runs the statement once per row. It is asked while planning, never per record.
+   * is seen where there is none only runs the statement once per row. A reference inside a sub-query of the statement counts
+   * as well, as it does for a SELECT ({@code SubqueryExpression.refersToParent()}, issue #12714): how far up it reads depends
+   * on the contexts between, which the text does not tell. It is asked while planning, never per record.
    */
   protected boolean namesParentVariable() {
     return namesParentVariable(toString());
@@ -373,7 +376,8 @@ public class Statement extends SimpleNode {
 
   /**
    * True when {@code text}, a rendered statement, names the {@code $parent} variable. A quoted string literal is skipped, so
-   * {@code SET note = 'see $parent'} names nothing, and so is a longer variable that only starts with it ({@code $parentId}).
+   * {@code SET note = 'see $parent'} names nothing, and so are a back-quoted identifier, which is a property name
+   * ({@code SET `see $parent` = 1}), and a longer variable that only starts with it ({@code $parentId}).
    * A literal left open means the text was not read the way the parser reads it: the answer is then the cautious one.
    */
   static boolean namesParentVariable(final String text) {
@@ -390,7 +394,7 @@ public class Statement extends SimpleNode {
         quote = quote == '`' ? 0 : '`';
       else if (quote == 0 && (c == '\'' || c == '"'))
         quote = c;
-      else if (c == '$' && text.regionMatches(true, i, PARENT_VARIABLE, 0, PARENT_VARIABLE.length())) {
+      else if (quote == 0 && c == '$' && text.regionMatches(true, i, PARENT_VARIABLE, 0, PARENT_VARIABLE.length())) {
         final int end = i + PARENT_VARIABLE.length();
         if (end == length || !Character.isJavaIdentifierPart(text.charAt(end)))
           return true;
