@@ -19,8 +19,13 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.ValidationException;
 import org.junit.jupiter.api.Test;
+
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -32,7 +37,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * declarations of one name and kind are one. A record of the sub type is a record of both super types and is now held to both. A
  * declaration a type below it redeclares stays shadowed by the redeclaration (#12030, #13177).
  */
-class Issue14766SiblingSuperTypeConstraintsTest extends TestHelper {
+class SiblingSuperTypeConstraintsTest extends TestHelper {
 
   private void createSiblings() {
     database.command("sql", "CREATE VERTEX TYPE P");
@@ -162,5 +167,67 @@ class Issue14766SiblingSuperTypeConstraintsTest extends TestHelper {
     database.transaction(() -> database.command("sql", "UPDATE D SET p = 25"));
     assertThatCode(() -> database.command("sql", "ALTER TYPE C SUPERTYPE +Q")).doesNotThrowAnyException();
     assertThatCode(() -> database.transaction(() -> database.command("sql", "UPDATE D SET other = 1"))).doesNotThrowAnyException();
+  }
+
+  // Regression: #14766
+  /** The MANDATORY of the second super type is now enforced, so its DEFAULT has to fill the value in, as it does for its own records. */
+  @Test
+  void theDefaultOfTheSecondSuperTypeFillsInTheValueItsMandatoryAsksFor() {
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE PROPERTY P.r STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE Q");
+    database.command("sql", "CREATE PROPERTY Q.r STRING (MANDATORY true, DEFAULT 'x')");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P, Q");
+
+    database.transaction(() -> {
+      database.command("sql", "INSERT INTO Q SET p = 1");
+      database.command("sql", "INSERT INTO C SET p = 2");
+      database.newDocument("C").set("p", 3).save();
+    });
+
+    assertThat(database.query("sql", "SELECT FROM C ORDER BY p").stream().map(r -> r.<String>getProperty("r")).toList())
+        .containsExactly("x", "x");
+    assertThat(database.query("sql", "SELECT FROM Q WHERE r = 'x'").stream().count()).isEqualTo(3L);
+
+    // UPDATE ... APPLY DEFAULTS fills an explicit null in from the same declaration
+    database.command("sql", "CREATE DOCUMENT TYPE P2");
+    database.command("sql", "CREATE PROPERTY P2.s STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE Q2");
+    database.command("sql", "CREATE PROPERTY Q2.s STRING (DEFAULT 'y')");
+    database.command("sql", "CREATE DOCUMENT TYPE C2 EXTENDS P2, Q2");
+    database.transaction(() -> database.command("sql", "INSERT INTO C2 SET s = null"));
+    database.transaction(() -> database.command("sql", "UPDATE C2 SET k = 1 APPLY DEFAULTS"));
+    assertThat(database.query("sql", "SELECT s FROM C2").next().<String>getProperty("s")).isEqualTo("y");
+  }
+
+  // Regression: #14766
+  /**
+   * The value a deferred restore writes to a READONLY property is remembered for the commit (#12612). The commit now checks the READONLY
+   * of the second super type too, so the value has to be remembered when that declaration is the READONLY one.
+   */
+  @Test
+  void aReadonlyOfTheSecondSuperTypeAllowsTheValueADeferredRestoreWrote() {
+    database.command("sql", "CREATE DOCUMENT TYPE P");
+    database.command("sql", "CREATE PROPERTY P.w STRING");
+    database.command("sql", "CREATE DOCUMENT TYPE Q");
+    database.command("sql", "CREATE PROPERTY Q.w STRING (READONLY true)");
+    database.command("sql", "CREATE DOCUMENT TYPE C EXTENDS P, Q");
+
+    final RID[] rid = new RID[1];
+    database.transaction(() -> rid[0] = database.newDocument("C").set("w", "1").save().getIdentity());
+
+    // the READONLY of Q is enforced on C's records
+    assertThatThrownBy(() -> database.transaction(() -> database.lookupByRID(rid[0], true).asDocument().modify().set("w", "2").save()))
+        .isInstanceOf(ValidationException.class).hasMessageContaining("immutable");
+
+    database.transaction(() -> {
+      final MutableDocument d = database.lookupByRID(rid[0], true).asDocument().modify().set("w", "777");
+      try (final DocumentValidator.ReadonlyDeferral ignored = DocumentValidator.deferReadonlyChecks(d, Set.of("w"))) {
+        d.save();
+      }
+      d.set("other", 1).save();
+    });
+
+    assertThat(database.lookupByRID(rid[0], true).asDocument().getString("w")).isEqualTo("777");
   }
 }
