@@ -20,6 +20,7 @@ package com.arcadedb.server.ha.raft;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
@@ -28,6 +29,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.TestServerHelper;
 import org.apache.ratis.protocol.ClientId;
@@ -106,8 +108,10 @@ class LeaderDdlAfterUnpublishedChangeTest {
   @AfterEach
   void tearDown() {
     ProtocolContext.clear();
-    if (db != null && db.isOpen())
+    if (db != null && db.isOpen()) {
+      DatabaseContext.INSTANCE.getContext(db.getDatabasePath()).setCurrentUser(null);
       db.drop();
+    }
   }
 
   @Test
@@ -207,6 +211,8 @@ class LeaderDdlAfterUnpublishedChangeTest {
     assertThat(stateMachine.quarantineUnpublishedSchemaChange(db.getName(), "schema change",
         new NeedRetryException("Refused a schema change on database 'Doc' proposed by another node"))).isTrue();
     final RaftReplicatedDatabase replicated = new RaftReplicatedDatabase(server, db, raft);
+    // A client thread always carries the user its listener bound: one with none is refused before any forward (#15188)
+    DatabaseContext.INSTANCE.getContext(db.getDatabasePath()).setCurrentUser(clientUser());
 
     assertThatThrownBy(() -> replicated.command("sql", DDL)).as("it went down the forward path, which had no leader to reach")
         .isInstanceOf(TransactionException.class).hasMessageContaining("Cannot forward command to leader");
@@ -712,6 +718,36 @@ class LeaderDdlAfterUnpublishedChangeTest {
     } catch (final InterruptedException e) {
       Thread.currentThread().interrupt();
     }
+  }
+
+  /** A user bound on a client thread, as the wire listener that serves the request binds one. */
+  private static SecurityDatabaseUser clientUser() {
+    return new SecurityDatabaseUser() {
+      @Override
+      public String getName() {
+        return "client";
+      }
+
+      @Override
+      public boolean requestAccessOnDatabase(final DATABASE_ACCESS access) {
+        return true;
+      }
+
+      @Override
+      public boolean requestAccessOnFile(final int fileId, final ACCESS access) {
+        return true;
+      }
+
+      @Override
+      public long getResultSetLimit() {
+        return -1;
+      }
+
+      @Override
+      public long getReadTimeout() {
+        return -1;
+      }
+    };
   }
 
   /** The leader refuses every schema entry: it is stepping down. */
