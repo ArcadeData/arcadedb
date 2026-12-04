@@ -200,11 +200,12 @@ public class MatchEdgeTraverser {
             // the provider counts it once.
             if (srcId >= 0 && tgtId >= 0 && (direction != Vertex.DIRECTION.BOTH || srcId != tgtId)) {
               final long edges = provider.countEdgesBetween(srcId, tgtId, direction, edgeTypes);
-              if (edges >= 0) {
+              // A count past Integer.MAX_VALUE cannot be expressed as row copies: the slow path walks the edges instead
+              if (edges >= 0 && edges <= Integer.MAX_VALUE) {
                 // next() only reads the element of each row, so one row object serves every copy
                 downstream = edges == 0 ?
                     Collections.emptyIterator() :
-                    Collections.nCopies(Math.toIntExact(edges), new ResultInternal((Document) targetElem.getRecord())).iterator();
+                    Collections.nCopies((int) edges, new ResultInternal((Document) targetElem.getRecord())).iterator();
                 return;
               }
             }
