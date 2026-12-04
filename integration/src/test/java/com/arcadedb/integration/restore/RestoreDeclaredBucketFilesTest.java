@@ -22,16 +22,20 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.integration.TestHelper;
 import com.arcadedb.integration.backup.Backup;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.function.UnaryOperator;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -97,17 +101,82 @@ class RestoreDeclaredBucketFilesTest {
     }
   }
 
+  /**
+   * A {@code schema.json} that does not parse is not what the open loads: it falls back to {@code schema.prev.json}, so that is
+   * the copy whose buckets must be there. Skipping the check here would let the same loss through.
+   */
+  @ParameterizedTest
+  @ValueSource(ints = { 0, 3 })
+  void theBucketsOfThePreviousSchemaAreCheckedWhenThePrimaryDoesNotParse(final int threads) throws IOException {
+    rewriteArchive(name -> name.startsWith("Doc_1.") ? null : name, true);
+
+    assertThatThrownBy(() -> restore(CUT, threads)).as("restoreThreads=%d", threads).rootCause()
+        .isInstanceOf(RestoreException.class).hasMessageContaining("no page file for the bucket").hasMessageContaining("Doc_1");
+    assertThat(new File(RESTORED_PATH)).as("nothing is restored").doesNotExist();
+  }
+
+  @Test
+  void aCompleteArchiveWhosePrimarySchemaDoesNotParseStillRestores() throws IOException {
+    rewriteArchive(name -> name, true);
+
+    restore(CUT, 0);
+
+    try (final Database restored = new DatabaseFactory(RESTORED_PATH).open()) {
+      assertThat(restored.countType("Doc", true)).isEqualTo(RECORDS);
+    }
+  }
+
+  /**
+   * Up to 21.10.2 a component file carried no version segment ({@code <bucket>.<fileId>.<pageSize>.bucket}), a shape the open
+   * still reads. A complete archive of that age must not be refused for it.
+   */
+  @Test
+  void aBucketFileWithoutTheVersionSegmentCounts() throws IOException {
+    rewriteArchive(name -> name.startsWith("Doc_1.") ? name.replaceFirst("\\.v\\d+\\.bucket$", ".bucket") : name, false);
+    try (final ZipFile cut = new ZipFile(CUT)) {
+      assertThat(Collections.list(cut.entries())).as("the fixture renamed the entry").extracting(ZipEntry::getName)
+          .anyMatch(name -> name.matches("Doc_1\\.\\d+\\.\\d+\\.bucket"));
+    }
+
+    restore(CUT, 0);
+
+    try (final Database restored = new DatabaseFactory(RESTORED_PATH).open()) {
+      assertThat(restored.countType("Doc", true)).isEqualTo(RECORDS);
+    }
+  }
+
   private static void restore(final String archive, final int threads) {
     new Restore(archive, RESTORED_PATH).setRestoreThreads(threads).setVerboseLevel(0).restoreDatabase();
   }
 
   /** The archive with every entry whose name starts with {@code prefix} left out. */
   private static void copyArchiveWithout(final String prefix) throws IOException {
+    rewriteArchive(name -> name.startsWith(prefix) ? null : name, false);
+  }
+
+  /**
+   * Copies the archive into {@link #CUT}. {@code rename} answers the name an entry is written under, or null to leave it out.
+   * With {@code corruptPrimarySchema} the content of {@code schema.json} is replaced by text that does not parse, and its real
+   * content is written as {@code schema.prev.json}: what a server killed in the middle of a schema save leaves behind.
+   */
+  private static void rewriteArchive(final UnaryOperator<String> rename, final boolean corruptPrimarySchema) throws IOException {
     try (final ZipFile in = new ZipFile(ARCHIVE); final ZipOutputStream out = new ZipOutputStream(new FileOutputStream(CUT))) {
       for (final ZipEntry entry : Collections.list(in.entries())) {
-        if (entry.getName().startsWith(prefix))
+        if (corruptPrimarySchema && LocalSchema.SCHEMA_PREV_FILE_NAME.equals(entry.getName()))
           continue;
-        out.putNextEntry(new ZipEntry(entry.getName()));
+        final String name = rename.apply(entry.getName());
+        if (name == null)
+          continue;
+        if (corruptPrimarySchema && LocalSchema.SCHEMA_FILE_NAME.equals(name)) {
+          out.putNextEntry(new ZipEntry(LocalSchema.SCHEMA_PREV_FILE_NAME));
+          in.getInputStream(entry).transferTo(out);
+          out.closeEntry();
+          out.putNextEntry(new ZipEntry(name));
+          out.write("{\"schemaVersion\":".getBytes(StandardCharsets.UTF_8));
+          out.closeEntry();
+          continue;
+        }
+        out.putNextEntry(new ZipEntry(name));
         in.getInputStream(entry).transferTo(out);
         out.closeEntry();
       }

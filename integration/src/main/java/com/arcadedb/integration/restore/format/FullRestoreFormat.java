@@ -22,6 +22,7 @@ import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.integration.restore.RestoreException;
 import com.arcadedb.integration.restore.RestoreSettings;
@@ -53,8 +54,12 @@ import java.nio.file.Path;
 import java.security.spec.KeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.logging.Level;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -67,6 +72,12 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
 
   /** The salt and the IV an encrypted archive opens with are 16 bytes each, written by {@code FullBackupFormat.encryptFile}. */
   private static final int ENCRYPTION_HEADER_FIELD_SIZE = 16;
+
+  /**
+   * The file of a bucket, {@code <bucket>.<fileId>.<pageSize>.v<version>.bucket}, with the bucket name as group 1. The version
+   * segment is optional as it is for {@code PaginatedComponentFile}: the files written before 21.10.2 have none.
+   */
+  private static final Pattern BUCKET_FILE_NAME = Pattern.compile("(.+)\\.\\d+\\.\\d+(?:\\.v\\d+)?\\." + LocalBucket.BUCKET_EXT);
 
   private interface RestoreCallback {
     ParallelZipExtractor.ExtractStats restore(ZipInputStream zipFile, ZipArchiveTail.TailCapturingInputStream archiveStream)
@@ -318,13 +329,18 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
    * will not restore, years after #7464 stops meaning anything to anyone. The reference lives here instead.
    */
   private void checkRestoredDirectoryIsADatabase(final File databaseDirectory) {
-    final File schemaFile = isUsable(new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME)) ?
-        new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME) :
-        isUsable(new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME)) ?
-            new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME) :
-            null;
-    if (schemaFile != null) {
-      checkEveryDeclaredBucketHasItsFile(databaseDirectory, schemaFile);
+    final File schemaFile = new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME);
+    final File previousSchemaFile = new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME);
+    final boolean primaryUsable = isUsable(schemaFile);
+    final boolean previousUsable = isUsable(previousSchemaFile);
+    if (primaryUsable || previousUsable) {
+      // THE SAME CHOICE AS LocalSchema.readConfiguration(): THE PRIMARY, AND THE PREVIOUS COPY WHEN THE PRIMARY IS MISSING, EMPTY
+      // OR DOES NOT PARSE. THE BUCKETS THAT MUST BE THERE ARE THE ONES OF THE SCHEMA THE OPEN WILL LOAD
+      JSONObject schema = primaryUsable ? readSchema(schemaFile) : null;
+      if (schema == null && previousUsable)
+        schema = readSchema(previousSchemaFile);
+      if (schema != null)
+        checkEveryDeclaredBucketHasItsFile(databaseDirectory, schema);
       return;
     }
 
@@ -336,43 +352,60 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
   }
 
   /**
+   * The schema document in {@code file}, or null when it cannot be read or parsed. A schema the open will refuse or repair itself
+   * is not the restore's to judge, so the failure is only logged.
+   */
+  private JSONObject readSchema(final File file) {
+    try {
+      return new JSONObject(FileUtils.readFileAsString(file));
+    } catch (final IOException | RuntimeException e) {
+      LogManager.instance()
+          .log(this, Level.FINE, "Restore: the schema file '%s' does not parse, its buckets are not checked: %s", null, file, e.toString());
+      return null;
+    }
+  }
+
+  /**
    * Refuses a restore whose archive lacks the page file of a bucket the schema declares. A database opened on such a directory does
    * not fail: it logs "Cannot find bucket ... removing it from type configuration", drops the bucket from the type, and the next
    * schema save makes the loss permanent, after a restore that reported success. The backup archives every registered page file, so
    * a bucket without its file means the archive was cut down, assembled by hand or damaged.
    * <p>
-   * A bucket file is named {@code <bucket>.<fileId>.<pageSize>.v<version>.bucket}.
+   * Only a type's {@code buckets} are checked, the list the open resolves by name and prunes. The buckets of external properties
+   * are declared apart, under {@code externalBuckets}, and are not part of this check.
    */
-  private void checkEveryDeclaredBucketHasItsFile(final File databaseDirectory, final File schemaFile) {
-    final JSONObject types;
-    try {
-      types = new JSONObject(FileUtils.readFileAsString(schemaFile)).getJSONObject("types", null);
-    } catch (final IOException | RuntimeException e) {
-      // A SCHEMA THE OPEN WILL REFUSE OR REPAIR ITSELF IS NOT THIS CHECK'S TO JUDGE
-      return;
-    }
-    if (types == null)
-      return;
-
-    final String[] names = databaseDirectory.list();
+  private void checkEveryDeclaredBucketHasItsFile(final File databaseDirectory, final JSONObject schema) {
     final List<String> missing = new ArrayList<>();
-    for (final String typeName : types.keySet()) {
-      final JSONObject type = types.getJSONObject(typeName);
-      if (!type.has("buckets"))
-        continue;
-      final JSONArray buckets = type.getJSONArray("buckets");
-      for (int i = 0; i < buckets.length(); i++) {
-        final String bucket = buckets.getString(i);
-        boolean found = false;
-        if (names != null)
-          for (final String name : names)
-            if (name.startsWith(bucket + ".") && name.endsWith(".bucket") && name.substring(bucket.length() + 1).matches("\\d+\\.\\d+\\.v\\d+\\.bucket")) {
-              found = true;
-              break;
-            }
-        if (!found)
-          missing.add(bucket);
+    try {
+      final JSONObject types = schema.getJSONObject("types", null);
+      if (types == null)
+        return;
+
+      // THE BUCKETS THE STAGED DIRECTORY HOLDS, PARSED ONCE: A SCHEMA CAN DECLARE THOUSANDS OF THEM
+      final Set<String> present = new HashSet<>();
+      final String[] names = databaseDirectory.list();
+      if (names != null) {
+        final Matcher matcher = BUCKET_FILE_NAME.matcher("");
+        for (final String name : names)
+          if (matcher.reset(name).matches())
+            present.add(matcher.group(1));
       }
+
+      for (final String typeName : types.keySet()) {
+        final JSONArray buckets = types.getJSONObject(typeName).getJSONArray("buckets", null);
+        if (buckets == null)
+          continue;
+        for (int i = 0; i < buckets.length(); i++) {
+          final String bucket = buckets.getString(i);
+          if (!present.contains(bucket))
+            missing.add(bucket);
+        }
+      }
+    } catch (final RuntimeException e) {
+      // A SCHEMA OF ANOTHER SHAPE THAN THE ONE THE OPEN READS: THE OPEN REFUSES IT, AND SAYS WHY BETTER THAN THIS CHECK COULD
+      LogManager.instance()
+          .log(this, Level.FINE, "Restore: the schema does not read as one, its buckets are not checked: %s", null, e.toString());
+      return;
     }
 
     if (!missing.isEmpty())
