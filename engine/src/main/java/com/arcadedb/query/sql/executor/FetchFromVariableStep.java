@@ -113,6 +113,8 @@ public class FetchFromVariableStep extends AbstractExecutionStep {
    * only {@code @rid} (and other {@code @} attributes), names a record, which is loaded.
    */
   private static boolean isProjectionRow(final Result result) {
+    // Only a plain ResultInternal is known to hold nothing but its record when isPlainRecordRow() says so: a subclass that wraps
+    // an element (an UpdatableResult, a traverse row) is read as the record it wraps, as before
     if (result.isElement())
       return result.getClass() == ResultInternal.class && !ResultInternal.isPlainRecordRow(result);
     if (result.getIdentity().isEmpty())
@@ -138,10 +140,15 @@ public class FetchFromVariableStep extends AbstractExecutionStep {
         while (iterator.hasNext()) {
           final Object next = iterator.next();
           if (next instanceof Result row) {
-            nextResult = row;
+            // A row of its own: the variable (or the outer row of $parent.$current) still holds this one, and a later step writes
+            // on the row it reads (a per-record LET sets its metadata)
+            nextResult = row.getClass() == ResultInternal.class ?
+                ((ResultInternal) row).copyOfRow() :
+                ResultInternal.copyBindings(row, 0);
             break;
           }
 
+          // extractSources() adds nothing but projection rows and the RIDs of the records to load
           final RID nextRid = (RID) next;
           if (nextRid == null)
             continue;
