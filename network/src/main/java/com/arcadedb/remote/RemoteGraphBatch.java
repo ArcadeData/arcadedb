@@ -21,6 +21,7 @@ package com.arcadedb.remote;
 import com.arcadedb.database.RID;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.serializer.json.NonFiniteNumbers;
 
 import java.lang.reflect.Array;
 import java.util.Arrays;
@@ -68,6 +69,9 @@ public class RemoteGraphBatch implements AutoCloseable {
   static final int DEFAULT_FLUSH_EVERY  = 50_000;
   private static final int DEFAULT_BUFFER_SIZE = 8192;
   private static final int INITIAL_MAPPING_CAPACITY = 1024;
+  // The typed markers of a non-finite DOUBLE and FLOAT, as the server's line reader and its command route read them
+  private static final String DOUBLE_MARKER = "$double";
+  private static final String FLOAT_MARKER  = "$float";
 
   private final   RemoteDatabase      database;
   private final   Map<String, String> queryParams;
@@ -451,6 +455,10 @@ public class RemoteGraphBatch implements AutoCloseable {
       sb.append("null");
     else if (value instanceof String)
       appendJsonString(sb, (String) value);
+    else if (value instanceof Double d && !Double.isFinite(d))
+      appendNonFinite(sb, DOUBLE_MARKER, d);
+    else if (value instanceof Float f && !Float.isFinite(f))
+      appendNonFinite(sb, FLOAT_MARKER, f);
     else if (value instanceof Number || value instanceof Boolean)
       sb.append(value);
     else if (value instanceof Map<?, ?> map)
@@ -530,7 +538,10 @@ public class RemoteGraphBatch implements AutoCloseable {
     for (int i = 0; i < array.length; i++) {
       if (i > 0)
         sb.append(',');
-      sb.append(array[i]);
+      if (Float.isFinite(array[i]))
+        sb.append(array[i]);
+      else
+        appendNonFinite(sb, FLOAT_MARKER, array[i]);
     }
     sb.append(']');
   }
@@ -540,9 +551,22 @@ public class RemoteGraphBatch implements AutoCloseable {
     for (int i = 0; i < array.length; i++) {
       if (i > 0)
         sb.append(',');
-      sb.append(array[i]);
+      if (Double.isFinite(array[i]))
+        sb.append(array[i]);
+      else
+        appendNonFinite(sb, DOUBLE_MARKER, array[i]);
     }
     sb.append(']');
+  }
+
+  // JSON has no literal for NaN and the infinities, and the Java text of one (NaN, Infinity, -Infinity) is not JSON: the server's
+  // lenient reader takes the bare token for the STRING "NaN" or "Infinity", so an undeclared property was stored as a STRING and an
+  // ARRAY_OF_FLOATS holding one failed the whole batch (issue #15232). Such a number goes as the typed marker the command route
+  // sends for it (RemoteHttpComponent.encodeParameter, issue #14225) and the server's line reader decodes: {"$double": "NaN"},
+  // {"$float": "PosInfinity"}. Finite numbers are untouched, so the per-element hot path costs one comparison.
+  // A server older than the marker stores such a property as a map.
+  private static void appendNonFinite(final StringBuilder sb, final String marker, final Object value) {
+    sb.append("{\"").append(marker).append("\":\"").append(NonFiniteNumbers.encode(value)).append("\"}");
   }
 
   static void appendJsonIntArray(final StringBuilder sb, final int[] array) {
