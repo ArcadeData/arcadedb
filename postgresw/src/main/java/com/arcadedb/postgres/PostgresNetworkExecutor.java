@@ -4781,11 +4781,19 @@ public class PostgresNetworkExecutor extends Thread {
       sessionSettings.setSessionUser(dbUser.getName());
       sessionSettings.setCurrentSchema(database.getName());
       sessionSettings.setIsolationLevels(this::currentIsolationLevel, database::getTransactionIsolationLevel);
+      // The user and the database are known now: what the startup packet asked for about them is decided, as PostgreSQL does
+      // after the login
+      sessionSettings.checkStartupRequests();
 
       database.setAutoTransaction(true);
 
     } catch (final ServerSecurityException e) {
       writeError(ERROR_SEVERITY.FATAL, "Credentials not valid", "28P01");
+      return false;
+    } catch (final PostgresSessionSettings.SettingException e) {
+      // A startup parameter this connection cannot honour: the client is told before it sends a statement, and the
+      // connection is closed by the caller
+      writeError(ERROR_SEVERITY.FATAL, e.getMessage(), e.sqlState);
       return false;
     } catch (final DatabaseOperationException e) {
       refuseDatabase(e);
