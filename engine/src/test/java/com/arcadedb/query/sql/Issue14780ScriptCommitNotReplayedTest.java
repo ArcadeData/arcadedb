@@ -44,9 +44,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class Issue14780ScriptCommitNotReplayedTest extends TestHelper {
   private final AtomicInteger              attempts = new AtomicInteger();
-  // Fails every update of a Trigger document: the conflict that comes after the block committed
+  // Fails every update of a Conflicted document: the conflict that comes after the block committed
   private final BeforeRecordUpdateListener conflict = record -> {
-    if (record instanceof Document document && "Trigger".equals(document.getTypeName())) {
+    if (record instanceof Document document && "Conflicted".equals(document.getTypeName())) {
       attempts.incrementAndGet();
       throw new ConcurrentModificationException("simulated conflict after the block committed");
     }
@@ -56,8 +56,8 @@ class Issue14780ScriptCommitNotReplayedTest extends TestHelper {
   @BeforeEach
   void createSchema() {
     database.getSchema().createDocumentType("L").createProperty("a", Type.INTEGER);
-    database.getSchema().createDocumentType("Trigger").createProperty("seq", Type.INTEGER);
-    database.transaction(() -> database.newDocument("Trigger").set("seq", 0).save());
+    database.getSchema().createDocumentType("Conflicted").createProperty("seq", Type.INTEGER);
+    database.transaction(() -> database.newDocument("Conflicted").set("seq", 0).save());
     database.getEvents().registerListener(conflict);
   }
 
@@ -69,7 +69,7 @@ class Issue14780ScriptCommitNotReplayedTest extends TestHelper {
   @Test
   void theTransactionRetryDoesNotReplayAScriptWhoseBlockCommitted() {
     assertThatThrownBy(() -> database.transaction(() -> database.command("sqlscript",
-        "BEGIN; INSERT INTO L SET a = 1; COMMIT; UPDATE Trigger SET seq = seq + 1;"), true, 3))
+        "BEGIN; INSERT INTO L SET a = 1; COMMIT; UPDATE Conflicted SET seq = seq + 1;"), true, 3))
         .satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
 
     assertThat(attempts.get()).as("the script must run once: its block is durable").isEqualTo(1);
@@ -81,7 +81,7 @@ class Issue14780ScriptCommitNotReplayedTest extends TestHelper {
     assertThatThrownBy(() -> database.command("sqlscript", """
         BEGIN;
         BEGIN; INSERT INTO L SET a = 1; COMMIT;
-        UPDATE Trigger SET seq = seq + 1;
+        UPDATE Conflicted SET seq = seq + 1;
         COMMIT RETRY 3 ELSE { INSERT INTO L SET a = 99; } AND CONTINUE;
         """)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
 
@@ -95,7 +95,7 @@ class Issue14780ScriptCommitNotReplayedTest extends TestHelper {
     assertThatThrownBy(() -> database.transaction(() -> database.command("sqlscript", """
         BEGIN;
         BEGIN; INSERT INTO L SET a = 1; COMMIT;
-        UPDATE Trigger SET seq = seq + 1;
+        UPDATE Conflicted SET seq = seq + 1;
         COMMIT RETRY 3 ELSE { INSERT INTO L SET a = 99; } AND CONTINUE;
         """), true, 3)).satisfies(TransactionRetryAndRollbackTest::assertNotReplayable);
 
@@ -108,13 +108,13 @@ class Issue14780ScriptCommitNotReplayedTest extends TestHelper {
     database.getEvents().unregisterListener(conflict);
     final AtomicInteger runs = new AtomicInteger();
     final BeforeRecordUpdateListener transientConflict = record -> {
-      if (record instanceof Document document && "Trigger".equals(document.getTypeName()) && runs.incrementAndGet() < 2)
+      if (record instanceof Document document && "Conflicted".equals(document.getTypeName()) && runs.incrementAndGet() < 2)
         throw new ConcurrentModificationException("simulated transient conflict");
       return true;
     };
     database.getEvents().registerListener(transientConflict);
     try {
-      database.transaction(() -> database.command("sqlscript", "BEGIN; COMMIT; UPDATE Trigger SET seq = seq + 1;"), true, 3);
+      database.transaction(() -> database.command("sqlscript", "BEGIN; COMMIT; UPDATE Conflicted SET seq = seq + 1;"), true, 3);
     } finally {
       database.getEvents().unregisterListener(transientConflict);
     }
