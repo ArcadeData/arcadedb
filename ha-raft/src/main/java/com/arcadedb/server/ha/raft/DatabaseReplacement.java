@@ -247,6 +247,10 @@ final class DatabaseReplacement {
         // so this node stepped down (clearing its ledger) before the download could succeed, and a node elected
         // mid-install takes no reservation on this database until the replacement ends (see startTransaction).
         sm.pageVersions.clear(dbName);
+        // Nor does the marker of a schema session of the copy just replaced say anything about the leader's (issue #14592): left
+        // behind, the next start would quarantine and resync a copy that is the committed one. No session can be open here, for
+        // the reason given above: only a leader opens one
+        sm.appliedIndexes.closeSchemaSession(dbName);
         // Recorded on success only, and still under the lock (issue #8577): a failed install leaves the old copy in
         // place, so the waiting entries must still be applied to it, not skipped. Recording here - before the
         // unlock below - is what makes the boundary visible to every entry that re-acquires this gate afterward,
