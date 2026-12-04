@@ -58,7 +58,11 @@ import java.util.Set;
 public final class SparseTransactionOverlay {
   /** Per pending RID, the weight of each dimension the transaction leaves it with. */
   private final Map<RID, Map<Integer, Float>> pending;
-  private       RID[]                         sortedRids;
+  /**
+   * Lazily built by {@link #touchedRIDsInPostingOrder()}. Volatile because the overlay is cached on the transaction and can be
+   * read by a pool worker of a later fan-out: a racing build produces an equal array, so only safe publication matters.
+   */
+  private volatile RID[]                      sortedRids;
 
   private SparseTransactionOverlay(final Map<RID, Map<Integer, Float>> pending) {
     this.pending = pending;
