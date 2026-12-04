@@ -89,7 +89,7 @@ class CustomFunctionParametersTest {
       db.command("sql", "DEFINE FUNCTION my.returnInputJS \"return a\" PARAMETERS [a] LANGUAGE js");
 
       // Call the function with a string parameter
-      final ResultSet result = db.command("sql", "SELECT `my.returnInputJS`('Hocus Pocus') as output");
+      final ResultSet result = db.query("sql", "SELECT `my.returnInputJS`('Hocus Pocus') as output");
       assertThat(result.hasNext()).isTrue();
 
       final String output = result.next().getProperty("output");
@@ -104,7 +104,7 @@ class CustomFunctionParametersTest {
       db.command("sql", "DEFINE FUNCTION my.uppercase \"return a.toUpperCase()\" PARAMETERS [a] LANGUAGE js");
 
       // Call the function with a string parameter
-      final ResultSet result = db.command("sql", "SELECT `my.uppercase`('hello world') as output");
+      final ResultSet result = db.query("sql", "SELECT `my.uppercase`('hello world') as output");
       assertThat(result.hasNext()).isTrue();
 
       final String output = result.next().getProperty("output");
@@ -119,7 +119,7 @@ class CustomFunctionParametersTest {
       db.command("sql", "DEFINE FUNCTION my.add \"return a + b\" PARAMETERS [a, b] LANGUAGE js");
 
       // Call the function with numeric parameters
-      final ResultSet result = db.command("sql", "SELECT `my.add`(10, 20) as output");
+      final ResultSet result = db.query("sql", "SELECT `my.add`(10, 20) as output");
       assertThat(result.hasNext()).isTrue();
 
       final Integer output = result.next().getProperty("output");
@@ -134,7 +134,7 @@ class CustomFunctionParametersTest {
       db.command("sql", "DEFINE FUNCTION my.echo \"return a\" PARAMETERS [a] LANGUAGE js");
 
       // Call the function with a string containing special characters
-      final ResultSet result = db.command("sql", "SELECT `my.echo`('It\\'s a \"test\"') as output");
+      final ResultSet result = db.query("sql", "SELECT `my.echo`('It\\'s a \"test\"') as output");
       assertThat(result.hasNext()).isTrue();
 
       final String output = result.next().getProperty("output");
@@ -164,7 +164,7 @@ class CustomFunctionParametersTest {
       db.command("sql", "DEFINE FUNCTION my.negate \"return !a\" PARAMETERS [a] LANGUAGE js");
 
       // Call the function with a boolean parameter
-      final ResultSet result = db.command("sql", "SELECT `my.negate`(true) as output");
+      final ResultSet result = db.query("sql", "SELECT `my.negate`(true) as output");
       assertThat(result.hasNext()).isTrue();
 
       final Boolean output = result.next().getProperty("output");

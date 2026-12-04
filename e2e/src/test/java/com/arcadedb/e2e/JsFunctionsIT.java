@@ -68,7 +68,7 @@ class JsFunctionsIT extends ArcadeContainerTemplate {
         DEFINE FUNCTION Test.objectComparison "return JSON.parse(a).foo == 'bar'" PARAMETERS [a] LANGUAGE js;
         """);
 
-    ResultSet resultSet = database.command("sql", """
+    ResultSet resultSet = database.query("sql", """
         SELECT `Test.objectComparison`('{"foo":"bar"}') as matchRating;
         """);
 
@@ -82,7 +82,7 @@ class JsFunctionsIT extends ArcadeContainerTemplate {
         DEFINE FUNCTION Test.lowercase "return a.toLowerCase()" PARAMETERS [a] LANGUAGE js;
         """);
 
-    ResultSet resultSet = database.command("sql", """
+    ResultSet resultSet = database.query("sql", """
         SELECT `Test.lowercase`('UPPERCASE') as lowercase;
         """);
 

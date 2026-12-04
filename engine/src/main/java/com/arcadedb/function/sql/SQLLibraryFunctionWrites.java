@@ -20,9 +20,7 @@ package com.arcadedb.function.sql;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.UnknownFunctionException;
-import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.FunctionLibraryDefinition;
-import com.arcadedb.function.polyglot.PolyglotFunctionDefinition;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.query.sql.executor.SqlAstInspector;
 import com.arcadedb.query.sql.parser.Statement;
@@ -39,10 +37,6 @@ import java.util.Set;
  * runs is not, so the classification of the statement (idempotent, schema change, operation types) has to add what the bodies
  * declare. It is asked of the database at each classification, never kept: a function can be defined again, and the statement that
  * calls it is cached.
- * <p>
- * A SQL body is read. A Cypher body runs through {@code query()}, which refuses a write. A JavaScript body is not read and counts as
- * a write (issue #14679). A Java method is not counted: the application registered it in its own code, it was not stored with
- * {@code DEFINE FUNCTION}.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -89,18 +83,8 @@ public final class SQLLibraryFunctionWrites {
       try {
         final FunctionLibraryDefinition<?> library = schema.getFunctionLibrary(libraryName);
         final String functionName = name.substring(dot + 1);
-        if (!library.hasFunction(functionName))
-          continue;
-        final FunctionDefinition function = library.getFunction(functionName);
-        if (function instanceof SQLFunctionDefinition sqlFunction)
-          sqlFunction.addWritesTo(operations, inProgress);
-        else if (function instanceof PolyglotFunctionDefinition) {
-          // A JavaScript body is not read: it can write through the database it reaches, and nothing tells before it runs
-          // whether it does, so it counts as a write (issue #14679)
-          operations.add(OperationType.CREATE);
-          operations.add(OperationType.UPDATE);
-          operations.add(OperationType.DELETE);
-        }
+        if (library.hasFunction(functionName) && library.getFunction(functionName) instanceof SQLFunctionDefinition function)
+          function.addWritesTo(operations, inProgress);
       } catch (final UnknownFunctionException e) {
         // Not defined any more: calling it fails before anything runs
       }

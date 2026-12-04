@@ -173,7 +173,7 @@ class SQLVectorHybridSearchBlogPostTest extends TestHelper {
       final float[] queryVector = normalizeVector(new float[] { 1.0f, 0.4f, 0.2f });
       final String keywords = "keywords";
 
-      final ResultSet rs = database.command("sql", """
+      final ResultSet rs = database.query("sql", """
           SELECT title, content,
             `vector.hybridScore`(
               `vector.cosineSimilarity`(embedding, ?),

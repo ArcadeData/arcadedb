@@ -639,10 +639,8 @@ class ParallelScanExecutionTest extends TestHelper {
     return rows;
   }
 
-  // Through command(): some statements call a JavaScript function, which query() refuses (issue #14679). The parallel scan does
-  // not depend on the entry point, only on the configuration and on the transaction (ParallelTypeScan.isAllowed)
   private String rowsAndPlan(final String query, final List<String> rows) {
-    try (final ResultSet rs = database.command("sql", query)) {
+    try (final ResultSet rs = database.query("sql", query)) {
       while (rs.hasNext()) {
         final Result row = rs.next();
         final StringBuilder sb = new StringBuilder();
@@ -661,7 +659,7 @@ class ParallelScanExecutionTest extends TestHelper {
 
   /** The plan EXPLAIN prints for the query, without running it. */
   private String explain(final String sql) {
-    try (final ResultSet rs = database.command("sql", "EXPLAIN " + sql)) {
+    try (final ResultSet rs = database.query("sql", "EXPLAIN " + sql)) {
       return rs.next().getProperty("executionPlanAsString");
     }
   }
@@ -1410,7 +1408,7 @@ class ParallelScanExecutionTest extends TestHelper {
 
   private List<String> topKRun(final String query, final boolean parallel, final String[] planOut) {
     database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN, parallel);
-    try (final ResultSet rs = database.command("sql", query)) {
+    try (final ResultSet rs = database.query("sql", query)) {
       final List<String> rows = new ArrayList<>();
       while (rs.hasNext()) {
         final Result r = rs.next();

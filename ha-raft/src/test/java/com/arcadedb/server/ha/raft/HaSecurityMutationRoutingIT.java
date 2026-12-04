@@ -459,20 +459,13 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
         assertThat(getServer(follower).getDatabaseForOperator(getDatabaseName()).getSchema().hasFunctionLibrary("lib8370"))
             .as("the function must reach the follower").isTrue());
 
-    // query() does not run a call to a JavaScript function at all (issue #14679): nothing tells it the body only reads
     assertThatThrownBy(() -> {
       try (final ResultSet rs = getServer(follower).getDatabaseForOperator(getDatabaseName())
           .query("sql", "SELECT `lib8370.mint`() AS r")) {
         rs.next();
       }
-    }).as("a query must not run host code that can write").satisfies(e ->
-        assertThat(messageChainOf(e)).contains("not idempotent"));
-
-    // The host code itself, run on the follower, still meets the guard of the issue
-    assertThatThrownBy(() -> getServer(follower).getDatabaseForOperator(getDatabaseName()).getSchema()
-        .getFunction("lib8370", "mint").execute())
-        .as("host code on a follower must not mutate the user document").satisfies(e ->
-            assertThat(messageChainOf(e)).contains("must run on the cluster leader"));
+    }).as("host code on a follower must not mutate the user document").satisfies(e ->
+        assertThat(messageChainOf(e)).contains("must run on the cluster leader"));
 
     for (int i = 0; i < getServerCount(); i++)
       assertThat(getServer(i).getSecurity().existsUser(user)).as("server %d must not hold the refused user", i)
@@ -480,7 +473,7 @@ class HaSecurityMutationRoutingIT extends SharedClusterRaftHATest {
 
     // Control: the same host code on the leader succeeds and replicates.
     try (final ResultSet rs = getServer(leader).getDatabaseForOperator(getDatabaseName())
-        .command("sql", "SELECT `lib8370.mint`() AS r")) {
+        .query("sql", "SELECT `lib8370.mint`() AS r")) {
       rs.next();
     }
     awaitUserOnEveryServer(user, true);

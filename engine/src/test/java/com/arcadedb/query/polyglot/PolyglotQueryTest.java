@@ -227,7 +227,7 @@ class PolyglotQueryTest extends TestHelper {
     context.setCurrentUser(user);
     try {
       assertThatThrownBy(() -> {
-        try (final ResultSet rs = database.command("sql", "SELECT `sec.dropUser`() AS r")) {
+        try (final ResultSet rs = database.query("sql", "SELECT `sec.dropUser`() AS r")) {
           rs.next();
         }
       }).as("a function must not be able to replace the user of the request it runs in").isNotNull();
@@ -235,7 +235,7 @@ class PolyglotQueryTest extends TestHelper {
 
       // WITHOUT THE SANDBOX THIS ANSWERS THE USER'S NAME: THE SCRIPT HOLDS THE LIVE USER OBJECT AND ITS MUTATORS
       assertThatThrownBy(() -> {
-        try (final ResultSet rs = database.command("sql", "SELECT `sec.readUser`() AS r")) {
+        try (final ResultSet rs = database.query("sql", "SELECT `sec.readUser`() AS r")) {
           rs.next();
         }
       }).as("a function must not be able to reach the user of the request it runs in").isNotNull();
