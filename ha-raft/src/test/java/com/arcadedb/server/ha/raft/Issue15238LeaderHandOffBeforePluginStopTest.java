@@ -132,6 +132,35 @@ class Issue15238LeaderHandOffBeforePluginStopTest extends BaseRaftHATest {
   }
 
   /**
+   * The Raft server stays up until {@code RaftHAServer.stop()} closes it, so a node that was not the leader when the
+   * early hand-off ran can win an election while the plugins stop. The stop-time hand-off must still run for it: the
+   * early one does not stand for the whole shutdown (review of the pull request for #15238).
+   */
+  @Test
+  @Timeout(value = 5, unit = TimeUnit.MINUTES)
+  void aNodeThatBecomesLeaderAfterTheEarlyHandOffHandsItsLeadershipOffWhenItIsStopped() {
+    final int leader = requireLeaderIndex();
+    final int follower = firstFollowerOf(leader);
+    final RaftHAServer followerHa = getRaftPlugin(follower).getRaftHAServer();
+
+    followerHa.prepareForShutdown();
+    assertThat(followerHa.getShutdownHandOff()).as("a follower has nothing to hand off")
+        .isEqualTo(RaftHAServer.ShutdownHandOff.NOT_LEADER);
+
+    // The leader is told to step aside for the follower, which becomes the leader after its early step ran.
+    getRaftPlugin(leader).getRaftHAServer().transferLeadership(peerIdForIndex(follower), 10_000);
+    Awaitility.await().atMost(Duration.ofSeconds(60)).pollInterval(Duration.ofMillis(100))
+        .untilAsserted(() -> assertThat(followerHa.isLeader()).as("the follower must have taken the leadership").isTrue());
+
+    getServer(follower).stop();
+
+    assertThat(followerHa.getShutdownHandOff())
+        .as("the node was the leader when it was stopped: it must hand the leadership off, not skip it because an "
+            + "earlier step found it a follower")
+        .isEqualTo(RaftHAServer.ShutdownHandOff.HANDED_OFF);
+  }
+
+  /**
    * Registers {@code plugin} as the LAST plugin of the server's registry, and marks it started, so
    * {@code PluginManager.stopPlugins()} stops it FIRST: the position an auto-discovered plugin that sorts after the Raft
    * plugin holds.

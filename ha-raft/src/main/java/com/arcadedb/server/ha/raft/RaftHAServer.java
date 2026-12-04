@@ -2253,18 +2253,21 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * killed before it (a Kubernetes pod after its termination grace period) and left the followers to wait out an
    * election timeout, the outage the hand-off exists to avoid (#12240).
    * <p>
-   * Once, so the outcome of the early hand-off is not overwritten by the one {@code stop()} would run next, which finds
-   * this node a follower. Never throws.
+   * Run again only when it has something left to do, so the outcome of the early hand-off is not overwritten by the one
+   * {@code stop()} would run next, which finds this node a follower: when this node is the leader again (Raft stays up
+   * until {@code stop()} closes it, so a follower can win an election while the plugins stop), and the earlier attempt
+   * did not already spend the budget without finding a follower to take the leadership (a second wait of the same
+   * length would double the shutdown for nothing). Never throws.
    */
   void prepareForShutdown() {
     shutdownRequested = true;
-    CodeUtils.executeIgnoringExceptions(this::handOffLeadershipOnShutdownOnce,
+    CodeUtils.executeIgnoringExceptions(this::handOffLeadershipOnShutdownUnlessDone,
         "Error on handing off the leadership before shutdown", true);
   }
 
-  private void handOffLeadershipOnShutdownOnce() {
+  private void handOffLeadershipOnShutdownUnlessDone() {
     synchronized (shutdownPreparationLock) {
-      if (shutdownPrepared)
+      if (shutdownPrepared && (shutdownHandOff == ShutdownHandOff.NOT_HANDED_OFF || !isLeader()))
         return;
       shutdownPrepared = true;
       handOffLeadershipOnShutdown();
