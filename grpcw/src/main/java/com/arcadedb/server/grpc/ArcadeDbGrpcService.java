@@ -49,6 +49,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.TypeResolution;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.WriteReport;
 import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ErrorCategory;
@@ -718,7 +719,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         try {
           // The owner as it stands now, for every statement: the thread was bound once, when the transaction began
           bindOwnerToCurrentThread(txCtx);
-          return GrpcPackedArraysInterceptor.callWith(packedArrays, task);
+          final T result = GrpcPackedArraysInterceptor.callWith(packedArrays, task);
+          // The client's transaction stays the only level on this thread (issue #14670). Before the result is handed out: a
+          // statement whose own writes were just rolled back is a failed statement, and ends the transaction as one
+          if (endLevelsAboveClientTransaction(txCtx))
+            throw new CommandSemanticException("The command began a transaction (BEGIN or START TRANSACTION) inside transaction "
+                + txCtx.txId + " and did not end it: what it wrote in it was rolled back. End the block with COMMIT in the same "
+                + "command, or leave the BEGIN out: the statements of a client transaction already run in it");
+          return result;
         } catch (final Throwable t) {
           failure = t;
           throw t;
@@ -824,7 +832,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     txCtx.terminated = true;
     try {
       if (txCtx.db != null && txCtx.db.isTransactionActive())
-        txCtx.db.rollback();
+        // Every level: the statement that ends the transaction may have left one above the client's (issue #14670)
+        txCtx.db.rollbackAllNested();
       runningQuery.setRolledBack();
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error rolling back the transaction of a terminated statement txId=%s", e,
@@ -836,6 +845,43 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         txCtx.shutdown();
       }
     }
+  }
+
+  /**
+   * Ends every transaction level left above the client's own on the calling thread, which must be the transaction's (issue
+   * #14670). A SQL {@code BEGIN} or an openCypher {@code START TRANSACTION} run as a statement of a client transaction pushes a
+   * nested transaction, and this thread keeps its context from one call to the next: the statements that followed wrote into the
+   * nested level, could not see what the client had written before it, and {@code CommitTransaction} committed that level alone
+   * and answered {@code committed=true} while the client's own writes went away with the thread. Over HTTP the nested level ends
+   * with the request that opened it, so the later statements join the session's transaction: this does the same at the end of
+   * every statement, and the client's transaction is committed once, as a whole. One thread-local lookup per statement.
+   *
+   * @return true when a level that was rolled back held changes: writes of the statement that the caller must not report as done
+   */
+  private static boolean endLevelsAboveClientTransaction(final TransactionContext txCtx) {
+    if (txCtx.db == null)
+      return false;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(
+        ((DatabaseInternal) txCtx.db).getDatabasePath());
+    if (context == null)
+      return false;
+
+    boolean lostChanges = false;
+    int depth;
+    while ((depth = context.getTransactionDepth()) > 1) {
+      // The engine's transaction, fully qualified as everywhere in this file: the short name is this service's own class
+      final com.arcadedb.database.TransactionContext level = context.getLastTransaction();
+      if (level.isActive()) {
+        if (!level.hasChangedNothing())
+          lostChanges = true;
+        // Through the database, so a replicated one runs what the rolled back level owes
+        txCtx.db.rollback();
+      }
+      if (context.getTransactionDepth() >= depth)
+        // Not active: nothing to roll back, only to take off the stack
+        context.popIfNotLastTransaction();
+    }
+    return lostChanges;
   }
 
   /**
@@ -861,7 +907,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     txCtx.failed = true;
     try {
       if (txCtx.db != null && txCtx.db.isTransactionActive())
-        txCtx.db.rollback();
+        // Every level: the statement that ends the transaction may have left one above the client's (issue #14670)
+        txCtx.db.rollbackAllNested();
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error rolling back the transaction of a user no longer valid txId=%s", e,
           txCtx.txId);
@@ -904,7 +951,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     txCtx.failed = true;
     try {
       if (txCtx.db != null && txCtx.db.isTransactionActive())
-        txCtx.db.rollback();
+        // Every level: the statement that ends the transaction may have left one above the client's (issue #14670)
+        txCtx.db.rollbackAllNested();
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error rolling back the transaction of a failed statement txId=%s", e,
           txCtx.txId);
@@ -938,7 +986,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           try {
             // A failed statement already rolled it back (issue #11961)
             if (!txCtx.failed)
-              txCtx.db.rollback();
+              txCtx.db.rollbackAllNested();
           } catch (final Exception e) {
             LogManager.instance().log(this, Level.WARNING, "Failed to rollback abandoned transaction %s during reaping",
                 e, txCtx.txId);
@@ -979,7 +1027,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             try {
               // A failed statement already rolled it back (issue #11961)
               if (!txCtx.failed)
-                txCtx.db.rollback();
+                txCtx.db.rollbackAllNested();
             } catch (Exception e) {
               LogManager.instance().log(this, Level.WARNING, "Failed to rollback transaction %s during shutdown", e,
                   txCtx.txId);
@@ -2400,10 +2448,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           } catch (final GrpcCallUser.NoLongerValid e) {
             // An owner that can no longer act publishes nothing
             txCtx.failed = true;
-            if (txCtx.db.isTransactionActive())
-              txCtx.db.rollback();
+            txCtx.db.rollbackAllNested();
             throw e;
           }
+          // The client's transaction is the only level here: every statement ended the levels it left above it (issue #14670,
+          // endLevelsAboveClientTransaction), so this one commit publishes all the client wrote, or nothing. Asked once more as
+          // the last line of defence: a commit of a level left above it would publish that level alone, answer committed=true
+          // and lose the client's own writes with the thread
+          endLevelsAboveClientTransaction(txCtx);
           txCtx.db.commit();
         } finally {
           ProtocolContext.clear();
@@ -2506,7 +2558,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // A failed statement already rolled it back (issue #11961): this call only ends it, and answers rolledBack=true
         // so a client's rollback in its error handling does not fail on top of the statement
         if (!txCtx.failed)
-          txCtx.db.rollback();
+          txCtx.db.rollbackAllNested();
       });
       rollbackFuture.get(); // Wait for rollback to complete
 
