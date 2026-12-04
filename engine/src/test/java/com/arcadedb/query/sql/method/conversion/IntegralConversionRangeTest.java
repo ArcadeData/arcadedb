@@ -35,15 +35,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Regression test for issue #13933: {@code asInteger()}, {@code asShort()}, {@code asByte()} and {@code asLong()} answered the low bits
- * of a number outside the target range ({@code 3000000000.asInteger()} was {@code -1294967296}, {@code 300.asByte()} was {@code 44},
- * {@code 2^64+1 .asLong()} was {@code 1}) or saturated a double ({@code 1e300.asLong()} was {@code Long.MAX_VALUE}), where
- * {@code convert()} of the same type answers {@code null} (#13029) and a declared property refuses the value. The same receiver spelled as
- * a string already answered {@code null}, so the method answered differently for {@code 3000000000} and {@code '3000000000'}.
+ * A number outside the range of {@code asInteger()}, {@code asShort()}, {@code asByte()} and {@code asLong()} answers {@code null}, as
+ * {@code convert()} of the same type does (#13029) and as the same number spelled as a string does. Regression for #13933: the four
+ * methods answered the low bits of the number ({@code 3000000000.asInteger()} was {@code -1294967296}, {@code 300.asByte()} was
+ * {@code 44}, {@code 2^64+1 .asLong()} was {@code 1}) or saturated a double ({@code 1e300.asLong()} was {@code Long.MAX_VALUE}), where a
+ * declared property refuses the value.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
-class Issue13933IntegralConversionRangeTest extends TestHelper {
+class IntegralConversionRangeTest extends TestHelper {
 
   /** The four methods of the report, the type {@code convert()} spells for each and the range of that type. */
   enum Target {
@@ -132,6 +132,7 @@ class Issue13933IntegralConversionRangeTest extends TestHelper {
     }
   }
 
+  // Regression: #13933
   @ParameterizedTest
   @EnumSource(Target.class)
   void theMethodAnswersWhatConvertAnswersForEveryReceiver(final Target target) {
@@ -157,6 +158,7 @@ class Issue13933IntegralConversionRangeTest extends TestHelper {
     assertThat(refused).as("receivers beyond the type").isGreaterThan(10);
   }
 
+  // Regression: #13933
   @Test
   void theReceiversOfTheReport() {
     assertThat(scalar("SELECT ?.asInteger() AS v", 3000000000L)).isNull();
@@ -180,6 +182,7 @@ class Issue13933IntegralConversionRangeTest extends TestHelper {
     assertThat(scalar("SELECT ?.asLong() AS v", Long.MIN_VALUE)).isEqualTo(Long.MIN_VALUE);
   }
 
+  // Regression: #13933
   @Test
   void aValueThePropertyRefusesIsNotStoredAsAnotherNumber() {
     database.getSchema().createDocumentType("T13933").createProperty("i", Type.INTEGER);

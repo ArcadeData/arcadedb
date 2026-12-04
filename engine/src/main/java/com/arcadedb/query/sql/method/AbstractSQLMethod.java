@@ -180,16 +180,18 @@ public abstract class AbstractSQLMethod implements SQLMethod {
   }
 
   /**
-   * {@link Type#convertOrNull} with the range of a LONG target held: the plain conversion has no range check for LONG, which it
-   * keeps for the comparison callers that rely on it, so a BigInteger or BigDecimal beyond 64 bits would wrap to its low 64 bits
-   * and a Double or Float would saturate, where INTEGER, SHORT and BYTE answer null (issue #13029). The range is the one a LONG
-   * property holds ({@link Type#isBeyondLongRange}).
+   * Converts a value to {@code targetClass} by the one rule that {@code convert()} and the four methods narrowing a number to an
+   * integral type ({@code asInteger()}, {@code asShort()}, {@code asByte()} and {@code asLong()}) share: {@link Type#convertOrNull}
+   * with the range of a LONG target held. A value the target cannot hold answers {@code null}: a conversion asked for inside a
+   * query is an ordinary miss, never a wrong number and never a refusal of the whole query.
    * <p>
-   * The one rule of {@code convert()} and of the four methods that narrow a number to an integral type ({@code asInteger()},
-   * {@code asShort()}, {@code asByte()} and {@code asLong()}): they raw {@code intValue()}-ed the number, so a value outside the
-   * target range answered its low bits ({@code 3000000000.asInteger()} was {@code -1294967296}) where {@code convert('INTEGER')}
-   * and the same number spelled as a string answered {@code null} (issue #13933). A conversion asked for inside a query is an
-   * ordinary miss, never a wrong number and never a refusal of the whole query.
+   * The plain conversion has no range check for LONG, which it keeps for the comparison callers that rely on it, so a BigInteger or
+   * BigDecimal beyond 64 bits would wrap to its low 64 bits and a Double or Float would saturate, where INTEGER, SHORT and BYTE
+   * answer null (issue #13029). The range is the one a LONG property holds ({@link Type#isBeyondLongRange}).
+   * <p>
+   * The four methods used to take the raw {@code intValue()} of the number, so a value outside the target range answered its low
+   * bits ({@code 3000000000.asInteger()} was {@code -1294967296}) where {@code convert('INTEGER')} and the same number spelled as a
+   * string answered {@code null} (issue #13933).
    * <p>
    * The context can be {@code null}: a number needs no database to be narrowed, so a method called on its own converts it all the same.
    */
