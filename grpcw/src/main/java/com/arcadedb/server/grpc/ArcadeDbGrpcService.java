@@ -669,9 +669,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * @param read               true for a call that only reads - a query through {@link Database#query}, which refuses a
    *                           statement that writes, a lookup by RID, a search or a time-series read: a client that gives up
    *                           on it - it cancels the call, its deadline expires, its connection drops - stops the read and
-   *                           leaves its transaction open, since a read leaves nothing half applied in it (issue #14732). The Java client cancels a stream it closes before its end. Any other
-   *                           terminate of the read still ends the transaction (issue #9689), as HTTP keeps a session's
-   *                           transaction when its client disconnects from a read (issue #9798)
+   *                           leaves its transaction open, since a read leaves nothing half applied in it (issue #14732).
+   *                           The Java client cancels a stream it closes before its end. Any other terminate of the read
+   *                           still ends the transaction (issue #9689), as HTTP keeps a session's transaction when its
+   *                           client disconnects from a read (issue #9798)
    */
   <T> Future<T> submitToActiveTransaction(final TransactionContext txCtx, final Callable<T> task,
       final boolean notFoundIsAnAnswer, final boolean read) {

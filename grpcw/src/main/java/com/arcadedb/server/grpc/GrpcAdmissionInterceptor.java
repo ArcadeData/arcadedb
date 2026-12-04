@@ -77,12 +77,12 @@ class GrpcAdmissionInterceptor implements ServerInterceptor {
   /** The peer of a client-streaming load, for the entry its handler opens ({@link StreamingLoadEntry}, issue #9962). */
   static final Context.Key<RunningQuery.Client> CLIENT_KEY = Context.key("arcadedb-client");
   /**
-   * Who terminated a statement whose client gave up on the call. An instance of its own on purpose, never the interned literal:
-   * {@link #stoppedByItsClient} recognises it by reference, so no name an administrator's terminate records - a user may be
-   * called anything, this text included - is taken for a client that gave up (issue #14732).
+   * Who terminated a statement whose client gave up on the call. An instance of its own on purpose, which is what
+   * {@link StringBuilder#toString()} answers, never the interned literal: {@link #stoppedByItsClient} recognises it by
+   * reference, so no name an administrator's terminate records - a user may be called anything, this text included - is taken
+   * for a client that gave up (issue #14732).
    */
-  @SuppressWarnings("StringOperationCanBeSimplified")
-  private static final String CLIENT_GAVE_UP = new String("client (call cancelled)");
+  private static final String CLIENT_GAVE_UP = new StringBuilder("client (call cancelled)").toString();
   /** The admission of the server-streaming RPC being served, for its handler to give the slot back while it waits for its client. */
   private static final Context.Key<CallAdmission> ADMISSION_KEY = Context.key("arcadedb-admission");
   private static final Metadata.Key<String> DATABASE_HEADER = Metadata.Key.of("x-arcade-database", Metadata.ASCII_STRING_MARSHALLER);
