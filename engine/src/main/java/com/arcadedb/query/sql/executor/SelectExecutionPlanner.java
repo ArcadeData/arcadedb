@@ -1366,8 +1366,9 @@ public class SelectExecutionPlanner {
         projectedAliases.add(item.getProjectionAliasAsString());
     // With UNWIND the sort runs on the unwound rows, while a generated column is computed before the unwind: a key that reads the
     // unwound value or an alias only the projected row holds stays on the row, any other key is computed like without UNWIND, or
-    // the sort read it as null on every row (#14720)
-    final Set<String> rowOnlyNames = info.unwind != null ? namesReadOnlyAfterProjection(info) : null;
+    // the sort read it as null on every row (#14720). An excluded field (`!v`) is the record's own field, so a key on it is
+    // computed before the unwind too, as #12453 does without UNWIND
+    final Set<String> rowOnlyNames = info.unwind != null ? namesReadOnlyAfterProjection(info, false) : null;
     final List<ProjectionItem> additionalOrderByProjections = calculateAdditionalOrderByProjections(projectedAliases, newOrderBy,
         rowOnlyNames, context);
     if (additionalOrderByProjections.size() > 0) {
@@ -1454,7 +1455,7 @@ public class SelectExecutionPlanner {
     final List<String> unwindAliases = new ArrayList<>();
 
     // an aggregated row is not a record, so no operand can be evaluated against the record there
-    final Set<String> lateNames = info.preAggregateProjection == null ? namesReadOnlyAfterProjection(info) : null;
+    final Set<String> lateNames = info.preAggregateProjection == null ? namesReadOnlyAfterProjection(info, true) : null;
     boolean[] overRecord = null;
 
     final List<Identifier> unwindItems = info.unwind.getItems();
@@ -1568,11 +1569,14 @@ public class SelectExecutionPlanner {
    * record's field of that name does not hold (a renamed, computed, excluded or nested item), and every UNWIND item,
    * whose value exists only once the UNWIND has written it. A plain item ({@code name}, {@code @rid}, {@code a.b}),
    * whose alias is its own expression, holds what the record holds and is not one of them.
+   *
+   * @param withExcluded whether an excluded item ({@code !v}) counts: an UNWIND operand evaluated on the row laid over the record
+   *                     must not see it, while an ORDER BY key on it reads the record's field like any other unprojected key
    */
-  private static Set<String> namesReadOnlyAfterProjection(final QueryPlanningInfo info) {
+  private static Set<String> namesReadOnlyAfterProjection(final QueryPlanningInfo info, final boolean withExcluded) {
     final Set<String> names = new HashSet<>();
     for (final ProjectionItem item : info.projection.getItems()) {
-      if (item.isAll())
+      if (item.isAll() || (item.exclude && !withExcluded))
         continue;
       final String alias = item.getProjectionAliasAsString();
       if (item.exclude || item.nestedProjection != null || item.getExpression() == null || !alias.equals(
@@ -1665,10 +1669,10 @@ public class SelectExecutionPlanner {
     int nextAliasCount = 0;
     if (orderBy != null && orderBy.getItems() != null && !orderBy.getItems().isEmpty()) {
       for (final OrderByItem item : orderBy.getItems()) {
-        if (rowOnlyNames != null && !(item.expression != null && item.expression.isAggregate(context))) {
-          // a record attribute (@rid) is read off the unwound row, which keeps the record, as before #14720
-          if (item.getRecordAttr() != null)
-            continue;
+        // a record attribute (@rid) is not a name any of them writes, and the unwound row has no identity to read it from: it is
+        // computed before the unwind like any other unprojected key (#14745)
+        if (rowOnlyNames != null && item.getRecordAttr() == null && !(item.expression != null && item.expression.isAggregate(
+            context))) {
           final StringBuilder text = new StringBuilder();
           item.toString(new HashMap<>(), text);
           if (mentionsAnyName(text.toString(), rowOnlyNames))

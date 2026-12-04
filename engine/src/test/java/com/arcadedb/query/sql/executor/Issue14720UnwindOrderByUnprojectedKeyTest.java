@@ -88,6 +88,24 @@ class Issue14720UnwindOrderByUnprojectedKeyTest extends TestHelper {
   }
 
   @Test
+  void recordAttributeKeySortsTheUnwoundRows() {
+    // the unwound row has no identity: the attribute is read off the record, before the unwind, like any other unprojected key
+    assertThat(rows("SELECT k, l FROM P ORDER BY @rid DESC, l UNWIND l")).containsExactly("4:d", "3:c", "2:b", "1:a", "1:z");
+    assertThat(rows("SELECT k, l FROM P ORDER BY @rid DESC, l UNWIND l LIMIT 2")).containsExactly("4:d", "3:c");
+    assertThat(rows("SELECT k, l FROM P ORDER BY l, @rid DESC UNWIND l")).containsExactly("1:a", "2:b", "3:c", "4:d", "1:z");
+    assertThat(names("SELECT k, l FROM P ORDER BY @rid DESC, l UNWIND l")).containsExactly("k", "l");
+    // a projected attribute is still read off the row
+    assertThat(rows("SELECT k, l, @rid FROM P ORDER BY @rid DESC, l UNWIND l")).containsExactly("4:d", "3:c", "2:b", "1:a", "1:z");
+  }
+
+  @Test
+  void excludedFieldKeySortsTheUnwoundRows() {
+    // an excluded field is still the record's field: it is computed before the unwind and stays excluded from the rows (#12453)
+    assertThat(rows("SELECT *, !v FROM P ORDER BY v, l UNWIND l")).containsExactly("2:b", "3:c", "1:a", "1:z", "4:d");
+    assertThat(names("SELECT *, !v FROM P ORDER BY v, l UNWIND l")).doesNotContain("v");
+  }
+
+  @Test
   void sameOrderAsWithoutUnwind() {
     final List<Object> plain = column("SELECT k FROM P ORDER BY v", "k");
     final List<Object> unwound = new ArrayList<>();
