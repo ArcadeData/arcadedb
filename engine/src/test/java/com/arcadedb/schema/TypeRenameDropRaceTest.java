@@ -123,6 +123,109 @@ class TypeRenameDropRaceTest extends TestHelper {
   }
 
   /**
+   * A drop inside a schema frame (a script of DDL, a bulk change) owns the database write lock, which the rename in flight needs to go
+   * on: waiting for the rename would be waiting for each other. The drop is refused instead, and the rename ends as if it had not
+   * been asked.
+   */
+  @Test
+  void aDropInsideASchemaFrameIsRefusedWhileTheTypeIsBeingRenamed() throws Exception {
+    final LocalDocumentType type = (LocalDocumentType) createVertexTypeWithData("Framed");
+    final AtomicReference<Throwable> frameFailure = new AtomicReference<>();
+    final AtomicReference<Throwable> renameFailure = new AtomicReference<>();
+    final AtomicReference<Throwable> dropFailure = new AtomicReference<>();
+
+    final Thread renamer = new Thread(() -> {
+      try {
+        type.rename("Framed2");
+      } catch (final Throwable t) {
+        renameFailure.set(t);
+      }
+    }, "Issue14340-renamer");
+    final Thread framer = new Thread(() -> {
+      try {
+        database.getSchema().bulkChange(() -> {
+          renamer.start();
+          try {
+            // the rename owns the lock of the type and waits for the write lock this frame holds
+            awaitParkedOnTheWriteLock(renamer);
+          } catch (final InterruptedException e) {
+            throw new IllegalStateException(e);
+          }
+          assertThat(type.renameLock.isLocked()).as("the rename in flight owns the lock of the type").isTrue();
+          try {
+            database.getSchema().dropType("Framed");
+          } catch (final SchemaException e) {
+            dropFailure.set(e);
+          }
+        });
+      } catch (final Throwable t) {
+        frameFailure.set(t);
+      }
+    }, "Issue14340-framer");
+
+    framer.start();
+    framer.join(60_000);
+    renamer.join(60_000);
+
+    assertThat(framer.isAlive() || renamer.isAlive()).as("neither waits for the other").isFalse();
+    assertThat(frameFailure.get()).isNull();
+    assertThat(dropFailure.get()).isInstanceOf(SchemaException.class).hasMessageContaining("being renamed");
+    assertThat(renameFailure.get()).as("the rename ran to its end").isNull();
+    assertThat(database.getSchema().existsType("Framed")).isFalse();
+    assertThat(database.getSchema().getType("Framed2").getBuckets(false)).hasSize(3);
+    assertNoTypeWithoutBuckets();
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM Framed2")) {
+      assertThat(rs.next().<Number>getProperty("c").intValue()).isEqualTo(10);
+    }
+  }
+
+  /**
+   * The name a drop waited for the type under can be given to another type by the time it gets the lock: the drop then goes for the
+   * type that holds the name now, and waits for it if a rename of it is in flight, instead of dropping it under the lock of a type
+   * that is gone.
+   */
+  @Test
+  void aDropThatLostTheTypeItWaitedForWaitsForTheTypeThatHoldsTheNameNow() throws Exception {
+    final LocalDocumentType first = (LocalDocumentType) createVertexTypeWithData("Held");
+    final AtomicReference<Throwable> dropFailure = new AtomicReference<>();
+    final Thread dropper = new Thread(() -> {
+      try {
+        database.getSchema().dropType("Held");
+      } catch (final Throwable t) {
+        dropFailure.set(t);
+      }
+    }, "Issue14340-dropper");
+
+    LocalDocumentType second = null;
+    first.renameLock.lock();
+    try {
+      dropper.start();
+      assertThat(awaitQueuedOn(first, dropper)).as("the drop waits for the lock of the type it found").isTrue();
+
+      // from the thread that owns the lock (it is reentrant): the type goes and another one takes its name, and a rename of that
+      // one is in flight
+      database.getSchema().dropType("Held");
+      second = (LocalDocumentType) createVertexTypeWithData("Held");
+      second.renameLock.lock();
+    } finally {
+      first.renameLock.unlock();
+    }
+
+    try {
+      assertThat(awaitQueuedOn(second, dropper)).as("the drop waits for the type that holds the name now").isTrue();
+      assertThat(database.getSchema().existsType("Held")).isTrue();
+    } finally {
+      second.renameLock.unlock();
+      dropper.join(60_000);
+    }
+
+    assertThat(dropper.isAlive()).isFalse();
+    assertThat(dropFailure.get()).isNull();
+    assertThat(database.getSchema().existsType("Held")).isFalse();
+    assertNoTypeWithoutBuckets();
+  }
+
+  /**
    * The other order: the drop ran first, and the rename that waited for it (or one that resolved the type before the drop) finds
    * no type. It used to move nothing, register the type object under the new name and leave a type that cannot hold a record.
    */
