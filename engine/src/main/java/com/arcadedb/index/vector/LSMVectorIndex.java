@@ -95,6 +95,7 @@ import io.github.jbellis.jvector.graph.disk.feature.FusedPQ;
 import io.github.jbellis.jvector.graph.similarity.BuildScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
+import io.github.jbellis.jvector.graph.similarity.SearchScoreProvider;
 import io.github.jbellis.jvector.quantization.ImmutablePQVectors;
 import io.github.jbellis.jvector.quantization.KMeansPlusPlusClusterer;
 import io.github.jbellis.jvector.quantization.PQVectors;
@@ -3888,6 +3889,90 @@ public class LSMVectorIndex implements Index, IndexInternal {
     getDatabase().getTransactionManager().unlockFile(fileId, Thread.currentThread());
   }
 
+  /**
+   * The score provider a graph build scores with: jvector's
+   * {@link BuildScoreProvider#randomAccessScoreProvider(RandomAccessVectorValues, VectorSimilarityFunction)} for every
+   * similarity but EUCLIDEAN, and {@link #euclideanBuildScoreProvider(RandomAccessVectorValues)} for that one (issue
+   * #14155). The build walks and diversifies on these scores, so scoring it on jvector's {@code 1 / (1 + d^2)} would
+   * build a graph whose edges tie wherever the search ties.
+   */
+  private BuildScoreProvider buildScoreProvider(final RandomAccessVectorValues buildVectors) {
+    if (metadata.similarityFunction != VectorSimilarityFunction.EUCLIDEAN)
+      return BuildScoreProvider.randomAccessScoreProvider(buildVectors, metadata.similarityFunction);
+    return euclideanBuildScoreProvider(buildVectors);
+  }
+
+  /**
+   * jvector's exact build provider over {@code buildVectors}, with every score function scoring the engine's EUCLIDEAN
+   * score {@link FlatVectorCache#similarity(VectorSimilarityFunction, VectorFloat, VectorFloat)} ({@code 1 / d^2}) in
+   * place of jvector's {@code 1 / (1 + d^2)}, which a float cannot tell apart below a squared distance of about 6e-8.
+   * Exactness and the centroid are delegated to jvector's own provider; only the score functions are the engine's,
+   * because a jvector score that has already saturated cannot be turned back into the distance it lost.
+   * <p>
+   * The anchor of a value-shared source is read on the first comparison and kept as a private copy, as jvector's provider
+   * does: two thread-local views are taken so the diversity check can compare two nodes without one read overwriting the
+   * other. {@code LSMVectorIndexEuclideanOrderingTest} checks it against jvector's provider: same ordering wherever
+   * jvector's score has not saturated, the same centroid, and the same exactness.
+   */
+  static BuildScoreProvider euclideanBuildScoreProvider(final RandomAccessVectorValues buildVectors) {
+    final VectorSimilarityFunction function = VectorSimilarityFunction.EUCLIDEAN;
+    final BuildScoreProvider delegate = BuildScoreProvider.randomAccessScoreProvider(buildVectors, function);
+    final var vectors = buildVectors.threadLocalSupplier();
+    final var vectorsCopy = buildVectors.threadLocalSupplier();
+    return new BuildScoreProvider() {
+      private ScoreFunction.ExactScoreFunction scoreFunctionFor(final int node1) {
+        if (buildVectors.isValueShared()) {
+          return new ScoreFunction.ExactScoreFunction() {
+            private VectorFloat<?> anchor;
+
+            @Override
+            public float similarityTo(final int node2) {
+              VectorFloat<?> a = anchor;
+              if (a == null)
+                anchor = a = vectors.get().getVector(node1).copy();
+              return FlatVectorCache.similarity(function, a, vectorsCopy.get().getVector(node2));
+            }
+          };
+        }
+        final VectorFloat<?> vector = vectors.get().getVector(node1);
+        final RandomAccessVectorValues vc = vectorsCopy.get();
+        return node2 -> FlatVectorCache.similarity(function, vector, vc.getVector(node2));
+      }
+
+      @Override
+      public boolean isExact() {
+        return delegate.isExact();
+      }
+
+      @Override
+      public VectorFloat<?> approximateCentroid() {
+        return delegate.approximateCentroid();
+      }
+
+      @Override
+      public SearchScoreProvider searchProviderFor(final VectorFloat<?> vector) {
+        final RandomAccessVectorValues vc = vectorsCopy.get();
+        return new DefaultSearchScoreProvider(
+            (ScoreFunction.ExactScoreFunction) node2 -> FlatVectorCache.similarity(function, vector, vc.getVector(node2)));
+      }
+
+      @Override
+      public SearchScoreProvider searchProviderFor(final int node1) {
+        return new DefaultSearchScoreProvider(scoreFunctionFor(node1));
+      }
+
+      @Override
+      public SearchScoreProvider diversityProviderFor(final int node1) {
+        return new DefaultSearchScoreProvider(scoreFunctionFor(node1));
+      }
+
+      @Override
+      public ScoreFunction diversityScoreFunctionFor(final int node1) {
+        return scoreFunctionFor(node1);
+      }
+    };
+  }
+
   private void buildGraphFromScratchExclusively(final GraphBuildCallback graphCallback, final boolean compactDataFile,
       final boolean releaseResidentGraphFirst, final int buildCacheCapacityCap) {
     // Everything below reads the location index, and the id snapshot a few lines down reads the id sequence the
@@ -4635,7 +4720,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
                   + "without PQ. A later rebuild will enable PQ once the index is large enough (issue #5417)",
               indexName, vectors.size(), metadata.pqClusters);
 
-        scoreProvider = BuildScoreProvider.randomAccessScoreProvider(buildVectors, metadata.similarityFunction);
+        scoreProvider = buildScoreProvider(buildVectors);
       }
 
       // Build the graph index (parallel operation - no lock held)
@@ -8699,8 +8784,30 @@ public class LSMVectorIndex implements Index, IndexInternal {
     return page;
   }
 
-  /** Map JVector similarity (larger = closer) back to a distance so ascending sort returns nearest first. */
+  /**
+   * Map the engine's similarity score (larger = closer) back to a distance so ascending sort returns nearest first.
+   * <p>
+   * EUCLIDEAN scores as the reciprocal squared distance {@code 1 / d^2} (issue #14155), so the distance is the
+   * reciprocal of the score: identical vectors score {@code +Infinity} and come back at distance {@code 0}, and a
+   * score of {@code 0} - a squared distance that overflowed the float - reads back as {@code Float.MAX_VALUE}, as a
+   * non-positive score did before. A subnormal score (a squared distance within rounding of {@code Float.MAX_VALUE})
+   * whose reciprocal overflows reads back as {@code Float.MAX_VALUE} too, never as {@code +Infinity}.
+   */
   static float scoreToDistance(final VectorSimilarityFunction similarityFunction, final float score) {
+    return switch (similarityFunction) {
+      case COSINE -> 2.0f * (1.0f - score);
+      case EUCLIDEAN -> score > 0.0f ? Math.min(1.0f / score, Float.MAX_VALUE) : Float.MAX_VALUE;
+      case DOT_PRODUCT -> -score;
+    };
+  }
+
+  /**
+   * Map a jvector similarity back to a distance: the inverse of {@link VectorSimilarityFunction#compare}, for the scores
+   * jvector itself produces and the engine does not own - the PQ approximate scores ({@code 1 / (1 + d^2)} for EUCLIDEAN),
+   * which still saturate the way {@link #scoreToDistance} used to. Only the PQ paths that keep those scores as their
+   * answer use it; every exact score goes through {@link #scoreToDistance}.
+   */
+  static float jvectorSimilarityToDistance(final VectorSimilarityFunction similarityFunction, final float score) {
     return switch (similarityFunction) {
       case COSINE -> 2.0f * (1.0f - score);
       case EUCLIDEAN -> score > 0 ? (1.0f / score) - 1.0f : Float.MAX_VALUE;
@@ -8746,11 +8853,11 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * The similarity handed to a graph node whose vector can no longer be read. Every JVector similarity function has
-   * {@code 0} as its floor: {@code (1 + cosine) / 2} bottoms out there at {@code cosine = -1}, {@code 1 / (1 + d^2)}
-   * approaches it from above, and {@code (1 + dot) / 2} bottoms out there for the unit-length vectors JVector
-   * documents as the precondition for using {@code DOT_PRODUCT} at all. A node scored this way therefore sorts at or
-   * behind every real candidate.
+   * The similarity handed to a graph node whose vector can no longer be read. Every score the engine hands out has
+   * {@code 0} as its floor: {@code (1 + cosine) / 2} bottoms out there at {@code cosine = -1}, the EUCLIDEAN
+   * {@code 1 / d^2} (issue #14155) approaches it from above as the squared distance grows, and {@code (1 + dot) / 2}
+   * bottoms out there for the unit-length vectors JVector documents as the precondition for using
+   * {@code DOT_PRODUCT} at all. A node scored this way therefore sorts at or behind every real candidate.
    */
   private static final float UNREADABLE_NODE_SCORE = 0.0f;
 
@@ -8802,7 +8909,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       final VectorFloat<?> vector = vectors.getVector(node);
       if (vector == null)
         return UNREADABLE_NODE_SCORE;
-      return function.compare(queryVector, vector);
+      return FlatVectorCache.similarity(function, queryVector, vector);
     };
   }
 
@@ -8833,14 +8940,14 @@ public class LSMVectorIndex implements Index, IndexInternal {
         final VectorFloat<?> vector = vectors != null ? vectors.getVector(ordinal) : null;
         if (vector == null)
           return Float.NaN;
-        return metadata.similarityFunction.compare(queryVector, vector);
+        return FlatVectorCache.similarity(metadata.similarityFunction, queryVector, vector);
       }
 
       @Override
       public float delta(final DeltaVectorEntry entry) {
         // Read back when the buffer declined to keep the payload (issue #7357), skipped when even that fails
         final VectorFloat<?> vector = deltaVectorOf(entry);
-        return vector == null ? Float.NaN : metadata.similarityFunction.compare(queryVector, vector);
+        return vector == null ? Float.NaN : FlatVectorCache.similarity(metadata.similarityFunction, queryVector, vector);
       }
     };
   }
@@ -8883,9 +8990,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * vector and score that.
    * <p>
    * The query is quantized by the same rule as the rows, so the number is exactly what the configured similarity gives
-   * the two reconstructions ({@link BinaryCodeCache#similarity}): every path that still scores reconstructions (a delta
-   * row read back from its page, {@link #scoreOrdinalForTest}) agrees with it, and the graph walk, the scans and the delta
-   * buffer rank their rows on one scale. The scale is the codes', not the vectors': {@link #findNeighborsFromVector}
+   * the two reconstructions ({@link BinaryCodeCache#similarity}, the engine's scale, so the reciprocal squared distance
+   * for EUCLIDEAN, issue #14155): every path that still scores reconstructions (a delta row read back from its page,
+   * {@link #scoreOrdinalForTest}) agrees with it, and the graph walk, the scans and the delta buffer rank their rows on
+   * one scale. The scale is the codes', not the vectors': {@link #findNeighborsFromVector}
    * reranks what this scorer selected on the stored vectors, and that rerank is the answer.
    * <p>
    * Codes come from the index-scoped {@link BinaryCodeCache}, and a miss reads the row from its page into a scratch this
@@ -9688,8 +9796,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
         scratch.precomputedScoreFunctionFor(queryVectorFloat, metadata.similarityFunction);
     for (int j = 0; j < rescored; j++) {
       final int position = positions[j];
+      // A jvector PQ similarity, not the engine's score: converted on its own scale (issue #14155)
       results.set(position, new Pair<>(results.get(position).getFirst(),
-          scoreToDistance(metadata.similarityFunction, pqScore.similarityTo(j))));
+          jvectorSimilarityToDistance(metadata.similarityFunction, pqScore.similarityTo(j))));
     }
 
     // Re-sort: rescoring moved rows on the axis the list is ordered by, so the ascending-distance contract this
@@ -9866,7 +9975,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
       return false;
 
     final float score = scoreFunction.similarityTo(ordinal);
-    results.add(new Pair<>(bindRid(rid), scoreToDistance(metadata.similarityFunction, score)));
+    // A jvector PQ similarity, not the engine's score: converted on its own scale (issue #14155)
+    results.add(new Pair<>(bindRid(rid), jvectorSimilarityToDistance(metadata.similarityFunction, score)));
     return true;
   }
 
@@ -10168,8 +10278,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score at or below zero), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVector(final float[] queryVector, final int k) {
     return findNeighborsFromVector(queryVector, k, -1, null);
@@ -10191,8 +10302,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score at or below zero), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVector(final float[] queryVector, final int k,
       final Set<RID> allowedRIDs) {
@@ -10210,8 +10322,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score at or below zero), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVector(final float[] queryVector, final int k, final int efSearch,
       final Set<RID> allowedRIDs) {
@@ -10313,7 +10426,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
         if (stored == null || isUnscorable(stored))
           continue;
         reranked.add(new Pair<>(candidate.getFirst(),
-            scoreToDistance(metadata.similarityFunction, metadata.similarityFunction.compare(query, vts.createFloatVector(stored)))));
+            FlatVectorCache.distance(metadata.similarityFunction, query, vts.createFloatVector(stored))));
       }
       return null;
     });
@@ -11029,8 +11142,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // cannot be ranked against the exact ones
           if (stored == null || isUnscorable(stored))
             continue;
-          distances[scored] = scoreToDistance(metadata.similarityFunction,
-              metadata.similarityFunction.compare(query, vts.createFloatVector(stored)));
+          distances[scored] = FlatVectorCache.distance(metadata.similarityFunction, query, vts.createFloatVector(stored));
           positions[scored] = i;
           scored++;
         }
@@ -11769,8 +11881,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its approximate <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score at or below zero), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVectorApproximate(final float[] queryVector, final int k) {
     return findNeighborsFromVectorApproximate(queryVector, k, null);
@@ -11793,8 +11906,9 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * @return List of pairs containing the RID and its approximate <b>distance</b> from the query vector - not a similarity:
    *         smaller is closer, the list is already sorted ascending, and the nearest neighbour is first. The
    *         value is what {@code scoreToDistance()} makes of the engine's similarity score, so it can be
-   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score at or below zero), and
-   *         sorting it descending returns the furthest neighbours first (issue #7140).
+   *         negative (DOT_PRODUCT) or {@code Float.MAX_VALUE} (a EUCLIDEAN score of zero, a squared distance
+   *         that overflowed the float), and sorting it descending returns the furthest neighbours first (issue
+   *         #7140).
    */
   public List<Pair<RID, Float>> findNeighborsFromVectorApproximate(final float[] queryVector, final int k,
       final Set<RID> allowedRIDs) {
@@ -12076,7 +12190,10 @@ public class LSMVectorIndex implements Index, IndexInternal {
                   skippedDeletedOrNull++;
                   continue;
                 }
-                final float distance = scoreToDistance(metadata.similarityFunction, nodeScore.score);
+                // With a reranker the node score is the exact engine score; without one it is the PQ approximate
+                // jvector similarity, converted on its own scale (issue #14155)
+                final float distance = rerank ? scoreToDistance(metadata.similarityFunction, nodeScore.score)
+                    : jvectorSimilarityToDistance(metadata.similarityFunction, nodeScore.score);
                 results.add(new Pair<>(bindRid(rid), distance));
               } else {
                 skippedDeletedOrNull++;
