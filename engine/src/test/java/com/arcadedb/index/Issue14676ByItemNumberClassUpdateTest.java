@@ -22,8 +22,10 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.index.lsm.LegacyKeyIndexes;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
@@ -166,6 +168,47 @@ public class Issue14676ByItemNumberClassUpdateTest extends TestHelper {
     assertThat(lookupOnType("Comp", "k", 2)).containsOnly(rid[0]);
   }
 
+  /**
+   * An index written before 26.9.1 keyed the item 1.0 by its text "1.0", and a seek of the integer 1 does not look under that text.
+   * An update from [1.0] to [1] has to move the entry to the canonical key, although both items are one key today: left alone, the
+   * record holding 1 is not found by a seek of 1 until REBUILD INDEX.
+   */
+  @Test
+  void classOnlyChangeMovesALegacyEntryToTheCanonicalKey() throws IOException {
+    createType("Legacy", "l LIST", "l BY ITEM", "NOTUNIQUE");
+    final RID rid = insert("Legacy", "l", new ArrayList<>(List.of(1.0d)));
+    final TypeIndex typeIndex = (TypeIndex) database.getSchema().getIndexByName("Legacy[lbyitem]");
+    database.transaction(() -> {
+      for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+        if (bucketIndex.getAssociatedBucketId() == rid.getBucketId()) {
+          bucketIndex.remove(new Object[] { 1.0d }, rid);
+          bucketIndex.put(new Object[] { "1.0" }, new RID[] { rid });
+        }
+    });
+    database.close();
+    LegacyKeyIndexes.forgetCanonicalKeys(getDatabasePath());
+    database = factory.open();
+    assertThat(lookup("Legacy[lbyitem]", 1.0d)).containsOnly(rid);
+    assertThat(lookup("Legacy[lbyitem]", 1)).as("the old text is found by the double only").isEmpty();
+
+    update(rid, "l", new ArrayList<>(List.of(1)));
+
+    assertThat(lookup("Legacy[lbyitem]", 1)).containsOnly(rid);
+    assertThat(lookup("Legacy[lbyitem]", 1.0d)).containsOnly(rid);
+    assertThat(indexKeys("Legacy[lbyitem]")).containsExactly("1");
+  }
+
+  private List<String> indexKeys(final String indexName) {
+    final List<String> keys = new ArrayList<>();
+    try (final IndexCursor cursor = ((TypeIndex) database.getSchema().getIndexByName(indexName)).iterator(true)) {
+      while (cursor.hasNext()) {
+        cursor.next();
+        keys.add(String.valueOf(cursor.getKeys()[0]));
+      }
+    }
+    return keys;
+  }
+
   private List<RID> lookupOnType(final String type, final Object... key) {
     final List<RID> rids = new ArrayList<>();
     final IndexCursor cursor = database.getSchema().getType(type).getAllIndexes(false).iterator().next().get(key);
@@ -195,7 +238,7 @@ public class Issue14676ByItemNumberClassUpdateTest extends TestHelper {
 
   private void update(final RID rid, final String property, final Object value) {
     database.transaction(() -> {
-      final MutableDocument doc = rid.asDocument().modify();
+      final MutableDocument doc = database.lookupByRID(rid, true).asDocument().modify();
       doc.set(property, value);
       doc.save();
     });

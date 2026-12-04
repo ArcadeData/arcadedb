@@ -26,6 +26,8 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IndexKeyEquality;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
@@ -489,22 +491,52 @@ public class DocumentIndexer {
     final Set<TupleKey> oldSet = hashed ? tupleKeys(oldKeys) : null;
     final Set<TupleKey> newSet = hashed ? tupleKeys(newKeys) : null;
 
+    // an index written before 26.9.1 may still key a surviving item by its old text ("1.0"), which a seek of the item in another
+    // class (1) does not look under: an item whose spelling changed moves its entry to the canonical key, as the raw diff did
+    final boolean migrateLegacy = mayHoldLegacyKeys(index);
+    final Set<TupleKey> newRawSet = migrateLegacy && hashed ? tupleKeys(newTuples) : null;
+    Set<TupleKey> migrated = null;
+
     boolean changed = false;
     for (int i = 0; i < oldKeys.size(); ++i) {
       final Object[] oldKey = oldKeys.get(i);
       if (hashed ? !newSet.contains(new TupleKey(oldKey)) : !containsTuple(newKeys, oldKey)) {
         index.remove(oldTuples.get(i), rid);
         changed = true;
+      } else if (migrateLegacy && (hashed ?
+          !newRawSet.contains(new TupleKey(oldTuples.get(i))) :
+          !containsTuple(newTuples, oldTuples.get(i)))) {
+        // removed with its old text, and put back below under the canonical key
+        index.remove(oldTuples.get(i), rid);
+        if (migrated == null)
+          migrated = new HashSet<>();
+        migrated.add(new TupleKey(oldKey));
+        changed = true;
       }
     }
     for (int i = 0; i < newKeys.size(); ++i) {
       final Object[] newKey = newKeys.get(i);
-      if (hashed ? !oldSet.contains(new TupleKey(newKey)) : !containsTuple(oldKeys, newKey)) {
+      if ((hashed ? !oldSet.contains(new TupleKey(newKey)) : !containsTuple(oldKeys, newKey)) || (migrated != null
+          && migrated.remove(new TupleKey(newKey)))) {
         index.put(newTuples.get(i), new RID[] { rid });
         changed = true;
       }
     }
     return changed;
+  }
+
+  /**
+   * Whether the index may hold entries an older build wrote under the old text of a number or a list
+   * ({@link LSMTreeIndex#mayHoldLegacyKeys()}): an index this build created or rebuilt holds canonical keys only.
+   */
+  private static boolean mayHoldLegacyKeys(final Index index) {
+    if (index instanceof LSMTreeIndex lsm)
+      return lsm.mayHoldLegacyKeys();
+    if (index instanceof TypeIndex typeIndex)
+      for (final IndexInternal bucketIndex : typeIndex.getIndexesOnBuckets())
+        if (bucketIndex instanceof LSMTreeIndex lsm && lsm.mayHoldLegacyKeys())
+          return true;
+    return false;
   }
 
   private static boolean sameTuplesInOrder(final List<Object[]> a, final List<Object[]> b) {
