@@ -220,4 +220,3 @@ class DropBucketStatementExecutionTest extends TestHelper {
     }
   }
 }
-
