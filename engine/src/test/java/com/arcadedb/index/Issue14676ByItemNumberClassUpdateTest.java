@@ -24,6 +24,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.exception.DuplicatedKeyException;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -106,6 +107,71 @@ public class Issue14676ByItemNumberClassUpdateTest extends TestHelper {
 
     assertThat(lookup("Gone[lbyitem]", 1)).isEmpty();
     assertThat(lookup("Gone[lbyitem]", 3)).containsOnly(rid);
+  }
+
+  @Test
+  void caseInsensitiveItemThatStaysKeepsItsEntry() {
+    createType("Ci", "l LIST", "l BY ITEM COLLATE ci", "NOTUNIQUE");
+    final RID rid = insert("Ci", "l", new ArrayList<>(List.of("A", "a", "x")));
+
+    update(rid, "l", new ArrayList<>(List.of("a")));
+
+    assertThat(lookupOnType("Ci", "a")).containsOnly(rid);
+    assertThat(lookupOnType("Ci", "A")).containsOnly(rid);
+    assertThat(lookupOnType("Ci", "x")).isEmpty();
+  }
+
+  @Test
+  void decimalItemThatStaysInAnotherScaleKeepsItsEntry() {
+    createType("Dec", "l LIST OF DECIMAL", "l BY ITEM", "NOTUNIQUE");
+    final RID rid = insert("Dec", "l", new ArrayList<>(List.of(new BigDecimal("1.10"), new BigDecimal("1.1"))));
+
+    update(rid, "l", new ArrayList<>(List.of(new BigDecimal("2"), new BigDecimal("1.1"))));
+
+    assertThat(lookupOnType("Dec", new BigDecimal("1.1"))).containsOnly(rid);
+    assertThat(lookupOnType("Dec", new BigDecimal("2"))).containsOnly(rid);
+  }
+
+  @Test
+  void decimalItemThatStaysInAnotherScaleKeepsItsEntryOnAHashIndex() {
+    createType("DecHash", "l LIST OF DECIMAL", "l BY ITEM", "NOTUNIQUE_HASH");
+    final RID rid = insert("DecHash", "l", new ArrayList<>(List.of(new BigDecimal("1.10"), new BigDecimal("1.1"))));
+
+    update(rid, "l", new ArrayList<>(List.of(new BigDecimal("2"), new BigDecimal("1.1"))));
+
+    assertThat(lookupOnType("DecHash", new BigDecimal("1.1"))).containsOnly(rid);
+    assertThat(lookupOnType("DecHash", new BigDecimal("2"))).containsOnly(rid);
+  }
+
+  @Test
+  void compositeKeyWithAnItemThatStaysKeepsItsEntry() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Comp");
+      database.command("sql", "CREATE PROPERTY Comp.a STRING");
+      database.command("sql", "CREATE PROPERTY Comp.l LIST");
+      database.command("sql", "CREATE INDEX ON Comp (a, l BY ITEM) NOTUNIQUE");
+    });
+    final RID[] rid = new RID[1];
+    database.transaction(() -> {
+      final MutableDocument doc = database.newDocument("Comp");
+      doc.set("a", "k");
+      doc.set("l", new ArrayList<>(List.of(1.0d, 1)));
+      doc.save();
+      rid[0] = doc.getIdentity();
+    });
+
+    update(rid[0], "l", new ArrayList<>(List.of(2, 1)));
+
+    assertThat(lookupOnType("Comp", "k", 1)).containsOnly(rid[0]);
+    assertThat(lookupOnType("Comp", "k", 2)).containsOnly(rid[0]);
+  }
+
+  private List<RID> lookupOnType(final String type, final Object... key) {
+    final List<RID> rids = new ArrayList<>();
+    final IndexCursor cursor = database.getSchema().getType(type).getAllIndexes(false).iterator().next().get(key);
+    while (cursor.hasNext())
+      rids.add(cursor.next().getIdentity());
+    return rids;
   }
 
   private void createType(final String type, final String property, final String indexedProperty, final String uniqueness) {
