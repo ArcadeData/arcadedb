@@ -1431,6 +1431,9 @@ public class TransactionContext implements Transaction {
     // Records read after the statement wrote a page describe a page that is back to what it was
     immutableRecordsCache = new HashMap<>(RECORDS_CACHE_CAPACITY);
 
+    // #13490: the chunks the removal walks recorded may be chunks the statement created, whose RIDs can now be handed out again
+    edgeEntryLocator = null;
+
     if (unidirectionalEdgeChanges != null)
       unidirectionalEdgeChanges.statementRolledBack(unidirectionalSequence);
   }

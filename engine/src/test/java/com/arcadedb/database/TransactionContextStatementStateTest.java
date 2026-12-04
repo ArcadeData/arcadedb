@@ -82,6 +82,9 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("immutableRecordsCache", REBUILT);
     CLASSIFICATION.put("newRecordRIDs", REBUILT);
     CLASSIFICATION.put("unidirectionalEdgeChanges", REBUILT);
+    // Issue #13490: where the removal walks found the entries of long edge lists, a cache checked at every use. It is dropped when
+    // a statement is taken back: a chunk it names may be one the statement created, whose RID can be handed out again
+    CLASSIFICATION.put("edgeEntryLocator", REBUILT);
     CLASSIFICATION.put("edgeAppendsBySegment", POISONED);
     CLASSIFICATION.put("edgeAppendPoisonedPages", POISONED);
     CLASSIFICATION.put("slotRebaseByPage", POISONED);
