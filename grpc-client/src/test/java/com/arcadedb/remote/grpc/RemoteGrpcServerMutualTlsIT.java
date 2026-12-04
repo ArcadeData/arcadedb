@@ -69,7 +69,7 @@ class RemoteGrpcServerMutualTlsIT extends MutualTlsServerFixture {
   void aPresentedCertificateFromAnAuthorityImpersonatingTheTrustedOneIsRefused() {
     final RemoteGrpcServer server = connect(forgedClient);
     assertRefusedByTheTlsLayer(server);
-    assertThatThrownBy(server::listDatabases).hasMessageMatching("(?is).*alert[_:]\\s*bad_certificate.*");
+    assertRefusedAsABadCertificate(server);
   }
 
   @Test

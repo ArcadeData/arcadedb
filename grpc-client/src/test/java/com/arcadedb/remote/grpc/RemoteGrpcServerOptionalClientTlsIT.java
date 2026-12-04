@@ -70,7 +70,7 @@ class RemoteGrpcServerOptionalClientTlsIT extends MutualTlsServerFixture {
     assertThatThrownBy(server::listDatabases).isInstanceOf(SecurityException.class)
         .isNotInstanceOf(NeedRetryException.class)
         .hasMessageContaining("client certificate").hasMessageContaining("mutual TLS")
-        .hasMessageMatching("(?is).*alert[_:]\\s*bad_certificate.*")
         .hasMessageNotContaining("Authentication");
+    assertRefusedAsABadCertificate(server);
   }
 }
