@@ -239,6 +239,18 @@ public class RaftHAPlugin implements HAServerPlugin, HAReplicationStatsProvider 
     }
   }
 
+  /**
+   * Hands this node's leadership to a follower before the server stops any plugin (issue #15238), see
+   * {@link RaftHAServer#prepareForShutdown()}. {@link #stopService()} would do it too, but only after every plugin
+   * registered later than this one has been stopped, and one of them can wait 30 s for a running backup.
+   */
+  @Override
+  public void prepareForShutdown() {
+    final RaftHAServer raft = raftHAServer;
+    if (raft != null)
+      raft.prepareForShutdown();
+  }
+
   @Override
   public void stopService() {
     if (raftHAServer != null) {
