@@ -148,6 +148,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -5061,6 +5062,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final AtomicReference<InsertContext> ref = new AtomicReference<>();
     final AtomicBoolean cancelled = new AtomicBoolean(false);
     final AtomicBoolean started = new AtomicBoolean(false);
+    // Issue #15236: the highest chunk_seq this stream has acknowledged for a chunk it applied or tried, to refuse a sequence
+    // that skips ahead. Per stream, like the session itself
+    final AtomicLong answeredSeq = new AtomicLong();
     // Issue #6795: the external TransactionContext resolved from Start.transaction, if any. CHUNK dispatches
     // its insertRows() call onto this transaction's own dedicated executor (mirroring insertStream/bulkInsert),
     // since the ArcadeDB transaction begun there is bound via ThreadLocal to that executor's thread, not to
@@ -5245,6 +5249,17 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   throw Status.INVALID_ARGUMENT.withDescription(
                       "insertBidirectional: chunk_seq must be 1 or more (1, 2, 3, ...), got " + c.getChunkSeq()).asRuntimeException();
 
+                // A sequence that skips ahead of the one due next is refused, as the /ws insert session does (issue #15236): the
+                // watermark follows what is applied, so chunk 3 sent before chunk 2 moved it to 3 and chunk 2 then read as a
+                // replay below it, its rows dropped with a successful-looking acknowledgement. The one due next follows the last
+                // chunk ANSWERED, applied or failed: a failed chunk is acknowledged as failed and the session goes on with the
+                // chunk after it (issue #12130), though the watermark stays below it
+                final long answered = answeredSeq.get();
+                if (c.getChunkSeq() > answered + 1)
+                  throw Status.INVALID_ARGUMENT.withDescription(
+                      "insertBidirectional: chunk " + c.getChunkSeq() + " skips ahead: the session has answered up to chunk " + answered
+                          + " and expects " + (answered + 1) + " next. Chunk sequences must be contiguous from 1").asRuntimeException();
+
                 // idempotent replay guard
                 final long hi = sessionWatermark.getOrDefault(ctx.sessionId, 0L);
 
@@ -5279,6 +5294,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                     insertRows(ctx, c.getRowsList().iterator(), perChunk);
                   ctx.totals.add(perChunk);
                   sessionWatermark.put(ctx.sessionId, c.getChunkSeq());
+                  answeredSeq.accumulateAndGet(c.getChunkSeq(), Math::max);
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
@@ -5314,7 +5330,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   ctx.totals.received += notApplied;
                   recordTransactionFailure(ctx.totals, ctx, notApplied, error);
                   recordTransactionFailure(perChunk, ctx, notApplied, error);
-                  // intentionally do not advance watermark on failure; client may replay safely
+                  // intentionally do not advance watermark on failure; client may replay safely. The chunk is answered all the
+                  // same, so the one after it is the next due
+                  answeredSeq.accumulateAndGet(c.getChunkSeq(), Math::max);
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
