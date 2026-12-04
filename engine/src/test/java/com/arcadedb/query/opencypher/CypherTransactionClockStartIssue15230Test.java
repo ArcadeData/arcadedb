@@ -90,6 +90,24 @@ class CypherTransactionClockStartIssue15230Test extends TestHelper {
   }
 
   @Test
+  void aRowStampedWithTheRealtimeClockIsInsideTheWindowOfTheTransactionClock() throws InterruptedException {
+    // realtime moves inside a statement, but it is a reading of the wall clock like the others: the transaction instant is never later
+    for (final String realtime : new String[] { "datetime.realtime()", "localdatetime.realtime()", "datetime.realtime('Europe/Rome')",
+        "datetime.realtime({timezone: 'Asia/Tokyo'})" }) {
+      database.begin();
+      database.command("opencypher", "CREATE (e:Realtime {at: " + realtime + "})").close();
+      waitForTheClockToMove();
+      final Result inside = row("MATCH (e:Realtime) WHERE e.at >= " + (realtime.startsWith("local") ? "localdatetime" : "datetime")
+          + ".transaction() RETURN count(e) AS c");
+      final Result ordering = row("RETURN datetime.transaction() <= datetime.statement() AS ok");
+      database.rollback();
+
+      assertThat(inside.<Number>getProperty("c").longValue()).as(realtime).isEqualTo(1L);
+      assertThat(ordering.<Boolean>getProperty("ok")).as(realtime).isTrue();
+    }
+  }
+
+  @Test
   void aStatementThatReadNoClockDoesNotPinTheTransactionClock() throws InterruptedException {
     database.begin();
     database.command("opencypher", "CREATE (:Plain {n: 1})").close();

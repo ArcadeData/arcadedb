@@ -1196,11 +1196,10 @@ public final class CypherFunctionHelper {
    */
   public static Map<String, Object> getStatementTime(final CommandContext context) {
     final StatementClock clock = statementClock(context);
-    final Map<String, Object> values = clock.values();
     // The first statement of a transaction to read a clock gives the transaction its instant, whichever clock it read (issue #15230)
     if (!clock.transactionOffered)
       offerToTransaction(context, clock);
-    return values;
+    return clock.values();
   }
 
   /**
@@ -1232,7 +1231,7 @@ public final class CypherFunctionHelper {
    * {@code datetime()} and {@code datetime.statement()} move from one statement to the next (issue #13852).
    * <p>
    * The first statement of the transaction that reads any clock ({@code datetime()}, {@code date.statement()}, {@code timestamp()},
-   * {@code X.transaction()}...) attaches its own statement clock to the transaction, so that statement's {@code X()} and
+   * {@code X.realtime()}, {@code X.transaction()}...) attaches its own statement clock to the transaction, so that statement's {@code X()} and
    * {@code X.transaction()} agree, the instant is never later than the statement clock of any statement of the transaction (the
    * rows a statement stamped with {@code datetime()} are inside a later {@code WHERE e.at >= datetime.transaction()}, issue #15230),
    * and every later statement reads the same instant until the transaction ends, by commit or by rollback
@@ -1258,15 +1257,30 @@ public final class CypherFunctionHelper {
   }
 
   /**
-   * Gives the transaction the clock of a statement that has just read its instant, unless an earlier statement gave it one. Done
-   * once per statement clock, on its first reading, so a row-by-row evaluation of {@code datetime()} pays for a flag and nothing
-   * else. A statement outside a transaction has nothing to offer it to.
+   * Gives the transaction the clock of the statement that is reading a clock for the first time, unless an earlier statement gave it
+   * one. The instant of the statement clock is read here, before the caller reads whatever it came for, so the transaction instant is
+   * never later than the reading that pinned it, a {@code X.realtime()} one included. Done once per statement clock, so a row-by-row
+   * evaluation of {@code datetime()} pays for a flag and nothing else. A statement outside a transaction has nothing to offer it to,
+   * and nothing is read for it.
    */
   private static void offerToTransaction(final CommandContext context, final StatementClock clock) {
     clock.transactionOffered = true;
     final TransactionContext transaction = outermostActiveTransaction(context);
-    if (transaction != null && transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) == null)
+    if (transaction != null && transaction.getAttachment(TRANSACTION_CLOCK_ATTACHMENT) == null) {
+      clock.values();
       transaction.setAttachmentOutsideStatements(TRANSACTION_CLOCK_ATTACHMENT, clock);
+    }
+  }
+
+  /**
+   * {@code X.realtime()} reads the wall clock at each evaluation and never the statement clock, but it is a clock reading all the
+   * same: the first statement of a transaction to read one of them pins the transaction instant, so a row stamped with
+   * {@code datetime.realtime()} is inside a later {@code WHERE e.at >= datetime.transaction()} (issue #15230).
+   */
+  private static void offerBeforeRealtime(final CommandContext context) {
+    final StatementClock clock = statementClock(context);
+    if (!clock.transactionOffered)
+      offerToTransaction(context, clock);
   }
 
   private static TransactionContext outermostActiveTransaction(final CommandContext context) {
@@ -1280,7 +1294,10 @@ public final class CypherFunctionHelper {
    */
   public static Object getClockValue(final CommandContext context, final String type, final Clock clock) {
     return switch (clock) {
-      case REALTIME -> getRealtimeValue(type);
+      case REALTIME -> {
+        offerBeforeRealtime(context);
+        yield getRealtimeValue(type);
+      }
       case TRANSACTION -> getTransactionTime(context).get(type);
       case STATEMENT -> getStatementTime(context).get(type);
     };
@@ -1295,7 +1312,10 @@ public final class CypherFunctionHelper {
   public static ZonedDateTime getClockTime(final CommandContext context, final ZoneId zone, final Clock clock) {
     // An explicit zone fixes the zone, so only the instant comes from the clock: the same instant readWallClock() reads.
     return switch (clock) {
-      case REALTIME -> ZonedDateTime.now(zone);
+      case REALTIME -> {
+        offerBeforeRealtime(context);
+        yield ZonedDateTime.now(zone);
+      }
       case TRANSACTION -> ((CypherDateTime) getTransactionTime(context).get("datetime")).getValue().withZoneSameInstant(zone);
       case STATEMENT -> getStatementTime(context, zone);
     };
