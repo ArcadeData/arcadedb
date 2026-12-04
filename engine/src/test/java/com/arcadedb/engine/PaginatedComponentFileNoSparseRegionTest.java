@@ -55,11 +55,11 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
-class Issue14427NoSparseRegionTest {
+class PaginatedComponentFileNoSparseRegionTest {
 
-  private static final int PAGE_SIZE = 64 * 1024;
+  private static final int PAGE_SIZE       = 64 * 1024;
   private static final int SMALL_PAGE_SIZE = 4 * 1024;
-  private static final int FILE_ID   = 1;
+  private static final int FILE_ID         = 1;
 
   @Nested
   class FileLevel extends TestHelper {
@@ -274,6 +274,47 @@ class Issue14427NoSparseRegionTest {
           database.newDocument(TYPE).set("owner", "later").set("seq", i).save();
       });
       database.transaction(() -> assertThat(database.countType(TYPE, false)).isEqualTo(11));
+
+      assumeHolesAreObservable(osFile.getParentFile());
+      assertThat(allocated).as("bytes the bucket file occupied: a smaller number means a never-written region")
+          .isGreaterThanOrEqualTo(fileLength);
+    }
+
+    /**
+     * No concurrency needed: a transaction creates page 0 of an empty bucket and rolls back, the page number is not handed
+     * back, so the next transaction that needs a page creates page 1 and commits it, past a page 0 nobody wrote.
+     */
+    @Test
+    void aNewPageAfterARolledBackOneLeavesNoNeverWrittenRegion() throws Exception {
+      database.begin();
+      final MutableDocument rolledBack = database.newDocument(TYPE).set("owner", "rolledBack");
+      rolledBack.save();
+      final RID rolledBackRid = rolledBack.getIdentity();
+      database.rollback();
+
+      final AtomicReference<RID> committedRid = new AtomicReference<>();
+      database.transaction(() -> {
+        final MutableDocument doc = database.newDocument(TYPE).set("owner", "committer");
+        doc.save();
+        committedRid.set(doc.getIdentity());
+      });
+
+      final int maxRecordsInPage = bucket().getMaxRecordsInPage();
+      // Not vacuous: the rolled-back transaction took page 0 and the committed record went on the page after it
+      assertThat(rolledBackRid.getPosition() / maxRecordsInPage).isZero();
+      assertThat(committedRid.get().getPosition() / maxRecordsInPage).isEqualTo(1);
+
+      reopenDatabase();
+
+      final File osFile = bucket().getOSFile();
+      assertThat(bucket().getTotalPages()).isEqualTo(2);
+      final long fileLength = osFile.length();
+      assertThat(fileLength).isEqualTo(2L * bucket().getPageSize());
+      final long allocated = allocatedBytes(osFile);
+      database.transaction(() -> {
+        assertThat(database.countType(TYPE, false)).isEqualTo(1);
+        assertThat(database.lookupByRID(committedRid.get(), true).asDocument().getString("owner")).isEqualTo("committer");
+      });
 
       assumeHolesAreObservable(osFile.getParentFile());
       assertThat(allocated).as("bytes the bucket file occupied: a smaller number means a never-written region")
