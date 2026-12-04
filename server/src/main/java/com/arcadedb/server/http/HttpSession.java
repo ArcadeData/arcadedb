@@ -231,9 +231,12 @@ public class HttpSession implements QuerySession {
   private void restartTransaction() {
     try {
       transaction.begin(transaction.getIsolationLevel());
+      // THE END OF THE LAST TRANSACTION RESET THE FLAG THAT /begin SET: THE CLIENT STILL ENDS THIS ONE WITH /commit OR /rollback, AND AN
+      // HA REPLICA RUNS ITS WRITES IN IT (issue #10040)
+      transaction.setClientManaged(true);
     } catch (final Exception ex) {
       // THE SESSION CANNOT GO ON IN A TRANSACTION: IT IS REFUSED RATHER THAN RUN IN AUTOCOMMIT
-      LogManager.instance().log(this, Level.WARNING, "Session %s could not start a new transaction after a failed command", ex, id);
+      LogManager.instance().log(this, Level.WARNING, "Session %s could not start a new transaction", ex, id);
       rolledBackByFailure = true;
     }
   }
@@ -330,6 +333,10 @@ public class HttpSession implements QuerySession {
         if (transaction != null)
           transaction.transferToCurrentThread();
         callback.call();
+        // A COMMIT OR ROLLBACK STATEMENT ENDED THE SESSION'S TRANSACTION (issue #14671): THE SESSION GOES ON IN A NEW ONE, AS AFTER A
+        // BATCH BOUNDARY (#8062). WITHOUT IT EVERY LATER WRITE COMMITTED ON ITS OWN AND /rollback UNDID NOTHING
+        if (!endsSession && !rolledBackByFailure && transaction != null && !transaction.isActive())
+          restartTransaction();
         // REFRESH WHILE STILL HOLDING THE LOCK: OTHERWISE THE IDLE-TIMEOUT SWEEP COULD tryLock() SUCCESSFULLY
         // IN THE GAP BETWEEN UNLOCK AND THIS ASSIGNMENT, SEE A STALE lastUpdate, AND ROLL BACK A TRANSACTION
         // WHOSE COMMAND JUST FINISHED
