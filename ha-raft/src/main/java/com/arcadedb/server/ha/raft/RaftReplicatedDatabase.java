@@ -62,6 +62,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExternalResourceException;
@@ -107,6 +108,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.parser.ExecutionPlanCache;
 import com.arcadedb.query.sql.parser.StatementCache;
 import com.arcadedb.remote.RemoteExceptionRebuilder;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityManager;
@@ -321,9 +323,6 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   static final         long                                              UNPUBLISHED_RELEASE_LOG_THROTTLE_NS = TimeUnit.MINUTES.toNanos(1);
   private final        AtomicLong                                        lastUnpublishedReleaseLog = new AtomicLong(Long.MIN_VALUE);
   private final        AtomicLong                                        unpublishedReleasesSinceLog = new AtomicLong();
-  /** Whether the marker of a schema session is kept because schema.json was not yet written when it ended, see {@link #endSchemaSessionMarker}. */
-  private volatile boolean schemaSessionMarkerHeld = false;
-
   /** Orders the configuration changes this node submits (issue #9763), see {@link #saveConfiguration()}. */
   private final        Object                                            configurationReplicationLock = new Object();
 
@@ -683,6 +682,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private final LocalDatabase  proxied;
   private final RaftHAServer   raftHAServer;
   private final HttpClient     httpClient;
+  /** The marker a schema session of this database leaves for the next start (issue #14592). */
+  private final SchemaSessionMarker schemaSessionMarker;
+  /** One instance for every transaction end, which asks it only while a marker stands. */
+  private final BooleanSupplier     schemaSessionMarkerStillOwed = this::isSchemaSessionMarkerStillOwed;
 
   public RaftReplicatedDatabase(final ArcadeDBServer server, final LocalDatabase proxied, final RaftHAServer raftHAServer) {
     this(server, proxied, raftHAServer, null);
@@ -716,6 +719,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           : HttpClient.newHttpClient();
     }
     this.proxied.setWrappedDatabaseInstance(this);
+    this.schemaSessionMarker = new SchemaSessionMarker(proxied.getName(), () -> {
+      final ArcadeStateMachine stateMachine = stateMachineOrNull();
+      return stateMachine != null ? stateMachine.appliedIndexes : null;
+    });
     // A peer of a build that predates the fixed-width float arrays could not read a record holding one (issue #10856)
     final BinarySerializer serializer = proxied.getSerializer();
     if (serializer != null)
@@ -2331,8 +2338,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
   @Override
   public void close() {
-    proxied.close();
-    releaseHeldSchemaSessionMarker();
+    // Read while the database is open: a closed one refuses to hand out its schema. The close writes a schema whose save a
+    // transaction postponed, which is what the marker of a schema session waits for (issue #14592)
+    final LocalSchema schema = schemaSessionMarker.isOnDisk() ? embeddedSchemaOrNull() : null;
+    try {
+      proxied.close();
+    } finally {
+      if (schema != null)
+        schemaSessionMarker.schemaSaved(() -> isSchemaSessionMarkerStillOwed(schema));
+    }
   }
 
   @Override
@@ -2675,10 +2689,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   private void rollbackLevels(final boolean allNested) {
-    if (allNested)
-      proxied.rollbackAllNested();
-    else
-      proxied.rollback();
+    try {
+      if (allNested)
+        proxied.rollbackAllNested();
+      else
+        proxied.rollback();
+    } finally {
+      // The engine's rollback writes a schema whose save the transaction postponed, as a commit does (issue #8635): a schema
+      // change is not transactional. The marker of the session that made it has nothing left to say then (issue #14592)
+      schemaSessionMarker.schemaSaved(schemaSessionMarkerStillOwed);
+    }
   }
 
   /**
@@ -3262,7 +3282,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     boolean callbackReturned = false;
     // Set once the session registered itself as a commit in flight (issue #10881), so the finally below ends it exactly once
     final boolean[] sessionInFlight = { false };
-    // Set once the marker of an open schema session is on disk, so the finally below removes it exactly once
+    // Set once the session told its marker it is open (issue #14592), so the finally below ends it exactly once
     boolean sessionMarked = false;
 
     try {
@@ -3279,8 +3299,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             + " ms), so a schema change cannot allocate file ids safely right now. Please retry");
       }
       // Before the callback changes a file: a process that ends inside the session leaves a copy no entry accounts for, and the
-      // next start quarantines it on the strength of this marker (see AppliedIndexFile#openSchemaSession)
-      sessionMarked = openSchemaSessionMarker();
+      // next start quarantines it on the strength of this marker (see SchemaSessionMarker). Before the wait below, too: a
+      // commit it waits for cannot remove the marker of an open session
+      sessionMarked = true;
+      schemaSessionMarker.sessionOpened();
 
       // Issue #12098: the commits that passed the gate before this session opened end first, while no writer is queued ahead
       // of the shared lock they re-enter to conclude. Their entries then apply ahead of the exclusive window below, too.
@@ -3473,9 +3495,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           unbindSchemaSession(sessionTerm);
         } finally {
           try {
-            // After the quarantine above: a session that left an unpublished change has put it on disk by now
+            // After the quarantine above: a session that left an unpublished change has put it on record by now. The marker
+            // stays while schema.json is unsaved, see isSchemaSessionMarkerStillOwed
             if (sessionMarked)
-              endSchemaSessionMarker();
+              schemaSessionMarker.sessionEnded(schemaSessionMarkerStillOwed);
           } finally {
             proxied.getFileManager().stopRecordingChanges();
           }
@@ -3493,48 +3516,40 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
   }
 
-  /** Writes the marker of an open schema session (see {@link AppliedIndexFile#openSchemaSession}); {@code false} when it could not be. */
-  private boolean openSchemaSessionMarker() {
-    final ArcadeStateMachine stateMachine = stateMachineOrNull();
-    return stateMachine != null && stateMachine.appliedIndexes.openSchemaSession(getName());
-  }
-
   /**
-   * Ends the marker of a schema session. A DDL run inside a transaction (every HTTP command is one) postpones the save of schema.json to
-   * the end of that transaction (issue #8635), which is AFTER the entry is published: a leader that dies in between keeps a file that
-   * lacks a change the log commits, and the replay after its restart takes the entry for one this copy already applied. Writing the file
-   * before publishing would write it once per DDL instead of once per transaction, so the marker is kept instead while the schema
-   * is still unsaved, and {@link #releaseHeldSchemaSessionMarker} removes it once the file is written: a crash in between quarantines
-   * the copy, which is re-installed from the cluster.
+   * Whether the marker of a schema session must outlive it (issue #14592). A DDL run inside a transaction (every HTTP command is
+   * one) postpones the save of schema.json to the end of that transaction (issue #8635), which is AFTER the entry is published: a
+   * leader that dies in between keeps a file that lacks a change the log commits, and the replay after its restart takes the entry
+   * for one this copy already applied. Writing the file before publishing would write it once per DDL instead of once per
+   * transaction, so the marker stays instead while the schema is unsaved, and the save that writes it removes it: a crash in
+   * between quarantines the copy, which is re-installed from the cluster. A quarantine already on record says the same and more.
    */
-  private void endSchemaSessionMarker() {
+  private boolean isSchemaSessionMarkerStillOwed() {
+    final LocalSchema schema = embeddedSchemaOrNull();
+    // A database closed under the caller says nothing about its schema file: the marker stays, the safe side
+    return schema == null || isSchemaSessionMarkerStillOwed(schema);
+  }
+
+  private boolean isSchemaSessionMarkerStillOwed(final LocalSchema schema) {
+    if (!schema.isDirty())
+      return false;
     final ArcadeStateMachine stateMachine = stateMachineOrNull();
-    if (stateMachine != null && proxied.getSchema().getEmbedded().isDirty() && stateMachine.quarantineCause(getName()) == null) {
-      schemaSessionMarkerHeld = true;
-      return;
-    }
-    schemaSessionMarkerHeld = false;
-    closeSchemaSessionMarker();
+    return stateMachine == null || stateMachine.quarantineCause(getName()) == null;
   }
 
-  /** Removes the marker a session kept for an unsaved schema (see {@link #endSchemaSessionMarker}) once schema.json has been written. */
-  private void releaseHeldSchemaSessionMarker() {
-    if (schemaSessionMarkerHeld && !proxied.getSchema().getEmbedded().isDirty()) {
-      schemaSessionMarkerHeld = false;
-      closeSchemaSessionMarker();
+  /** The schema of the proxied database, or {@code null} when it is closed. */
+  private LocalSchema embeddedSchemaOrNull() {
+    try {
+      return proxied.getSchema().getEmbedded();
+    } catch (final DatabaseIsClosedException e) {
+      return null;
     }
   }
 
-  /** The save of schema.json a transaction end owes (issue #8635), and the release of the marker a session kept until it is written. */
+  /** The save of schema.json a transaction end owes (issue #8635), and the end of the marker a session left until it is written. */
   private void saveSchemaAtTransactionEnd() {
     getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
-    releaseHeldSchemaSessionMarker();
-  }
-
-  private void closeSchemaSessionMarker() {
-    final ArcadeStateMachine stateMachine = stateMachineOrNull();
-    if (stateMachine != null)
-      stateMachine.appliedIndexes.closeSchemaSession(getName());
+    schemaSessionMarker.schemaSaved(schemaSessionMarkerStillOwed);
   }
 
   /**

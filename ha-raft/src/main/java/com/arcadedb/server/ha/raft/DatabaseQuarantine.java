@@ -178,12 +178,13 @@ final class DatabaseQuarantine {
   }
 
   /**
-   * Quarantines every database whose schema session was open when the previous run of this node ended (see
-   * {@link AppliedIndexFile#openSchemaSession}): the session changed the local copy before its entry was published, and the process
-   * ended before it said whether it was. The copy may hold a change the cluster does not (a type or an index that is only here), or
-   * lack one the cluster committed (files deleted, schema document not yet rewritten), and the replay that follows the restart cannot
-   * tell either from a copy it already applied (issue #11946), so the divergence would stay for good. The database is re-installed
-   * from the cluster, like any copy that holds an unpublished schema change.
+   * Quarantines every database the previous run of this node left a schema-session marker for (issue #14592, see
+   * {@link SchemaSessionMarker}): the process ended inside a schema session, which changes the local copy before its entry is
+   * published, or after one whose {@code schema.json} was still waiting for the end of its transaction. The copy may hold a change
+   * the cluster does not (a type or an index that is only here), or lack one the cluster committed (files deleted, schema document
+   * not yet rewritten), and the replay that follows the restart cannot tell either from a copy it already applied (issue #11946),
+   * so the divergence would stay for good. The database is re-installed from the cluster, like any copy that holds an unpublished
+   * schema change.
    * <p>
    * A sole voter is left alone, as {@link #quarantineUnpublishedSchemaChange} does: there is no copy to resync from. The marker is
    * removed once the quarantine is on disk, or when there is nothing left to quarantine (a dropped database, a database already
@@ -196,13 +197,37 @@ final class DatabaseQuarantine {
     final Path raftDir = sm.appliedIndexes.getRaftDir();
     for (final String dbName : sm.appliedIndexes.databasesWithOpenSchemaSession()) {
       // The directory, not the registry: a database this node has not opened yet is as much a copy that may be ahead of the log
-      if (raftDir != null && Files.isDirectory(raftDir.resolveSibling(dbName))
-          && quarantineUnpublishedSchemaChange(dbName, "schema change", new IllegalStateException(
-          "this server stopped while the change was being applied, so nothing says whether it was published")))
+      if (raftDir != null && Files.isDirectory(raftDir.resolveSibling(dbName)) && quarantineCopyLeftInsideASchemaSession(dbName))
         quarantined.add(dbName);
       sm.appliedIndexes.closeSchemaSession(dbName);
     }
     return quarantined;
+  }
+
+  /**
+   * The decisions of {@link #quarantineUnpublishedSchemaChange}, for a copy found at start with the marker of a schema session:
+   * nothing was refused here, the process ended, and the log line has to say so.
+   */
+  private boolean quarantineCopyLeftInsideASchemaSession(final String dbName) {
+    final RaftHAServer raftHA = sm.raftHAServer;
+    if (raftHA != null && !sm.isDatabaseDiverged(dbName) && raftHA.isSoleVoter()) {
+      LogManager.instance().log(sm, Level.SEVERE,
+          "The previous run of this server ended during a schema change of database '%s', or before its schema file was "
+              + "written, so nothing says whether the copy matches the Raft log. This node is the only voter, so there is no "
+              + "peer to resync it from and it is NOT quarantined: check the database (CHECK DATABASE) (issue #14592)", dbName);
+      return false;
+    }
+
+    if (!quarantineDatabase(dbName, DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE))
+      return false;
+
+    LogManager.instance().log(sm, Level.SEVERE,
+        "The previous run of this server ended during a schema change of database '%s', or before its schema file was written, "
+            + "so nothing says whether the copy matches the Raft log: quarantining the database and resyncing it from the leader "
+            + "(issue #14592)", dbName);
+    sm.triggerDatabaseResync(dbName);
+    sm.resync.handOffLeadershipIfLeader(dbName);
+    return true;
   }
 
   boolean quarantineUnpublishedSchemaChange(final String dbName, final String session, final Throwable refusal) {

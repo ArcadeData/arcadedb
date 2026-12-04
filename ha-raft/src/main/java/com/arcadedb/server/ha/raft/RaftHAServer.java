@@ -1132,7 +1132,8 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     // A database whose crash recovery stopped short is quarantined before this node can serve it or lead with it, and is
     // re-installed from the cluster (issue #11250)
     stateMachine.quarantineDatabasesWithIncompleteRecovery();
-    // So is one whose schema session the previous run ended inside: its copy may hold a change no entry accounts for
+    // So is one the previous run left the marker of a schema session for (issue #14592): its copy may hold a change no entry
+    // accounts for, or lack one the log commits
     stateMachine.quarantineDatabasesWithAnOpenSchemaSession();
 
     raftClient = buildRaftClient(raftGroup, properties, parameters);

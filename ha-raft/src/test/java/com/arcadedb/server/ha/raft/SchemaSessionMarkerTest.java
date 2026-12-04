@@ -35,7 +35,10 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -44,8 +47,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * A schema session changes the proposer's copy (files, schema document) before its entry is published. A process that ends inside it
  * leaves a copy that no entry accounts for, and the replay after the restart takes the entry for one the previous session applied
  * and keeps what the copy holds: a leader killed during {@code DROP TYPE} came back with the type but not its bucket, or without an
- * index the cluster still has, and stayed that way. The session now leaves a marker for as long as it runs, and a start that finds
- * one quarantines the database so it is re-installed from the cluster.
+ * index the cluster still has, and stayed that way. The session now leaves a marker for as long as it runs, and for as long as
+ * the schema file it changed is unsaved (a DDL inside a transaction), and a start that finds one quarantines the database so it is
+ * re-installed from the cluster (issue #14592).
  */
 class SchemaSessionMarkerTest {
   private static final String DB = "markedSession";
@@ -67,8 +71,14 @@ class SchemaSessionMarkerTest {
 
   @AfterEach
   void tearDown() {
-    if (db != null && db.isOpen())
-      db.drop();
+    if (db == null)
+      return;
+    if (!db.isOpen())
+      // A test closed it: opened again so that it is dropped like the others
+      db = (LocalDatabase) new DatabaseFactory(databases.resolve(DB).toString()).open();
+    if (db.isTransactionActive())
+      db.rollbackAllNested();
+    db.drop();
   }
 
   private Path marker() {
@@ -183,6 +193,258 @@ class SchemaSessionMarkerTest {
     assertThat(restarted.quarantineDatabasesWithAnOpenSchemaSession()).containsExactly(DB);
 
     replicated.rollback();
+  }
+
+  @Test
+  void aRollbackAfterAPublishedSchemaChangeRemovesTheMarker() throws Exception {
+    final ArcadeStateMachine stateMachine = stateMachine();
+    final RaftReplicatedDatabase replicated = replicated(leader(stateMachine, new FakeRaftTransactionBroker()));
+
+    replicated.begin();
+    replicated.getSchema().createDocumentType("RolledBack", 1);
+    assertThat(marker()).as("published, and the schema file waits for the end of the transaction").exists();
+
+    // A schema change is not transactional: the rollback writes the file like a commit does, and nothing is left to tell a start
+    replicated.rollback();
+
+    assertThat(schemaFile()).contains("RolledBack");
+    assertThat(marker()).as("a crash from here on must not resync a copy that matches the log").doesNotExist();
+    assertThat(stateMachine.quarantineDatabasesWithAnOpenSchemaSession()).isEmpty();
+  }
+
+  @Test
+  void aRollbackOfEveryNestedTransactionRemovesTheMarker() throws Exception {
+    final RaftReplicatedDatabase replicated = replicated(leader(stateMachine(), new FakeRaftTransactionBroker()));
+
+    // The HTTP handler ends a request that failed with this one
+    replicated.begin();
+    replicated.begin();
+    replicated.getSchema().createDocumentType("RolledBackNested", 1);
+    assertThat(marker()).exists();
+
+    replicated.rollbackAllNested();
+
+    assertThat(schemaFile()).contains("RolledBackNested");
+    assertThat(marker()).doesNotExist();
+  }
+
+  @Test
+  void closingTheDatabaseWithTheSchemaUnsavedWritesItAndRemovesTheMarker() throws Exception {
+    final RaftReplicatedDatabase replicated = replicated(leader(stateMachine(), new FakeRaftTransactionBroker()));
+    replicated.begin();
+    replicated.getSchema().createDocumentType("ClosedUnsaved", 1);
+    assertThat(marker()).exists();
+
+    // The close used to ask the closed database for its schema, which it refuses, so it threw and left the marker
+    replicated.close();
+
+    assertThat(schemaFile()).contains("ClosedUnsaved");
+    assertThat(marker()).doesNotExist();
+  }
+
+  @Test
+  void theMarkerStandsUntilTheFileHoldsWhatEverySessionPublished() throws Exception {
+    final RaftReplicatedDatabase replicated = replicated(leader(stateMachine(), new FakeRaftTransactionBroker()));
+
+    // Two sessions in two transactions, on two threads: one marker for the database, which neither end may remove while the
+    // file lacks a published change
+    final CountDownLatch otherCreated = new CountDownLatch(1);
+    final CountDownLatch otherMayCommit = new CountDownLatch(1);
+    final AtomicReference<Throwable> otherFailure = new AtomicReference<>();
+    final Thread other = new Thread(() -> {
+      try {
+        replicated.begin();
+        replicated.getSchema().createDocumentType("OfTheOtherTransaction", 1);
+        otherCreated.countDown();
+        otherMayCommit.await();
+        replicated.commit();
+      } catch (final Throwable t) {
+        otherFailure.set(t);
+        otherCreated.countDown();
+      }
+    }, "issue14592-other-transaction");
+    other.start();
+    try {
+      assertThat(otherCreated.await(60, TimeUnit.SECONDS)).isTrue();
+      assertThat(otherFailure.get()).isNull();
+      assertThat(marker()).exists();
+
+      replicated.begin();
+      replicated.getSchema().createDocumentType("OfThisTransaction", 1);
+      assertThat(marker()).as("the session of this transaction ended, neither change is in the file").exists();
+      assertThat(schemaFile()).doesNotContain("OfTheOtherTransaction").doesNotContain("OfThisTransaction");
+
+      // A save writes the whole schema, the other transaction's change included: the file is level with the log from here
+      replicated.commit();
+      assertThat(schemaFile()).contains("OfTheOtherTransaction").contains("OfThisTransaction");
+      assertThat(marker()).doesNotExist();
+    } finally {
+      otherMayCommit.countDown();
+      other.join(60_000);
+    }
+    assertThat(otherFailure.get()).isNull();
+    assertThat(marker()).doesNotExist();
+  }
+
+  @Test
+  void aCommitThatDrainsAheadOfANewSessionDoesNotRemoveItsMarker() throws Exception {
+    final RaftReplicatedDatabase replicated = replicated(leader(stateMachine(), new FakeRaftTransactionBroker()));
+
+    // The committer: a schema change inside a transaction leaves the marker standing, and its commit is then held between the
+    // recording-session gate and the read lock, where the next session finds it in flight and waits for it (issue #12098)
+    final CountDownLatch created = new CountDownLatch(1);
+    final CountDownLatch mayCommit = new CountDownLatch(1);
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread committer = new Thread(() -> {
+      try {
+        replicated.begin();
+        replicated.getSchema().createDocumentType("OfTheDrainingCommit", 1);
+        created.countDown();
+        mayCommit.await();
+        replicated.commit();
+      } catch (final Throwable t) {
+        failure.set(t);
+        created.countDown();
+      }
+    }, "issue14592-draining-commit");
+
+    final CountDownLatch writeLockHeld = new CountDownLatch(1);
+    final CountDownLatch releaseWriteLock = new CountDownLatch(1);
+    final Thread writeLockHolder = new Thread(() -> db.executeInWriteLock(() -> {
+      writeLockHeld.countDown();
+      releaseWriteLock.await();
+      return null;
+    }), "issue14592-write-lock");
+
+    final AtomicBoolean markedInside = new AtomicBoolean();
+    final Thread session = new Thread(() -> {
+      try {
+        replicated.recordFileChanges(() -> {
+          markedInside.set(Files.exists(marker()));
+          replicated.getSchema().createDocumentType("OfTheNextSession", 1);
+          return null;
+        });
+      } catch (final Throwable t) {
+        failure.compareAndSet(null, t);
+      }
+    }, "issue14592-next-session");
+
+    try {
+      committer.start();
+      assertThat(created.await(60, TimeUnit.SECONDS)).isTrue();
+      assertThat(failure.get()).isNull();
+      assertThat(marker()).exists();
+
+      writeLockHolder.start();
+      assertThat(writeLockHeld.await(60, TimeUnit.SECONDS)).isTrue();
+      mayCommit.countDown();
+      awaitParked(committer);
+
+      // The session writes its marker and then waits for the commit above
+      session.start();
+      final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+      while (db.getFileManager().getRecordedChanges() == null && System.nanoTime() < deadline)
+        Thread.sleep(2);
+      assertThat(db.getFileManager().getRecordedChanges()).as("the session is open").isNotNull();
+      awaitParked(session);
+    } finally {
+      // The commit saves the schema its own transaction left unsaved: the file is clean, and the marker is the open session's
+      releaseWriteLock.countDown();
+      mayCommit.countDown();
+      committer.join(60_000);
+      session.join(60_000);
+      writeLockHolder.join(60_000);
+    }
+
+    assertThat(failure.get()).isNull();
+    assertThat(markedInside).as("the marker while the session that wrote it changes the copy").isTrue();
+    assertThat(marker()).doesNotExist();
+  }
+
+  @Test
+  void aSaveThatCompletesWhileASessionIsOpenLeavesItsMarker() {
+    final AppliedIndexFile files = stateMachine().appliedIndexes;
+    final SchemaSessionMarker sessionMarker = new SchemaSessionMarker(DB, () -> files);
+
+    sessionMarker.sessionOpened();
+    sessionMarker.sessionEnded(() -> true);
+    assertThat(marker()).as("the schema of the first session is unsaved").exists();
+
+    sessionMarker.sessionOpened();
+    sessionMarker.schemaSaved(() -> false);
+    assertThat(marker()).as("the save was of the first session's schema: the second is changing the copy").exists();
+
+    sessionMarker.sessionEnded(() -> false);
+    assertThat(marker()).doesNotExist();
+    assertThat(sessionMarker.isOnDisk()).isFalse();
+  }
+
+  @Test
+  void aSessionWhoseMarkerCannotBeWrittenStillRuns() throws Exception {
+    final ArcadeStateMachine stateMachine = stateMachine();
+    final RaftReplicatedDatabase replicated = replicated(leader(stateMachine, new FakeRaftTransactionBroker()));
+    // No directory can be created over a file: the write of the marker fails
+    final Path raftDir = databases.resolve(".raft");
+    assertThat(raftDir).doesNotExist();
+    Files.createFile(raftDir);
+    try {
+      assertThat(stateMachine.appliedIndexes.openSchemaSession(DB)).isFalse();
+
+      replicated.recordFileChanges(() -> {
+        replicated.getSchema().createDocumentType("Unmarked", 1);
+        return null;
+      });
+      replicated.begin();
+      replicated.getSchema().createDocumentType("UnmarkedInATransaction", 1);
+      replicated.commit();
+
+      assertThat(replicated.getSchema().existsType("Unmarked")).isTrue();
+      assertThat(schemaFile()).contains("Unmarked").contains("UnmarkedInATransaction");
+      assertThat(stateMachine.quarantineCause(DB)).isNull();
+      assertThat(stateMachine.appliedIndexes.databasesWithOpenSchemaSession()).isEmpty();
+    } finally {
+      Files.delete(raftDir);
+    }
+  }
+
+  @Test
+  void aDroppedDatabaseTakesItsMarkerWithIt() {
+    final ArcadeStateMachine stateMachine = stateMachine();
+    assertThat(stateMachine.appliedIndexes.openSchemaSession("dropped14592")).isTrue();
+    assertThat(stateMachine.appliedIndexes.openSchemaSession(DB)).isTrue();
+
+    stateMachine.applyDropDatabaseEntry(RaftLogEntryCodec.decode(RaftLogEntryCodec.encodeDropDatabaseEntry("dropped14592")));
+
+    // A database created under the name before the next start is not the copy the marker spoke of
+    assertThat(stateMachine.appliedIndexes.databasesWithOpenSchemaSession()).containsExactly(DB);
+    stateMachine.appliedIndexes.closeSchemaSession(DB);
+  }
+
+  @Test
+  void aCopyReplacedByTheLeadersTakesItsMarkerWithIt() throws Exception {
+    final ArcadeStateMachine stateMachine = stateMachine();
+    assertThat(stateMachine.appliedIndexes.openSchemaSession(DB)).isTrue();
+
+    stateMachine.runUnderInstallGate(DB, () -> {
+    });
+
+    assertThat(marker()).as("the copy is the leader's now").doesNotExist();
+  }
+
+  /** Waits for {@code thread} to stay parked (on a lock, or in the short sleeps of a wait loop) for a tenth of a second. */
+  private static void awaitParked(final Thread thread) throws InterruptedException {
+    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+    int parked = 0;
+    while (parked < 20 && System.nanoTime() < deadline) {
+      final Thread.State state = thread.getState();
+      parked = state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING ? parked + 1 : 0;
+      Thread.sleep(5);
+    }
+    assertThat(parked).as("thread %s parked", thread.getName()).isEqualTo(20);
+  }
+
+  private String schemaFile() throws Exception {
+    return Files.readString(Path.of(db.getDatabasePath()).resolve("schema.json"));
   }
 
   private ArcadeStateMachine stateMachine() {
