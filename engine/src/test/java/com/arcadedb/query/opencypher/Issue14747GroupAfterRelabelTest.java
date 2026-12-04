@@ -99,6 +99,42 @@ class Issue14747GroupAfterRelabelTest extends TestHelper {
     assertThat(stored).isEqualTo(Map.of("b", 2L, "c", 1L));
   }
 
+  @Test
+  void minMaxAvgPerNodeThenSetIsOneGroupPerNode() {
+    final Map<String, Object> byName = byName("""
+        MATCH (p:Person)-[:KNOWS]->(f) SET p:Active
+        WITH f, min(p.name) AS lo, max(p.name) AS hi, avg(size(p.name)) AS av
+        SET f.range = lo + '-' + hi
+        RETURN f.name AS name, lo + '-' + hi + '-' + av AS v""", "v");
+    assertThat(byName).isEqualTo(Map.of("b", "a-c-1.0", "c", "b-b-1.0"));
+
+    final Map<String, Object> stored = byName("MATCH (n:Person) WHERE n.range IS NOT NULL RETURN n.name AS name, n.range AS v", "v");
+    assertThat(stored).isEqualTo(Map.of("b", "a-c", "c", "b-b"));
+  }
+
+  /** The second reproduction of the issue: a cross product ordered before the label write, grouped and created after it. */
+  @Test
+  void crossProductGroupThenCreateCreatesOnePerNode() {
+    database.transaction(() -> database.command("opencypher", "CREATE (:N {id: 1}), (:N {id: 2}), (:N {id: 3})"));
+
+    final Map<Object, Object> byId = new HashMap<>();
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher", """
+          MATCH (x:N), (y:N) WITH x, y ORDER BY x.id, y.id SET x:C
+          WITH y, count(*) AS c ORDER BY y.id CREATE (:L {id: y.id, c: c})
+          RETURN y.id AS id, c""")) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          final Object previous = byId.put(((Number) row.getProperty("id")).longValue(), ((Number) row.getProperty("c")).longValue());
+          assertThat(previous).as("id answered twice: " + row.getProperty("id")).isNull();
+        }
+      }
+    });
+    assertThat(byId).isEqualTo(Map.of(1L, 3L, 2L, 3L, 3L, 3L));
+    assertThat(count("MATCH (l:L) RETURN count(l) AS c")).isEqualTo(3L);
+    assertThat(count("MATCH (l:L) WHERE l.c = 3 RETURN count(l) AS c")).isEqualTo(3L);
+  }
+
   /** Control: without the trailing write the grouping drained its input before any later clause ran, and was right already. */
   @Test
   void withoutTheTrailingWriteTheGroupingWasAlreadyRight() {

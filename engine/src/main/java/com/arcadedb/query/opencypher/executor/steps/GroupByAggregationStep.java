@@ -479,6 +479,7 @@ public class GroupByAggregationStep extends AbstractExecutionStep {
    * The values a group is keyed by: {@code values} itself, or a copy where a value holding a record a label write replaced
    * stands for the original record (see {@link LabelReplacements#distinctKey}).
    */
+  @SuppressWarnings("PMD.CompareObjectsWithEquals") // identity says whether the value was replaced: a copy is built only then
   private static Object[] distinctKeys(final LabelReplacements replacements, final Object[] values) {
     Object[] keys = values;
     for (int i = 0; i < values.length; i++) {
