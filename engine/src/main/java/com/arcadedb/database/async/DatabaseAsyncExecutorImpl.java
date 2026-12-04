@@ -25,6 +25,7 @@ import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.DocumentCallback;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
@@ -95,6 +96,11 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
    * production.
    */
   public static volatile IntConsumer TEST_BEFORE_BATCH_COMMIT_HOOK = null;
+
+  /**
+   * How long a worker waits on its empty queue, in milliseconds, before it commits the batch it holds open (issue #14681).
+   */
+  private static final long IDLE_BATCH_FLUSH_MS = 500;
 
   /**
    * Test-only observation hook (issue #9529). Receives the backoff in milliseconds {@code commitBatch()} is about to
@@ -381,6 +387,33 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       pendingUnreplayableTasks.clear();
     }
 
+    /**
+     * Commits the shared batch of a worker that has had nothing to run for {@link #IDLE_BATCH_FLUSH_MS} (issue #14681). Nothing
+     * else commits it until the batch fills ({@code arcadedb.asyncTxBatchSize} operations), somebody waits for completion or the
+     * database closes, so a caller that submitted a few commands and walked away - an HTTP {@code POST /command} with
+     * {@code awaitResponse=false} is one command - saw them uncommitted, invisible to every other reader, and lost with a
+     * process that did not close cleanly.
+     * <p>
+     * A worker that keeps receiving work never gets here, so a bulk load keeps committing once per batch, which is what the
+     * batch is for: this only commits what would otherwise sit there until the next load, if any.
+     * <p>
+     * It is the commit {@link DatabaseAsyncCompletion} makes at {@code waitCompletion()}: with the same retry by replay of the
+     * buffered commands (issue #7615) and the same signal to {@code onOk()}, and it leaves no transaction open, the next task
+     * that needs one begins it. Runs on this worker, between two tasks, so no task can be in the middle of the transaction.
+     */
+    private void commitIdleBatch() {
+      if ((pendingBatchCommands.isEmpty() && pendingUnreplayableTasks.isEmpty()) || !database.isTransactionActive())
+        return;
+
+      try {
+        final TransactionContext activeTx = database.getTransaction();
+        commitBatch(activeTx.isUseWAL(), activeTx.getWALFlush(), false);
+      } catch (final Exception e) {
+        // commitBatch() has already told every buffered command; this is the executor-wide channel, as at waitCompletion()
+        onError(e);
+      }
+    }
+
     boolean isReplayingBatch() {
       return replayingBatch;
     }
@@ -516,13 +549,15 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           // TASKS PARKED BY THE HELP-WHILE-WAITING PATH RUN FIRST, IN POLL ORDER, NOW THAT THE TASK
           // THAT WAS SUSPENDED WHILE THEY WERE POLLED HAS FULLY UNWOUND (SEE offerHelping)
           final DatabaseAsyncTask message =
-              helpDeferredTasks.isEmpty() ? queue.poll(500, TimeUnit.MILLISECONDS) : helpDeferredTasks.pollFirst();
+              helpDeferredTasks.isEmpty() ? queue.poll(IDLE_BATCH_FLUSH_MS, TimeUnit.MILLISECONDS) : helpDeferredTasks.pollFirst();
           if (message != null) {
             if (message == FORCE_EXIT)
               break;
             executeTask(message);
           } else if (shutdown)
             break;
+          else
+            commitIdleBatch();
 
         } catch (final InterruptedException e) {
           Thread.currentThread().interrupt();
@@ -1278,6 +1313,27 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   @Override
   public void onError(final ErrorCallback callback) {
     onErrorCallback = callback;
+  }
+
+  /**
+   * What an index's after-commit hook calls to schedule its compaction (issue #14191): creates the executor of the database like
+   * {@code database.async()} does, but SKIPS the compaction instead of creating it - or throwing - when the database is closing
+   * or closed. The hook runs inside a commit, after the WAL point of no return, where an exception fences the database (#6505),
+   * and an executor created once the close has decided it has none to stop is one the close can only stop by joining workers
+   * that wait for the lock it holds. Nothing is lost by the skip: the close flushes the index, and a compaction still due is
+   * scheduled by the first commit past the threshold after the reopen.
+   *
+   * @param database the database the index belongs to, whichever wrapper it is served through
+   * @param index    the index that crossed its compaction threshold
+   */
+  public static void compactUnlessClosing(final DatabaseInternal database, final IndexInternal index) {
+    // The embedded instance, as Profiler does: scheduling background work of the engine is not a client request, so the
+    // client gates of the wrappers do not apply to it
+    if (database.getEmbedded() instanceof final LocalDatabase local) {
+      final DatabaseAsyncExecutorImpl executor = local.getAsyncUnlessClosing();
+      if (executor != null)
+        executor.compact(index);
+    }
   }
 
   public void compact(final IndexInternal index) {
