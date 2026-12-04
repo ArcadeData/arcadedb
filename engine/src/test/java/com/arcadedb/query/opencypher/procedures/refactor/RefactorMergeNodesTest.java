@@ -1363,7 +1363,7 @@ class RefactorMergeNodesTest {
     // Regression: #13783
     @Test
     @SuppressWarnings("deprecation")
-    void theLightweightLoopsOfTheSurvivorBecomeOneWhenNeitherOptionKeepsThem() {
+    void theLightweightLoopsOfTheSurvivorAreDroppedWhenNeitherOptionKeepsThem() {
       database.command("sql", "CREATE EDGE TYPE R");
       run("CREATE (a:P {k:'a'}), (b:P {k:'b'})");
       database.transaction(() -> {
@@ -1374,13 +1374,14 @@ class RefactorMergeNodesTest {
       merge("{properties:'discard', mergeRels:true, preserveExistingSelfRels:false, produceSelfRel:false}");
 
       assertNoAbsorbedNodeLeft();
-      assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isEqualTo(1L);
+      // Neo4j 5.26 with APOC 5.26.33 leaves no loop: produceSelfRel false drops every loop preserveExistingSelfRels does not keep
+      assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isZero();
     }
 
     // Regression: #13783
     @Test
     @SuppressWarnings("deprecation")
-    void aLoopTheMergeCreatedIsDroppedAndTheLightweightLoopsTheSurvivorHadBecomeOne() {
+    void aLoopTheMergeCreatedAndTheLightweightLoopsTheSurvivorHadAreDroppedWhenNeitherOptionKeepsThem() {
       database.command("sql", "CREATE EDGE TYPE R");
       run("CREATE (a:P {k:'a'}), (b:P {k:'b'})");
       database.transaction(() -> {
@@ -1392,6 +1393,44 @@ class RefactorMergeNodesTest {
       merge("{properties:'discard', mergeRels:true, preserveExistingSelfRels:false, produceSelfRel:false}");
 
       assertNoAbsorbedNodeLeft();
+      assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isZero();
+    }
+
+    // Regression: #14664
+    @Test
+    @SuppressWarnings("deprecation")
+    void aRecordBackedLoopTheMergeCreatedIsDroppedAndTheLightweightLoopsOfTheSurvivorStay() {
+      database.command("sql", "CREATE EDGE TYPE R");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (a)-[:R {w:1}]->(b)");
+      database.transaction(() -> {
+        vertex("a").newLightEdge("R", vertex("a"));
+        vertex("a").newLightEdge("R", vertex("a"));
+      });
+
+      // produceSelfRel false with the loops of the survivor preserved (the default): only the loop the merge made goes
+      merge("{properties:'discard', mergeRels:true, produceSelfRel:false}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isEqualTo(2L);
+      assertThat(count("MATCH (x:P)-[r:R {w:1}]->(y:P) WHERE x = y")).isZero();
+    }
+
+    // Regression: #14664
+    @Test
+    @SuppressWarnings("deprecation")
+    void theLightweightLoopOfAnAbsorbedNodeIsNotCarriedOverWithoutMergeRels() {
+      database.command("sql", "CREATE EDGE TYPE R");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'})");
+      database.transaction(() -> {
+        vertex("b").newLightEdge("R", vertex("b"));
+        vertex("b").newLightEdge("R", vertex("b"));
+        vertex("a").newLightEdge("R", vertex("b"));
+      });
+
+      merge("{properties:'discard', produceSelfRel:false}");
+
+      assertNoAbsorbedNodeLeft();
+      // the two loops of the absorbed node are gone, the relationship between the two merged nodes is a loop of the survivor
       assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isEqualTo(1L);
     }
 

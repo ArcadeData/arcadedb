@@ -79,9 +79,11 @@ import java.util.stream.Stream;
  * </p>
  * <p>
  * {@code config.properties} may also be a map of property name patterns (regular expressions the whole name has to match) to
- * policies, {@code {name: 'discard', `a.*`: 'combine', `.*`: 'overwrite'}}: the first pattern that matches a property names its policy
- * and a property no pattern matches is overwritten. {@code config.singleElementAsArray: true} keeps a {@code "combine"}d property that ends
- * with one distinct value as a one-element list.
+ * policies, {@code {name: 'discard', `a.*`: 'combine', `.*`: 'overwrite'}}: the first pattern that matches a property names its policy,
+ * the {@code `.*`} entry is the policy of the properties no other pattern matches wherever the map lists it, and without it such a
+ * property is overwritten. APOC does not define which of two patterns that both match a name wins (it follows the iteration order
+ * of its map, which is not the order of the config); here it is the first in the config. {@code config.singleElementAsArray: true}
+ * keeps a {@code "combine"}d property that ends with one distinct value as a one-element list.
  * </p>
  * <p>
  * {@code config.mergeRels: true} then collapses the relationships that are the same after the merge, as APOC does
@@ -90,8 +92,12 @@ import java.util.stream.Stream;
  * {@code config.properties} policy, which is {@code "combine"} for relationships when the config names none (APOC overwrites the
  * properties of nodes and combines those of relationships by default). The self-relationships the merge created (an edge that
  * connected two merged nodes, or the loop of an absorbed node) form one group per type, whatever their direction; a
- * self-relationship the survivor already had is left alone, unless {@code preserveExistingSelfRels} is false (it joins the group), and the
- * loops the merge created are dropped when {@code produceSelfRel} is false. Which of two relationships' <i>conflicting</i> values wins
+ * self-relationship the survivor already had is left alone, unless {@code preserveExistingSelfRels} is false (it joins the group).
+ * {@code produceSelfRel: false} acts in two places, as in APOC: the loop of an absorbed node is not carried over to the survivor,
+ * with or without {@code mergeRels}, and under {@code mergeRels} every loop of the survivor is dropped but the ones
+ * {@code preserveExistingSelfRels} keeps, i.e. all of them when that is false too. Without {@code mergeRels} a relationship between
+ * two merged nodes still becomes a loop: APOC only refuses there the loop that already was one.
+ * Which of two relationships' <i>conflicting</i> values wins
  * is not defined by APOC (it follows the relationship order of the store, which changes with the number of nodes merged
  * and with the creation order), so the winner here follows the order the survivor's edges are read in. Without {@code mergeRels},
  * or with {@code false}, every relationship is kept.
@@ -156,8 +162,9 @@ public class RefactorMergeNodes implements CypherProcedure {
     final Map<String, Object> config = optionalMapArg(args, 1, "config");
     // Nodes and relationships have their own default, as in APOC: a property both nodes carry is overwritten, a property both of two collapsed
     // relationships carry is combined, unless config.properties names the policy
-    final PropertyPolicy nodePolicy = extractPropertiesPolicy(config, "overwrite");
-    final PropertyPolicy relationshipPolicy = extractPropertiesPolicy(config, "combine");
+    final PropertyPolicy namedPolicy = extractPropertiesPolicy(config);
+    final PropertyPolicy nodePolicy = namedPolicy != null ? namedPolicy : PropertyPolicy.OVERWRITE;
+    final PropertyPolicy relationshipPolicy = namedPolicy != null ? namedPolicy : PropertyPolicy.COMBINE;
     final boolean mergeRels = isTrue(config.get("mergeRels"));
     final SelfRelationships selfRelationships = new SelfRelationships(booleanOption(config, "produceSelfRel", true),
         booleanOption(config, "preserveExistingSelfRels", true));
@@ -195,7 +202,7 @@ public class RefactorMergeNodes implements CypherProcedure {
       mergeProperties(survivorMutable, absorbed, nodePolicy, singleElementAsArray);
       survivorMutable.save();
 
-      rewireEdges(absorbed, survivorMutable, createdLoops, context);
+      rewireEdges(absorbed, survivorMutable, createdLoops, selfRelationships.produce, context);
 
       absorbed.modify().delete();
     }
@@ -292,7 +299,7 @@ public class RefactorMergeNodes implements CypherProcedure {
   }
 
   private void rewireEdges(final Vertex absorbed, final MutableVertex survivor, final CreatedLoops createdLoops,
-      final CommandContext context) {
+      final boolean produceSelfRel, final CommandContext context) {
     // Read through the query's lookup, which completes the edges with the incoming ones of the unidirectional types:
     // those are stored on their source only, and the delete of the absorbed node would otherwise drop them rather than
     // leave them rewired (issue #8629)
@@ -311,7 +318,16 @@ public class RefactorMergeNodes implements CypherProcedure {
     final RID absorbedRID = absorbed.getIdentity();
     final RID survivorRID = survivor.getIdentity();
     List<Edge> lightweight = null;
+    List<Edge> loopsNotCarriedOver = null;
     for (final Edge edge : edgesToRewire) {
+      // produceSelfRel false: the loop the absorbed node had is not copied to the survivor, whatever mergeRels says. APOC tests
+      // the two ends before it re-points them, so a relationship between two merged nodes is not refused here
+      if (!produceSelfRel && absorbedRID.equals(edge.getOut()) && absorbedRID.equals(edge.getIn())) {
+        if (loopsNotCarriedOver == null)
+          loopsNotCarriedOver = new ArrayList<>();
+        loopsNotCarriedOver.add(edge);
+        continue;
+      }
       if (isLightweight(edge)) {
         if (lightweight == null)
           lightweight = new ArrayList<>();
@@ -333,6 +349,14 @@ public class RefactorMergeNodes implements CypherProcedure {
 
     if (lightweight != null)
       rewireLightweightEdges(lightweight, absorbedRID, survivor, createdLoops, context);
+
+    // After the lightweight edges were replaced, last first: the delete of a lightweight edge renumbers its twins after it, and a veto
+    // refuses the merge instead of leaving the loop to the delete of the absorbed node, which would drop the veto
+    if (loopsNotCarriedOver != null) {
+      final DatabaseInternal database = (DatabaseInternal) context.getDatabase();
+      for (int i = loopsNotCarriedOver.size() - 1; i >= 0; i--)
+        deleteOrRefuse(database, loopsNotCarriedOver.get(i));
+    }
   }
 
   /**
@@ -407,7 +431,17 @@ public class RefactorMergeNodes implements CypherProcedure {
    * same type, the same direction and with the same node at the other end, into one. The self-relationships the merge created
    * form one group per type whatever their direction ({@code createdLoops}, recorded by {@link #rewireEdges}), and the loops
    * the survivor had before stay as they are, which is what APOC answers - unless {@code preserveExistingSelfRels} is false, which
-   * puts them in that group too, or {@code produceSelfRel} is false, which drops the loops the merge created.
+   * puts them in that group too. {@code produceSelfRel} false drops that group instead of collapsing it. What is left of the loops of
+   * one type (read from Neo4j 5.26 with APOC 5.26.33), "created" being the loops the merge made and "existing" the ones the survivor had:
+   * <pre>
+   * produceSelfRel  preserveExistingSelfRels  created loops       existing loops
+   * true            true                      one, combined       all, untouched
+   * true            false                     one, combined with the existing ones
+   * false           true                      none                all, untouched
+   * false           false                     none                none
+   * </pre>
+   * A lightweight loop has no identity that tells a created one from an existing one: as many as the merge created are taken as the
+   * created ones, whichever they are.
    */
   @SuppressWarnings("unchecked")
   private void mergeParallelEdges(final MutableVertex survivor, final CreatedLoops createdLoops, final PropertyPolicy policy,
@@ -439,15 +473,18 @@ public class RefactorMergeNodes implements CypherProcedure {
         }
         continue;
       }
-      final boolean createdLoop = loop && createdLoops.recordBacked.contains(edge.getIdentity());
-      if (createdLoop && !selfRelationships.produce) {
-        if (loopsToDrop == null)
-          loopsToDrop = new ArrayList<>();
-        loopsToDrop.add(edge);
-        continue;
+      if (loop) {
+        // A loop the survivor already had is left alone while preserveExistingSelfRels says so
+        if (selfRelationships.preserveExisting && !createdLoops.recordBacked.contains(edge.getIdentity()))
+          continue;
+        // Every other loop is dropped rather than collapsed when produceSelfRel is false
+        if (!selfRelationships.produce) {
+          if (loopsToDrop == null)
+            loopsToDrop = new ArrayList<>();
+          loopsToDrop.add(edge);
+          continue;
+        }
       }
-      if (loop && !createdLoop && selfRelationships.preserveExisting)
-        continue;
       final EdgeGroupKey key = loop ?
           new EdgeGroupKey(edge.getTypeName(), EdgeGroupKey.LOOP, null) :
           outgoing ?
@@ -477,20 +514,17 @@ public class RefactorMergeNodes implements CypherProcedure {
       for (final Map.Entry<String, List<Edge>> entry : lightweightLoops.entrySet()) {
         final List<Edge> loops = entry.getValue();
         final int created = createdLoops.lightweightByType.getOrDefault(entry.getKey(), 0);
-        // preserveExistingSelfRels false makes the loops of a type one group whichever way they are stored: a record-backed loop of the
-        // type that stays (its properties survive) takes every lightweight one with it, as the lightweight loops are the same triple
-        final boolean recordBackedLoopStays = !selfRelationships.preserveExisting
-            && groups.containsKey(new EdgeGroupKey(entry.getKey(), EdgeGroupKey.LOOP, null));
-        // produceSelfRel false drops every loop the merge created; otherwise they become one, together with the loops the survivor
-        // already had when preserveExistingSelfRels is false. With both false the loops the survivor had are one too: the created ones
-        // go, and one of the others stays
+        // The rows of the table above. The loops in play are the created ones, and all of them when the existing ones are not preserved
+        final int inPlay = selfRelationships.preserveExisting ? Math.min(created, loops.size()) : loops.size();
         final int toDelete;
-        if (recordBackedLoopStays)
-          toDelete = loops.size();
-        else if (!selfRelationships.preserveExisting)
-          toDelete = loops.size() - (selfRelationships.produce || loops.size() > created ? 1 : 0);
+        if (!selfRelationships.produce)
+          toDelete = inPlay;
+        else if (!selfRelationships.preserveExisting && groups.containsKey(new EdgeGroupKey(entry.getKey(), EdgeGroupKey.LOOP, null)))
+          // The loops of a type are one group whichever way they are stored: a record-backed loop of the type that stays (its
+          // properties survive) takes every lightweight one with it, as the lightweight loops are the same triple
+          toDelete = inPlay;
         else
-          toDelete = !selfRelationships.produce ? Math.min(created, loops.size()) : Math.min(created, loops.size()) - 1;
+          toDelete = inPlay - 1;
         // Last first, as in collapse()
         for (int i = loops.size() - 1, deleted = 0; deleted < toDelete; i--, deleted++)
           deleteOrRefuse(database, loops.get(i));
@@ -561,42 +595,60 @@ public class RefactorMergeNodes implements CypherProcedure {
     return false;
   }
 
-  /** What {@code produceSelfRel} and {@code preserveExistingSelfRels} say about the loops of the survivor under {@code mergeRels}. */
+  /**
+   * What {@code produceSelfRel} and {@code preserveExistingSelfRels} say about the loops: the first one about the loop of an absorbed
+   * node in any merge, both of them about the loops of the survivor under {@code mergeRels}.
+   */
   private record SelfRelationships(boolean produce, boolean preserveExisting) {
   }
 
   /**
    * How a property both merged elements carry is resolved: one policy for every property, or APOC's map form, where the first pattern
-   * (a regular expression the whole property name has to match, in the order the config lists them) that matches names the policy and a
-   * property no pattern matches is overwritten.
+   * (a regular expression the whole property name has to match, in the order the config lists them) that matches names the policy.
+   * {@code fallback} is the policy of a property no pattern matches: the one the map gives {@code `.*`}, which APOC reads as that
+   * fallback and not as a pattern of the list (so it does not shadow the patterns listed after it), or {@code "overwrite"}.
    */
-  private record PropertyPolicy(String uniform, Map<Pattern, String> byName) {
+  private record PropertyPolicy(String fallback, Map<Pattern, String> byName) {
+    static final String         MATCH_ALL = ".*";
+    static final PropertyPolicy OVERWRITE = new PropertyPolicy("overwrite", null);
+    static final PropertyPolicy COMBINE   = new PropertyPolicy("combine", null);
+
     String of(final String propertyName) {
-      if (byName == null)
-        return uniform;
-      for (final Map.Entry<Pattern, String> entry : byName.entrySet())
-        if (entry.getKey().matcher(propertyName).matches())
-          return entry.getValue();
-      return "overwrite";
+      if (byName != null)
+        for (final Map.Entry<Pattern, String> entry : byName.entrySet())
+          if (entry.getKey().matcher(propertyName).matches())
+            return entry.getValue();
+      return fallback;
     }
   }
 
-  /** {@code config.properties}: a policy name or a map of property name patterns to policy names; {@code absent} is the policy when it is not there. */
-  private PropertyPolicy extractPropertiesPolicy(final Map<String, Object> config, final String absent) {
+  /**
+   * {@code config.properties}: a policy name or a map of property name patterns to policy names, compiled once for the nodes and the
+   * relationships. Null when the config has none: the default is then not the same for a node and for a relationship.
+   */
+  private PropertyPolicy extractPropertiesPolicy(final Map<String, Object> config) {
     final Object raw = config.get("properties");
     if (raw == null)
-      return new PropertyPolicy(absent, null);
+      return null;
     if (raw instanceof Map<?, ?> map) {
-      final Map<Pattern, String> byName = new LinkedHashMap<>();
+      String fallback = "overwrite";
+      Map<Pattern, String> byName = null;
       for (final Map.Entry<?, ?> entry : map.entrySet()) {
         final String pattern = String.valueOf(entry.getKey());
+        final String policy = policyName(entry.getValue());
+        if (PropertyPolicy.MATCH_ALL.equals(pattern)) {
+          fallback = policy;
+          continue;
+        }
+        if (byName == null)
+          byName = new LinkedHashMap<>();
         try {
-          byName.put(Pattern.compile(pattern), policyName(entry.getValue()));
+          byName.put(Pattern.compile(pattern), policy);
         } catch (final PatternSyntaxException e) {
           throw new CommandSemanticException(getName() + "(): '" + pattern + "' is not a regular expression: " + e.getDescription());
         }
       }
-      return new PropertyPolicy(absent, byName);
+      return new PropertyPolicy(fallback, byName);
     }
     return new PropertyPolicy(policyName(raw), null);
   }
@@ -612,6 +664,7 @@ public class RefactorMergeNodes implements CypherProcedure {
   }
 
   private static boolean booleanOption(final Map<String, Object> config, final String key, final boolean absent) {
-    return config.get(key) == null ? absent : isTrue(config.get(key));
+    final Object value = config.get(key);
+    return value == null ? absent : isTrue(value);
   }
 }
