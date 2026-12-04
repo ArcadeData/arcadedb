@@ -131,6 +131,10 @@ final class PostgresSessionSettings {
   static final int MAX_LOGGED_TEXT = 256;
   private static final String TRUNCATED_MARK = "...";
 
+  // The identity and transaction parameters the startup packet named, in its order, until checkStartupRequests() decides them;
+  // null when it named none.
+  private List<StartupRequest> startupRequests = null;
+
   /**
    * A parsed {@code SET [SESSION | LOCAL] <name> = <value>}, {@code RESET <name>} or {@code RESET ALL}. A null
    * {@code value} restores the reset value ({@code DEFAULT}, {@code RESET}); a null {@code name} is {@code RESET ALL}.
@@ -171,9 +175,6 @@ final class PostgresSessionSettings {
 
   // What the startup packet named: the value SET ... TO DEFAULT and RESET restore, as in PostgreSQL.
   private final Map<String, String> resetValues    = new HashMap<>();
-  // The identity and transaction parameters the startup packet named, in its order, until checkStartupRequests() decides them;
-  // null when it named none.
-  private       List<StartupRequest> startupRequests = null;
   // What the session-scoped SETs established, including those of the transaction still open.
   private       Map<String, String> sessionValues  = new HashMap<>();
   // sessionValues as they stood before the first session-scoped SET of the open transaction; null when there was none.

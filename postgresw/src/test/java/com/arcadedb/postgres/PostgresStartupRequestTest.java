@@ -98,6 +98,19 @@ class PostgresStartupRequestTest {
     }
   }
 
+  @Test
+  void anEscapedSpaceKeepsTheValueOfASwitchWhole() {
+    // Whole, "repeatable read" is a level the database does not run at: refused. Cut at the space it would be "repeatable",
+    // which is no level at all and would be ignored
+    final PostgresSessionSettings escaped = settingsOf(LOGIN_USER, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    escaped.setFromStartupOptions("-c default_transaction_isolation=repeatable\\ read");
+    assertRefused(escaped);
+
+    final PostgresSessionSettings cut = settingsOf(LOGIN_USER, Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED);
+    cut.setFromStartupOptions("-c default_transaction_isolation=repeatable read");
+    assertThatCode(cut::checkStartupRequests).doesNotThrowAnyException();
+  }
+
   @ParameterizedTest
   @ValueSource(strings = { "on", "ON", "true", "TRUE", "t", "yes", "y", "1" })
   void aRequestForReadOnlyTransactionsIsRefused(final String value) {

@@ -99,7 +99,8 @@ class PostgresStartupRequestIT extends PostgresWireProtocolTestBase {
   @CsvSource({ "role,root", "role,none", "session_authorization,root", "transaction_read_only,off", "default_transaction_read_only,off",
       "transaction_isolation,read committed", "default_transaction_isolation,read committed" })
   void aSwitchOfOptionsTheConnectionCanHonourStartsIt(final String name, final String value) throws Exception {
-    assertConnects("options", "-c " + name + "=" + value);
+    // The options parser splits on a space that is not escaped, so a value with one is sent as one switch
+    assertConnects("options", "-c " + name + "=" + value.replace(" ", "\\ "));
   }
 
   @ParameterizedTest(name = "{0}={1} in the packet")
