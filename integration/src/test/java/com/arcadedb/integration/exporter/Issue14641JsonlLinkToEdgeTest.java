@@ -102,6 +102,46 @@ class Issue14641JsonlLinkToEdgeTest {
     }
   }
 
+  /**
+   * A lightweight edge has no record to link to and maps nothing. One in the same export neither breaks the import nor disturbs the
+   * mapping of the record-backed edges around it.
+   */
+  @Test
+  void aLightweightEdgeInTheSameExportIsLeftAlone() {
+    try (final Database source = new DatabaseFactory(SOURCE_PATH).create()) {
+      source.command("sql", "CREATE VERTEX TYPE V");
+      source.command("sql", "CREATE EDGE TYPE E");
+      source.command("sql", "CREATE EDGE TYPE L LIGHTWEIGHT");
+      source.command("sql", "CREATE DOCUMENT TYPE D");
+      source.command("sql", "CREATE PROPERTY D.one LINK");
+      source.transaction(() -> {
+        source.command("sql", "INSERT INTO V SET id = 1");
+        source.command("sql", "INSERT INTO V SET id = 2");
+        source.command("sql", "CREATE EDGE L FROM (SELECT FROM V WHERE id = 1) TO (SELECT FROM V WHERE id = 2)");
+        source.command("sql", "CREATE EDGE E FROM (SELECT FROM V WHERE id = 1) TO (SELECT FROM V WHERE id = 2) SET name = 'e1'");
+        source.command("sql", "CREATE EDGE L FROM (SELECT FROM V WHERE id = 2) TO (SELECT FROM V WHERE id = 1)");
+      });
+      source.transaction(() -> source.newDocument("D").set("one", edge(source, "e1")).save());
+      source.command("sql", "EXPORT DATABASE file://" + FILE + " WITH overwrite = true");
+    }
+
+    try (final Database target = new DatabaseFactory(TARGET_PATH).create()) {
+      try (final ResultSet rs = target.command("sql", "IMPORT DATABASE file://" + new File("exports/" + FILE).getAbsolutePath())) {
+        final Result result = rs.next();
+        assertThat(result.hasProperty("danglingLinks")).isFalse();
+        assertThat(result.hasProperty("errors")).isFalse();
+      }
+
+      assertThat(nameOf(target, first(target, "SELECT FROM D").get("one"))).isEqualTo("e1");
+      try (final ResultSet rs = target.query("sql", "SELECT out('L').size() AS lightweight, out('E').size() AS regular FROM V ORDER BY id")) {
+        final Result v1 = rs.next();
+        assertThat(v1.<Integer>getProperty("lightweight")).isEqualTo(1);
+        assertThat(v1.<Integer>getProperty("regular")).isEqualTo(1);
+        assertThat(rs.next().<Integer>getProperty("lightweight")).isEqualTo(1);
+      }
+    }
+  }
+
   private static Identifiable edge(final Database database, final String name) {
     return first(database, "SELECT FROM E WHERE name = '" + name + "'");
   }
