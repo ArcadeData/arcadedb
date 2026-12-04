@@ -34,6 +34,7 @@ import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GhostEdgeReporter;
 import com.arcadedb.graph.IncomingEdgeLookup;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
@@ -54,6 +55,7 @@ import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.CypherVertexReload;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
+import com.arcadedb.query.opencypher.executor.SelectionPredicates;
 import com.arcadedb.query.opencypher.executor.WrittenCopy;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
 import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
@@ -116,12 +118,15 @@ public class MergeStep extends AbstractExecutionStep {
   private final MergeClause        mergeClause;
   private final ExpressionEvaluator evaluator;
   private final SetClauseApplier    setApplier;
+  private final SelectionPredicates selection;
   // The SET clause that follows this MERGE and that this step applies itself (issue #8735), and what that takes
   private       SetClause           absorbedSet;
   private       SetClauseApplier    absorbedSetApplier;
   // The ON CREATE SET (and absorbed SET) items written with a created node, resolved once, on the first creation
   private       boolean             createItemsResolved;
   private       List<SetClause.SetItem> createItems;
+  // Whether the last node createPatternVertex created took the SET items it was handed in its first save (issue #13481)
+  private       boolean             lastCreateFolded;
   // Display-only: the index the last node lookup read, for the profile (issue #11576). Written per row by the one thread running
   // the step, read by prettyPrint after it
   private       String              usedIndexName;
@@ -149,10 +154,20 @@ public class MergeStep extends AbstractExecutionStep {
 
   public MergeStep(final MergeClause mergeClause, final CommandContext context,
                    final CypherFunctionFactory functionFactory) {
+    this(mergeClause, context, functionFactory, SelectionPredicates.NONE);
+  }
+
+  /**
+   * @param selection the predicates that selected the records the actions of the MERGE (and a SET it absorbs) write: those of the
+   *                  clauses before it and of its own pattern, evaluated again on a target reloaded with changed content (#12593)
+   */
+  public MergeStep(final MergeClause mergeClause, final CommandContext context,
+                   final CypherFunctionFactory functionFactory, final SelectionPredicates selection) {
     super(context);
     this.mergeClause = mergeClause;
     this.evaluator = new ExpressionEvaluator(functionFactory);
-    this.setApplier = SetClauseApplier.forMergeAction(context, this.evaluator);
+    this.selection = selection;
+    this.setApplier = SetClauseApplier.forMergeAction(context, this.evaluator, selection);
   }
 
   @Override
@@ -454,7 +469,8 @@ public class MergeStep extends AbstractExecutionStep {
       if (variable != null)
         baseResult.setProperty(variable, vertex);
       baseResult.setProperty(WAS_CREATED, true);
-      if (folded != null)
+      // A label that could not be folded leaves the whole SET to the applier, for this node (issue #13481)
+      if (folded != null && lastCreateFolded)
         baseResult.setProperty(CREATE_SET_FOLDED, true);
       bindSingleNodePath(baseResult, pathPattern, vertex);
       return List.of(baseResult);
@@ -1016,6 +1032,8 @@ public class MergeStep extends AbstractExecutionStep {
       final boolean skipSelfLoops, final ResultInternal current, final Object[] trace, final List<TracedResult> rightResults) {
     for (final Edge edge : edgesOf(currentVertex, edgeDir, relType, nextPattern, current)) {
       matchStep();
+      if (tookEdge(trace, edge))
+        continue;
       if (skipSelfLoops && isSelfLoop(edge))
         continue;
       if (relProps != null && !matchesProperties(edge, relProps))
@@ -1084,6 +1102,8 @@ public class MergeStep extends AbstractExecutionStep {
       final boolean skipSelfLoops, final ResultInternal current, final Object[] trace, final List<Result> results) {
     for (final Edge edge : edgesOf(currentVertex, edgeDir, relType, prevPattern, current)) {
       matchStep();
+      if (tookEdge(trace, edge))
+        continue;
       if (skipSelfLoops && isSelfLoop(edge))
         continue;
       if (relProps != null && !matchesProperties(edge, relProps))
@@ -1276,6 +1296,8 @@ public class MergeStep extends AbstractExecutionStep {
     final NodePattern nextPattern = pathPattern.getNode(nodeIndex + 1);
     for (final Edge edge : edgesOf(vertex, edgeDir, relType, nextPattern, currentResult)) {
       matchStep();
+      if (tookEdge(trace, edge))
+        continue;
       try {
         if (relProps != null && !matchesProperties(edge, relProps))
           continue;
@@ -1300,6 +1322,8 @@ public class MergeStep extends AbstractExecutionStep {
     if (relPattern.getDirection() == Direction.BOTH) {
       for (final Edge edge : edgesOf(vertex, Vertex.DIRECTION.IN, relType, nextPattern, currentResult)) {
         matchStep();
+        if (tookEdge(trace, edge))
+          continue;
         try {
           if (isSelfLoop(edge) || (relProps != null && !matchesProperties(edge, relProps)))
             continue;
@@ -1453,9 +1477,31 @@ public class MergeStep extends AbstractExecutionStep {
    * from the row's variable bindings alone (issue #7169).
    */
   private static Object[] newPathTrace(final PathPattern pathPattern) {
-    // No path variable, nothing to reconstruct: the walk carries a null trace and every step below is a no-op,
-    // so an ordinary MERGE - the overwhelmingly common one, and a bulk-load hot path - allocates nothing extra.
-    return pathPattern.hasPathVariable() ? new Object[2 * pathPattern.getRelationshipCount() + 1] : null;
+    // The walk carries the elements it took when the pattern names a path to rebuild, and when it has several relationships, which
+    // must be told apart from the ones already taken (issue #14096). An ordinary single-hop MERGE - the overwhelmingly common one, and
+    // a bulk-load hot path - carries a null trace, and every step below is a no-op, so it allocates nothing extra.
+    return pathPattern.hasPathVariable() || pathPattern.getRelationshipCount() > 1 ? new Object[2 * pathPattern.getRelationshipCount() + 1]
+        : null;
+  }
+
+  /**
+   * Whether the walk already bound {@code edge} to another relationship of the pattern: a relationship is bound once per pattern, so
+   * the pattern is not found through one edge used for two of its relationships, and MERGE creates what is missing (issue #14096).
+   * Edges are told apart as {@link LightEdgeRID#isSameEdge} does: parallel lightweight twins are two edges.
+   * <p>
+   * Relies on the slot layout of {@link #newPathTrace}: the relationships are the odd slots (the nodes are the even ones), and an
+   * odd slot not filled yet is null. A change to that layout has to change this scan too.
+   */
+  private static boolean tookEdge(final Object[] trace, final Edge edge) {
+    if (trace == null)
+      return false;
+    final RID rid = edge.getIdentity();
+    if (rid == null)
+      return false;
+    for (int slot = 1; slot < trace.length; slot += 2)
+      if (trace[slot] instanceof Edge taken && taken.getIdentity() != null && LightEdgeRID.isSameEdge(taken.getIdentity(), rid))
+        return true;
+    return false;
   }
 
   /** Branches the trace so a sibling walk of the same prefix cannot see this branch's later steps. */
@@ -1794,7 +1840,16 @@ public class MergeStep extends AbstractExecutionStep {
 
   private boolean isOnCreateSetFoldable(final String variable) {
     return mergeClause.hasOnCreateSet()
-        && NewNodeSetFolding.isFoldable(mergeClause.getOnCreateSet(), variable::equals, List.of(variable));
+        && NewNodeSetFolding.isFoldable(mergeClause.getOnCreateSet(), variable::equals, createdVariables(variable), true);
+  }
+
+  /**
+   * What a single-node MERGE binds when it creates: the node, and the path variable of {@code MERGE p = (n ...)}, which is bound
+   * only once the node is created. A folded value reading either would be evaluated before it is bound.
+   */
+  private List<String> createdVariables(final String variable) {
+    final String pathVariable = mergeClause.getPathPattern().getPathVariable();
+    return pathVariable != null ? List.of(variable, pathVariable) : List.of(variable);
   }
 
   /**
@@ -1810,7 +1865,7 @@ public class MergeStep extends AbstractExecutionStep {
     final PathPattern pathPattern = mergeClause.getPathPattern();
     if (pathPattern.isSingleNode()) {
       final String variable = pathPattern.getFirstNode().getVariable();
-      if (variable == null || !NewNodeSetFolding.isFoldable(setClause, variable::equals, List.of(variable)))
+      if (variable == null || !NewNodeSetFolding.isFoldable(setClause, variable::equals, createdVariables(variable), true))
         return false;
       // Folded after ON CREATE SET, so that one has to fold as well: a created node takes both in one write or neither
       if (mergeClause.hasOnCreateSet() && !isOnCreateSetFoldable(variable))
@@ -1818,7 +1873,8 @@ public class MergeStep extends AbstractExecutionStep {
     } else if (!isRelationshipSetFoldable(pathPattern, setClause))
       return false;
     absorbedSet = setClause;
-    absorbedSetApplier = SetClauseApplier.forSetClause(context, evaluator);
+    // The SET follows the MERGE directly, so the predicates in force at it are the MERGE's own
+    absorbedSetApplier = SetClauseApplier.forSetClause(context, evaluator, selection);
     return true;
   }
 
@@ -1847,7 +1903,7 @@ public class MergeStep extends AbstractExecutionStep {
         patternVariables.add(node.getVariable());
     if (pathPattern.getPathVariable() != null)
       patternVariables.add(pathPattern.getPathVariable());
-    if (!NewNodeSetFolding.isFoldable(setClause, variable::equals, patternVariables))
+    if (!NewNodeSetFolding.isFoldable(setClause, variable::equals, patternVariables, false))
       return false;
 
     final Map<String, Object> keys = relationship.hasProperties() ? relationship.getProperties() : Map.of();
@@ -1898,7 +1954,7 @@ public class MergeStep extends AbstractExecutionStep {
       final List<SetClause.SetItem> foldedSet) {
     // No label written: land in the reserved sentinel directly, bypassing ensureCompositeType - see
     // CreateStep.createVertex for why (issue #6395 review).
-    final String typeName;
+    String typeName;
     if (nodePattern.hasLabels()) {
       // Introduced labels, validated here - see CreateStep.createVertex (issue #8100).
       Labels.requireUsableLabelNames(nodePattern.getLabels(), "a label in MERGE");
@@ -1907,6 +1963,20 @@ public class MergeStep extends AbstractExecutionStep {
       typeName = Labels.NO_LABEL_TYPE;
       context.getDatabase().getSchema().getOrCreateVertexType(Labels.NO_LABEL_TYPE);
     }
+    // The labels the folded SET adds are part of the type the node is created with (issue #13481), unless one brings a property
+    // definition: the SET is then applied to the saved node, as without folding
+    int labelsAddedBySet = 0;
+    List<SetClause.SetItem> foldedItems = foldedSet;
+    if (foldedSet != null) {
+      final NewNodeSetFolding.FoldedType folded = NewNodeSetFolding.withLabels(context.getDatabase().getSchema(), typeName, foldedSet);
+      if (folded == null)
+        foldedItems = null;
+      else {
+        typeName = folded.typeName();
+        labelsAddedBySet = folded.labelsAdded();
+      }
+    }
+    lastCreateFolded = foldedItems != null;
 
     final MutableVertex vertex = context.getDatabase().newVertex(typeName);
 
@@ -1917,8 +1987,8 @@ public class MergeStep extends AbstractExecutionStep {
 
     final int patternProperties = vertex.getPropertyNames().size();
     final int assignedBySet;
-    if (foldedSet != null)
-      assignedBySet = NewNodeSetFolding.applyAndSave(foldedSet, vertex, result, evaluator, context);
+    if (foldedItems != null)
+      assignedBySet = NewNodeSetFolding.applyAndSave(foldedItems, vertex, result, evaluator, context);
     else {
       assignedBySet = 0;
       vertex.save();
@@ -1930,6 +2000,8 @@ public class MergeStep extends AbstractExecutionStep {
       // ArcadeDB dedups labels (Labels.ensureCompositeType), so count distinct labels only,
       // matching the actual number of labels added to the vertex.
       stats.addLabelsAdded((int) nodePattern.getLabels().stream().distinct().count());
+    if (labelsAddedBySet > 0)
+      stats.addLabelsAdded(labelsAddedBySet);
     stats.addPropertiesSet(patternProperties + assignedBySet);
 
     return vertex;
