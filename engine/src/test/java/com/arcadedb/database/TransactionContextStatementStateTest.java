@@ -114,6 +114,10 @@ class TransactionContextStatementStateTest {
     // Issue #12483: the type of the last new relationship asked whether it has an exact-key index, a cache of that answer. The commit
     // reads the relationships it marks from newRecords, which a statement taken back truncates
     CLASSIFICATION.put("lastNewEdgeType", NOT_STATEMENT_STATE);
+    // Issue #13490: where the removal walks of long edge lists found the entries, a cache of candidate chunks. Nothing in it is trusted:
+    // the caller reads the chunk it names and checks it holds the entry before taking it out, and walks as before otherwise, so what a
+    // statement taken back did to a list cannot make an answer wrong
+    CLASSIFICATION.put("edgeEntryLocator", NOT_STATEMENT_STATE);
     // Issue #12612: the values the second write of a record a restore creates gave its READONLY properties, filled only inside a
     // readonly deferral, which the restore opens around its own saves and no statement opens. A value a write taken back left could only
     // allow the value that write completed the record with, never a value nobody was allowed to write
