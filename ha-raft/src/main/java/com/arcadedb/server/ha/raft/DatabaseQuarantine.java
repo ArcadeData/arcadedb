@@ -187,8 +187,10 @@ final class DatabaseQuarantine {
    * schema change.
    * <p>
    * A sole voter is left alone, as {@link #quarantineUnpublishedSchemaChange} does: there is no copy to resync from. The marker is
-   * removed once the quarantine is on disk, or when there is nothing left to quarantine (a dropped database, a database already
-   * quarantined).
+   * removed once the quarantine is on disk, or when there is nothing to quarantine (a dropped database, a sole voter). The write
+   * of a quarantine is best effort, and nothing in the log brings this one back, since no entry may ever have been published: while
+   * the quarantine stands in memory only, the marker stays, so a restart before the resync reads it again. The install that
+   * replaces the copy removes it (see {@link DatabaseReplacement#runUnderInstallGate}).
    *
    * @return the databases quarantined by this call
    */
@@ -197,11 +199,23 @@ final class DatabaseQuarantine {
     final Path raftDir = sm.appliedIndexes.getRaftDir();
     for (final String dbName : sm.appliedIndexes.databasesWithOpenSchemaSession()) {
       // The directory, not the registry: a database this node has not opened yet is as much a copy that may be ahead of the log
-      if (raftDir != null && Files.isDirectory(raftDir.resolveSibling(dbName)) && quarantineCopyLeftInsideASchemaSession(dbName))
-        quarantined.add(dbName);
+      if (raftDir != null && Files.isDirectory(raftDir.resolveSibling(dbName))) {
+        if (quarantineCopyLeftInsideASchemaSession(dbName))
+          quarantined.add(dbName);
+        if (sm.isDatabaseDiverged(dbName) && !isQuarantineOnDisk())
+          continue;
+      }
       sm.appliedIndexes.closeSchemaSession(dbName);
     }
     return quarantined;
+  }
+
+  /** Writes the quarantines again and says whether the file took them: {@link #quarantineDatabase} does not report its write. */
+  private boolean isQuarantineOnDisk() {
+    synchronized (sm.appliedIndexes.appliedIndexFileLock) {
+      sm.appliedIndexes.ensureAppliedIndexLoaded();
+      return sm.appliedIndexes.persistAppliedIndexFile();
+    }
   }
 
   /**

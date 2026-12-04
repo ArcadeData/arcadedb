@@ -135,6 +135,34 @@ class SchemaSessionMarkerTest {
   }
 
   @Test
+  void theMarkerStaysWhileTheQuarantineItRaisedIsNotOnDisk() throws Exception {
+    assertThat(stateMachine().appliedIndexes.openSchemaSession(DB)).isTrue();
+    // The file of the quarantines cannot be replaced by a write: a directory with something in it stands in its place
+    final Path appliedIndex = databases.resolve(".raft").resolve("applied-index");
+    Files.createDirectories(appliedIndex.resolve("occupied"));
+    try {
+      final ArcadeStateMachine restarted = stateMachine();
+      leader(restarted, new FakeRaftTransactionBroker());
+
+      assertThat(restarted.quarantineDatabasesWithAnOpenSchemaSession()).containsExactly(DB);
+
+      assertThat(restarted.quarantineCause(DB)).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+      assertThat(marker()).as("a restart before the resync has nothing else to read the quarantine from").exists();
+    } finally {
+      Files.delete(appliedIndex.resolve("occupied"));
+      Files.delete(appliedIndex);
+    }
+
+    // The next start: the quarantine was not on disk, the marker raises it again, and this time it is written
+    final ArcadeStateMachine next = stateMachine();
+    leader(next, new FakeRaftTransactionBroker());
+    assertThat(next.isDatabaseDiverged(DB)).as("the quarantine did not survive").isFalse();
+    assertThat(next.quarantineDatabasesWithAnOpenSchemaSession()).containsExactly(DB);
+    assertThat(marker()).doesNotExist();
+    assertThat(stateMachine().isDatabaseDiverged(DB)).isTrue();
+  }
+
+  @Test
   void aMarkerOfADatabaseThatIsGoneIsDiscardedAndQuarantinesNothing() {
     final ArcadeStateMachine stateMachine = stateMachine();
     assertThat(stateMachine.appliedIndexes.openSchemaSession("dropped")).isTrue();

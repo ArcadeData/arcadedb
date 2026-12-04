@@ -24,6 +24,8 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -72,15 +74,25 @@ class SchemaSessionMarkerAtStartHATest extends BaseRaftHATest {
     Files.createDirectories(marker.getParent());
     Files.write(marker, new byte[] { 1 });
 
-    restartServer(restarted);
+    // Every copy this JVM stages from a leader, by database: the restarted server is the only one with a reason to
+    final Set<String> staged = ConcurrentHashMap.newKeySet();
+    SnapshotInstaller.snapshotStagedForTesting = staged::add;
+    try {
+      restartServer(restarted);
 
-    assertThat(marker).as("the start read the marker").doesNotExist();
+      assertThat(marker).as("the start read the marker").doesNotExist();
 
-    // The quarantine the marker raised is lifted by the resync it asked for
-    final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
-    while (isDatabaseQuarantined(restarted, getDatabaseName()) && System.nanoTime() < deadline)
-      Thread.sleep(100);
-    assertThat(isDatabaseQuarantined(restarted, getDatabaseName())).as("resynced from the cluster").isFalse();
+      // The quarantine the marker raised is lifted by the resync it asked for, and by nothing else: a start that only removed
+      // the marker would leave a healthy follower that never downloads its database again
+      final long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
+      while ((!staged.contains(getDatabaseName()) || isDatabaseQuarantined(restarted, getDatabaseName()))
+          && System.nanoTime() < deadline)
+        Thread.sleep(100);
+      assertThat(staged).as("the copy was re-installed from the cluster").contains(getDatabaseName());
+      assertThat(isDatabaseQuarantined(restarted, getDatabaseName())).as("resynced from the cluster").isFalse();
+    } finally {
+      SnapshotInstaller.snapshotStagedForTesting = null;
+    }
 
     assertThat(awaitCountOn(restarted, TYPE, 10)).isEqualTo(10);
     assertClusterConsistency();
