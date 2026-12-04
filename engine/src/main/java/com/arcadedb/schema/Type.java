@@ -1314,8 +1314,9 @@ public enum Type {
           // #11025)
           if (isDateProperty(property))
             return dateNumberToLocalDateTime(DateUtils.numberToEpochUnits(number));
-          // epoch MILLIS of a DATETIME, not the day count DateUtils.date() reads (issue #9324)
-          return DateUtils.localDateTimeFromEpochMillis(DateUtils.numberToEpochUnits(number));
+          // epoch MILLIS of a DATETIME, not the day count DateUtils.date() reads (issue #9324), truncated to the precision the column
+          // declares as every other value is, so the value held in memory is the one the column stores (issue #15235)
+          return truncateToPropertyPrecision(DateUtils.localDateTimeFromEpochMillis(DateUtils.numberToEpochUnits(number)), property);
         } else if (value instanceof LocalDate date) {
           return truncateToPropertyPrecision(date.atStartOfDay(), property);
         } else if (value instanceof Instant instant) {
@@ -2419,15 +2420,33 @@ public enum Type {
   /**
    * True when one operand is a {@code Float} and the other a {@code Double} or {@code BigDecimal} that narrows to it: the pair
    * {@link #numbersEqual} calls equal and the index, which converts a bound to its FLOAT key, finds together (issue #8882).
-   * The ordering operators ask it first, so a value is never equal to a bound and less than it at once (issue #8919). Allocates
-   * nothing. Equality through narrowing is not transitive (0.1f equals the double 0.1 but is below 0.10000000149011612), so this
-   * is for comparing a value with a bound, never for sorting.
+   * The ordering operators ask it first, through {@link #equalsLooserThanOrder}, so a value is never equal to a bound and less than it
+   * at once (issue #8919). Allocates nothing. Equality through narrowing is not transitive (0.1f equals the double 0.1 but is below
+   * 0.10000000149011612), so this is for comparing a value with a bound, never for sorting.
    */
   public static boolean floatNarrowsToOperand(final Number left, final Number right) {
     if (left instanceof Float f)
       return narrowsTo(f, right);
     if (right instanceof Float f)
       return narrowsTo(f, left);
+    return false;
+  }
+
+  /**
+   * True when {@link #numbersEqual} calls the two numbers equal although comparing their exact values orders them apart: the pair
+   * {@link #floatNarrowsToOperand} answers, and a DOUBLE against a DECIMAL it equals, which is as loose as the double's ulp for a
+   * decimal of at most {@link #MAX_DOUBLE_DIGITS} digits (see {@link #doubleEqualsDecimal}, issue #14700). The ordering operators and
+   * BETWEEN ask it first, so a value is never equal to a bound and above or below it at once. The same pairs are the ones a DECIMAL
+   * index key has to be found by, see {@code FloatingKeyBound}. The relation is not transitive, so this is for comparing a value with
+   * a bound, never for sorting. Allocates nothing.
+   */
+  public static boolean equalsLooserThanOrder(final Number left, final Number right) {
+    if (floatNarrowsToOperand(left, right))
+      return true;
+    if (left instanceof Double d && right instanceof BigDecimal bd)
+      return doubleEqualsDecimal(d, bd);
+    if (left instanceof BigDecimal bd && right instanceof Double d)
+      return doubleEqualsDecimal(d, bd);
     return false;
   }
 

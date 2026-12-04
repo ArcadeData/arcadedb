@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.optimizer;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.query.opencypher.ast.*;
+import com.arcadedb.query.opencypher.executor.IdSeekValues;
 import com.arcadedb.query.opencypher.executor.RowIndependentValues;
 import com.arcadedb.query.opencypher.executor.operators.InListValues;
 import com.arcadedb.query.opencypher.parser.CypherASTBuilder;
@@ -157,6 +158,19 @@ public class AnchorSelector {
    * @return anchor selection with cost estimate
    */
   private AnchorSelection evaluateNode(final LogicalNode node, final LogicalPlan plan) {
+    // A node the WHERE clause pins by id is fetched by RID: one lookup per id, whatever the label holds (issue #12134). One id reads
+    // one record at most, which nothing else beats. A list is compared with the other access paths by the records each reads: a
+    // unique key the WHERE clause also pins finds one record where the list may name thousands
+    final AnchorSelection byId = evaluateIdSeek(node, plan);
+    if (byId != null && byId.getEstimatedCardinality() <= 1)
+      return byId;
+    final AnchorSelection other = evaluateNodeAccess(node, plan);
+    if (byId == null)
+      return other;
+    return other != null && other.useIndex() && other.getEstimatedCardinality() < byId.getEstimatedCardinality() ? other : byId;
+  }
+
+  private AnchorSelection evaluateNodeAccess(final LogicalNode node, final LogicalPlan plan) {
     // A label disjunction with no per-root index (issue #6397) is served by NodeByLabelDisjunctionScan, which
     // visits every type any alternative accepts. Costing it here from the first label alone described a scan
     // that never runs (issue #6363), so the estimate is summed over exactly the types that scan will walk.
@@ -351,6 +365,21 @@ public class AnchorSelector {
     );
   }
 
+  /** The lookup by id of {@code node}, or null when no conjunct of the WHERE clause pins it by id (issue #12134). */
+  private AnchorSelection evaluateIdSeek(final LogicalNode node, final LogicalPlan plan) {
+    if (plan.getWhereFilters() == null)
+      return null;
+    for (final WhereClause whereClause : plan.getWhereFilters()) {
+      final InListValues ids = IdSeekValues.find(whereClause.getConditionExpression(), node.getVariable());
+      if (ids != null) {
+        // A list parameter is costed as a handful of ids: still far below any seek of an index
+        final long rows = ids.getValues().size() == 1 && ids.isWholeList(ids.getValues().getFirst()) ? 10 : ids.getValues().size();
+        return new AnchorSelection(node.getVariable(), node, ids, rows * CostModel.INDEX_LOOKUP_COST_PER_ROW, rows);
+      }
+    }
+    return null;
+  }
+
   /** Whether one seek finds one row at most: a unique index whose every key column is bound */
   private static boolean resolvesOneRow(final IndexStatistics index, final int keyValueCount) {
     return index.isUnique() && keyValueCount == index.getPropertyNames().size();
@@ -381,8 +410,10 @@ public class AnchorSelector {
    */
   private AnchorSelection tryRangeScan(final LogicalNode node, final String label, final long typeCount,
       final List<IndexStatistics> indexes, final String propertyName, final List<RangePredicate> predicates) {
-    // A hash index cannot be read in key order, so it never serves a range (issue #8835)
-    final IndexStatistics indexStats = findOrderedIndexForProperty(indexes, propertyName);
+    // A hash index cannot be read in key order, so it never serves a range (issue #8835). A range with no bound is
+    // n.p IS NOT NULL, which only an index holding exactly the records whose p is not null answers (issue #12285)
+    final IndexStatistics indexStats = predicates.isEmpty() ? findIsNotNullIndex(indexes, propertyName) :
+        findOrderedIndexForProperty(indexes, propertyName);
 
     // A case-insensitive index holds its keys case-folded, so no bound of the statement is a range of it: 'AZ' bumped
     // to 'A[' and folded is 'a[', which sorts below 'azb' (issue #8666), and c.s < 'a' is a range of the folded keys
@@ -670,6 +701,15 @@ public class AnchorSelector {
   /** Same as {@link #findIndexForProperty(List, String, boolean)}, skipping the indexes that cannot be read in key order (a hash index). */
   private IndexStatistics findOrderedIndexForProperty(final List<IndexStatistics> indexes, final String propertyName) {
     return findIndexForProperty(indexes, propertyName, true);
+  }
+
+  /** The index whose whole iteration is {@code n.propertyName IS NOT NULL}, or null (issue #12285). */
+  private static IndexStatistics findIsNotNullIndex(final List<IndexStatistics> indexes, final String propertyName) {
+    if (indexes != null)
+      for (final IndexStatistics index : indexes)
+        if (index.answersIsNotNull() && index.getPropertyNames().size() == 1 && index.getPropertyNames().getFirst().equals(propertyName))
+          return index;
+    return null;
   }
 
   /**
@@ -1381,6 +1421,13 @@ public class AnchorSelector {
         predicates.computeIfAbsent(propAccess.getPropertyName(), k -> new ArrayList<>())
             .addAll(RangePredicate.forPrefix(propAccess.getPropertyName(), parameter.getParameterName(), true));
     }
+
+    // n.p IS NOT NULL is the whole of an index that holds one entry for every record whose p is not null and none for the
+    // others: a range with no bound (issue #12285). tryRangeScan accepts it only on such an index; the condition stays in the
+    // WHERE above the anchor like every range predicate.
+    if (expression instanceof IsNullExpression isNull && isNull.isNot()
+        && isNull.getExpression() instanceof PropertyAccessExpression propAccess && propAccess.getVariableName().equals(variable))
+      predicates.computeIfAbsent(propAccess.getPropertyName(), k -> new ArrayList<>());
 
     // Handle AND expressions - both sides may contain range predicates
     if (expression instanceof LogicalExpression) {
