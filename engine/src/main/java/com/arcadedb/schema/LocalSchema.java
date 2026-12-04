@@ -3956,6 +3956,10 @@ public class LocalSchema implements Schema {
    * types would be refused for (issue #11272). The reattachment links them with the flag of a linkage that already holds, which
    * skips those refusals and creates the link anyway: dropping {@code Mid} out of {@code Deep -> Mid -> mv}, a schema written before
    * #11204, hung {@code Deep} directly under the backing type {@code mv}. A link the sub type already has is no new linkage.
+   * <p>
+   * Last, it asks what the stored records of the types below {@code type} would be held to once they are linked to its super types,
+   * which the refusals above cannot say: a sub type that sees a declaration only through a declaration of {@code type} that shadows it
+   * is not held to it today, and is afterwards (issue #13177).
    */
   private void checkSubTypesCanBeReattached(final LocalDocumentType type) {
     for (final LocalDocumentType sub : type.subTypes)
@@ -3970,6 +3974,25 @@ public class LocalSchema implements Schema {
               + "). Take the link out first with ALTER TYPE `" + sub.getName() + "` SUPERTYPE -`" + type.getName() + "`", e);
         }
       }
+
+    // issue #13177, the last refusal, being the one that reads the records: a sub type that declares a property of its own shadows the
+    // declaration of a type above, and one that reaches it through the dropped type shadows it only while the dropped type is there.
+    // checkCanAddSuperType above takes what the sub type sees now as seen, so it cannot tell. The sub types are asked what they are
+    // validated against once linked to the super types of the dropped type, as dropTypeInternal links them. The records of the dropped
+    // type go with it, so they are not asked
+    if (!type.subTypes.isEmpty()) {
+      final Map<LocalDocumentType, List<LocalDocumentType>> superTypesAfter = new IdentityHashMap<>();
+      for (final LocalDocumentType sub : type.subTypes) {
+        final List<LocalDocumentType> after = new ArrayList<>(sub.superTypes);
+        after.removeIf(superType -> superType == type);
+        for (final LocalDocumentType parent : type.superTypes)
+          if (!after.contains(parent))
+            after.add(parent);
+        superTypesAfter.put(sub, after);
+      }
+      LocalDocumentType.requireStoredRecordsMeetDeclarationsNewlyHeld(database, "Cannot drop the type '" + type.getName() + "'",
+          type.findDeclarationsNewlyHeld(false, null, superTypesAfter));
+    }
   }
 
   /**

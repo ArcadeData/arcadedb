@@ -19,6 +19,7 @@
 package com.arcadedb.schema;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.ExistingRecordsCheck;
@@ -585,7 +586,19 @@ public class LocalDocumentType implements DocumentType {
    *                      from the sub types of a type is final by the time the type is reached
    */
   private static LocalDocumentType[] collectLineage(final LocalDocumentType start, final boolean subTypesFirst) {
-    if (start.superTypes.isEmpty())
+    return collectLineage(start, subTypesFirst, null);
+  }
+
+  /**
+   * The same walk over a hierarchy as a schema change is about to leave it, without making the change: a type found in {@code
+   * superTypesAfter} has the super types listed there instead of its own (issue #13177). The map is by identity.
+   *
+   * @param superTypesAfter the super types of the types the change relinks, or {@code null} for the hierarchy as it is
+   */
+  private static LocalDocumentType[] collectLineage(final LocalDocumentType start, final boolean subTypesFirst,
+      final Map<LocalDocumentType, List<LocalDocumentType>> superTypesAfter) {
+    final List<LocalDocumentType> startSuperTypes = superTypesOf(start, superTypesAfter);
+    if (startSuperTypes.isEmpty())
       return new LocalDocumentType[] { start };
 
     // By identity: equals() compares two types' definitions, and two distinct types can be defined alike
@@ -598,7 +611,7 @@ public class LocalDocumentType implements DocumentType {
     visited.add(start);
     entered.add(start);
     path.push(start);
-    pending.push(start.superTypes.iterator());
+    pending.push(startSuperTypes.iterator());
     while (!pending.isEmpty()) {
       final Iterator<LocalDocumentType> level = pending.peek();
       if (!level.hasNext()) {
@@ -612,13 +625,23 @@ public class LocalDocumentType implements DocumentType {
       if (visited.add(next)) {
         entered.add(next);
         path.push(next);
-        pending.push(next.superTypes.iterator());
+        pending.push(superTypesOf(next, superTypesAfter).iterator());
       }
     }
 
     if (left != null)
       Collections.reverse(left);
     return (subTypesFirst ? left : entered).toArray(new LocalDocumentType[0]);
+  }
+
+  private static List<LocalDocumentType> superTypesOf(final LocalDocumentType type,
+      final Map<LocalDocumentType, List<LocalDocumentType>> superTypesAfter) {
+    if (superTypesAfter != null) {
+      final List<LocalDocumentType> after = superTypesAfter.get(type);
+      if (after != null)
+        return after;
+    }
+    return type.superTypes;
   }
 
   @Override
@@ -669,7 +692,9 @@ public class LocalDocumentType implements DocumentType {
   /**
    * Removes a super type from the current type. A {@link SchemaException} is thrown and nothing changes if an index of this type or
    * of a type below it stands on a property that type would stop inheriting (issue #12038), as {@link #dropProperty} does for the
-   * declaration of that property.
+   * declaration of that property. A {@code ValidationException} naming the first violating record is thrown, and nothing changes, if
+   * a stored record of this type or of a type below it violates a declaration it would be held to once the link is severed, because
+   * the link was what made another declaration shadow it (issue #13177).
    *
    * @see #removeSuperType(String)
    * @see #addSuperType(DocumentType)
@@ -694,6 +719,15 @@ public class LocalDocumentType implements DocumentType {
         final String refusal = findIndexOnPropertyNoLongerInherited(former, remaining);
         if (refusal != null)
           throw new SchemaException(refusal);
+
+        // issue #13177: a declaration of the former super type, or one above it, that another declaration shadowed only because of the
+        // link is the one the records of this type and of the types below it meet once it is severed. The last refusal, being the one
+        // that reads the records
+        final Map<LocalDocumentType, List<LocalDocumentType>> superTypesAfter = new IdentityHashMap<>();
+        superTypesAfter.put(this, remaining);
+        requireStoredRecordsMeetDeclarationsNewlyHeld(schema.getDatabase(),
+            "Cannot remove the super type '" + former.getName() + "' from the type '" + name + "'",
+            findDeclarationsNewlyHeld(true, null, superTypesAfter));
       }
 
       final int position = superTypes.indexOf(former);
@@ -1530,10 +1564,25 @@ public class LocalDocumentType implements DocumentType {
     if (superTypes.isEmpty())
       return getProperties();
 
-    final Set<Property> allProperties = new HashSet<>(getProperties());
-    final LocalDocumentType[] lineage = getLineage();
+    return polymorphicPropertiesAlong(getLineage(), null);
+  }
+
+  /**
+   * The properties a record of {@code lineage[0]} is validated against: the declarations along the lineage, where two of the same name
+   * and kind (see {@code AbstractProperty#equals}) are one and the first one wins, so a type's own declaration shadows the one of a
+   * super type. The single definition of that rule, which {@link #getPolymorphicProperties()} applies to the hierarchy as it is and
+   * {@link #findDeclarationsNewlyHeld} to the one a schema change is about to leave (issue #13177).
+   *
+   * @param excluded a declaration to leave out, by identity, as if it were gone; {@code null} for none
+   */
+  private static Set<Property> polymorphicPropertiesAlong(final LocalDocumentType[] lineage, final Property excluded) {
+    final Set<Property> allProperties = new HashSet<>(lineage[0].getProperties());
+    if (excluded != null)
+      allProperties.removeIf(property -> property == excluded);
     for (int i = 1; i < lineage.length; i++)
-      allProperties.addAll(lineage[i].getProperties());
+      for (final Property property : lineage[i].getProperties())
+        if (property != excluded)
+          allProperties.add(property);
     return allProperties;
   }
 
@@ -2095,11 +2144,20 @@ public class LocalDocumentType implements DocumentType {
     if (indexOnProperty != null)
       throw new SchemaException(
           "Error on dropping property '" + propertyName + "' because used by index '" + indexOnProperty.getName() + "'");
+
+    // Last, being the one that reads the records: the declaration shadowed by the one dropped, of a super type, is the one the records
+    // of this type and of the types below it meet from now on, and they must meet it (issue #13177)
+    final Property declaration = getPropertyIfExists(propertyName);
+    if (declaration != null)
+      requireStoredRecordsMeetDeclarationsNewlyHeld(schema.getDatabase(), "Cannot drop the property '" + name + "." + propertyName + "'",
+          findDeclarationsNewlyHeld(true, declaration, null));
   }
 
   /**
    * Drops a property from the type. If there is any index on the property, anywhere in the hierarchy, a
-   * {@link SchemaException} is thrown and nothing changes.
+   * {@link SchemaException} is thrown and nothing changes. So is a {@code ValidationException} naming the first violating record when
+   * the property shadows the same-name, same-kind property of a super type and a stored record of this type or of a type below it
+   * violates the one it would be held to without it (issue #13177): every later write to that record would fail.
    * <p>
    * Every check below, and the mutation itself, runs inside the single {@link #recordFileChanges} callback, for the
    * two reasons {@link #renameProperty} spells out and this method used to violate (issue #7672). First,
@@ -2240,7 +2298,9 @@ public class LocalDocumentType implements DocumentType {
    * the fixed name in {@code LocalTimeSeriesType.tsColumns}, which this method does not touch. And refused when a
    * record of the type, polymorphically, would violate the constraints that move to the new name while its values
    * stay under the old one (issue #12930): a MANDATORY property of a type with records, or a NOTNULL, MIN, MAX,
-   * REGEXP or declared type that a value already stored under the new name breaks.
+   * REGEXP or declared type that a value already stored under the new name breaks, or when the property shadows the same-name,
+   * same-kind property of a super type and a stored record violates the one it would be held to under the old name without it (issue
+   * #13177).
    * <p>
    * Every check above, and the mutation itself, runs inside the single {@link #recordFileChanges} callback below:
    * validating outside it and mutating inside would let two concurrent renames both validate against the
@@ -2296,6 +2356,11 @@ public class LocalDocumentType implements DocumentType {
       // record violating them, as declaring the same constraints over those records is (issue #12930). Asked of a copy whose name is
       // NOT registered in the dictionary, so a refusal here leaves nothing behind
       ExistingRecordsCheck.requireRename(schema.getDatabase(), this, propertyName, property.unregisteredCopyWithName(newPropertyName));
+
+      // and what the declaration shadowed under the old name is the declaration the records meet from now on (issue #13177)
+      requireStoredRecordsMeetDeclarationsNewlyHeld(schema.getDatabase(),
+          "Cannot rename the property '" + name + "." + propertyName + "' to '" + newPropertyName + "'",
+          findDeclarationsNewlyHeld(true, property, null));
 
       // Every refusal is asked above: the copy registers the new name in the dictionary, a commit of its own that a refusal after it
       // would leave behind, and on a Raft leader that page change quarantined the leader (issues #12958, #13092). Nothing below refuses
@@ -4294,6 +4359,79 @@ public class LocalDocumentType implements DocumentType {
         inherited.add(property);
     if (!inherited.isEmpty())
       ExistingRecordsCheck.requireInheritedDeclarations(schema.getDatabase(), this, superType.getName(), inherited);
+  }
+
+  /**
+   * A type whose stored records are about to be held to declarations they are not held to now (issue #13177).
+   *
+   * @param type         the type, its own records only
+   * @param declarations what its records start meeting, each declaration once
+   */
+  record DeclarationsNewlyHeld(LocalDocumentType type, List<Property> declarations) {
+  }
+
+  /**
+   * The declarations the stored records of this type, and of the types below it, would start being held to if a schema change were made,
+   * answered without making it (issue #13177). A type's own declaration of a property shadows a same-name, same-kind one of a super
+   * type, so a change that takes the shadowing declaration away, or cuts the link that makes it shadow, leaves the records to meet the
+   * declaration it hid: it is accepted over records that violate it by the checks of the changes that ADD a declaration, which see the
+   * super type's declaration as one the type has already, and every later write to such a record fails, including updates that do not
+   * touch the property.
+   * <p>
+   * Each type is asked what it is validated against now ({@link #getPolymorphicProperties()}) and what it would be validated against
+   * with the change, by the same rule ({@link #polymorphicPropertiesAlong}). A declaration of the second that is not in the first, by
+   * identity, is new to its records: by identity because {@code equals} treats the shadowing declaration and the shadowed one as the
+   * same property, which is what hid the second from the check in the first place.
+   *
+   * @param includeThis     whether this type's own records are asked too: not for a type that is being dropped, whose records go with it
+   * @param gone            a declaration the change removes, or {@code null}
+   * @param superTypesAfter the super types of the types the change relinks, by identity, or {@code null} when it relinks none
+   */
+  List<DeclarationsNewlyHeld> findDeclarationsNewlyHeld(final boolean includeThis, final Property gone,
+      final Map<LocalDocumentType, List<LocalDocumentType>> superTypesAfter) {
+    final List<DeclarationsNewlyHeld> result = new ArrayList<>();
+    // A diamond reaches the same sub type through more than one path
+    final Set<LocalDocumentType> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    final Deque<LocalDocumentType> toVisit = new ArrayDeque<>();
+    toVisit.add(this);
+    while (!toVisit.isEmpty()) {
+      final LocalDocumentType type = toVisit.removeLast();
+      if (!visited.add(type))
+        continue;
+      toVisit.addAll(type.subTypes);
+      if (type == this && !includeThis)
+        continue;
+
+      final Set<Property> held = Collections.newSetFromMap(new IdentityHashMap<>());
+      held.addAll(type.getPolymorphicProperties());
+      List<Property> newlyHeld = null;
+      for (final Property property : polymorphicPropertiesAlong(collectLineage(type, false, superTypesAfter), gone))
+        if (!held.contains(property)) {
+          if (newlyHeld == null)
+            newlyHeld = new ArrayList<>();
+          newlyHeld.add(property);
+        }
+      if (newlyHeld != null)
+        result.add(new DeclarationsNewlyHeld(type, newlyHeld));
+    }
+    return result;
+  }
+
+  /**
+   * Holds the stored records of every type in {@code newlyHeld} against the declarations they would start meeting, as {@code ALTER TYPE
+   * ... SUPERTYPE +} does for the declarations it brings (issue #12030). Asked after every other refusal of the change, being the one
+   * that reads the records, and before the change is made. The refusal is a {@code ValidationException} naming the first violating
+   * record.
+   *
+   * @param refused what the change is, for the refusal: {@code "Cannot drop the property 'T.p'"}
+   */
+  static void requireStoredRecordsMeetDeclarationsNewlyHeld(final Database database, final String refused,
+      final List<DeclarationsNewlyHeld> newlyHeld) {
+    for (final DeclarationsNewlyHeld held : newlyHeld)
+      ExistingRecordsCheck.requireDeclarationsHeld(database, held.type(), held.declarations(),
+          (document, violated, reason) -> refused + ": record " + document.getIdentity() + " violates the property '" + violated.getName()
+              + "' of '" + ((AbstractProperty) violated).owner.getName() + "', which its type would be held to afterwards, " + reason
+              + ". Fix or delete the non-conforming records first");
   }
 
   /**
