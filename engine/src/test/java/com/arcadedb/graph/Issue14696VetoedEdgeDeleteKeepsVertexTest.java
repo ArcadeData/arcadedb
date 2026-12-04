@@ -20,11 +20,14 @@ package com.arcadedb.graph;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.RID;
+import com.arcadedb.event.AfterRecordCreateListener;
 import com.arcadedb.event.BeforeRecordDeleteListener;
 import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collection;
@@ -108,6 +111,97 @@ class Issue14696VetoedEdgeDeleteKeepsVertexTest extends TestHelper {
     }
     assertGraphIntact();
     assertThat(database.countType("V", false)).isEqualTo(4);
+  }
+
+  /**
+   * The write counter the first version of the fix asked does not see the index entries a vertex delete removes before it walks the
+   * edges: with the FIRST edge refused nothing was counted, and a caller that caught the refusal and committed published the vertex
+   * without its index entries, so an indexed lookup no longer found it.
+   */
+  @Test
+  void aRefusedFirstEdgeOfAnIndexedVertexInACallerTransactionRefusesTheCommit() {
+    indexN();
+    final BeforeRecordDeleteListener refuseEveryEdge = record -> !(record instanceof Edge);
+    database.getEvents().registerListener(refuseEveryEdge);
+    try {
+      database.begin();
+      assertThat(catchThrowable(() -> v1.asVertex().delete())).isInstanceOf(RecordVetoedException.class);
+
+      assertThat(catchThrowable(() -> database.commit())).isInstanceOf(TransactionException.class);
+      if (database.isTransactionActive())
+        database.rollback();
+    } finally {
+      database.getEvents().unregisterListener(refuseEveryEdge);
+    }
+    assertGraphIntact();
+    assertIndexedLookupFindsV1();
+  }
+
+  /** A statement that is refused before it changed anything leaves the caller's transaction usable. */
+  @Test
+  void aSqlDeleteRefusedAtItsFirstEdgeInACallerTransactionLeavesTheTransactionUsable() {
+    indexN();
+    database.command("sql", "CREATE TRIGGER keep_e BEFORE DELETE ON TYPE E EXECUTE SQL 'SELECT false AS ok'");
+
+    database.begin();
+    final Throwable thrown = catchThrowable(() -> database.command("sql", "DELETE FROM V WHERE n = 1"));
+    assertThat(thrown).hasStackTraceContaining(RecordVetoedException.class.getSimpleName());
+    database.newVertex("V").set("n", 4).save();
+    database.commit();
+
+    assertGraphIntact();
+    assertIndexedLookupFindsV1();
+    assertThat(database.countType("V", false)).isEqualTo(4);
+  }
+
+  /**
+   * A statement that goes on after the refusal (here the listener of the record it creates catches it) is not taken back to its
+   * savepoint, so the half-applied vertex delete would be committed with the statement: the transaction is refused its commit.
+   */
+  @Test
+  void aStatementThatCatchesTheRefusalAndGoesOnRefusesTheCommit() {
+    indexN();
+    database.getSchema().createDocumentType("Marker");
+    final AtomicInteger edgesAsked = new AtomicInteger();
+    final BeforeRecordDeleteListener refuseSecondEdge = record -> !(record instanceof Edge) || edgesAsked.incrementAndGet() != 2;
+    final AtomicInteger refusalsCaught = new AtomicInteger();
+    final AfterRecordCreateListener deleteV1 = record -> {
+      if (record.asDocument().getTypeName().equals("Marker"))
+        try {
+          v1.asVertex().delete();
+        } catch (final RecordVetoedException e) {
+          refusalsCaught.incrementAndGet();
+        }
+    };
+    database.getEvents().registerListener(refuseSecondEdge);
+    database.getEvents().registerListener(deleteV1);
+    try {
+      database.begin();
+      database.command("sql", "INSERT INTO Marker SET x = 1");
+      assertThat(refusalsCaught.get()).isEqualTo(1);
+
+      assertThat(catchThrowable(() -> database.commit())).isInstanceOf(TransactionException.class);
+      if (database.isTransactionActive())
+        database.rollback();
+    } finally {
+      database.getEvents().unregisterListener(deleteV1);
+      database.getEvents().unregisterListener(refuseSecondEdge);
+    }
+    assertGraphIntact();
+    assertIndexedLookupFindsV1();
+  }
+
+  private void indexN() {
+    database.getSchema().getType("V").createProperty("n", Type.INTEGER);
+    database.getSchema().getType("V").createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "n");
+  }
+
+  private void assertIndexedLookupFindsV1() {
+    database.transaction(() -> {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM V WHERE n = 1")) {
+        assertThat(rs.stream().map(Result::getIdentity).map(o -> o.orElse(null)).toList()).containsExactly(v1);
+      }
+    });
   }
 
   private void assertGraphIntact() {

@@ -2590,7 +2590,6 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
         // comes back as BrokenChunkChainException on an attempt that is not racing a publication.
       }
 
-      final long writesBefore = getTransaction().getCompletedRecordWrites();
       try {
         if (record instanceof Edge edge) {
           graphEngine.deleteEdge(edge, skipEdgeEndpoint, skipEdgeDirection);
@@ -2630,11 +2629,18 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       } catch (final RecordNotFoundException e) {
         throw asConcurrentDeleteIfReadHere(record, e);
       } catch (final RecordVetoedException e) {
-        // A LISTENER REFUSED THE DELETE OF AN EDGE OF THIS VERTEX (issue #14696), so the vertex stays, and the edges deleted before
-        // that one are in the transaction. A statement is taken back to its savepoint by the layer that runs it; a direct call has
-        // no savepoint, so its commit is refused rather than publish a vertex that lost part of its edges
-        if (getTransaction().getActiveStatement() == null)
-          getTransaction().refuseCommitIfWrittenSince(writesBefore, e);
+        // A LISTENER REFUSED THE DELETE OF AN EDGE OF THIS VERTEX (issue #14696), so the vertex stays. Its index entries and EXTERNAL
+        // values are already gone, and so are the edges deleted before the refused one, whose entries the vertex's own lists still
+        // hold. The write counter sees only those edges, so it cannot tell whether the delete changed anything: a direct call, which
+        // has no savepoint to take the delete back to, refuses the commit of the transaction, as a refusal on a bucket reached late
+        // does (#9305). A statement is taken back to its savepoint by the layer that runs it when it fails with this; one that goes
+        // on (a function that catches the refusal) or that cannot be taken back exactly is refused its commit when it ends
+        final TransactionContext tx = getTransaction();
+        final StatementSavepoint statement = tx.getActiveStatement();
+        if (statement == null)
+          doomAfterRefusedDelete(record, e);
+        else if (statement.hasChanges())
+          statement.nestedStatementFailed(e);
         throw e;
       } catch (final SecurityException e) {
         // The up-front check above covers the record's own bucket; this refusal came from a bucket reached only after the
@@ -2676,7 +2682,7 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     return true;
   }
 
-  private void doomAfterRefusedDelete(final Record record, final SecurityException e) {
+  private void doomAfterRefusedDelete(final Record record, final RuntimeException e) {
     getTransaction().setRollbackOnly("delete of " + record.getIdentity() + " was refused after it had started: " + e.getMessage());
   }
 
