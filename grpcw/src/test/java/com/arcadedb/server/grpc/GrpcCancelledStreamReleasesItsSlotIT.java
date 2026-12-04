@@ -20,10 +20,12 @@ package com.arcadedb.server.grpc;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
 import org.junit.jupiter.api.AfterEach;
@@ -31,10 +33,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -44,8 +48,8 @@ import static org.awaitility.Awaitility.await;
  * thread, its result set and its query admission slot. arcadedb.queryMaxConcurrent cancelled streams then made every remote
  * query, HTTP included, wait in the admission queue.
  * <p>
- * Every case reads the first batch and nothing more, so the server is blocked on the transport with the stream listed and its
- * slot taken, and proves that before it cancels: a stream that had already ended could not show anything. The write timeout is
+ * Every case reads the first batch and nothing more, so the server is blocked on the transport with the stream listed, and
+ * proves that before it cancels: a stream that had already ended could not show anything. The write timeout is
  * raised far above the waits of these tests, so a stream still listed a few seconds after its client cancelled can only be one
  * that did not see the cancel.
  *
@@ -59,6 +63,9 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
   private static final int    ROWS            = 20_000;
   private static final int    PAD_LENGTH      = 1_000;
   private static final int    SERIES_FIELDS   = 64;
+  /** About 16 s on one core when left alone, all of it inside one aggregation. */
+  private static final String LONG_CYPHER     =
+      "UNWIND range(1, 10000) AS i UNWIND range(1, 10000) AS j RETURN sum(sin(toFloat(i * j))) AS total";
 
   private final QueryAdmissionGate gate = QueryAdmissionGate.getInstance();
 
@@ -149,6 +156,144 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
     rollback(blocking, transaction);
   }
 
+  // Regression: #14732
+  /**
+   * A client that closes a stream it has not read to its end gives up on a read, which leaves nothing half applied in its
+   * transaction: the stream stops and frees its slot, and the transaction stays open, so the write made before the stream is
+   * committed. The Java client cancels a stream it closes early, so ending the transaction here lost every
+   * {@code try (rs = queryStream(...)) { rs.next(); }} inside {@code begin()}.
+   */
+  @Test
+  void aCancelledStreamQueryKeepsItsTransactionAndTheEarlierWriteCommits() throws Exception {
+    final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking = blockingStub();
+    final TransactionContext transaction = beginWithMarker(blocking);
+
+    final int baseline = gate.getRunning();
+    final StalledClient<StreamQueryRequest, QueryResult> client = new StalledClient<>();
+    stub.streamQuery(streamQuery("SELECT FROM " + DOCUMENT_TYPE + " ORDER BY i", transaction), client);
+    cancelAndAssertTheStreamIsGone(client, baseline);
+
+    assertThat(countMarkers(blocking, transaction)).as("the transaction still answers, and still holds its write").isEqualTo(1);
+    assertThat(commit(blocking, transaction).getCommitted()).as("the cancelled read did not end the transaction").isTrue();
+    assertThat(countMarkers(blocking, null)).as("the write made before the stream is committed").isEqualTo(1);
+  }
+
+  // Regression: #14732
+  /**
+   * A read whose deadline expires while it waits behind a stream of the same transaction is a read its client gave up on, like
+   * a cancelled one: the transaction stays open and commits the write made before both.
+   */
+  @Test
+  void aReadWhoseDeadlineExpiresBehindAStreamKeepsTheTransaction() throws Exception {
+    final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking = blockingStub();
+    final TransactionContext transaction = beginWithMarker(blocking);
+
+    final int baseline = gate.getRunning();
+    final StalledClient<StreamQueryRequest, QueryResult> client = new StalledClient<>();
+    stub.streamQuery(streamQuery("SELECT FROM " + DOCUMENT_TYPE + " ORDER BY i", transaction), client);
+    assertThat(client.firstMessage.await(30, TimeUnit.SECONDS)).as("the stream answered a first batch").isTrue();
+
+    // The stream holds the transaction's thread, so this read waits behind it until its deadline expires
+    assertThatThrownBy(() -> blocking.withDeadlineAfter(1, TimeUnit.SECONDS).executeQuery(ExecuteQueryRequest.newBuilder()
+        .setDatabase(getDatabaseName())
+        .setCredentials(credentials())
+        .setTransaction(transaction)
+        .setQuery("SELECT 1")
+        .build())).satisfies(
+        e -> assertThat(((StatusRuntimeException) e).getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+
+    client.cancel();
+    awaitNothingRunning(baseline, Duration.ofSeconds(10));
+
+    assertThat(commit(blocking, transaction).getCommitted()).as("the read the client gave up on did not end the transaction")
+        .isTrue();
+    assertThat(countMarkers(blocking, null)).as("the write made before the reads is committed").isEqualTo(1);
+  }
+
+  // Regression: #14732
+  /**
+   * The same statement as {@link #aCommandWhoseDeadlineExpiresStillEndsTheTransaction()}, sent as a query: a read stopped
+   * inside the engine, where it fails with the termination rather than returning, still keeps the transaction its client gave
+   * up on.
+   */
+  @Test
+  void aQueryWhoseDeadlineExpiresInsideTheEngineKeepsTheTransaction() throws Exception {
+    final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking = blockingStub();
+    final TransactionContext transaction = beginWithMarker(blocking);
+    final int baseline = gate.getRunning();
+
+    assertThatThrownBy(() -> blocking.withDeadlineAfter(1, TimeUnit.SECONDS).executeQuery(ExecuteQueryRequest.newBuilder()
+        .setDatabase(getDatabaseName())
+        .setCredentials(credentials())
+        .setTransaction(transaction)
+        .setLanguage("opencypher")
+        .setQuery(LONG_CYPHER)
+        .build())).satisfies(
+        e -> assertThat(((StatusRuntimeException) e).getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+    awaitNothingRunning(baseline, Duration.ofSeconds(30));
+
+    assertThat(commit(blocking, transaction).getCommitted()).as("the read the client gave up on did not end the transaction")
+        .isTrue();
+    assertThat(countMarkers(blocking, null)).as("the write made before the read is committed").isEqualTo(1);
+  }
+
+  // Regression: #14732
+  /**
+   * A statement sent as a command may write, so a client that gives up on it still ends its transaction (issue #9689): what it
+   * left half applied must not be published by a later commit, and neither is the write made before it.
+   */
+  @Test
+  void aCommandWhoseDeadlineExpiresStillEndsTheTransaction() throws Exception {
+    final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking = blockingStub();
+    final TransactionContext transaction = beginWithMarker(blocking);
+    final int baseline = gate.getRunning();
+
+    assertThatThrownBy(() -> blocking.withDeadlineAfter(1, TimeUnit.SECONDS).executeCommand(ExecuteCommandRequest.newBuilder()
+        .setDatabase(getDatabaseName())
+        .setCredentials(credentials())
+        .setTransaction(transaction)
+        .setLanguage("opencypher")
+        .setCommand(LONG_CYPHER)
+        .build())).satisfies(
+        e -> assertThat(((StatusRuntimeException) e).getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+    // the statement stops at its next check, and only the end of the statement ends the transaction
+    awaitNothingRunning(baseline, Duration.ofSeconds(30));
+
+    assertThat(commit(blocking, transaction).getCommitted()).as("the command the client gave up on ended the transaction")
+        .isFalse();
+    assertThat(countMarkers(blocking, null)).as("nothing of the ended transaction is published").isZero();
+  }
+
+  // Regression: #14732
+  /**
+   * Only the client of the call giving up keeps the transaction: a read anybody else terminates still ends it (issue #9689).
+   * The stream is terminated here under a name that reads exactly as the one recorded for a client that gave up, which a user
+   * may well be called: that text does not tell who stopped the read. The client cancels afterwards, and the first terminate
+   * is the one that counts.
+   */
+  @Test
+  void aStreamTerminatedUnderTheNameOfAClientThatGaveUpStillEndsTheTransaction() throws Exception {
+    final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking = blockingStub();
+    final TransactionContext transaction = beginWithMarker(blocking);
+
+    final int baseline = gate.getRunning();
+    final StalledClient<StreamQueryRequest, QueryResult> client = new StalledClient<>();
+    stub.streamQuery(streamQuery("SELECT FROM " + DOCUMENT_TYPE + " ORDER BY i", transaction), client);
+    assertThat(client.firstMessage.await(30, TimeUnit.SECONDS)).as("the stream answered a first batch").isTrue();
+
+    final List<RunningQuery> running = getServer(0).getRunningQueries().getRunning();
+    assertThat(running).as("the stream is still running when it is terminated").hasSize(1);
+    assertThat(running.getFirst().terminate("client (call cancelled)")).as("the stream had not been terminated before").isTrue();
+
+    // The stream waits for its client, where it sees a cancel: by then it is a statement somebody else has terminated
+    client.cancel();
+    assertThat(client.closed.await(30, TimeUnit.SECONDS)).as("the client saw its call end").isTrue();
+    awaitNothingRunning(baseline, Duration.ofSeconds(10));
+
+    assertThat(commit(blocking, transaction).getCommitted()).as("the read somebody else terminated ended the transaction").isFalse();
+    assertThat(countMarkers(blocking, null)).as("nothing of the ended transaction is published").isZero();
+  }
+
   @Test
   void aCancelledTimeSeriesQueryStopsAndLeavesNoRunningQuery() throws Exception {
     createSeries();
@@ -174,6 +319,44 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
     if (transaction != null)
       request.setTransaction(transaction);
     return request.build();
+  }
+
+  private ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blockingStub() {
+    return ArcadeDbServiceGrpc.newBlockingStub(channel).withInterceptors(authentication());
+  }
+
+  /** Begins a transaction and writes in it the row {@link #countMarkers} counts. */
+  private TransactionContext beginWithMarker(final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking) {
+    final TransactionContext transaction = TransactionContext.newBuilder()
+        .setTransactionId(blocking.beginTransaction(
+            BeginTransactionRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials()).build()).getTransactionId())
+        .setDatabase(getDatabaseName())
+        .build();
+    blocking.executeCommand(ExecuteCommandRequest.newBuilder()
+        .setDatabase(getDatabaseName())
+        .setCredentials(credentials())
+        .setTransaction(transaction)
+        .setCommand("INSERT INTO " + DOCUMENT_TYPE + " SET i = -1, pad = '" + UNCOMMITTED_PAD + "'")
+        .build());
+    return transaction;
+  }
+
+  /** The rows the marker write stored, read inside {@code transaction}, or outside any when it is null. */
+  private long countMarkers(final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking, final TransactionContext transaction) {
+    final ExecuteQueryRequest.Builder request = ExecuteQueryRequest.newBuilder()
+        .setDatabase(getDatabaseName())
+        .setCredentials(credentials())
+        .setQuery("SELECT count(*) AS c FROM " + DOCUMENT_TYPE + " WHERE i = -1");
+    if (transaction != null)
+      request.setTransaction(transaction);
+    return blocking.withDeadlineAfter(30, TimeUnit.SECONDS).executeQuery(request.build()).getResults(0).getRecords(0)
+        .getPropertiesMap().get("c").getInt64Value();
+  }
+
+  private CommitTransactionResponse commit(final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking,
+      final TransactionContext transaction) {
+    return blocking.withDeadlineAfter(30, TimeUnit.SECONDS).commitTransaction(
+        CommitTransactionRequest.newBuilder().setCredentials(credentials()).setTransaction(transaction).build());
   }
 
   private void rollback(final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking, final TransactionContext transaction) {
@@ -215,21 +398,28 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
   }
 
   /**
-   * The client has its first batch and reads no more, so the server is blocked on the transport: the stream is listed and holds
-   * a slot of the admission gate, which is checked before the cancel. After it the call must end CANCELLED, and the stream must
-   * leave the list and give its slot back.
+   * The client has its first batch and reads no more, so the server is blocked on the transport: the stream is listed, which is
+   * checked before the cancel. After it the call must end CANCELLED, and the stream must leave the list and hold no slot of the
+   * admission gate.
    */
   private void cancelAndAssertTheStreamIsGone(final StalledClient<?, ?> client, final int baseline) throws InterruptedException {
     assertThat(client.firstMessage.await(30, TimeUnit.SECONDS)).as("the stream answered a first batch").isTrue();
     assertThat(getServer(0).getRunningQueries().getRunning()).as("the stream is still running when the client cancels").hasSize(1);
-    assertThat(gate.getRunning()).as("the running stream holds a slot of the admission gate").isEqualTo(baseline + 1);
+    // A stream that waits for its client does no work: it holds no slot, which is what other requests would queue behind
+    await().atMost(Duration.ofSeconds(10)).untilAsserted(
+        () -> assertThat(gate.getRunning()).as("the waiting stream holds a slot of the admission gate").isEqualTo(baseline));
 
     client.cancel();
 
     assertThat(client.closed.await(30, TimeUnit.SECONDS)).as("the client saw its call end").isTrue();
     assertThat(client.terminal.getCode()).as("the call ended by the client's cancel, not by the server finishing or failing")
         .isEqualTo(Status.Code.CANCELLED);
-    await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+    awaitNothingRunning(baseline, Duration.ofSeconds(10));
+  }
+
+  /** The work the client gave up on leaves the list of running statements and gives its slot of the admission gate back. */
+  private void awaitNothingRunning(final int baseline, final Duration atMost) {
+    await().atMost(atMost).untilAsserted(() -> {
       assertThat(getServer(0).getRunningQueries().getRunning())
           .as("the cancelled stream is still running on the server, holding its admission slot").isEmpty();
       assertThat(gate.getRunning()).as("the cancelled stream still holds its slot of the admission gate").isEqualTo(baseline);
