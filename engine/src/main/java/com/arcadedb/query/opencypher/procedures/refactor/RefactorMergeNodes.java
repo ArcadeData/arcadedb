@@ -464,9 +464,9 @@ public class RefactorMergeNodes implements CypherProcedure {
       final boolean outgoing = self.equals(edge.getOut());
       final boolean loop = outgoing && self.equals(edge.getIn());
       if (loop && isLightweight(edge)) {
-        // The lightweight loops of a type are all the same triple: as many as the merge created become one, whichever they are
-        final int createdOfType = createdLoops.lightweightByType.getOrDefault(edge.getTypeName(), 0);
-        if (!selfRelationships.preserveExisting || createdOfType > 1 || (createdOfType > 0 && !selfRelationships.produce)) {
+        // The lightweight loops of a type are all the same triple: as many as the merge created become one, whichever they are. A
+        // single created one is collected too: a record-backed loop the merge created takes it, and produceSelfRel false drops it
+        if (!selfRelationships.preserveExisting || createdLoops.lightweightByType.containsKey(edge.getTypeName())) {
           if (lightweightLoops == null)
             lightweightLoops = new LinkedHashMap<>();
           lightweightLoops.computeIfAbsent(edge.getTypeName(), k -> new ArrayList<>()).add(edge);
@@ -519,9 +519,10 @@ public class RefactorMergeNodes implements CypherProcedure {
         final int toDelete;
         if (!selfRelationships.produce)
           toDelete = inPlay;
-        else if (!selfRelationships.preserveExisting && groups.containsKey(new EdgeGroupKey(entry.getKey(), EdgeGroupKey.LOOP, null)))
-          // The loops of a type are one group whichever way they are stored: a record-backed loop of the type that stays (its
-          // properties survive) takes every lightweight one with it, as the lightweight loops are the same triple
+        else if (groups.containsKey(new EdgeGroupKey(entry.getKey(), EdgeGroupKey.LOOP, null)))
+          // The loops of a type are one group whichever way they are stored: a record-backed loop of the type that is in play too (one
+          // the merge created, or any when the existing ones are not preserved) stays, as its properties survive, and takes every
+          // lightweight one in play with it
           toDelete = inPlay;
         else
           toDelete = inPlay - 1;

@@ -1418,6 +1418,43 @@ class RefactorMergeNodesTest {
     // Regression: #14664
     @Test
     @SuppressWarnings("deprecation")
+    void aRecordBackedAndTheLightweightLoopsTheMergeCreatedBecomeOne() {
+      database.command("sql", "CREATE EDGE TYPE R");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (a)-[:R {w:1}]->(b)");
+      database.transaction(() -> {
+        vertex("b").newLightEdge("R", vertex("a"));
+        vertex("b").newLightEdge("R", vertex("a"));
+      });
+
+      merge("{properties:'discard', mergeRels:true}");
+
+      assertNoAbsorbedNodeLeft();
+      assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).as("one loop, whichever way each was stored").isEqualTo(1L);
+      assertThat(count("MATCH (x:P)-[r:R {w:1}]->(y:P) WHERE x = y")).as("the record-backed one stays, with its properties").isEqualTo(1L);
+    }
+
+    // Regression: #14664
+    @Test
+    @SuppressWarnings("deprecation")
+    void aRecordBackedLoopTheMergeCreatedTakesTheOnlyLightweightOneAndLeavesTheLoopOfTheSurvivor() {
+      database.command("sql", "CREATE EDGE TYPE R");
+      run("CREATE (a:P {k:'a'}), (b:P {k:'b'}), (a)-[:R {w:1}]->(b)");
+      database.transaction(() -> {
+        vertex("a").newLightEdge("R", vertex("a"));
+        vertex("b").newLightEdge("R", vertex("a"));
+      });
+
+      merge("{properties:'discard', mergeRels:true}");
+
+      assertNoAbsorbedNodeLeft();
+      // the lightweight loop the survivor had, and the one the two created loops became
+      assertThat(count("MATCH (x:P)-[r:R]->(y:P) WHERE x = y")).isEqualTo(2L);
+      assertThat(count("MATCH (x:P)-[r:R {w:1}]->(y:P) WHERE x = y")).isEqualTo(1L);
+    }
+
+    // Regression: #14664
+    @Test
+    @SuppressWarnings("deprecation")
     void theLightweightLoopOfAnAbsorbedNodeIsNotCarriedOverWithoutMergeRels() {
       database.command("sql", "CREATE EDGE TYPE R");
       run("CREATE (a:P {k:'a'}), (b:P {k:'b'})");
