@@ -429,9 +429,12 @@ public class TransactionContext implements Transaction {
   // apart from commitCount because the two answer different questions: both make a block unsafe to replay, but only a local commit
   // publishes the writes buffered HERE, which the async worker's shared batch must otherwise keep tracking (see getLocalCommitCount)
   private       long                                 writesCommittedByAnotherNode = 0;
+  // Blocks of a SQL script nested above this context that committed writes (issue #14780). Apart from commitCount for the same
+  // reason as writesCommittedByAnotherNode: the commit published the nested block's writes, not the ones buffered here
+  private       long                                 nestedBlockCommits           = 0;
   // Schema changes of this context's blocks (issue #14550): a schema statement is not part of the transaction, so no rollback takes it
   // back and a block that made one is unsafe to replay. Kept apart from commitCount for the reason above: no buffered write was published
-  private       long                                 schemaChanges         = 0;
+  private       long                                 schemaChanges                = 0;
   // The edges of unidirectional types this context's transactions created or deleted, for the queries that read their
   // incoming side (issue #8625). Created on the first such change; outlives the transaction, like the context.
   private       UnidirectionalEdgeChanges            unidirectionalEdgeChanges;
@@ -715,12 +718,14 @@ public class TransactionContext implements Transaction {
    * It also counts the writes of the block another node committed (issue #12635, see
    * {@link #reportWriteCommittedByAnotherNode()}): those are durable too, so the block must not be replayed either. And the
    * schema changes the block made (issue #14550, see {@link #reportSchemaChange()}): the rollback does not take them back.
+   * <p>
+   * And the blocks of a SQL script nested above it that committed writes (issue #14780, see {@link #reportCommitOfNestedBlock()}).
    *
-   * @return the number of transactions committed under this context so far, plus the writes another node committed for it and the
-   * schema changes made under it
+   * @return the number of transactions committed under this context so far, plus the writes another node or a nested script block
+   * committed for it and the schema changes made under it
    */
   public long getCommitCount() {
-    return commitCount + writesCommittedByAnotherNode + schemaChanges;
+    return commitCount + writesCommittedByAnotherNode + nestedBlockCommits + schemaChanges;
   }
 
   /**
@@ -758,6 +763,16 @@ public class TransactionContext implements Transaction {
    */
   public void reportBatchBoundaryOfNestedTransaction() {
     ++commitCount;
+  }
+
+  /**
+   * Records on THIS context that a {@code BEGIN ... COMMIT} block of a SQL script, nested above it, committed writes (issue #14780).
+   * Called by the script's {@code COMMIT} on every transaction still stacked under the one it closed. A retry loop around the script
+   * samples one of them, and the commit popped the context whose count moved, so the loop replayed the script and committed the
+   * block a second time. Not counted by {@link #getLocalCommitCount()}: the writes buffered in THIS context are still uncommitted.
+   */
+  public void reportCommitOfNestedBlock() {
+    ++nestedBlockCommits;
   }
 
   /**
