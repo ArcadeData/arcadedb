@@ -116,24 +116,31 @@ class ProductSearchShortfallTest extends TestHelper {
       assertThat(searchIds("Dup[v]", distinct[0], 1000, "{rerank: " + rerank + "}")).as("search %d", search).hasSize(600);
   }
 
-  /** A codebook of two clusters per subspace gives most vectors the same codes. */
+  /**
+   * A codebook of two clusters per subspace gives most vectors the same codes. Whether a walk misses a node depends on the graph the
+   * multi-threaded build produces, which leaves one short about half the time, so several indexes are searched.
+   */
   @ParameterizedTest
   @ValueSource(ints = { 0, 10 })
   void aSearchWithASmallCodebookAnswersEveryRecord(final int rerank) {
-    database.command("sql", "create document type Small buckets 1");
-    database.command("sql", "create property Small.id INTEGER");
-    database.command("sql", "create property Small.v ARRAY_OF_FLOATS");
-    final Random random = new Random(5);
-    database.transaction(() -> {
-      for (int i = 0; i < 300; i++)
-        database.newDocument("Small").set("id", i).set("v", gaussian(random)).save();
-    });
-    database.command("sql", "create index on Small (v) LSM_VECTOR METADATA {dimensions: " + DIMENSIONS
-        + ", quantization: 'PRODUCT', pqClusters: 2}");
+    for (int seed = 1; seed <= 8; seed++) {
+      final String type = "Small" + seed;
+      database.command("sql", "create document type " + type + " buckets 1");
+      database.command("sql", "create property " + type + ".id INTEGER");
+      database.command("sql", "create property " + type + ".v ARRAY_OF_FLOATS");
+      final Random random = new Random(seed);
+      database.transaction(() -> {
+        for (int i = 0; i < 300; i++)
+          database.newDocument(type).set("id", i).set("v", gaussian(random)).save();
+      });
+      database.command("sql", "create index on " + type + " (v) LSM_VECTOR METADATA {dimensions: " + DIMENSIONS
+          + ", quantization: 'PRODUCT', pqClusters: 2}");
 
-    final float[] query = gaussian(random);
-    for (int search = 0; search < 3; search++)
-      assertThat(searchIds("Small[v]", query, 1000, "{rerank: " + rerank + "}")).as("search %d", search).hasSize(300);
+      final float[] query = gaussian(random);
+      for (int search = 0; search < 3; search++)
+        assertThat(searchIds(type + "[v]", query, 1000, "{rerank: " + rerank + "}")).as("index %d, search %d", seed, search)
+            .hasSize(300);
+    }
   }
 
   /** The rows the calling transaction wrote and has not committed are counted in the answer a short walk is completed to. */
