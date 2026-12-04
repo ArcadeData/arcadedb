@@ -272,6 +272,37 @@ class NonSelectSubStatementTest extends TestHelper {
     assertThat(logs("nested[0].n")).containsExactly("a", "b", "c", "d");
   }
 
+  /**
+   * A sub-query of the INSERT body runs in a context of the INSERT, which holds no row of its own: one $parent from there
+   * reads the outer row, and the INSERT runs for each of them.
+   */
+  @Test
+  void aParentReadInASubQueryOfTheBodyOfANestedInsertCorrelatesIt() {
+    database.transaction(() -> run("SELECT (INSERT INTO Log SET who = (SELECT $parent.$current.name AS n)[0].n) AS l FROM Person"));
+
+    assertThat(logs("who")).containsExactly("a", "b", "c", "d");
+  }
+
+  /**
+   * A source SELECT with no FROM still holds a row, the empty one it projects: one $parent from a sub-query of it reads that
+   * row, not the outer one, and the INSERT runs once.
+   */
+  @Test
+  void aParentReadInASubQueryOfASourceQueryWithoutTargetDoesNotCorrelateIt() {
+    database.transaction(() -> run("SELECT (INSERT INTO Log SELECT (SELECT $parent.$current.name AS n)[0].n AS who) AS l FROM Person"));
+
+    assertThat(count("SELECT count(*) AS c FROM Log")).isEqualTo(1);
+  }
+
+  /** One level deeper, $parent reads the row of the body's own sub-query: the INSERT runs once. */
+  @Test
+  void aParentReadInsideASubQueryOfTheBodyOfANestedInsertDoesNotCorrelateIt() {
+    database.transaction(() -> run(
+        "SELECT (INSERT INTO Log SET names = (SELECT (SELECT $parent.$current.name AS n)[0].n AS m FROM Person)) AS l FROM Person"));
+
+    assertThat(count("SELECT count(*) AS c FROM Log")).isEqualTo(1);
+  }
+
   @Test
   void anInsertIsCorrelatedOnlyWhenItReadsTheOuterRow() {
     final DatabaseInternal db = (DatabaseInternal) database;
@@ -281,13 +312,17 @@ class NonSelectSubStatementTest extends TestHelper {
         "INSERT INTO Log SELECT name AS who FROM Person WHERE name = $parent.$current.name",
         "INSERT INTO Log SELECT (SELECT $parent.$parent.$current.name AS n) AS nested FROM Person",
         "INSERT INTO Log SELECT FROM (SELECT FROM Person WHERE name = $parent.$parent.$current.name)",
-        "INSERT INTO Log SELECT ($parent.$current.name) AS who FROM Person" })
+        "INSERT INTO Log SELECT ($parent.$current.name) AS who FROM Person", "INSERT INTO Log SET who = (SELECT $parent.$current.name AS n)",
+        "INSERT INTO Log SET who = (SELECT name FROM Person WHERE name = $parent.$current.name)",
+        "INSERT INTO Log SET who = (INSERT INTO Log SET n = $parent.$current.name)",
+        "INSERT INTO Log SET who = (SELECT (SELECT $parent.$parent.$current.name AS n) AS m FROM Person)" })
       assertThat(db.getStatementCache().get(sql).refersToParent()).as(sql).isTrue();
     for (final String sql : new String[] { "INSERT INTO Log SET who = 'x'", "INSERT INTO Log SET who = '$parent'", "INSERT INTO Log SET who = $parentId",
         "INSERT INTO Log SET `see $parent` = 1", "INSERT INTO Log SELECT name AS who FROM Person",
         "INSERT INTO Log SELECT '$parent' AS who FROM Person", "INSERT INTO Log SELECT (SELECT $parent.$current.name AS n) AS nested FROM Person",
         "INSERT INTO Log SELECT name AS who FROM Person LET $n = (SELECT $parent.$current.name AS n)",
-        "INSERT INTO Log SELECT FROM (SELECT FROM Person WHERE name = $parent.$current.name)" })
+        "INSERT INTO Log SET names = (SELECT (SELECT $parent.$current.name AS n) AS m FROM Person)",
+        "INSERT INTO Log SELECT (INSERT INTO Log SET n = $parent.$current.name) AS who FROM Person" })
       assertThat(db.getStatementCache().get(sql).refersToParent()).as(sql).isFalse();
   }
 }

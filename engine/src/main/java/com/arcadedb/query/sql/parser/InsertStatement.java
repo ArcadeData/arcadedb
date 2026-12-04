@@ -99,33 +99,38 @@ public class InsertStatement extends Statement {
   }
 
   /**
-   * Correlated when the INSERT reads the record of the enclosing query (issue #15255). Every part but the source query is
-   * read as a CREATE VERTEX reads its own ({@link #namesParentVariable(String)}). The source query runs in the context of
-   * the INSERT, so a {@code $parent} it names directly reaches the enclosing query, while one inside a sub-query of it
-   * reaches the source query's row first: there it counts only as part of a chain long enough to climb out of it
-   * ({@link #sourceQueryReadsOuterRow(String)}), so {@code INSERT INTO Log SELECT (SELECT $parent.$current.name AS n) AS nested
-   * FROM Person} keeps running once.
+   * Correlated when the INSERT reads the record of the enclosing query (issue #15255).
+   * <p>
+   * Where a {@code $parent} lands depends on the contexts between it and the enclosing query, and on whether they hold a row:
+   * {@code $parent} climbs one context per name, and {@code $current} is then looked up from there through the parent chain
+   * ({@code BasicCommandContext}). The INSERT's own context holds no row, so a {@code $parent} in its body, or in a sub-query
+   * right inside its body, reads the enclosing row. Its source query runs in that same context but holds the row it projects,
+   * so a {@code $parent} in a sub-query of the source query reads that row:
+   * {@code INSERT INTO Log SELECT (SELECT $parent.$current.name AS n) AS nested FROM Person} keeps running once.
    */
   @Override
   public boolean refersToParent() {
     if (selectStatement == null)
-      return namesParentVariable();
+      return readsEnclosingRow(toString(), false);
 
     final StringBuilder builder = new StringBuilder();
     toStringWithoutSourceQuery(null, builder);
-    return namesParentVariable(builder.toString()) || sourceQueryReadsOuterRow(selectStatement.toString());
+    return readsEnclosingRow(builder.toString(), false) || readsEnclosingRow(selectStatement.toString(), true);
   }
 
   /**
-   * True when {@code text}, the rendered source query of an INSERT, reads the record of the query that encloses the INSERT:
-   * a {@code $parent} chain at sub-query depth {@code d} (0 for the source query itself) climbs out of it when it names
-   * {@code $parent} more than {@code d} times in a row. A sub-query is a parenthesis that opens with a statement keyword
-   * (none of them can be an identifier, so a parenthesized expression never reads as one), and literals and back-quoted
-   * identifiers are skipped as {@link #namesParentVariable(String)} skips them. A literal left open means the text was not
-   * read the way the parser reads it: the answer is then the cautious one.
+   * True when {@code text}, a rendered part of an INSERT, reads the record of the query that encloses the INSERT.
+   * {@code holdsRow} tells whether the context the text runs in holds a row (the source query does, the rest of the INSERT
+   * does not); every sub-query does. A {@code $parent} chain at sub-query depth {@code d} therefore reaches the enclosing
+   * row when it names {@code $parent} more than {@code d} times in a row, or exactly {@code d} times when it lands on a
+   * context with no row. A sub-query is a parenthesis that opens with a statement keyword (none of them can be an
+   * identifier, so a parenthesized expression never reads as one); literals and back-quoted identifiers are skipped as
+   * {@link #namesParentVariable(String)} skips them. A literal left open means the text was not read the way the parser reads
+   * it: the answer is then the cautious one.
    */
-  static boolean sourceQueryReadsOuterRow(final String text) {
+  static boolean readsEnclosingRow(final String text, final boolean holdsRow) {
     final int length = text.length();
+    final int reach = holdsRow ? 0 : 1;
     // one entry per open parenthesis: whether it opens a sub-query
     boolean[] subQueryParentheses = new boolean[8];
     int open = 0;
@@ -166,7 +171,7 @@ public class InsertStatement extends Statement {
           chain++;
           end = next;
         }
-        if (chain > depth)
+        if (chain + reach > depth)
           return true;
         i = end - 1;
       }
