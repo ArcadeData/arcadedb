@@ -102,6 +102,47 @@ class Issue14765OrderBySubTypeConstraintTest extends TestHelper {
     assertThat(SelectExecutionPlanner.everyRecordHoldsAValue(database.getSchema().getType("Q"), "r")).isTrue();
   }
 
+  /**
+   * The openCypher count push-down reads {@code p1.id <> p3.id} as {@code p1 <> p3} when the property is unique and never null over
+   * the label's type. A sub type that declares the property itself without the constraint holds vertices without it, for which the
+   * property inequality is null (the row is dropped) while the node inequality is true.
+   */
+  @Test
+  void countPushDownDoesNotReadAPropertyInequalityAsTheNodeInequality() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE VERTEX TYPE Person");
+      database.command("sql", "CREATE PROPERTY Person.id LONG (MANDATORY true, NOTNULL true)");
+      database.command("sql", "CREATE INDEX ON Person (id) UNIQUE");
+      database.command("sql", "CREATE VERTEX TYPE Kid");
+      database.command("sql", "CREATE PROPERTY Kid.id LONG");
+      database.command("sql", "ALTER TYPE Kid SUPERTYPE +Person");
+      database.command("sql", "CREATE VERTEX TYPE Tag");
+      database.command("sql", "CREATE EDGE TYPE KNOWS");
+      database.command("sql", "CREATE EDGE TYPE HAS_INTEREST");
+      database.command("sql", "CREATE VERTEX Person SET id = 1");
+      database.command("sql", "CREATE VERTEX Person SET id = 2");
+      database.command("sql", "CREATE VERTEX Kid SET name = 'k1'");
+      database.command("sql", "CREATE VERTEX Kid SET name = 'k2'");
+      database.command("sql", "CREATE VERTEX Tag");
+      database.command("sql", "CREATE EDGE KNOWS FROM (SELECT FROM Person WHERE id = 1) TO (SELECT FROM Person WHERE id = 2)");
+      database.command("sql", "CREATE EDGE KNOWS FROM (SELECT FROM Person WHERE id = 2) TO (SELECT FROM Kid WHERE name = 'k1')");
+      database.command("sql", "CREATE EDGE KNOWS FROM (SELECT FROM Person WHERE id = 2) TO (SELECT FROM Kid WHERE name = 'k2')");
+      database.command("sql", "CREATE EDGE HAS_INTEREST FROM (SELECT FROM Person) TO (SELECT FROM Tag)");
+    });
+    assertThat(SelectExecutionPlanner.everyRecordHoldsAValue(database.getSchema().getType("Person"), "id")).isFalse();
+
+    final String chain = "MATCH (p1:Person)-[:KNOWS]-(p2:Person)-[:KNOWS]-(p3:Person)-[:HAS_INTEREST]->(t:Tag) WHERE NOT (p1)-[:KNOWS]-(p3) AND ";
+    // every chain has a Kid at one end at least: the node inequality holds for all 6, the id inequality for none
+    assertThat(count(chain + "p1 <> p3 RETURN count(*) AS n")).isEqualTo(6L);
+    assertThat(count(chain + "p1.id <> p3.id RETURN count(*) AS n")).isZero();
+  }
+
+  private long count(final String query) {
+    try (final ResultSet result = database.query("opencypher", query)) {
+      return ((Number) result.next().getProperty("n")).longValue();
+    }
+  }
+
   private void assertOrderedReadsReturnEveryRecord() {
     final long count = ((Number) database.query("sql", "SELECT count(*) AS n FROM Q").next().getProperty("n")).longValue();
     assertThat(count).isEqualTo(2L);
