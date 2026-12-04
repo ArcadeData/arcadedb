@@ -1125,12 +1125,9 @@ public final class SetClauseApplier {
 
     // Rewrite the vertex under the composite type: the record moves, and the replacement is recorded so this row and
     // every later one follow it. The move copies what the clause wrote to the vertex so far (issue #12824).
-    // The new type may require a property that an item after this one supplies: asked once the clause has applied every item (#14509)
-    final MutableVertex moved = labelReplacements.replace(prepareForLabelMove(vertex), newTypeName, true);
-    movedVertices.add(moved);
-    // A node the statement created keeps being one the statement is still creating when a label moves it to another record (#14551)
-    if (createdRecords != null)
-      createdRecords.moved(originalRid, moved);
+    // The new type may require a property that an item after this one supplies: asked once the clause has applied every item (#14509).
+    // A node or relationship the statement created keeps being one it is still creating when the move gives it a new record (#14551)
+    movedVertices.add(labelReplacements.replace(prepareForLabelMove(vertex), newTypeName, true));
     if (newLabelsCount > 0)
       context.getStatistics().addLabelsAdded(newLabelsCount);
 

@@ -25,6 +25,7 @@ import com.arcadedb.database.RID;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Property;
+import com.arcadedb.utility.RidHashSet;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -46,8 +47,12 @@ import java.util.Set;
  * <p>
  * One instance is held per running <b>statement</b> - {@link #of(CommandContext)} keeps it on the command context - and shared by the
  * bodies of its subqueries through {@link #inherit}. It costs nothing to a statement that creates no such record: a type is looked at
- * once, and only a record of a type with a {@code READONLY} property is remembered, for the length of the statement. Not thread-safe:
- * a statement applies its rows one at a time.
+ * once, and only a record of a type with a {@code READONLY} property is remembered, for the length of the statement, in a primitive
+ * set ({@link RidHashSet}: about 16 bytes a record, where a {@code HashSet<RID>} costs more than 100 and a bulk {@code CREATE} would
+ * hold them all until it ends). Not thread-safe: a statement applies its rows one at a time.
+ * <p>
+ * A label write gives the node a new record and re-creates each of its relationships with a new RID ({@link LabelReplacements#replace}):
+ * the replacement of a record the statement created is the record it is still creating, so {@link #moved} carries the status over.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -57,7 +62,10 @@ public final class CreatedReadonlyRecords {
 
   // The READONLY properties of each type met, by type name: a type is looked at once per statement
   private Map<String, Set<String>> readonlyByType;
-  private Set<RID>                 created;
+  // The last type asked, which a run of records of one type (the usual CREATE or UNWIND) answers without a lookup
+  private DocumentType             lastType;
+  private Set<String>              lastReadonly;
+  private RidHashSet               created;
 
   /**
    * The statement's instance, created on first use. A {@code null} context has no statement to share through, so the caller gets a
@@ -94,16 +102,17 @@ public final class CreatedReadonlyRecords {
    */
   public void register(final Document record) {
     final RID rid = record.getIdentity();
-    if (rid == null || readonlyPropertiesOf(record).isEmpty())
+    // A RID that addresses no record (a lightweight edge: negative position) has no properties, so nothing about it can be refused
+    if (rid == null || rid.getPosition() < 0 || readonlyPropertiesOf(record).isEmpty())
       return;
     if (created == null)
-      created = new HashSet<>();
+      created = new RidHashSet(16);
     created.add(rid);
   }
 
   /** Whether the statement created the record {@code rid} names, and its type has a {@code READONLY} property. */
   public boolean contains(final RID rid) {
-    return created != null && rid != null && created.contains(rid);
+    return created != null && rid != null && rid.getPosition() >= 0 && created.contains(rid);
   }
 
   /** Notes that {@code replacement} holds the identity {@code original} had, which a label write gave to another record. */
@@ -126,9 +135,11 @@ public final class CreatedReadonlyRecords {
   }
 
   private Set<String> readonlyPropertiesOf(final Document record) {
+    final DocumentType type = record.getType();
+    if (type == lastType)
+      return lastReadonly;
     if (readonlyByType == null)
       readonlyByType = new HashMap<>(4);
-    final DocumentType type = record.getType();
     Set<String> names = readonlyByType.get(type.getName());
     if (names == null) {
       Set<String> found = null;
@@ -141,6 +152,8 @@ public final class CreatedReadonlyRecords {
       names = found != null ? found : NONE;
       readonlyByType.put(type.getName(), names);
     }
+    lastType = type;
+    lastReadonly = names;
     return names;
   }
 }

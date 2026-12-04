@@ -668,8 +668,10 @@ public final class LabelReplacements {
     // The delete also deletes every edge collected above, on both of its endpoints
     vertex.delete();
 
+    // The records the statement created whose type has a READONLY property: a replacement of one is still being created by it (#14551)
+    final CreatedReadonlyRecords createdRecords = CreatedReadonlyRecords.existing(owner);
     try (final DocumentValidator.ExistenceDeferral ignored = deferExistenceChecks ? DocumentValidator.deferExistenceChecks(newVertex) : null) {
-      writeReplacement(database, newVertex, originalRid, toMigrate);
+      writeReplacement(database, newVertex, originalRid, toMigrate, createdRecords);
     }
     final long migratedEdges = toMigrate.size();
 
@@ -696,8 +698,10 @@ public final class LabelReplacements {
 
   /** Saves the replacement of a vertex that was just deleted and re-creates its edges on it, as {@link #replace} left them to do. */
   private void writeReplacement(final Database database, final MutableVertex newVertex, final RID originalRid,
-      final List<EdgeToMigrate> toMigrate) {
+      final List<EdgeToMigrate> toMigrate, final CreatedReadonlyRecords createdRecords) {
     newVertex.save();
+    if (createdRecords != null)
+      createdRecords.moved(originalRid, newVertex);
     // The vertex at the other end of each edge is named by the RID read from the edge list, before this vertex was created. When a
     // concurrent label write moved that vertex and committed, its RID is free, and the new vertex can have taken it: the edges
     // would then join the new vertex to itself, and the commit accepts them (a vertex created on a RID freed since the transaction
@@ -727,6 +731,8 @@ public final class LabelReplacements {
         // The source is loaded after the delete, which rewrote its edge list
         replacement = edge.from.asVertex(true).newEdge(edge.typeName, newVertex, edge.properties);
       track(edge.original, replacement);
+      if (createdRecords != null)
+        createdRecords.moved(edge.original.getIdentity(), replacement);
     }
   }
 

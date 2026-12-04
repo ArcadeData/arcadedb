@@ -1513,6 +1513,47 @@ class CypherSetWriteRegressionTest {
 
     // Regression: #14551
     @Test
+    void aRelationshipTheLabelMoveCreatedAgainIsStillBeingCreated() {
+      // The label write gives the node a new record and re-creates each of its relationships with a new RID: the relationship the
+      // statement created is still the one it is creating, whichever end moves and whether or not the SET is folded into the CREATE
+      assertThat(readonlyOf("CREATE (a:P {k:1})-[e:E]->(b:P {k:2}) WITH a, e SET a:Q, e.r = 'x' RETURN e.r AS r")).isEqualTo("x");
+      assertThat(readonlyOf("CREATE (a:P {k:3})-[e:E]->(b:P {k:4}) SET a:Q, e.r = 'y' RETURN e.r AS r")).isEqualTo("y");
+      assertThat(readonlyOf("CREATE (a:P {k:5})<-[e:E]-(b:P {k:6}) WITH b, e SET b:Q, e.r = b.k + '' RETURN e.r AS r")).isEqualTo("6");
+      assertThat(readonlyOf("CREATE (a:P {k:7})-[e:E]->(a) WITH a, e SET a:Q, e.r = 'loop' RETURN e.r AS r")).isEqualTo("loop");
+      final List<String> stored = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", "MATCH ()-[e:E]->() RETURN e.r AS r ORDER BY r")) {
+        while (rs.hasNext())
+          stored.add(rs.next().getProperty("r"));
+      }
+      assertThat(stored).containsExactly("6", "loop", "x", "y");
+    }
+
+    // Regression: #14551
+    @Test
+    void aNodeTheStatementMovesByRemovingALabelIsStillBeingCreated() {
+      // REMOVE n:Label moves the node to a new record the same way SET n:Label does
+      assertThat(readonlyOf("CREATE (v:V:W {k:'rm'}) REMOVE v:W WITH v SET v.r = v.k + '!' RETURN v.r AS r")).isEqualTo("rm!");
+      assertThat(readonlyOf("CREATE (a:P {k:1})-[e:E]->(b:V:W {k:'end'}) REMOVE b:W WITH e SET e.r = 'z' RETURN e.r AS r")).isEqualTo("z");
+      assertThat(stored("rm")).isEqualTo("rm!");
+    }
+
+    // Regression: #14551
+    @Test
+    void aRelationshipOfAnOldNodeTheLabelMoveCreatedAgainIsStillRefused() {
+      database.transaction(() -> database.command("opencypher", "CREATE (a:P {k:'old'})-[e:E {r:'x'}]->(b:P {k:'other'})").close());
+
+      final Throwable thrown = catchThrowable(() -> database.transaction(
+          () -> database.command("opencypher", "MATCH (a:P {k:'old'})-[e:E]->() SET a:Q, e.r = 'y'").close()));
+
+      assertThat(rootValidation(thrown)).as("%s", thrown).isNotNull();
+      assertThat(rootValidation(thrown).getMessage()).contains("immutable");
+      try (final ResultSet rs = database.query("opencypher", "MATCH (:P {k:'old'})-[e:E]->() RETURN e.r AS r")) {
+        assertThat(rs.next().<String>getProperty("r")).isEqualTo("x");
+      }
+    }
+
+    // Regression: #14551
+    @Test
     void aNodeTheStatementCreatedIsCompletedByTheBodyOfACallToo() {
       assertThat(readonlyOf("CREATE (v:V {k:'c'}) WITH v CALL { WITH v SET v.r = v.k + '!' RETURN 1 AS done } RETURN v.r AS r"))
           .isEqualTo("c!");
