@@ -65,12 +65,15 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.OffsetTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Calendar;
 import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
@@ -933,13 +936,17 @@ public class RemoteHttpComponent extends RWLockContext {
    * number for them, and the writer sent {@code null}: the parameter was bound as null, and the value stored was null, with no
    * error</li>
    * <li>{@code byte[]}: {@code {"$bytes": "<base64>"}}, rather than a list of integers</li>
-   * <li>{@link Date}: {@code {"$datetime": <epoch millis>}}; {@link LocalDateTime}, {@link Instant} and {@link ZonedDateTime}:
+   * <li>{@link Date} and {@link Calendar}: {@code {"$datetime": <epoch millis>}}, a {@link Calendar} being the DATETIME the engine
+   * stores it as, rather than the LONG epoch milliseconds the JSON writer sent (issue #13937); {@link LocalDateTime}, {@link Instant} and {@link ZonedDateTime}:
    * {@code $localDateTime}, {@code $instant} and {@code $zonedDateTime} with their ISO-8601 text, nanoseconds and zone kept,
    * rather than LONG epoch milliseconds (issue #12187)</li>
    * <li>{@link OffsetDateTime}: {@code $zonedDateTime} with its ISO-8601 offset text, the zone being the fixed offset, so it
    * binds as the {@link ZonedDateTime} of the same instant and offset rather than LONG epoch milliseconds (issue #13181). A
    * predicate binds it exactly as the embedded {@link OffsetDateTime}; an undeclared property stores it as a ZONED_DATETIME
    * that keeps the offset, a declared DATETIME or ZONED_DATETIME property converts it as it converts the embedded value</li>
+   * <li>{@link LocalTime} and {@link OffsetTime}: {@code {"$localTime": "10:15:30"}} and {@code {"$offsetTime": "10:15:30+02:00"}},
+   * their ISO-8601 text with the seconds always spelled, so an undeclared property stores a LOCAL_TIME or an OFFSET_TIME as the
+   * embedded API does, rather than the STRING the plain JSON form was bound as (issue #13937)</li>
    * <li>a document without an identity (an embedded document): a map of its properties, encoded the same way, with its
    * {@code @type}</li>
    * </ul>
@@ -977,6 +984,8 @@ public class RemoteHttpComponent extends RWLockContext {
       return Map.of("$bytes", Base64.getEncoder().encodeToString(bytes));
     if (value instanceof Date date)
       return Map.of("$datetime", date.getTime());
+    if (value instanceof Calendar calendar)
+      return Map.of("$datetime", calendar.getTimeInMillis());
     if (value instanceof LocalDateTime dateTime)
       return Map.of("$localDateTime", dateTime.toString());
     if (value instanceof Instant instant)
@@ -985,6 +994,10 @@ public class RemoteHttpComponent extends RWLockContext {
       return Map.of("$zonedDateTime", zoned.format(DateTimeFormatter.ISO_ZONED_DATE_TIME));
     if (value instanceof OffsetDateTime offset)
       return Map.of("$zonedDateTime", offset.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
+    if (value instanceof LocalTime time)
+      return Map.of("$localTime", DateTimeFormatter.ISO_LOCAL_TIME.format(time));
+    if (value instanceof OffsetTime time)
+      return Map.of("$offsetTime", DateTimeFormatter.ISO_OFFSET_TIME.format(time));
     if (value instanceof Document document) {
       if (document.getIdentity() != null)
         return Map.of("$rid", document.getIdentity().toString());
