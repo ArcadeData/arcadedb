@@ -61,16 +61,15 @@ class RemoteGrpcServerMutualTlsIT extends MutualTlsServerFixture {
    * An authority named like the trusted one passes the client's issuer filter, so this certificate IS presented: only the
    * server's trust manager, checking the signature against the configured bundle, refuses it.
    * <p>
-   * Asserted loosely, unlike the other refusals: the server answers this one with the generic {@code internal_error} alert
-   * rather than a certificate alert (issue #15221), which a client cannot tell from a server fault. Tighten it to
-   * {@link #assertRefusedByTheTlsLayer} once the server names the certificate.
+   * Refused with a certificate alert like the other refusals, {@code bad_certificate} (issue #15221): the server used to answer
+   * this one with the generic {@code internal_error}, which a client cannot tell from a server fault and so reported as a
+   * failure worth repeating.
    */
   @Test
   void aPresentedCertificateFromAnAuthorityImpersonatingTheTrustedOneIsRefused() {
     final RemoteGrpcServer server = connect(forgedClient);
-    assertThatThrownBy(server::listDatabases).isInstanceOf(RuntimeException.class)
-        .hasMessageMatching("(?is).*\\b(ssl|tls)\\b.*")
-        .hasMessageNotContaining("Authentication");
+    assertRefusedByTheTlsLayer(server);
+    assertRefusedAsABadCertificate(server);
   }
 
   @Test
