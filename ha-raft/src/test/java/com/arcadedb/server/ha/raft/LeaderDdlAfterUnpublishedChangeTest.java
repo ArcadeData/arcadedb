@@ -24,6 +24,7 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.ProtocolContext;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -44,6 +45,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -63,8 +67,10 @@ class LeaderDdlAfterUnpublishedChangeTest {
   @TempDir
   Path tempDir;
 
-  private LocalDatabase      db;
-  private ArcadeStateMachine stateMachine;
+  private          LocalDatabase      db;
+  private          ArcadeStateMachine stateMachine;
+  /** Run as a session ends its exclusive window, after it released the recording session and before it settles. */
+  private volatile Runnable           beforeEndLeaderExclusive;
 
   @BeforeEach
   void setUp() {
@@ -83,6 +89,14 @@ class LeaderDdlAfterUnpublishedChangeTest {
       @Override
       long currentRaftTerm() {
         return 7L;
+      }
+
+      @Override
+      void endLeaderExclusive(final String databaseName) {
+        final Runnable hook = beforeEndLeaderExclusive;
+        if (hook != null)
+          hook.run();
+        super.endLeaderExclusive(databaseName);
       }
     };
     db.getSchema().createDocumentType("Doc");
@@ -370,6 +384,154 @@ class LeaderDdlAfterUnpublishedChangeTest {
     }
     try (final ResultSet rs = db.query("sql", "SELECT count(*) AS c FROM Doc WHERE marker = 'ran'")) {
       assertThat(((Number) rs.next().getProperty("c")).longValue()).as("no statement of the refused script ran").isZero();
+    }
+  }
+
+  /**
+   * The statement waits only for the sessions whose change it could have met, those whose callback had begun when it returned. A
+   * session that starts afterwards cannot have put anything in front of it, so a stream of DDL from other clients does not keep it
+   * waiting until the quorum timeout refuses it for nothing.
+   */
+  @Test
+  @Timeout(120)
+  void aDdlWaitsOnlyForTheSessionsThatHadBegunWhenItReturned() throws Exception {
+    final CountDownLatch firstPublishing = new CountDownLatch(1);
+    final CountDownLatch releaseFirst = new CountDownLatch(1);
+    final CountDownLatch laterPublishing = new CountDownLatch(1);
+    final CountDownLatch releaseLater = new CountDownLatch(1);
+    final AtomicInteger sessions = new AtomicInteger();
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      if (sessions.incrementAndGet() == 1) {
+        firstPublishing.countDown();
+        awaitUninterruptibly(releaseFirst);
+      } else {
+        laterPublishing.countDown();
+        awaitUninterruptibly(releaseLater);
+      }
+      return null;
+    });
+    // The statement below is a no-op: it opens no session of its own. Made before the wrapper exists, which would replicate it
+    db.command("sql", "CREATE PROPERTY Doc.f STRING").close();
+    // Above anything the test waits, so the statement cannot be released by its wait giving up
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(60_000L));
+    // The first session, done with the recording session, settles only once the later one is publishing: the two overlap, so
+    // some session is in flight at every instant the statement could look
+    final AtomicBoolean held = new AtomicBoolean();
+    beforeEndLeaderExclusive = () -> {
+      if (held.compareAndSet(false, true))
+        awaitUninterruptibly(laterPublishing);
+    };
+
+    final ExecutorService pool = Executors.newFixedThreadPool(3);
+    final AtomicReference<Thread> noOpThread = new AtomicReference<>();
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, "CREATE PROPERTY Doc.a STRING"));
+      assertThat(firstPublishing.await(60, TimeUnit.SECONDS)).isTrue();
+      // Queued behind the first session for the recording session, so it starts the moment the first one ends
+      final Future<?> later = pool.submit(() -> runAsAClient(replicated, "CREATE PROPERTY Doc.c STRING"));
+
+      final Future<?> noOp = pool.submit(() -> {
+        noOpThread.set(Thread.currentThread());
+        return runAsAClient(replicated, DDL);
+      });
+      awaitWaiting(noOpThread);
+      assertThat(noOp.isDone()).as("it waits for the session it could have met").isFalse();
+
+      releaseFirst.countDown();
+      assertThat(laterPublishing.await(60, TimeUnit.SECONDS)).as("the later session is in flight now").isTrue();
+
+      noOp.get(30, TimeUnit.SECONDS);
+      assertThat(later.isDone()).as("answered while the later session is still publishing").isFalse();
+
+      releaseLater.countDown();
+      // The first statement returned after the later session had begun, so it waited for that one too
+      first.get(60, TimeUnit.SECONDS);
+      later.get(60, TimeUnit.SECONDS);
+    } finally {
+      releaseFirst.countDown();
+      releaseLater.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+    assertThat(replicated.schemaSessionsInFlight()).isZero();
+  }
+
+  /** A session that fails before it reaches the log settles as well: a ticket left behind would delay every later DDL. */
+  @Test
+  @Timeout(60)
+  void aSessionWhoseCallbackThrowsBeforeReachingTheLogLeavesNothingInFlight() {
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker();
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(60_000L));
+
+    assertThatThrownBy(() -> replicated.recordFileChanges(() -> {
+      throw new IllegalStateException("the callback failed");
+    })).hasStackTraceContaining("the callback failed");
+
+    assertThat(replicated.schemaSessionsInFlight()).isZero();
+    assertThat(broker.calls("replicateSchema")).as("it never reached the log").isEmpty();
+    assertThat(stateMachine.isDatabaseDiverged(db.getName())).isFalse();
+    // Answered, and not after a wait: the hang detector above is far below the quorum timeout
+    replicated.command("sql", DDL).close();
+    assertThat(db.getSchema().getType("Doc").existsProperty("f")).isTrue();
+  }
+
+  /**
+   * The documented cost of the refusal after the statement ran: a DDL that published while an unrelated quarantine arose (another
+   * unpublished change of this node) is refused although its own change is the cluster's, and once the resync has lifted the
+   * quarantine, a retry without {@code IF NOT EXISTS} meets that change.
+   */
+  @Test
+  void aDdlThatPublishedWhileAnUnrelatedQuarantineAroseIsRefusedAndItsChangeStays() {
+    final AtomicBoolean quarantined = new AtomicBoolean();
+    final FakeRaftTransactionBroker broker = quarantiningWhilePublishing(quarantined);
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+
+    assertThatThrownBy(() -> replicated.command("sql", "CREATE PROPERTY Doc.p STRING")).isInstanceOf(NeedRetryException.class)
+        .hasMessageContaining(REFUSAL);
+    assertThat(quarantined.get()).isTrue();
+    assertThat(broker.calls("replicateSchema")).as("its own change was published").hasSize(1);
+    assertThat(db.getSchema().getType("Doc").existsProperty("p")).isTrue();
+
+    stateMachine.clearDivergedDatabase(db.getName());
+    assertThatThrownBy(() -> replicated.command("sql", "CREATE PROPERTY Doc.p STRING")).hasMessageContaining("already exists");
+    replicated.command("sql", "CREATE PROPERTY Doc.p IF NOT EXISTS STRING").close();
+  }
+
+  /**
+   * A script during which an unrelated quarantine arose has run, the statements ahead of its DDL included: it is refused, and not
+   * as retryable, since a client honouring a retryable error would run them again.
+   */
+  @Test
+  void aScriptDuringWhichAQuarantineAroseIsRefusedAsNotRetryable() {
+    final AtomicBoolean quarantined = new AtomicBoolean();
+    final FakeRaftTransactionBroker broker = quarantiningWhilePublishing(quarantined);
+    final RaftReplicatedDatabase replicated = replicated(leader(broker));
+
+    assertThatThrownBy(
+        () -> replicated.command("sqlscript", "BEGIN; INSERT INTO Doc SET marker = 'ran'; COMMIT; CREATE PROPERTY Doc.p STRING;"))
+        .isInstanceOf(CommandExecutionException.class).isNotInstanceOf(NeedRetryException.class)
+        .hasMessageContaining("not repeated automatically");
+    assertThat(quarantined.get()).isTrue();
+    // The leader applies its own transaction from the apply thread, which the fake does not run: what reached the log says it ran
+    assertThat(broker.calls("replicateTransaction")).as("the insert ahead of the DDL was committed").isNotEmpty();
+    assertThat(broker.calls("replicateSchema")).as("and so was the DDL").hasSize(1);
+  }
+
+  /** A broker that publishes, while another unpublished change of this node is quarantined meanwhile (a failed compaction, say). */
+  private FakeRaftTransactionBroker quarantiningWhilePublishing(final AtomicBoolean quarantined) {
+    return new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      quarantined.set(stateMachine.quarantineUnpublishedSchemaChange(db.getName(), "compaction",
+          new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down")));
+      return null;
+    });
+  }
+
+  /** Until the thread is parked in a timed wait, which is where a statement waiting for the sessions in flight is. */
+  private static void awaitWaiting(final AtomicReference<Thread> thread) throws InterruptedException {
+    final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+    while (thread.get() == null || thread.get().getState() != Thread.State.TIMED_WAITING) {
+      assertThat(System.nanoTime() < deadline).as("the statement reached its wait").isTrue();
+      Thread.sleep(5);
     }
   }
 

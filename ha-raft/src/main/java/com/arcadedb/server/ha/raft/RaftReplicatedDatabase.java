@@ -137,6 +137,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -230,13 +231,23 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private final AtomicInteger      commitsPastRecordingSessionGate = new AtomicInteger();
   private final ThreadLocal<int[]> gatedCommitsOfThisThread        = ThreadLocal.withInitial(() -> new int[1]);
   /**
-   * The outermost {@code recordFileChanges} sessions of this database that have begun and whose outcome is not settled yet
-   * (issue #14576): the change a session made is in this node's schema from the moment its callback returns, and it is the cluster's
-   * only once the entry publishing it is accepted. A session that is refused quarantines the database, and does so BEFORE it is
-   * counted out, so a count of zero means that any quarantine its sessions earned is already standing. See
+   * Guards {@link #schemaSessionTickets}, and is what a DDL statement waiting for the schema sessions in flight waits on
+   * (issue #14576): a session that ends signals it, so nothing polls.
+   */
+  private final Object           schemaSessionsMonitor = new Object();
+  /**
+   * The tickets of the outermost {@code recordFileChanges} sessions of this database whose callback has begun and whose outcome is
+   * not settled yet, oldest first (issue #14576). The change a session makes is in this node's schema from the moment its callback
+   * runs, and it is the cluster's only once the entry publishing it is accepted. A session that is refused quarantines the database,
+   * and does so BEFORE its ticket is removed, so a ticket that is gone means that any quarantine its session earned is already
+   * standing. Tickets are issued in increasing order and removed in any order, so the head is always the oldest. See
    * {@link #refuseDdlAnsweredFromAnUnpublishedSchema}.
    */
-  private final AtomicInteger schemaSessionsInFlight = new AtomicInteger();
+  private final ArrayDeque<Long> schemaSessionTickets  = new ArrayDeque<>();
+  /** The last ticket issued, written under {@link #schemaSessionsMonitor}: the horizon a returning statement waits up to. */
+  private volatile long          lastSchemaSessionTicket;
+  /** The size of {@link #schemaSessionTickets}, written under {@link #schemaSessionsMonitor}: the lock-free test of every command. */
+  private volatile int           schemaSessionsInFlight;
   /**
    * Non-null only while a {@code recordFileChanges} session on THIS thread is shipping its buffered WAL in
    * instalments (issue #6136). Thread-local for the same reason the buffers are, and null everywhere else - notably
@@ -3009,10 +3020,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * </ul>
    * So a DDL statement that returns while a session of this database is still in flight waits for it
    * ({@link #awaitSchemaSessionsToSettle}), bounded by the quorum timeout, and the quarantine is read when the statement can no longer
-   * be told from one that ran afterwards. A session that is refused quarantines the database before it is counted out. The statement
-   * is answered when nothing was earned, and refused, retryable, when something was: its client's retry is idempotent, and once the
-   * resync has landed it is judged against the schema the cluster holds. A statement that did publish while the quarantine stands is
-   * refused too, which is the same cost: an error for a change that exists.
+   * be told from one that ran afterwards. It waits only for the sessions whose callback had begun when it returned: a session that
+   * starts later cannot have put anything in front of it, so a stream of DDL from other clients cannot keep it waiting. A session
+   * that is refused quarantines the database before its ticket is removed. The statement is answered when nothing was earned, and
+   * refused, retryable, when something was: its client's retry is idempotent, and once the resync has landed it is judged against
+   * the schema the cluster holds. A statement that did publish while the quarantine stands is refused too, which is the same cost:
+   * an error for a change that exists, and a retry without {@code IF NOT EXISTS} then fails with "already exists".
    * <p>
    * A wait that ends without the session settling (the timeout, an interrupt) establishes nothing, and the statement is refused, retryable,
    * as well: a session can take several quorum timeouts to learn what became of its entry and to quarantine, so answering then would be
@@ -3027,13 +3040,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    */
   private ResultSet refuseDdlAnsweredFromAnUnpublishedSchema(final String language, final String query, final ResultSet result,
       final boolean script) {
-    // A session of this very thread (a command a schema callback issues) is not waited for: it ends after this call returns
-    final boolean sessionInFlight = schemaSessionsInFlight.get() > 0 && !proxied.getFileManager().isRecordingChangesOnCurrentThread();
+    // A session of this very thread (a command a schema callback issues) is not waited for: it ends after this call returns.
+    // The horizon is read before anything else, so the sessions waited for are those that had begun when the statement returned
+    final boolean sessionInFlight = schemaSessionsInFlight > 0 && !proxied.getFileManager().isRecordingChangesOnCurrentThread();
+    final long horizon = sessionInFlight ? lastSchemaSessionTicket : 0L;
     if (!sessionInFlight && !schemaChangeIsUnpublished())
       return result;
     if (!isDdlOfAClient(language, query))
       return result;
-    final boolean settled = !sessionInFlight || awaitSchemaSessionsToSettle();
+    final boolean settled = !sessionInFlight || awaitSchemaSessionsToSettle(horizon);
     if (settled && !schemaChangeIsUnpublished())
       return result;
     // Not answered, so not left open either
@@ -3051,43 +3066,69 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * would run them again.
    */
   private void settleSchemaSessionsBeforeAScript(final String language, final String script) {
-    if (!"sqlscript".equalsIgnoreCase(language) || schemaSessionsInFlight.get() == 0
-        || proxied.getFileManager().isRecordingChangesOnCurrentThread() || !isDdlOfAClient(language, script))
+    if (!"sqlscript".equalsIgnoreCase(language) || schemaSessionsInFlight == 0
+        || proxied.getFileManager().isRecordingChangesOnCurrentThread())
       return;
-    if (!awaitSchemaSessionsToSettle())
+    final long horizon = lastSchemaSessionTicket;
+    if (isDdlOfAClient(language, script) && !awaitSchemaSessionsToSettle(horizon))
       throw unsettledSchemaChangeRefusal();
   }
 
   /**
-   * Polls until no schema session of this database is in flight, up to the quorum timeout.
+   * Waits until no schema session with a ticket up to {@code horizon} is in flight, up to the quorum timeout. Sessions that began
+   * after the horizon are not waited for, so a stream of later ones cannot keep the caller waiting.
    * <p>
    * The price is latency, and it is paid only by a DDL statement that returns while a session of the same database is running: it
    * waits for that session as a statement that opens a session of its own already does, and is refused, retryable, when the session
    * is still running at the timeout (a long index build, a replication that is stuck): nothing says yet what became of what the
-   * statement found. The wait polls, like the other waits of the recording session, rather than being signalled from the session's
-   * cleanup, which is the most delicate place of this class.
+   * statement found. The session signals its end ({@link #endSchemaSession}), so nothing polls. A session is ticketed only once its
+   * callback runs under the database write lock, so the sessions waited for never need a lock: they are past it.
    *
-   * @return {@code true} when no session is in flight any more, {@code false} when the wait gave up or was interrupted
+   * @return {@code true} when every session up to the horizon has settled, {@code false} when the wait gave up or was interrupted
    */
-  private boolean awaitSchemaSessionsToSettle() {
+  private boolean awaitSchemaSessionsToSettle(final long horizon) {
     final RaftHAServer raft = raftHAServer;
     final long timeout = raft != null ? raft.getQuorumTimeout() : 0L;
-    final long deadline = System.currentTimeMillis() + timeout;
-    while (schemaSessionsInFlight.get() > 0) {
-      if (System.currentTimeMillis() >= deadline) {
-        HALog.log(this, HALog.BASIC,
-            "A DDL statement on database '%s' waited %dms for a schema change still being published and gave up; refusing it as "
-                + "retryable, since nothing says yet whether the cluster will hold what it found", getName(), timeout);
-        return false;
+    final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
+    synchronized (schemaSessionsMonitor) {
+      while (!schemaSessionTickets.isEmpty() && schemaSessionTickets.peekFirst() <= horizon) {
+        final long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+        if (remainingMs <= 0)
+          break;
+        try {
+          schemaSessionsMonitor.wait(remainingMs);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return false;
+        }
       }
-      try {
-        Thread.sleep(2);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-        return false;
-      }
+      if (schemaSessionTickets.isEmpty() || schemaSessionTickets.peekFirst() > horizon)
+        return true;
     }
-    return true;
+    HALog.log(this, HALog.BASIC,
+        "A DDL statement on database '%s' waited %dms for a schema change still being published and gave up; refusing it as "
+            + "retryable, since nothing says yet whether the cluster will hold what it found", getName(), timeout);
+    return false;
+  }
+
+  /** Tickets a session whose callback is about to change the schema (issue #14576). Paired with {@link #endSchemaSession}. */
+  private long beginSchemaSession() {
+    synchronized (schemaSessionsMonitor) {
+      final long ticket = lastSchemaSessionTicket + 1;
+      schemaSessionTickets.addLast(ticket);
+      lastSchemaSessionTicket = ticket;
+      schemaSessionsInFlight = schemaSessionTickets.size();
+      return ticket;
+    }
+  }
+
+  /** Settles a session ticketed by {@link #beginSchemaSession}, after the quarantine it may have earned, and wakes its waiters. */
+  private void endSchemaSession(final long ticket) {
+    synchronized (schemaSessionsMonitor) {
+      schemaSessionTickets.remove(ticket);
+      schemaSessionsInFlight = schemaSessionTickets.size();
+      schemaSessionsMonitor.notifyAll();
+    }
   }
 
   /** Whether this node holds a schema change of its own that the cluster refused to publish, and is waiting to be resynced for it. */
@@ -3144,7 +3185,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   /** The schema sessions of this database that have begun and whose outcome is not settled yet (a gauge for the tests). */
   // @VisibleForTesting
   int schemaSessionsInFlight() {
-    return schemaSessionsInFlight.get();
+    return schemaSessionsInFlight;
   }
 
   /**
@@ -3445,11 +3486,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     boolean callbackReturned = false;
     // Set once the session registered itself as a commit in flight (issue #10881), so the finally below ends it exactly once
     final boolean[] sessionInFlight = { false };
+    // The ticket of this session once its callback runs (issue #14576), zero until then: see beginSchemaSession
+    final long[] schemaSessionTicket = { 0L };
 
     try {
-      // Counted out in the last finally below, after the quarantine this session may earn (issue #14576)
-      schemaSessionsInFlight.incrementAndGet();
-
       // Before the callback allocates a single file id (issue #9547): see bindSchemaSessionToTerm. The wait for
       // readiness already happened above, outside the session. Inside the try, like the exclusive window below, so
       // whatever follows the binding unwinds through the finally that ends it - a binding left behind would vouch for a
@@ -3474,6 +3514,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
       // inside the lock, so a restore claiming the database waits for this session to publish rather than swapping its
       // target away under a schema change the caller is about to be told succeeded. Ended in the finally below.
       final RET result = proxied.recordFileChanges(() -> {
+        // Issue #14576: from here the change can be seen by a statement of another client, which then waits for this ticket.
+        // Settled in the last finally below, after the quarantine this session may earn. Taken under the write lock, so a
+        // statement waiting for it never waits for a session that still needs a lock
+        schemaSessionTicket[0] = beginSchemaSession();
         proxied.beginCommitInFlight();
         sessionInFlight[0] = true;
         return callback.call();
@@ -3665,8 +3709,9 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             if (sessionInFlight[0])
               proxied.endCommitInFlight();
           } finally {
-            // After the quarantine above: a DDL that waits for this count to reach zero then finds the quarantine (issue #14576)
-            schemaSessionsInFlight.decrementAndGet();
+            // After the quarantine above: a DDL that waits for this ticket then finds the quarantine (issue #14576)
+            if (schemaSessionTicket[0] != 0L)
+              endSchemaSession(schemaSessionTicket[0]);
           }
         }
       }
