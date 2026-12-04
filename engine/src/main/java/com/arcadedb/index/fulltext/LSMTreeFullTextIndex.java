@@ -1566,8 +1566,10 @@ public class LSMTreeFullTextIndex implements Index, IndexInternal {
    * <p>
    * Inside a transaction the effect is only accumulated, and applied once the transaction commits (see
    * {@link FullTextCorpusDeltas}): a rolled-back insert, or one retried after a {@code ConcurrentModificationException}, never
-   * touches the counters, and a BM25 query issued later in the SAME open transaction scores with the committed statistics. Without
-   * a transaction the index write is immediate, and so is the count.
+   * touches the counters. A BM25 query issued later in the SAME open transaction adds the accumulated effect to the committed
+   * counters (see {@link #getTypeWideDocumentCount}), so it scores with the statistics its commit will leave, as its document
+   * frequencies already count its own postings (issue #14746). Without a transaction the index write is immediate, and so is the
+   * count.
    */
   private void countDocuments(final int numDocs, final int docLen) {
     // Counted at once only when the transaction is not in BEGUN, which is exactly when LSMTreeIndex.put() writes the postings at
