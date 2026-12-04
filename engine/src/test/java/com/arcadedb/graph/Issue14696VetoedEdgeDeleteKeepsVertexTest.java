@@ -137,6 +137,26 @@ class Issue14696VetoedEdgeDeleteKeepsVertexTest extends TestHelper {
     assertIndexedLookupFindsV1();
   }
 
+  /** The openCypher DETACH DELETE reaches the same vertex delete: refused at the second edge, taken back, the transaction commits. */
+  @Test
+  void aCypherDetachDeleteRefusedAtAnEdgeInACallerTransactionIsTakenBack() {
+    indexN();
+    final AtomicInteger edgesAsked = new AtomicInteger();
+    final BeforeRecordDeleteListener refuseSecondEdge = record -> !(record instanceof Edge) || edgesAsked.incrementAndGet() != 2;
+    database.getEvents().registerListener(refuseSecondEdge);
+    try {
+      database.begin();
+      final Throwable thrown = catchThrowable(() -> database.command("opencypher", "MATCH (v:V {n: 1}) DETACH DELETE v"));
+      assertThat(thrown).hasStackTraceContaining(RecordVetoedException.class.getSimpleName());
+      assertThat(edgesAsked.get()).isEqualTo(2);
+      database.commit();
+    } finally {
+      database.getEvents().unregisterListener(refuseSecondEdge);
+    }
+    assertGraphIntact();
+    assertIndexedLookupFindsV1();
+  }
+
   /** A statement that is refused before it changed anything leaves the caller's transaction usable. */
   @Test
   void aSqlDeleteRefusedAtItsFirstEdgeInACallerTransactionLeavesTheTransactionUsable() {
