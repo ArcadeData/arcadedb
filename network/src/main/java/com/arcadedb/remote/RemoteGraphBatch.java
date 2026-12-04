@@ -24,6 +24,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
 
 import java.lang.reflect.Array;
+import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
@@ -166,14 +167,23 @@ public class RemoteGraphBatch implements AutoCloseable {
       throw new IllegalStateException("Cannot add vertices after edges have been added");
     checkProperties(properties);
 
+    final int mark = buffer.length();
     final String tempId = "v" + vertexCounter++;
 
-    buffer.append("{\"@type\":\"v\",\"@class\":");
-    appendJsonString(buffer, typeName);
-    buffer.append(",\"@id\":");
-    appendJsonString(buffer, tempId);
-    appendProperties(buffer, properties);
-    buffer.append("}\n");
+    try {
+      buffer.append("{\"@type\":\"v\",\"@class\":");
+      appendJsonString(buffer, typeName);
+      buffer.append(",\"@id\":");
+      appendJsonString(buffer, tempId);
+      appendProperties(buffer, properties);
+      buffer.append("}\n");
+    } catch (final RuntimeException e) {
+      // A value that cannot be written (a non-lenient Calendar holding an impossible date throws when asked for its instant) must not
+      // leave the half of a record behind: the next one would extend a malformed line, and close() would send it
+      buffer.setLength(mark);
+      vertexCounter--;
+      throw e;
+    }
 
     if (++itemsInBuffer >= flushEvery)
       flush();
@@ -198,19 +208,28 @@ public class RemoteGraphBatch implements AutoCloseable {
   public void createEdge(final String edgeTypeName, final String from, final String to, final Object... properties) {
     checkOpen();
     checkProperties(properties);
+    final boolean hadEdges = hasEdges;
     hasEdges = true;
 
     final String resolvedFrom = resolveRef(from);
     final String resolvedTo = resolveRef(to);
 
-    buffer.append("{\"@type\":\"e\",\"@class\":");
-    appendJsonString(buffer, edgeTypeName);
-    buffer.append(",\"@from\":");
-    appendJsonString(buffer, resolvedFrom);
-    buffer.append(",\"@to\":");
-    appendJsonString(buffer, resolvedTo);
-    appendProperties(buffer, properties);
-    buffer.append("}\n");
+    final int mark = buffer.length();
+    try {
+      buffer.append("{\"@type\":\"e\",\"@class\":");
+      appendJsonString(buffer, edgeTypeName);
+      buffer.append(",\"@from\":");
+      appendJsonString(buffer, resolvedFrom);
+      buffer.append(",\"@to\":");
+      appendJsonString(buffer, resolvedTo);
+      appendProperties(buffer, properties);
+      buffer.append("}\n");
+    } catch (final RuntimeException e) {
+      // Same as createVertex(): a value that cannot be written leaves no trace, so the batch still takes vertices if it took no edge
+      buffer.setLength(mark);
+      hasEdges = hadEdges;
+      throw e;
+    }
 
     if (++itemsInBuffer >= flushEvery)
       flush();
@@ -459,9 +478,13 @@ public class RemoteGraphBatch implements AutoCloseable {
       appendNonFinite(sb, DOUBLE_MARKER, d);
     else if (value instanceof Float f && !Float.isFinite(f))
       appendNonFinite(sb, FLOAT_MARKER, f);
-    else if (value instanceof Number || value instanceof Boolean)
-      sb.append(value);
-    else if (value instanceof Map<?, ?> map)
+    else if (value instanceof Number || value instanceof Boolean) {
+      // A BigDecimal as a bare JSON number is read back by the server as a double: it goes as a typed marker
+      if (value instanceof BigDecimal)
+        appendJsonTypedValue(sb, value);
+      else
+        sb.append(value);
+    } else if (value instanceof Map<?, ?> map)
       // JSONObject implements Map<String, Object>, so it (and any nested JSONObject reached
       // through recursion) is already covered here.
       appendJsonMap(sb, map);
@@ -489,6 +512,18 @@ public class RemoteGraphBatch implements AutoCloseable {
       appendJsonByteArray(sb, bytes);
     else if (value.getClass().isArray())
       appendJsonArray(sb, value);
+    else
+      appendJsonTypedValue(sb, value);
+  }
+
+  // A value JSON cannot carry with its type (a date-time, a time of day, a decimal, a link) goes as the typed marker the parameter and
+  // save() routes send for it, which PostBatchHandler decodes: written as its toString() a java.util.Date was refused by a DATETIME
+  // property, failing the whole load, and a LocalDateTime, an Instant or a LocalDate was stored as a STRING (issue #13936). The
+  // marker map is built by the encoder those routes share, so the three routes cannot drift apart. Any other value stays its text.
+  private static void appendJsonTypedValue(final StringBuilder sb, final Object value) {
+    // The encoder answers a marker (a map) for the values it knows, and the value itself for any other
+    if (RemoteHttpComponent.encodeParameter(value) instanceof Map<?, ?> marker)
+      appendJsonMap(sb, marker);
     else
       appendJsonString(sb, value.toString());
   }

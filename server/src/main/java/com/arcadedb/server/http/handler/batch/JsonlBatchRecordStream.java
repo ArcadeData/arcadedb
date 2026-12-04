@@ -20,6 +20,7 @@ package com.arcadedb.server.http.handler.batch;
 
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
+import com.arcadedb.server.http.handler.AbstractQueryHandler;
 import com.arcadedb.serializer.json.NonFiniteNumbers;
 
 import java.io.BufferedReader;
@@ -190,11 +191,12 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
     // Extract all non-meta keys as properties.
     // JSON arrays/objects are unwrapped to java.util.List / java.util.Map so downstream
     // schema validation and Type.convert (which only recognise Collection/Map) accept
-    // them - issue #4069.
+    // them - issue #4069. A typed marker ({"$datetime": 1709212455123}) is decoded into the Java value it stands for, as it is in a
+    // query parameter - issue #13936.
     for (final String key : json.keySet()) {
       if (META_KEYS.contains(key))
         continue;
-      final Object value = decodeNonFiniteMarkers(unwrap(json.get(key)));
+      final Object value = decodeTypedMarkers(key, decodeNonFiniteMarkers(unwrap(json.get(key))));
       rejectReservedKey(key, value);
       record.addProperty(key, value);
     }
@@ -234,6 +236,21 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
     if (json.get(key) instanceof final String text && text.isEmpty())
       return;
     throw BatchControlKeys.misplaced(key, kind, lineNumber);
+  }
+
+  /**
+   * The typed markers the Java remote client writes for the values JSON cannot carry with their type (a date-time, a time of day, a
+   * decimal, a link) are decoded by the decoder the query parameters use, so a batch stores the value with the type the embedded API
+   * gives it. Before it, a {@code java.util.Date} sent as its text was refused by a DATETIME property and failed the whole load, and a
+   * {@code LocalDateTime} on an undeclared property was stored as a STRING (issue #13936). A marker that does not decode is refused
+   * with the line it is on, like any other malformed line.
+   */
+  private Object decodeTypedMarkers(final String key, final Object value) {
+    try {
+      return AbstractQueryHandler.decodeTypedJsonValue(value);
+    } catch (final IllegalArgumentException e) {
+      throw new IllegalArgumentException("Property '" + key + "' at line " + lineNumber + ": " + e.getMessage(), e);
+    }
   }
 
   /**

@@ -56,6 +56,8 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.*;
@@ -883,9 +885,11 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
    * {@link NonFiniteNumbers}) to the non-finite {@link Double} or {@link Float}, which JSON has no number for</li>
    * <li>{@code $localDateTime}, {@code $instant}, {@code $zonedDateTime}: ISO-8601 text to {@link LocalDateTime},
    * {@link Instant} and {@link ZonedDateTime}, nanoseconds and zone kept</li>
+   * <li>{@code $localTime}, {@code $offsetTime}: ISO-8601 text to {@link LocalTime} and {@link OffsetTime} (issue #13937)</li>
    * </ul>
-   * The last five are what the Java remote client sends for those types (issue #12187): as plain JSON they reached the engine
-   * as a STRING, a DOUBLE and LONG epoch milliseconds.
+   * The last five date-time markers are what the Java remote client sends for those types (issue #12187): as plain JSON they
+   * reached the engine as a STRING, a DOUBLE and LONG epoch milliseconds. The two time markers are the same for a time of day,
+   * which reached it as a STRING.
    * <p>
    * A marker that does not decode is refused with a {@link RequestRefusedBeforeExecutionException}: it is read from the request
    * alone, so it fails before a statement reaches the engine and must leave the session's transaction as it was (issue #9852).
@@ -904,6 +908,16 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         result.put(entry.getKey(), decoded);
     }
     return result != null ? result : paramMap;
+  }
+
+  /**
+   * {@link #decodeTypedJsonMarkers(Map)} for one value that is not a request parameter: a marker, or a map or a list holding
+   * markers, is decoded into the Java value it stands for, and anything else is returned as it is. It is how a property of a line
+   * of the batch endpoint reads the markers the remote client writes there (issue #13936). A malformed marker is refused with a
+   * {@link RequestRefusedBeforeExecutionException}.
+   */
+  public static Object decodeTypedJsonValue(final Object value) {
+    return decodeTypedJsonMarker(value, 0);
   }
 
   private static Object decodeTypedJsonMarker(final Object value, final int depth) {
@@ -935,6 +949,10 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
         return decodeTemporalMarker("$instant", only.getValue(), Instant::parse);
       if ("$zonedDateTime".equals(only.getKey()))
         return decodeTemporalMarker("$zonedDateTime", only.getValue(), ZonedDateTime::parse);
+      if ("$localTime".equals(only.getKey()))
+        return decodeTemporalMarker("$localTime", only.getValue(), LocalTime::parse);
+      if ("$offsetTime".equals(only.getKey()))
+        return decodeTemporalMarker("$offsetTime", only.getValue(), OffsetTime::parse);
     }
     if (value instanceof Map<?, ?> m) {
       Map<String, Object> rewritten = null;
