@@ -108,8 +108,10 @@ class LeaderDdlAfterUnpublishedChangeTest {
   @AfterEach
   void tearDown() {
     ProtocolContext.clear();
-    if (db != null && db.isOpen())
+    if (db != null && db.isOpen()) {
+      DatabaseContext.INSTANCE.getContext(db.getDatabasePath()).setCurrentUser(null);
       db.drop();
+    }
   }
 
   @Test
@@ -718,7 +720,7 @@ class LeaderDdlAfterUnpublishedChangeTest {
     }
   }
 
-  /** The leader refuses every schema entry: it is stepping down. */
+  /** A user bound on a client thread, as the wire listener that serves the request binds one. */
   private static SecurityDatabaseUser clientUser() {
     return new SecurityDatabaseUser() {
       @Override
@@ -748,6 +750,7 @@ class LeaderDdlAfterUnpublishedChangeTest {
     };
   }
 
+  /** The leader refuses every schema entry: it is stepping down. */
   private static FakeRaftTransactionBroker refusingBroker() {
     return new FakeRaftTransactionBroker().fails("replicateSchema",
         new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down"));
