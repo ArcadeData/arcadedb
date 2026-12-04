@@ -86,6 +86,67 @@ class ConsoleCommandWordTest {
     assertThat(database.isTransactionActive()).isFalse();
   }
 
+  /** A bare {@code begin}, with its ';' or trailing white space, still opens a transaction; other text after it is refused. */
+  @Test
+  void bareBeginStillWorksAndTrailingTextIsRefused() throws Exception {
+    final DatabaseInternal database = (DatabaseInternal) console.getDatabase();
+
+    assertThat(console.parse("begin;")).isTrue();
+    assertThat(database.isTransactionActive()).isTrue();
+    assertThat(console.parse("rollback;")).isTrue();
+    assertThat(database.isTransactionActive()).isFalse();
+
+    assertThat(console.parse("  begin \t ")).isTrue();
+    assertThat(database.isTransactionActive()).isTrue();
+    assertThat(console.parse("rollback")).isTrue();
+
+    // USED TO BE ACCEPTED AND THE TEXT SILENTLY DROPPED
+    assertThatThrownBy(() -> console.parse("begin transaction")).isInstanceOf(ConsoleException.class)
+        .hasMessageContaining("BEGIN [ISOLATION <level>]");
+    assertThat(database.isTransactionActive()).isFalse();
+  }
+
+  /** close, commit, rollback, info and pwd are whole words too: a longer word goes to the engine instead of running the command. */
+  @Test
+  void otherCommandsMatchOnlyAsAWholeWord() throws Exception {
+    final DatabaseInternal database = (DatabaseInternal) console.getDatabase();
+
+    // OUTSIDE BATCH MODE THE ENGINE'S PARSE ERROR IS PRINTED, NOT THROWN: CHECK THE COMMAND DID NOT RUN
+    assertThat(console.parse("begin")).isTrue();
+    console.parse("commitx");
+    assertThat(database.isTransactionActive()).isTrue();
+    console.parse("rollbackx");
+    assertThat(database.isTransactionActive()).isTrue();
+    assertThat(console.parse("rollback")).isTrue();
+    assertThat(database.isTransactionActive()).isFalse();
+
+    console.parse("closex");
+    assertThat(console.getDatabase()).isNotNull();
+
+    final StringBuilder buffer = new StringBuilder();
+    console.setOutput(buffer::append);
+    console.parse("pwdx");
+    assertThat(buffer.toString()).doesNotContain("Current directory");
+    assertThat(console.parse("pwd")).isTrue();
+    assertThat(buffer.toString()).contains("Current directory");
+
+    buffer.setLength(0);
+    console.parse("infox types");
+    assertThat(buffer.toString()).doesNotContain("AVAILABLE TYPES");
+    assertThat(console.parse("info types")).isTrue();
+    assertThat(buffer.toString()).contains("AVAILABLE TYPES");
+  }
+
+  /** SQL script, like SQL, has no LOAD CSV statement: there {@code load csv ...} stays the console's file load. */
+  @Test
+  void loadCsvIsAFileLoadInSqlAndSqlScript() throws Exception {
+    for (final String language : new String[] { "sql", "sqlscript" }) {
+      assertThat(console.parse("set language = " + language)).isTrue();
+      assertThatThrownBy(() -> console.parse("load csv from 'file:///nowhere.csv'")).as(language)
+          .hasMessageContaining("not found");
+    }
+  }
+
   /** The openCypher {@code LOAD CSV} clause is a statement of the engine, not the console's {@code load <file>} command. */
   @Test
   void cypherLoadCsvIsRunByTheEngine() throws Exception {

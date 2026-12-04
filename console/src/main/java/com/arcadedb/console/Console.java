@@ -74,6 +74,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 public class Console {
   private static final String               PROMPT                   = "%n%s> ";
@@ -86,6 +87,7 @@ public class Console {
   private static final String               CONNECT_PORTAL_USAGE_SHORT = "connect portal remote:<host>[:<port>] <user> [<password>]";
   private static final String               CONNECT_PORTAL_USAGE     = "Syntax: connect portal [remote:<host>[:<port>] <user> [<password>]]";
   private static final long                 PORTAL_POLL_INTERVAL_MS  = 2_000L;
+  private static final Pattern              CYPHER_LOAD_CSV          = Pattern.compile("(?s)load\\s+csv\\s+(from|with)(?![\\w.]).*");
   /** The server gives up on an unapproved code by itself; the console stops this long after its expiry too. */
   private static final long                 PORTAL_WAIT_SLACK_MS     = 30_000L;
   private final        Terminal             terminal;
@@ -379,13 +381,13 @@ public class Console {
                 executeHelp();
             else if (isCommandWord(lineLowerCase, "begin"))
                 executeBegin(lineTrimmed.substring("begin".length()).trim());
-            else if (lineLowerCase.startsWith("close"))
+            else if (isCommandWord(lineLowerCase, "close"))
                 executeClose();
-            else if (lineLowerCase.startsWith("commit"))
+            else if (isCommandWord(lineLowerCase, "commit"))
                 executeCommit();
-            else if (lineLowerCase.startsWith("rollback"))
+            else if (isCommandWord(lineLowerCase, "rollback"))
                 executeRollback();
-            else if (lineLowerCase.startsWith("list databases"))
+            else if (isCommandWord(lineLowerCase, "list databases"))
                 executeListDatabases(lineTrimmed.substring("list databases".length()).trim());
             else if (lineLowerCase.equals(CONNECT_PORTAL) || lineLowerCase.startsWith(CONNECT_PORTAL + " "))
                 executeConnectPortal(lineTrimmed.substring(CONNECT_PORTAL.length()).trim());
@@ -399,13 +401,13 @@ public class Console {
                 executeDropDatabase(lineTrimmed.substring("drop database".length()).trim());
             else if (lineLowerCase.startsWith("drop user "))
                 executeDropUser(lineTrimmed.substring("drop user".length()).trim());
-            else if (lineLowerCase.startsWith("info"))
+            else if (isCommandWord(lineLowerCase, "info"))
                 executeInfo(lineTrimmed.substring("info".length()).trim());
             else if (isCommandWord(lineLowerCase, "load") && !isCypherLoadCsv(lineLowerCase))
                 executeLoad(lineTrimmed.substring("load".length()).trim());
             else if (lineLowerCase.startsWith("set ") && !lineLowerCase.startsWith("set global"))
                 executeSet(lineTrimmed.substring("set".length()).trim());
-            else if (lineLowerCase.startsWith("pwd"))
+            else if (isCommandWord(lineLowerCase, "pwd"))
                 outputLine(3, "Current directory: " + new File(".").getAbsolutePath());
             else
                 executeSQL(lineTrimmed);
@@ -566,11 +568,11 @@ public class Console {
     /**
      * Whether the statement is an openCypher {@code LOAD CSV} clause, which the query engine runs: the console's own {@code load
      * <file>} command must not take it, or it looks for a file named "csv from ...". The clause is told from a script named
-     * {@code csv.cypher} by the {@code FROM} or {@code WITH HEADERS FROM} that must follow {@code CSV}. Only for the languages other than SQL, as the
-     * SQL grammar has no such statement.
+     * {@code csv.cypher} by the {@code FROM} or {@code WITH HEADERS FROM} that must follow {@code CSV}. Only for the languages other than SQL and SQL
+     * script (both start with "sql"), as neither grammar has such a statement and {@code load csv ...} stays a file load there.
      */
     private boolean isCypherLoadCsv(final String lineLowerCase) {
-        return !language.toLowerCase(Locale.ENGLISH).startsWith("sql") && lineLowerCase.matches("(?s)load\\s+csv\\s+(from|with)(?![\\w.]).*");
+        return !language.toLowerCase(Locale.ENGLISH).startsWith("sql") && CYPHER_LOAD_CSV.matcher(lineLowerCase).matches();
     }
 
     /**
