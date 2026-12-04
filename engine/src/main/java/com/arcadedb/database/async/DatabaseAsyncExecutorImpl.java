@@ -98,6 +98,11 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
   public static volatile IntConsumer TEST_BEFORE_BATCH_COMMIT_HOOK = null;
 
   /**
+   * How long a worker waits on its empty queue, in milliseconds, before it commits the batch it holds open (issue #14681).
+   */
+  private static final long IDLE_BATCH_FLUSH_MS = 500;
+
+  /**
    * Test-only observation hook (issue #9529). Receives the backoff in milliseconds {@code commitBatch()} is about to
    * sleep before replaying a batch after a {@link ConcurrentModificationException}, so a test can check the wait
    * without timing it. Not called when the backoff is disabled ({@link GlobalConfiguration#TX_RETRY_DELAY} = 0).
@@ -382,6 +387,33 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       pendingUnreplayableTasks.clear();
     }
 
+    /**
+     * Commits the shared batch of a worker that has had nothing to run for {@link #IDLE_BATCH_FLUSH_MS} (issue #14681). Nothing
+     * else commits it until the batch fills ({@code arcadedb.asyncTxBatchSize} operations), somebody waits for completion or the
+     * database closes, so a caller that submitted a few commands and walked away - an HTTP {@code POST /command} with
+     * {@code awaitResponse=false} is one command - saw them uncommitted, invisible to every other reader, and lost with a
+     * process that did not close cleanly.
+     * <p>
+     * A worker that keeps receiving work never gets here, so a bulk load keeps committing once per batch, which is what the
+     * batch is for: this only commits what would otherwise sit there until the next load, if any.
+     * <p>
+     * It is the commit {@link DatabaseAsyncCompletion} makes at {@code waitCompletion()}: with the same retry by replay of the
+     * buffered commands (issue #7615) and the same signal to {@code onOk()}, and it leaves no transaction open, the next task
+     * that needs one begins it. Runs on this worker, between two tasks, so no task can be in the middle of the transaction.
+     */
+    private void commitIdleBatch() {
+      if ((pendingBatchCommands.isEmpty() && pendingUnreplayableTasks.isEmpty()) || !database.isTransactionActive())
+        return;
+
+      try {
+        final TransactionContext activeTx = database.getTransaction();
+        commitBatch(activeTx.isUseWAL(), activeTx.getWALFlush(), false);
+      } catch (final Exception e) {
+        // commitBatch() has already told every buffered command; this is the executor-wide channel, as at waitCompletion()
+        onError(e);
+      }
+    }
+
     boolean isReplayingBatch() {
       return replayingBatch;
     }
@@ -517,13 +549,15 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           // TASKS PARKED BY THE HELP-WHILE-WAITING PATH RUN FIRST, IN POLL ORDER, NOW THAT THE TASK
           // THAT WAS SUSPENDED WHILE THEY WERE POLLED HAS FULLY UNWOUND (SEE offerHelping)
           final DatabaseAsyncTask message =
-              helpDeferredTasks.isEmpty() ? queue.poll(500, TimeUnit.MILLISECONDS) : helpDeferredTasks.pollFirst();
+              helpDeferredTasks.isEmpty() ? queue.poll(IDLE_BATCH_FLUSH_MS, TimeUnit.MILLISECONDS) : helpDeferredTasks.pollFirst();
           if (message != null) {
             if (message == FORCE_EXIT)
               break;
             executeTask(message);
           } else if (shutdown)
             break;
+          else
+            commitIdleBatch();
 
         } catch (final InterruptedException e) {
           Thread.currentThread().interrupt();

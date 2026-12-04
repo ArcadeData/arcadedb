@@ -20,6 +20,7 @@ package com.arcadedb.server.grpc;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
@@ -32,6 +33,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -46,8 +48,8 @@ import static org.awaitility.Awaitility.await;
  * thread, its result set and its query admission slot. arcadedb.queryMaxConcurrent cancelled streams then made every remote
  * query, HTTP included, wait in the admission queue.
  * <p>
- * Every case reads the first batch and nothing more, so the server is blocked on the transport with the stream listed and its
- * slot taken, and proves that before it cancels: a stream that had already ended could not show anything. The write timeout is
+ * Every case reads the first batch and nothing more, so the server is blocked on the transport with the stream listed, and
+ * proves that before it cancels: a stream that had already ended could not show anything. The write timeout is
  * raised far above the waits of these tests, so a stream still listed a few seconds after its client cancelled can only be one
  * that did not see the cancel.
  *
@@ -262,6 +264,36 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
     assertThat(countMarkers(blocking, null)).as("nothing of the ended transaction is published").isZero();
   }
 
+  // Regression: #14732
+  /**
+   * Only the client of the call giving up keeps the transaction: a read anybody else terminates still ends it (issue #9689).
+   * The stream is terminated here under a name that reads exactly as the one recorded for a client that gave up, which a user
+   * may well be called: that text does not tell who stopped the read. The client cancels afterwards, and the first terminate
+   * is the one that counts.
+   */
+  @Test
+  void aStreamTerminatedUnderTheNameOfAClientThatGaveUpStillEndsTheTransaction() throws Exception {
+    final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking = blockingStub();
+    final TransactionContext transaction = beginWithMarker(blocking);
+
+    final int baseline = gate.getRunning();
+    final StalledClient<StreamQueryRequest, QueryResult> client = new StalledClient<>();
+    stub.streamQuery(streamQuery("SELECT FROM " + DOCUMENT_TYPE + " ORDER BY i", transaction), client);
+    assertThat(client.firstMessage.await(30, TimeUnit.SECONDS)).as("the stream answered a first batch").isTrue();
+
+    final List<RunningQuery> running = getServer(0).getRunningQueries().getRunning();
+    assertThat(running).as("the stream is still running when it is terminated").hasSize(1);
+    assertThat(running.getFirst().terminate("client (call cancelled)")).as("the stream had not been terminated before").isTrue();
+
+    // The stream waits for its client, where it sees a cancel: by then it is a statement somebody else has terminated
+    client.cancel();
+    assertThat(client.closed.await(30, TimeUnit.SECONDS)).as("the client saw its call end").isTrue();
+    awaitNothingRunning(baseline, Duration.ofSeconds(10));
+
+    assertThat(commit(blocking, transaction).getCommitted()).as("the read somebody else terminated ended the transaction").isFalse();
+    assertThat(countMarkers(blocking, null)).as("nothing of the ended transaction is published").isZero();
+  }
+
   @Test
   void aCancelledTimeSeriesQueryStopsAndLeavesNoRunningQuery() throws Exception {
     createSeries();
@@ -366,14 +398,16 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
   }
 
   /**
-   * The client has its first batch and reads no more, so the server is blocked on the transport: the stream is listed and holds
-   * a slot of the admission gate, which is checked before the cancel. After it the call must end CANCELLED, and the stream must
-   * leave the list and give its slot back.
+   * The client has its first batch and reads no more, so the server is blocked on the transport: the stream is listed, which is
+   * checked before the cancel. After it the call must end CANCELLED, and the stream must leave the list and hold no slot of the
+   * admission gate.
    */
   private void cancelAndAssertTheStreamIsGone(final StalledClient<?, ?> client, final int baseline) throws InterruptedException {
     assertThat(client.firstMessage.await(30, TimeUnit.SECONDS)).as("the stream answered a first batch").isTrue();
     assertThat(getServer(0).getRunningQueries().getRunning()).as("the stream is still running when the client cancels").hasSize(1);
-    assertThat(gate.getRunning()).as("the running stream holds a slot of the admission gate").isEqualTo(baseline + 1);
+    // A stream that waits for its client does no work: it holds no slot, which is what other requests would queue behind
+    await().atMost(Duration.ofSeconds(10)).untilAsserted(
+        () -> assertThat(gate.getRunning()).as("the waiting stream holds a slot of the admission gate").isEqualTo(baseline));
 
     client.cancel();
 

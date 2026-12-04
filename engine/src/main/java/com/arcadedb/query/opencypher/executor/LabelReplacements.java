@@ -25,6 +25,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.CommandExecutionException;
@@ -663,6 +664,17 @@ public final class LabelReplacements {
       if (createdRid.equals(edge.from) || createdRid.equals(edge.to))
         throw new ConcurrentModificationException("A vertex at the other end of " + originalRid
             + " was moved or deleted by a concurrent transaction before its label write, and its RID taken by the moved vertex. Please retry the operation");
+    // The same holds for a RID taken by a vertex ANOTHER transaction created: a concurrent label write that moved the neighbour away
+    // and moved a vertex (the neighbour itself, or this one's previous image) onto its old RID leaves the RID naming a live vertex,
+    // so the edges below would join this vertex to whatever is there now (issue #15007). No read here can tell the two apart, and
+    // the delete can commit after this point: the commit refuses it, under its lock
+    final TransactionContext tx = ((DatabaseInternal) database).getTransaction();
+    for (final EdgeToMigrate edge : toMigrate) {
+      if (edge.from != null)
+        tx.requireVertexNotDeletedSinceBegin(edge.from);
+      if (edge.to != null)
+        tx.requireVertexNotDeletedSinceBegin(edge.to);
+    }
     for (final EdgeToMigrate edge : toMigrate) {
       final Edge replacement;
       if (edge.from == null)

@@ -20,6 +20,7 @@ package com.arcadedb.gremlin;
 
 import com.arcadedb.database.BasicDatabase;
 import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 /**
@@ -30,7 +31,7 @@ import com.arcadedb.security.SecurityDatabaseUser;
  * <p>
  * The check reads the principal bound to the calling thread, exactly like {@code LocalDatabase.checkPermissionsOnDatabase}:
  * it is a no-op when no user is bound (embedded mode, internal and system contexts), which is what keeps embedded
- * applications working unchanged.
+ * applications working unchanged. That holds only while the database is open: a closed database with no bound user is refused.
  * <p>
  * The flip side: a thread with no bound principal passes. Any new path that runs Gremlin on another thread (a new
  * executor, a new protocol module) must bind the authenticated user into {@link DatabaseContext} first, as
@@ -54,11 +55,16 @@ public final class GremlinHostAccessGuard {
    */
   public static void checkServerAdministrator(final BasicDatabase database, final String capability) {
     final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
-    if (context == null)
+    final SecurityDatabaseUser user = context != null ? context.getCurrentUser() : null;
+    if (user == null) {
+      // NO BOUND USER IS EMBEDDED USE ONLY WHILE THE DATABASE IS OPEN: CLOSING IT REMOVES THE CONTEXT OF EVERY THREAD, THE USER A
+      // REQUEST BOUND INCLUDED (SEE LocalDatabase.checkPermissionsOnDatabase)
+      if (!database.isOpen())
+        throw DatabaseIsClosedException.of(database.getName());
       return;
+    }
 
-    final SecurityDatabaseUser user = context.getCurrentUser();
-    if (user == null || user.isServerAdministrator())
+    if (user.isServerAdministrator())
       return;
 
     throw new SecurityException(
