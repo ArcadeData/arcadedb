@@ -31,6 +31,7 @@ import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.RecordNotFoundException;
+import com.arcadedb.exception.RecordVetoedException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.IncomingEdgeLookup;
 import com.arcadedb.graph.LightEdgeRID;
@@ -651,10 +652,14 @@ public final class LabelReplacements {
         toMigrate.add(new EdgeToMigrate(edge, edge.getTypeName(), edge.getOut(), null, propertiesOf(edge)));
       }
 
-    // The delete also deletes every edge collected above, on both of its endpoints
-    vertex.delete();
+    // The delete also deletes every edge collected above, on both of its endpoints. A step a listener or a trigger refuses fails
+    // the statement (issue #14975): a refused delete would otherwise leave the original beside its copy, a refused create would
+    // lose the vertex. The delete veto is checked before anything is touched; a create veto is rolled back with the statement
+    if (!((DatabaseInternal) database).deleteRecordReportingVeto(vertex))
+      throw RecordVetoedException.ofDelete(originalRid);
 
-    newVertex.save();
+    if (!newVertex.saveReportingVeto())
+      throw RecordVetoedException.ofCreate(newTypeName);
     // The vertex at the other end of each edge is named by the RID read from the edge list, before this vertex was created. When a
     // concurrent label write moved that vertex and committed, its RID is free, and the new vertex can have taken it: the edges
     // would then join the new vertex to itself, and the commit accepts them (a vertex created on a RID freed since the transaction
