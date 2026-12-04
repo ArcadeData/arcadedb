@@ -25,19 +25,28 @@ import com.arcadedb.server.ArcadeDBServer;
 import com.arcadedb.server.TestServerHelper;
 import io.grpc.ServerCredentials;
 import io.grpc.TlsServerCredentials;
+import io.grpc.netty.shaded.io.netty.handler.ssl.OpenSsl;
+import io.grpc.netty.shaded.io.netty.handler.ssl.OpenSslCertificateException;
+import io.grpc.netty.shaded.io.netty.internal.tcnative.CertificateVerifier;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import javax.net.ssl.SSLEngine;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /**
  * Transport-security hardening for {@link GrpcServerPlugin}: TLS must fail closed instead of silently downgrading to
@@ -331,7 +340,52 @@ class GrpcServerPluginTlsHardeningTest {
     assertThat(credentials).isInstanceOf(TlsServerCredentials.class);
     final TlsServerCredentials tls = (TlsServerCredentials) credentials;
     assertThat(tls.getClientAuth()).isEqualTo(TlsServerCredentials.ClientAuth.REQUIRE);
-    assertThat(new String(tls.getRootCertificates(), StandardCharsets.UTF_8)).isEqualTo(Files.readString(ca));
+    // Verified by the trust manager that names the certificate in its refusals (issue #15221), holding the configured authority
+    assertThat(tls.getRootCertificates()).isNull();
+    assertThat(tls.getTrustManagers()).singleElement().isInstanceOf(GrpcClientCertificateTrustManager.class);
+    assertThat(((GrpcClientCertificateTrustManager) tls.getTrustManagers().get(0)).getAcceptedIssuers())
+        .containsExactly(certificates(ca).toArray(new X509Certificate[0]));
+  }
+
+  /**
+   * Issue #15221: the trust manager built from the bundle verifies as the platform does, and refuses a certificate that
+   * chains to no authority of the bundle as an unknown issuer, which the OpenSSL provider answers with a certificate alert
+   * where the platform's own exception made it answer {@code internal_error}.
+   */
+  @Test
+  void theTrustManagerOfTheBundleRefusesAnUnknownIssuerAsACertificateError() throws Exception {
+    final Path ca = authorityPem("trusted");
+    final X509Certificate[] trusted = certificates(ca).toArray(new X509Certificate[0]);
+    final X509Certificate[] stranger = certificates(authorityPem("stranger")).toArray(new X509Certificate[0]);
+
+    final GrpcClientCertificateTrustManager trustManager = GrpcClientCertificateTrustManager.forBundle(ca.toFile());
+
+    assertThat(trustManager.getAcceptedIssuers()).containsExactly(trusted);
+    trustManager.checkClientTrusted(trusted, "RSA");
+
+    assumeThat(OpenSsl.isAvailable()).as("the OpenSSL provider gRPC prefers is available on this platform").isTrue();
+    assertThatThrownBy(() -> trustManager.checkClientTrusted(stranger, "RSA"))
+        .isInstanceOf(OpenSslCertificateException.class)
+        .hasCauseInstanceOf(CertificateException.class)
+        .extracting(e -> ((OpenSslCertificateException) e).errorCode())
+        .isEqualTo(CertificateVerifier.X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
+  }
+
+  /** On the JDK provider too, the refusal is a refusal: translated or not, the certificate is never accepted. */
+  @Test
+  void theTrustManagerOfTheBundleRefusesAnUnknownIssuerOnEveryProvider() throws Exception {
+    final X509Certificate[] stranger = certificates(authorityPem("stranger")).toArray(new X509Certificate[0]);
+    final GrpcClientCertificateTrustManager trustManager = GrpcClientCertificateTrustManager.forBundle(authorityPem("trusted").toFile());
+
+    assertThatThrownBy(() -> trustManager.checkClientTrusted(stranger, "RSA")).isInstanceOf(CertificateException.class);
+    assertThatThrownBy(() -> trustManager.checkClientTrusted(stranger, "RSA", (SSLEngine) null)).isInstanceOf(CertificateException.class);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<X509Certificate> certificates(final Path pem) throws Exception {
+    try (final InputStream in = Files.newInputStream(pem)) {
+      return new ArrayList<>((Collection<X509Certificate>) CertificateFactory.getInstance("X.509").generateCertificates(in));
+    }
   }
 
   /**
