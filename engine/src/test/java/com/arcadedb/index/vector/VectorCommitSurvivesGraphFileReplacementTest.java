@@ -89,7 +89,7 @@ class VectorCommitSurvivesGraphFileReplacementTest extends TestHelper {
     }, "vector-commit-writer");
     writer.start();
     try {
-      awaitParked(writer);
+      awaitQueuedOn(db, writer, dataFileBefore);
 
       // The compaction swaps the data file and the graph file while the commit waits for the first of them
       assertThat(index.scheduleCompaction()).isTrue();
@@ -128,6 +128,9 @@ class VectorCommitSurvivesGraphFileReplacementTest extends TestHelper {
     final AtomicReference<Thread> writerRef = new AtomicReference<>();
     final AtomicBoolean writerStarted = new AtomicBoolean();
     final AtomicReference<Integer> heldFile = new AtomicReference<>();
+    // The build's persist catches every Throwable of the callback (that is how it takes the simulated failure), so an assertion
+    // failing in here would be taken for the failure it throws: it is kept and asserted after the build
+    final AtomicReference<Throwable> callbackFailure = new AtomicReference<>();
 
     // The graph pages are written, the data file is already the compacted one and the replacement graph file is the one the index
     // names: a commit resolving the index now takes [compacted data file, replacement graph file], and parks on the first, which
@@ -135,24 +138,28 @@ class VectorCommitSurvivesGraphFileReplacementTest extends TestHelper {
     final LSMVectorIndex.GraphBuildCallback failAfterTheGraphIsWritten = (phase, processedNodes, totalNodes, vectorAccesses) -> {
       if (!"persisting".equals(phase) || processedNodes <= 0 || processedNodes != totalNodes || !writerStarted.compareAndSet(false, true))
         return;
-      final int compactedDataFile = index.getFileId();
-      assertThat(db.getTransactionManager().tryLockFile(compactedDataFile, 0, Thread.currentThread()))
-          .isEqualTo(LockManager.LOCK_STATUS.YES);
-      heldFile.set(compactedDataFile);
-      assertThat(index.getFileIds().get(1)).as("the commit resolves the replacement graph file").isNotEqualTo(graphFileBefore);
+      try {
+        final int compactedDataFile = index.getFileId();
+        assertThat(db.getTransactionManager().tryLockFile(compactedDataFile, 0, Thread.currentThread()))
+            .isEqualTo(LockManager.LOCK_STATUS.YES);
+        heldFile.set(compactedDataFile);
+        assertThat(index.getFileIds().get(1)).as("the commit resolves the replacement graph file").isNotEqualTo(graphFileBefore);
 
-      final Thread writer = new Thread(() -> {
-        try {
-          database.begin();
-          database.newVertex("Doc").set("id", "late").set("embedding", vector(new Random(7))).save();
-          database.commit();
-        } catch (final Throwable e) {
-          commitFailure.set(e);
-        }
-      }, "vector-commit-writer");
-      writerRef.set(writer);
-      writer.start();
-      awaitParked(writer);
+        final Thread writer = new Thread(() -> {
+          try {
+            database.begin();
+            database.newVertex("Doc").set("id", "late").set("embedding", vector(new Random(7))).save();
+            database.commit();
+          } catch (final Throwable e) {
+            commitFailure.set(e);
+          }
+        }, "vector-commit-writer");
+        writerRef.set(writer);
+        writer.start();
+        awaitQueuedOn(db, writer, compactedDataFile);
+      } catch (final Throwable e) {
+        callbackFailure.set(e);
+      }
       throw new RuntimeException("simulated graph persist failure after the graph was written");
     };
 
@@ -164,6 +171,7 @@ class VectorCommitSurvivesGraphFileReplacementTest extends TestHelper {
         db.getTransactionManager().unlockFile(held, Thread.currentThread());
     }
 
+    assertThat(callbackFailure.get()).as("the race must have been set up, or this test proves nothing").isNull();
     final Thread writer = writerRef.get();
     assertThat(writer).as("the persist must have been reached, or this test proves nothing").isNotNull();
     assertThat(index.getFileIds().get(1)).as("the persist failed, so the index went back to its graph file").isEqualTo(graphFileBefore);
@@ -204,17 +212,24 @@ class VectorCommitSurvivesGraphFileReplacementTest extends TestHelper {
     return index;
   }
 
-  /** Waits until the commit has stopped on a lock: it cannot make progress while the test holds the data file. */
-  private static void awaitParked(final Thread writer) {
+  /**
+   * Waits until the lock manager lists a requester queued behind the lock of {@code fileId}, which the test holds: the commit has
+   * then resolved its files and cannot make progress. A thread state is not evidence of it (the writer could wait on anything
+   * else first, and the compaction would then run before it resolved the files, passing without proving a thing).
+   */
+  private static void awaitQueuedOn(final DatabaseInternal db, final Thread writer, final int fileId) {
+    final String resource = String.valueOf(fileId);
     // Bounded, so that a commit that never reaches the lock fails the test instead of hanging it
     final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
     while (writer.isAlive() && System.nanoTime() < deadline) {
-      final Thread.State state = writer.getState();
-      if (state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING)
-        return;
+      for (final LockManager.LockStats stats : db.getTransactionManager().getLockStats())
+        if (resource.equals(stats.resource()) && stats.waiters() > 0)
+          return;
       sleep(10);
     }
-    assertThat(writer.isAlive()).as("the commit must be waiting for the data file the test holds").isTrue();
+    throw new AssertionError(
+        (writer.isAlive() ? "no requester queued behind the lock of file " : "the commit ended without queueing behind the lock of file ")
+            + fileId + " the test holds");
   }
 
   /** Invokes the private {@code buildGraphFromScratchWithRetry(GraphBuildCallback, boolean, boolean)}. */
