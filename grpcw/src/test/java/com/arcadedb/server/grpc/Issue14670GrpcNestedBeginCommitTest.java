@@ -27,9 +27,11 @@ import com.arcadedb.schema.Type;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.MetadataUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -38,13 +40,15 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 // Regression: #14670
 /**
  * Issue #14670: a SQL {@code BEGIN} (or an openCypher {@code START TRANSACTION}) inside a gRPC client transaction opens a nested
  * transaction on the thread of the client transaction. {@code CommitTransaction} committed only that nested transaction and
- * answered {@code committed=true}: the writes made before the {@code BEGIN} were lost with the thread. Every level is committed
- * now, as HTTP stores every write of the same steps.
+ * answered {@code committed=true}: the writes made before the {@code BEGIN} were lost with the thread. The nested transaction
+ * ends with the statement that opened it now, as it ends with its request over HTTP: the statements after the {@code BEGIN} run in
+ * the client transaction, see what it wrote before, and one commit publishes all of it or nothing.
  */
 public class Issue14670GrpcNestedBeginCommitTest extends BaseGrpcServerTest {
   private static final String TYPE = "D14670";
@@ -108,6 +112,80 @@ public class Issue14670GrpcNestedBeginCommitTest extends BaseGrpcServerTest {
         .build()).getRolledBack()).isTrue();
 
     assertThat(keys()).isEmpty();
+  }
+
+  @ParameterizedTest
+  @CsvSource({ "sql,BEGIN", "opencypher,START TRANSACTION" })
+  void aStatementAfterTheNestedBeginSeesTheWritesBeforeIt(final String language, final String begin) {
+    final TransactionContext tx = begin();
+
+    command("sql", "INSERT INTO " + TYPE + " SET k = 'before'", tx);
+    command(language, begin, tx);
+    // In a transaction of its own the UPDATE found no record, and stored nothing
+    command("sql", "UPDATE " + TYPE + " SET k = 'changed' WHERE k = 'before'", tx);
+
+    assertThat(stub.commitTransaction(CommitTransactionRequest.newBuilder().setCredentials(credentials()).setTransaction(tx)
+        .build()).getCommitted()).isTrue();
+
+    assertThat(keys()).containsExactly("changed");
+  }
+
+  /**
+   * The same key written before and after the BEGIN: with one transaction per level, the level of the BEGIN committed its copy and
+   * the client's own then failed on the duplicate, so the client was told of a failure that had stored half of what it wrote.
+   */
+  @ParameterizedTest
+  @CsvSource({ "sql,BEGIN", "opencypher,START TRANSACTION" })
+  void aDuplicateKeyAcrossTheNestedBeginStoresNothing(final String language, final String begin) {
+    final TransactionContext tx = begin();
+
+    command("sql", "INSERT INTO " + TYPE + " SET k = 'x'", tx);
+    command(language, begin, tx);
+
+    boolean committed;
+    try {
+      command("sql", "INSERT INTO " + TYPE + " SET k = 'x'", tx);
+      committed = stub.commitTransaction(CommitTransactionRequest.newBuilder().setCredentials(credentials()).setTransaction(tx)
+          .build()).getCommitted();
+    } catch (final StatusRuntimeException e) {
+      committed = false;
+    }
+
+    assertThat(committed).isFalse();
+    assertThat(keys()).isEmpty();
+  }
+
+  /**
+   * A script that begins a transaction, writes in it and does not end it is refused by the script engine. Guard: the level it left
+   * goes with the failed statement, and the transaction ends as after any failed statement, with nothing stored.
+   */
+  @Test
+  void aScriptThatLeavesItsTransactionOpenStoresNothing() {
+    final TransactionContext tx = begin();
+
+    command("sql", "INSERT INTO " + TYPE + " SET k = 'before'", tx);
+
+    assertThatThrownBy(() -> command("sqlscript", "BEGIN; INSERT INTO " + TYPE + " SET k = 'script';", tx))
+        .isInstanceOf(StatusRuntimeException.class);
+
+    assertThat(stub.commitTransaction(CommitTransactionRequest.newBuilder().setCredentials(credentials()).setTransaction(tx)
+        .build()).getCommitted()).isFalse();
+    assertThat(keys()).isEmpty();
+  }
+
+  /** A script that ends the transaction it began leaves the client transaction as it was: it goes on, and commits. */
+  @Test
+  void aScriptThatEndsItsTransactionLeavesTheClientTransactionOpen() {
+    final TransactionContext tx = begin();
+
+    command("sql", "INSERT INTO " + TYPE + " SET k = 'before'", tx);
+    command("sqlscript", "BEGIN; INSERT INTO " + TYPE + " SET k = 'script'; COMMIT;", tx);
+    command("sql", "INSERT INTO " + TYPE + " SET k = 'after'", tx);
+
+    assertThat(stub.commitTransaction(CommitTransactionRequest.newBuilder().setCredentials(credentials()).setTransaction(tx)
+        .build()).getCommitted()).isTrue();
+
+    assertThat(keys()).containsExactly("after", "before", "script");
   }
 
   // --- helpers ---
