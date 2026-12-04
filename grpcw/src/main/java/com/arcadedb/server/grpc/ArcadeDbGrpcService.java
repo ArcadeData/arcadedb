@@ -610,7 +610,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private static Status unknownTransactionStatus(final String txId) {
     return Status.FAILED_PRECONDITION.withDescription(
-        "Unknown or expired transaction id: " + txId + " (it may have been rolled back by the idle reaper)");
+        "Unknown or expired transaction id: " + txId
+            + " (it was committed or rolled back, ended by a terminated statement, or reaped as idle)");
   }
 
   /**
@@ -649,7 +650,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * executor-internals exception up through the RPC's catch block (issue #6709 cycle-2 review).
    */
   <T> Future<T> submitToActiveTransaction(final TransactionContext txCtx, final Callable<T> task) {
-    return submitToActiveTransaction(txCtx, task, false);
+    return submitToActiveTransaction(txCtx, task, false, false);
+  }
+
+  <T> Future<T> submitToActiveTransaction(final TransactionContext txCtx, final Callable<T> task,
+      final boolean notFoundIsAnAnswer) {
+    return submitToActiveTransaction(txCtx, task, notFoundIsAnAnswer, false);
   }
 
   /**
@@ -661,9 +667,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    *                           DeleteRecord): a record that does not exist is the answer to the call, which wrote nothing,
    *                           not a failure of the transaction. The HTTP client asks the same with a query that matches
    *                           nothing, which leaves its session open
+   * @param read               true for a call that only reads - a query through {@link Database#query}, which refuses a
+   *                           statement that writes, a lookup by RID, a search or a time-series read: a client that gives up
+   *                           on it - it cancels the call, its deadline expires, its connection drops - stops the read and
+   *                           leaves its transaction open, since a read leaves nothing half applied in it (issue #14732).
+   *                           The Java client cancels a stream it closes before its end. Any other terminate of the read
+   *                           still ends the transaction (issue #9689), as HTTP keeps a session's transaction when its
+   *                           client disconnects from a read (issue #9798)
    */
   <T> Future<T> submitToActiveTransaction(final TransactionContext txCtx, final Callable<T> task,
-      final boolean notFoundIsAnAnswer) {
+      final boolean notFoundIsAnAnswer, final boolean read) {
     // #8134: read HERE, on the thread the RPC was dispatched on, because that is where the gRPC Context is
     // attached - the transaction's dedicated executor thread has none. Every RPC that runs work inside a
     // CLIENT-MANAGED transaction comes through this method, which is why the sampling lives here rather than
@@ -720,9 +733,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             binding.close();
           if (failure instanceof GrpcCallUser.NoLongerValid)
             endTransactionOfInvalidUser(txCtx);
-          else if (runningQuery != null && runningQuery.isTerminated())
-            endTerminatedTransaction(txCtx, runningQuery);
-          else if (failure != null && !(notFoundIsAnAnswer && failure instanceof RecordNotFoundException))
+          else if (runningQuery != null && runningQuery.isTerminated()) {
+            // A read its client gave up on keeps the transaction (issue #14732), and keeps it even when the read failed for
+            // a reason of its own while it was being stopped: this branch is tested before the failure one, and a read leaves
+            // nothing half applied for a later commit to publish, whichever way it ended. Any other terminate - of a
+            // statement that may write, or by anybody but the client of the call - ends the transaction (issue #9689)
+            if (!read || !GrpcAdmissionInterceptor.stoppedByItsClient(runningQuery))
+              endTerminatedTransaction(txCtx, runningQuery);
+          } else if (failure != null && !(notFoundIsAnAnswer && failure instanceof RecordNotFoundException))
             endFailedTransaction(txCtx);
           ProtocolContext.clear();
           // In a finally, because the statement that publishes half the block is often the same one that then
@@ -1531,7 +1549,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (txCtx != null) {
       try {
         final Future<LookupByRidResponse> future =
-            submitToActiveTransaction(txCtx, () -> lookupByRidInternal(req, txCtx.db), true);
+            submitToActiveTransaction(txCtx, () -> lookupByRidInternal(req, txCtx.db), true, true);
         resp.onNext(future.get());
         responded = true;
         resp.onCompleted();
@@ -1924,7 +1942,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     boolean txResponded = false;
     try {
       final Future<ExecuteQueryResponse> future =
-          submitToActiveTransaction(txCtx, () -> executeQueryInternal(request, txCtx.db));
+          submitToActiveTransaction(txCtx, () -> executeQueryInternal(request, txCtx.db), false, true);
       final ExecuteQueryResponse response = future.get();
       responseObserver.onNext(response);
       txResponded = true;
@@ -2573,7 +2591,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         final Future<?> future = submitToActiveTransaction(txCtx, () -> {
           dispatchStream(streamDb, request, batchSize, scso, cancelled, serverTimedOut, admission, projectionConfig, language);
           return null;
-        });
+        }, false, true);
         try {
           future.get();
         } catch (final InterruptedException ie) {
@@ -4310,7 +4328,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           streamFuture = submitToActiveTransaction(txCtx, () -> {
             streamTimeSeries(call, cancelled, serverTimedOut, admission, req, (DatabaseInternal) txCtx.db);
             return null;
-          });
+          }, false, true);
           streamFuture.get();
         } catch (final ExecutionException e) {
           // Surface the real failure - the resolution status, the RESOURCE_EXHAUSTED ceiling,
@@ -6792,7 +6810,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       return asGrpcProtocol(() -> body.apply(getDatabase(databaseName, credentials)));
 
     try {
-      return submitToActiveTransaction(txCtx, () -> asGrpcProtocol(() -> body.apply(txCtx.db))).get();
+      return submitToActiveTransaction(txCtx, () -> asGrpcProtocol(() -> body.apply(txCtx.db)), false, true).get();
     } catch (final ExecutionException e) {
       // Unwrap so the caller's mapper (toSearchStatus, or GrpcErrorMapper for TimeSeriesLatest) sees the real
       // failure - an explicit gRPC status raised by requireTransactionStillActive, or the
