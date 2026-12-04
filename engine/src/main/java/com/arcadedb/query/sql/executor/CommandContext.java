@@ -202,6 +202,14 @@ public interface CommandContext {
     return false;
   }
 
+  /**
+   * Whether the statement that runs in this context belongs to a query, which only reads: the scripts it calls run in a
+   * {@link com.arcadedb.database.ReadOnlyScope}. A context nested in one that is read-only is read-only too.
+   */
+  default boolean isReadOnly() {
+    return false;
+  }
+
   CommandContext setParent(CommandContext parentContext);
 
   CommandContext setChild(CommandContext context);

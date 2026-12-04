@@ -37,7 +37,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * CONSOLE level, a LOCK after a modification or twice, a comparison between two rows, a COMMIT with no transaction open, a BEGIN
  * past the nesting limit - must answer 400 with the message, not 500 with a stack trace in the server log.
  * <p>
- * The engine half is {@code Issue11893ScriptUserErrorsTest}; this pins the HTTP half, which classifies the exception in a ladder of
+ * The engine half is {@code SqlScriptControlFlowTest.ScriptUserErrors}; this pins the HTTP half, which classifies the exception in a ladder of
  * its own in {@code AbstractServerHttpHandler}.
  *
  * @author lvca (l.garulli@arcadedata.com)

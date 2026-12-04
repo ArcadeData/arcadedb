@@ -459,20 +459,26 @@ public class CallStep extends AbstractExecutionStep {
     if (function != null)
       return executeFunction(function, args.toArray(), context);
 
-    // Try to call as custom function (DEFINE FUNCTION) first
+    // The ArcadeDB SQL function the CALL names in full ("vector.neighbors", or "abs" unqualified), or the one the explicit "sql."
+    // prefix names ("sql.abs", "sql.geo.asText"), as in expression position, answers before a user-defined function: a built-in is
+    // always the one a call by its name runs. Never the last segment of any other qualified name: CALL apoc.atomic.concat(n, 'p',
+    // 'x') ran the SQL concat() and answered no row without writing anything, and CALL nosuch.max(1, 2) answered 2, where Neo4j
+    // refuses both with ProcedureNotFound (issue #12110)
+    final String sqlFunctionName = procedureName.regionMatches(true, 0, SQL_NAMESPACE + ".", 0, SQL_NAMESPACE.length() + 1) ?
+        procedureName.substring(SQL_NAMESPACE.length() + 1) :
+        procedureName;
+    if (functionFactory.getSQLFunctionFactory().hasFunction(sqlFunctionName))
+      return callSQLFunction(sqlFunctionName, args, context);
+
+    // Try to call as custom function (DEFINE FUNCTION)
     // Decided by whether the function exists, not by what it returned: a defined function answering null used to fall through
     // to the SQL functions and be refused as unknown
     if (!namespace.isEmpty() && context.getDatabase().getSchema().hasFunctionLibrary(namespace)
         && context.getDatabase().getSchema().getFunctionLibrary(namespace).hasFunction(simpleName))
       return callCustomFunction(namespace, simpleName, args, context);
 
-    // Fall back to the ArcadeDB SQL function the CALL names in full ("vector.neighbors", or "abs" unqualified), or to the one the
-    // explicit "sql." prefix names ("sql.abs", "sql.geo.asText"), as in expression position. Never to the last segment of any other
-    // qualified name: CALL apoc.atomic.concat(n, 'p', 'x') ran the SQL concat() and answered no row without writing anything, and
-    // CALL nosuch.max(1, 2) answered 2, where Neo4j refuses both with ProcedureNotFound (issue #12110)
-    if (procedureName.regionMatches(true, 0, SQL_NAMESPACE + ".", 0, SQL_NAMESPACE.length() + 1))
-      return callSQLFunction(procedureName.substring(SQL_NAMESPACE.length() + 1), args, context);
-    return callSQLFunction(procedureName, args, context);
+    // A name nothing answers is refused as unknown
+    return callSQLFunction(sqlFunctionName, args, context);
   }
 
   /**
