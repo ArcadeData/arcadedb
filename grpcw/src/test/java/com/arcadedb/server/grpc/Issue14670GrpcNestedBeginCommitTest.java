@@ -20,10 +20,12 @@ package com.arcadedb.server.grpc;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.server.ServerPlugin;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
@@ -37,6 +39,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -173,6 +176,53 @@ public class Issue14670GrpcNestedBeginCommitTest extends BaseGrpcServerTest {
     assertThat(keys()).isEmpty();
   }
 
+  /**
+   * A statement that fails while the transaction it began is still open: the failed statement ends the client transaction, and
+   * takes every level with it, the one the script left included.
+   */
+  @Test
+  void aScriptThatFailsInsideItsOwnTransactionStoresNothing() {
+    final TransactionContext tx = begin();
+
+    command("sql", "INSERT INTO " + TYPE + " SET k = 'before'", tx);
+
+    assertThatThrownBy(
+        () -> command("sqlscript", "BEGIN; INSERT INTO " + TYPE + " SET k = 'script'; INSERT INTO NoSuchType14670 SET k = 1; COMMIT;",
+            tx)).isInstanceOf(StatusRuntimeException.class);
+
+    assertThat(stub.rollbackTransaction(RollbackTransactionRequest.newBuilder().setCredentials(credentials()).setTransaction(tx)
+        .build()).getRolledBack()).isTrue();
+    assertThat(keys()).isEmpty();
+  }
+
+  /**
+   * A statement that returns with writes in a transaction it began. The SQL script engine refuses such a block itself, so the
+   * statement is run here as the service runs any other, on the thread of the transaction: what it wrote cannot join the client
+   * transaction and is rolled back with its level, so it is answered as failed, not as done, and the client transaction ends as
+   * after any failed statement.
+   */
+  @Test
+  void aStatementThatReturnsWithWritesInATransactionItBeganIsRefused() {
+    final TransactionContext tx = begin();
+
+    command("sql", "INSERT INTO " + TYPE + " SET k = 'before'", tx);
+
+    final ArcadeDbGrpcService service = grpcService();
+    final ArcadeDbGrpcService.TransactionContext txCtx = service.getActiveTransactionForTesting(tx.getTransactionId());
+    assertThat(txCtx).isNotNull();
+
+    assertThatThrownBy(() -> service.submitToActiveTransaction(txCtx, () -> {
+      txCtx.db.begin();
+      txCtx.db.command("sql", "INSERT INTO " + TYPE + " SET k = 'nested'");
+      return null;
+    }).get()).isInstanceOf(ExecutionException.class).hasCauseInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("did not end it");
+
+    assertThat(stub.commitTransaction(CommitTransactionRequest.newBuilder().setCredentials(credentials()).setTransaction(tx)
+        .build()).getCommitted()).isFalse();
+    assertThat(keys()).isEmpty();
+  }
+
   /** A script that ends the transaction it began leaves the client transaction as it was: it goes on, and commits. */
   @Test
   void aScriptThatEndsItsTransactionLeavesTheClientTransactionOpen() {
@@ -199,6 +249,13 @@ public class Issue14670GrpcNestedBeginCommitTest extends BaseGrpcServerTest {
   private void command(final String language, final String command, final TransactionContext tx) {
     assertThat(stub.executeCommand(ExecuteCommandRequest.newBuilder().setDatabase(getDatabaseName()).setCredentials(credentials())
         .setLanguage(language).setCommand(command).setTransaction(tx).build()).getSuccess()).isTrue();
+  }
+
+  private ArcadeDbGrpcService grpcService() {
+    for (final ServerPlugin plugin : getServer(0).getPlugins())
+      if (plugin instanceof GrpcServerPlugin grpcPlugin)
+        return grpcPlugin.getService();
+    throw new IllegalStateException("GrpcServerPlugin not found");
   }
 
   private DatabaseCredentials credentials() {

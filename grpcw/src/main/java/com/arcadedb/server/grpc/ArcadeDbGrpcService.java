@@ -847,6 +847,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     boolean lostChanges = false;
     int depth;
     while ((depth = context.getTransactionDepth()) > 1) {
+      // The engine's transaction, fully qualified as everywhere in this file: the short name is this service's own class
       final com.arcadedb.database.TransactionContext level = context.getLastTransaction();
       if (level.isActive()) {
         if (!level.hasChangedNothing())
