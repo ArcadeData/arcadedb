@@ -186,13 +186,18 @@ class Issue14518NegativeRecordPositionTest extends TestHelper {
   }
 
   private void assertGraphIsIntact() {
-    assertThat(database.countType("V", false)).isEqualTo(10);
-    assertThat(database.countType("E", false)).isEqualTo(9);
+    // scanned, not countType(): that one answers from the cached counter of the bucket, which a wrong write of a page does not move
+    long edges = 0;
+    for (final Iterator<Record> it = database.iterateType("E", false); it.hasNext(); it.next())
+      edges++;
+    assertThat(edges).isEqualTo(9);
+
     // the edge lists of the vertices, not only the records, are what a wrong delete would have broken
+    long vertices = 0;
     long linked = 0;
-    final Iterator<Record> vertices = database.iterateType("V", false);
-    while (vertices.hasNext())
-      linked += vertices.next().asVertex().countEdges(Vertex.DIRECTION.OUT, "E");
+    for (final Iterator<Record> it = database.iterateType("V", false); it.hasNext(); vertices++)
+      linked += it.next().asVertex().countEdges(Vertex.DIRECTION.OUT, "E");
+    assertThat(vertices).isEqualTo(10);
     assertThat(linked).isEqualTo(9);
   }
 

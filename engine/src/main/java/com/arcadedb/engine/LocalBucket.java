@@ -7873,7 +7873,7 @@ public class LocalBucket extends PaginatedComponent implements Bucket {
    */
   private String findBrokenChunkChainInNewestCommitted(final RID rid, final ChunkChainWalk walk) throws IOException {
     if (namesNoSlot(rid.getPosition()))
-      // #14518: NO RECORD TO WALK. A "broken" answer is escalated to a FORCE delete, so it is never given for a slot read in the header
+      // #14518: no record to walk, and "broken" is what a caller escalates to a FORCE delete
       return null;
     final int pageNumber = (int) (rid.getPosition() / maxRecordsInPage);
     final int positionInPage = (int) (rid.getPosition() % maxRecordsInPage);
