@@ -249,6 +249,12 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   /** The size of {@link #schemaSessionTickets}, written under {@link #schemaSessionsMonitor}: the lock-free test of every command. */
   private volatile int           schemaSessionsInFlight;
   /**
+   * The ticketed sessions that ended without publishing their change (refused, failed, or timed out once dispatched, when the entry
+   * may still commit), written under {@link #schemaSessionsMonitor}. A statement reads it before it runs, and a DDL that finds it
+   * moved is refused: what it found may be a change whose fate is not known (issue #14576).
+   */
+  private volatile long          schemaSessionsEndedUnpublished;
+  /**
    * Non-null only while a {@code recordFileChanges} session on THIS thread is shipping its buffered WAL in
    * instalments (issue #6136). Thread-local for the same reason the buffers are, and null everywhere else - notably
    * in {@code runWithCompactionReplication}, which buffers too but produces a bounded amount of it and chunks its
@@ -1927,6 +1933,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   public ResultSet command(final String language, final String query, final ContextConfiguration configuration,
       final Object... args) {
     refuseClientWhileDirectoryIsReplaced();
+    // Before the statement runs: a session that ends unpublished from here on is one the statement may have met (issue #14576)
+    final long unpublishedBefore = schemaSessionsEndedUnpublished;
     refuseDdlWhileASchemaChangeIsUnpublished(language, query);
     settleSchemaSessionsBeforeAScript(language, query);
     if (!isLeader()) {
@@ -1961,7 +1969,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     // path pays no extra parsing.
     applyReadConsistencyForReadOnlyCommandIfRequested(language, query);
     return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args),
-        "sqlscript".equalsIgnoreCase(language));
+        "sqlscript".equalsIgnoreCase(language), unpublishedBefore);
   }
 
   /**
@@ -2193,6 +2201,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   public ResultSet command(final String language, final String query, final ContextConfiguration configuration,
       final Map<String, Object> args) {
     refuseClientWhileDirectoryIsReplaced();
+    // Before the statement runs: a session that ends unpublished from here on is one the statement may have met (issue #14576)
+    final long unpublishedBefore = schemaSessionsEndedUnpublished;
     refuseDdlWhileASchemaChangeIsUnpublished(language, query);
     settleSchemaSessionsBeforeAScript(language, query);
     if (!isLeader()) {
@@ -2215,7 +2225,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
     applyReadConsistencyForReadOnlyCommandIfRequested(language, query);
     return refuseDdlAnsweredFromAnUnpublishedSchema(language, query, proxied.command(language, query, configuration, args),
-        "sqlscript".equalsIgnoreCase(language));
+        "sqlscript".equalsIgnoreCase(language), unpublishedBefore);
   }
 
   @Override
@@ -3027,29 +3037,37 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
    * the schema the cluster holds. A statement that did publish while the quarantine stands is refused too, which is the same cost:
    * an error for a change that exists, and a retry without {@code IF NOT EXISTS} then fails with "already exists".
    * <p>
+   * The quarantine is not the whole outcome of a session, so the statement is also refused when any session ended without
+   * publishing after it started ({@link #schemaSessionsEndedUnpublished}, read before it runs): a session whose entry timed out
+   * once dispatched earns no quarantine, since the entry may still commit, and a resync can lift a quarantine before it is read
+   * here. A concurrent session that failed for its own reasons costs a statement a retry, which only a failing schema change pays.
+   * <p>
    * A wait that ends without the session settling (the timeout, an interrupt) establishes nothing, and the statement is refused, retryable,
    * as well: a session can take several quorum timeouts to learn what became of its entry and to quarantine, so answering then would be
    * the acknowledgement this method exists to prevent. A statement that opens a session of its own meets the same wall in
    * {@link #acquireRecordingSession}, which gives up with a timeout.
    * <p>
-   * Allocation-free and a volatile read plus a map read when no session is in flight and nothing is quarantined, which is every
-   * request of a healthy leader. A statement is analyzed only while either holds, and a script is a DDL when any of its statements
-   * is.
+   * Allocation-free and two volatile reads plus a map read when no session is in flight, none ended unpublished and nothing is
+   * quarantined, which is every request of a healthy leader. A statement is analyzed only while one of them holds, and a script is a
+   * DDL when any of its statements is.
    *
    * @return {@code result}, when it may be answered
    */
   private ResultSet refuseDdlAnsweredFromAnUnpublishedSchema(final String language, final String query, final ResultSet result,
-      final boolean script) {
+      final boolean script, final long unpublishedBefore) {
     // A session of this very thread (a command a schema callback issues) is not waited for: it ends after this call returns.
     // The horizon is read before anything else, so the sessions waited for are those that had begun when the statement returned
     final boolean sessionInFlight = schemaSessionsInFlight > 0 && !proxied.getFileManager().isRecordingChangesOnCurrentThread();
     final long horizon = sessionInFlight ? lastSchemaSessionTicket : 0L;
-    if (!sessionInFlight && !schemaChangeIsUnpublished())
+    if (!sessionInFlight && schemaSessionsEndedUnpublished == unpublishedBefore && !schemaChangeIsUnpublished())
       return result;
     if (!isDdlOfAClient(language, query))
       return result;
     final boolean settled = !sessionInFlight || awaitSchemaSessionsToSettle(horizon);
-    if (settled && !schemaChangeIsUnpublished())
+    // A session that ended unpublished while the statement ran or waited is refused on that outcome, not on the quarantine alone:
+    // a session whose entry timed out once dispatched earns no quarantine (the entry may still commit), and a resync can lift a
+    // quarantine before it is read here. Either way nothing says the cluster holds what the statement found
+    if (settled && schemaSessionsEndedUnpublished == unpublishedBefore && !schemaChangeIsUnpublished())
       return result;
     // Not answered, so not left open either
     result.close();
@@ -3057,7 +3075,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     if (script)
       throw new CommandExecutionException("Database '" + getName() + "' held a schema change the cluster does not hold while this script ran: "
           + "its statements were executed and are not repeated automatically, check what it did before running it again");
-    throw settled ? unpublishedSchemaChangeRefusal() : unsettledSchemaChangeRefusal();
+    throw settled && schemaChangeIsUnpublished() ? unpublishedSchemaChangeRefusal() : unsettledSchemaChangeRefusal();
   }
 
   /**
@@ -3122,9 +3140,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     }
   }
 
-  /** Settles a session ticketed by {@link #beginSchemaSession}, after the quarantine it may have earned, and wakes its waiters. */
-  private void endSchemaSession(final long ticket) {
+  /**
+   * Settles a session ticketed by {@link #beginSchemaSession}, after the quarantine it may have earned, and wakes its waiters. A
+   * session that did not publish is counted in {@link #schemaSessionsEndedUnpublished} before its ticket goes, so a waiter woken by
+   * it finds the count moved.
+   */
+  private void endSchemaSession(final long ticket, final boolean published) {
     synchronized (schemaSessionsMonitor) {
+      if (!published)
+        schemaSessionsEndedUnpublished = schemaSessionsEndedUnpublished + 1;
       schemaSessionTickets.remove(ticket);
       schemaSessionsInFlight = schemaSessionTickets.size();
       schemaSessionsMonitor.notifyAll();
@@ -3177,9 +3201,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private ResultSet executeScriptGuarded(final String language, final String script, final Supplier<ResultSet> execution) {
     if (!isSqlScriptLanguage(language))
       return execution.get();
+    final long unpublishedBefore = schemaSessionsEndedUnpublished;
     refuseDdlWhileASchemaChangeIsUnpublished("sqlscript", script);
     settleSchemaSessionsBeforeAScript("sqlscript", script);
-    return refuseDdlAnsweredFromAnUnpublishedSchema("sqlscript", script, execution.get(), true);
+    return refuseDdlAnsweredFromAnUnpublishedSchema("sqlscript", script, execution.get(), true, unpublishedBefore);
   }
 
   /** The schema sessions of this database that have begun and whose outcome is not settled yet (a gauge for the tests). */
@@ -3711,7 +3736,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           } finally {
             // After the quarantine above: a DDL that waits for this ticket then finds the quarantine (issue #14576)
             if (schemaSessionTicket[0] != 0L)
-              endSchemaSession(schemaSessionTicket[0]);
+              endSchemaSession(schemaSessionTicket[0], published);
           }
         }
       }

@@ -456,6 +456,79 @@ class LeaderDdlAfterUnpublishedChangeTest {
     assertThat(replicated.schemaSessionsInFlight()).isZero();
   }
 
+  /**
+   * A session whose entry timed out once dispatched earns no quarantine, since the entry may still commit. A statement that met its
+   * change must not be answered on the strength of the missing quarantine: what became of the change is not known.
+   */
+  @Test
+  @Timeout(120)
+  void aDdlThatMeetsTheChangeOfASessionWhoseEntryTimedOutIsRefusedNotAnswered() throws Exception {
+    final CountDownLatch publishing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      publishing.countDown();
+      awaitUninterruptibly(release);
+      throw new ReplicationDispatchedTimeoutException("The entry was dispatched and its quorum did not answer in time");
+    });
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(60_000L));
+
+    final ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThat(publishing.await(60, TimeUnit.SECONDS)).isTrue();
+
+      final Future<?> second = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThatThrownBy(() -> second.get(500, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+
+      release.countDown();
+      assertThatThrownBy(() -> first.get(60, TimeUnit.SECONDS)).hasStackTraceContaining("did not answer in time");
+      assertThatThrownBy(() -> second.get(60, TimeUnit.SECONDS)).as("not answered from a change whose fate is unknown")
+          .hasStackTraceContaining("still being published").hasRootCauseInstanceOf(NeedRetryException.class);
+    } finally {
+      release.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(stateMachine.quarantineCause(db.getName())).as("the entry may still commit: no quarantine").isNull();
+    assertThat(replicated.schemaSessionsInFlight()).isZero();
+  }
+
+  /**
+   * The statement is refused on the outcome of the session it waited for, not on the quarantine it finds afterwards: a resync can
+   * lift the quarantine before the statement reads it, and the object the statement found is gone by then.
+   */
+  @Test
+  @Timeout(120)
+  void aDdlThatWaitedForAFailedSessionIsRefusedEvenWhenTheResyncLiftedTheQuarantineFirst() throws Exception {
+    final CountDownLatch publishing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      publishing.countDown();
+      awaitUninterruptibly(release);
+      throw new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down");
+    });
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(60_000L));
+    // The session has quarantined by now, and the resync lands before the session settles
+    beforeEndLeaderExclusive = () -> stateMachine.clearDivergedDatabase(db.getName());
+
+    final ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThat(publishing.await(60, TimeUnit.SECONDS)).isTrue();
+
+      final Future<?> second = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThatThrownBy(() -> second.get(500, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+
+      release.countDown();
+      assertThatThrownBy(() -> first.get(60, TimeUnit.SECONDS)).hasStackTraceContaining("stepping down");
+      assertThatThrownBy(() -> second.get(60, TimeUnit.SECONDS)).as("the session it waited for failed")
+          .hasRootCauseInstanceOf(NeedRetryException.class);
+    } finally {
+      release.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(stateMachine.quarantineCause(db.getName())).as("lifted by the resync").isNull();
+  }
+
   /** A session that fails before it reaches the log settles as well: a ticket left behind would delay every later DDL. */
   @Test
   @Timeout(60)
