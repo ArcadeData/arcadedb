@@ -347,6 +347,83 @@ class LeaderDdlAfterUnpublishedChangeTest {
     replicated.command("sql", DDL).close();
   }
 
+  /** The same wall when the session it could not wait out then fails: refused at once, and its retry refused on the quarantine. */
+  @Test
+  @Timeout(120)
+  void aDdlThatCannotWaitOutASessionThatThenFailsIsRefusedAndSoIsItsRetry() throws Exception {
+    final CountDownLatch publishing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      publishing.countDown();
+      awaitUninterruptibly(release);
+      throw new NeedRetryException("The Raft leader refused the entry before appending it: it is stepping down");
+    });
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(300L));
+
+    final ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThat(publishing.await(60, TimeUnit.SECONDS)).isTrue();
+
+      final Future<?> second = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThatThrownBy(() -> second.get(60, TimeUnit.SECONDS)).hasStackTraceContaining("still being published")
+          .hasRootCauseInstanceOf(NeedRetryException.class);
+      assertThat(first.isDone()).isFalse();
+
+      release.countDown();
+      assertThatThrownBy(() -> first.get(60, TimeUnit.SECONDS)).hasStackTraceContaining("stepping down");
+    } finally {
+      release.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(stateMachine.quarantineCause(db.getName())).isEqualTo(DivergenceCause.UNPUBLISHED_SCHEMA_CHANGE);
+    assertThatThrownBy(() -> replicated.command("sql", DDL)).isInstanceOf(NeedRetryException.class).hasMessageContaining(REFUSAL);
+  }
+
+  /** A wait that is interrupted establishes nothing either: the statement is refused, retryable, and not answered. */
+  @Test
+  @Timeout(120)
+  void aDdlWhoseWaitIsInterruptedIsRefusedNotAnswered() throws Exception {
+    final CountDownLatch publishing = new CountDownLatch(1);
+    final CountDownLatch release = new CountDownLatch(1);
+    final FakeRaftTransactionBroker broker = new FakeRaftTransactionBroker().on("replicateSchema", args -> {
+      publishing.countDown();
+      awaitUninterruptibly(release);
+      return null;
+    });
+    final RaftReplicatedDatabase replicated = replicated(leader(broker).quorumTimeout(60_000L));
+
+    final ExecutorService pool = Executors.newFixedThreadPool(1);
+    final AtomicReference<Throwable> outcome = new AtomicReference<>();
+    final AtomicReference<Thread> second = new AtomicReference<>();
+    try {
+      final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
+      assertThat(publishing.await(60, TimeUnit.SECONDS)).isTrue();
+
+      second.set(new Thread(() -> {
+        try {
+          runAsAClient(replicated, DDL);
+        } catch (final Throwable t) {
+          outcome.set(t);
+        }
+      }));
+      second.get().start();
+      awaitWaiting(second);
+      second.get().interrupt();
+      second.get().join(60_000L);
+
+      assertThat(outcome.get()).as("not answered by an interrupted wait").isInstanceOf(NeedRetryException.class)
+          .hasMessageContaining("still being published");
+
+      release.countDown();
+      first.get(60, TimeUnit.SECONDS);
+    } finally {
+      release.countDown();
+      pool.shutdownNow();
+    }
+    assertThat(replicated.schemaSessionsInFlight()).isZero();
+  }
+
   /** A script with DDL that meets a session still publishing is refused before it runs, so the insert ahead of its DDL is not committed and replayed by the retry. */
   @Test
   @Timeout(120)
