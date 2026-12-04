@@ -414,10 +414,13 @@ public class DocumentValidator {
       throws ValidationException {
     if (type == null || propertyName == null)
       return;
-    final Property p = type.getPolymorphicPropertyIfExists(propertyName);
-    if (p != null && p.isNotNull())
-      throwValidationException(type, p, ValidationException.Kind.NOT_NULL,
-          record != null ? "cannot be null, record: " + record : "cannot be null");
+    if (type.getPolymorphicPropertyIfExists(propertyName) == null)
+      return;
+    // every declaration the record is held to, not only the first one: two super types can both declare the name (#14766)
+    for (final Property p : type.getPolymorphicProperties())
+      if (p.isNotNull() && propertyName.equals(p.getName()))
+        throwValidationException(type, p, ValidationException.Kind.NOT_NULL,
+            record != null ? "cannot be null, record: " + record : "cannot be null");
   }
 
   /**
@@ -1177,11 +1180,20 @@ public class DocumentValidator {
       return;
     for (ReadonlyScope scope = READONLY_DEFERRALS.get(); scope != null; scope = scope.enclosing)
       if (scope.document == document)
-        for (final String name : scope.properties) {
-          final Property p = document.getType().getPolymorphicPropertyIfExists(name);
-          if (p != null && p.isReadonly())
+        for (final String name : scope.properties)
+          if (isDeclaredReadonly(document.getType(), name))
             tx.setReadonlyValueOfDeferredWrite(document.getIdentity(), name, readonlySnapshot(document.get(name)));
-        }
+  }
+
+  /**
+   * Whether any declaration of {@code name} the records of {@code type} are held to is READONLY: two super types can both declare the
+   * name, and the validation checks each declaration, not only the first one along the lineage (#14766).
+   */
+  private static boolean isDeclaredReadonly(final DocumentType type, final String name) {
+    for (final Property p : type.getPolymorphicProperties())
+      if (p.isReadonly() && name.equals(p.getName()))
+        return true;
+    return false;
   }
 
   /**
