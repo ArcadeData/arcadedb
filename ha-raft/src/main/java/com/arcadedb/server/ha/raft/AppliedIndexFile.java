@@ -48,6 +48,12 @@ import java.util.logging.Level;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 final class AppliedIndexFile {
+  /**
+   * Prefix of the file, under {@code .raft}, that says the copy of a database may disagree with the log because of a schema session
+   * (see {@link #openSchemaSession}).
+   */
+  static final String SCHEMA_SESSION_MARKER_PREFIX = "open-schema-session-";
+
   private final ArcadeStateMachine sm;
 
   // Persisted applied-index bookkeeping. One ArcadeStateMachine multiplexes every database onto a
@@ -589,12 +595,6 @@ final class AppliedIndexFile {
     final Path raftDir = getRaftDir();
     return raftDir != null ? raftDir.resolve("applied-index") : null;
   }
-
-  /**
-   * Prefix of the file, under {@code .raft}, that says the copy of a database may disagree with the log because of a schema session
-   * (see {@link #openSchemaSession}).
-   */
-  static final String SCHEMA_SESSION_MARKER_PREFIX = "open-schema-session-";
 
   private Path getSchemaSessionMarker(final String dbName) {
     final Path raftDir = getRaftDir();
