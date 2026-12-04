@@ -75,9 +75,11 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
 
   /**
    * The file of a bucket, {@code <bucket>.<fileId>.<pageSize>.v<version>.bucket}, with the bucket name as group 1. The version
-   * segment is optional as it is for {@code PaginatedComponentFile}: the files written before 21.10.2 have none.
+   * segment is optional as it is for {@code PaginatedComponentFile}: the files written before 21.10.2 have none. DOTALL because
+   * a bucket name is not restricted to what {@code .} matches by default: a line separator in it must not make its file invisible.
    */
-  private static final Pattern BUCKET_FILE_NAME = Pattern.compile("(.+)\\.\\d+\\.\\d+(?:\\.v\\d+)?\\." + LocalBucket.BUCKET_EXT);
+  private static final Pattern BUCKET_FILE_NAME = Pattern.compile("(.+)\\.\\d+\\.\\d+(?:\\.v\\d+)?\\." + LocalBucket.BUCKET_EXT,
+      Pattern.DOTALL);
 
   private interface RestoreCallback {
     ParallelZipExtractor.ExtractStats restore(ZipInputStream zipFile, ZipArchiveTail.TailCapturingInputStream archiveStream)
