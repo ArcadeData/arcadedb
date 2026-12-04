@@ -23,6 +23,8 @@ import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.integration.TestHelper;
 import com.arcadedb.integration.backup.Backup;
 import com.arcadedb.schema.LocalSchema;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -145,6 +147,22 @@ class RestoreDeclaredBucketFilesTest {
     }
   }
 
+  /** An entry the check cannot read, after a bucket it has already found missing, must not make it forget that bucket. */
+  @Test
+  void aMalformedBucketEntryDoesNotHideTheBucketAlreadyFoundMissing() throws IOException {
+    rewriteArchive(name -> name.startsWith("Doc_0.") ? null : name, false, schema -> {
+      final JSONObject root = new JSONObject(schema);
+      final JSONArray buckets = root.getJSONObject("types").getJSONObject("Doc").getJSONArray("buckets");
+      assertThat(buckets.getString(0)).as("the fixture removes the first declared bucket").isEqualTo("Doc_0");
+      buckets.put(new JSONObject());
+      return root.toString();
+    });
+
+    assertThatThrownBy(() -> restore(CUT, 0)).rootCause().isInstanceOf(RestoreException.class)
+        .hasMessageContaining("no page file for the bucket").hasMessageContaining("Doc_0");
+    assertThat(new File(RESTORED_PATH)).as("nothing is restored").doesNotExist();
+  }
+
   private static void restore(final String archive, final int threads) {
     new Restore(archive, RESTORED_PATH).setRestoreThreads(threads).setVerboseLevel(0).restoreDatabase();
   }
@@ -160,6 +178,12 @@ class RestoreDeclaredBucketFilesTest {
    * content is written as {@code schema.prev.json}: what a server killed in the middle of a schema save leaves behind.
    */
   private static void rewriteArchive(final UnaryOperator<String> rename, final boolean corruptPrimarySchema) throws IOException {
+    rewriteArchive(rename, corruptPrimarySchema, null);
+  }
+
+  /** As above; {@code editSchema}, when not null, answers the content {@code schema.json} is written with, given its own. */
+  private static void rewriteArchive(final UnaryOperator<String> rename, final boolean corruptPrimarySchema,
+      final UnaryOperator<String> editSchema) throws IOException {
     try (final ZipFile in = new ZipFile(ARCHIVE); final ZipOutputStream out = new ZipOutputStream(new FileOutputStream(CUT))) {
       for (final ZipEntry entry : Collections.list(in.entries())) {
         if (corruptPrimarySchema && LocalSchema.SCHEMA_PREV_FILE_NAME.equals(entry.getName()))
@@ -177,7 +201,11 @@ class RestoreDeclaredBucketFilesTest {
           continue;
         }
         out.putNextEntry(new ZipEntry(name));
-        in.getInputStream(entry).transferTo(out);
+        if (editSchema != null && LocalSchema.SCHEMA_FILE_NAME.equals(name))
+          out.write(editSchema.apply(new String(in.getInputStream(entry).readAllBytes(), StandardCharsets.UTF_8))
+              .getBytes(StandardCharsets.UTF_8));
+        else
+          in.getInputStream(entry).transferTo(out);
         out.closeEntry();
       }
     }

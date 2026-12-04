@@ -404,10 +404,11 @@ public class FullRestoreFormat extends AbstractRestoreFormat {
         }
       }
     } catch (final RuntimeException e) {
-      // A SCHEMA OF ANOTHER SHAPE THAN THE ONE THE OPEN READS: THE OPEN REFUSES IT, AND SAYS WHY BETTER THAN THIS CHECK COULD
+      // A SCHEMA OF ANOTHER SHAPE THAN THE ONE THE OPEN READS: THE OPEN REFUSES IT, AND SAYS WHY BETTER THAN THIS CHECK COULD. THE
+      // BUCKETS ALREADY FOUND MISSING ARE STILL REPORTED BELOW
       LogManager.instance()
-          .log(this, Level.FINE, "Restore: the schema does not read as one, its buckets are not checked: %s", null, e.toString());
-      return;
+          .log(this, Level.FINE, "Restore: the schema does not read as one, the rest of its buckets is not checked: %s", null,
+              e.toString());
     }
 
     if (!missing.isEmpty())
