@@ -477,8 +477,13 @@ class LeaderDdlAfterUnpublishedChangeTest {
       final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
       assertThat(publishing.await(60, TimeUnit.SECONDS)).isTrue();
 
-      final Future<?> second = pool.submit(() -> runAsAClient(replicated, DDL));
-      assertThatThrownBy(() -> second.get(500, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+      // In its wait for the session before the session is released, so its baseline was read while the session was in flight
+      final AtomicReference<Thread> secondThread = new AtomicReference<>();
+      final Future<?> second = pool.submit(() -> {
+        secondThread.set(Thread.currentThread());
+        return runAsAClient(replicated, DDL);
+      });
+      awaitWaiting(secondThread);
 
       release.countDown();
       assertThatThrownBy(() -> first.get(60, TimeUnit.SECONDS)).hasStackTraceContaining("did not answer in time");
@@ -515,8 +520,13 @@ class LeaderDdlAfterUnpublishedChangeTest {
       final Future<?> first = pool.submit(() -> runAsAClient(replicated, DDL));
       assertThat(publishing.await(60, TimeUnit.SECONDS)).isTrue();
 
-      final Future<?> second = pool.submit(() -> runAsAClient(replicated, DDL));
-      assertThatThrownBy(() -> second.get(500, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+      // In its wait for the session before the session is released, so its baseline was read while the session was in flight
+      final AtomicReference<Thread> secondThread = new AtomicReference<>();
+      final Future<?> second = pool.submit(() -> {
+        secondThread.set(Thread.currentThread());
+        return runAsAClient(replicated, DDL);
+      });
+      awaitWaiting(secondThread);
 
       release.countDown();
       assertThatThrownBy(() -> first.get(60, TimeUnit.SECONDS)).hasStackTraceContaining("stepping down");
