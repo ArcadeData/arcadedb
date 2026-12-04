@@ -43,6 +43,7 @@ import com.arcadedb.serializer.json.NonFiniteNumbers;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.MultiIterator;
+import com.arcadedb.utility.NumberUtils;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
@@ -790,11 +791,52 @@ public enum Type {
     return text.append(']').toString();
   }
 
+  /**
+   * The text of a map's entries, as {@code AbstractMap.toString()} writes them ("{a=1, b=[2]}"), with an array or a collection
+   * written as {@link #elementsText} writes it. A number in a map is never canonical, even inside a list key: the text of a map is
+   * the one {@code toString()} gave before arrays were written as their content, so a key stored before reads the same.
+   */
+  private static String mapText(final Map<?, ?> map) {
+    final StringBuilder text = new StringBuilder().append('{');
+    boolean first = true;
+    for (final Map.Entry<?, ?> entry : map.entrySet()) {
+      if (!first)
+        text.append(", ");
+      first = false;
+      appendElement(text, entry.getKey(), false);
+      text.append('=');
+      appendElement(text, entry.getValue(), false);
+    }
+    return text.append('}').toString();
+  }
+
+  /** The two arrays a STRING property takes as their content (see {@code convert}): what an HTTP request leaves for a list. */
+  private static boolean isArrayWithText(final Class<?> arrayClass) {
+    return arrayClass == long[].class || arrayClass == double[].class;
+  }
+
+  /** Whether a collection, a map or an array holds, at any depth, an array a STRING property refuses (issue #14919). */
+  private static boolean holdsArrayWithoutText(final Object value) {
+    if (value instanceof Collection<?> collection) {
+      for (final Object element : collection)
+        if (holdsArrayWithoutText(element))
+          return true;
+    } else if (value instanceof Map<?, ?> map) {
+      for (final Map.Entry<?, ?> entry : map.entrySet())
+        if (holdsArrayWithoutText(entry.getKey()) || holdsArrayWithoutText(entry.getValue()))
+          return true;
+    } else if (value != null && value.getClass().isArray())
+      return !isArrayWithText(value.getClass());
+    return false;
+  }
+
   private static void appendElement(final StringBuilder text, final Object element, final boolean canonicalNumbers) {
     if (element == null)
       text.append("null");
     else if (element instanceof Collection || element.getClass().isArray())
       text.append(elementsText(element, canonicalNumbers));
+    else if (element instanceof Map<?, ?> map)
+      text.append(mapText(map));
     else if (canonicalNumbers && (element instanceof Double || element instanceof Float || element instanceof BigDecimal))
       text.append(canonicalNumberKey(element));
     else
@@ -853,13 +895,20 @@ public enum Type {
         // reversible. Refuse it rather than store that (issue #9041), except the two arrays an HTTP request leaves in a value
         // (see unwrapNestedPrimitiveArrays): a list nested in a map parameter arrives as a long[] / double[] and is stored as
         // "[1, 2]", the text the same list has (issue #12896)
-        if (property != null && valueClass.isArray() && valueClass != long[].class && valueClass != double[].class)
+        if (property != null && valueClass.isArray() && !isArrayWithText(valueClass))
+          throw inconvertible(value, "STRING", property);
+        // The same array nested in a collection or a map was written as the text of the collection, which embeds the identity hash
+        // ("[[B@5d94a2dc]"): the nested array follows the same rule (issue #14919)
+        if (property != null && (value instanceof Collection || value instanceof Map) && holdsArrayWithoutText(value))
           throw inconvertible(value, "STRING", property);
         // Without a property - an index key of an undeclared property, whose key type is STRING - the identity text was a key no
         // seek found and no update or delete removed: the text of the content is the key (issue #11578). A collection is written
-        // the same way, so an array nested in it is its content too.
-        if (valueClass.isArray() || property == null && value instanceof Collection)
+        // the same way, so an array nested in it is its content too. A collection or a map without an array keeps the text its
+        // toString() gives.
+        if (valueClass.isArray() || value instanceof Collection)
           return elementsText(value, false);
+        if (value instanceof Map<?, ?> map)
+          return mapText(map);
         // A zoned datetime keeps the text form Cypher gave it before it had a native type (issue #8572)
         if (value instanceof ZonedDateTime zoned)
           return new CypherDateTime(zoned).toString();
@@ -1043,7 +1092,8 @@ public enum Type {
 
       } else if (targetClass.equals(BigDecimal.class)) {
         if (value instanceof String string)
-          return new BigDecimal(string);
+          // within the width a decimal is read at: a NumberFormatException, like any other text that is no decimal (see NumberUtils)
+          return NumberUtils.parseBoundedDecimal(string);
         else if (value instanceof Number)
           return new BigDecimal(value.toString());
         else if (value instanceof Boolean)
@@ -2369,15 +2419,33 @@ public enum Type {
   /**
    * True when one operand is a {@code Float} and the other a {@code Double} or {@code BigDecimal} that narrows to it: the pair
    * {@link #numbersEqual} calls equal and the index, which converts a bound to its FLOAT key, finds together (issue #8882).
-   * The ordering operators ask it first, so a value is never equal to a bound and less than it at once (issue #8919). Allocates
-   * nothing. Equality through narrowing is not transitive (0.1f equals the double 0.1 but is below 0.10000000149011612), so this
-   * is for comparing a value with a bound, never for sorting.
+   * The ordering operators ask it first, through {@link #equalsLooserThanOrder}, so a value is never equal to a bound and less than it
+   * at once (issue #8919). Allocates nothing. Equality through narrowing is not transitive (0.1f equals the double 0.1 but is below
+   * 0.10000000149011612), so this is for comparing a value with a bound, never for sorting.
    */
   public static boolean floatNarrowsToOperand(final Number left, final Number right) {
     if (left instanceof Float f)
       return narrowsTo(f, right);
     if (right instanceof Float f)
       return narrowsTo(f, left);
+    return false;
+  }
+
+  /**
+   * True when {@link #numbersEqual} calls the two numbers equal although comparing their exact values orders them apart: the pair
+   * {@link #floatNarrowsToOperand} answers, and a DOUBLE against a DECIMAL it equals, which is as loose as the double's ulp for a
+   * decimal of at most {@link #MAX_DOUBLE_DIGITS} digits (see {@link #doubleEqualsDecimal}, issue #14700). The ordering operators and
+   * BETWEEN ask it first, so a value is never equal to a bound and above or below it at once. The same pairs are the ones a DECIMAL
+   * index key has to be found by, see {@code FloatingKeyBound}. The relation is not transitive, so this is for comparing a value with
+   * a bound, never for sorting. Allocates nothing.
+   */
+  public static boolean equalsLooserThanOrder(final Number left, final Number right) {
+    if (floatNarrowsToOperand(left, right))
+      return true;
+    if (left instanceof Double d && right instanceof BigDecimal bd)
+      return doubleEqualsDecimal(d, bd);
+    if (left instanceof BigDecimal bd && right instanceof Double d)
+      return doubleEqualsDecimal(d, bd);
     return false;
   }
 

@@ -336,6 +336,19 @@ public class LocalDocumentType implements DocumentType {
     return hasListenersInLineage(RecordEventsRegistry::hasAfterUpdateListeners);
   }
 
+  /**
+   * Whether an AFTER UPDATE listener of a trigger registry of this type's lineage could fire: the listeners that are handed the
+   * content the update replaced. Unlike {@link #hasAfterUpdateListeners()} it leaves the listeners registered from Java on the type
+   * out, which are given the record alone.
+   */
+  public boolean hasAfterUpdateTriggerListeners() {
+    if (hasTriggers())
+      for (final RecordEventsRegistry registry : getTriggerLineage())
+        if (registry.hasAfterUpdateListeners())
+          return true;
+    return false;
+  }
+
   private boolean hasListenersInLineage(final Predicate<RecordEventsRegistry> listening) {
     if (listening.test(events))
       return true;
@@ -823,16 +836,20 @@ public class LocalDocumentType implements DocumentType {
     // issue #10421: the files of the sub-indexes to drop are probed and locked before the first of them is dropped, so a refusal
     // leaves every one of them in place (the caller puts the link back). `dropping` says the first drop has started
     final List<Integer> fileIds = new ArrayList<>();
+    final List<IndexInternal> orphanIndexes = new ArrayList<>(orphans.size());
     for (final String indexName : orphans) {
       final IndexInternal orphan = schema.lookupIndex(indexName);
-      if (orphan != null)
+      if (orphan != null) {
         fileIds.addAll(orphan.getFileIds());
+        orphanIndexes.add(orphan);
+      }
     }
-    schema.executeDroppingFiles("remove the super type '" + formerSuperType.getName() + "' from the type '" + name + "'", fileIds, () -> {
-      dropping[0] = true;
-      schema.dropIndexes(orphans);
-      return null;
-    });
+    schema.executeDroppingFiles("remove the super type '" + formerSuperType.getName() + "' from the type '" + name + "'", fileIds, fileIds,
+        orphanIndexes, () -> {
+          dropping[0] = true;
+          schema.dropIndexes(orphans);
+          return null;
+        });
 
     // A wrapper whose LAST sub-index was one of the orphans has to leave its owner's index list too, or the next
     // schema serialization asks an empty TypeIndex for its property names and fails. LocalSchema's own leaf-drop
@@ -884,6 +901,10 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
+
+    // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
+    // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
+    schema.requireReadWriteMode("rename the type '" + name + "'");
 
     // Refused rather than nested (issue #9891): this thread is already inside a rename of this type, which publishes once
     // with what it moved, so a rename() from in there would either publish a second time from inside the first one's
@@ -2438,9 +2459,18 @@ public class LocalDocumentType implements DocumentType {
 
   @Override
   public int getBucketIndexByKeys(final List<String> propertyNames, final Object[] keys, final boolean async) {
+    // No bucket holds no record, so there is no bucket to prune to: -1 lets the caller read all of them, that is none. A refusal
+    // here failed every polymorphic lookup through a parent (an insert into the parent, its partition pruned query) as soon as
+    // one sub type had no bucket left (#14177).
     if (buckets.isEmpty())
-      throw new SchemaException(
-          "Cannot retrieve a bucket for keys '" + Arrays.toString(keys) + "' because there are no buckets associated");
+      return -1;
+    // A stale partition mapping cannot tell: some records sit outside the bucket their keys hash to now. The type's own
+    // callers check the flag first, but a SUB type reached by the polymorphic lookup of its parent (the parent's index, the
+    // planner's partition pruning) is only asked here, and pruning it to the hashed bucket missed its stale records (#14177).
+    if (needsRepartition.get()) {
+      warnIfNeedsRepartition();
+      return -1;
+    }
     return bucketSelectionStrategy.getBucketIdByKeys(propertyNames, keys, async);
   }
 
@@ -2798,11 +2828,18 @@ public class LocalDocumentType implements DocumentType {
 
       selectionStrategy = new PartitionedBucketSelectionStrategy(convertedParams);
     } else {
-      // GET THE VALUE AS FULL-CLASS-NAME
+      // GET THE VALUE AS FULL-CLASS-NAME. Loaded without initializing it: only a strategy is instantiated
       try {
-        selectionStrategy = (BucketSelectionStrategy) Class.forName(selectionStrategyName).getConstructor().newInstance();
-      } catch (Exception e) {
+        final Class<?> strategyClass = Class.forName(selectionStrategyName, false, LocalDocumentType.class.getClassLoader());
+        if (!BucketSelectionStrategy.class.isAssignableFrom(strategyClass))
+          throw new SchemaException("Class '" + selectionStrategyName + "' is not a bucket selection strategy");
+        selectionStrategy = (BucketSelectionStrategy) strategyClass.getConstructor().newInstance();
+      } catch (final SchemaException e) {
+        throw e;
+      } catch (final Exception e) {
         throw new SchemaException("Cannot find bucket selection strategy class '" + selectionStrategyName + "'", e);
+      } catch (final LinkageError e) {
+        throw new SchemaException("Cannot load bucket selection strategy class '" + selectionStrategyName + "'");
       }
     }
 
@@ -3770,14 +3807,18 @@ public class LocalDocumentType implements DocumentType {
     // bucket detached with the sub-indexes before it gone and the ones after it pointing at a bucket the type no longer has.
     // Their files are probed, and their locks taken once, before anything changes; the drops below re-acquire what is held
     final List<Integer> subIndexFiles = new ArrayList<>();
+    final List<IndexInternal> subIndexes = new ArrayList<>();
     for (final TypeIndex idx : getAllIndexes(true))
       for (final IndexInternal subIndex : idx.getIndexesOnBuckets())
-        if (subIndex.getAssociatedBucketId() == bucket.getFileId())
+        if (subIndex.getAssociatedBucketId() == bucket.getFileId()) {
           subIndexFiles.addAll(subIndex.getFileIds());
-    schema.executeDroppingFiles("remove the bucket '" + bucket.getName() + "' from the type '" + name + "'", subIndexFiles, () -> {
-      detachBucketAndDropItsSubIndexes(bucket);
-      return null;
-    });
+          subIndexes.add(subIndex);
+        }
+    schema.executeDroppingFiles("remove the bucket '" + bucket.getName() + "' from the type '" + name + "'", subIndexFiles, subIndexFiles,
+        subIndexes, () -> {
+          detachBucketAndDropItsSubIndexes(bucket);
+          return null;
+        });
   }
 
   private void detachBucketAndDropItsSubIndexes(final Bucket bucket) {
@@ -3894,6 +3935,8 @@ public class LocalDocumentType implements DocumentType {
   @Override
   public Object setCustomValue(final String key, final Object value) {
     checkForSchemaMutation();
+    if (SchemaValueNesting.isTooDeep(value))
+      throw SchemaValueNesting.refusal("the custom value '" + key + "' of type '" + name + "'");
     return recordFileChanges(() -> {
       final Map<String, Object> copy = new HashMap<>(custom);
       final Object previous = value == null ? copy.remove(key) : copy.put(key, value);
