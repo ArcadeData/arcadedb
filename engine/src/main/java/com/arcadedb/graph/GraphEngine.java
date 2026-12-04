@@ -3977,8 +3977,29 @@ public class GraphEngine {
    * the create refuses (issue #11206).
    */
   protected RID moveToBucket(final Vertex vertex, final String bucketName) {
+    return moveTo(vertex, typeOfMoveToBucket(vertex, bucketName), bucketName);
+  }
+
+  /** The type a vertex becomes when it is moved to the bucket: the type that owns the bucket, its own when no type does (#11206). */
+  public String typeOfMoveToBucket(final Vertex vertex, final String bucketName) {
     final DocumentType owner = vertex.getDatabase().getSchema().getTypeByBucketName(bucketName);
-    return moveTo(vertex, owner != null ? owner.getName() : vertex.getTypeName(), bucketName);
+    return owner != null ? owner.getName() : vertex.getTypeName();
+  }
+
+  /**
+   * As {@link Vertex#moveToType} and {@link Vertex#moveToBucket}, for a vertex that becomes {@code replacement}: the record of the
+   * target type, not saved yet, that the caller built from the vertex and gave the values of the statement (#14552). The vertex is
+   * deleted and the replacement saved in its place, in {@code bucketName} or in a bucket the type picks when it is null, and the
+   * edges follow it. The values were converted and are validated by the target type alone, as an insert of them is.
+   *
+   * @return the identity of the moved vertex
+   */
+  public RID moveTo(final Vertex vertex, final MutableVertex replacement, final String bucketName) {
+    return moveTo(vertex, replacement, replacement.getTypeName(), bucketName);
+  }
+
+  protected RID moveTo(final Vertex vertex, final String typeName, final String bucketName) {
+    return moveTo(vertex, null, typeName, bucketName);
   }
 
   // newLightEdge() is deprecated in favour of declaring LIGHTWEIGHT on the edge type, but this method must
@@ -3986,8 +4007,9 @@ public class GraphEngine {
   // a database written before the flag existed can hold lightweight edges on a type that declares nothing.
   // Routing those through newEdge() would silently materialise a record and change the storage of edges the
   // caller only asked to move. Do not "fix" this warning by switching to newEdge().
+  /** @param replacement the record the vertex becomes, or null to build it from the properties the vertex holds */
   @SuppressWarnings("deprecation")
-  protected RID moveTo(final Vertex vertex, final String typeName, final String bucketName) {
+  private RID moveTo(final Vertex vertex, final MutableVertex replacement, final String typeName, final String bucketName) {
     final Database db = vertex.getDatabase();
     boolean moveTx = !db.isTransactionActive();
     try {
@@ -3996,7 +4018,7 @@ public class GraphEngine {
 
       // SAVE OLD VERTEX PROPERTIES AND EDGES
       final RID oldIdentity = vertex.getIdentity();
-      final Map<String, Object> properties = vertex.propertiesAsMap();
+      final Map<String, Object> properties = replacement == null ? vertex.propertiesAsMap() : null;
       final List<Edge> outEdges = new ArrayList<>();
       for (Edge edge : vertex.getEdges(Vertex.DIRECTION.OUT))
         outEdges.add(edge.asEdge(true));
@@ -4012,7 +4034,7 @@ public class GraphEngine {
       // DELETE THE OLD RECORD FIRST TO AVOID ISSUES WITH UNIQUE CONSTRAINTS
       vertex.delete();
 
-      final MutableVertex newVertex = (MutableVertex) db.newVertex(typeName).set(properties);
+      final MutableVertex newVertex = replacement != null ? replacement : (MutableVertex) db.newVertex(typeName).set(properties);
       if (bucketName != null)
         newVertex.save(bucketName);
       else
