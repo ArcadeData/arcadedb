@@ -254,6 +254,16 @@ public class LSMVectorIndex implements Index, IndexInternal {
    */
   static final int DEFAULT_SEARCH_BEAM_FLOOR = 100;
 
+  /**
+   * The {@code threshold} and {@code rerankFloor} of a k-NN walk (issue #14506). JVector admits a node into the answer only when its
+   * score is at least the threshold, and re-ranks only the candidates whose approximate score is at least the floor (it drops the
+   * others). Its similarity is in [0, 1] for EUCLIDEAN and COSINE, so 0 accepts everything there, but DOT_PRODUCT scores
+   * {@code (1 + dot) / 2}, which is below 0 for every vector whose dot product with the query is below -1: with a floor of 0, the
+   * walk over vectors that are not unit length never returned them, and a search for more neighbours than the other vectors
+   * came back short. A threshold that is not above 0 also keeps JVector off its threshold early-termination path, as 0 did.
+   */
+  static final float NO_SCORE_FLOOR = Float.NEGATIVE_INFINITY;
+
   // Ceiling on how far findNeighborsFromVectorGrouped will resume a search that has not yet opened `limit` distinct
   // groups, expressed in beams (issue #5761). How far it *needs* to go is a property of the data - a group whose
   // members are all closer to the query than any other group's nearest member has to be walked past before a second
@@ -8818,6 +8828,26 @@ public class LSMVectorIndex implements Index, IndexInternal {
   }
 
   /**
+   * The scorer of the graph ordinals of a PQ search without a re-rank (issue #14506): the walk's own memory-resident PQ score
+   * function, so the rows a {@link #bruteForceScan} adds to the walk's answer are on the walk's scale and read no vector. Graph
+   * ordinals only: the delta rows of a PQ search are put on the PQ scale by {@link #mergeWithDeltaScanApproximate}, which
+   * quantizes them through the codebook pinned with the codes, and the scan never scores the buffer.
+   */
+  private static CandidateScorer approximateScorer(final ScoreFunction.ApproximateScoreFunction scoreFunction) {
+    return new CandidateScorer() {
+      @Override
+      public float ordinal(final int ordinal) {
+        return scoreFunction.similarityTo(ordinal);
+      }
+
+      @Override
+      public float delta(final DeltaVectorEntry entry) {
+        throw new IllegalStateException("The PQ scorer of a graph scan scores graph ordinals only");
+      }
+    };
+  }
+
+  /**
    * The scorer of a search: the BINARY one for a BINARY index, else {@link #exactScorer}.
    *
    * @param ordinalMap the ordinals the scorer resolves, the snapshot the search pins with its graph
@@ -10036,10 +10066,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
     boolean walked = false;
     try {
       final DefaultSearchScoreProvider ssp = scoreProviderFor(searcher, pinnedGraph, queryVectorFloat, scoreFunction, reranker);
-      // JVector 4.0's search method uses (scoreProvider, topK, Bits) signature
-      final SearchResult searchResult = wideBeam ?
-          searcher.search(ssp, k, rerankK, 0.0f, 0.0f, bitsFilter) :
-          searcher.search(ssp, k, bitsFilter);
+      // No score floor (issue #14506): see NO_SCORE_FLOOR. The narrow beam is the same walk with rerankK = k
+      final SearchResult searchResult = searcher.search(ssp, k, wideBeam ? rerankK : k, NO_SCORE_FLOOR, NO_SCORE_FLOOR, bitsFilter);
       walked = true;
       return searchResult;
     } finally {
@@ -10069,7 +10097,7 @@ public class LSMVectorIndex implements Index, IndexInternal {
       // are scored again on the stored vectors; any other graph is walked on the stored vectors (issue #10514), or on the
       // one-bit codes of a BINARY index (issue #10968)
       final DefaultSearchScoreProvider ssp = scoreProviderFor(searcher, pooledGraph, queryVectorFloat, scoreFunction);
-      final SearchResult searchResult = searcher.search(ssp, k, beam, 0.0f, 0.0f, bitsFilter);
+      final SearchResult searchResult = searcher.search(ssp, k, beam, NO_SCORE_FLOOR, NO_SCORE_FLOOR, bitsFilter);
       walked = true;
       return searchResult;
     } finally {
@@ -10662,8 +10690,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
   /**
    * The rows a search of {@code k} neighbours has to return for its answer to be complete, given the {@code found} rows its graph
-   * walk and delta merge produced; a search that found fewer is short, and the caller completes it (the exact search with a
-   * brute-force scan of the graph, the PQ search by handing the query to the exact search).
+   * walk and delta merge produced; a search that found fewer is short, and the caller completes it with a brute-force scan of the
+   * graph, scored as its walk scored its rows (the PQ search on the PQ codes when it does not re-rank).
    * <p>
    * The budget is the LIVE vector count, not the ordinal map length: a tombstone-heavy graph carries ordinals
    * no query can ever return, and sizing the expectation on them asked for results that do not exist. It also
@@ -12051,14 +12079,18 @@ public class LSMVectorIndex implements Index, IndexInternal {
           // A walk that does not reach every node leaves the answer short of the rows the index holds (a graph over many identical
           // vectors has nodes a beam as wide as the graph still does not return). The exact search completes such an answer with
           // a brute-force scan of the graph (issue #3722) and this walk has no scan of its own, so a request for more rows than
-          // the walk found, which the index holds, was answered short and silently. Hand the query over as when the guard above
-          // refuses the graph/PQ pair: the answer is then exact, also for a search without a re-rank
-          final AnswerBudget budget = answerBudget(results.size(), k, allowedRIDs, overlay, pinnedOrdinalMap, () -> mergedDelta(overlay), guard);
+          // the walk found, which the index holds, was answered short and silently (issue #14506). The answer is completed here,
+          // under the same pinned graph, map and codes, with a scan of the graph's ordinals scored as the walk scored its rows: on
+          // the stored vectors when the search re-ranks, on the PQ codes otherwise, which keeps the rerank-0 answer on one scale
+          // and free of vector reads, and pays no second walk
+          final AnswerBudget budget = answerBudget(results.size(), k, allowedRIDs, overlay, pinnedOrdinalMap, () -> mergedDelta(overlay),
+              guard);
           if (results.size() < budget.expectedResults()) {
-            LogManager.instance().log(this, Level.FINE,
-                "PQ search of index %s returned only %d results (expected %d, available %d): completing the answer with the exact search",
-                indexName, results.size(), budget.expectedResults(), budget.availableVectors());
-            return null;
+            logShortfallCompletion(results.size(), budget.expectedResults(), budget.availableVectors(), allowedRIDs, budget.requested(),
+                budget.answerableMembers());
+            metrics.incrementBruteForceScans();
+            bruteForceScan(rerank ? exactScorer(queryVectorFloat, exactVectors) : approximateScorer(scoreFunction), k, allowedRIDs,
+                results, pinnedOrdinalMap, overlay, guard);
           }
 
           // Log performance metrics. FINE, not INFO (issue #6559 item 3): this path's entire reason to exist is

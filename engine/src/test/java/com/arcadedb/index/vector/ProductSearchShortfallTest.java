@@ -19,9 +19,13 @@
 package com.arcadedb.index.vector;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -31,35 +35,139 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A search that asks for at least as many rows as the index holds must answer every one of them. The graph walk can leave nodes
- * out; the exact search notices that it found fewer rows than the index holds and completes the answer with a brute-force scan
- * (issue #3722). The PQ search of a PRODUCT index had no such step and answered the rows its walk found, with no error.
+ * A search that asks for at least as many rows as the index holds must answer every one of them (issue #14506). The graph walk can
+ * leave nodes out; the exact search notices that it found fewer rows than the index holds and completes the answer with a
+ * brute-force scan (issue #3722). The PQ search of a PRODUCT index had no such step and answered the rows its walk found, with no
+ * error.
  * <p>
- * The vectors are not unit length under DOT_PRODUCT, so the scores of about 40% of them are below the zero JVector's search
- * accepts, and the walk returns none of those: a miss that does not depend on the graph the multi-threaded build happens to
- * produce.
+ * Every shape is searched three times: the first search after the index is built runs before the PQ codes exist and takes the
+ * exact search, so only the later ones reach the PQ walk.
  */
 class ProductSearchShortfallTest extends TestHelper {
   private static final int DIMENSIONS = 16;
   private static final int VECTORS    = 1500;
 
+  /**
+   * DOT_PRODUCT over vectors that are not unit length: about 40% of the scores against the query are below the zero JVector's walk
+   * used as its score floor, and the walk returned none of those.
+   */
   @Test
   void anExhaustiveSearchOfAProductIndexAnswersEveryRecord() {
     createIndexAndPopulate();
-    assertThat(searchIds("{efSearch: " + 3 * VECTORS + "}")).as("the PQ search with the default re-rank").hasSize(VECTORS);
+    for (int search = 0; search < 3; search++)
+      assertThat(searchIds("{efSearch: " + 3 * VECTORS + "}")).as("the PQ search with the default re-rank").hasSize(VECTORS);
   }
 
   @Test
   void anExhaustiveSearchWithoutAReRankAnswersEveryRecord() {
     createIndexAndPopulate();
-    assertThat(searchIds("{efSearch: " + 3 * VECTORS + ", rerank: 0}")).as("the PQ search on the PQ scores").hasSize(VECTORS);
+    for (int search = 0; search < 3; search++)
+      assertThat(searchIds("{efSearch: " + 3 * VECTORS + ", rerank: 0}")).as("the PQ search on the PQ scores").hasSize(VECTORS);
+  }
+
+  /**
+   * The walk itself returns the vectors whose DOT_PRODUCT score is below zero: with no score floor a beam as wide as the graph needs
+   * no completion scan, on the PQ walk and on the exact one. A graph this small is connected whatever the build, so it is the score
+   * floor alone that decides whether the walk returns every node.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "PRODUCT", "NONE" })
+  void aDotProductWalkReturnsTheVectorsScoredBelowZero(final String quantization) {
+    final int vectors = 200;
+    database.command("sql", "create document type Vec buckets 1");
+    database.command("sql", "create property Vec.v ARRAY_OF_FLOATS");
+    final Random random = new Random(11);
+    database.transaction(() -> {
+      for (int i = 0; i < vectors; i++)
+        database.newDocument("Vec").set("v", gaussian(random)).save();
+    });
+    database.command("sql", "create index on Vec (v) LSM_VECTOR METADATA {dimensions: " + DIMENSIONS
+        + ", similarity: 'DOT_PRODUCT', quantization: '" + quantization + "'}");
+    final LSMVectorIndex index = (LSMVectorIndex) ((TypeIndex) database.getSchema().getType("Vec").getPolymorphicIndexByProperties("v"))
+        .getIndexesOnBuckets()[0];
+    final float[] query = gaussian(new Random(99));
+    // Builds the graph and, for PRODUCT, the codes the later searches walk
+    index.findNeighbors(query, vectors + 10, 3 * vectors, 0, null, WorkGuard.forCommandDeadline(null));
+
+    final long scansBefore = index.getStats().get("bruteForceScans");
+    assertThat(index.findNeighbors(query, vectors + 10, 3 * vectors, 0, null, WorkGuard.forCommandDeadline(null))).hasSize(vectors);
+    assertThat(index.getStats().get("bruteForceScans") - scansBefore).as("the walk answered every vector on its own").isZero();
+  }
+
+  /**
+   * Many exact copies of a few vectors at default settings: the graph has nodes a beam as wide as the graph does not return, an
+   * exact copy of the query among them.
+   */
+  @ParameterizedTest
+  @ValueSource(ints = { 0, 10 })
+  void aSearchOverManyIdenticalVectorsAnswersEveryRecord(final int rerank) {
+    database.command("sql", "create document type Dup buckets 1");
+    database.command("sql", "create property Dup.id INTEGER");
+    database.command("sql", "create property Dup.v ARRAY_OF_FLOATS");
+    final Random random = new Random(3);
+    final float[][] distinct = { gaussian(random), gaussian(random), gaussian(random) };
+    database.transaction(() -> {
+      for (int i = 0; i < 600; i++)
+        database.newDocument("Dup").set("id", i).set("v", distinct[i % 3]).save();
+    });
+    database.command("sql", "create index on Dup (v) LSM_VECTOR METADATA {dimensions: " + DIMENSIONS + ", quantization: 'PRODUCT'}");
+
+    for (int search = 0; search < 3; search++)
+      assertThat(searchIds("Dup[v]", distinct[0], 1000, "{rerank: " + rerank + "}")).as("search %d", search).hasSize(600);
+  }
+
+  /** A codebook of two clusters per subspace gives most vectors the same codes. */
+  @ParameterizedTest
+  @ValueSource(ints = { 0, 10 })
+  void aSearchWithASmallCodebookAnswersEveryRecord(final int rerank) {
+    database.command("sql", "create document type Small buckets 1");
+    database.command("sql", "create property Small.id INTEGER");
+    database.command("sql", "create property Small.v ARRAY_OF_FLOATS");
+    final Random random = new Random(5);
+    database.transaction(() -> {
+      for (int i = 0; i < 300; i++)
+        database.newDocument("Small").set("id", i).set("v", gaussian(random)).save();
+    });
+    database.command("sql", "create index on Small (v) LSM_VECTOR METADATA {dimensions: " + DIMENSIONS
+        + ", quantization: 'PRODUCT', pqClusters: 2}");
+
+    final float[] query = gaussian(random);
+    for (int search = 0; search < 3; search++)
+      assertThat(searchIds("Small[v]", query, 1000, "{rerank: " + rerank + "}")).as("search %d", search).hasSize(300);
+  }
+
+  /** The rows the calling transaction wrote and has not committed are counted in the answer a short walk is completed to. */
+  @Test
+  void aShortSearchInsideATransactionAnswersTheRowsItWrote() {
+    database.command("sql", "create document type Dup buckets 1");
+    database.command("sql", "create property Dup.id INTEGER");
+    database.command("sql", "create property Dup.v ARRAY_OF_FLOATS");
+    final Random random = new Random(3);
+    final float[][] distinct = { gaussian(random), gaussian(random), gaussian(random) };
+    database.transaction(() -> {
+      for (int i = 0; i < 600; i++)
+        database.newDocument("Dup").set("id", i).set("v", distinct[i % 3]).save();
+    });
+    database.command("sql", "create index on Dup (v) LSM_VECTOR METADATA {dimensions: " + DIMENSIONS + ", quantization: 'PRODUCT'}");
+    // The codes the PQ walk needs
+    searchIds("Dup[v]", distinct[0], 1000, "{rerank: 0}");
+
+    database.transaction(() -> {
+      for (int i = 600; i < 610; i++)
+        database.newDocument("Dup").set("id", i).set("v", gaussian(random)).save();
+      assertThat(searchIds("Dup[v]", distinct[0], 1000, "{rerank: 0}")).as("the committed rows and the 10 pending ones").hasSize(610);
+    });
   }
 
   private Set<Integer> searchIds(final String options) {
+    return searchIds("Doc[embedding]", query(), VECTORS + 10, options);
+  }
+
+  private Set<Integer> searchIds(final String indexName, final float[] query, final int k, final String options) {
     final Set<Integer> ids = new HashSet<>();
     try (final ResultSet rs = database.query("sql",
-        "SELECT id FROM (SELECT expand(vector.neighbors('Doc[embedding]', :query, " + (VECTORS + 10) + ", " + options + ")))",
-        Map.of("query", query()))) {
+        "SELECT id FROM (SELECT expand(vector.neighbors('" + indexName + "', :query, " + k + ", " + options + ")))",
+        Map.of("query", query))) {
       while (rs.hasNext())
         ids.add(rs.next().<Number>getProperty("id").intValue());
     }
@@ -67,14 +175,10 @@ class ProductSearchShortfallTest extends TestHelper {
   }
 
   private static float[] query() {
-    final Random random = new Random(99);
-    final float[] query = new float[DIMENSIONS];
-    for (int d = 0; d < DIMENSIONS; d++)
-      query[d] = (float) random.nextGaussian();
-    return query;
+    return gaussian(new Random(99));
   }
 
-  private static float[] vector(final Random random) {
+  private static float[] gaussian(final Random random) {
     final float[] vector = new float[DIMENSIONS];
     for (int d = 0; d < DIMENSIONS; d++)
       vector[d] = (float) random.nextGaussian();
@@ -88,7 +192,7 @@ class ProductSearchShortfallTest extends TestHelper {
     final Random random = new Random(11);
     database.transaction(() -> {
       for (int i = 0; i < VECTORS; i++)
-        database.newVertex("Doc").set("id", i).set("embedding", vector(random)).save();
+        database.newVertex("Doc").set("id", i).set("embedding", gaussian(random)).save();
     });
     database.command("sql", "create index on Doc (embedding) LSM_VECTOR METADATA {dimensions: " + DIMENSIONS
         + ", similarity: 'DOT_PRODUCT', quantization: 'PRODUCT'}");
