@@ -2977,45 +2977,60 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     admission.giveBack();
 
+    // Both waits below end when the client cancels, and when the statement is terminated (issue #15259): this thread runs the
+    // stream, so its entry is the one the statement was listed with
+    final RunningQuery running = RunningQuery.current();
+    final BooleanSupplier abandoned = running != null ? () -> cancelled.get() || running.isTerminated() : cancelled::get;
+
     // Honor transport readiness, but bound the wait: a slow or abandoned client must not pin this worker
     // thread (and the open ResultSet/transaction) indefinitely.
     final long timeoutMs = serverConfiguration().getValueAsLong(GlobalConfiguration.SERVER_GRPC_STREAM_WRITE_TIMEOUT_MS);
-    if (!awaitTransportReady(scso::isReady, cancelled, timeoutMs)) {
-      // Not ready: either the caller already cancelled, or we hit the deadline / were interrupted. In the
-      // latter case mark the stream cancelled so the surrounding loop stops, rolls back, and releases the
+    if (!awaitTransportReady(scso::isReady, abandoned, timeoutMs)) {
+      // Not ready: either the caller already cancelled, the statement was terminated, or we hit the deadline / were
+      // interrupted. On the deadline mark the stream cancelled so the surrounding loop stops, rolls back, and releases the
       // ResultSet/transaction instead of busy-waiting forever, and flag it as a server-induced timeout so the
       // caller surfaces an explicit DEADLINE_EXCEEDED to the client rather than silently dropping the stream.
-      if (!cancelled.get()) {
-        serverTimedOut.set(true);
-        cancelled.set(true);
-        LogManager.instance().log(this, Level.WARNING,
-            "gRPC stream aborted: client transport not ready within %d ms (slow or abandoned consumer)", timeoutMs);
+      if (cancelled.get())
+        return;
+      if (running != null && running.isTerminated()) {
+        stopTerminatedStream(running, cancelled);
+        return;
       }
+      serverTimedOut.set(true);
+      cancelled.set(true);
+      LogManager.instance().log(this, Level.WARNING,
+          "gRPC stream aborted: client transport not ready within %d ms (slow or abandoned consumer)", timeoutMs);
       return;
     }
 
-    if (producesMore && !cancelled.get()) {
-      // The wait for a slot ends when the client cancels, and when the statement is terminated: this thread runs the stream, so
-      // its entry is the one the statement was listed with
-      final RunningQuery running = RunningQuery.current();
-      final BooleanSupplier abandoned = running != null ? () -> cancelled.get() || running.isTerminated() : cancelled::get;
-      if (!admission.admitAgain(abandoned)) {
-        // A terminated statement fails as it does when the engine notices it
-        if (running != null)
-          running.checkNotTerminated("the stream");
+    if (producesMore && !cancelled.get() && !admission.admitAgain(abandoned)) {
+      if (running != null && running.isTerminated())
+        stopTerminatedStream(running, cancelled);
+      else
         cancelled.set(true);
-      }
     }
   }
 
   /**
+   * Stops a stream whose statement was terminated while it waited. A terminate by the client of the call is its cancel, which
+   * gRPC reports on the same Context a moment apart: the stream stops quietly as for a cancel, the client is gone. Any other
+   * terminate fails the stream as it does when the engine notices it, so the client is told the statement was terminated.
+   */
+  private static void stopTerminatedStream(final RunningQuery running, final AtomicBoolean cancelled) {
+    if (!GrpcAdmissionInterceptor.stoppedByItsClient(running))
+      running.checkNotTerminated("the stream");
+    cancelled.set(true);
+  }
+
+  /**
    * Waits for {@code ready} to report {@code true}, bounded by {@code timeoutMs}. Returns {@code true} only if
-   * the transport became ready; returns {@code false} if {@code cancelled} is set, the deadline elapses, or the
-   * thread is interrupted. A non-positive {@code timeoutMs} means wait indefinitely (legacy behavior).
+   * the transport became ready; returns {@code false} if {@code abandoned} reports {@code true} (the client cancelled, or the
+   * statement was terminated), the deadline elapses, or the thread is interrupted. A non-positive {@code timeoutMs} means wait
+   * indefinitely (legacy behavior).
    *
    * <p>Extracted from {@link #waitUntilReady} so the deadline can be unit-tested without a live gRPC transport.
    */
-  static boolean awaitTransportReady(final BooleanSupplier ready, final AtomicBoolean cancelled, final long timeoutMs) {
+  static boolean awaitTransportReady(final BooleanSupplier ready, final BooleanSupplier abandoned, final long timeoutMs) {
     if (ready.getAsBoolean())
       return true;
     // Use a monotonic clock for the deadline: System.nanoTime() is immune to wall-clock adjustments (NTP/manual)
@@ -3024,7 +3039,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final long startNanos = System.nanoTime();
     final long timeoutNanos = timeoutMs > 0 ? TimeUnit.MILLISECONDS.toNanos(timeoutMs) : Long.MAX_VALUE;
     while (!ready.getAsBoolean()) {
-      if (cancelled.get())
+      if (abandoned.getAsBoolean())
         return false;
       if (timeoutMs > 0 && (System.nanoTime() - startNanos) >= timeoutNanos)
         return false;
