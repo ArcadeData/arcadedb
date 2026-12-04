@@ -911,6 +911,10 @@ public class BoltNetworkExecutor extends Thread {
    * Handle RUN message - execute a Cypher query.
    */
   private void handleRun(final RunMessage message) throws IOException {
+    // Before anything is asked of the message: a RUN that names a user to run as is refused, inside a transaction as in auto-commit
+    if (!acceptsNoUserToRunAs(message.getImpUser()))
+      return;
+
     // Every open stream pins an engine ResultSet (cursors, pages) for as long as its transaction lives, and
     // nothing in the protocol obliges a client ever to consume one, so an unbounded map here is a resource leak a
     // single authenticated session could drive. Read per RUN, like the other BOLT protocol limits, so a runtime
@@ -1221,6 +1225,22 @@ public class BoltNetworkExecutor extends Thread {
     LogManager.instance().log(this, Level.WARNING, "BOLT %s error: %s", phase, STACK_EXHAUSTED_MESSAGE);
     sendFailure(BoltErrorCodes.DATABASE_ERROR, STACK_EXHAUSTED_MESSAGE);
     state = State.FAILED;
+  }
+
+  /**
+   * Checks the {@code imp_user} of a RUN, a BEGIN or a ROUTE, the user the request names to run as. Every request of this server runs
+   * as the user the connection authenticated as, and there is no mode that runs one as another: a request that names a user is
+   * answered FAILURE {@code Forbidden} and leaves the connection FAILED for the client's RESET, before it touches a database or a
+   * transaction. A null or empty value, which some drivers send for "no user", names none and is served.
+   *
+   * @return true when the request may go on
+   */
+  private boolean acceptsNoUserToRunAs(final Object requestedUser) throws IOException {
+    if (requestedUser == null || requestedUser instanceof String name && name.isEmpty())
+      return true;
+    sendFailure(BoltErrorCodes.FORBIDDEN_ERROR, "Running as another user is not supported");
+    state = State.FAILED;
+    return false;
   }
 
   /**
@@ -1622,6 +1642,10 @@ public class BoltNetworkExecutor extends Thread {
    * Handle BEGIN message - start explicit transaction.
    */
   private void handleBegin(final BeginMessage beginMessage) throws IOException {
+    // Before the database is resolved and before the transaction is begun
+    if (!acceptsNoUserToRunAs(beginMessage.getImpUser()))
+      return;
+
     if (!acceptsBookmarks(beginMessage.getExtra()))
       return;
 
@@ -1734,6 +1758,10 @@ public class BoltNetworkExecutor extends Thread {
    * Handle ROUTE message - return routing table for cluster-aware drivers.
    */
   private void handleRoute(final RouteMessage message) throws IOException {
+    // A ROUTE that names a user to run as is refused like the RUN and the BEGIN that would follow it
+    if (!acceptsNoUserToRunAs(message.getImpUser()))
+      return;
+
     // The bookmarks of a ROUTE are parsed as those of a BEGIN or an auto-commit RUN are, and refused the same way (issue #13938). Before
     // anything else is asked of the message, as Neo4j decodes them with the message itself
     if (!acceptsBookmarkList(message.getBookmarks()))
