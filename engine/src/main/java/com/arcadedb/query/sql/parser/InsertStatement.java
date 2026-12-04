@@ -30,6 +30,8 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.OperationType;
 import com.arcadedb.utility.CollectionUtils;
 
+import java.util.Arrays;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -51,6 +53,28 @@ public class InsertStatement extends Statement {
   }
 
   public void toString(final Map<String, Object> params, final StringBuilder builder) {
+    toStringWithoutSourceQuery(params, builder);
+    if (selectStatement != null) {
+      builder.append(" ");
+      if (selectWithFrom) {
+        builder.append("FROM ");
+      }
+      if (selectInParentheses) {
+        builder.append("(");
+      }
+      selectStatement.toString(params, builder);
+      if (selectInParentheses) {
+        builder.append(")");
+      }
+
+    }
+    if (unsafe) {
+      builder.append(" UNSAFE");
+    }
+  }
+
+  /** Every part of the statement but the source query of an INSERT ... SELECT and the UNSAFE flag that follows it. */
+  private void toStringWithoutSourceQuery(final Map<String, Object> params, final StringBuilder builder) {
     builder.append("INSERT INTO ");
     if (targetType != null) {
       targetType.toString(params, builder);
@@ -72,27 +96,105 @@ public class InsertStatement extends Statement {
       builder.append(" RETURN ");
       returnStatement.toString(params, builder);
     }
-    if (selectStatement != null) {
-      builder.append(" ");
-      if (selectWithFrom) {
-        builder.append("FROM ");
-      }
-      if (selectInParentheses) {
-        builder.append("(");
-      }
-      selectStatement.toString(params, builder);
-      if (selectInParentheses) {
-        builder.append(")");
-      }
-
-    }
-    if (unsafe) {
-      builder.append(" UNSAFE");
-    }
   }
 
+  /**
+   * Correlated when the INSERT reads the record of the enclosing query (issue #15255). Every part but the source query is
+   * read as a CREATE VERTEX reads its own ({@link #namesParentVariable(String)}). The source query runs in the context of
+   * the INSERT, so a {@code $parent} it names directly reaches the enclosing query, while one inside a sub-query of it
+   * reaches the source query's row first: there it counts only as part of a chain long enough to climb out of it
+   * ({@link #sourceQueryReadsOuterRow(String)}), so {@code INSERT INTO Log SELECT (SELECT $parent.$current.name AS n) AS nested
+   * FROM Person} keeps running once.
+   */
   @Override
   public boolean refersToParent() {
+    if (selectStatement == null)
+      return namesParentVariable();
+
+    final StringBuilder builder = new StringBuilder();
+    toStringWithoutSourceQuery(null, builder);
+    return namesParentVariable(builder.toString()) || sourceQueryReadsOuterRow(selectStatement.toString());
+  }
+
+  /**
+   * True when {@code text}, the rendered source query of an INSERT, reads the record of the query that encloses the INSERT:
+   * a {@code $parent} chain at sub-query depth {@code d} (0 for the source query itself) climbs out of it when it names
+   * {@code $parent} more than {@code d} times in a row. A sub-query is a parenthesis that opens with a statement keyword
+   * (none of them can be an identifier, so a parenthesized expression never reads as one), and literals and back-quoted
+   * identifiers are skipped as {@link #namesParentVariable(String)} skips them. A literal left open means the text was not
+   * read the way the parser reads it: the answer is then the cautious one.
+   */
+  static boolean sourceQueryReadsOuterRow(final String text) {
+    final int length = text.length();
+    // one entry per open parenthesis: whether it opens a sub-query
+    boolean[] subQueryParentheses = new boolean[8];
+    int open = 0;
+    int depth = 0;
+    char quote = 0;
+    for (int i = 0; i < length; i++) {
+      final char c = text.charAt(i);
+      if (quote == '\'' || quote == '"') {
+        if (c == '\\')
+          i++;
+        else if (c == quote)
+          quote = 0;
+      } else if (c == '`')
+        quote = quote == '`' ? 0 : '`';
+      else if (quote != 0)
+        continue;
+      else if (c == '\'' || c == '"')
+        quote = c;
+      else if (c == '(') {
+        if (open == subQueryParentheses.length)
+          subQueryParentheses = Arrays.copyOf(subQueryParentheses, open * 2);
+        final boolean subQuery = opensStatement(text, i + 1);
+        subQueryParentheses[open++] = subQuery;
+        if (subQuery)
+          depth++;
+      } else if (c == ')') {
+        if (open > 0 && subQueryParentheses[--open])
+          depth--;
+      } else if (c == '$') {
+        int end = parentVariableEnd(text, i);
+        if (end < 0)
+          continue;
+        int chain = 1;
+        while (end < length && text.charAt(end) == '.') {
+          final int next = parentVariableEnd(text, end + 1);
+          if (next < 0)
+            break;
+          chain++;
+          end = next;
+        }
+        if (chain > depth)
+          return true;
+        i = end - 1;
+      }
+    }
+    return (quote == '\'' || quote == '"') && text.toLowerCase(Locale.ROOT).contains(PARENT_VARIABLE);
+  }
+
+  /** The end of the {@code $parent} variable named at {@code start}, or -1 when the text there names another thing. */
+  private static int parentVariableEnd(final String text, final int start) {
+    if (!text.regionMatches(true, start, PARENT_VARIABLE, 0, PARENT_VARIABLE.length()))
+      return -1;
+    final int end = start + PARENT_VARIABLE.length();
+    return end == text.length() || !Character.isJavaIdentifierPart(text.charAt(end)) ? end : -1;
+  }
+
+  private static final String[] SUB_QUERY_KEYWORDS = { "SELECT", "MATCH", "TRAVERSE", "INSERT", "CREATE" };
+
+  /** Whether the text after an open parenthesis starts a statement: a sub-query. */
+  private static boolean opensStatement(final String text, int from) {
+    final int length = text.length();
+    while (from < length && Character.isWhitespace(text.charAt(from)))
+      from++;
+    for (final String keyword : SUB_QUERY_KEYWORDS) {
+      final int end = from + keyword.length();
+      if (text.regionMatches(true, from, keyword, 0, keyword.length()) && (end == length || !Character.isJavaIdentifierPart(
+          text.charAt(end))))
+        return true;
+    }
     return false;
   }
 
