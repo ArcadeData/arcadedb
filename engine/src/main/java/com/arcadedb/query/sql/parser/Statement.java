@@ -59,7 +59,7 @@ public class Statement extends SimpleNode {
   protected static final int STALE_INDEX_PLAN_MAX_ATTEMPTS = 3;
 
   /** The variable a sub-query reads the enclosing query through. */
-  private static final String PARENT_VARIABLE = "$parent";
+  static final String PARENT_VARIABLE = "$parent";
 
   // Only for internal use!!! (caching)
   public Statement originalStatement;
@@ -347,8 +347,8 @@ public class Statement extends SimpleNode {
    * of every statement between parentheses in a projection, a WHERE or a LET, to run it once or once per row.
    * <p>
    * Only the kinds whose plan runs when its rows are pulled answer: SELECT, MATCH, TRAVERSE, the statements that wrap one of
-   * them, and INSERT, CREATE VERTEX and CREATE EDGE, which share a plan that executes on its first pull (the INSERT
-   * always answers {@code false}, as it did: nested, it runs once). The plan of every
+   * them, and INSERT, CREATE VERTEX and CREATE EDGE, which share a plan that executes on its first pull (an INSERT that
+   * reads nothing of the outer row runs once, one that does runs for each row, issue #15255). The plan of every
    * other kind (UPDATE, DELETE, MOVE VERTEX, DDL, script statements) only runs through its own {@code executeInternal()}:
    * pulled as a sub-query it answers no row and writes nothing, so such a statement is refused here, with an error that says
    * what a sub-query takes, rather than accepted and silently skipped. It used to end in a bare
