@@ -1406,6 +1406,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     if (implicitOnly != null)
       return new ErrorClassification(409, "Cannot execute command in an explicit transaction", implicitOnly, null, ErrorLogKind.USER);
 
+    // 400: the transaction took an explicit lock (LOCK TYPE / LOCK BUCKET) and then modified a resource the lock did not name, as
+    // the other refusals of an explicit lock answer since issue #11893 (issue #14955). Before the TransactionException arm, which
+    // it extends and which answers 500
+    final ExplicitLockViolationException lockViolation = firstOf(e, cause, ExplicitLockViolationException.class);
+    if (lockViolation != null)
+      return new ErrorClassification(400, "Cannot commit transaction", lockViolation, null, ErrorLogKind.USER);
+
     // 409 Conflict (RFC 9110 15.5.10): a unique-constraint violation is a client data conflict, not a transient
     // server-availability problem. 503 told clients/load balancers the request was retry-worthy, amplifying the
     // bad write. See issue #4350. Searched down the whole chain when the classifier finds one there (issue #11973): a unique

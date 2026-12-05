@@ -42,6 +42,7 @@ import com.arcadedb.exception.DatabaseOperationInProgressException;
 import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.EncryptionException;
 import com.arcadedb.exception.EquivalentIndexException;
+import com.arcadedb.exception.ExplicitLockViolationException;
 import com.arcadedb.exception.ExternalResourceException;
 import com.arcadedb.exception.GraphBatchInProgressException;
 import com.arcadedb.exception.HeapLimitExceededException;
@@ -139,6 +140,8 @@ public final class RemoteExceptionRebuilder {
       Map.entry(ObjectInUseException.class.getName(), ObjectInUseException::new),
       // A STATEMENT REFUSED FOR THE TRANSACTION THE CALLER HOLDS: CALL { ... } IN TRANSACTIONS (ISSUE #12161)
       Map.entry(ImplicitTransactionRequiredException.class.getName(), ImplicitTransactionRequiredException::new),
+      // A WRITE TO A RESOURCE THE EXPLICIT LOCK OF THE TRANSACTION DID NOT NAME (ISSUE #14955): STILL A TransactionException
+      Map.entry(ExplicitLockViolationException.class.getName(), ExplicitLockViolationException::new),
       Map.entry(InvalidArgumentException.class.getName(), InvalidArgumentException::new),
       // AN ENTITY THE STATEMENT DELETED ITSELF, AND AN EXTERNAL RESOURCE (A LOAD CSV URL) THAT CANNOT BE READ (ISSUE #11974)
       Map.entry(DeletedEntityException.class.getName(), DeletedEntityException::new),
