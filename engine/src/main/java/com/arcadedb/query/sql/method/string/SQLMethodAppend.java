@@ -21,6 +21,7 @@ package com.arcadedb.query.sql.method.string;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * Appends strings. Acts as a concatenation.
@@ -52,10 +53,10 @@ public class SQLMethodAppend extends AbstractSQLMethod {
     // A null argument is skipped, wherever it appears. A leading null used to return the receiver untouched, dropping
     // every argument after it - so 'x'.append(null, 'A', 'B') answered "x" while 'x'.append('A', null, 'B') answered
     // "xAB" (issue #7028).
-    final StringBuilder buffer = new StringBuilder(value.toString());
+    final StringBuilder buffer = new StringBuilder(SQLMethodAsString.toText(value));
     for (int i = 0; i < params.length; ++i)
       if (params[i] != null)
-        buffer.append(params[i]);
+        buffer.append(SQLMethodAsString.toText(params[i]));
 
     return buffer.toString();
   }

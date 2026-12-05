@@ -22,6 +22,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * Returns the first characters from the beginning of the string.
@@ -47,7 +48,7 @@ public class SQLMethodLeft extends AbstractSQLMethod {
     if (params[0] == null || value == null)
       return null;
 
-    final String valueAsString = value.toString();
+    final String valueAsString = SQLMethodAsString.toText(value);
 
     // A negative length has no characters to return, same as MySQL's LEFT(): clamp rather than let
     // substring() throw StringIndexOutOfBoundsException (#5885).
