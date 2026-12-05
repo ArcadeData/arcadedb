@@ -212,3 +212,10 @@ and is not migrated; a constraint written with `IS :: INT32` declares that width
   after it reading what it writes, runs the rows in order, as a `SET` does since #13120. The first `FOREACH` of a later row no
   longer runs before the second `FOREACH` of an earlier row, and the same holds with a `WITH` or an `UNWIND` between the two
   clauses, or between a `SET` and the `FOREACH` after it.
+- **#13573** Bolt: in a transaction opened with `BEGIN`, a write of a key that a committed node holds in a UNIQUE index is refused
+  by the statement that writes it (`Neo.ClientError.Schema.ConstraintValidationFailed`), as Neo4j does, instead of by `COMMIT`,
+  whose failure a driver cannot map to a constraint error. The key is checked at each write, in the order of the writes: a key
+  freed first and taken next is accepted, and a key taken while its committed holder still has it is refused, even when a later
+  write of the same statement or transaction would have freed it (two nodes swapping their keys, the taker written first), which
+  used to succeed at `COMMIT`. Each write of a non-null UNIQUE key in such a transaction costs one more lookup of the index. HTTP,
+  gRPC, the Postgres wire and embedded transactions are unchanged: they check at commit.

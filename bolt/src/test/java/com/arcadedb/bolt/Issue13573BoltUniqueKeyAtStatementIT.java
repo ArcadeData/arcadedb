@@ -170,12 +170,12 @@ public class Issue13573BoltUniqueKeyAtStatementIT extends BaseBoltServerTest {
   @Test
   void aKeyWrittenAndMovedAwayWithinTheStatementIsRefusedAsNeo4jRefusesIt() {
     try (final Driver driver = driver(); final Session session = session(driver)) {
-      session.run("CREATE CONSTRAINT uq7 FOR (n:UQSeven) REQUIRE n.name IS UNIQUE").consume();
-      session.run("CREATE (:UQSeven {name: 'Tim'}), (:UQSeven {name: 'Bob'})").consume();
+      session.run("CREATE CONSTRAINT uq9 FOR (n:UQNine) REQUIRE n.name IS UNIQUE").consume();
+      session.run("CREATE (:UQNine {name: 'Tim'}), (:UQNine {name: 'Bob'})").consume();
 
       try (final Transaction tx = session.beginTransaction()) {
         final Neo4jException refused = catchThrowableOfType(Neo4jException.class,
-            () -> tx.run("MATCH (a:UQSeven {name: 'Bob'}) SET a.name = 'Tim' SET a.name = 'Tom'").consume());
+            () -> tx.run("MATCH (a:UQNine {name: 'Bob'}) SET a.name = 'Tim' SET a.name = 'Tom'").consume());
         assertThat(refused).isNotNull();
         assertThat(refused.code()).isEqualTo(CONSTRAINT_FAILED);
       }
@@ -240,8 +240,8 @@ public class Issue13573BoltUniqueKeyAtStatementIT extends BaseBoltServerTest {
   @Test
   void theFreshTransactionOfARetriedFirstWriteStillRefusesAtTheStatement() {
     try (final Driver driver = driver(); final Session session = session(driver)) {
-      session.run("CREATE CONSTRAINT uq6 FOR (n:UQSix) REQUIRE n.name IS UNIQUE").consume();
-      session.run("CREATE (:UQSix {name: 'Roger'})").consume();
+      session.run("CREATE CONSTRAINT uq10 FOR (n:UQTen) REQUIRE n.name IS UNIQUE").consume();
+      session.run("CREATE (:UQTen {name: 'Roger'})").consume();
 
       try (final Transaction tx = session.beginTransaction()) {
         final AtomicInteger refusals = new AtomicInteger();
@@ -249,13 +249,13 @@ public class Issue13573BoltUniqueKeyAtStatementIT extends BaseBoltServerTest {
           if (refusals.getAndIncrement() == 0)
             throw new ConcurrentModificationException("injected refusal");
         });
-        tx.run("CREATE (:UQSix {name: 'Jim'})").consume();
+        tx.run("CREATE (:UQTen {name: 'Jim'})").consume();
         // the statement was refused once and ran again: the transaction is the fresh one
         assertThat(refusals.get()).isGreaterThan(1);
         FailPoints.disarmAll();
 
         final Neo4jException refused = catchThrowableOfType(Neo4jException.class,
-            () -> tx.run("CREATE (:UQSix {name: 'Roger'})").consume());
+            () -> tx.run("CREATE (:UQTen {name: 'Roger'})").consume());
         assertThat(refused).isNotNull();
         assertThat(refused.code()).isEqualTo(CONSTRAINT_FAILED);
       }

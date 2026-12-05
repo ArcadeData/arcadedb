@@ -19,7 +19,9 @@
 package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -29,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -79,7 +82,7 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
       if (database.isTransactionActive())
         database.rollback();
     }
-    assertThat(database.countType("Euk", false)).isEqualTo(5L);
+    assertThat(countOf("Euk")).isEqualTo(5L);
   }
 
   @Test
@@ -222,7 +225,7 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
       if (database.isTransactionActive())
         database.rollback();
     }
-    assertThat(database.countType("EukPlain", false)).isEqualTo(3L);
+    assertThat(countOf("EukPlain")).isEqualTo(3L);
   }
 
   @Test
@@ -252,6 +255,66 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
     assertThat(((DatabaseInternal) database).getTransaction().isEarlyUniqueCheckArmed()).isFalse();
     database.newVertex("Euk").set("k", "a").save();
     assertThatThrownBy(database::commit).isInstanceOf(DuplicatedKeyException.class);
+  }
+
+  /**
+   * The refusal at the write is the one the commit gives (issue #14071): a key this transaction takes off a record, which a
+   * concurrent commit gave to another record meanwhile, is a conflict to retry and no duplicate.
+   */
+  @Test
+  void aKeyAConcurrentCommitGaveToAnotherRecordIsAConflictAtTheWrite() throws Exception {
+    database.begin();
+    try {
+      armedTransaction();
+      final MutableVertex holder = holderOf("a");
+      final RID holderRid = holder.getIdentity();
+      holder.delete();
+      commitFromAnotherThread(() -> {
+        database.lookupByRID(holderRid, true).asVertex().modify().set("k", "moved").save();
+        database.newVertex("Euk").set("k", "a").save();
+      });
+
+      assertThatThrownBy(() -> database.newVertex("Euk").set("k", "a").save()).isInstanceOf(ConcurrentModificationException.class)
+          .isInstanceOf(NeedRetryException.class);
+    } finally {
+      database.rollback();
+    }
+    assertThat(keysOf("Euk")).containsExactly("a", "moved");
+  }
+
+  /** A key a concurrent commit took, which this transaction takes off no record, is a duplicate at the write whatever else it removes. */
+  @Test
+  void aKeyAConcurrentCommitTookFreshIsADuplicateAtTheWrite() throws Exception {
+    database.begin();
+    try {
+      armedTransaction();
+      holderOf("a").delete();
+      commitFromAnotherThread(() -> database.newVertex("Euk").set("k", "fresh").save());
+
+      assertThatThrownBy(() -> database.newVertex("Euk").set("k", "fresh").save()).isInstanceOf(DuplicatedKeyException.class);
+    } finally {
+      database.rollback();
+    }
+    assertThat(keysOf("Euk")).containsExactly("a", "fresh");
+  }
+
+  private void commitFromAnotherThread(final Runnable work) throws InterruptedException {
+    final AtomicReference<Throwable> failure = new AtomicReference<>();
+    final Thread other = new Thread(() -> {
+      try {
+        database.transaction(work::run);
+      } catch (final Throwable e) {
+        failure.set(e);
+      }
+    });
+    other.start();
+    other.join();
+    assertThat(failure.get()).isNull();
+  }
+
+  /** A scan, not the cached counter {@code countType} answers from. */
+  private long countOf(final String typeName) {
+    return database.query("sql", "select count(@rid) as c from " + typeName).next().<Long>getProperty("c");
   }
 
   private TransactionContext armedTransaction() {
