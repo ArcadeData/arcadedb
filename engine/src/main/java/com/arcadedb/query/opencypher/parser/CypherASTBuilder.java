@@ -67,6 +67,7 @@ import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.query.opencypher.rewriter.InlineNodeWhereHoister;
 import com.arcadedb.query.opencypher.rewriter.LabelPredicateHoister;
 import com.arcadedb.query.opencypher.rewriter.ProjectedOrderByNormalizer;
+import com.arcadedb.query.opencypher.rewriter.SameClauseReferenceHoister;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.misc.Interval;
 import org.antlr.v4.runtime.tree.ParseTree;
@@ -441,7 +442,11 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       final WhereClause whereClause) {
     // Normalize a node inline "(n WHERE ...)" predicate into the clause WHERE so that every planner
     // path enforces it, exactly like the equivalent "MATCH (n) WHERE ..." spelling (issue #5464)
-    final MatchClause normalized = InlineNodeWhereHoister.hoist(new MatchClause(pathPatterns, optional, whereClause));
+    final MatchClause hoistedInline = InlineNodeWhereHoister.hoist(new MatchClause(pathPatterns, optional, whereClause));
+
+    // An inline property value that reads a variable of this same MATCH ({a {p: b.p}}-[:R]->(b)) is a filter on the matched
+    // elements: it moves into the clause WHERE, where the variable is bound when it is evaluated
+    final MatchClause normalized = SameClauseReferenceHoister.hoist(hoistedInline);
 
     // Move a "WHERE n:Label" conjunct into the node pattern so that the planner can resolve the node
     // with a label scan instead of iterating every vertex type in the database (issue #5363)
