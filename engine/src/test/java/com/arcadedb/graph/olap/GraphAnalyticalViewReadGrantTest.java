@@ -29,6 +29,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.security.SecurityDatabaseUser;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -40,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -196,27 +198,73 @@ class GraphAnalyticalViewReadGrantTest {
   @Test
   void verticesTakenInAfterTheBuildAreCheckedAfterTheirTypeLeftTheView() {
     final GraphAnalyticalView view = createUpdatedViewOverPeople();
+    final CountDownLatch gate = holdTheRebuild(view);
+    try {
+      // created after the build, written to, then detached: only the changes the view took in still name its bucket
+      database.command("sql", "CREATE VERTEX TYPE Agent EXTENDS Person");
+      database.transaction(() -> database.newVertex("Agent").set("name", "a0").save());
+      assertThat(view.getNodeCount()).isEqualTo(6);
+      database.command("sql", "ALTER TYPE Agent SUPERTYPE -Person");
 
-    // created after the build, written to, then detached: only the changes the view took in still name its bucket
-    database.command("sql", "CREATE VERTEX TYPE Agent EXTENDS Person");
-    database.transaction(() -> database.newVertex("Agent").set("name", "a0").save());
-    assertThat(view.getNodeCount()).isEqualTo(6);
-    database.command("sql", "ALTER TYPE Agent SUPERTYPE -Person");
+      assertListingAndLookupRefuse(view, "Agent");
+    } finally {
+      release(view, gate);
+    }
 
-    assertListingAndLookupRefuse(view, "Agent");
+    assertRebuiltOverPeopleAloneAndDescribed(view);
   }
 
   @Test
   void edgesTakenInAfterTheBuildAreCheckedAfterTheirTypeLeftTheView() {
     final GraphAnalyticalView view = createUpdatedViewOverPeople();
+    final CountDownLatch gate = holdTheRebuild(view);
+    try {
+      database.command("sql", "CREATE EDGE TYPE Follows EXTENDS Knows");
+      database.transaction(() -> database.command("sql",
+          "CREATE EDGE Follows FROM (SELECT FROM Person WHERE name = 'p4') TO (SELECT FROM Person WHERE name = 'p0')"));
+      assertThat(view.getEdgeCount()).isEqualTo(5);
+      database.command("sql", "ALTER TYPE Follows SUPERTYPE -Knows");
 
-    database.command("sql", "CREATE EDGE TYPE Follows EXTENDS Knows");
-    database.transaction(() -> database.command("sql",
-        "CREATE EDGE Follows FROM (SELECT FROM Person WHERE name = 'p4') TO (SELECT FROM Person WHERE name = 'p0')"));
-    assertThat(view.getEdgeCount()).isEqualTo(5);
-    database.command("sql", "ALTER TYPE Follows SUPERTYPE -Knows");
+      assertListingAndLookupRefuse(view, "Follows");
+    } finally {
+      release(view, gate);
+    }
 
-    assertListingAndLookupRefuse(view, "Follows");
+    assertRebuiltOverPeopleAloneAndDescribed(view);
+  }
+
+  /**
+   * Holds the scan of any rebuild of the view until released. The listing is what finds the type that left the view, and it starts
+   * the rebuild right there: on a small graph that rebuild could publish a snapshot without the records of that type before the
+   * listing asks who may read the view, and the listing then rightly describes it. Held, the listing reads the snapshot that still
+   * holds them, which is the case under test.
+   */
+  private static CountDownLatch holdTheRebuild(final GraphAnalyticalView view) {
+    final CountDownLatch gate = new CountDownLatch(1);
+    view.setBeforeBuildScanForTest(() -> {
+      try {
+        gate.await(30, TimeUnit.SECONDS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    });
+    return gate;
+  }
+
+  private static void release(final GraphAnalyticalView view, final CountDownLatch gate) {
+    gate.countDown();
+    view.setBeforeBuildScanForTest(null);
+  }
+
+  /** Once rebuilt the view holds the people and their Knows edges alone, all readable: offered and described again. */
+  private void assertRebuiltOverPeopleAloneAndDescribed(final GraphAnalyticalView view) {
+    Awaitility.await("the rebuild").atMost(30, TimeUnit.SECONDS).until(() -> view.awaitReady(1, TimeUnit.SECONDS) && view.isReady());
+    assertThat(view.getNodeCount()).isEqualTo(5);
+    assertThat(view.getEdgeCount()).isEqualTo(4);
+
+    bindUser(refusedFiles);
+    assertThat(GraphTraversalProviderRegistry.isReadableByCurrentUser(database, view)).isTrue();
+    assertThat(listedNodeCount()).isEqualTo(5L);
   }
 
   private GraphAnalyticalView createUpdatedViewOverPeople() {

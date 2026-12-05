@@ -26,6 +26,7 @@ import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.StatelessFunction;
@@ -467,20 +468,26 @@ public class CallStep extends AbstractExecutionStep {
     if (function != null)
       return executeFunction(function, args.toArray(), context);
 
-    // Try to call as custom function (DEFINE FUNCTION) first
+    // The ArcadeDB SQL function the CALL names in full ("vector.neighbors", or "abs" unqualified), or the one the explicit "sql."
+    // prefix names ("sql.abs", "sql.geo.asText"), as in expression position, answers before a user-defined function: a built-in is
+    // always the one a call by its name runs. Never the last segment of any other qualified name: CALL apoc.atomic.concat(n, 'p',
+    // 'x') ran the SQL concat() and answered no row without writing anything, and CALL nosuch.max(1, 2) answered 2, where Neo4j
+    // refuses both with ProcedureNotFound (issue #12110)
+    final String sqlFunctionName = procedureName.regionMatches(true, 0, SQL_NAMESPACE + ".", 0, SQL_NAMESPACE.length() + 1) ?
+        procedureName.substring(SQL_NAMESPACE.length() + 1) :
+        procedureName;
+    if (functionFactory.getSQLFunctionFactory().hasFunction(sqlFunctionName))
+      return callSQLFunction(sqlFunctionName, args, context);
+
+    // Try to call as custom function (DEFINE FUNCTION)
     // Decided by whether the function exists, not by what it returned: a defined function answering null used to fall through
     // to the SQL functions and be refused as unknown
     if (!namespace.isEmpty() && context.getDatabase().getSchema().hasFunctionLibrary(namespace)
         && context.getDatabase().getSchema().getFunctionLibrary(namespace).hasFunction(simpleName))
       return callCustomFunction(namespace, simpleName, args, context);
 
-    // Fall back to the ArcadeDB SQL function the CALL names in full ("vector.neighbors", or "abs" unqualified), or to the one the
-    // explicit "sql." prefix names ("sql.abs", "sql.geo.asText"), as in expression position. Never to the last segment of any other
-    // qualified name: CALL apoc.atomic.concat(n, 'p', 'x') ran the SQL concat() and answered no row without writing anything, and
-    // CALL nosuch.max(1, 2) answered 2, where Neo4j refuses both with ProcedureNotFound (issue #12110)
-    if (procedureName.regionMatches(true, 0, SQL_NAMESPACE + ".", 0, SQL_NAMESPACE.length() + 1))
-      return callSQLFunction(procedureName.substring(SQL_NAMESPACE.length() + 1), args, context);
-    return callSQLFunction(procedureName, args, context);
+    // A name nothing answers is refused as unknown
+    return callSQLFunction(sqlFunctionName, args, context);
   }
 
   /**
@@ -620,10 +627,12 @@ public class CallStep extends AbstractExecutionStep {
     try {
       function.validateArgs(args);
       return functionResult(function.execute(args, context));
-    } catch (final CommandParsingException clientError) {
+    } catch (final CommandParsingException | TypeMismatchException clientError) {
       // OPTIONAL suppresses "no rows", not "your call is malformed": a wrong argument count or a bad argument type is
       // the same mistake inside OPTIONAL CALL as outside it, and answering null there would hide it behind a result
-      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602).
+      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602). A bad argument
+      // type known only at run time is a TypeMismatchException, which is not a CommandParsingException: it is rethrown as it
+      // is too, so it keeps the class every protocol maps to its type error (issue #13726).
       throw clientError;
     } catch (final NeedRetryException | HeapLimitExceededException | QueryHeapBudgetExceededException refusal) {
       // a conflict keeps its type, OPTIONAL or not: Database.transaction(..., retries) retries on it (#9487). So does a refusal of
