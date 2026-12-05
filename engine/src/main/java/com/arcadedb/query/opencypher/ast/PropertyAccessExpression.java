@@ -82,14 +82,15 @@ public class PropertyAccessExpression implements PropertyReadExpression {
       // path.nodes / path.relationships / path.length on a procedure's path, which used to be a map (issue #9913)
       return path.getMember(propertyName);
     } else if (variable instanceof CypherTemporalValue) {
-      // Handle temporal value property access (e.g., date.year, time.hour)
-      return ((CypherTemporalValue) variable).getTemporalProperty(propertyName);
+      // Handle temporal value property access (e.g., date.year, time.hour). A name that is not one of the
+      // fields of the temporal value is a type error, as in Neo4j (issue #13811).
+      return ((CypherTemporalValue) variable).getTemporalPropertyOrThrow(propertyName);
     } else if (TemporalUtil.isNativeTemporal(variable)) {
       // Native java.time / java.util.Date value (e.g. a temporal parameter or a stored
       // ZonedDateTime/Date) → wrap into its Cypher temporal type for component access (date.year, ...).
       final Object coerced = TemporalUtil.fromCoreJavaType(variable);
       if (coerced instanceof CypherTemporalValue temporal)
-        return temporal.getTemporalProperty(propertyName);
+        return temporal.getTemporalPropertyOrThrow(propertyName);
     }
 
     // Type validation: property access only works on property-bearing types
