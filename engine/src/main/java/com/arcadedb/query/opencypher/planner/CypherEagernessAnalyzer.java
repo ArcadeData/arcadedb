@@ -183,6 +183,11 @@ public final class CypherEagernessAnalyzer {
   // The collector of a clause that writes no pattern, which is most of them: created on the first walk and shared (issue #11463)
   private       GraphReadCollector  patternReadCollector;
 
+  // The functions that answer from the identity or the shape of the entity they are handed (its id, its type, the ends of a
+  // relationship, the elements of a path) and never from the value of a property: a property write cannot change what they answer
+  private static final Set<String> CONTENT_FREE_FUNCTIONS = Set.of("id", "elementid", "labels", "type", "startnode", "endnode", "nodes",
+      "relationships", "length", "size", "head", "last", "tail", "coalesce", "isempty", "exists");
+
   /** An analyzer that weighs every write it is asked about: the shape of a statement it is not told about. */
   public CypherEagernessAnalyzer() {
     this(true, null);
@@ -1554,6 +1559,10 @@ public final class CypherEagernessAnalyzer {
       CypherExpressionWalker.walk(entry, new LabelReadCollector(false, shadowed, ownPatterns));
     }
 
+    // the walk above reaches the procedure calls of a subquery body (PropertyReadCollector#forClauseEntry), not the clause itself
+    if (entry.getType() == ClauseEntry.ClauseType.CALL)
+      observeProcedureArguments(entry.getTypedClause(), false, Set.of());
+
     switch (entry.getType()) {
     case MATCH -> {
       final String variable = startsStatement ? singleNodeVariable(entry.getTypedClause()) : null;
@@ -1595,6 +1604,29 @@ public final class CypherEagernessAnalyzer {
       // SET, REMOVE, DELETE and FOREACH hand on the rows they receive
     }
     }
+  }
+
+  /**
+   * Folds the arguments of a procedure call into the reads of the clauses planned since the last barrier (issue #15274). A procedure
+   * is opaque Java code: it reads through the entities it is handed (the relationships of a path, the properties of a node) whatever
+   * key it asks for, so every variable of an argument is a read of every key and of the labels, as the whole entity of a {@code
+   * RETURN n} is. Without it a later write met no read to conflict with: in {@code MATCH p = ... CALL (p) { CALL probe(p) YIELD
+   * values ... } CALL (p) { UNWIND relationships(p) AS r SET r.k5 = true }} the procedure of a row read the {@code k5} the {@code SET}
+   * of an earlier row had already written to a relationship the two paths share, and the same query with a pass-through
+   * {@code WITH *} answered otherwise.
+   * <p>
+   * A literal or a parameter hands over no entity of the row, and a variable known to hold no record (an UNWIND of a literal list)
+   * is left out by {@link #observePropertyRead}, so the shapes that pass plain values keep streaming.
+   *
+   * @param nested   whether the call is in the body of a subquery, whose variables are not the outer ones
+   * @param shadowed the names a local binding shadows at the call
+   */
+  private void observeProcedureArguments(final CallClause callClause, final boolean nested, final Set<String> shadowed) {
+    if (callClause == null || callClause.getArguments() == null || callClause.getArguments().isEmpty())
+      return;
+    final WholeEntityReadCollector collector = new WholeEntityReadCollector(nested, shadowed);
+    for (final Expression argument : callClause.getArguments())
+      CypherExpressionWalker.walk(argument, collector);
   }
 
   /**
@@ -1974,6 +2006,10 @@ public final class CypherEagernessAnalyzer {
     return !reachesRecord[0];
   }
 
+  private static boolean readsNoContent(final String functionName) {
+    return functionName != null && CONTENT_FREE_FUNCTIONS.contains(functionName.toLowerCase(Locale.ROOT));
+  }
+
   private void observePropertyRead(final Set<PropertyReadSite> sink, final String variable, final String key, final String pair) {
     if (variable != null && nonRecordVariables.contains(variable))
       return;
@@ -2024,9 +2060,12 @@ public final class CypherEagernessAnalyzer {
             read(projection.getVariableName(), element.getPropertyName());
       }
       case FunctionCallExpression call -> {
-        if (call.getArguments().size() == 1 && call.getArguments().getFirst() instanceof VariableExpression variable
-            && ("properties".equalsIgnoreCase(call.getFunctionName()) || "keys".equalsIgnoreCase(call.getFunctionName())))
-          read(variable.getVariableName(), null);
+        // A function handed an entity as it is reads whatever it needs of it: properties(n), keys(n), but also
+        // apoc.convert.toJson(r) and a user-defined function (issue #15274). An aggregation drains its input at its own boundary.
+        if (!call.isAggregation() && !readsNoContent(call.getFunctionName()))
+          for (final Expression argument : call.getArguments())
+            if (argument instanceof VariableExpression variable)
+              read(variable.getVariableName(), null);
       }
       default -> {
         // reads no property
@@ -2064,6 +2103,9 @@ public final class CypherEagernessAnalyzer {
         local.add(((ForeachClause) entry.getClause()).getVariable());
         return new PropertyReadCollector(sink, nested, local, ownPatterns, pairs);
       }
+      // a procedure of a subquery body reads through the entities it is handed (issue #15274)
+      if (entry.getType() == ClauseEntry.ClauseType.CALL)
+        observeProcedureArguments(entry.getTypedClause(), nested, shadowed);
       return this;
     }
 
