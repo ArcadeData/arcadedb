@@ -143,9 +143,11 @@ public class ScriptTriggerExecutor implements TriggerExecutor {
   private boolean executeNested(final Database database, final Record record, final Record oldRecord) {
     try {
       // Context variables of this run only
+      final Object scriptRecord = TriggerRecordProxy.of(record);
+      final Object scriptOldRecord = oldRecord == null ? null : TriggerRecordProxy.of(oldRecord);
       final Map<String, Object> bindings = oldRecord == null ?
-          Map.of("record", record, "$record", record) :
-          Map.of("record", record, "$record", record, "oldRecord", oldRecord, "$oldRecord", oldRecord);
+          Map.of("record", scriptRecord, "$record", scriptRecord) :
+          Map.of("record", scriptRecord, "$record", scriptRecord, "oldRecord", scriptOldRecord, "$oldRecord", scriptOldRecord);
 
       final Value result = run(database, bindings);
 
