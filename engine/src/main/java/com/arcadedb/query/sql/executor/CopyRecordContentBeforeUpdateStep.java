@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.EmbeddedDocument;
+import com.arcadedb.database.MutableEmbeddedDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.TimeoutException;
@@ -94,8 +95,8 @@ public class CopyRecordContentBeforeUpdateStep extends AbstractExecutionStep {
 
   /**
    * Returns a deep copy of {@code value} when it is a {@link List}/{@link Set}/{@link Map}, an
-   * {@link EmbeddedDocument}, or any nesting of them, so a later in-place mutation of the live property (e.g.
-   * {@code REMOVE coll = val}, {@code REMOVE map[k]}, {@code REMOVE emb.field}) cannot leak into this BEFORE
+   * {@link EmbeddedDocument} (copied into a detached embedded document of its type), or any nesting of them, so a later
+   * in-place mutation of the live property (e.g. {@code REMOVE coll = val}, {@code REMOVE map[k]}, {@code REMOVE emb.field}) cannot leak into this BEFORE
    * snapshot (issues #6456 and #6517). Scalars, RIDs, and arrays are returned unchanged: {@code MultiValue.remove()}
    * already replaces arrays with a fresh copy rather than mutating them, so they never share state with the live
    * value. Deliberately checks {@link EmbeddedDocument} rather than the broader {@link Document}: a top-level
@@ -124,13 +125,15 @@ public class CopyRecordContentBeforeUpdateStep extends AbstractExecutionStep {
     }
     if (value instanceof EmbeddedDocument document) {
       // Issue #6517: an embedded document is shared (not copied) by the BEFORE snapshot, and REMOVE emb.field
-      // mutates it in place via MutableDocument.modify(). Snapshot via toMap() + recursive deep copy so the
-      // BEFORE image keeps the pre-removal state.
+      // mutates it in place via MutableDocument.modify(). Snapshot it into a new, detached embedded document of the
+      // same type holding a recursive deep copy of its properties, so the BEFORE image keeps the pre-removal state
+      // and still reads as the embedded document RETURN AFTER and SELECT answer, @type included (issue #14811: a
+      // plain map lost it)
       final Map<String, Object> map = document.toMap(false);
       final Map<String, Object> copy = new LinkedHashMap<>(map.size());
       for (final Map.Entry<String, Object> entry : map.entrySet())
         copy.put(entry.getKey(), deepCopyMultiValue(entry.getValue()));
-      return copy;
+      return new MutableEmbeddedDocument(document.getDatabase(), document.getType(), null).fromMap(copy);
     }
     return value;
   }
