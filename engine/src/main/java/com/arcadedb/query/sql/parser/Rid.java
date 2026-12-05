@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -41,6 +42,9 @@ public class Rid extends SimpleNode {
   }
 
   public Rid(final RID rid) {
+    if (rid == null)
+      throw new InvalidArgumentException("Invalid target: a record that is not saved yet has no RID. Save the record first, a BEFORE CREATE"
+          + " trigger cannot address the record it runs for");
     bucket = new PInteger().setValue(rid.getBucketId());
     position = new PInteger().setValue(rid.getPosition());
     legacy = true;

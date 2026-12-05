@@ -2248,6 +2248,19 @@ public class SelectExecutionPlanner {
   }
 
   /**
+   * The RID of a record used as a target. A record that was never saved has none: it is the caller's mistake (a document built with
+   * {@code newDocument()} and passed as a parameter, or {@code $record} of a BEFORE CREATE trigger, which runs before the record is
+   * stored), a client error instead of a {@code NullPointerException}.
+   */
+  static RID savedIdentity(final Identifiable record) {
+    final RID rid = record.getIdentity();
+    if (rid == null)
+      throw new InvalidArgumentException("Invalid target: a record that is not saved yet has no RID. Save the record first, a BEFORE CREATE"
+          + " trigger cannot address the record it runs for");
+    return rid;
+  }
+
+  /**
    * The refusal of a parameter bound as a target to a value no target can be: the caller's mistake, a client error (issue #12795,
    * where it answered 500).
    */
@@ -2280,7 +2293,7 @@ public class SelectExecutionPlanner {
       item.setIdentifier(new Identifier(string));
       handleTypeAsTarget(result, filterClusters, from, info, context);
     } else if (paramValue instanceof Identifiable identifiable) {
-      final RID orid = identifiable.getIdentity();
+      final RID orid = savedIdentity(identifiable);
 
       final Rid rid = new Rid();
       final PInteger bucket = new PInteger();
@@ -2301,7 +2314,7 @@ public class SelectExecutionPlanner {
       //try list of RIDs
       final List<Rid> rids = new ArrayList<>();
       for (final Object x : iterable) {
-        final RID orid = SelectExecutionPlanner.collectionTargetElement(x, paramValue, context).getIdentity();
+        final RID orid = savedIdentity(SelectExecutionPlanner.collectionTargetElement(x, paramValue, context));
         final Rid rid = new Rid();
         final PInteger bucket = new PInteger();
         bucket.setValue(orid.getBucketId());
