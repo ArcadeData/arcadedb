@@ -1731,6 +1731,15 @@ public class SelectExecutionPlanner {
           break;
         }
 
+    // The same holds for a projected item that is not a GROUP BY key (SELECT g, v GROUP BY g): the aggregated row of the unsplit path
+    // holds only the keys, so the item answered null, where the split gives it a value of the group as an aggregate beside it does (#14843)
+    if (!isSplitted && info.groupBy != null && info.groupBy.getItems() != null)
+      for (final ProjectionItem item : info.projection.getItems())
+        if (!item.isAll() && !item.exclude && !isGroupByKey(item, info.groupBy)) {
+          isSplitted = true;
+          break;
+        }
+
     // AN AGGREGATE ONLY IN ORDER BY (SELECT k ... GROUP BY k ORDER BY count(*)) ALSO NEEDS THE SPLIT (WITHOUT A GROUP BY THE QUERY KEEPS ITS PER-RECORD SHAPE), addOrderByProjections() ADDS ITS PARTS (#8973)
     if (!isSplitted && info.groupBy != null && canAddOrderByProjections(info))
       for (final OrderByItem orderItem : info.orderBy.getItems())
@@ -1786,7 +1795,7 @@ public class SelectExecutionPlanner {
 
     for (Expression exp : info.groupBy.getItems()) {
       if (exp.isAggregate(context))
-        throw new CommandExecutionException("Cannot group by an aggregate function");
+        throw new CommandSemanticException("Cannot group by an aggregate function");
 
       final ProjectionItem newItem = new ProjectionItem();
       newItem.setExpression(exp);
@@ -1798,6 +1807,17 @@ public class SelectExecutionPlanner {
 
       info.aggregateProjection.getItems().add(newItem);
     }
+  }
+
+  private static boolean isGroupByKey(final ProjectionItem item, final GroupBy groupBy) {
+    final Expression expression = item.getExpression();
+    if (expression == null || !expression.isBaseIdentifier())
+      return false;
+    final String name = expression.getDefaultAlias().getStringValue();
+    for (final Expression key : groupBy.getItems())
+      if (name.equals(key.getDefaultAlias().getStringValue()))
+        return true;
+    return false;
   }
 
   private static boolean isAggregate(final ProjectionItem item, final CommandContext context) {
@@ -1822,7 +1842,7 @@ public class SelectExecutionPlanner {
     int nextAliasCount = 0;
     for (final Expression exp : info.groupBy.getItems()) {
       if (exp.isAggregate(context)) {
-        throw new CommandExecutionException("Cannot group by an aggregate function");
+        throw new CommandSemanticException("Cannot group by an aggregate function");
       }
       boolean found = false;
       if (info.preAggregateProjection != null) {
