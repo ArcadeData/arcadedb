@@ -1668,7 +1668,7 @@ final class CypherStepBuilder {
                   statement.getWhereClause();
               final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
                   shortestPathPattern, FilterPushdown.extractShortestPathPredicate(pathWhere, pathVariable,
-                  legacyBoundVariables, matchVariables), context);
+                  legacyBoundVariables, matchVariables, statement), context);
               if (currentStep != null) {
                 shortestStep.setPrevious(currentStep);
               }
