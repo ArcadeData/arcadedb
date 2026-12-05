@@ -67,25 +67,25 @@ public class MoreLikeThisConfig {
     }
 
     if (json.has("minTermFreq")) {
-      config.minTermFreq = json.getInt("minTermFreq");
+      config.setMinTermFreq(json.getInt("minTermFreq"));
     }
     if (json.has("minDocFreq")) {
-      config.minDocFreq = json.getInt("minDocFreq");
+      config.setMinDocFreq(json.getInt("minDocFreq"));
     }
     if (json.has("maxDocFreqPercent")) {
       final Object value = json.get("maxDocFreqPercent");
       if (value instanceof Number) {
-        config.maxDocFreqPercent = ((Number) value).floatValue();
+        config.setMaxDocFreqPercent(((Number) value).floatValue());
       }
     }
     if (json.has("maxQueryTerms")) {
-      config.maxQueryTerms = json.getInt("maxQueryTerms");
+      config.setMaxQueryTerms(json.getInt("maxQueryTerms"));
     }
     if (json.has("minWordLen")) {
-      config.minWordLen = json.getInt("minWordLen");
+      config.setMinWordLen(json.getInt("minWordLen"));
     }
     if (json.has("maxWordLen")) {
-      config.maxWordLen = json.getInt("maxWordLen");
+      config.setMaxWordLen(json.getInt("maxWordLen"));
     }
     if (json.has("boostByScore")) {
       config.boostByScore = json.getBoolean("boostByScore");
@@ -94,7 +94,7 @@ public class MoreLikeThisConfig {
       config.excludeSource = json.getBoolean("excludeSource");
     }
     if (json.has("maxSourceDocs")) {
-      config.maxSourceDocs = json.getInt("maxSourceDocs");
+      config.setMaxSourceDocs(json.getInt("maxSourceDocs"));
     }
 
     return config;
@@ -109,16 +109,16 @@ public class MoreLikeThisConfig {
     if (opts == null || opts.isEmpty())
       return config;
 
-    config.minTermFreq = opts.getInt("minTermFreq", config.minTermFreq);
-    config.minDocFreq = opts.getInt("minDocFreq", config.minDocFreq);
+    config.setMinTermFreq(opts.getInt("minTermFreq", config.minTermFreq));
+    config.setMinDocFreq(opts.getInt("minDocFreq", config.minDocFreq));
     if (opts.containsKey("maxDocFreqPercent"))
-      config.maxDocFreqPercent = (float) opts.getDouble("maxDocFreqPercent", 0d);
-    config.maxQueryTerms = opts.getInt("maxQueryTerms", config.maxQueryTerms);
-    config.minWordLen = opts.getInt("minWordLen", config.minWordLen);
-    config.maxWordLen = opts.getInt("maxWordLen", config.maxWordLen);
+      config.setMaxDocFreqPercent((float) opts.getDouble("maxDocFreqPercent", 0d));
+    config.setMaxQueryTerms(opts.getInt("maxQueryTerms", config.maxQueryTerms));
+    config.setMinWordLen(opts.getInt("minWordLen", config.minWordLen));
+    config.setMaxWordLen(opts.getInt("maxWordLen", config.maxWordLen));
     config.boostByScore = opts.getBoolean("boostByScore", config.boostByScore);
     config.excludeSource = opts.getBoolean("excludeSource", config.excludeSource);
-    config.maxSourceDocs = opts.getInt("maxSourceDocs", config.maxSourceDocs);
+    config.setMaxSourceDocs(opts.getInt("maxSourceDocs", config.maxSourceDocs));
 
     return config;
   }
@@ -142,8 +142,8 @@ public class MoreLikeThisConfig {
   }
 
   /**
-   * Maximum document frequency as a percentage (0.0-1.0) of total documents.
-   * Terms appearing in more documents are ignored (too common).
+   * Maximum document frequency as a fraction of total documents, greater than 0.0 and at most 1.0 (0.5 = 50%).
+   * Terms appearing in a larger fraction of the documents are ignored (too common).
    * Null means no limit.
    * Default: null
    */
@@ -205,31 +205,41 @@ public class MoreLikeThisConfig {
   }
 
   public MoreLikeThisConfig setMinTermFreq(final int minTermFreq) {
+    checkAtLeast("minTermFreq", minTermFreq, 0);
     this.minTermFreq = minTermFreq;
     return this;
   }
 
   public MoreLikeThisConfig setMinDocFreq(final int minDocFreq) {
+    checkAtLeast("minDocFreq", minDocFreq, 0);
     this.minDocFreq = minDocFreq;
     return this;
   }
 
   public MoreLikeThisConfig setMaxDocFreqPercent(final Float maxDocFreqPercent) {
+    // a fraction of the documents: 0 would drop every term a document holds, and NaN fails both comparisons
+    if (maxDocFreqPercent != null && !(maxDocFreqPercent > 0f && maxDocFreqPercent <= 1f))
+      throw new IllegalArgumentException(
+          "More Like This option 'maxDocFreqPercent' must be a fraction of the documents greater than 0.0 and at most 1.0 (0.5 = 50%), found: "
+              + maxDocFreqPercent);
     this.maxDocFreqPercent = maxDocFreqPercent;
     return this;
   }
 
   public MoreLikeThisConfig setMaxQueryTerms(final int maxQueryTerms) {
+    checkAtLeast("maxQueryTerms", maxQueryTerms, 1);
     this.maxQueryTerms = maxQueryTerms;
     return this;
   }
 
   public MoreLikeThisConfig setMinWordLen(final int minWordLen) {
+    checkAtLeast("minWordLen", minWordLen, 0);
     this.minWordLen = minWordLen;
     return this;
   }
 
   public MoreLikeThisConfig setMaxWordLen(final int maxWordLen) {
+    checkAtLeast("maxWordLen", maxWordLen, 0);
     this.maxWordLen = maxWordLen;
     return this;
   }
@@ -245,8 +255,14 @@ public class MoreLikeThisConfig {
   }
 
   public MoreLikeThisConfig setMaxSourceDocs(final int maxSourceDocs) {
+    checkAtLeast("maxSourceDocs", maxSourceDocs, 1);
     this.maxSourceDocs = maxSourceDocs;
     return this;
+  }
+
+  private static void checkAtLeast(final String option, final int value, final int min) {
+    if (value < min)
+      throw new IllegalArgumentException("More Like This option '" + option + "' must be " + min + " or greater, found: " + value);
   }
 
   @Override

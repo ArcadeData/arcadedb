@@ -125,14 +125,11 @@ public class MoreLikeThisQueryBuilder {
       return false;
     }
 
-    // Filter by maximum document frequency percentage
+    // Filter by maximum document frequency, a fraction of the documents (0.5 = 50%) as documented, not a percentage (issue #14749).
+    // Divided in float, the precision of the option: in double 2/100 is above 0.02f, and a term would be dropped at exactly the bound
     final Float maxDocFreqPercent = config.getMaxDocFreqPercent();
-    if (maxDocFreqPercent != null) {
-      final double docFreqPercent = (docFreq * 100.0) / totalDocs;
-      if (docFreqPercent > maxDocFreqPercent) {
-        return false;
-      }
-    }
+    if (maxDocFreqPercent != null && (float) docFreq / totalDocs > maxDocFreqPercent)
+      return false;
 
     return true;
   }
