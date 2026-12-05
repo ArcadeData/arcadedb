@@ -2043,9 +2043,22 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       // type had been scanned.
       final AtomicReference<Throwable> firstError = new AtomicReference<>();
 
+      // ONE SCAN, ONE STOP: a callback that returns false ends the scan of the type, not only the scan of the bucket it was
+      // reading. Each bucket is scanned by the worker that owns it, all of them at the same time, so without this every
+      // other bucket went on delivering records to a callback that had already asked to stop.
+      final AtomicBoolean stopped = new AtomicBoolean();
+      final DocumentCallback stoppable = record -> {
+        if (stopped.get())
+          return false;
+        if (callback.onRecord(record))
+          return true;
+        stopped.set(true);
+        return false;
+      };
+
       for (final Bucket b : buckets) {
         final int slot = getSlot(b.getFileId());
-        scheduleTask(slot, new DatabaseAsyncScanBucket(semaphore, callback, errorRecordCallback, b, firstError), true,
+        scheduleTask(slot, new DatabaseAsyncScanBucket(semaphore, stoppable, errorRecordCallback, b, firstError), true,
             backPressurePercentage);
       }
 
