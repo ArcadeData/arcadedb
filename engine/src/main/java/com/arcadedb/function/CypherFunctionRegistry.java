@@ -314,6 +314,12 @@ public final class CypherFunctionRegistry {
     register(new TextSorensenDiceSimilarity());
     register(new TextJaroWinklerDistance());
     register(new TextHammingDistance());
+    register(new TextBase64Encode());
+    register(new TextBase64Decode());
+    register(new TextBase64UrlEncode());
+    register(new TextBase64UrlDecode());
+    register(new TextUrlEncode());
+    register(new TextUrlDecode());
   }
 
   private static void registerMapFunctions() {
