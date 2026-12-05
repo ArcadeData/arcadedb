@@ -23,6 +23,7 @@ import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PageUndoLog;
 import com.arcadedb.graph.MutableEdgeSegment;
+import com.arcadedb.graph.StripeDirectory;
 import com.arcadedb.index.fulltext.FullTextCorpusDeltas;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.schema.FullTextIndexMetadata;
@@ -312,8 +313,9 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
         snapshotted = new RidHashSet(16);
       if (snapshotted.add(rid))
         snapshotPending(rid, record);
-    } else if (record instanceof MutableEdgeSegment) {
-      // A segment the transaction created or read earlier is appended to in place, and a reload would hand it the page's own buffer
+    } else if (record instanceof MutableEdgeSegment || record instanceof StripeDirectory) {
+      // A segment the transaction created or read earlier is appended to in place, and a reload would hand it the page's own buffer.
+      // The directory of a super-node is written in place the same way (a stripe's head is set as the chain grows)
       if (snapshotted == null)
         snapshotted = new RidHashSet(16);
       if (snapshotted.add(rid))
@@ -328,7 +330,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
 
   private void snapshotPending(final RID rid, final Record record) {
     final boolean segment = record instanceof MutableEdgeSegment;
-    if (!segment && (!(record instanceof MutableDocument document) || (document.getType() instanceof LocalDocumentType type
+    final boolean directory = record instanceof StripeDirectory;
+    if (!segment && !directory && (!(record instanceof MutableDocument document) || (document.getType() instanceof LocalDocumentType type
         && type.hasExternalProperties()))) {
       // The content of an EXTERNAL property lives in a bucket of its own that a snapshot does not hold, and a record of any other
       // kind has no way to be put back
@@ -349,6 +352,9 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       }
       if (segment) {
         pendingSnapshots.add(((MutableEdgeSegment) record).snapshotContent());
+        pendingBuffers.add(null);
+      } else if (directory) {
+        pendingSnapshots.add(((StripeDirectory) record).snapshotContent());
         pendingBuffers.add(null);
       } else {
         final MutableDocument document = (MutableDocument) record;
@@ -550,6 +556,8 @@ public final class StatementSavepoint implements PageUndoLog.GrainBudget {
       final Record record = pendingRecords.get(i);
       if (record instanceof MutableEdgeSegment segment)
         segment.restoreContent(pendingSnapshots.get(i));
+      else if (record instanceof StripeDirectory directory)
+        directory.restoreContent(pendingSnapshots.get(i));
       else
         ((MutableDocument) record).restoreQueuedContent(pendingSnapshots.get(i), pendingBuffers.get(i), pendingDirty[i],
             pendingAssigned[i]);
