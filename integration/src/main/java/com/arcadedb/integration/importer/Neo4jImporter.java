@@ -613,7 +613,7 @@ public class Neo4jImporter {
           final String startId = start.getString("id");
           final long fromPacked = getId(startId);
           if (fromPacked == LongLongMap.EMPTY) {
-            log("- cannot create relationship with id '%s'. Vertex id '%s' not found. Skip it.", json.getString("id"), startId);
+            log("- cannot create relationship with id '%s'. Vertex id '%s' not found. Skip it.", json.getString("id", ""), startId);
             // THE EDGE IS DROPPED: skippedEdges, THE COUNTER THE CSV ROUTE REPORTS THE SAME CASE IN (ISSUE #12047)
             context.skippedEdges.incrementAndGet();
             return null;
@@ -623,7 +623,7 @@ public class Neo4jImporter {
           final String endId = end.getString("id");
           final long toPacked = getId(endId);
           if (toPacked == LongLongMap.EMPTY) {
-            log("- cannot create relationship with id '%s'. Vertex id '%s' not found. Skip it.", json.getString("id"), endId);
+            log("- cannot create relationship with id '%s'. Vertex id '%s' not found. Skip it.", json.getString("id", ""), endId);
             context.skippedEdges.incrementAndGet();
             return null;
           }
