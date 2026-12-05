@@ -343,7 +343,8 @@ public final class LeaderCommandForwarder {
     // leader can check it itself, so it is relayed unchanged rather than swapped for a forwarded-user assertion - an API token
     // carries scopes that resolving the user by name on the leader would silently discard - with the token proving the hop and
     // deliberately no principal beside it, which is what keeps the leader validating what the client actually sent (issue #7516).
-    final boolean sessionToken = authHeader != null && authHeader.startsWith("Bearer AU-");
+    final boolean sessionToken = authHeader != null && AbstractServerHttpHandler.hasAuthorizationScheme(authHeader, "Bearer")
+        && authHeader.substring("Bearer".length()).trim().startsWith("AU-");
     final String sessionUser = sessionToken && user != null ? user.getName() : null;
     final String principal = sessionUser != null && !sessionUser.isBlank() ? sessionUser : null;
     final boolean sslEnabled = httpServer.getServer().getConfiguration().getValueAsBoolean(GlobalConfiguration.NETWORK_USE_SSL);
