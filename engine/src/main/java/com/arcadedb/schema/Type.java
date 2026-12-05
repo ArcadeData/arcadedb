@@ -565,8 +565,44 @@ public enum Type {
     return switch (keyType) {
       case BinaryTypes.TYPE_LIST -> value instanceof Collection || value.getClass().isArray();
       case BinaryTypes.TYPE_MAP -> value instanceof Map;
+      // a LINK is read from a record or a RID, or from the text of a RID
+      case BinaryTypes.TYPE_RID, BinaryTypes.TYPE_COMPRESSED_RID -> value instanceof Identifiable || value instanceof String text && RID.is(text);
+      case BinaryTypes.TYPE_BINARY -> value instanceof byte[] || value instanceof Binary;
+      case BinaryTypes.TYPE_DURATION -> value instanceof CypherDuration || value instanceof Duration || value instanceof Period
+          || value instanceof String text && isDurationText(text);
+      case BinaryTypes.TYPE_ARRAY_OF_SHORTS, BinaryTypes.TYPE_ARRAY_OF_INTEGERS, BinaryTypes.TYPE_ARRAY_OF_LONGS,
+           BinaryTypes.TYPE_ARRAY_OF_FLOATS, BinaryTypes.TYPE_ARRAY_OF_FLOATS_FIXED, BinaryTypes.TYPE_ARRAY_OF_DOUBLES,
+           BinaryTypes.TYPE_ARRAY_OF_DOUBLES_FIXED -> isArrayOfNumbers(value);
       default -> true;
     };
+  }
+
+  private static boolean isDurationText(final String text) {
+    try {
+      return CypherDuration.parse(text) != null;
+    } catch (final RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** A primitive array or an array or collection of numbers: what an ARRAY_OF_* key is read from. */
+  private static boolean isArrayOfNumbers(final Object value) {
+    if (value.getClass().isArray()) {
+      final Class<?> component = value.getClass().getComponentType();
+      if (component.isPrimitive())
+        return component != boolean.class && component != char.class;
+      for (final Object element : (Object[]) value)
+        if (!(element instanceof Number))
+          return false;
+      return true;
+    }
+    if (value instanceof Collection<?> collection) {
+      for (final Object element : collection)
+        if (!(element instanceof Number))
+          return false;
+      return true;
+    }
+    return false;
   }
 
   /**
