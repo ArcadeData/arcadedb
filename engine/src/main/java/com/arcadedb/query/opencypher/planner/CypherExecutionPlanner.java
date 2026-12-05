@@ -128,6 +128,46 @@ public class CypherExecutionPlanner {
   }
 
   /**
+   * Whether the WHERE of a MATCH clause names a variable that none of the clauses up to it binds but a later one does. A variable
+   * the clause cannot read is a name its own predicate declares: the pattern of an {@code EXISTS { }} body, for one.
+   */
+  private static boolean readsNameBoundByLaterMatch(final List<MatchClause> matches) {
+    final Set<String> boundThrough = new HashSet<>();
+    for (int i = 0; i < matches.size(); i++) {
+      final MatchClause match = matches.get(i);
+      addPatternVariables(match, boundThrough);
+      if (i == matches.size() - 1 || !match.hasWhereClause() || match.getWhereClause().getConditionExpression() == null)
+        continue;
+
+      final Set<String> later = new HashSet<>();
+      for (int j = i + 1; j < matches.size(); j++)
+        addPatternVariables(matches.get(j), later);
+      later.removeAll(boundThrough);
+      if (later.isEmpty())
+        continue;
+
+      if (!Collections.disjoint(WhereClause.collectVariables(match.getWhereClause().getConditionExpression()), later))
+        return true;
+    }
+    return false;
+  }
+
+  private static void addPatternVariables(final MatchClause match, final Set<String> variables) {
+    if (!match.hasPathPatterns())
+      return;
+    for (final PathPattern path : match.getPathPatterns()) {
+      if (path.hasPathVariable())
+        variables.add(path.getPathVariable());
+      for (final NodePattern node : path.getNodes())
+        if (node.getVariable() != null)
+          variables.add(node.getVariable());
+      for (final RelationshipPattern relationship : path.getRelationships())
+        if (relationship.getVariable() != null)
+          variables.add(relationship.getVariable());
+    }
+  }
+
+  /**
    * Determines if the optimizer should be used for this query.
    * Currently conservative - only optimizes simple MATCH queries.
    * <p>
@@ -173,6 +213,13 @@ public class CypherExecutionPlanner {
       if (!allConnected)
         return false;
     }
+
+    // A predicate that names a variable only a LATER MATCH clause binds reads, there, a name of its own: a subquery body or a pattern
+    // comprehension declares its variables for itself. The optimizer joins the patterns of the MATCH clauses and pushes each conjunct
+    // to the scan of the variables it names, so it would read that name as the later clause's variable and decide the predicate on
+    // the wrong rows; the ordered evaluator decides it on the row as it is at its own clause (issue #14180)
+    if (readsNameBoundByLaterMatch(statement.getMatchClauses()))
+      return false;
 
     // For Phase 4: Start with simple queries only
     // Disable optimizer for queries with features not yet fully integrated:
