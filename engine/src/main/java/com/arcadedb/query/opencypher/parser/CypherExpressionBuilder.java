@@ -645,13 +645,13 @@ class CypherExpressionBuilder {
       final int dot = ParserUtils.indexOfOutsideBackticks(text, '.');
       if (dot >= 0)
         return new PropertyAccessExpression(CypherASTBuilder.stripBackticks(text.substring(0, dot)),
-            CypherASTBuilder.stripBackticks(text.substring(dot + 1)));
+            CypherASTBuilder.stripBackticks(text.substring(dot + 1)), ParserUtils.isQuotedIdentifier(text.substring(0, dot)));
     }
 
     // Simple variable (strip backticks so escaped keywords like `match` match the name bound by the pattern)
     if (activeCaseOperand != null && CaseOperandExpression.PLACEHOLDER.equals(text))
       return activeCaseOperand;
-    return new VariableExpression(CypherASTBuilder.stripBackticks(text));
+    return new VariableExpression(CypherASTBuilder.stripBackticks(text), ParserUtils.isQuotedIdentifier(text));
   }
 
   /**
@@ -897,7 +897,8 @@ class CypherExpressionBuilder {
    */
   private Expression createPropertyAccessFromExpression(final Expression baseExpr, final String propertyName) {
     if (baseExpr instanceof VariableExpression) {
-      return new PropertyAccessExpression(((VariableExpression) baseExpr).getVariableName(), propertyName);
+      return new PropertyAccessExpression(((VariableExpression) baseExpr).getVariableName(), propertyName,
+          ((VariableExpression) baseExpr).isQuoted());
     }
     // For other base expressions (like list[index]), we need to wrap in a property access
     // that evaluates the base expression first, then accesses the property
@@ -1613,7 +1614,8 @@ class CypherExpressionBuilder {
       } else if (elemCtx.variable() != null) {
         // variable (include another variable's value)
         final String varName = CypherASTBuilder.stripBackticks(elemCtx.variable().getText());
-        elements.add(new MapProjectionExpression.ProjectionElement(varName, new VariableExpression(varName)));
+        elements.add(new MapProjectionExpression.ProjectionElement(varName,
+            new VariableExpression(varName, ParserUtils.isQuotedIdentifier(elemCtx.variable().getText()))));
       } else if (elemCtx.DOT() != null && elemCtx.TIMES() != null) {
         // .* (all properties)
         elements.add(new MapProjectionExpression.ProjectionElement(true));
