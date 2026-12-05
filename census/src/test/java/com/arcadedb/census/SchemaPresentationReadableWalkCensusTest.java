@@ -130,6 +130,9 @@ class SchemaPresentationReadableWalkCensusTest {
       Map.entry("graph/olap/GraphAnalyticalView#joinedVertexTypes", GAV_INTERNAL),
       Map.entry("graph/olap/GraphAnalyticalView#registerChangeListeners", GAV_INTERNAL),
       Map.entry("graph/olap/GraphAnalyticalView#unlistedVertexBuckets", GAV_INTERNAL),
+      Map.entry("graph/olap/GraphAnalyticalViewAutoCreate#createIfEligible",
+          "counts the vertices and edges of every type, at database open, to decide whether the database gets the automatic view: "
+              + "answers no caller"),
       // QUERY PLANNING AND EXECUTION
       Map.entry("query/opencypher/Labels#matchingVertexTypes", PLANNER),
       Map.entry("query/opencypher/executor/HopEdgeTrackingAnalyzer#labelsAreTypeDisjoint", PLANNER),
