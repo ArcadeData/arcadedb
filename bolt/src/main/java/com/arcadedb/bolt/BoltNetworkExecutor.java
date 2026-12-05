@@ -1355,6 +1355,8 @@ public class BoltNetworkExecutor extends Thread {
       tx.setEndedAsOneBlock(true);
     } else
       tx.setClientManaged(true);
+    // A key a committed node holds in a UNIQUE index is refused by the statement that writes it, as in Neo4j, not by COMMIT (#13573)
+    tx.armEarlyUniqueCheck();
   }
 
   /**
