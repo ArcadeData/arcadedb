@@ -113,6 +113,10 @@ final class VariableScopeValidator {
               VariableBindingValidator.addBoundVarsFromPattern(path, scope);
             for (final PathPattern path : matchClause.getPathPatterns())
               checkGroupWhereScope(path, scope);
+            // The inline property maps read the clause's own variables and the earlier clauses' ones: a name no clause
+            // bound used to read as null there, so the pattern matched nothing instead of being refused (issue #13848)
+            for (final PathPattern path : matchClause.getPathPatterns())
+              checkPatternPropertyScope(path, scope);
           }
           // Validate WHERE clause references against scope
           if (matchClause.getWhereClause() != null)
@@ -126,8 +130,9 @@ final class VariableScopeValidator {
           break;
         case UNWIND:
           final UnwindClause unwindClause = entry.getTypedClause();
-          // The list expression in UNWIND may reference outer scope variables
-          // but the unwind variable itself is new
+          // The list is evaluated before the loop variable exists, so it reads the incoming scope only. It was never walked:
+          // UNWIND foo answered no row and UNWIND [foo] one row of null instead of an error (issue #13848)
+          checkExpressionScope(unwindClause.getListExpression(), scope);
           scope.add(unwindClause.getVariable());
           break;
         case LOAD_CSV:
@@ -247,6 +252,10 @@ final class VariableScopeValidator {
         case CALL:
           // Procedure CALL with YIELD — exported yield variables enter scope
           final CallClause callClause = entry.getTypedClause();
+          // The arguments read the scope as well (issue #13848)
+          if (callClause != null)
+            for (final Expression argument : callClause.getArguments())
+              checkExpressionScope(argument, scope);
           if (callClause != null && callClause.hasYield()) {
             if (callClause.isYieldAll()) {
               final List<String> yieldAllFields = CypherSemanticValidator.resolveYieldAllFieldNames(callClause);
@@ -259,6 +268,9 @@ final class VariableScopeValidator {
             } else
               for (final CallClause.YieldItem item : callClause.getYieldItems())
                 scope.add(item.getOutputName());
+            // and so does the WHERE of the YIELD, once the yielded names are bound
+            if (callClause.getYieldWhere() != null)
+              checkBooleanExpressionScope(callClause.getYieldWhere().getConditionExpression(), scope);
           }
           break;
         case SUBQUERY:
@@ -370,9 +382,13 @@ final class VariableScopeValidator {
       return;
     for (final PathPattern path : createClause.getPathPatterns()) {
       // Check property value expressions for undefined variables
-      for (final NodePattern node : path.getNodes())
+      for (final NodePattern node : path.getNodes()) {
         if (node.hasProperties())
           checkPropertyValuesScope(node.getProperties(), scope);
+        // the $(expr) labels read the scope as well (issue #13996)
+        for (final Expression dynamicLabel : node.getDynamicLabels())
+          checkExpressionScope(dynamicLabel, scope);
+      }
       for (final RelationshipPattern rel : path.getRelationships())
         if (rel.hasProperties())
           checkPropertyValuesScope(rel.getProperties(), scope);
@@ -399,6 +415,8 @@ final class VariableScopeValidator {
       VariableBindingValidator.checkMergeRebinding(mergeClause.getPathPattern(), scope);
     checkPatternVarsNotShadowed(mergeClause.getPathPattern(), scope, shadowed);
     VariableBindingValidator.addBoundVarsFromPattern(mergeClause.getPathPattern(), scope);
+    // the inline property maps of the pattern (issue #13848)
+    checkPatternPropertyScope(mergeClause.getPathPattern(), scope);
     // Validate ON CREATE SET / ON MATCH SET variables
     validateSetClauseScope(mergeClause.getOnCreateSet(), scope);
     validateSetClauseScope(mergeClause.getOnMatchSet(), scope);
@@ -1029,6 +1047,8 @@ final class VariableScopeValidator {
       if (var != null && !var.isEmpty() && CypherSemanticValidator.isValidVariableName(var) && !scope.contains(var))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + var + "' not defined");
     }
+    // a pattern predicate binds nothing, so the maps of its nodes and relationships read the scope as it is (issue #13848)
+    checkPatternPropertyScope(path, scope);
   }
 
   static boolean isLiteralListExpression(final Expression expr) {
@@ -1081,6 +1101,27 @@ final class VariableScopeValidator {
   }
 
   /**
+   * The inline property maps of a pattern ({@code (n {i: x})}, {@code -[:R {w: x}]->}) read the variables of the clause the pattern
+   * is written in, the ones of its other parts included, and of the earlier clauses. A name outside all of them used to read as null,
+   * so a typo answered an empty result (or, under UNWIND/CREATE, a write with a null) instead of an error (issue #13848).
+   */
+  private static void checkPatternPropertyScope(final PathPattern path, final Set<String> scope) {
+    for (final NodePattern node : path.getNodes()) {
+      if (node.hasProperties())
+        checkPropertyValuesScope(node.getProperties(), scope);
+      // a MERGE node with $(expr) labels reads the scope as well (issue #13996)
+      for (final Expression dynamicLabel : node.getDynamicLabels())
+        checkExpressionScope(dynamicLabel, scope);
+    }
+    for (final RelationshipPattern rel : path.getRelationships()) {
+      if (rel.hasProperties())
+        checkPropertyValuesScope(rel.getProperties(), scope);
+      if (rel instanceof QuantifiedPathPattern group)
+        checkPatternPropertyScope(group.getInnerPattern(), scope);
+    }
+  }
+
+  /**
    * The inner {@code WHERE} of a quantified path pattern is held to the scope of the clause it is written in, as the {@code WHERE} of
    * the clause is: the variables the groups write, the ones of the rest of the pattern and the ones of the earlier clauses. A name
    * outside all of them used to evaluate as null, so the typo answered no row instead of an error (issue #10559).
@@ -1109,6 +1150,10 @@ final class VariableScopeValidator {
       }
       if (item.getValueExpression() != null)
         checkExpressionScope(item.getValueExpression(), scope);
+      // SET n:$(expr) (issue #13996)
+      if (item.hasLabelExpressions())
+        for (final Expression labelExpression : item.getLabelExpressions())
+          checkExpressionScope(labelExpression, scope);
     }
   }
 
