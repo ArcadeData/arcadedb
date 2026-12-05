@@ -276,6 +276,7 @@ public class GraphBatch implements AutoCloseable {
   private boolean[]  edgeIsBidirectional; // the edge type's declaration: only a bidirectional type gets its incoming side
   private byte[]     edgeEndpointHints;   // what the caller vouched for about the endpoints, see newEdgeWithHints (#9575)
   private long       duplicateLightEdges;
+  private boolean    uniqueLightEdges;    // a LIGHTWEIGHT UNIQUE type was buffered: see checkStoredUniqueLightEdges (#14686)
   private Object[][] edgeProperties;      // null for light edges
   private int        edgeCount;
 
@@ -849,8 +850,12 @@ public class GraphBatch implements AutoCloseable {
     final int typeBucketId = edgeTypeFirstBucketCache.computeIfAbsent(edgeTypeName,
         name -> edgeType(name).getFirstBucketId());
 
-    final boolean typeIsLightweight = lightweightTypeCache.computeIfAbsent(edgeTypeName,
-        name -> edgeType(name).isLightweight());
+    final boolean typeIsLightweight = lightweightTypeCache.computeIfAbsent(edgeTypeName, name -> {
+      final EdgeType type = edgeType(name);
+      // Once per type: only a batch that holds a LIGHTWEIGHT UNIQUE type checks the stored lists (#14686)
+      uniqueLightEdges |= type.isLightweight() && type.isUnique();
+      return type.isLightweight();
+    });
 
     // The direction belongs to the schema, as the storage shape does (issue #8625). A unidirectional batch on a
     // bidirectional type would leave edges the type promises to reach from their target unreachable from it, and a
@@ -3444,7 +3449,8 @@ public class GraphBatch implements AutoCloseable {
    * <p>
    * <b>Scope: this flush only.</b> It cannot see a duplicate against an edge already in the database, nor one split
    * across two flushes; catching those needs the O(degree) edge-list scan that
-   * {@link com.arcadedb.schema.EdgeType#isUnique()} performs on the single-edge path. What it does catch is the
+   * {@link com.arcadedb.schema.EdgeType#isUnique()} performs on the single-edge path, which
+   * {@link #checkStoredUniqueLightEdges} does for a type that declares UNIQUE only. What it does catch is the
    * common case of a re-run import. On a type that declares UNIQUE the duplicate is an error; otherwise it is
    * counted and reported through {@link #getDuplicateLightEdges()}.
    */
@@ -3467,11 +3473,52 @@ public class GraphBatch implements AutoCloseable {
 
         final EdgeType edgeType = (EdgeType) database.getSchema().getTypeByBucketId(edgeTypeBucketIds[curr]);
         if (edgeType.isUnique())
-          throw new DuplicatedKeyException(edgeType.getName() + "[@out,@in]",
-              "[#" + edgeSrcBucketIds[curr] + ":" + edgeSrcPositions[curr] + ", #" + edgeDstBucketIds[curr] + ":"
-                  + edgeDstPositions[curr] + "]", null);
+          throw duplicatedLightEdge(edgeType, curr);
       }
     }
+
+    if (uniqueLightEdges)
+      checkStoredUniqueLightEdges(maxBucket);
+  }
+
+  /**
+   * Refuses a lightweight edge of a UNIQUE type that its source vertex already holds, stored before this batch or by an
+   * earlier flush of it (#14686): {@link #findDuplicateLightEdges} sees this flush only. It is the O(degree) walk of the
+   * outgoing list of the source that the single-edge path does ({@link GraphEngine#checkLightEdgeUniqueness}), so only the
+   * edges of a LIGHTWEIGHT UNIQUE type pay it. It runs before PHASE 3 writes the lists, so a refusal leaves nothing behind.
+   */
+  private void checkStoredUniqueLightEdges(final int maxBucket) {
+    final GraphEngine graphEngine = database.getGraphEngine();
+    for (int b = 0; b <= maxBucket; b++)
+      for (int i = bucketOffsets[b]; i < bucketOffsets[b + 1]; i++) {
+        final int curr = sortIndex[i];
+        // the caller vouched that the source has no outgoing edge, so there is nothing to compare with
+        if (!edgeIsLightweight[curr] || (edgeEndpointHints[curr] & SOURCE_HAS_NO_OUT_EDGES) != 0)
+          continue;
+
+        final EdgeType edgeType = (EdgeType) database.getSchema().getTypeByBucketId(edgeTypeBucketIds[curr]);
+        if (!edgeType.isUnique())
+          continue;
+
+        // a source that is not a vertex is refused by PHASE 3, as for any other type
+        if (!(database.lookupByRID(new RID(edgeSrcBucketIds[curr], edgeSrcPositions[curr]), true) instanceof VertexInternal source))
+          continue;
+
+        final RID destination = new RID(edgeDstBucketIds[curr], edgeDstPositions[curr]);
+        // An earlier flush that started or extended the list keeps its head here: the vertex record gets it at close()
+        final RID deferredHead = deferredHeads.getOut(packVertexKey(edgeSrcBucketIds[curr], edgeSrcPositions[curr]));
+        if (deferredHead == null)
+          graphEngine.checkLightEdgeUniqueness(source, edgeType, destination);
+        else if (new EdgeLinkedList(source, Vertex.DIRECTION.OUT, (EdgeSegment) database.lookupByRID(deferredHead, true))
+            .containsLightEdge(edgeTypeBucketIds[curr], destination))
+          throw duplicatedLightEdge(edgeType, curr);
+      }
+  }
+
+  private DuplicatedKeyException duplicatedLightEdge(final EdgeType edgeType, final int edge) {
+    return new DuplicatedKeyException(edgeType.getName() + "[@out,@in]",
+        "[#" + edgeSrcBucketIds[edge] + ":" + edgeSrcPositions[edge] + ", #" + edgeDstBucketIds[edge] + ":" + edgeDstPositions[edge]
+            + "]", null);
   }
 
   /**
