@@ -120,6 +120,30 @@ class Issue13724ConstraintIndexNameTest extends TestHelper {
         .containsEntry("ownedIndex", index.get("name"));
   }
 
+  @Test
+  void aSecondConstraintCannotShareTheIndexSoItHasOneOwner() {
+    // SHOW INDEXES names the owner by the unique index over the properties, DROP INDEX by the index the constraint recorded:
+    // the two agree because no second constraint can be made to enforce through an index already there
+    database.command("sql", "CREATE VERTEX TYPE P");
+    database.command("sql", "CREATE PROPERTY P.code STRING");
+    database.command("sql", "CREATE INDEX ON P (code) UNIQUE");
+    assertThatThrownBy(() -> command("CREATE CONSTRAINT p_code FOR (n:P) REQUIRE n.code IS UNIQUE"))
+        .hasStackTraceContaining("Constraint already exists");
+    command("CREATE CONSTRAINT q_u FOR (n:Q) REQUIRE n.code IS UNIQUE");
+    assertThatThrownBy(() -> command("CREATE CONSTRAINT q_k FOR (n:Q) REQUIRE n.code IS NODE KEY"))
+        .hasStackTraceContaining("Constraint already exists");
+    assertThatThrownBy(() -> command("DROP INDEX `Q[code]`")).hasStackTraceContaining("Index belongs to constraint: `q_u`");
+  }
+
+  @Test
+  void showConstraintsYieldStarCarriesTheOptionsInTheirColumn() {
+    command("CREATE CONSTRAINT c_b FOR (n:B) REQUIRE n.id IS UNIQUE");
+    final Map<String, Object> row = rows("SHOW CONSTRAINTS YIELD *").getFirst();
+    assertThat(row.get("ownedIndex")).isEqualTo("c_b");
+    assertThat(row.get("options")).isEqualTo(Map.of("indexProvider", "range-1.0", "indexConfig", Map.of()));
+    assertThat((String) row.get("createStatement")).startsWith("CREATE CONSTRAINT `c_b`");
+  }
+
   private void command(final String statement) {
     database.command("opencypher", statement).close();
   }

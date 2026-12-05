@@ -454,11 +454,10 @@ public final class CypherSchemaCommands {
           neoType, edge ? "RELATIONSHIP" : "NODE", labels, new ArrayList<>(index.getPropertyNames()),
           indexProvider(index), owner, null, null));
       if (allColumns) {
-        final Map<String, Object> indexConfig = indexConfig(index);
         row.add(null);
-        row.add(Map.of("indexProvider", indexProvider(index), "indexConfig", indexConfig != null ? indexConfig : Map.of()));
+        row.add(indexOptions(index));
         row.add("");
-        row.add(o[6] != null ? o[6] : indexCreateStatement(index, name, neoType, edge, labels, indexConfig));
+        row.add(o[6] != null ? o[6] : indexCreateStatement(index, name, neoType, edge, labels, indexConfig(index)));
       }
       rows.add(row);
     }
@@ -480,7 +479,7 @@ public final class CypherSchemaCommands {
   /** The {@code options} of a constraint's index, as {@code SHOW INDEXES} lists them for that index. */
   private static Map<String, Object> indexOptions(final TypeIndex index) {
     final Map<String, Object> indexConfig = indexConfig(index);
-    return Map.of("indexProvider", indexProvider(index.getType()), "indexConfig", indexConfig != null ? indexConfig : Map.of());
+    return Map.of("indexProvider", indexProvider(index), "indexConfig", indexConfig != null ? indexConfig : Map.of());
   }
 
   /**
