@@ -29,7 +29,14 @@ import java.util.List;
 import java.util.Map;
 
 public class NotBlock extends BooleanExpression {
+  private static final String SCORE           = "$score";
+  private static final String SIMILARITY      = "$similarity";
+  private static final byte   UNKNOWN         = -1;
+  private static final byte   SETS_SCORE      = 1;
+  private static final byte   SETS_SIMILARITY = 2;
+
   public BooleanExpression sub;
+  private byte scoring = UNKNOWN;
 
   public boolean negate = false;
 
@@ -41,12 +48,9 @@ public class NotBlock extends BooleanExpression {
     if (sub == null) {
       return true;
     }
-    final Boolean result = sub.evaluate(currentRecord, context);
-    if (negate) {
-      // SQL three-valued logic: NOT UNKNOWN is UNKNOWN.
-      return result == null ? null : !result;
-    }
-    return result;
+    if (!negate)
+      return sub.evaluate(currentRecord, context);
+    return negated(currentRecord, null, context);
   }
 
   @Override
@@ -54,12 +58,44 @@ public class NotBlock extends BooleanExpression {
     if (sub == null)
       return null;
 
-    final Boolean result = sub.evaluate(currentRecord, context);
-    if (negate)
-      // SQL three-valued logic: NOT UNKNOWN is UNKNOWN.
-      return result == null ? null : !result;
+    if (!negate)
+      return sub.evaluate(currentRecord, context);
+    return negated(null, currentRecord, context);
+  }
 
-    return result;
+  /** The negation of the sub-condition, evaluated on the record or on the result, whichever is not null. */
+  private Boolean negated(final Identifiable record, final Result result, final CommandContext context) {
+    final byte scoring = scoring(context);
+    final Object score = scoring != 0 ? context.getVariable(SCORE) : null;
+    final Object similarity = (scoring & SETS_SIMILARITY) != 0 ? context.getVariable(SIMILARITY) : null;
+    final Boolean value = result != null ? sub.evaluate(result, context) : sub.evaluate(record, context);
+    if (scoring != 0)
+      restore(scoring, score, similarity, context);
+    // SQL three-valued logic: NOT UNKNOWN is UNKNOWN.
+    return value == null ? null : !value;
+  }
+
+  /**
+   * A negated full-text condition only excludes records: it gives no score to the ones it lets through. Evaluating the search
+   * inside it writes {@code $score} (0 on a record it does not match, which is every record the NOT keeps), and
+   * {@code $similarity} for a more-like-this search, so both go back to the value they had before it, or 0 when nothing set
+   * them: otherwise {@code a AND NOT b} answered the score of {@code b} instead of the one {@code a} set, unlike {@code b = false}.
+   */
+  private static void restore(final byte scoring, final Object score, final Object similarity, final CommandContext context) {
+    context.setVariable(SCORE, score instanceof Number ? score : 0f);
+    if ((scoring & SETS_SIMILARITY) != 0)
+      context.setVariable(SIMILARITY, similarity instanceof Number ? similarity : 0f);
+  }
+
+  /** What the sub-condition sets, {@link #SETS_SCORE} and {@link #SETS_SIMILARITY} bits, worked out on the first evaluation. */
+  private byte scoring(final CommandContext context) {
+    byte value = scoring;
+    if (value == UNKNOWN) {
+      value = sub.setsScore(context) ? (byte) (SETS_SCORE | (sub.setsSimilarity(context) ? SETS_SIMILARITY : 0)) : 0;
+      // benign race: a concurrent execution computes the same value
+      scoring = value;
+    }
+    return value;
   }
 
   @Override
