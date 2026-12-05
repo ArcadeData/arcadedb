@@ -1,0 +1,81 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.sql;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Regression test for #14675: a script plans each statement before its LET statements run, so {@code LIMIT $y} reads null while
+ * the statement is planned. The filter and index sub-plans read the LIMIT then without a guard and refused the statement with
+ * "Invalid value for LIMIT: null. LIMIT takes a number".
+ */
+class Issue14675ScriptLimitVariableTest extends TestHelper {
+
+  @Override
+  protected void beginTest() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE T");
+      database.command("sql", "CREATE DOCUMENT TYPE I");
+      database.command("sql", "CREATE PROPERTY I.k INTEGER");
+      database.command("sql", "CREATE INDEX ON I (k) NOTUNIQUE");
+      for (int k = 1; k <= 4; k++) {
+        database.command("sql", "INSERT INTO T SET k = ?", k);
+        database.command("sql", "INSERT INTO I SET k = ?", k);
+      }
+    });
+  }
+
+  @Test
+  void limitFromLetWithFilter() {
+    assertThat(keys("LET y = 2; SELECT k FROM T WHERE k > 1 LIMIT $y")).hasSize(2);
+    assertThat(keys("LET y = 2; SELECT k FROM T WHERE k > 1 ORDER BY k LIMIT $y")).containsExactly(2, 3);
+    assertThat(keys("LET y = 2; SELECT k FROM T WHERE k > 1 GROUP BY k ORDER BY k LIMIT $y")).containsExactly(2, 3);
+    assertThat(keys("LET y = 2; LET r = SELECT k FROM T WHERE k > 1 ORDER BY k LIMIT $y; SELECT k FROM T WHERE k > 1 LIMIT $y; RETURN $r"))
+        .containsExactly(2, 3);
+  }
+
+  @Test
+  void limitFromLetWithIndexedFilter() {
+    assertThat(keys("LET y = 2; SELECT k FROM I WHERE k > 1 ORDER BY k LIMIT $y")).containsExactly(2, 3);
+    assertThat(keys("LET y = 1; SELECT k FROM I WHERE k = 3 OR k = 4 LIMIT $y")).hasSize(1);
+  }
+
+  @Test
+  void limitWithoutFilterAndSkipStillWork() {
+    assertThat(keys("LET y = 2; SELECT k FROM T LIMIT $y")).hasSize(2);
+    assertThat(keys("LET y = 2; SELECT k FROM T WHERE k > 1 ORDER BY k SKIP $y")).containsExactly(4);
+    assertThat(keys("SELECT k FROM T WHERE k > 1 ORDER BY k LIMIT 1")).containsExactly(2);
+  }
+
+  private List<Integer> keys(final String script) {
+    final List<Integer> keys = new ArrayList<>();
+    try (final ResultSet rs = database.command("sqlscript", script)) {
+      while (rs.hasNext())
+        keys.add(rs.next().<Number>getProperty("k").intValue());
+    }
+    return keys;
+  }
+}
