@@ -1754,8 +1754,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
 
-    final Object[] from = { second.execute((Result) null, context) };
-    final Object[] to = { third.execute((Result) null, context) };
+    final Object[] from = indexKeyOf(index, second.execute((Result) null, context));
+    final Object[] to = indexKeyOf(index, third.execute((Result) null, context));
 
     if (mapInexactIntegralBound(from, true) == NO_MATCH || mapInexactIntegralBound(to, false) == NO_MATCH
         || ((from[0] instanceof Number && isIntegralKey(0) || from[0] instanceof LocalDate) && IntegralKeyBound.isEmptyRange(from[0], to[0])))
@@ -1821,11 +1821,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private IndexCursor createCursor(final BinaryCompareOperator operator, final Object value, final CommandContext context) {
     // TODO: WHAT TO DO WITH ASC ORDER?
 
-    final Object[] values;
-    if (!(value instanceof Object[]))
-      values = new Object[] { value };
-    else
-      values = (Object[]) value;
+    final Object[] values = indexKeyOf(index, value);
 
     // A bound no integral key equals (issue #9021): an equality matches no key, and a range bound moves onto the key that bounds
     // the same keys, inclusive. Before the conversion check, which refuses a bound past the range of the key type
@@ -1857,6 +1853,19 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     } else {
       throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
     }
+  }
+
+  /**
+   * The key a value of an index-target condition ({@code key = value}, a bound, an {@code IN} item) names: an array is the key,
+   * and so is a list on a composite index, one item per indexed property. Any other value, a list on a single-property index
+   * (a whole-value LIST key) included, is one key component. A list read as one component matched no composite key (issue #14522).
+   */
+  static Object[] indexKeyOf(final Index index, final Object value) {
+    if (value instanceof Object[] array)
+      return array;
+    if (value instanceof List<?> list && index.getPropertyNames().size() > 1)
+      return list.toArray();
+    return new Object[] { value };
   }
 
   /**
