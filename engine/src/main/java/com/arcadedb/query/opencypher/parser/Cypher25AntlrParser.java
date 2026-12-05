@@ -21,12 +21,14 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.CypherBuiltinFunctions;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.literal.LiteralParameterizer;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
+import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
 import com.arcadedb.query.opencypher.rewriter.ExpressionRewriter;
 import com.arcadedb.utility.StringUtils;
 import org.antlr.v4.runtime.BailErrorStrategy;
@@ -217,7 +219,12 @@ public class Cypher25AntlrParser {
 
       // Build AST using visitor
       final CypherASTBuilder astBuilder = new CypherASTBuilder();
-      final CypherStatement statement = astBuilder.visitStatement(statementContext);
+      final CypherStatement statement;
+      try {
+        statement = astBuilder.visitStatement(statementContext);
+      } catch (final UnconfirmedSubqueryCallException e) {
+        throw unknownNameOrRefusal(e, statementContext);
+      }
 
       CypherSemanticValidator.validate(statement);
       // After validation too, which reports what the query wrote; the star of RETURN *, expr AS alias becomes the variables it
@@ -231,6 +238,9 @@ public class Cypher25AntlrParser {
     } catch (final CommandParsingException e) {
       // semantic-validation and explicit parse errors already carry a clear, actionable message
       // (e.g. AmbiguousAggregationExpression, UndefinedVariable, "Unexpected input ...") - surface it
+      throw e;
+    } catch (final UnknownProcedureException e) {
+      // the procedure a refused subquery body names, which nothing answers: reported as CallStep reports it (issue #13808)
       throw e;
     } catch (final StackOverflowError e) {
       // Safety net for a nesting the guard does not count: a client error, never a raw Error out of db.query() (issue #9051)
@@ -491,6 +501,24 @@ public class Cypher25AntlrParser {
       for (int i = 0; i < node.getChildCount(); i++)
         pending.push(node.getChild(i));
     }
+  }
+
+  /**
+   * What refuses a statement whose {@code EXISTS}, {@code COUNT} or {@code COLLECT} body holds no update clause but names a
+   * function or a procedure no built-in answers (issue #13808). A name nothing answers in this database is reported as the
+   * unknown function or procedure it is, as it is outside a subquery. A name that resolves is a user-defined function, whose
+   * body may write (issue #6418): the body keeps the refusal of an update clause.
+   * <p>
+   * The function names are read off the whole statement, in the order they are written, so the first unknown one is
+   * reported wherever it is. With no database (a syntax-only parse) nothing can be resolved and the refusal stands.
+   */
+  private CommandParsingException unknownNameOrRefusal(final UnconfirmedSubqueryCallException refusal,
+      final Cypher25Parser.StatementContext statementContext) {
+    if (database != null)
+      // throws when a name does not resolve
+      OpenCypherQueryEngine.checkCalledNamesResolve(collectNamespacedFunctionCalls(statementContext), refusal.getBody(),
+          database);
+    return new CommandParsingException(refusal.getMessage());
   }
 
   private static int maxClauses(final Database database) {
