@@ -97,15 +97,18 @@ public class PercentileContFunction implements StatelessFunction, HeapBufferingF
       return null;
     // By value, not as doubles: LONGs past 2^53 are not the doubles they round to (issue #12699)
     values.sort(BinaryComparator::compareNumbers);
+    // The percentile is interpolated only when it falls between two values. When it lands on one of them Neo4j
+    // answers that value, with the type it had, so an INTEGER input gives an INTEGER back (issue #13794). An integral
+    // value is answered as a long, not as a double: a LONG past 2^53 is not the double it rounds to (#12699).
     if (percentile == 1.0)
-      return values.get(values.size() - 1).doubleValue();
+      return CypherFunctionHelper.asCypherNumber(values.getLast());
     if (percentile == 0.0)
-      return values.get(0).doubleValue();
+      return CypherFunctionHelper.asCypherNumber(values.getFirst());
     final double pos = percentile * (values.size() - 1);
     final int lower = (int) Math.floor(pos);
     final int upper = (int) Math.ceil(pos);
     if (lower == upper)
-      return values.get(lower).doubleValue();
+      return CypherFunctionHelper.asCypherNumber(values.get(lower));
     final double fraction = pos - lower;
     return values.get(lower).doubleValue() + fraction * (values.get(upper).doubleValue() - values.get(lower).doubleValue());
   }
