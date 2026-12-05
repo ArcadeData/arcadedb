@@ -23,6 +23,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSemanticException;
@@ -161,6 +162,31 @@ public class SuffixIdentifier extends SimpleNode {
     if ("in".equals(name))
       return edge.getIn();
     return null;
+  }
+
+  /**
+   * {@code value}, or the vertex it names when it is the endpoint this suffix read off the edge {@code row} and a member of that
+   * vertex is read next ({@code @in.id}, {@code out.name}). The vertex is then looked up through the graph, as {@code inV()} looks
+   * it up, so a concurrent commit that deleted it after the edge was read answers the retryable
+   * ConcurrentModificationException instead of a RecordNotFoundException that no client retries
+   * (issue #15036, see #11713). A bare {@code @in} is not asked this and keeps answering the RID with no lookup.
+   */
+  public Object endpointVertexIfMemberRead(final Object row, final Object value) {
+    if (!(value instanceof RID rid))
+      return value;
+    final String name = recordAttribute != null ? recordAttribute.name : identifier != null ? identifier.getStringValue() : null;
+    final boolean in = IN_PROPERTY.equalsIgnoreCase(name) || "in".equals(name);
+    if (!in && !OUT_PROPERTY.equalsIgnoreCase(name) && !"out".equals(name))
+      return value;
+    final Edge edge = row instanceof Result result ?
+        (result.isEdge() ? result.getEdge().orElse(null) : null) :
+        row instanceof Identifiable identifiable && identifiable.getRecord() instanceof Edge e ? e : null;
+    if (edge == null)
+      return value;
+    // THE RID MUST BE THE ENDPOINT ITSELF, NOT A PROPERTY OF THAT NAME THAT SHADOWS IT AND LINKS ELSEWHERE
+    if (in)
+      return rid.equals(edge.getIn()) ? edge.getInVertex() : value;
+    return rid.equals(edge.getOut()) ? edge.getOutVertex() : value;
   }
 
   public Object execute(final Identifiable currentRecord, final CommandContext context) {

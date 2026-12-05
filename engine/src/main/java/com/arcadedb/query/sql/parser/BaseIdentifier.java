@@ -69,6 +69,11 @@ public class BaseIdentifier extends SimpleNode {
     return null;
   }
 
+  /** See {@link SuffixIdentifier#endpointVertexIfMemberRead(Object, Object)}. */
+  public Object endpointVertexIfMemberRead(final Object row, final Object value) {
+    return suffix != null ? suffix.endpointVertexIfMemberRead(row, value) : value;
+  }
+
   public boolean isIndexedFunctionCall(final CommandContext context) {
     if (levelZero != null)
       return levelZero.isIndexedFunctionCall(context);
