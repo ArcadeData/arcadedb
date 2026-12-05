@@ -183,7 +183,8 @@ public final class CypherSchemaCommands {
 
     final Set<String> claimedIndexes = new HashSet<>();
     final Set<String> claimedExistence = new HashSet<>();
-    final Set<String> claimedTypes = new HashSet<>();
+    // what an index declared for itself is part of that index, not a type constraint of its own (#13725)
+    final Set<String> claimedTypes = new HashSet<>(CypherConstraintRegistry.declaredByIndexes(type));
 
     for (final CypherConstraintRegistry.Entry entry : CypherConstraintRegistry.entries(type)) {
       final ConstraintKind kind = entry.kind();
@@ -346,7 +347,8 @@ public final class CypherSchemaCommands {
         continue;
 
       final Set<String> claimedExistence = new HashSet<>();
-      final Set<String> claimedTypes = new HashSet<>();
+      // what an index declared for itself is part of that index, not a type constraint (#13725)
+      final Set<String> claimedTypes = new HashSet<>(CypherConstraintRegistry.declaredByIndexes(type));
       for (final CypherConstraintRegistry.Entry entry : CypherConstraintRegistry.entries(type)) {
         if (entry.kind() == ConstraintKind.NOT_NULL || entry.kind() == ConstraintKind.KEY)
           claimedExistence.addAll(entry.properties());
@@ -371,7 +373,8 @@ public final class CypherSchemaCommands {
             throw new SchemaException("Cannot drop the type constraint '" + name + "': the declaration of '" + type.getName() + "."
                 + property.getName() + "' also carries " + (CypherConstraintRegistry.carriesOnlyItsType(property) ?
                 "an index over it" :
-                "attributes no type constraint set (MANDATORY, NOT NULL, READONLY, HIDDEN, DEFAULT, MIN, MAX or REGEXP)")
+                "attributes no type constraint set (MANDATORY, NOT NULL, READONLY, HIDDEN, DEFAULT, MIN, MAX, REGEXP, EXTERNAL, "
+                    + "COMPRESSION or custom metadata)")
                 + ", which would go with it. Drop or change those first");
           return true;
         }
