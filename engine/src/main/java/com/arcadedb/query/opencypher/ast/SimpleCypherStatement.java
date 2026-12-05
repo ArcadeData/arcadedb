@@ -28,8 +28,10 @@ import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -308,7 +310,8 @@ public class SimpleCypherStatement implements CypherStatement {
 
   /**
    * The constant value of every argument at a call site, with {@code null} wherever the parser produced anything
-   * other than a literal (a parameter, a variable, a computed expression). Fed to
+   * other than a literal (a parameter, a variable, a computed expression), except for a map written out, which is
+   * a map of its keys to the value of each entry that is a literal (null for the others). Fed to
    * {@link CypherProcedure#isWriteProcedure(Object[])} so a procedure whose behaviour depends on its arguments -
    * {@code apoc.do.when} runs caller-supplied query strings - can classify one particular call rather than being
    * pinned to the conservative answer it must give for the procedure as a whole.
@@ -319,6 +322,13 @@ public class SimpleCypherStatement implements CypherStatement {
     for (int i = 0; i < values.length; i++)
       if (arguments.get(i) instanceof LiteralExpression literal)
         values[i] = literal.getValue();
+      else if (arguments.get(i) instanceof MapExpression map) {
+        // A map written out: its keys are known, a value that is not a literal is null
+        final Map<String, Object> entries = new LinkedHashMap<>();
+        for (final Map.Entry<String, Expression> entry : map.getEntries().entrySet())
+          entries.put(entry.getKey(), entry.getValue() instanceof LiteralExpression literal ? literal.getValue() : null);
+        values[i] = entries;
+      }
     return values;
   }
 
