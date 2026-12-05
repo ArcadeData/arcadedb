@@ -114,6 +114,12 @@ import com.arcadedb.query.opencypher.procedures.meta.MetaSchema;
 import com.arcadedb.query.opencypher.procedures.meta.MetaStats;
 import com.arcadedb.query.opencypher.procedures.path.PathExpand;
 import com.arcadedb.query.opencypher.procedures.path.PathExpandConfig;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsToHop;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsToHopCount;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsAtHop;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsAtHopCount;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsByHop;
+import com.arcadedb.query.opencypher.procedures.path.NeighborsByHopCount;
 import com.arcadedb.query.opencypher.procedures.path.PathSpanningTree;
 import com.arcadedb.query.opencypher.procedures.path.PathSubgraphAll;
 import com.arcadedb.query.opencypher.procedures.path.PathSubgraphNodes;
@@ -407,6 +413,12 @@ public final class CypherProcedureRegistry {
     register(new PathSubgraphNodes());
     register(new PathSubgraphAll());
     register(new PathSpanningTree());
+    register(new NeighborsToHop());
+    register(new NeighborsToHopCount());
+    register(new NeighborsAtHop());
+    register(new NeighborsAtHopCount());
+    register(new NeighborsByHop());
+    register(new NeighborsByHopCount());
   }
 
   private static void registerDbProcedures() {
