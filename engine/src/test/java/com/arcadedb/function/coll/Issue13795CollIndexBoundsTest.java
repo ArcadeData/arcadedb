@@ -18,8 +18,15 @@
  */
 package com.arcadedb.function.coll;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -109,13 +116,98 @@ class Issue13795CollIndexBoundsTest {
   }
 
   @Test
+  void removeIgnoresANegativeIndexWithACount() {
+    @SuppressWarnings("unchecked")
+    final List<Object> result = (List<Object>) remove.execute(new Object[] { new ArrayList<>(List.of(1, 2, 3)), -1L, 2L }, null);
+    assertThat(result).containsExactly(1, 2, 3);
+  }
+
+  @Test
+  void removeWithANegativeCountRemovesNothing() {
+    @SuppressWarnings("unchecked")
+    final List<Object> result = (List<Object>) remove.execute(new Object[] { new ArrayList<>(List.of(1, 2, 3)), 1L, -2L }, null);
+    assertThat(result).containsExactly(1, 2, 3);
+  }
+
+  @Test
+  void theApocNamesStillRefuseAnIndexThatIsNotAWholeNumber() {
+    assertThatThrownBy(() -> insert.execute(new Object[] { new ArrayList<>(List.of(1, 2)), 1.5d, 9 }, null))
+        .isInstanceOf(CommandSemanticException.class);
+    assertThatThrownBy(() -> remove.execute(new Object[] { new ArrayList<>(List.of(1, 2, 3)), 1.5d }, null))
+        .isInstanceOf(CommandSemanticException.class);
+  }
+
+  @Test
   void theOwnNamespaceKeepsRefusingAnIndexOutsideTheList() {
     assertThatThrownBy(() -> new CollInsert().execute(new Object[] { new ArrayList<>(List.of(1, 2)), 5L, 9 }, null))
-        .isInstanceOf(CommandSemanticException.class);
+        .isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("coll.insert() index 5 is out of range for list of size 2");
     assertThatThrownBy(() -> new CollInsert().execute(new Object[] { new ArrayList<>(List.of(1, 2)), -1L, 9 }, null))
-        .isInstanceOf(CommandSemanticException.class);
+        .isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("coll.insert() does not support negative index: -1");
     assertThatThrownBy(() -> new CollRemove().execute(new Object[] { new ArrayList<>(List.of(1, 2, 3)), 5L }, null))
-        .isInstanceOf(CommandSemanticException.class);
+        .isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("coll.remove() index 5 is out of range for list of size 3");
+    assertThatThrownBy(() -> new CollRemove().execute(new Object[] { new ArrayList<>(List.of(1, 2, 3)), -1L }, null))
+        .isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("coll.remove() does not support negative index: -1");
+  }
+
+  /**
+   * The same answers through the openCypher engine, which resolves the apoc. name to its own function instead of stripping the prefix.
+   */
+  @Nested
+  class ThroughCypher {
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/issue-13795-coll-index-bounds");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    private Object single(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        final Result row = rs.next();
+        return row.getProperty("v");
+      }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Object> list(final String query) {
+      return (List<Object>) single(query);
+    }
+
+    @Test
+    void apocInsertAnswersTheListForAnIndexOutsideIt() {
+      assertThat(list("RETURN apoc.coll.insert([1, 2], 5, 9) AS v")).containsExactly(1L, 2L);
+      assertThat(list("RETURN apoc.coll.insert([1, 2], -1, 9) AS v")).containsExactly(1L, 2L);
+      assertThat(list("RETURN apoc.coll.insert([1, 2], 1, 9) AS v")).containsExactly(1L, 9L, 2L);
+    }
+
+    @Test
+    void apocRemoveAnswersTheListForAnIndexOutsideIt() {
+      assertThat(list("RETURN apoc.coll.remove([1, 2, 3], 3) AS v")).containsExactly(1L, 2L, 3L);
+      assertThat(list("RETURN apoc.coll.remove([1, 2, 3], -1) AS v")).containsExactly(1L, 2L, 3L);
+      assertThat(list("RETURN apoc.coll.remove([1, 2, 3], 1) AS v")).containsExactly(1L, 3L);
+      assertThat(list("RETURN apoc.coll.remove(range(1, 5), 7) AS v")).containsExactly(1L, 2L, 3L, 4L, 5L);
+    }
+
+    @Test
+    void collNamesKeepRefusingAnIndexOutsideTheList() {
+      assertThatThrownBy(() -> single("RETURN coll.insert([1, 2], 5, 9) AS v")).hasMessageContaining("out of range");
+      assertThatThrownBy(() -> single("RETURN coll.remove([1, 2, 3], 3) AS v")).hasMessageContaining("out of range");
+    }
   }
 
   @Test

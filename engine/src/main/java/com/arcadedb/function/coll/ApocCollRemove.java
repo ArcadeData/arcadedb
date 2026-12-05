@@ -18,9 +18,6 @@
  */
 package com.arcadedb.function.coll;
 
-import com.arcadedb.function.cypher.CypherFunctionHelper;
-import com.arcadedb.query.sql.executor.CommandContext;
-
 import java.util.List;
 
 /**
@@ -35,14 +32,7 @@ public class ApocCollRemove extends CollRemove {
   }
 
   @Override
-  public Object execute(final Object[] args, final CommandContext context) {
-    checkArity(args);
-    final List<Object> list = asList(args[0]);
-    if (list != null && args[1] != null) {
-      final long index = CypherFunctionHelper.requireWholeNumberArgument(args[1], getName(), "index");
-      if (index < 0 || index >= list.size())
-        return list;
-    }
-    return super.execute(args, context);
+  protected Object indexOutOfRange(final List<Object> list, final long index) {
+    return list;
   }
 }
