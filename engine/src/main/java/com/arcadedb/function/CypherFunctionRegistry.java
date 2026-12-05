@@ -338,11 +338,19 @@ public final class CypherFunctionRegistry {
     register(new MathSigmoid());
     register(new MathSigmoidPrime());
     register(new MathTanh());
+    register(new MathCoth());
     register(new MathCosh());
+    register(new MathSech());
     register(new MathSinh());
+    register(new MathCsch());
     register(new MathMaxLong());
     register(new MathMinLong());
+    register(new MathMaxInt());
+    register(new MathMinInt());
+    register(new MathMaxByte());
+    register(new MathMinByte());
     register(new MathMaxDouble());
+    register(new MathMinDouble());
     register(new MathRound());
   }
 
