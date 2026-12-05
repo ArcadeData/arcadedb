@@ -33,10 +33,14 @@ import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtilSupport;
+import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -671,6 +675,62 @@ class LSMVectorIndexEuclideanOrderingTest extends TestHelper {
     }
     assertThat(jvectorScores).as("jvector's PQ score saturates").containsExactly(1.0f);
     assertThat(engineScores.size()).as("distinct engine PQ scores").isGreaterThan(n / 10);
+  }
+
+  /**
+   * jvector's AVX-512 kernels read every sequence they are given through a cast to {@code ArrayByteSequence}, and
+   * {@code PQVectors.get} answers a slice of a chunk: handed to a kernel as it is, a code fails with a
+   * {@code ClassCastException} on a CPU that has AVX-512 (every PQ graph build of the CI runners, #15262) and scores quietly
+   * everywhere else. A test cannot pick the CPU, so it wraps the kernels and reads what every one of them is given.
+   */
+  @Test
+  void theKernelsAreGivenPlainCodesNeverTheSliceOfAChunk() {
+    final int dimensions = 8;
+    final int n = 200;
+    final Random rnd = new Random(15262);
+    final List<VectorFloat<?>> list = new ArrayList<>(n);
+    for (int i = 0; i < n; i++) {
+      final float[] v = new float[dimensions];
+      for (int j = 0; j < dimensions; j++)
+        v[j] = (float) (rnd.nextGaussian() + 0.5);
+      list.add(VTS.createFloatVector(v));
+    }
+    final RandomAccessVectorValues ravv = new ListRandomAccessVectorValues(list, dimensions);
+    final PQVectors codes = PQVectors.encodeAndBuild(ProductQuantization.compute(ravv, 3, 32, true), n, ravv, ForkJoinPool.commonPool());
+
+    final Class<?> plain = VTS.createByteSequence(1).getClass();
+    assertThat(codes.get(0).getClass()).as("the premise: PQVectors.get answers a slice, not a plain sequence").isNotEqualTo(plain);
+
+    final VectorUtilSupport real = VectorApiSupport.jvectorProvider().getVectorUtilSupport();
+    final List<String> notPlain = new ArrayList<>();
+    final VectorUtilSupport watching = (VectorUtilSupport) Proxy.newProxyInstance(VectorUtilSupport.class.getClassLoader(),
+        new Class<?>[] { VectorUtilSupport.class }, (proxy, method, args) -> {
+          if (args != null)
+            for (final Object arg : args)
+              if (arg instanceof ByteSequence<?> && arg.getClass() != plain)
+                notPlain.add(method.getName() + " was given a " + arg.getClass().getSimpleName());
+          try {
+            return method.invoke(real, args);
+          } catch (final InvocationTargetException e) {
+            throw e.getCause();
+          }
+        });
+
+    final VectorFloat<?> query = list.get(1);
+    final BuildScoreProvider provider = EuclideanPQScores.buildScoreProvider(codes, watching);
+    final ScoreFunction[] functions = { EuclideanPQScores.scoreFunctionFor(codes, query, watching),
+        provider.searchProviderFor(query).scoreFunction(), provider.searchProviderFor(3).scoreFunction(),
+        provider.diversityScoreFunctionFor(3), provider.diversityProviderFor(3).scoreFunction() };
+    final ScoreFunction[] unwatched = { EuclideanPQScores.scoreFunctionFor(codes, query), EuclideanPQScores.buildScoreProvider(codes)
+        .searchProviderFor(query).scoreFunction() };
+    for (final ScoreFunction function : functions)
+      for (int i = 0; i < n; i++)
+        function.similarityTo(i);
+
+    assertThat(notPlain).as("sequences given to a kernel that are not plain").isEmpty();
+    for (int i = 0; i < n; i++)
+      assertThat(unwatched[0].similarityTo(i)).as("the watched and the plain function score alike, node %d", i)
+          .isEqualTo(functions[0].similarityTo(i)).isEqualTo(unwatched[1].similarityTo(i));
   }
 
   /** A source that answers every read in the same reused vector, as a page-backed source does. */

@@ -27,6 +27,7 @@ import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtilSupport;
+import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
@@ -62,8 +63,17 @@ final class EuclideanPQScores {
    * one thread never share it.
    */
   static ScoreFunction.ApproximateScoreFunction scoreFunctionFor(final PQVectors codes, final VectorFloat<?> query) {
+    return scoreFunctionFor(codes, query, UTIL);
+  }
+
+  /**
+   * As {@link #scoreFunctionFor(PQVectors, VectorFloat)} on the kernels of {@code util}, which a test wraps to see what the
+   * kernels are given.
+   */
+  static ScoreFunction.ApproximateScoreFunction scoreFunctionFor(final PQVectors codes, final VectorFloat<?> query,
+      final VectorUtilSupport util) {
     final ProductQuantization pq = codes.getCompressor();
-    return scoreFunctionFor(codes, query, VTS.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount()));
+    return scoreFunctionFor(codes, query, VTS.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount()), util);
   }
 
   /**
@@ -72,21 +82,37 @@ final class EuclideanPQScores {
    * table at every call, so it is valid until the table is filled again.
    */
   private static ScoreFunction.ApproximateScoreFunction scoreFunctionFor(final PQVectors codes, final VectorFloat<?> query,
-      final VectorFloat<?> partialSums) {
+      final VectorFloat<?> partialSums, final VectorUtilSupport util) {
     final ProductQuantization pq = codes.getCompressor();
     final int subspaces = pq.getSubspaceCount();
     final int clusters = pq.getClusterCount();
     // The codes are of the vector minus the global centroid, so the query is centred the same way
     final VectorFloat<?> centroid = pq.getGlobalCentroid();
-    final VectorFloat<?> centredQuery = centroid == null ? query : UTIL.sub(query, centroid);
+    final VectorFloat<?> centredQuery = centroid == null ? query : util.sub(query, centroid);
     int offset = 0;
     for (int m = 0; m < subspaces; m++) {
       final int size = pq.getSubvectorSize(m);
-      UTIL.calculatePartialSums(pq.getCodebookVector(m), m, size, clusters, centredQuery, offset, VectorSimilarityFunction.EUCLIDEAN,
+      util.calculatePartialSums(pq.getCodebookVector(m), m, size, clusters, centredQuery, offset, VectorSimilarityFunction.EUCLIDEAN,
           partialSums);
       offset += size;
     }
-    return node -> 1 / UTIL.assembleAndSum(partialSums, clusters, codes.get(node));
+    // Used by the thread that asked for it, as every function of the build provider is, so the code buffer is not shared
+    final ByteSequence<?> plain = VTS.createByteSequence(subspaces);
+    return node -> 1 / util.assembleAndSum(partialSums, clusters, plainCode(codes.get(node), plain));
+  }
+
+  /**
+   * {@code code}, a code of {@link PQVectors#get(int)}, copied into {@code plain} and answered as that. {@code PQVectors.get}
+   * gives a slice of the chunk that holds the code, and jvector's AVX-512 kernels read every sequence through a cast to
+   * {@code ArrayByteSequence} (what {@code PQVectors} itself hands them is the chunk and an offset), so a slice reaches them as a
+   * {@link ClassCastException} on a CPU that has them and as a score everywhere else. Copied element by element, as
+   * {@code LSMVectorIndex.copyNonZeroCode} does: {@code ByteSequence.copyFrom} does not take a slice as its source.
+   */
+  private static ByteSequence<?> plainCode(final ByteSequence<?> code, final ByteSequence<?> plain) {
+    final int length = plain.length();
+    for (int i = 0; i < length; i++)
+      plain.set(i, code.get(i));
+    return plain;
   }
 
   /**
@@ -98,6 +124,11 @@ final class EuclideanPQScores {
    * function is used by the thread that asked for it, before that thread asks for the next.
    */
   static BuildScoreProvider buildScoreProvider(final PQVectors codes) {
+    return buildScoreProvider(codes, UTIL);
+  }
+
+  /** As {@link #buildScoreProvider(PQVectors)} on the kernels of {@code util}, which a test wraps to see what they are given. */
+  static BuildScoreProvider buildScoreProvider(final PQVectors codes, final VectorUtilSupport util) {
     final ProductQuantization pq = codes.getCompressor();
     final int subspaces = pq.getSubspaceCount();
     final int clusters = pq.getClusterCount();
@@ -119,7 +150,7 @@ final class EuclideanPQScores {
 
       @Override
       public SearchScoreProvider searchProviderFor(final VectorFloat<?> vector) {
-        return new DefaultSearchScoreProvider(scoreFunctionFor(codes, vector, partialSums.get()));
+        return new DefaultSearchScoreProvider(scoreFunctionFor(codes, vector, partialSums.get(), util));
       }
 
       @Override
@@ -136,8 +167,10 @@ final class EuclideanPQScores {
 
       @Override
       public ScoreFunction.ApproximateScoreFunction diversityScoreFunctionFor(final int node1) {
-        final var code1 = codes.get(node1);
-        return node2 -> 1 / UTIL.assembleAndSumPQ(codebookPartialSums, subspaces, code1, 0, codes.get(node2), 0, clusters);
+        final ByteSequence<?> code1 = plainCode(codes.get(node1), VTS.createByteSequence(subspaces));
+        final ByteSequence<?> code2 = VTS.createByteSequence(subspaces);
+        return node2 -> 1 / util.assembleAndSumPQ(codebookPartialSums, subspaces, code1, 0, plainCode(codes.get(node2), code2), 0,
+            clusters);
       }
     };
   }
