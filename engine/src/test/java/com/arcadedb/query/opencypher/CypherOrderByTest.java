@@ -1084,7 +1084,9 @@ class CypherOrderByTest {
    * Issue #12368: an openCypher ORDER BY key that repeats an expression the RETURN (or WITH) just projected under an alias, as
    * {@code RETURN n.external_id AS external_id ... ORDER BY n.external_id}, evaluated it again for every row - for a property, a
    * record read - although the row already held the value. The sort now reads such a key, and any projected expression inside a
-   * key, from the projected column, unless a projected name shadows a variable the expression reads, where the two would differ.
+   * key, from the projected column. A key that repeats a whole projected expression is read from its column also when a projected
+   * name shadows a variable the expression reads (#13806); only a projected expression found inside a larger key is left alone
+   * there, where the rest of the key reads the shadowing column.
    *
    * @author Luca Garulli (l.garulli@arcadedata.com)
    */
@@ -1188,7 +1190,8 @@ class CypherOrderByTest {
 
     // Regression: #12368
     /**
-     * A projected name that shadows a variable changes what the key means, so there the key is evaluated as written. After
+     * A projected name that shadows a variable changes what a key that is not a whole projected expression means, so there the
+     * projected expressions inside it are not substituted. After
      * {@code RETURN y AS x, x AS y} the {@code x} of the ORDER BY is the column x, which holds the old y: the projected expression
      * {@code x} (the old x, now the column y) must not be substituted into {@code ORDER BY x + 0}.
      */
@@ -1210,6 +1213,50 @@ class CypherOrderByTest {
       final String with = "UNWIND [[1, 30], [2, 20], [3, 10]] AS p WITH p[0] AS a, p[1] AS b ";
       assertThat(longs(with + "RETURN DISTINCT b AS x, a AS b ORDER BY b", "x")).containsExactly(30L, 20L, 10L);
       assertThat(longs(with + "RETURN b AS x, a AS b ORDER BY b", "x")).containsExactly(30L, 20L, 10L);
+    }
+
+    // Regression: #13806
+    /**
+     * A key that repeats a whole projected expression is that projected value, also when the projected name shadows the variable
+     * the expression reads: after {@code RETURN n.age AS n} the column {@code n} holds the age, so {@code ORDER BY n.age} sorts by
+     * it, as the reference implementation does, and as the DISTINCT form of the same statement already did.
+     */
+    @Test
+    void aKeyThatRepeatsAProjectedExpressionUnderAShadowingNameIsReadFromItsColumn() {
+      database.command("opencypher", """
+          CREATE (:Node {id: 1, name: 'alice', age: 30, rank: 2}),
+                 (:Node {id: 2, name: 'bob', age: 25, rank: 3}),
+                 (:Node {id: 3, name: 'carol', age: 35, rank: 1})""");
+
+      assertThat(longs("MATCH (n:Node) RETURN n.age AS n ORDER BY n.age", "n")).containsExactly(25L, 30L, 35L);
+      assertThat(longs("MATCH (n:Node) RETURN n.age AS n ORDER BY n.age DESC", "n")).containsExactly(35L, 30L, 25L);
+      assertThat(longs("MATCH (n:Node) RETURN DISTINCT n.age AS n ORDER BY n.age", "n")).containsExactly(25L, 30L, 35L);
+      assertThat(strings("MATCH (n:Node) RETURN n.name AS n ORDER BY n.name", "n")).containsExactly("alice", "bob", "carol");
+      assertThat(longs("MATCH (n:Node) RETURN n.name AS n, n.age AS a ORDER BY n.age", "a")).containsExactly(25L, 30L, 35L);
+      // the shape the shadowing exclusion used to be justified with: the key n.x is the column x, not a property of the column n
+      assertThat(longs("MATCH (n:Node) RETURN n.rank AS n, n.age AS x ORDER BY n.age", "n")).containsExactly(3L, 2L, 1L);
+      assertThat(longs("MATCH (n:Node) WITH n.age AS n ORDER BY n.age RETURN n", "n")).containsExactly(25L, 30L, 35L);
+      assertThat(longs("MATCH (n:Node) WITH n.name AS n, n.age AS a ORDER BY n.age RETURN a", "a")).containsExactly(25L, 30L, 35L);
+    }
+
+    // Regression: #13806
+    /** A key that does not repeat a whole projected expression still reads the shadowing column, and is refused for a non-map. */
+    @Test
+    void aKeyThatDoesNotRepeatAProjectedExpressionStillReadsTheShadowingColumn() {
+      database.command("opencypher", "CREATE (:Node {name: 'alice', age: 30}), (:Node {name: 'bob', age: 25})");
+
+      assertThatThrownBy(() -> longs("MATCH (n:Node) RETURN n.age AS n ORDER BY n.name", "n"))
+          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("Cannot access property 'name'");
+      assertThatThrownBy(() -> longs("MATCH (n:Node) RETURN n.age AS n ORDER BY n.age + 0", "n"))
+          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("Cannot access property 'age'");
+    }
+
+    private List<String> strings(final String query, final String column) {
+      final List<String> values = new ArrayList<>();
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        rs.forEachRemaining(r -> values.add(r.getProperty(column)));
+      }
+      return values;
     }
 
     private List<Long> longs(final String query, final String column) {
