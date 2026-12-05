@@ -22,7 +22,9 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.DistinctNumericKey;
 import com.arcadedb.function.DistinctValueSet;
 import com.arcadedb.graph.IterableGraph;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.utility.Callable;
 import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.IterableObject;
@@ -35,6 +37,7 @@ import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -589,21 +592,10 @@ public class MultiValue {
           // from the collection being iterated skipped elements or failed with a ConcurrentModificationException (issue #12794)
           final boolean aliased = iToRemove == iObject; // NOPMD: by identity, only the same instance is mutated while iterated
           final Collection<Object> toRemove = aliased ? new ArrayList<>(coll) : (Collection<Object>) iToRemove;
-          for (final Object o : toRemove) {
-            if (isMultiValue(o))
-              remove(coll, o, iAllOccurrences);
-            else
-              removeFromCollection(iObject, coll, o, iAllOccurrences);
-          }
+          removeAllFromCollection(iObject, coll, toRemove, iAllOccurrences);
         } else if (iToRemove != null && iToRemove.getClass().isArray()) {
           // ARRAY - COLLECTION
-          for (int i = 0; i < Array.getLength(iToRemove); ++i) {
-            final Object o = Array.get(iToRemove, i);
-            if (isMultiValue(o))
-              remove(coll, o, iAllOccurrences);
-            else
-              removeFromCollection(iObject, coll, o, iAllOccurrences);
-          }
+          removeAllFromCollection(iObject, coll, new IterableObjectArray<>(iToRemove), iAllOccurrences);
 
         } else if (iToRemove instanceof Iterator<?>) {
           // ITERATOR
@@ -668,6 +660,68 @@ public class MultiValue {
     }
 
     return iObject;
+  }
+
+  /**
+   * Removes every value of {@code toRemove} from {@code coll} as {@link #removeFromCollection} removes one, in one pass over
+   * {@code coll}: a pass per value made m values out of n items cost n * m membership keys (issue #14565). The key of each value is
+   * computed once, and the pass takes an item whose key is among them. Without {@code iAllOccurrences} each value takes one item
+   * away, the first of its key that the values before it left, so a key counts its values. A value that is itself a multi-value
+   * removes its own items, and a value {@link #equalsReachesPastKey} names is removed on its own, as before.
+   */
+  private static void removeAllFromCollection(final Object iObject, final Collection<Object> coll, final Iterable<?> toRemove,
+      final boolean iAllOccurrences) {
+    // A set that keys its items by the same membership key finds each value in O(1) already
+    final boolean distinctSet = coll instanceof DistinctValueSet;
+    HashMap<Object, int[]> counts = null;
+    for (final Object o : toRemove) {
+      if (isMultiValue(o))
+        remove(coll, o, iAllOccurrences);
+      else if (distinctSet)
+        coll.remove(o);
+      else if (equalsReachesPastKey(o))
+        removeFromCollection(iObject, coll, o, iAllOccurrences);
+      else {
+        if (counts == null)
+          counts = new HashMap<>();
+        counts.computeIfAbsent(membershipKey(o), k -> new int[1])[0]++;
+      }
+    }
+
+    if (counts == null || coll.isEmpty())
+      return;
+
+    final HashMap<Object, int[]> keys = counts;
+    if (iAllOccurrences || iObject instanceof Set)
+      // A set built by Java equals() can hold 1 and 1L both: both are the item asked for
+      coll.removeIf(element -> keys.containsKey(membershipKey(element)));
+    else
+      // removeIf tests each item once, in order: the first items of a key are the ones taken, as one value at a time took them
+      coll.removeIf(element -> {
+        final int[] left = keys.get(membershipKey(element));
+        if (left == null || left[0] == 0)
+          return false;
+        left[0]--;
+        return true;
+      });
+  }
+
+  /**
+   * The key {@link #sameItem} compares two items by: the {@link DistinctNumericKey} of a number, a record or a nested value, the item
+   * itself for anything else (a string, a boolean, null). The two kinds never meet, so one hash map holds both.
+   */
+  private static Object membershipKey(final Object item) {
+    return DistinctNumericKey.needsKey(item) ? DistinctNumericKey.canonicalize(item) : item;
+  }
+
+  /**
+   * Whether an item of the same class can be equal to {@code item} by Java equals() and still have another membership key, which
+   * {@link #sameItemAsKey} counts as the same item: a temporal (a stored openCypher local datetime against one a query built) and a
+   * lightweight edge (two twins share their RID). One hash map of keys cannot find those, so they keep the scan of their own.
+   */
+  private static boolean equalsReachesPastKey(final Object item) {
+    return TemporalUtil.isTemporalValue(item) || item instanceof Identifiable identifiable
+        && identifiable.getIdentity() instanceof LightEdgeRID;
   }
 
   protected static void removeFromCollection(final Object iObject, final Collection<Object> coll, final Object iToRemove,
