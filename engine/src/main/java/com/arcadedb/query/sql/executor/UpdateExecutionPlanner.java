@@ -85,6 +85,8 @@ public class UpdateExecutionPlanner {
       UpsertStep.refuseEdgeType(target, context);
     final int limitValue = limit != null ? limit.getValue(context) : 0;
     final UpdateExecutionPlan result = new UpdateExecutionPlan(context, limitValue);
+    // The quota of the user caps the rows the statement answers, not the records it writes (issue #12888)
+    result.capAnswerAtQuota(context);
     // RETURN BEFORE/AFTER answers a row per record, all of them held before the first one is served
     if (returnBefore || returnAfter)
       result.limitAnswer(context);
