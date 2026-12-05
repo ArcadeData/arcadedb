@@ -1155,6 +1155,16 @@ public class DocumentValidator {
         if (!sameReadonlyValue(fieldValue, originalFieldValue) && !isReadonlyValueOfDeferredWrite(embedded, document, p, fieldValue))
           throwValidationException(document.getType(), p, ValidationException.Kind.READONLY,
               "is immutable and cannot be altered. Field value is: " + printableValue(fieldValue));
+      } else if (document.isDirty() && document instanceof EmbeddedDocument && document.getBuffer() != null) {
+        // #14768: an embedded document has no identity, but one read from the stored content of its owner keeps that image as its
+        // buffer (ImmutableEmbeddedDocument.modify() copies it in), and that image holds the original value. One created now has no
+        // buffer: its values are its first ones, as a record's are on create
+        final Binary stored = document.getBuffer().slice();
+        final Document originalDocument = (Document) ((DatabaseInternal) document.getDatabase()).getRecordFactory()
+            .newImmutableRecord(document.getDatabase(), document.getType(), null, stored, null);
+        if (!sameReadonlyValue(fieldValue, originalDocument.get(p.getName())))
+          throwValidationException(document.getType(), p, ValidationException.Kind.READONLY,
+              "is immutable and cannot be altered. Field value is: " + printableValue(fieldValue));
       }
     }
 
