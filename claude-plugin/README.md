@@ -57,5 +57,7 @@ version until that field changes, so a change without a bump does not reach exis
 
 The server decides what the assistant can do, twice: the MCP configuration (which operations MCP may perform at all)
 and the API token's own permissions (which databases and types). The tool hints this server publishes only drive the
-confirmation prompts in the client; they never grant access. Administration tools (server settings, profiler) need the
-root user and are refused to an API token by design: use Studio for those.
+confirmation prompts in the client; they never grant access. The tools that change the
+server (`set_server_setting`, the profiler controls) need the root user and are refused to an API token by design: use Studio
+for those. The read-only `server_status` and `get_server_settings` follow the `allowReads` flag, as `GET /api/v1/server` does,
+and answer any allowed user with the secrets masked.
