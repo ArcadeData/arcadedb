@@ -20,6 +20,7 @@ package com.arcadedb.gremlin;
 
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.TypeMismatchException;
+import org.apache.tinkerpop.gremlin.language.grammar.VariableResolverException;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.verification.VerificationException;
 
 import java.util.Objects;
@@ -72,6 +73,16 @@ public final class GremlinTraversalErrors {
     final Throwable root = rootCause(error);
     if (root instanceof VerificationException)
       return new CommandParsingException(PREFIX + root.getMessage(), error);
+
+    // The grammar could not resolve a variable of the traversal: the caller named a parameter it did not bind, so
+    // the request is the caller's mistake and not a fault of the server (issue #14113). It is raised while the
+    // traversal is BUILT, like the refusals above, and it was the one of them with no arm: the request reached the
+    // generic arm of ArcadeGremlin.execute and was answered as a 500 "Internal error", where the sibling query
+    // languages of the same surface answer a missing parameter with a 400. The cause is not carried: the message
+    // IS the diagnosis, and the frame renders the whole cause chain, which would repeat it and name the class of
+    // the third-party grammar that raised it.
+    if (root instanceof VariableResolverException)
+      return new CommandParsingException(PREFIX + root.getMessage());
 
     if (!(root instanceof ClassCastException || root instanceof IllegalStateException || root instanceof IllegalArgumentException
         || root instanceof UnsupportedOperationException || root instanceof NullPointerException) || !isTraversalFault(root))
