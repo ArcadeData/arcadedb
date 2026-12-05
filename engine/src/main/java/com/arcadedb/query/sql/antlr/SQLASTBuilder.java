@@ -1643,7 +1643,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       // Extract the bucket number from the token (after the colon)
       final String tokenText = ctx.BUCKET_NUMBER_IDENTIFIER().getText();
       final String bucketNumStr = tokenText.substring(7); // Remove "bucket:" prefix
-      item.bucketId = new PInteger().setValue(Integer.parseInt(bucketNumStr));
+      item.bucketId = new PInteger().setValue(parseIntegerClause(bucketNumStr));
       return item;
     }
 
@@ -2346,7 +2346,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       // BUCKET:123 format
       final String text = ctx.BUCKET_NUMBER_IDENTIFIER().getText();
       final String bucketNumberStr = text.substring("bucket:".length());
-      bucket.bucketNumber = Integer.parseInt(bucketNumberStr);
+      bucket.bucketNumber = parseIntegerClause(bucketNumberStr);
     }
 
     fromItem.bucket = bucket;
@@ -3759,6 +3759,31 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
   }
 
   /**
+   * The value of an integer token read by a clause that takes a count or an id (BUCKETS, PAGESIZE, COMMIT RETRY, bucket:N ...). Those
+   * are plain decimal numbers, as {@code Issue12082SqlOctalLiteralTest} pins: a leading 0 is not octal, and a hexadecimal literal or an
+   * {@code L} suffix, which the lexer's {@code INTEGER_LITERAL} accepts for the expressions, are refused. They used to reach
+   * {@code Integer.parseInt} and came out as "Error parsing SQL: For input string: "0x10"". A value that does not fit is refused
+   * too, naming the literal.
+   */
+  static int parseIntegerClause(final String text) {
+    final long value = parseLongClause(text);
+    if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE)
+      throw new CommandSQLParsingException("Integer out of range: " + text);
+    return (int) value;
+  }
+
+  static long parseLongClause(final String text) {
+    final String digits = text.startsWith("-") ? text.substring(1) : text;
+    if (digits.length() > 1 && (digits.charAt(1) == 'x' || digits.charAt(1) == 'X') || text.endsWith("L") || text.endsWith("l"))
+      throw new CommandSQLParsingException("A count or an id takes a decimal number, got: " + text);
+    try {
+      return Long.parseLong(text);
+    } catch (final NumberFormatException e) {
+      throw new CommandSQLParsingException("Integer out of range: " + text);
+    }
+  }
+
+  /**
    * The radix of the digits of an {@code INTEGER_LITERAL} without its {@code L} suffix: 16 for {@code 0x}, 8 for a leading
    * {@code 0} followed by more digits, 10 otherwise ({@code 0} alone is 0).
    */
@@ -4856,13 +4881,13 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       return param;
     } else if (ctx.INTEGER_LITERAL() != null) {
       // Positional parameter: $1, $2, etc.
-      final int paramNum = Integer.parseInt(ctx.INTEGER_LITERAL().getText());
+      final int paramNum = parseIntegerClause(ctx.INTEGER_LITERAL().getText());
       final PositionalParameter param = new PositionalParameter();
       param.paramNumber = paramNum;
       return param;
     } else if (ctx.COLON() != null && ctx.INTEGER_LITERAL() != null) {
       // Named parameter: :1, :2, etc. (numeric named params)
-      final int paramNum = Integer.parseInt(ctx.INTEGER_LITERAL().getText());
+      final int paramNum = parseIntegerClause(ctx.INTEGER_LITERAL().getText());
       final NamedParameter param = new NamedParameter();
       param.paramName = String.valueOf(paramNum);
       param.paramNumber = paramNum;
@@ -5883,7 +5908,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       // TO bucket:123 (lexed as a single BUCKET_NUMBER_IDENTIFIER token)
       final String text = moveCtx.BUCKET_NUMBER_IDENTIFIER().getText();
       final Bucket bucket = new Bucket();
-      bucket.bucketNumber = Integer.parseInt(text.substring("bucket:".length()));
+      bucket.bucketNumber = parseIntegerClause(text.substring("bucket:".length()));
       stmt.targetBucket = bucket;
     } else if (moveCtx.BUCKET() != null) {
       // TO BUCKET : bucketname (separated tokens, e.g. with spaces around the colon)
@@ -5925,7 +5950,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     if (ctx.INTEGER_LITERAL() != null) {
       // Bucket ID (integer)
       final PInteger pInt = new PInteger();
-      pInt.setValue(Integer.parseInt(ctx.INTEGER_LITERAL().getText()));
+      pInt.setValue(parseIntegerClause(ctx.INTEGER_LITERAL().getText()));
       bucketId.bucketId = pInt;
     } else if (ctx.identifier() != null) {
       // Bucket name (identifier)
@@ -5940,7 +5965,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       final String text = ctx.BUCKET_NUMBER_IDENTIFIER().getText();
       final String bucketNumberStr = text.substring("bucket:".length());
       final PInteger pInt = new PInteger();
-      pInt.setValue(Integer.parseInt(bucketNumberStr));
+      pInt.setValue(parseIntegerClause(bucketNumberStr));
       bucketId.bucketId = pInt;
     } else if (ctx.BUCKET_NAMED_PARAM() != null) {
       // bucket::paramName format
@@ -6000,7 +6025,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundBuckets && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.totalBucketNo = pInt;
             break;
           }
@@ -6022,7 +6047,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundPageSize && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.pageSize = pInt;
             break;
           }
@@ -6080,7 +6105,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundBuckets && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.totalBucketNo = pInt;
             break;
           }
@@ -6102,7 +6127,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundPageSize && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.pageSize = pInt;
             break;
           }
@@ -6167,7 +6192,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundBuckets && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.totalBucketNo = pInt;
             break;
           }
@@ -6189,7 +6214,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         if (foundPageSize && child instanceof final TerminalNode termNode) {
           if (termNode.getSymbol().getType() == SQLParser.INTEGER_LITERAL) {
             final PInteger pInt = new PInteger();
-            pInt.setValue(Integer.parseInt(termNode.getText()));
+            pInt.setValue(parseIntegerClause(termNode.getText()));
             stmt.pageSize = pInt;
             break;
           }
@@ -6245,7 +6270,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         final String text = bodyCtx.BUCKET_NUMBER_IDENTIFIER().getText();
         final String bucketNum = text.substring(text.indexOf(':') + 1);
         final Bucket bucket = new Bucket();
-        bucket.bucketNumber = Integer.parseInt(bucketNum);
+        bucket.bucketNumber = parseIntegerClause(bucketNum);
         stmt.targetBucket = bucket;
       } else if (bodyCtx.identifier() != null && !bodyCtx.identifier().isEmpty()
           && bodyCtx.identifier(0).getStart().getTokenIndex() < columnsStart) {
@@ -6545,9 +6570,9 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
 
       // RETRY n [WAIT ms] (issue #11448): the first INTEGER_LITERAL is the RETRY count, the second the WAIT
       if (bodyCtx.RETRY() != null) {
-        stmt.retry = Integer.parseInt(bodyCtx.INTEGER_LITERAL(0).getText());
+        stmt.retry = parseIntegerClause(bodyCtx.INTEGER_LITERAL(0).getText());
         if (bodyCtx.WAIT() != null)
-          stmt.wait = Long.parseLong(bodyCtx.INTEGER_LITERAL(1).getText());
+          stmt.wait = parseLongClause(bodyCtx.INTEGER_LITERAL(1).getText());
       }
 
     } catch (final Exception e) {
@@ -7233,7 +7258,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // Bucket name or numeric ID
     if (bodyCtx.INTEGER_LITERAL() != null) {
       stmt.id = new PInteger();
-      stmt.id.setValue(Integer.parseInt(bodyCtx.INTEGER_LITERAL().getText()));
+      stmt.id.setValue(parseIntegerClause(bodyCtx.INTEGER_LITERAL().getText()));
     } else {
       stmt.name = (Identifier) visit(bodyCtx.identifier());
     }
@@ -7323,7 +7348,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
         stmt.refreshMode = "INCREMENTAL";
       else if (refreshCtx.EVERY() != null) {
         stmt.refreshMode = "PERIODIC";
-        stmt.refreshInterval = Integer.parseInt(refreshCtx.INTEGER_LITERAL().getText());
+        stmt.refreshInterval = parseIntegerClause(refreshCtx.INTEGER_LITERAL().getText());
         final SQLParser.MaterializedViewTimeUnitContext unitCtx =
             refreshCtx.materializedViewTimeUnit();
         if (unitCtx.SECOND() != null)
@@ -7336,10 +7361,10 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     }
 
     if (bodyCtx.bucketCount != null)
-      stmt.buckets = Integer.parseInt(bodyCtx.bucketCount.getText());
+      stmt.buckets = parseIntegerClause(bodyCtx.bucketCount.getText());
 
     if (bodyCtx.pageSize != null)
-      stmt.pageSize = Integer.parseInt(bodyCtx.pageSize.getText());
+      stmt.pageSize = parseIntegerClause(bodyCtx.pageSize.getText());
 
     return stmt;
   }
@@ -7615,7 +7640,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       stmt.refreshMode = "INCREMENTAL";
     else if (refreshCtx.EVERY() != null) {
       stmt.refreshMode = "PERIODIC";
-      stmt.refreshInterval = Integer.parseInt(refreshCtx.INTEGER_LITERAL().getText());
+      stmt.refreshInterval = parseIntegerClause(refreshCtx.INTEGER_LITERAL().getText());
       final SQLParser.MaterializedViewTimeUnitContext unitCtx =
           refreshCtx.materializedViewTimeUnit();
       if (unitCtx.SECOND() != null)
@@ -7804,7 +7829,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // Bucket name or numeric ID
     if (bodyCtx.INTEGER_LITERAL() != null) {
       stmt.bucketNumber = new PInteger();
-      stmt.bucketNumber.setValue(Integer.parseInt(bodyCtx.INTEGER_LITERAL().getText()));
+      stmt.bucketNumber.setValue(parseIntegerClause(bodyCtx.INTEGER_LITERAL().getText()));
     } else {
       stmt.bucketName = (Identifier) visit(bodyCtx.identifier());
     }
@@ -8170,7 +8195,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     // RETRY clause
     if (commitCtx.INTEGER_LITERAL() != null) {
       final PInteger retry = new PInteger();
-      retry.value = Integer.parseInt(commitCtx.INTEGER_LITERAL().getText());
+      retry.value = parseIntegerClause(commitCtx.INTEGER_LITERAL().getText());
       stmt.retry = retry;
 
       // ELSE clause
@@ -8236,7 +8261,7 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
     for (final TerminalNode intNode : checkCtx.INTEGER_LITERAL()) {
       final BucketIdentifier bucketId = new BucketIdentifier();
       final PInteger pInt = new PInteger();
-      pInt.setValue(Integer.parseInt(intNode.getText()));
+      pInt.setValue(parseIntegerClause(intNode.getText()));
       bucketId.bucketId = pInt;
       stmt.buckets.add(bucketId);
     }
