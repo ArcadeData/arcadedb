@@ -22,7 +22,6 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
-import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -42,8 +41,8 @@ class CypherTemporalClockIsUtcIssue13822Test extends TestHelper {
   /** The zoned clock functions answer UTC, so their text ends with the UTC offset and names no zone. */
   @Test
   void theZonedClockFunctionsAnswerUtc() {
-    for (final String function : new String[]{ "datetime()", "datetime.statement()", "datetime.transaction()", "time()",
-        "time.statement()", "time.transaction()" }) {
+    for (final String function : new String[] { "datetime()", "datetime.statement()", "datetime.transaction()",
+        "datetime.realtime()", "time()", "time.statement()", "time.transaction()", "time.realtime()" }) {
       assertThat(text("RETURN " + function + " AS v")).as(function).endsWith("Z").doesNotContain("[");
     }
   }
@@ -53,21 +52,32 @@ class CypherTemporalClockIsUtcIssue13822Test extends TestHelper {
   void theClockFunctionsNameTheUtcZone() {
     assertThat(text("RETURN datetime().timezone AS v")).isEqualTo("Z");
     assertThat(text("RETURN datetime().offset AS v")).isEqualTo("Z");
+    assertThat(text("RETURN datetime.realtime().timezone AS v")).isEqualTo("Z");
     assertThat(text("RETURN time().timezone AS v")).isEqualTo("Z");
   }
 
-  /** The local clock functions answer the UTC local time, as the reference implementation does. */
+  /**
+   * The local clock functions answer the UTC wall time and calendar day, as the reference implementation does. Each answer is
+   * bracketed by two UTC readings taken around the statement, so the check cannot wrap at midnight; on a host whose zone is not
+   * UTC the system-zone answer falls outside the bracket.
+   */
   @Test
   void theLocalClockFunctionsAnswerTheUtcLocalTime() {
-    final LocalDateTime utcNow = LocalDateTime.now(ZoneOffset.UTC);
-    final LocalDateTime answered = LocalDateTime.parse(text("RETURN localdatetime() AS v"));
-    assertThat(Duration.between(utcNow.minusSeconds(2), answered).abs()).isLessThan(Duration.ofSeconds(4));
+    final LocalDateTime before = LocalDateTime.now(ZoneOffset.UTC);
+    final List<String> values = columns(
+        "RETURN localdatetime() AS ldt, localtime() AS lt, date() AS d, localdatetime.realtime() AS rldt, date.realtime() AS rd",
+        "ldt", "lt", "d", "rldt", "rd");
+    final LocalDateTime after = LocalDateTime.now(ZoneOffset.UTC);
 
-    final LocalTime utcTime = LocalTime.now(ZoneOffset.UTC);
-    final LocalTime answeredTime = LocalTime.parse(text("RETURN localtime() AS v"));
-    assertThat(Duration.between(utcTime.minusSeconds(2), answeredTime).abs()).isLessThan(Duration.ofSeconds(4));
+    final LocalDateTime answered = LocalDateTime.parse(values.get(0));
+    assertThat(answered).isBetween(before, after);
+    // One statement clock: localtime() and date() are the time and the day of the same reading.
+    assertThat(LocalTime.parse(values.get(1))).isEqualTo(answered.toLocalTime());
+    assertThat(LocalDate.parse(values.get(2))).isEqualTo(answered.toLocalDate());
 
-    assertThat(text("RETURN date() AS v")).isEqualTo(LocalDate.now(ZoneOffset.UTC).toString());
+    final LocalDateTime realtime = LocalDateTime.parse(values.get(3));
+    assertThat(realtime).isBetween(before, after);
+    assertThat(LocalDate.parse(values.get(4))).isBetween(before.toLocalDate(), after.toLocalDate());
   }
 
   /** Every clock function of a statement answers the same instant. */
