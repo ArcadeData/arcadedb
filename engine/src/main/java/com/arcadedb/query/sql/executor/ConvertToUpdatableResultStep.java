@@ -24,9 +24,9 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.Record;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.query.sql.parser.WhereClause;
 
 import java.util.NoSuchElementException;
@@ -130,7 +130,7 @@ public class ConvertToUpdatableResultStep extends AbstractExecutionStep {
 
             // A ROW THAT IS NOT A RECORD AND NAMES NONE (A PROJECTION, A TIMESERIES SAMPLE) HAS NOTHING TO WRITE TO: IT USED TO BE
             // SKIPPED, SO THE STATEMENT REPORTED count 0 AS IF NOTHING HAD MATCHED (issue #10336)
-            throw new CommandExecutionException(NOT_A_RECORD);
+            throw new InvalidArgumentException(NOT_A_RECORD);
           } finally {
             cost = System.nanoTime() - begin;
           }
