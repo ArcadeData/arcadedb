@@ -157,6 +157,21 @@ they declared an INTEGER (32-bit) one.
 `IS :: INT32` for the 32-bit integer. A schema created by an earlier release with `IS :: INT` holds a 32-bit INTEGER property
 and is not migrated; a constraint written with `IS :: INT32` declares that width explicitly in every release.
 
+### Bolt: a UNIQUE key is checked at each write of a transaction opened with `BEGIN` (#13573)
+
+In a transaction opened with a Bolt `BEGIN`, a write of a key that a committed node holds in a UNIQUE index is refused by the
+statement that writes it (`Neo.ClientError.Schema.ConstraintValidationFailed`), as Neo4j does, instead of by `COMMIT`, whose
+failure a driver cannot map to a constraint error. The key is checked at each write, in the order of the writes: a key freed
+first and taken next is accepted.
+
+**Who sees a different answer.** This is a breaking change for a Bolt transaction that takes a key while its committed holder
+still has it and frees it with a later write of the same statement or transaction: two nodes swapping their keys, the taker
+written first. It used to succeed at `COMMIT` and is now refused at the write. Write the node that gives the key up first.
+A duplicate that used to fail `COMMIT` now fails the statement that writes it.
+
+Each write of a non-null UNIQUE key in such a transaction costs one more lookup of the index. HTTP, gRPC, the Postgres wire
+and embedded transactions are unchanged: they check at commit.
+
 ## Fixes
 
 - **#11956** A DATE parameter reaches the engine as the `LocalDate` it names, as a Bolt date does, over gRPC (a
@@ -212,10 +227,3 @@ and is not migrated; a constraint written with `IS :: INT32` declares that width
   after it reading what it writes, runs the rows in order, as a `SET` does since #13120. The first `FOREACH` of a later row no
   longer runs before the second `FOREACH` of an earlier row, and the same holds with a `WITH` or an `UNWIND` between the two
   clauses, or between a `SET` and the `FOREACH` after it.
-- **#13573** Bolt: in a transaction opened with `BEGIN`, a write of a key that a committed node holds in a UNIQUE index is refused
-  by the statement that writes it (`Neo.ClientError.Schema.ConstraintValidationFailed`), as Neo4j does, instead of by `COMMIT`,
-  whose failure a driver cannot map to a constraint error. The key is checked at each write, in the order of the writes: a key
-  freed first and taken next is accepted, and a key taken while its committed holder still has it is refused, even when a later
-  write of the same statement or transaction would have freed it (two nodes swapping their keys, the taker written first), which
-  used to succeed at `COMMIT`. Each write of a non-null UNIQUE key in such a transaction costs one more lookup of the index. HTTP,
-  gRPC, the Postgres wire and embedded transactions are unchanged: they check at commit.

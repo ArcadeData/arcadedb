@@ -298,6 +298,81 @@ class EarlyUniqueKeyCheckTest extends TestHelper {
     assertThat(keysOf("Euk")).containsExactly("a", "fresh");
   }
 
+  /**
+   * A refusal at the write is thrown from inside the statement journal: the statement is taken back whole, its keys are free again,
+   * and the transaction, still armed, commits the rest.
+   */
+  @Test
+  void aStatementRefusedAtTheWriteIsTakenBackWithItsKeys() {
+    database.begin();
+    try {
+      final TransactionContext tx = armedTransaction();
+      database.newVertex("Euk").set("k", "before").save();
+
+      final StatementSavepoint statement = tx.beginStatement();
+      assertThat(statement).isNotNull();
+      try {
+        database.newVertex("Euk").set("k", "s1").save();
+        assertThatThrownBy(() -> database.newVertex("Euk").set("k", "a").save()).isInstanceOf(DuplicatedKeyException.class);
+        assertThat(tx.rollbackStatement(statement)).isTrue();
+      } finally {
+        tx.endStatement(statement);
+      }
+
+      assertThat(tx.isEarlyUniqueCheckArmed()).isTrue();
+      assertThat(database.query("sql", "select from Euk where k = ?", "s1").hasNext()).isFalse();
+      assertThat(database.query("sql", "select from Euk where k = ?", "before").hasNext()).isTrue();
+      // the key the statement queued is free, and the committed one is still refused
+      database.newVertex("Euk").set("k", "s1").save();
+      assertThatThrownBy(() -> database.newVertex("Euk").set("k", "a").save()).isInstanceOf(DuplicatedKeyException.class);
+      database.commit();
+    } finally {
+      if (database.isTransactionActive())
+        database.rollback();
+    }
+    assertThat(keysOf("Euk")).containsExactly("a", "before", "s1");
+  }
+
+  /**
+   * The same when the refusal is the conflict to retry (issue #14071): the statement that met it is taken back, the lanes hold what
+   * they held before it, and the statement can run again in the same transaction.
+   */
+  @Test
+  void aStatementRefusedAsAConflictAtTheWriteIsTakenBackAndCanRunAgain() throws Exception {
+    database.begin();
+    try {
+      final TransactionContext tx = armedTransaction();
+      database.newVertex("Euk").set("k", "before").save();
+      final MutableVertex holder = holderOf("a");
+      final RID holderRid = holder.getIdentity();
+
+      final StatementSavepoint statement = tx.beginStatement();
+      assertThat(statement).isNotNull();
+      try {
+        database.newVertex("Euk").set("k", "s1").save();
+        holder.delete();
+        commitFromAnotherThread(() -> {
+          database.lookupByRID(holderRid, true).asVertex().modify().set("k", "moved").save();
+          database.newVertex("Euk").set("k", "a").save();
+        });
+        assertThatThrownBy(() -> database.newVertex("Euk").set("k", "a").save()).isInstanceOf(ConcurrentModificationException.class);
+        assertThat(tx.rollbackStatement(statement)).isTrue();
+      } finally {
+        tx.endStatement(statement);
+      }
+
+      assertThat(tx.isEarlyUniqueCheckArmed()).isTrue();
+      assertThat(database.query("sql", "select from Euk where k = ?", "s1").hasNext()).isFalse();
+      assertThat(database.query("sql", "select from Euk where k = ?", "before").hasNext()).isTrue();
+      // the removal the statement queued went with it: the key is the other record's again, a duplicate and no conflict
+      database.newVertex("Euk").set("k", "s1").save();
+      assertThatThrownBy(() -> database.newVertex("Euk").set("k", "a").save()).isInstanceOf(DuplicatedKeyException.class);
+    } finally {
+      database.rollback();
+    }
+    assertThat(keysOf("Euk")).containsExactly("a", "moved");
+  }
+
   private void commitFromAnotherThread(final Runnable work) throws InterruptedException {
     final AtomicReference<Throwable> failure = new AtomicReference<>();
     final Thread other = new Thread(() -> {
