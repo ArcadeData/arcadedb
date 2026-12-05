@@ -63,4 +63,10 @@ public class RecordVetoedException extends ValidationException {
   public static RecordVetoedException ofDelete(final RID rid) {
     return new RecordVetoedException("Cannot delete record " + rid + ": a listener vetoed it");
   }
+
+  /** The refusal of a vertex delete because a listener vetoed the delete of one of its edges (issue #14696). */
+  public static RecordVetoedException ofDeleteVertexEdge(final RID vertexRid, final RID edgeRid) {
+    return new RecordVetoedException(
+        "Cannot delete vertex " + vertexRid + ": a listener vetoed the delete of its edge " + edgeRid + ", which would point to a deleted vertex");
+  }
 }

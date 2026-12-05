@@ -19,15 +19,21 @@
 package com.arcadedb.query.opencypher.executor.steps;
 
 import com.arcadedb.database.DocumentValidator;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.graph.MutableVertex;
+import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.Property;
+import com.arcadedb.schema.Schema;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -44,8 +50,14 @@ import java.util.function.Predicate;
  * Only the shape that is the same wherever it runs is folded: {@code SET n.property = value}, {@code SET n = map} and
  * {@code SET n += map} items on a node the clause creates, whose value reads none of the variables the clause creates.
  * The items write only the new nodes, so a value that reads none of them is the same whichever items run before it (issue
- * #12832) and before the node's first save as after it. A label, a dynamic key or an expression target
- * moves or rewrites the record and keeps the {@link SetClauseApplier} path.
+ * #12832) and before the node's first save as after it. A dynamic key or an expression target keeps the
+ * {@link SetClauseApplier} path.
+ * <p>
+ * A static label ({@code SET n:Extra}) on the node a MERGE creates is folded too, into the type the node is created with
+ * (issue #13481): a label is a type, so the same write on the saved node creates it a second time under the composite type
+ * and deletes the first record, with the index entries of both. Created under the composite type, the node is the one
+ * {@code CREATE (n:L:Extra)} writes. Only a label that adds no property definition is folded (see {@link #withLabels}); a
+ * dynamic label ({@code SET n:$(expr)}) is evaluated per row and keeps the applier path.
  * <p>
  * The map forms matter most (issue #11925): {@code CREATE (n:N) SET n = row} saved every node empty and gave it its
  * properties at commit, when the page already held hundreds of empty records. Almost no growth fit there, so nearly
@@ -61,13 +73,22 @@ final class NewNodeSetFolding {
    * @param clause     the SET clause to fold, may be null
    * @param isTarget   whether a variable names a node the creating clause creates
    * @param unreadable the variables the creating clause creates, none of which a value may read
+   * @param labels     whether a static label item can be folded: true for a node, false for a relationship, which has none
    */
-  static boolean isFoldable(final SetClause clause, final Predicate<String> isTarget, final Collection<String> unreadable) {
+  static boolean isFoldable(final SetClause clause, final Predicate<String> isTarget, final Collection<String> unreadable,
+      final boolean labels) {
     if (clause == null || clause.isEmpty())
       return false;
     for (final SetClause.SetItem item : clause.getItems()) {
       if (item.getVariable() == null || !isTarget.test(item.getVariable()) || item.getKeyExpression() != null
-          || item.getTargetExpression() != null || item.getValueExpression() == null)
+          || item.getTargetExpression() != null)
+        return false;
+      if (item.getType() == SetClause.SetType.LABELS) {
+        if (!labels || item.hasLabelExpressions() || item.getLabels() == null || item.getLabels().isEmpty())
+          return false;
+        continue;
+      }
+      if (item.getValueExpression() == null)
         return false;
       switch (item.getType()) {
       case PROPERTY -> {
@@ -84,6 +105,49 @@ final class NewNodeSetFolding {
         return false;
     }
     return true;
+  }
+
+  /**
+   * The type a node created under {@code typeName} has once the label items of {@code items} are applied to it, and the number
+   * of labels they add, as {@code SetClauseApplier} applies a static label item to the saved node: each item in turn, against
+   * the node's own labels, a label the node already answers to (its own or an inherited one) adding nothing. The composite
+   * types it needs are created as that write creates them.
+   * <p>
+   * {@code null} when a label the items add brings a property definition of its own (a type, a NOTNULL, a default): the other
+   * items are then checked, converted and defaulted against the type the node has at that point of the SET, which is the
+   * pattern's until the label is written, so the node is created under the pattern's type and the SET applied to it after.
+   */
+  static FoldedType withLabels(final Schema schema, final String typeName, final List<SetClause.SetItem> items) {
+    String current = typeName;
+    int added = 0;
+    for (final SetClause.SetItem item : items) {
+      if (item.getType() != SetClause.SetType.LABELS)
+        continue;
+      final DocumentType type = schema.getType(current);
+      final List<String> allLabels = new ArrayList<>(Labels.getOwnLabels(type));
+      int newLabels = 0;
+      for (final String label : item.getLabels())
+        if (!type.instanceOf(label) && !allLabels.contains(label)) {
+          allLabels.add(Labels.requireUsableLabelName(label, "a label in SET"));
+          ++newLabels;
+        }
+      if (newLabels == 0)
+        continue;
+      current = Labels.ensureCompositeType(schema, allLabels);
+      added += newLabels;
+    }
+    if (added > 0) {
+      // Every property the final type knows must be one the pattern's type knows already, the same definition
+      final DocumentType base = schema.getType(typeName);
+      for (final Property property : schema.getType(current).getPolymorphicProperties())
+        if (base.getPolymorphicPropertyIfExists(property.getName()) != property)
+          return null;
+    }
+    return new FoldedType(current, added);
+  }
+
+  /** What {@link #withLabels} answers: the type to create the node under, and the labels the SET items add. */
+  record FoldedType(String typeName, int labelsAdded) {
   }
 
   /**
@@ -111,8 +175,14 @@ final class NewNodeSetFolding {
       return counted;
     }
     vertex.save();
+    // The second save completes the creation, so a READONLY property it gives a value to is allowed as it is when the SET is folded
+    // into the first save (issue #14551)
+    final CreatedReadonlyRecords created = CreatedReadonlyRecords.of(context);
+    created.register(vertex);
     final int counted = apply(items, vertex, result, evaluator, context);
-    vertex.save();
+    try (final DocumentValidator.ReadonlyDeferral ignored = created.completing(vertex)) {
+      vertex.save();
+    }
     return counted;
   }
 
@@ -201,6 +271,9 @@ final class NewNodeSetFolding {
     final Object[] values = new Object[items.size()];
     for (int i = 0; i < values.length; i++) {
       final SetClause.SetItem item = items.get(i);
+      // A label is the type the node was created with (withLabels)
+      if (item.getType() == SetClause.SetType.LABELS)
+        continue;
       final Object value = evaluator.evaluate(item.getValueExpression(), result, context);
       values[i] = switch (item.getType()) {
         case PROPERTY -> CypherValues.coerceAndValidatePropertyValue(value, item.getProperty(), item.getValueExpression());
@@ -220,6 +293,8 @@ final class NewNodeSetFolding {
     for (int i = 0; i < values.length; i++) {
       final SetClause.SetItem item = items.get(i);
       switch (item.getType()) {
+      case LABELS -> {
+      }
       case PROPERTY -> counted += setOrRemove(target, item.getProperty(), values[i]);
       case REPLACE_MAP -> counted += replaceMap(target, asPropertyMap(values[i]));
       default -> counted += mergeMap(target, asPropertyMap(values[i]));
@@ -245,7 +320,7 @@ final class NewNodeSetFolding {
       return 0;
     final Set<String> existing = new HashSet<>(target.names());
     for (final String property : existing)
-      if (!property.startsWith("@"))
+      if (!MutableDocument.isReservedName(property))
         target.remove(property);
 
     int counted = 0;

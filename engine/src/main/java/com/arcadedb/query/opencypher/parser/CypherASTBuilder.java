@@ -326,9 +326,9 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
    * in front of it. Before this the clause was parsed and dropped: the {@code MATCH} answered every node of the label, and
    * a {@code SCORE AS} variable was undefined.
    * <p>
-   * The binding variable must be a node variable of the {@code MATCH}'s own pattern, as in Neo4j. An {@code OPTIONAL MATCH}
-   * with a {@code SEARCH} is refused rather than answered: the search runs in front of the {@code MATCH}, so an empty search
-   * would drop the row an {@code OPTIONAL MATCH} keeps.
+   * The binding variable must be a node or a relationship variable of the {@code MATCH}'s own pattern, as in Neo4j. An
+   * {@code OPTIONAL MATCH} with a {@code SEARCH} is refused rather than answered: the search runs in front of the
+   * {@code MATCH}, so an empty search would drop the row an {@code OPTIONAL MATCH} keeps.
    *
    * @param ctx   the {@code SEARCH} subclause
    * @param match the {@code MATCH} it belongs to, as {@link #visitMatchClause} built it
@@ -338,9 +338,12 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       throw new FeatureNotImplementedException("SEARCH is not supported in an OPTIONAL MATCH");
 
     final String variable = stripBackticks(ctx.variable().getText());
-    if (!isNodeVariableOf(match, variable))
+    if (isRelationshipOfShortestPath(match, variable))
+      throw new FeatureNotImplementedException("SEARCH: the binding variable '" + variable
+          + "' is a relationship of a shortestPath() pattern, which a search cannot restrict to the paths that contain it");
+    if (!isNodeVariableOf(match, variable) && !isRelationshipVariableOf(match, variable))
       throw new CommandSemanticException(
-          "SEARCH: the binding variable '" + variable + "' must be a node variable of the pattern of its MATCH");
+          "SEARCH: the binding variable '" + variable + "' must be a node or relationship variable of the pattern of its MATCH");
 
     final Cypher25Parser.SymbolicNameOrStringParameterContext indexCtx = ctx.indexSpecificationClause()
         .symbolicNameOrStringParameter();
@@ -355,7 +358,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     if (variable.equals(scoreVariable))
       throw new CommandSemanticException("SEARCH: the score variable '" + scoreVariable + "' is the binding variable");
 
-    return new SearchCallClause(variable, indexName, queryVector, where, limit, scoreVariable);
+    return new SearchCallClause(variable, indexName, queryVector, where, limit, scoreVariable,
+        !isNodeVariableOf(match, variable));
   }
 
   /**
@@ -367,6 +371,33 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       for (final NodePattern node : path.getNodes())
         if (variable.equals(node.getVariable()))
           return true;
+    return false;
+  }
+
+  /**
+   * Whether {@code variable} names a relationship of one of the {@code MATCH}'s path patterns, so that the vector index the
+   * search reads is one over a relationship type. A variable-length relationship is not one: there the variable is a list of
+   * relationships, which a vector search cannot bind.
+   */
+  private static boolean isRelationshipVariableOf(final MatchClause match, final String variable) {
+    for (final PathPattern path : match.getPathPatterns())
+      for (final RelationshipPattern relationship : path.getRelationships())
+        if (variable.equals(relationship.getVariable()) && !relationship.isVariableLength())
+          return true;
+    return false;
+  }
+
+  /**
+   * Whether {@code variable} names a relationship of a {@code shortestPath()} or {@code allShortestPaths()} pattern of the
+   * {@code MATCH}. The step that finds the path copies the row's bindings and never checks that the path holds the relationship the
+   * search bound there, so the row would carry a relationship the path does not use.
+   */
+  private static boolean isRelationshipOfShortestPath(final MatchClause match, final String variable) {
+    for (final PathPattern path : match.getPathPatterns())
+      if (path instanceof ShortestPathPattern)
+        for (final RelationshipPattern relationship : path.getRelationships())
+          if (variable.equals(relationship.getVariable()))
+            return true;
     return false;
   }
 
@@ -1312,8 +1343,16 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       final Cypher25Parser.PropertiesContext propsCtx = ctx.properties();
       if (propsCtx.parameter() != null)
         propertiesParameterName = stripBackticks(propsCtx.parameter().parameterName().getText());
-      else
+      else {
         properties = visitProperties(propsCtx);
+        // A key the map repeats of a read pattern is a further predicate on the node (issue #14038)
+        if (writeClause == null && propsCtx.map() != null && ParserUtils.repeatsAKey(propsCtx.map())) {
+          if (variable == null)
+            variable = ParserUtils.newLabelExpressionVariable();
+          labelCheck = ParserUtils.andLabelCheck(labelCheck,
+              ParserUtils.repeatedKeyChecks(variable, propsCtx.map(), expressionBuilder::parseExpression));
+        }
+      }
     }
 
     // Inline WHERE predicate (e.g., (n:Person WHERE n.age > 18)). Before issue #5464 this was parsed
@@ -1372,8 +1411,16 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       final Cypher25Parser.PropertiesContext propsCtx = ctx.properties();
       if (propsCtx.parameter() != null)
         propertiesParameterName = stripBackticks(propsCtx.parameter().parameterName().getText());
-      else
+      else {
         properties = visitProperties(propsCtx);
+        // A key the map repeats of a read pattern is a further predicate on the relationship (issue #14038)
+        if (writeClause == null && propsCtx.map() != null && ParserUtils.repeatsAKey(propsCtx.map())) {
+          if (variable == null)
+            variable = ParserUtils.newLabelExpressionVariable();
+          labelCheck = ParserUtils.andLabelCheck(labelCheck,
+              ParserUtils.repeatedKeyChecks(variable, propsCtx.map(), expressionBuilder::parseExpression));
+        }
+      }
     }
 
     // Path length (variable-length relationships), read through the one place that knows what [*] means.
@@ -1414,13 +1461,23 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
 
   public Map<String, Object> visitProperties(final Cypher25Parser.PropertiesContext ctx) {
     if (ctx.map() != null) {
-      return visitMap(ctx.map());
+      // A read pattern keeps the first entry of a repeated key and checks the others as predicates (issue #14038); a write
+      // clause keeps the last value
+      return visitMap(ctx.map(), writeClause == null);
     }
     // Parameter used as node/relationship predicate (e.g., MATCH (n $param)) is invalid
     throw new CommandParsingException("InvalidParameterUse: Parameters cannot be used as predicates in patterns");
   }
 
   public Map<String, Object> visitMap(final Cypher25Parser.MapContext ctx) {
+    return visitMap(ctx, false);
+  }
+
+  /**
+   * @param keepFirst whether the first entry of a repeated key is kept (the later ones are the caller's to check), instead of
+   *                  the last
+   */
+  private Map<String, Object> visitMap(final Cypher25Parser.MapContext ctx, final boolean keepFirst) {
     final Map<String, Object> map = new HashMap<>();
 
     final List<Cypher25Parser.PropertyKeyNameContext> keys = ctx.propertyKeyName();
@@ -1428,6 +1485,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
 
     for (int i = 0; i < keys.size() && i < values.size(); i++) {
       final String key = stripBackticks(keys.get(i).getText());
+      if (keepFirst && map.containsKey(key))
+        continue;
       // Parse as Expression
       final Expression expr = expressionBuilder.parseExpression(values.get(i));
 
