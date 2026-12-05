@@ -18,12 +18,9 @@
  */
 package com.arcadedb.query.opencypher;
 
-import com.arcadedb.database.Database;
-import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -43,17 +40,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Fixture: four persons, two forums (F1: p1 p2 p3, F2: p3 p4), two tags, six messages (m1 p1 t0, m2 p1 t1, m3 p2 t0, m4 p3 t0, m5 p3 t0 t1,
  * m6 p4 t1) and the reply chain m3 -> m2 -> m1, m5 -> m4.
  */
-class Issue13732MultiMatchCommaPatternsPlannerTest {
-  private static final String PATH = "./target/databases/issue-13732-multi-match-comma-patterns";
+class CypherMultiMatchCommaPatternsIssue13732Test extends TestHelper {
 
-  private Database database;
-
-  @BeforeEach
-  void setUp() {
-    final DatabaseFactory factory = new DatabaseFactory(PATH);
-    if (factory.exists())
-      factory.open().drop();
-    database = factory.create();
+  @Override
+  protected void beginTest() {
     database.command("sql", "CREATE VERTEX TYPE Person");
     database.command("sql", "CREATE VERTEX TYPE Message");
     database.command("sql", "CREATE VERTEX TYPE Tag");
@@ -76,14 +66,6 @@ class Issue13732MultiMatchCommaPatternsPlannerTest {
       database.command("opencypher", "UNWIND [[2, 1], [3, 2], [5, 4]] AS r "
           + "MATCH (a:Message {id: r[0]}), (b:Message {id: r[1]}) CREATE (a)-[:REPLY_OF]->(b)");
     });
-  }
-
-  @AfterEach
-  void tearDown() {
-    if (database != null) {
-      database.drop();
-      database = null;
-    }
   }
 
   /** The reported shape: the tag, then a pattern that does not reach it by itself, then a clause that does. */
@@ -173,6 +155,23 @@ class Issue13732MultiMatchCommaPatternsPlannerTest {
     assertThat(explain(query)).doesNotContain("Traditional Execution");
     assertThat(rows(query, "f", "a", "m")).containsExactlyInAnyOrder("1|1|1", "1|2|3", "1|3|4", "1|3|5", "2|3|4", "2|3|5");
     assertThat(rows(query, "f", "a", "m")).isEqualTo(traditional(query, "f", "a", "m"));
+  }
+
+  /**
+   * One pattern per clause, the first two sharing nothing and joined only by the third: the gate reads connectivity over all
+   * the clauses in any order, not clause after clause as written.
+   */
+  @Test
+  void clausesOfOnePatternThatConnectOnlyThroughALaterClauseArePlannedByTheOptimizer() {
+    final String query = """
+        MATCH (a:Person)<-[:HAS_CREATOR]-(m:Message)
+        MATCH (f:Forum)<-[:HAS_MEMBER]-(b:Person)
+        MATCH (a)-[:HAS_MEMBER]->(f)
+        RETURN f.id AS f, a.id AS a, b.id AS b, m.id AS m""";
+    assertThat(explain(query)).doesNotContain("Traditional Execution").contains("Cost-Based Query Optimizer");
+    // F1: a in p1 (2 messages) p2 (1) p3 (2), b any of its 3 members: 15; F2: a in p3 (2) p4 (1), b any of its 2 members: 6
+    assertThat(rows(query, "f", "a", "b", "m")).hasSize(21);
+    assertThat(rows(query, "f", "a", "b", "m")).isEqualTo(traditional(query, "f", "a", "b", "m"));
   }
 
   /** Two parts that nothing joins keep their rows: every message with every membership. */

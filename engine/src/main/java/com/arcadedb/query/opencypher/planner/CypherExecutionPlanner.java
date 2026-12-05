@@ -30,7 +30,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -160,20 +159,26 @@ public class CypherExecutionPlanner {
         pending.addAll(match.getPathPatterns());
       }
 
+      // Each pattern's variables are collected once: the fixed point below may visit a pattern on every pass
+      final List<Set<String>> pendingVariables = new ArrayList<>(pending.size());
+      for (final PathPattern path : pending)
+        pendingVariables.add(pathVariables(path));
+
       final Set<String> allVariables = new HashSet<>();
       boolean progressed = true;
       while (progressed && !pending.isEmpty()) {
         progressed = false;
-        for (final Iterator<PathPattern> it = pending.iterator(); it.hasNext(); ) {
-          final PathPattern path = it.next();
-          final Set<String> pathVars = pathVariables(path);
+        for (int i = 0; i < pending.size(); ) {
+          final Set<String> pathVars = pendingVariables.get(i);
           // The first pattern of the statement always connects; every later one must share a variable with
           // what is connected so far
           if (allVariables.isEmpty() || !Collections.disjoint(allVariables, pathVars)) {
             allVariables.addAll(pathVars);
-            it.remove();
+            pending.remove(i);
+            pendingVariables.remove(i);
             progressed = true;
-          }
+          } else
+            ++i;
         }
       }
       // Whatever is left shares no variable with the rest of the statement: only a single node is supported there
