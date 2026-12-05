@@ -165,8 +165,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // it stays idempotent while still reporting the wrapped statement's operation types (issue #9313), unless planning
       // evaluates a call to a function that is not confirmed to be a built-in one (see isPlanOnly()).
       final String stripped = stripLeadingComments(query);
-      final boolean explain = stripped.regionMatches(true, 0, "EXPLAIN ", 0, 8);
-      final String actual = explain || stripped.regionMatches(true, 0, "PROFILE ", 0, 8) ?
+      final boolean explain = startsWithPlanKeyword(stripped, "EXPLAIN");
+      final String actual = explain || startsWithPlanKeyword(stripped, "PROFILE") ?
           wrappedByPlanKeyword(stripped) :
           stripCypherPreparser(query);
 
@@ -244,14 +244,14 @@ public class OpenCypherQueryEngine implements QueryEngine {
     try {
       // Check for EXPLAIN or PROFILE prefix
       String actualQuery = stripLeadingComments(query);
-      final String upperQuery = actualQuery.toUpperCase(Locale.ROOT);
+      // The keyword and a whitespace character, whichever one: a space, a tab, a line break (issue #14355)
       boolean explain = false;
       boolean profile = false;
 
-      if (upperQuery.startsWith("EXPLAIN ")) {
+      if (startsWithPlanKeyword(actualQuery, "EXPLAIN")) {
         explain = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
-      } else if (upperQuery.startsWith("PROFILE ")) {
+      } else if (startsWithPlanKeyword(actualQuery, "PROFILE")) {
         profile = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
       }
@@ -414,8 +414,18 @@ public class OpenCypherQueryEngine implements QueryEngine {
   }
 
   /**
-   * The statement an {@code EXPLAIN } or a {@code PROFILE } wraps: what follows the 8 characters of the keyword, without the
-   * preparser prefix Neo4j accepts there too ({@code EXPLAIN CYPHER 5 MATCH ...}).
+   * Whether {@code text}, read past its leading comments, starts with {@code keyword} ({@code EXPLAIN} or {@code PROFILE}) and a
+   * whitespace character: a space, a tab or a line break, as in Neo4j, where the manual writes the keyword on a line of its own
+   * (issue #14355). Every path that reads the prefix - the engine, the HTTP command handler, Bolt - asks here.
+   */
+  public static boolean startsWithPlanKeyword(final String text, final String keyword) {
+    final int length = keyword.length();
+    return text.length() > length && text.regionMatches(true, 0, keyword, 0, length) && Character.isWhitespace(text.charAt(length));
+  }
+
+  /**
+   * The statement an {@code EXPLAIN} or a {@code PROFILE} wraps: what follows the keyword and the whitespace character after it
+   * (8 characters, whichever the keyword), without the preparser prefix Neo4j accepts there too ({@code EXPLAIN CYPHER 5 MATCH ...}).
    */
   private static String wrappedByPlanKeyword(final String planStatement) {
     return stripCypherPreparser(planStatement.substring(8)).trim();
@@ -520,8 +530,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (query == null)
       return null;
     String actual = stripLeadingComments(query);
-    final boolean explain = actual.regionMatches(true, 0, "EXPLAIN ", 0, 8);
-    final boolean profile = !explain && actual.regionMatches(true, 0, "PROFILE ", 0, 8);
+    final boolean explain = startsWithPlanKeyword(actual, "EXPLAIN");
+    final boolean profile = !explain && startsWithPlanKeyword(actual, "PROFILE");
     if (explain || profile)
       actual = wrappedByPlanKeyword(actual);
 
@@ -563,14 +573,14 @@ public class OpenCypherQueryEngine implements QueryEngine {
     try {
       // Check for EXPLAIN or PROFILE prefix
       String actualQuery = stripLeadingComments(query);
-      final String upperQuery = actualQuery.toUpperCase(Locale.ROOT);
+      // The keyword and a whitespace character, whichever one (issue #14355)
       boolean explain = false;
       boolean profile = false;
 
-      if (upperQuery.startsWith("EXPLAIN ")) {
+      if (startsWithPlanKeyword(actualQuery, "EXPLAIN")) {
         explain = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
-      } else if (upperQuery.startsWith("PROFILE ")) {
+      } else if (startsWithPlanKeyword(actualQuery, "PROFILE")) {
         profile = true;
         actualQuery = wrappedByPlanKeyword(actualQuery);
       }

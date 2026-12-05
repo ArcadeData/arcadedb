@@ -228,10 +228,8 @@ public class BoltNetworkExecutor extends Thread {
   private static final long OMITTED_QID = -1;
   /** What an empty query is analyzed as: a read. */
   private static final CypherStatement EMPTY_STATEMENT = () -> true;
-  /** The prefixes that ask for a plan, each with the space that follows it: the engine strips them before it parses. */
-  private static final String PLAN_PREFIX_EXPLAIN = "EXPLAIN ";
-  private static final String PLAN_PREFIX_PROFILE = "PROFILE ";
-  private static final int    PLAN_PREFIX_LENGTH  = PLAN_PREFIX_EXPLAIN.length();
+  /** The prefixes that ask for a plan are a keyword and one whitespace character: the engine strips those 8 characters before it parses. */
+  private static final int PLAN_PREFIX_LENGTH = 8;
   /** What a COMMIT or a RUN past the explicit transaction's tx_timeout is refused with (issue #11392). */
   private static final String TRANSACTION_TIMED_OUT_MESSAGE =
       "The transaction has been terminated because it ran longer than the timeout it was begun with (tx_timeout)";
@@ -1044,8 +1042,8 @@ public class BoltNetworkExecutor extends Thread {
       // and to pick the correct metadata key. Read as the engine reads it, past the comments that precede the keyword: a commented
       // EXPLAIN is run as an EXPLAIN by the engine, so it has to answer its plan here too
       final String trimmedQuery = query == null ? "" : OpenCypherQueryEngine.stripLeadingComments(query);
-      final boolean explainMode = trimmedQuery.regionMatches(true, 0, PLAN_PREFIX_EXPLAIN, 0, PLAN_PREFIX_LENGTH);
-      final boolean profileMode = !explainMode && trimmedQuery.regionMatches(true, 0, PLAN_PREFIX_PROFILE, 0, PLAN_PREFIX_LENGTH);
+      final boolean explainMode = OpenCypherQueryEngine.startsWithPlanKeyword(trimmedQuery, "EXPLAIN");
+      final boolean profileMode = !explainMode && OpenCypherQueryEngine.startsWithPlanKeyword(trimmedQuery, "PROFILE");
 
       // The summary's query type is the one of the statement an EXPLAIN or a PROFILE wraps, as Neo4j reports it (issue #11972).
       // The grammar does not parse the prefix, so the analysis above fails for them and reads as a write: what to run, and in
