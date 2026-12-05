@@ -620,9 +620,10 @@ class CypherExpressionBuilder {
     }
 
     // Check for function call: functionName(args)
-    // This handles cases like ID(n), count(n), etc. in WHERE clauses
-    if (text.contains("(") && text.endsWith(")")) {
-      final int openParen = text.indexOf('(');
+    // This handles cases like ID(n), count(n), etc. in WHERE clauses. A parenthesis or a comma inside a backtick-quoted
+    // name is part of the name, not of a call (issue #13751)
+    final int openParen = ParserUtils.indexOfOutsideBackticks(text, '(');
+    if (openParen > 0 && text.endsWith(")")) {
       final String functionName = text.substring(0, openParen).trim();
 
       // Make sure it's a valid function name (letters, numbers, underscores)
@@ -630,23 +631,21 @@ class CypherExpressionBuilder {
         final String argsText = text.substring(openParen + 1, text.length() - 1).trim();
         final List<Expression> args = new ArrayList<>();
 
-        if (!argsText.isEmpty()) {
-          // Parse arguments (simple split by comma - doesn't handle nested calls)
-          // For nested calls, we'd need the full parse tree
-          final String[] argParts = argsText.split(",");
-          for (final String argPart : argParts) {
+        if (!argsText.isEmpty())
+          for (final String argPart : ParserUtils.splitOutsideNesting(argsText, ','))
             args.add(parseExpressionText(argPart.trim()));
-          }
-        }
 
         return new FunctionCallExpression(functionName, args, false);
       }
     }
 
-    // Check for property access: variable.property
-    if (text.contains(".") && !text.contains("(")) {
-      final String[] parts = text.split("\\.", 2);
-      return new PropertyAccessExpression(CypherASTBuilder.stripBackticks(parts[0]), CypherASTBuilder.stripBackticks(parts[1]));
+    // Check for property access: variable.property. The dot is the first one outside a backtick-quoted name: `a.b`.p is
+    // the property p of the variable `a.b`, and a bare `a.b` is the variable itself (issue #13751)
+    if (openParen < 0) {
+      final int dot = ParserUtils.indexOfOutsideBackticks(text, '.');
+      if (dot >= 0)
+        return new PropertyAccessExpression(CypherASTBuilder.stripBackticks(text.substring(0, dot)),
+            CypherASTBuilder.stripBackticks(text.substring(dot + 1)));
     }
 
     // Simple variable (strip backticks so escaped keywords like `match` match the name bound by the pattern)
@@ -1653,7 +1652,7 @@ class CypherExpressionBuilder {
         spelling.append(' ');
       spelling.append(ctx.vectorCoordinateType().getChild(i).getText().toUpperCase(Locale.ROOT));
     }
-    final String coordinateType = CypherTypeName.canonical(spelling.toString());
+    final String coordinateType = CypherTypeName.canonicalCoordinate(spelling.toString());
     args.add(new LiteralExpression(coordinateType, coordinateType));
     return new FunctionCallExpression("vector.create", args, false);
   }

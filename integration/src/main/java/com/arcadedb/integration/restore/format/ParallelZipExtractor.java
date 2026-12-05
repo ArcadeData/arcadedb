@@ -42,7 +42,9 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipFile;
 
 /**
@@ -249,13 +251,19 @@ public class ParallelZipExtractor {
 
       final byte[] buffer = acquireBuffer();
       long origSize = 0L;
+      // ZipFile, UNLIKE THE ZipInputStream THE SEQUENTIAL WALK READS WITH, NEVER CHECKS WHAT IT INFLATED AGAINST THE CRC AND THE
+      // SIZE THE CENTRAL DIRECTORY RECORDS FOR THE ENTRY: A BIT FLIPPED IN A STORED OR A DEFLATED PAGE FILE CAME OUT AS A
+      // DIFFERENT PAGE FILE AND THE RESTORE REPORTED SUCCESS. THE CHECK IS MADE HERE, ON THE BYTES AS THEY ARE WRITTEN
+      final CRC32 crc = new CRC32();
       try (final InputStream in = zipFile.getInputStream(entry);
            final FileOutputStream out = new FileOutputStream(uncompressedFile)) {
         int len;
         while ((len = in.read(buffer)) > 0) {
           out.write(buffer, 0, len);
+          crc.update(buffer, 0, len);
           origSize += len;
         }
+        checkEntryMatchesItsDirectoryRecord(entry, origSize, crc.getValue());
         // A RESTORED FILE IS DURABLE WHEN THE RESTORE SAYS IT IS DONE, NOT WHEN THE OS GETS ROUND TO WRITING IT BACK: THE
         // DATABASE OPENED ON IT FORCES ONLY THE FILES IT WRITES ITSELF (ISSUE #8626), SO NOTHING LATER SYNCS A FILE THAT
         // IS ONLY READ. EACH WORKER SYNCS ITS OWN ENTRY, SO THE FSYNCS RUN AS PARALLEL AS THE EXTRACTION
@@ -281,6 +289,25 @@ public class ParallelZipExtractor {
 
       return origSize;
     };
+  }
+
+  /**
+   * The two checks {@code ZipInputStream} makes when it reaches the end of an entry, with the same wording: the entry has to
+   * inflate to the size and to the CRC-32 its central directory record carries. A record that carries neither ({@code -1},
+   * which {@link ZipEntry} answers for a field the archive does not give) has nothing to be checked against.
+   */
+  private static void checkEntryMatchesItsDirectoryRecord(final ZipEntry entry, final long inflatedSize, final long inflatedCrc)
+      throws ZipException {
+    final long expectedSize = entry.getSize();
+    if (expectedSize != -1L && expectedSize != inflatedSize)
+      throw new ZipException(
+          "invalid entry size (expected " + expectedSize + " but got " + inflatedSize + " bytes) in '" + entry.getName() + "'");
+
+    final long expectedCrc = entry.getCrc();
+    if (expectedCrc != -1L && expectedCrc != inflatedCrc)
+      throw new ZipException(
+          "invalid entry CRC (expected 0x" + Long.toHexString(expectedCrc) + " but got 0x" + Long.toHexString(inflatedCrc)
+              + ") in '" + entry.getName() + "'");
   }
 
   private byte[] acquireBuffer() {

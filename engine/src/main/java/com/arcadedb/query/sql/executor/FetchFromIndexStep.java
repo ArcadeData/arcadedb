@@ -53,6 +53,7 @@ import com.arcadedb.query.sql.parser.GeOperator;
 import com.arcadedb.query.sql.parser.GtOperator;
 import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.query.sql.parser.InCondition;
+import com.arcadedb.query.sql.parser.IsNotNullCondition;
 import com.arcadedb.query.sql.parser.IsNullCondition;
 import com.arcadedb.query.sql.parser.LeOperator;
 import com.arcadedb.query.sql.parser.LtOperator;
@@ -71,6 +72,7 @@ import com.arcadedb.utility.CollectionUtils;
 import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.Pair;
+import com.arcadedb.utility.RidHashSet;
 
 import java.time.LocalDate;
 import java.util.*;
@@ -112,6 +114,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   protected       BooleanExpression                              condition;
   private       BinaryCondition additionalRangeCondition;
   private final boolean         orderAsc;
+  /**
+   * True for an {@code INDEX:} target: the rows of this step are the entries themselves and no step loads the records they
+   * name, so the read grant is asked on every bucket the index holds entries of.
+   */
+  private final boolean         entriesAreRows;
   private       long            count       = 0;
   private         boolean                                        inited      = false;
   /**
@@ -126,6 +133,12 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private         boolean                                        verifyKeys  = false;
   /** Whether {@link #widenLossyFloatingBounds} can apply to this index, see {@link #FLOATING_KEYS_UNKNOWN}. */
   private         byte                                           floatingKeys = FLOATING_KEYS_UNKNOWN;
+  /**
+   * The records already handed on, only when a widened seek runs beside others: the seeks around two bounds close to each other overlap,
+   * as does a widened seek and an exact one for the same value (a DOUBLE and a DECIMAL of an IN list), and an entry in both would be
+   * answered twice (null for every other run: one seek, or exact seeks that share no key).
+   */
+  private         RidHashSet                                     widenedEntries;
   /** The row {@link #keysSatisfyCondition} fills for each entry, one per run, and the property names it is filled with. */
   private         ResultInternal                                 keyRow;
   private         List<String>                                   keyPropertyNames;
@@ -150,12 +163,24 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   public FetchFromIndexStep(final RangeIndex index, final BooleanExpression condition,
       final BinaryCondition additionalRangeCondition, final boolean orderAsc,
       final CommandContext context) {
+    this(index, condition, additionalRangeCondition, orderAsc, false, context);
+  }
+
+  private FetchFromIndexStep(final RangeIndex index, final BooleanExpression condition,
+      final BinaryCondition additionalRangeCondition, final boolean orderAsc, final boolean entriesAreRows,
+      final CommandContext context) {
     super(context);
     this.index = index;
     this.indexName = index.getName();
     this.condition = condition;
     this.additionalRangeCondition = additionalRangeCondition;
     this.orderAsc = orderAsc;
+    this.entriesAreRows = entriesAreRows;
+  }
+
+  /** The step of an {@code INDEX:} target, whose rows are the entries of the index themselves. */
+  static FetchFromIndexStep ofEntries(final RangeIndex index, final BooleanExpression condition, final CommandContext context) {
+    return new FetchFromIndexStep(index, condition, null, true, true, context);
   }
 
   @Override
@@ -169,7 +194,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         init(context.getDatabase());
       else if (index != null)
         // A cursor kept open between two pulls asks for the grant again: init() asked it when the cursor was opened
-        SecurityHelper.checkAccessOnIndex((DatabaseInternal) context.getDatabase(), index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+        checkReadAccess((DatabaseInternal) context.getDatabase());
     } catch (final IllegalArgumentException e) {
       throw staleIndexOr(e);
     }
@@ -514,6 +539,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
           final Object[] keys = cursor.getKeys();
           if (verifyKeys && !keysSatisfyCondition(keys))
             continue;
+          if (widenedEntries != null && value instanceof Identifiable entry && !widenedEntries.add(entry.getIdentity()))
+            continue;
           nextEntry = new Pair(keys, value);
           nextEntryScore = cursor.getFloatScore();
           count++;
@@ -615,10 +642,10 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     }
     // This cursor answers straight from the index, without loading each record through its bucket, so apply the
     // same per-type read check a normal record load would go through.
-    SecurityHelper.checkAccessOnIndex((DatabaseInternal) db, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    checkReadAccess((DatabaseInternal) db);
     indexUnique = index.isUnique();
     try {
-      if (condition == null) {
+      if (condition == null || isNotNullKey(condition)) {
         processFlatIteration();
       } else if (condition instanceof BinaryCondition) {
         processBinaryCondition();
@@ -639,6 +666,13 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         cost += System.nanoTime() - begin;
       }
     }
+  }
+
+  private void checkReadAccess(final DatabaseInternal database) {
+    if (entriesAreRows)
+      SecurityHelper.checkAccessOnIndexEntries(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
+    else
+      SecurityHelper.checkAccessOnIndex(database, index, SecurityDatabaseUser.ACCESS.READ_RECORD);
   }
 
   private void processInCondition() {
@@ -853,6 +887,15 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   }
 
   /**
+   * The key the planner builds for {@code property IS NOT NULL} on an index that holds no null key (issue #12285): every entry of
+   * the index is a record whose property is not null, so it is answered by iterating the whole index.
+   */
+  private static boolean isNotNullKey(final BooleanExpression condition) {
+    return condition instanceof AndBlock and && and.getSubBlocks().size() == 1
+        && and.getSubBlocks().getFirst() instanceof IsNotNullCondition;
+  }
+
+  /**
    * A flat scan needs NO separate pass over the NULL-keyed entries, under any {@code NULL_STRATEGY}: with
    * {@code INDEX} they are already in the B-tree and the cursor returns them at their sorted position (first
    * ascending, last descending); with {@code SKIP} they were never indexed; with {@code ERROR} they could not be
@@ -878,6 +921,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final byte[] listKeyTypes = listKeyTypes();
     final Type[] listElementTypes = listKeyTypes != null ? listElementTypes(listKeyTypes) : null;
     final List<Object[][]> seeks = new ArrayList<>(secondValueCombinations.size());
+    int widenedSeeks = 0;
     for (int i = 0; i < secondValueCombinations.size(); i++) {
 
       Object secondValue = secondValueCombinations.get(i).execute((Result) null, context);
@@ -928,8 +972,10 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
       // A bound a DOUBLE or FLOAT key cannot hold is rounded by the index: the seek covers the keys around it and the entries are
       // checked afterwards (#8970). Decided per run, as the plan is reused with other parameter values
-      if (widenLossyFloatingBounds(seek))
+      if (widenLossyFloatingBounds(seek)) {
         verifyKeys = true;
+        ++widenedSeeks;
+      }
 
       if (!valuesConvertToIndexKeyTypes(seek[0]) || !valuesConvertToIndexKeyTypes(seek[1]))
         // This combination's bound has no defined ordering against the index's declared key type: it matches no
@@ -941,6 +987,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
     if (seeks.size() > 1)
       sortSeeksInIndexOrder(seeks);
+    // a widened seek reads the keys around its bound, which another seek of the list can read too, an exact one included
+    widenedEntries = widenedSeeks > 0 && seeks.size() > 1 ? new RidHashSet() : null;
 
     for (final Object[][] seek : seeks) {
       Object[] convertedFrom = seek[0];
@@ -1060,7 +1108,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
    * rounds such a bound to the nearest key, which is not the bound a scan compares with. The lower side becomes the key below the
    * rounded one and the upper side the key above it, both inclusive, so the seek holds every key the exact comparison can select;
    * {@link #keysSatisfyCondition} drops the others. An index with no key order (a hash one) cannot be widened, it keeps the rounded
-   * key and its entries are checked all the same.
+   * key and its entries are checked all the same. A DECIMAL key read against a DOUBLE or FLOAT bound is widened the same way (issue
+   * #14700): the scan calls every decimal of at most 17 digits that narrows to the bound equal to it, where the index converts the
+   * bound to one decimal. A hash index on a DECIMAL keeps that one key.
    *
    * @return true when a bound is one the key type cannot hold, and so the entries of the seek have to be checked
    */
@@ -1084,6 +1134,10 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       Object[] widened = null;
       for (int i = 0; i < key.length && i < keyTypes.length; i++) {
         if (!FloatingKeyBound.isLossy(keyTypes[i], key[i]))
+          continue;
+        // An index with no key order cannot hold the decimals around a bound, and what it reports back for a DECIMAL is the key it was
+        // asked for: it keeps the exact key the bound converts to
+        if (!ordered && keyTypes[i] == BinaryTypes.TYPE_DECIMAL)
           continue;
         lossy = true;
         if (widened == null)
@@ -1185,7 +1239,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
   private static boolean hasFloatingKeyType(final byte[] keyTypes) {
     for (final byte keyType : keyTypes)
-      if (FloatingKeyBound.isFloating(keyType))
+      if (FloatingKeyBound.isWidenable(keyType))
         return true;
     return false;
   }
@@ -1918,6 +1972,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     indexUnique = false;
     verifyKeys = false;
     floatingKeys = FLOATING_KEYS_UNKNOWN;
+    widenedEntries = null;
     keyRow = null;
     keyPropertyNames = null;
     checkedKey = NOT_CHECKED;
@@ -1944,6 +1999,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         throw new StaleIndexException("Index '" + indexName + "' was dropped while it was being read", e);
       }
     return new FetchFromIndexStep(current, this.condition == null ? null : this.condition.copy(),
-        this.additionalRangeCondition == null ? null : this.additionalRangeCondition.copy(), this.orderAsc, context);
+        this.additionalRangeCondition == null ? null : this.additionalRangeCondition.copy(), this.orderAsc, this.entriesAreRows,
+        context);
   }
 }
