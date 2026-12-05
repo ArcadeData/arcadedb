@@ -268,7 +268,7 @@ public class ArcadePageVectorValues implements RandomAccessVectorValues {
     }
 
     final VectorFloat<?> vector = getVector(ordinal);
-    return vector == deletedSentinelVector ? Float.NaN : function.compare(query, vector);
+    return vector == deletedSentinelVector ? Float.NaN : FlatVectorCache.similarity(function, query, vector);
   }
 
   /**
