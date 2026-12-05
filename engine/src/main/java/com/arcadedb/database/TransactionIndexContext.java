@@ -26,6 +26,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IndexKeyEquality;
+import com.arcadedb.index.PendingIndexRemovals;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
@@ -238,6 +239,11 @@ public class TransactionIndexContext {
      */
     public final int               sequence;
     public       RID               oldRid; // for REPLACE created from same-bucket REMOVE→ADD: the old RID being replaced
+    /**
+     * Set on a REPLACE that took over a key from a key-wide REMOVE ({@code Index.remove(keys)}, a REMOVE with no RID): the entries of the
+     * key the index holds go as well, and a unique key they held is free for the REPLACE.
+     */
+    public       boolean           wholeKeyRemoved;
     public       IndexKeyOperation operation;
 
     public enum IndexKeyOperation {
@@ -560,9 +566,14 @@ public class TransactionIndexContext {
             if (key.oldRid != null && !key.oldRid.equals(key.rid))
               // THE REMOVE DISPLACED A REPLACE: THE COMMITTED ENTRY IT WAS REPLACING MUST GO TOO (issue #8961)
               index.removeReplay(key.keyValues, key.oldRid);
-          } else if (key.operation == IndexKey.IndexKeyOperation.REPLACE && key.oldRid != null)
+          } else if (key.operation == IndexKey.IndexKeyOperation.REPLACE) {
             // REMOVE THE OLD RID THAT WAS REPLACED BY A NEW ONE IN THE SAME BUCKET
-            index.removeReplay(key.keyValues, key.oldRid);
+            if (key.oldRid != null)
+              index.removeReplay(key.keyValues, key.oldRid);
+            // AND THE WHOLE KEY WHEN THE REPLACE TOOK IT OVER FROM A REMOVE OF THE WHOLE KEY
+            if (key.wholeKeyRemoved)
+              index.removeReplay(key.keyValues, null);
+          }
         }
       }
     }
@@ -869,13 +880,18 @@ public class TransactionIndexContext {
             // REPLACE EXISTENT WITH THIS
             v.operation = IndexKey.IndexKeyOperation.REPLACE;
             if (entry != null) {
-              if (entry.operation == IndexKey.IndexKeyOperation.REMOVE)
+              if (entry.operation == IndexKey.IndexKeyOperation.REMOVE) {
                 // SAVE THE OLD RID SO IT CAN BE PROPERLY REMOVED FROM THE PERSISTED INDEX AT COMMIT TIME. A REMOVE THAT
                 // DISPLACED A REPLACE ALREADY CARRIES THE COMMITTED RID (REMOVE A, ADD B, REMOVE B, ADD C: issue #8961)
                 v.oldRid = entry.oldRid != null ? entry.oldRid : entry.rid;
-              else if (entry.operation == IndexKey.IndexKeyOperation.REPLACE)
+                // A REMOVE OF THE WHOLE KEY NAMES NO HOLDER: THE COMMIT REMOVES THE KEY, AND THE UNIQUE CHECK LETS THE ADD TAKE IT
+                if (entry.rid == null)
+                  v.wholeKeyRemoved = true;
+              } else if (entry.operation == IndexKey.IndexKeyOperation.REPLACE) {
                 // PROPAGATE THE OLD RID FROM THE PREVIOUS REPLACE OPERATION (e.g. REMOVE → ADD → ADD)
                 v.oldRid = entry.oldRid;
+                v.wholeKeyRemoved = entry.wholeKeyRemoved;
+              }
             }
           } else {
             // A NON-UNIQUE KEY (or an all-null one, which is exempt from uniqueness) IS TRACKED PER RID, SO THIS ADD IS WHAT
@@ -898,7 +914,7 @@ public class TransactionIndexContext {
           if (entry != null && entry.operation == IndexKey.IndexKeyOperation.REPLACE && entry.oldRid != null)
             v.oldRid = entry.oldRid;
 
-          if (entry != null && entry.operation != IndexKey.IndexKeyOperation.REMOVE && !entry.rid.equals(rid)) {
+          if (rid != null && entry != null && entry.operation != IndexKey.IndexKeyOperation.REMOVE && !entry.rid.equals(rid)) {
             // #8983: ADD B, then REMOVE A on the same key - two records swapping keys, the ADD queued first. A unique index
             // keeps one entry per key, so storing the REMOVE would displace the ADD and the new holder of the key would
             // never be indexed. Keep the ADD as a REPLACE that also removes the committed holder A.
@@ -907,6 +923,18 @@ public class TransactionIndexContext {
             v.oldRid = entry.oldRid != null ? entry.oldRid : rid;
             // the unique check below already ran when the ADD was queued
             addKeptByRemove = true;
+          }
+        } else if (v.operation == IndexKey.IndexKeyOperation.REMOVE && rid == null) {
+          // A REMOVE OF THE WHOLE KEY ON A NON-UNIQUE INDEX TAKES BACK WHAT THIS TRANSACTION PUT UNDER IT: THE ADDS ARE REPLAYED AFTER ALL THE
+          // REMOVES, SO THOSE LEFT STANDING WERE COMMITTED AND ANSWERED BY THE READS OF THE TRANSACTION
+          for (final IndexKey pending : new ArrayList<>(values.values())) {
+            if (pending.rid != null && pending.operation != IndexKey.IndexKeyOperation.REMOVE) {
+              final IndexKey removal = new IndexKey(false, IndexKey.IndexKeyOperation.REMOVE, pending.keyValues, pending.rid, sequence++);
+              removal.oldRid = pending.oldRid;
+              final IndexKey replaced = values.put(removal, removal);
+              ++laneVersion;
+              journalPut(indexName, keys, k, values, removal, replaced);
+            }
           }
         }
       }
@@ -1283,7 +1311,7 @@ public class TransactionIndexContext {
 
         if (found.hasNext() || (totalEntries == 1 && !firstEntry.equals(key.rid))) {
           final Set<RID> deleted = deletedKeys.of(typeIndex, key.keyValues);
-          if (deleted != null && deleted.contains(firstEntry.getIdentity()))
+          if (deleted != null && (deleted.contains(ANY_HOLDER) || deleted.contains(firstEntry.getIdentity())))
             // DELETED IN TX
             return false;
 
@@ -1487,6 +1515,9 @@ public class TransactionIndexContext {
         && type.isUniqueCheckDeferred(index.getPropertyNames());
   }
 
+  /** Stands in the RIDs a transaction takes off a key for "whoever holds it": see {@link IndexKey#wholeKeyRemoved}. */
+  private static final RID ANY_HOLDER = new RID(Integer.MIN_VALUE, -1);
+
   /** The keys this transaction takes off, {@link #getTxDeletedEntries()}, collected at the first question about one. */
   private final class TxDeletedKeys {
     private Map<TypeIndex, Map<ComparableKey, Set<RID>>> deletedKeys;
@@ -1528,6 +1559,9 @@ public class TransactionIndexContext {
               // new claimant, which must not be exempted
               if (value.oldRid != null)
                 deletedRids.add(value.oldRid);
+              // A REMOVE OF THE WHOLE KEY, OR THE REPLACE THAT TOOK THE KEY OVER FROM ONE, FREES IT WHOEVER HOLDS IT
+              if (value.wholeKeyRemoved || PendingIndexRemovals.removesWholeKey(value))
+                deletedRids.add(ANY_HOLDER);
               if (value.operation == IndexKey.IndexKeyOperation.REMOVE && value.rid != null)
                 deletedRids.add(value.rid);
             }
