@@ -7710,7 +7710,12 @@ public class SelectExecutionPlanner {
               && TypeIndexBuilder.byItemValuesMayNest(clazz, baseFieldName);
           if (nestedItems)
             ((ContainsCondition) keyExp).lookUpWholeOperand = true;
-          if (nestedItems || singleExp.needsRecheckAfterIndexLookup() || (ciCollation && needsLowerCaseResidual(singleExp, info))) {
+          // A BY ITEM index answers `tags = 'a'` and `tags IN ['a']` with every list that holds the item, while "=" holds only the
+          // one-item list equal to it (['a'] = 'a', ['a','b'] <> 'a'): the condition is checked on what the lookup returns (issue #15219)
+          final boolean itemEquality = info.isIndexByItem() && ((singleExp instanceof InCondition in && in.getLeft().isBaseIdentifier())
+              || (singleExp instanceof BinaryCondition binary && binary.getOperator() instanceof EqualsCompareOperator));
+          if (nestedItems || itemEquality || singleExp.needsRecheckAfterIndexLookup() || (ciCollation && needsLowerCaseResidual(singleExp,
+              info))) {
             if (rechecks == null)
               rechecks = new ArrayList<>(2);
             rechecks.add(singleExp);
