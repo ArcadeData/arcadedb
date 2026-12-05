@@ -78,6 +78,20 @@ class Issue13726ConvertFunctionTypeErrorTest extends TestHelper {
     throw new AssertionError("toString of a list property must be refused");
   }
 
+  /**
+   * OPTIONAL suppresses "no rows", not a bad argument type (issue #5602). {@code apoc.convert.toString()} runs
+   * {@code toString()} and, unlike it, can be called through CALL: its type error is raised inside OPTIONAL CALL as well, and
+   * keeps its class outside it, instead of being answered as a null row or wrapped as a server fault.
+   */
+  @Test
+  void aTypeErrorIsNotSwallowedByOptionalCall() {
+    for (final String call : List.of("OPTIONAL CALL", "CALL"))
+      assertThatThrownBy(() -> run("MATCH (n:T) " + call + " apoc.convert.toString(n.v) RETURN n.m AS m"))
+          .as(call)
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("toString() cannot convert");
+  }
+
   @Test
   void theOrNullVariantsStillAnswerNull() {
     for (final String function : List.of("toStringOrNull", "toIntegerOrNull", "toFloatOrNull", "toBooleanOrNull"))

@@ -84,6 +84,8 @@ public class ToIntegerFunction implements StatelessFunction {
       return null;
     }
 
+    // Deliberately not the TypeMismatchException of a value of the wrong kind (issue #13726): the text is of a kind toInteger()
+    // converts, it is its value that does not fit
     if (value.compareTo(LONG_MAX) > 0 || value.compareTo(LONG_MIN) < 0)
       throw new CommandSemanticException("TypeError: integer, " + text + ", is too large");
 
