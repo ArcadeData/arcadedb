@@ -371,6 +371,47 @@ class MatchPatternRegressionTest extends TestHelper {
     return out;
   }
 
+  // ---- #14857: a NOT pattern node without an alias gets a default alias ----
+  /*
+   * Issue #14857: default aliases were assigned to the positive pattern only. A NOT item without a {...} filter threw a
+   * NullPointerException, and two alias-less {} nodes of a NOT pattern both bound the null alias, so the second hop had to
+   * land on the first node and the NOT kept rows it should have dropped.
+   */
+
+  /** Regression test for issue #14857. */
+  @Test
+  void notPatternItemWithoutFilterGetsDefaultAlias() {
+    notPatternGraph();
+    // only P3 has no outgoing K
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K') RETURN x.id AS x")).containsExactly(3L);
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}-K-> RETURN x.id AS x")).containsExactly(3L);
+    // only P1 reaches P3 in two hops (1->2->3)
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K').out('K'){where: (id = 3)} RETURN x.id AS x")).containsExactly(0L, 2L,
+        3L);
+  }
+
+  /** Regression test for issue #14857. */
+  @Test
+  void notPatternAnonymousNodesDoNotShareOneAlias() {
+    notPatternGraph();
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}.out('K'){}.out('K'){where: (id = 3)} RETURN x.id AS x")).containsExactly(0L,
+        2L, 3L);
+    assertThat(notIds("MATCH {type: P, as: x}, NOT {as: x}-K->{}-K->{where: (id = 3)} RETURN x.id AS x")).containsExactly(0L, 2L, 3L);
+    // the NOT default aliases must not reuse the one the positive pattern gave its anonymous neighbour
+    assertThat(notIds("MATCH {type: P, as: x}.out('K'){}, NOT {as: x}.out('K'){}.out('K'){where: (id = 3)} RETURN DISTINCT x.id AS x"))
+        .containsExactly(0L, 2L);
+  }
+
+  private List<Long> notIds(final String query) {
+    final List<Long> out = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", query)) {
+      while (rs.hasNext())
+        out.add(rs.next().getProperty("x"));
+    }
+    Collections.sort(out);
+    return out;
+  }
+
   // ---- #9249: $matched read inside an IN subquery ----
   /*
    * Issue #9249: a MATCH node filter that reads {@code $matched} only inside a nested statement was planned as independent of
