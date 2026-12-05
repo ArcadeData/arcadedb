@@ -263,23 +263,27 @@ public final class VectorUtils {
       return result;
     }
     if (vectorObj instanceof String s) {
-      final String trimmed = s.trim();
-      final String inner = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.substring(1, trimmed.length() - 1) : trimmed;
-      final String cleaned = inner.trim();
-      if (cleaned.isEmpty())
-        return new float[0];
-      // Split on commas, semicolons and/or whitespace so every asString()/vector.toString() format
-      // round-trips: comma-separated (COMPACT/PYTHON/JULIA/NUMPY), space-separated (MATLAB),
-      // semicolon-separated (MATLAB_COLUMN) and multi-line (PRETTY). This is intentionally lenient: a
-      // string mixing separators (e.g. "1.0, 2.0; 3.0") is accepted even though no format emits one, so
-      // hand-written input parses without fuss.
-      final String[] parts = cleaned.split("[,;\\s]+");
+      final String[] parts = splitVectorString(s);
       final float[] result = new float[parts.length];
       for (int i = 0; i < parts.length; i++)
         result[i] = Float.parseFloat(parts[i]);
       return result;
     }
     throw new IllegalArgumentException("Vector must be an array or list, found: " + vectorObj.getClass().getSimpleName());
+  }
+
+  /**
+   * The elements of a vector written as a string ({@code "[1.0, 2.0]"}), unparsed, so a caller can read them at the precision it
+   * needs (issue #14997: a FLOAT64 vector() reads them as doubles). Splits on commas, semicolons and/or whitespace so every
+   * asString()/vector.toString() format round-trips: comma-separated (COMPACT/PYTHON/JULIA/NUMPY), space-separated (MATLAB),
+   * semicolon-separated (MATLAB_COLUMN) and multi-line (PRETTY). This is intentionally lenient: a string mixing separators
+   * (e.g. "1.0, 2.0; 3.0") is accepted even though no format emits one, so hand-written input parses without fuss.
+   */
+  public static String[] splitVectorString(final String s) {
+    final String trimmed = s.trim();
+    final String inner = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.substring(1, trimmed.length() - 1) : trimmed;
+    final String cleaned = inner.trim();
+    return cleaned.isEmpty() ? new String[0] : cleaned.split("[,;\\s]+");
   }
 
   /**
