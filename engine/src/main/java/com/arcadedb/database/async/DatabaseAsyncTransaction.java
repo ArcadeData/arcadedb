@@ -105,13 +105,33 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
         // #7615: those commands are durably committed now - drop the stale references so a LATER periodic
         // boundary commit that fails and retries by replay (commitBatch()) cannot replay them a second time.
         async.clearPendingBatchCommands();
-      } catch (final Throwable e) {
+      } catch (final Exception e) {
         // #7615: this commit flushes out whatever DatabaseAsyncCommand tasks this worker had already run
         // against its shared batch transaction before this transaction() task arrived - none of them are
         // this task's own doing, so their failure must not become an implicit CME retry of THIS task's
-        // tx.execute() below. Told individually instead of vanishing silently; propagates unchanged
-        // otherwise, exactly as an uncaught commit failure here always has.
+        // tx.execute() below. Told individually instead of vanishing silently.
+        //
+        // And it must not drop THIS task either: the failure belongs to the earlier tasks, this one has not run yet.
+        // Rethrowing here ended the task without ever reaching tx.execute(), and without telling its ok or error
+        // callback anything, so a submitter waiting for either was never told. Reported to the executor-wide
+        // callback here instead, and the block runs in a transaction of its own right after, exactly as
+        // closeTransactionBoundaryIfDurabilityPolicyChanged() does for the same failure on the next task.
         async.notifyPendingBatchCommandsAndAbandon(e);
+        async.onError(e);
+        try {
+          if (database.isTransactionActive())
+            database.rollback();
+        } catch (final Exception rollbackError) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Error rolling back the shared batch after its commit failed, before an async transaction", rollbackError);
+        }
+      } catch (final Error e) {
+        async.notifyPendingBatchCommandsAndAbandon(e);
+        // An Error ends this task, which the rethrow below hands to the worker loop (it rolls back and tells the executor-wide
+        // callback): its own callback is told here, as the retry loop does for an Error of the block (#9575), or its submitter
+        // takes a transaction that never ran for one that committed
+        if (onErrorCallback != null)
+          onErrorCallback.call(e);
         throw e;
       }
     }
