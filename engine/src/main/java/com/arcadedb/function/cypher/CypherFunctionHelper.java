@@ -418,8 +418,12 @@ public final class CypherFunctionHelper {
   public static Number asCypherNumber(final Number value) {
     if (value instanceof Long)
       return value;
-    if (value instanceof Integer || value instanceof Short || value instanceof Byte)
-      return value.longValue();
+    if (value instanceof Integer i)
+      return i.longValue();
+    if (value instanceof Short s)
+      return s.longValue();
+    if (value instanceof Byte b)
+      return b.longValue();
     if (value instanceof Double)
       return value;
     return value.doubleValue();
