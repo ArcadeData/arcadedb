@@ -104,17 +104,24 @@ public class SQLMethodFormat extends AbstractSQLMethod {
     }
   }
 
+  /**
+   * A collection with at least one date and no other value than dates and nulls. An empty collection or one of only nulls holds no
+   * date, so it is formatted as text, as {@code format()} the function does (issue #14647).
+   */
   private boolean isCollectionOfDates(final Object value) {
-    if (MultiValue.isMultiValue(value)) {
-      final Iterator<?> iterator = MultiValue.getMultiValueIterator(value);
-      while (iterator.hasNext()) {
-        final Object item = iterator.next();
-        if (item != null && !DateUtils.isDate(item)) {
+    if (!MultiValue.isMultiValue(value))
+      return false;
+
+    boolean hasDate = false;
+    final Iterator<?> iterator = MultiValue.getMultiValueIterator(value);
+    while (iterator.hasNext()) {
+      final Object item = iterator.next();
+      if (item != null) {
+        if (!DateUtils.isDate(item))
           return false;
-        }
+        hasDate = true;
       }
-      return true;
     }
-    return false;
+    return hasDate;
   }
 }
