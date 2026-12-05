@@ -39,6 +39,8 @@ import com.arcadedb.function.rel.RelEndNode;
 import com.arcadedb.function.rel.RelId;
 import com.arcadedb.function.rel.RelStartNode;
 import com.arcadedb.function.rel.RelType;
+import com.arcadedb.function.cypher.CypherRunFirstColumnMany;
+import com.arcadedb.function.cypher.CypherRunFirstColumnSingle;
 import com.arcadedb.function.text.*;
 import com.arcadedb.function.util.*;
 
@@ -285,6 +287,8 @@ public final class CypherFunctionRegistry {
     register(new CollToSet());
     register(new CollUnion());
     register(new CollUnionAll());
+    register(new CypherRunFirstColumnSingle());
+    register(new CypherRunFirstColumnMany());
   }
 
   private static void registerTextFunctions() {

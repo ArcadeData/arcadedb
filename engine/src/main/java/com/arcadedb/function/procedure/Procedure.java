@@ -279,6 +279,15 @@ public interface Procedure {
   }
 
   /**
+   * Whether the procedure commits transactions of its own while it runs, as {@code apoc.periodic.iterate} does a batch at a time (issue #14009). A statement that
+   * calls one runs once, in the implicit transaction of the call, as a {@code CALL { ... } IN TRANSACTIONS} statement does: a retry of the whole statement after a
+   * conflict would apply the committed batches twice, and the procedure needs the implicit transaction to commit what the statement wrote before it.
+   */
+  default boolean commitsInBatches() {
+    return false;
+  }
+
+  /**
    * Returns whether this procedure modifies the database.
    * <p>
    * Write procedures (like merge.relationship) should return true.

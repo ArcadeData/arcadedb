@@ -1,0 +1,289 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.opencypher.procedures.periodic;
+
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Database;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.exception.ImplicitTransactionRequiredException;
+import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.query.QueryEngine;
+import com.arcadedb.query.sql.parser.Identifier;
+import com.arcadedb.query.opencypher.procedures.CypherProcedure;
+import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.QueryStatistics;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
+import com.arcadedb.query.sql.executor.ResultSet;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
+
+/**
+ * {@code apoc.periodic.iterate(cypherIterate, cypherAction, config)} (issue #14009): runs {@code cypherAction} for every row {@code cypherIterate} answers, in
+ * transactions of {@code batchSize} rows (10000 by default), and answers one row of statistics.
+ * <p>
+ * The columns of an iterate row are the statistics APOC yields - {@code batches}, {@code total}, ... - and nothing else: the
+ * parameters of the action are handed to the action statement (the {@code params} of the config are the {@code $k} of the
+ * action), but they are not output columns, and asking for one is a syntax error, as in Neo4j. A batch that fails
+ * is rolled back and counted ({@code failedBatches}, {@code failedOperations}, {@code errorMessages}); the others stay committed, and {@code retries} runs a failed
+ * batch again that many more times. {@code parallel} and {@code concurrency} are accepted and ignored: the batches run one after the other.
+ * <p>
+ * It needs the implicit transaction of the call, which it commits before the first batch (what the call wrote so far stays) and begins again once the last batch
+ * is done: a transaction the caller opened cannot be committed batch by batch, so it is refused.
+ */
+public class PeriodicIterate implements CypherProcedure {
+  public static final String NAME = "periodic.iterate";
+
+  private static final long DEFAULT_BATCH_SIZE = 10_000L;
+
+  @Override
+  public String getName() {
+    return NAME;
+  }
+
+  @Override
+  public int getMinArgs() {
+    return 3;
+  }
+
+  @Override
+  public int getMaxArgs() {
+    return 3;
+  }
+
+  @Override
+  public String getDescription() {
+    return "Runs the action statement for every row of the iterate statement, in transactions of batchSize rows";
+  }
+
+  @Override
+  public List<String> getYieldFields() {
+    return List.of("batches", "total", "timeTaken", "committedOperations", "failedOperations", "failedBatches", "retries", "errorMessages", "batch", "operations",
+        "wasTerminated", "failedParams", "updateStatistics");
+  }
+
+  @Override
+  public boolean isWriteProcedure() {
+    return true;
+  }
+
+  @Override
+  public boolean commitsInBatches() {
+    return true;
+  }
+
+  @Override
+  public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
+    validateArgs(args);
+    final String iterate = requireStatement(args[0], "cypherIterate");
+    final String action = requireStatement(args[1], "cypherAction");
+    final Map<String, Object> config = optionalMapArg(args, 2, "config");
+    final long batchSize = longConfig(config, "batchSize", DEFAULT_BATCH_SIZE);
+    if (batchSize < 1)
+      throw new CommandSemanticException(NAME + "(): batchSize must be at least 1, got " + batchSize);
+    // a negative count runs the batch once, as APOC does (retries: -1 commits the batch), not zero times
+    final long retries = Math.max(0L, longConfig(config, "retries", 0L));
+    final Map<String, Object> params = config.get("params") instanceof Map<?, ?> map ? castMap(map) : Map.of();
+
+    final Database database = context.getDatabase();
+    commitWhatTheCallWrote(database, NAME);
+
+    final long started = System.nanoTime();
+    final QueryEngine engine = database.getQueryEngine("opencypher");
+    final boolean iterateIdempotent = engine.analyze(iterate).isIdempotent();
+
+    long batches = 0;
+    long total = 0;
+    long committedOperations = 0;
+    long failedOperations = 0;
+    long failedBatches = 0;
+    long retried = 0;
+    long committedBatches = 0;
+    final Map<String, Long> operationErrors = new LinkedHashMap<>();
+    final Map<String, Long> batchErrors = new LinkedHashMap<>();
+    final Map<String, Long> failedParams = new LinkedHashMap<>();
+    final QueryStatistics statistics = new QueryStatistics();
+
+    final List<Map<String, Object>> batch = new ArrayList<>();
+    try (final ResultSet rows = iterateIdempotent ? database.query("opencypher", iterate, params) : database.command("opencypher", iterate, params)) {
+      boolean more = true;
+      while (more) {
+        batch.clear();
+        while (batch.size() < batchSize && (more = rows.hasNext()))
+          batch.add(new HashMap<>(rows.next().toPropertyMap(false)));
+        if (batch.isEmpty() && batches > 0)
+          break;
+        batches++;
+        total += batch.size();
+        String error = null;
+        for (long attempt = 0; attempt <= retries; attempt++) {
+          error = runBatch(database, action, params, batch, statistics);
+          if (error == null)
+            break;
+          // every failed attempt counts its operations as failed, as APOC does (a batch of 1 retried twice reports 3)
+          failedOperations += batch.size();
+          operationErrors.merge(error, 1L, Long::sum);
+          if (attempt < retries)
+            retried++;
+        }
+        if (error == null) {
+          committedOperations += batch.size();
+          committedBatches++;
+        } else {
+          failedBatches++;
+          batchErrors.merge(error, 1L, Long::sum);
+        }
+      }
+    }
+
+    final long operationsTotal = total;
+    final ResultInternal row = new ResultInternal();
+    row.setProperty("batches", batches);
+    row.setProperty("total", total);
+    row.setProperty("timeTaken", (System.nanoTime() - started) / 1_000_000_000L);
+    row.setProperty("committedOperations", committedOperations);
+    row.setProperty("failedOperations", failedOperations);
+    row.setProperty("failedBatches", failedBatches);
+    row.setProperty("retries", retried);
+    row.setProperty("errorMessages", new LinkedHashMap<String, Object>(operationErrors));
+    row.setProperty("batch", counts(batches, committedBatches, failedBatches, batchErrors));
+    row.setProperty("operations", counts(operationsTotal, committedOperations, failedOperations, operationErrors));
+    row.setProperty("wasTerminated", false);
+    row.setProperty("failedParams", new LinkedHashMap<String, Object>(failedParams));
+    row.setProperty("updateStatistics", statistics(statistics));
+    return Stream.of(row);
+  }
+
+  /** One batch in a transaction of its own; null when it committed, the message of what failed otherwise (the batch is rolled back). */
+  private static String runBatch(final Database database, final String action, final Map<String, Object> params, final List<Map<String, Object>> batch,
+      final QueryStatistics total) {
+    final QueryStatistics own = new QueryStatistics();
+    database.begin();
+    boolean committing = false;
+    try {
+      for (final Map<String, Object> row : batch) {
+        // The columns of the iterate row are VARIABLES of the action (CREATE (:L {x: x})), bound by a WITH ahead of it, next to the config params ($k)
+        final Map<String, Object> actionParams = new HashMap<>(params);
+        final StringBuilder statement = new StringBuilder();
+        int i = 0;
+        for (final Map.Entry<String, Object> column : row.entrySet()) {
+          String parameter = "__periodic_column_" + i++;
+          // never over a parameter the config passed under the same name
+          while (actionParams.containsKey(parameter))
+            parameter = "_" + parameter;
+          actionParams.put(parameter, column.getValue());
+          statement.append(statement.isEmpty() ? "WITH " : ", ").append('$').append(parameter).append(" AS ").append(Identifier.quote(column.getKey()));
+        }
+        statement.append(statement.isEmpty() ? "" : " ").append(action);
+        try (final ResultSet rs = database.command("opencypher", statement.toString(), actionParams)) {
+          while (rs.hasNext())
+            rs.next();
+          rs.getStatistics().ifPresent(statistics -> add(own, statistics));
+        }
+      }
+      committing = true;
+      database.commit();
+    } catch (final Throwable e) {
+      // a commit pops the batch's transaction whether or not it succeeds: what is open after a failed commit is the enclosing transaction, not the batch
+      if (!committing && database.isTransactionActive())
+        database.rollback();
+      final String message = e.getMessage();
+      return message != null ? message : e.getClass().getSimpleName();
+    }
+    add(total, own);
+    return null;
+  }
+
+  private static void add(final QueryStatistics target, final QueryStatistics source) {
+    for (int i = 0; i < source.getNodesCreated(); i++)
+      target.incNodesCreated();
+    for (int i = 0; i < source.getNodesDeleted(); i++)
+      target.incNodesDeleted();
+    for (int i = 0; i < source.getRelationshipsCreated(); i++)
+      target.incRelationshipsCreated();
+    for (int i = 0; i < source.getRelationshipsDeleted(); i++)
+      target.incRelationshipsDeleted();
+    target.addPropertiesSet(source.getPropertiesSet());
+    target.addLabelsAdded(source.getLabelsAdded());
+    target.addLabelsRemoved(source.getLabelsRemoved());
+  }
+
+  private static Map<String, Object> statistics(final QueryStatistics statistics) {
+    final Map<String, Object> map = new LinkedHashMap<>();
+    map.put("nodesCreated", (long) statistics.getNodesCreated());
+    map.put("nodesDeleted", (long) statistics.getNodesDeleted());
+    map.put("relationshipsCreated", (long) statistics.getRelationshipsCreated());
+    map.put("relationshipsDeleted", (long) statistics.getRelationshipsDeleted());
+    map.put("propertiesSet", (long) statistics.getPropertiesSet());
+    map.put("labelsAdded", (long) statistics.getLabelsAdded());
+    map.put("labelsRemoved", (long) statistics.getLabelsRemoved());
+    return map;
+  }
+
+  private static Map<String, Object> counts(final long total, final long committed, final long failed, final Map<String, Long> errors) {
+    final Map<String, Object> map = new LinkedHashMap<>();
+    map.put("total", total);
+    map.put("committed", committed);
+    map.put("failed", failed);
+    map.put("errors", new LinkedHashMap<String, Object>(errors));
+    return map;
+  }
+
+  /**
+   * The batches of a call commit from the implicit transaction of the statement: refuses a transaction the caller opened, and commits what the call wrote so far
+   * (as a batch of {@code CALL { } IN TRANSACTIONS} does, the batches do not see the statement's uncommitted writes) before beginning an implicit transaction again.
+   */
+  static void commitWhatTheCallWrote(final Database database, final String procedure) {
+    final DatabaseInternal internal = (DatabaseInternal) database;
+    final TransactionContext tx = internal.getTransactionIfExists();
+    if (internal.getNestedTransactions() != 1 || tx == null || !tx.isActive() || !tx.isImplicit())
+      throw new ImplicitTransactionRequiredException(procedure + "() commits batch by batch and cannot run inside a transaction the caller opened: run it as its own statement");
+    final Database.TRANSACTION_ISOLATION_LEVEL isolation = tx.getIsolationLevel();
+    if (!tx.hasChangedNothing()) {
+      database.commit();
+      database.begin(isolation);
+      internal.getTransaction().setImplicit(true);
+    }
+  }
+
+  private static String requireStatement(final Object value, final String name) {
+    if (!(value instanceof String statement))
+      throw new CommandSemanticException(NAME + "(): " + name + " must be a string, got " + (value == null ? "null" : value.getClass().getSimpleName()));
+    return statement;
+  }
+
+  private static long longConfig(final Map<String, Object> config, final String key, final long defaultValue) {
+    final Object value = config.get(key);
+    if (value == null)
+      return defaultValue;
+    if (value instanceof Number number && number.doubleValue() == number.longValue())
+      return number.longValue();
+    throw new CommandSemanticException(NAME + "(): the config entry " + key + " must be a whole number, got " + value);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> castMap(final Map<?, ?> map) {
+    return (Map<String, Object>) map;
+  }
+}
