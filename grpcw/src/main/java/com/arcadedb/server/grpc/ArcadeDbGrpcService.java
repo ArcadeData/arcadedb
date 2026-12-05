@@ -1180,7 +1180,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // Transaction already started via beginTransaction() - don't begin again
         LogManager.instance().log(this, Level.FINE,
             "executeCommandInternal(): external transaction - tx already active, not beginning");
-      } else if (hasTx && tx.getBegin()) {
+      } else if (hasTx && opensCallTransaction(tx)) {
         db.begin();
         // The client asked for this transaction and ends it with its own commit/rollback flag: an HA replica runs the
         // statement in it rather than forwarding it, which would commit it on the leader whatever the flag says (#10040)
@@ -1396,6 +1396,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (serverProfiler == null || !serverProfiler.isRecording())
       return;
     serverProfiler.recordQuery(databaseName, language, queryText, profile, null);
+  }
+
+  /**
+   * Whether a request's inline {@code TransactionContext} (the one without a transaction id) asks for a transaction around the
+   * call: {@code begin}, or the {@code commit} or {@code rollback} that ends it. A flag that ends a transaction no flag began was
+   * not obeyed: the statement ran on its own and committed itself, so a {@code rollback} stored what it ran, and a {@code commit}
+   * then failed with INTERNAL "Transaction not begun" after the statement had been stored.
+   */
+  private static boolean opensCallTransaction(final com.arcadedb.server.grpc.TransactionContext tx) {
+    return tx.getBegin() || tx.getCommit() || tx.getRollback();
   }
 
   @Override
@@ -2690,7 +2700,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       db = getDatabase(request.getDatabase(), request.getCredentials());
 
       // --- TX begin if requested ---
-      if (hasTx && tx.getBegin()) {
+      if (hasTx && opensCallTransaction(tx)) {
         db.begin();
         beganHere = true;
       }
