@@ -28,6 +28,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
@@ -89,6 +90,13 @@ import java.util.function.UnaryOperator;
  * Produces: {x:1, y:10}, {x:2, y:20}, {x:3, y:30}
  */
 public class SubqueryStep extends AbstractExecutionStep {
+  /**
+   * Set while the bodies of an IN TRANSACTIONS batch run on this thread: a subquery nested in one runs inside that batch's own
+   * transaction, which is not the caller's, so only the outermost IN TRANSACTIONS of a statement asks whether the caller owns its
+   * transaction (issue #13872).
+   */
+  private static final ThreadLocal<Boolean> INSIDE_BATCH = new ThreadLocal<>();
+
   private static final String STAR_SCOPE = "*";
   private static final BigDecimal MAX_BATCH_SIZE = BigDecimal.valueOf(Integer.MAX_VALUE);
 
@@ -512,6 +520,11 @@ public class SubqueryStep extends AbstractExecutionStep {
           return;
         }
 
+        // The first row that reaches the CALL is what refuses a transaction its caller owns, as in Neo4j: a statement whose rows never
+        // arrive starts no batch and is accepted (issue #13872)
+        if (batchNumber == 0)
+          requireImplicitTransaction();
+
         // Execute the batch in its own transaction
         long innerRows = 0L;
         long servedRows = 0L;
@@ -535,7 +548,15 @@ public class SubqueryStep extends AbstractExecutionStep {
 
               reloadCommittedRecords(outerRow, committedWrites);
               // The outer rows of the batch are held while their bodies answer, so they count with the rows already answered
-              final List<Result> innerResults = executeInnerQuery(outerRow, context, batch.size() + innerRows);
+              final boolean outermost = INSIDE_BATCH.get() == null;
+              INSIDE_BATCH.set(Boolean.TRUE);
+              final List<Result> innerResults;
+              try {
+                innerResults = executeInnerQuery(outerRow, context, batch.size() + innerRows);
+              } finally {
+                if (outermost)
+                  INSIDE_BATCH.remove();
+              }
               innerRows += innerResults.size();
               servedRows += innerResults.isEmpty() ? (subqueryClause.isOptional() ? 1 : 0) : innerResults.size();
               innerResultsPerRow.add(innerResults);
@@ -641,6 +662,28 @@ public class SubqueryStep extends AbstractExecutionStep {
   }
 
   /**
+   * Refuses the first batch of {@code CALL { ... } IN TRANSACTIONS} inside a transaction its CALLER owns (HTTP /begin, Bolt BEGIN,
+   * an embedded begin() or transaction()): the batches commit on their own, so the caller's ROLLBACK could not undo them and they
+   * would not see its writes (issue #11588). The implicit transaction a server opens around one request keeps running it. A server
+   * transaction shared by several statements that already holds an earlier statement's writes is no longer implicit either (a
+   * Postgres pipeline, issue #13222), so the message names that cause and the cure.
+   * <p>
+   * Asked when a row reaches the CALL and not when the statement is planned, as Neo4j does: a statement that matches nothing starts
+   * no batch (issue #13872).
+   */
+  private void requireImplicitTransaction() {
+    // A subquery nested in the batch of an enclosing one runs inside that batch's own transaction, which is not the caller's: the
+    // enclosing step asked once for the whole statement
+    if (INSIDE_BATCH.get() != null)
+      return;
+    if (database.isTransactionActive() && !database.getTransaction().isImplicit())
+      throw new ImplicitTransactionRequiredException(
+          "A query with 'CALL { ... } IN TRANSACTIONS' can only be executed in an implicit transaction, but tried to execute in an explicit transaction"
+              + " or in one already holding the writes of earlier statements (such as an earlier statement of the same Postgres pipeline):"
+              + " commit those first (COMMIT, or Sync for a pipeline)");
+  }
+
+  /**
    * Commits what the statement wrote before a batch of {@code CALL { ... } IN TRANSACTIONS}, then begins its transaction again
    * for the clauses that follow (issue #13172). The batch's own transaction does not see the statement's uncommitted writes, so a
    * label written before the CALL left the body pointed at a record it could not find. IN TRANSACTIONS already gives up the
@@ -648,7 +691,7 @@ public class SubqueryStep extends AbstractExecutionStep {
    * batch are produced after the earlier batches committed.
    * <p>
    * Only the implicit transaction at the first level is committed: a caller's transaction is refused with IN TRANSACTIONS before
-   * anything runs (issue #11588), and a deeper level belongs to someone else. A transaction a server shares between several
+   * the first batch (issue #11588, {@link #requireImplicitTransaction()}), and a deeper level belongs to someone else. A transaction a server shares between several
    * statements stops being implicit once an earlier one wrote into it, so it is refused there too: the Postgres implicit block of
    * a pipeline does so (issue #13222), and the multi-statement simple query declares its block the client's.
    * <p>
