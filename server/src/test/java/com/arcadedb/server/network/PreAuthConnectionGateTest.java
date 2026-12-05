@@ -20,6 +20,7 @@ package com.arcadedb.server.network;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.index.columnar.LogCapture;
 import com.arcadedb.log.DefaultLogger;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.log.Logger;
@@ -242,6 +243,26 @@ class PreAuthConnectionGateTest {
       // process-wide: put the default back, or every later log-asserting test in this fork captures nothing
       LogManager.instance().setLogger(new DefaultLogger());
     }
+  }
+
+  @Test
+  void theTextsOfAProtocolErrorAreRecordedOnOneLine() {
+    final PreAuthConnectionGate gate = new PreAuthConnectionGate("TEST", 0);
+    final Object source = new Object();
+    final List<String> records = new ArrayList<>();
+    try (final LogCapture capture = new LogCapture()) {
+      gate.accept().logProtocolError(source, "junk '%s' at %d", "first\r\nsecond", 7);
+
+      final PreAuthConnectionGate.Ticket authenticated = gate.accept();
+      authenticated.release();
+      authenticated.logProtocolError(source, "junk '%s' at %d", "third\nfourth", 8);
+
+      records.addAll(capture.messages(Level.WARNING, "junk"));
+    }
+
+    assertThat(records).hasSize(2);
+    assertThat(records.get(0)).startsWith("junk 'first  second' at 7 (connection not authenticated");
+    assertThat(records.get(1)).isEqualTo("junk 'third fourth' at 8");
   }
 
   private static Logger countingLogger(final Object source, final AtomicInteger records) {

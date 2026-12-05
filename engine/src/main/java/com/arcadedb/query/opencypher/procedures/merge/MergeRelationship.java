@@ -114,10 +114,11 @@ public class MergeRelationship implements CypherProcedure {
     final Vertex startNode = extractVertex(args[0], "startNode");
     final String relType = extractString(args[1], "relType");
     final Map<String, Object> matchProps = extractMap(args[2], "matchProps");
-    final Map<String, Object> createProps = extractMap(args[3], "createProps");
+    final Map<String, Object> storedMatchProps = MergeProperties.identifying(matchProps, getName(), "relationship");
+    final Map<String, Object> rawCreateProps = extractMap(args[3], "createProps");
     final Vertex endNode = extractVertex(args[4], "endNode");
     // Empty whenever the caller used the five-argument form, which getMinArgs() still allows.
-    final Map<String, Object> onMatchProps = optionalMapArg(args, 5, "onMatchProps");
+    final Map<String, Object> rawOnMatchProps = optionalMapArg(args, 5, "onMatchProps");
 
     final Database database = context.getDatabase();
 
@@ -143,15 +144,17 @@ public class MergeRelationship implements CypherProcedure {
     if (existingEdge != null)
       // Return the existing relationship, after applying onMatchProps to it - the match branch's counterpart of the
       // createProps applied below.
-      return createResultStream(applyOnMatchProps(existingEdge, onMatchProps));
+      // Each map is brought to stored values on the branch that uses it only, as ON CREATE SET and ON MATCH SET are
+      return createResultStream(applyOnMatchProps(existingEdge, MergeProperties.toMatch(rawOnMatchProps)));
 
-    // Create new relationship with both matchProps and createProps
+    // Create new relationship with both matchProps and createProps. A map the create branch cannot store refuses the call before the edge is made
+    final Map<String, Object> createProps = MergeProperties.toCreate(rawCreateProps);
     // Note: using bidirectional=true so the edge can be traversed from both ends
     final MutableEdge newEdge = latestStartNode.newEdge(relType, latestEndNode);
 
     // Apply matchProps
-    if (matchProps != null) {
-      for (final Map.Entry<String, Object> entry : matchProps.entrySet()) {
+    if (storedMatchProps != null) {
+      for (final Map.Entry<String, Object> entry : storedMatchProps.entrySet()) {
         newEdge.set(entry.getKey(), entry.getValue());
       }
     }
@@ -182,23 +185,28 @@ public class MergeRelationship implements CypherProcedure {
    * the match branch only, which is why the create branch below does not consult it (issue #8103).
    * <p>
    * An edge of a {@code LIGHTWEIGHT} type has no record and therefore no properties, so there is nothing to apply
-   * the map to. {@code ImmutableLightEdge.modify()} does refuse - "Lightweight edges cannot be modified" - but names
-   * neither this procedure nor the argument that asked for the write, so the refusal is raised here instead. The
-   * create branch already refuses the same configuration the same way, from {@code MutableLightEdge.set()}.
+   * the map to. {@code ImmutableLightEdge.modify()} does refuse, but names neither this procedure nor the argument that
+   * asked for the write, so the refusal is raised here instead. The create branch already refuses the same configuration
+   * with the same exception type, from {@code MutableLightEdge.set()}: a caller mistake, 400 over HTTP (issue #12871).
    */
   private Edge applyOnMatchProps(final Edge existingEdge, final Map<String, Object> onMatchProps) {
     if (onMatchProps == null || onMatchProps.isEmpty())
       return existingEdge;
 
     if (existingEdge instanceof LightEdge)
-      throw new IllegalStateException(getName() + "(): edge type '" + existingEdge.getTypeName()
+      throw new IllegalArgumentException(getName() + "(): edge type '" + existingEdge.getTypeName()
           + "' is declared LIGHTWEIGHT, so its edges cannot have properties and onMatchProps cannot be applied");
 
     final MutableEdge mutableEdge = existingEdge.modify();
     // onMatchProps are constants, not computed from the edge read above: nothing for the stale-read refusal (#8610)
     mutableEdge.clearBasedOnStaleRead();
-    for (final Map.Entry<String, Object> entry : onMatchProps.entrySet())
-      mutableEdge.set(entry.getKey(), entry.getValue());
+    for (final Map.Entry<String, Object> entry : onMatchProps.entrySet()) {
+      // SET r += {k: null} removes the property
+      if (entry.getValue() == null)
+        mutableEdge.remove(entry.getKey());
+      else
+        mutableEdge.set(entry.getKey(), entry.getValue());
+    }
     mutableEdge.save();
 
     return mutableEdge;
@@ -223,18 +231,12 @@ public class MergeRelationship implements CypherProcedure {
 
         boolean allMatch = true;
         for (final Map.Entry<String, Object> entry : matchProps.entrySet()) {
-          final Object edgeValue = edge.get(entry.getKey());
           final Object matchValue = entry.getValue();
 
           // A value is compared the way a MATCH compares an inline property, so a stored FLOAT or INTEGER is found by the
           // DOUBLE or LONG a query supplies instead of creating a duplicate (issue #9693), a declared property by what the
           // same value was stored as (issues #9695, #9794), and a legacy temporal text by its temporal (issue #9806)
-          if (matchValue == null) {
-            if (edgeValue != null) {
-              allMatch = false;
-              break;
-            }
-          } else if (!InlineProperties.matchesProperty(edge, entry.getKey(), matchValue)) {
+          if (!InlineProperties.matchesProperty(edge, entry.getKey(), matchValue)) {
             allMatch = false;
             break;
           }

@@ -41,10 +41,14 @@ import com.arcadedb.server.grpc.LeaderRedirectProtocol;
 import io.grpc.Metadata;
 import io.grpc.Status;
 
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLHandshakeException;
+
 import java.net.ConnectException;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.regex.Pattern;
 
 /**
  * Rebuilds the original ArcadeDB engine exception from a gRPC error returned by the server.
@@ -76,6 +80,16 @@ final class GrpcClientErrorMapper {
 
   private static final int MAX_CAUSE_DEPTH = 32;
 
+  /**
+   * A fatal TLS alert the peer sent about this client's certificate, as the TLS provider words it: the JDK's
+   * {@code Received fatal alert: certificate_required}, or the OpenSSL/BoringSSL provider gRPC prefers,
+   * {@code ...:SSLV3_ALERT_BAD_CERTIFICATE}. Anchored on {@code alert} so that only a RECEIVED alert matches, and limited to the
+   * alerts of RFC 8446 section 6.2 that refuse a certificate (or the lack of one): no other TLS failure is covered.
+   */
+  private static final Pattern CERTIFICATE_REFUSAL_ALERT = Pattern.compile(
+      "alert[_:]\\s*(certificate_required|bad_certificate|unsupported_certificate|certificate_revoked|certificate_expired"
+          + "|certificate_unknown|unknown_ca|access_denied)(?![a-z_])", Pattern.CASE_INSENSITIVE);
+
   private GrpcClientErrorMapper() {
   }
 
@@ -99,6 +113,23 @@ final class GrpcClientErrorMapper {
     final String unavailableReason = trailers != null ? trailers.get(UNAVAILABLE_REASON_KEY) : null;
     if (unavailableReason != null && status.getCode() == Status.Code.UNAVAILABLE)
       return new DatabaseNotAvailableException(msg, DatabaseNotAvailableException.Reason.fromName(unavailableReason));
+
+    // A TLS handshake the client refused (an untrusted certificate, a host the certificate does not name) or the server
+    // refused: no retry changes the outcome, and the reason is the only clue the caller has, so it is not folded into the
+    // generic "io exception" of a retryable UNAVAILABLE (issue #14401)
+    if (status.getCode() == Status.Code.UNAVAILABLE) {
+      // The server refusing THIS client's certificate (mutual TLS) is just as permanent. Under TLS 1.3 the client completes its
+      // side of the handshake first, so the refusal arrives as an alert on a plain SSLException, which is not a handshake
+      // exception and used to fall through to the retryable row below (issue #15161)
+      final SSLException refusal = clientCertificateRefusal(e);
+      if (refusal != null)
+        return new SecurityException(
+            "The gRPC server requires a client certificate it trusts (mutual TLS) and refused this client's during the TLS "
+                + "handshake: " + refusal.getMessage(), e);
+      final SSLHandshakeException handshake = handshakeFailure(e);
+      if (handshake != null)
+        return new SecurityException("TLS handshake with the gRPC server failed: " + handshake.getMessage(), e);
+    }
 
     // Legacy / trailer-less fallback: map by status code only. A trailer-less UNAVAILABLE is the transport's (no server
     // authors one, see responseMayHaveBeenLost), and a read that met it can be run again.
@@ -265,9 +296,10 @@ final class GrpcClientErrorMapper {
    * failure to connect means the request never left this client. Everything else - a reset, a GOAWAY, a channel
    * shut down mid-call - can follow a request the server already applied.
    * <p>
-   * Over-reporting is deliberate: a client-side {@code Channel shutdown invoked} or a TLS handshake failure also lands
-   * here although nothing went out, because the status alone cannot prove it. Reporting an unapplied write as "maybe
-   * applied" costs the caller a check; narrowing this to save that check would let a replay apply a write twice.
+   * Over-reporting is deliberate: a client-side {@code Channel shutdown invoked} also lands here although nothing went
+   * out, and so does a TLS failure that is neither a failed handshake nor a refused client certificate, because the
+   * status alone cannot prove it. Reporting an unapplied write as "maybe applied" costs the caller a check; narrowing
+   * this to save that check would let a replay apply a write twice.
    */
   static boolean responseMayHaveBeenLost(final Throwable e) {
     if (Status.fromThrowable(e).getCode() != Status.Code.UNAVAILABLE)
@@ -284,6 +316,15 @@ final class GrpcClientErrorMapper {
    * does not resolve ({@link UnknownHostException}). gRPC carries that cause on the {@code UNAVAILABLE} status of a
    * call that could not get a transport.
    * <p>
+   * A TLS handshake that failed proves it as well, on either side. The client's own failure is an
+   * {@link SSLHandshakeException}, and gRPC sends nothing on a connection before its handshake completes (issue #14401).
+   * The server's refusal of the client certificate is the {@link #clientCertificateRefusal certificate alert} it answers
+   * with (issue #15161): under TLS 1.3 the client may already have written its request behind its own {@code Finished},
+   * but a server that refuses the certificate never completes its handshake, so it never decrypts a byte of it. The alert
+   * cannot follow a call the server ran either: HTTP/2, which gRPC runs on, forbids asking for a client certificate after
+   * the handshake (RFC 8740). Any other {@link SSLException}, e.g. a connection closed mid-call, proves nothing and stays
+   * an unknown outcome.
+   * <p>
    * Deliberately narrow: a {@code NoRouteToHostException} or a connect-phase {@code SocketTimeoutException} is not a
    * {@link ConnectException} and stays an unknown outcome. Erring that way costs a caller a retry decision; erring the
    * other way applies a write twice. The walk is depth-bounded so a cyclic cause chain cannot hang it.
@@ -292,11 +333,57 @@ final class GrpcClientErrorMapper {
     // The depth cap also ends a self-referencing or cyclic chain, so no identity check is needed
     Throwable t = e;
     for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++) {
-      if (t instanceof ConnectException || t instanceof UnknownHostException)
+      if (t instanceof ConnectException || t instanceof UnknownHostException || t instanceof SSLHandshakeException
+          || isCertificateRefusalAlert(t))
         return true;
       t = t.getCause();
     }
     return false;
+  }
+
+  /**
+   * Whether {@code e} is an {@code UNAVAILABLE} raised by a failed TLS handshake, which {@link #toException} reports as a
+   * {@link SecurityException}: one this client failed, or one the server failed by refusing the client certificate.
+   */
+  static boolean isTlsHandshakeFailure(final Throwable e) {
+    return Status.fromThrowable(e).getCode() == Status.Code.UNAVAILABLE
+        && (handshakeFailure(e) != null || clientCertificateRefusal(e) != null);
+  }
+
+  /**
+   * @return the {@link SSLException} in the cause chain of {@code e} that carries the server's refusal of this client's
+   * certificate, or null. Depth-bounded like {@link #provablyNeverSent}.
+   */
+  private static SSLException clientCertificateRefusal(final Throwable e) {
+    Throwable t = e;
+    for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++) {
+      if (isCertificateRefusalAlert(t))
+        return (SSLException) t;
+      t = t.getCause();
+    }
+    return null;
+  }
+
+  /**
+   * Whether {@code t} is an {@link SSLException} whose message names a {@link #CERTIFICATE_REFUSAL_ALERT}. The type alone
+   * says nothing: a plain {@link SSLException} is also what a TLS connection broken mid-call raises.
+   */
+  private static boolean isCertificateRefusalAlert(final Throwable t) {
+    return t instanceof SSLException && t.getMessage() != null && CERTIFICATE_REFUSAL_ALERT.matcher(t.getMessage()).find();
+  }
+
+  /**
+   * @return the {@link SSLHandshakeException} in the cause chain of {@code e}, or null. Depth-bounded like
+   * {@link #provablyNeverSent}.
+   */
+  private static SSLHandshakeException handshakeFailure(final Throwable e) {
+    Throwable t = e;
+    for (int depth = 0; t != null && depth < MAX_CAUSE_DEPTH; depth++) {
+      if (t instanceof SSLHandshakeException handshake)
+        return handshake;
+      t = t.getCause();
+    }
+    return null;
   }
 
   private static String describe(final Throwable e) {
