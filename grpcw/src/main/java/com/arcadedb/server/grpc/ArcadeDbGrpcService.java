@@ -3164,8 +3164,22 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         }
       } else {
         try (InsertContext ctx = new InsertContext(opts)) {
-          Counts totals = insertRows(ctx, req.getRowsList().iterator(), new Counts());
-          ctx.flushCommit(true);
+          final Counts totals = new Counts();
+          try {
+            insertRows(ctx, req.getRowsList().iterator(), totals);
+            ctx.flushCommit(true);
+          } catch (final QueryTerminatedException e) {
+            throw e;
+          } catch (final Exception e) {
+            // Nothing committed yet: the call stored nothing, and the status says so. A failure after batches (PER_BATCH) or rows
+            // (PER_ROW) were committed is answered as InsertStream answers it, with the counts of what stands: an error status
+            // here told the client nothing about the rows already stored, which a retry of the whole request would insert again
+            if (!ctx.committedAny)
+              throw e;
+            final long notApplied = req.getRowsCount() - totals.received;
+            totals.received += notApplied;
+            recordTransactionFailure(totals, ctx, notApplied, insertError(-1, commitErrorCode(e), e));
+          }
           resp.onNext(ctx.summary(totals, started));
           responded = true;
           resp.onCompleted();
@@ -6454,6 +6468,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     // in the transaction this context holds open, which a failed commit or a rollback takes with it. Reset by every commit.
     // The open rows are counted only when the context owns a transaction
     int  inBatch;
+    // Whether a commit of this context has stored rows: after one, a failure leaves a partial load, not nothing
+    boolean committedAny;
     long openInserted;
     long openUpdated;
 
@@ -6675,6 +6691,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     /** Commits the open transaction: its rows stand from here on, whatever becomes of the next one. */
     private void commit() {
       db.commit();
+      if (openInserted + openUpdated > 0)
+        committedAny = true;
       forgetOpenRows();
     }
 
