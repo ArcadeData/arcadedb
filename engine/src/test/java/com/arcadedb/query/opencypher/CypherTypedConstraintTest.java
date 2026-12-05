@@ -876,7 +876,13 @@ class CypherTypedConstraintTest {
       assertThat(property("L", "p").getType()).isEqualTo(Type.STRING);
       assertThat(onlyRow("SHOW CONSTRAINTS").get("name")).isEqualTo("t");
 
+      // a text that reads as an INTEGER is refused too: an index on the restored property would disagree with a scan (#14795)
       command("MATCH (n:L) SET n.p = '12'");
+      assertThatThrownBy(() -> command("DROP CONSTRAINT t")).cause().isInstanceOf(SchemaException.class)
+          .hasMessageContaining("cannot be restored");
+      assertThat(property("L", "p").getType()).isEqualTo(Type.STRING);
+
+      command("MATCH (n:L) REMOVE n.p");
       command("DROP CONSTRAINT t");
       assertThat(property("L", "p").getType()).isEqualTo(Type.INTEGER);
     }

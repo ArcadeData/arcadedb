@@ -483,8 +483,10 @@ public class DocumentValidator {
   /**
    * Checks the value a record ALREADY HOLDS for a property against constraints that are about to be declared, and throws
    * a {@link ValidationException} naming the property and the value when it does not satisfy them (#9112). The value is
-   * first read the way the write path would read it, so the string {@code '12'} stored before an INTEGER declaration is
-   * a legal INTEGER, while {@code 'abc'} or {@code true} is not.
+   * first read the way the write path would read it, so an INTEGER stored before a LONG declaration is a legal LONG, while
+   * {@code 'abc'} or {@code true} is not under an INTEGER one. A value that reads as the declared type but is not of it in the
+   * way a scan compares it, a text under any type but STRING or a number under a BOOLEAN, is refused too: the record would keep
+   * it as it is and an index on the property would disagree with a scan (issues #10204, #14795).
    * <p>
    * Existence (MANDATORY / NOTNULL) is not part of this: it has its own rule, {@link #unmetExistenceConstraint}.
    * A LIST, MAP, EMBEDDED or LINK declaration (with or without {@code OF}) holds the stored value to exactly the check the save path
@@ -534,6 +536,16 @@ public class DocumentValidator {
           throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
               "is declared as " + type + " but a stored value does not fit it without loss: " + stored);
         return;
+      }
+      if (constraints.checkType() && (stored instanceof String || type == Type.BOOLEAN && !(stored instanceof Boolean))) {
+        // Readable is not enough: the record keeps the text (or the number under a BOOLEAN), an index on the property keys the
+        // converted value while a scan compares the stored one, and the two disagree on equality, ranges and order. The mirror of
+        // the STRING refusal above (issues #10204, #14795)
+        final String property = Identifier.quote(p.getName());
+        throwValidationException(document.getType(), p, ValidationException.Kind.TYPE,
+            "is declared as " + type + " but a stored value is a " + stored.getClass().getSimpleName() + ", which an index on it would "
+                + "not compare as a scan does: " + stored + " (convert the stored values first, e.g. with UPDATE " + Identifier.quote(document.getTypeName()) + " SET "
+                + property + " = " + property + ".convert('" + type + "'))");
       }
       value = converted;
     }
