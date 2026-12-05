@@ -1753,10 +1753,23 @@ public class SelectExecutionPlanner {
         aggregate.getItems().addAll(result.getAggregate());
         preAggregate.getItems().addAll(result.getPreAggregate());
       } else {
+        final Identifier alias = item.getProjectionAlias();
+        if (info.groupBy != null && alias.getStringValue().startsWith("$")) {
+          // A $ COLUMN READ BACK BY NAME AFTER THE AGGREGATION RESOLVES TO THE CONTEXT VARIABLE BEFORE THE ROW: A LET KEY ANSWERED THE
+          // LAST RECORD'S VALUE FOR EVERY GROUP. CARRY IT UNDER A GENERATED ALIAS AND NAME IT BACK ONLY IN THE FINAL PROJECTION (#14875)
+          isSplitted = true;
+          final Identifier carried = new Identifier(GeneratedAlias.PREFIX + "LET_KEY$$$_" + preAggregate.getItems().size());
+          final ProjectionItem preItem = item.copy();
+          preItem.setAlias(carried);
+          preAggregate.getItems().add(preItem);
+          aggregate.getItems().add(projectionFromAlias(carried));
+          postAggregate.getItems().add(new ProjectionItem(new Expression(carried), alias, null));
+          continue;
+        }
         preAggregate.getItems().add(item);
         //also push the alias forward in the chain
         final ProjectionItem aggItem = new ProjectionItem();
-        aggItem.setExpression(new Expression(item.getProjectionAlias()));
+        aggItem.setExpression(new Expression(alias));
         aggregate.getItems().add(aggItem);
         postAggregate.getItems().add(aggItem);
       }
