@@ -58,28 +58,29 @@ final class LiteralParser {
     }
 
     // Number
+    final String number = stripDigitSeparators(text);
     try {
       // Handle floats without integer part (.1, .5e-3, etc.)
-      if (text.startsWith(".") && text.length() > 1 && Character.isDigit(text.charAt(1)))
-        return parseDoubleChecked(text);
-      if (text.startsWith("-.") && text.length() > 2 && Character.isDigit(text.charAt(2)))
-        return parseDoubleChecked(text);
+      if (number.startsWith(".") && number.length() > 1 && Character.isDigit(number.charAt(1)))
+        return parseDoubleChecked(number);
+      if (number.startsWith("-.") && number.length() > 2 && Character.isDigit(number.charAt(2)))
+        return parseDoubleChecked(number);
 
       // Handle negative numbers
-      if (text.startsWith("-") || text.startsWith("+") || Character.isDigit(text.charAt(0))) {
+      if (number.startsWith("-") || number.startsWith("+") || Character.isDigit(number.charAt(0))) {
         // Check hex/octal BEFORE float detection because hex digits can contain 'e'/'E'
-        if (text.startsWith("0x") || text.startsWith("0X") ||
-            text.startsWith("-0x") || text.startsWith("-0X")) {
-          final String hexPart = text.startsWith("-") ? text.substring(3) : text.substring(2);
-          return parseSignedHexOrOctal(hexPart, 16, text.startsWith("-"), text);
-        } else if (text.startsWith("0o") || text.startsWith("0O") ||
-            text.startsWith("-0o") || text.startsWith("-0O")) {
-          final String octPart = text.startsWith("-") ? text.substring(3) : text.substring(2);
-          return parseSignedHexOrOctal(octPart, 8, text.startsWith("-"), text);
-        } else if (text.contains(".") || text.contains("e") || text.contains("E")) {
-          return parseDoubleChecked(text);
+        if (number.startsWith("0x") || number.startsWith("0X") ||
+            number.startsWith("-0x") || number.startsWith("-0X")) {
+          final String hexPart = number.startsWith("-") ? number.substring(3) : number.substring(2);
+          return parseSignedHexOrOctal(hexPart, 16, number.startsWith("-"), text);
+        } else if (number.startsWith("0o") || number.startsWith("0O") ||
+            number.startsWith("-0o") || number.startsWith("-0O")) {
+          final String octPart = number.startsWith("-") ? number.substring(3) : number.substring(2);
+          return parseSignedHexOrOctal(octPart, 8, number.startsWith("-"), text);
+        } else if (number.contains(".") || number.contains("e") || number.contains("E")) {
+          return parseDoubleChecked(number);
         } else {
-          return Long.parseLong(text);
+          return Long.parseLong(number);
         }
       }
     } catch (final NumberFormatException e) {
@@ -88,14 +89,50 @@ final class LiteralParser {
       if (numText.startsWith("0x") || numText.startsWith("0X") ||
           numText.startsWith("0o") || numText.startsWith("0O"))
         throw new CommandParsingException("InvalidNumberLiteral: Invalid number literal: " + text);
-      if (!numText.isEmpty() && Character.isDigit(numText.charAt(0))) {
-        if (numText.chars().allMatch(c -> Character.isDigit(c)))
+      final boolean startsWithDigit = !numText.isEmpty() && Character.isDigit(numText.charAt(0));
+      // a float written without its integer part (.5x) is a malformed number as well: it used to fall through to the
+      // "not a literal" null below, which the caller reads as the literal null (issue #13858)
+      if (startsWithDigit || (numText.length() > 1 && numText.charAt(0) == '.' && Character.isDigit(numText.charAt(1)))) {
+        if (startsWithDigit && numText.chars().allMatch(c -> Character.isDigit(c)))
           throw new CommandParsingException("IntegerOverflow: Integer literal is too large: " + text);
         throw new CommandParsingException("InvalidNumberLiteral: Invalid number literal: " + text);
       }
     }
 
     return null; // Not a literal
+  }
+
+  /**
+   * The text of a number without its digit separators. The grammar lets one underscore stand before any digit
+   * ({@code INTEGER_PART} of the lexer, the first digit after the {@code 0x} / {@code 0o} prefix included) and Neo4j reads
+   * {@code 1_000} as 1000 (issue #13858). Any other placement ({@code 1_}, {@code 1__0}, {@code 1_.5}, {@code 0x1F_}) and any text
+   * that is not a number is returned as it is, so it is refused the way it always was.
+   */
+  private static String stripDigitSeparators(final String text) {
+    if (text.indexOf('_') < 0)
+      return text;
+    final int start = text.charAt(0) == '-' || text.charAt(0) == '+' ? 1 : 0;
+    if (start >= text.length())
+      return text;
+    final char first = text.charAt(start);
+    if (!Character.isDigit(first) && !(first == '.' && start + 1 < text.length() && Character.isDigit(text.charAt(start + 1))))
+      return text;
+    final boolean hex = text.startsWith("0x", start);
+    final StringBuilder stripped = new StringBuilder(text.length());
+    for (int i = 0; i < text.length(); i++) {
+      final char c = text.charAt(i);
+      if (c != '_') {
+        stripped.append(c);
+        continue;
+      }
+      final char previous = text.charAt(i - 1);
+      final boolean afterDigit = hex ? Character.digit(previous, 16) >= 0 : Character.isDigit(previous);
+      final boolean afterPrefix = i == start + 2 && (hex || text.startsWith("0o", start));
+      final boolean beforeDigit = i + 1 < text.length() && (hex ? Character.digit(text.charAt(i + 1), 16) >= 0 : Character.isDigit(text.charAt(i + 1)));
+      if (!beforeDigit || !(afterDigit || afterPrefix))
+        return text;
+    }
+    return stripped.toString();
   }
 
   private static double parseDoubleChecked(final String text) {
@@ -111,6 +148,9 @@ final class LiteralParser {
     try {
       val = Long.parseUnsignedLong(digits, radix);
     } catch (final NumberFormatException e) {
+      // a digit the radix does not have (0x1G, 0x1F_) is a malformed literal, only a run of valid digits is too large
+      if (digits.isEmpty() || digits.chars().anyMatch(c -> Character.digit(c, radix) < 0))
+        throw new CommandParsingException("InvalidNumberLiteral: Invalid number literal: " + originalText);
       throw new CommandParsingException("IntegerOverflow: Integer literal is too large: " + originalText);
     }
     if (negative) {
