@@ -94,17 +94,13 @@ class CypherScalarPropertyAsListTest extends TestHelper {
   void aStoredBinaryValueStaysOneOpaqueValueNotAList() {
     database.transaction(() -> database.command("opencypher", "CREATE (:Bin {b: $b})", Map.of("b", new byte[] { 1, 2, 3 })).close());
 
-    assertBinaryRefused("MATCH (n:Bin) RETURN [x IN n.b | x] AS v", "requires an iterable");
-    assertBinaryRefused("MATCH (n:Bin) RETURN any(x IN n.b WHERE x > 0) AS v", "requires an iterable");
-    assertBinaryRefused("MATCH (n:Bin) RETURN reduce(a = 0, x IN n.b | a + x) AS v", "requires a list");
+    assertRefused("MATCH (n:Bin) RETURN [x IN n.b | x] AS v", Map.of(), "requires an iterable");
+    assertRefused("MATCH (n:Bin) RETURN any(x IN n.b WHERE x > 0) AS v", Map.of(), "requires an iterable");
+    assertRefused("MATCH (n:Bin) RETURN reduce(a = 0, x IN n.b | a + x) AS v", Map.of(), "requires a list");
   }
 
   private void assertRefused(final String query, final Map<String, Object> params, final String message) {
     assertThatThrownBy(() -> one(query, params)).as(query).isInstanceOf(RuntimeException.class).hasMessageContaining(message);
-  }
-
-  private void assertBinaryRefused(final String query, final String message) {
-    assertThatThrownBy(() -> one(query)).as(query).isInstanceOf(RuntimeException.class).hasMessageContaining(message);
   }
 
   private Object one(final String query) {
