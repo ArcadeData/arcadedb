@@ -475,6 +475,10 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final double magnitude = n.doubleValue();
     if (Double.isNaN(magnitude) || magnitude > Integer.MAX_VALUE || magnitude < Integer.MIN_VALUE)
       throw unusableLimit(field, null);
+    // A limit with a fraction is not an integer either: intValue() cut 5.5 to 5 and answered the page of a limit nobody wrote, while
+    // the same value in the query string of GET /query ("?limit=5.5") is refused. 5.0 is the integer 5 and stays accepted.
+    if (magnitude != Math.rint(magnitude))
+      throw unusableLimit(field, null);
     return n.intValue();
   }
 
