@@ -21,6 +21,7 @@ package com.arcadedb.function.sql.text;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.function.FunctionArity;
@@ -267,7 +268,7 @@ public class SQLFunctionSearchIndex extends SQLFunctionAbstract implements Index
     try {
       expr.execute((Identifiable) null, context);
       return false;
-    } catch (final CommandExecutionException e) {
+    } catch (final CommandExecutionException | CommandSemanticException e) {
       // the attribute was refused, or the argument fails for a reason the per-record evaluation reports
       return true;
     } finally {

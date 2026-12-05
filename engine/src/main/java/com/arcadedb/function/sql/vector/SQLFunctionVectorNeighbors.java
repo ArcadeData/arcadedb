@@ -44,6 +44,7 @@ import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RidHashSet;
@@ -212,6 +213,7 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       final var bucketIndexes = member.getIndexesOnBuckets();
       if (bucketIndexes == null || bucketIndexes.length == 0)
         throw new CommandSQLParsingException("Index '" + member.getName() + "' has no bucket indexes");
+      VectorUtils.requireBucketIndexes(member, context.getDatabase(), null);
       final List<LSMVectorIndex> memberIndexes = VectorUtils.collectSubIndexesOnce(bucketIndexes, LSMVectorIndex.class, null);
       if (memberIndexes.isEmpty())
         throw new CommandSQLParsingException("Index '" + member.getName() + "' is not a vector index");
@@ -219,6 +221,9 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
     }
     if (vectorIndexes.isEmpty())
       throw new CommandSQLParsingException("Index '" + name + "' has no vector index left");
+
+    // The read permission of every bucket searched, asked before any of them is
+    SecurityHelper.checkReadOnIndexedBuckets(context.getDatabase(), vectorIndexes);
 
     // A filter that matched nothing is not "no filter" (issue #8959)
     if (allowedRIDs != null && allowedRIDs.isEmpty())
@@ -236,6 +241,8 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       throw new CommandSQLParsingException("Index '" + typeIndex.getName() + "' has no bucket indexes");
     }
 
+    VectorUtils.requireBucketIndexes(typeIndex, context.getDatabase(), allowedBucketIds == null ? null : allowedBucketIds::contains);
+
     // Filter bucket indexes if a specific type was requested, and visit each sub-index at most once. See
     // VectorUtils.collectSubIndexesOnce for why the same sub-index can be listed twice (issue #7057).
     final List<LSMVectorIndex> vectorIndexes = VectorUtils.collectSubIndexesOnce(bucketIndexes, LSMVectorIndex.class,
@@ -249,6 +256,9 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
       throw new CommandSQLParsingException(
           "Index '" + typeIndex.getName() + "' is not a vector index");
     }
+
+    // The read permission of every bucket searched, asked before any of them is
+    SecurityHelper.checkReadOnIndexedBuckets(context.getDatabase(), vectorIndexes);
 
     // Checked after the index is resolved, so a bad index spec stays loud. A filter that matched nothing is not "no filter":
     // no record can satisfy it (issue #8959)
@@ -485,8 +495,9 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
    * <p>
    * The record is read as before where reading it does more than load it: a read listener or trigger on the database or on the
    * type sees (and can veto) every record the search hands out, and an index the calling transaction wrote to answers its own
-   * rows from the transaction, not from the committed locations. The permission to read the bucket is asked by
-   * {@link #neighbourRecord} for each row it makes, as the read did, since no read will ask it for a row that is never loaded.
+   * rows from the transaction, not from the committed locations. The permission to read the buckets is asked before they are
+   * searched ({@link SecurityHelper#checkReadOnIndexedBuckets}), and again by {@link #neighbourRecord} for each row it makes,
+   * as the read did, since no read will ask it for a row that is never loaded.
    * <p>
    * A commit puts its vectors in the index before it publishes its record pages, so a vector the search answers can be of a record
    * that cannot be read yet (issue #13323), and a row made without the read would answer it with no properties. The record of such a
@@ -537,8 +548,7 @@ public class SQLFunctionVectorNeighbors extends SQLFunctionVectorAbstract {
     try {
       if (deferredBy == null)
         return (Document) db.lookupByRID(rid, true);
-      // The check the read makes (LocalBucket.getRecord), for the row being emitted only: a bucket the caller cannot read
-      // fails the query when it contributes a row, not when it was merely searched
+      // The check the read makes (LocalBucket.getRecord), for a row that is made without it
       ((DatabaseInternal) db).checkPermissionsOnFile(rid.getBucketId(), SecurityDatabaseUser.ACCESS.READ_RECORD);
       // A record whose vector a commit in flight put may not be published yet (issue #13323): read now, one that cannot be read is no
       // row of the answer (it costs a candidate, as a committed delete does). Asked first: once the commit concludes the mark goes, after

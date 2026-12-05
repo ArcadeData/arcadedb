@@ -190,7 +190,12 @@ public class LSMTreeIndexCursor implements IndexCursor {
               currentPageBuffer, serializedFromKeys, ascendingOrder ? 2 : 3);
 
           if (!lookupResult.outside) {
-            pageCursors[cursorIdx] = index.newPageIterator(pageId, lookupResult.keyIndex, ascendingOrder);
+            final Runnable afterSeek = index.getAfterRangeSeekForTest();
+            if (afterSeek != null)
+              afterSeek.run();
+            // the walk starts where the seek landed, so it reads the same image of the page: a fresh read can hold an entry a
+            // commit added since, and the position would then point at another key (issue #13925)
+            pageCursors[cursorIdx] = index.newPageIterator(currentPage, lookupResult.keyIndex, ascendingOrder);
             cursorKeys[cursorIdx] = pageCursors[cursorIdx].getKeys();
 
             // #5932: cursorKeys[] comes from a full page-entry deserialization (PageIterator.getKeys()), so it is
@@ -218,7 +223,7 @@ public class LSMTreeIndexCursor implements IndexCursor {
         } else {
           final BasePage currentPage = database.getTransaction()
               .getPageForAbsoluteReads(new PageId(database, index.getFileId(), pageId), index.getPageSize());
-          pageCursors[cursorIdx] = index.newPageIterator(pageId, index.getCount(currentPage), false);
+          pageCursors[cursorIdx] = index.newPageIterator(currentPage, index.getCount(currentPage), false);
         }
 
         if (pageCursors[cursorIdx].hasNext()) {

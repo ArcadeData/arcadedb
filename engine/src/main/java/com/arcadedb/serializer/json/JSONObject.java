@@ -99,6 +99,25 @@ public class JSONObject implements Map<String, Object> {
   }
 
   /**
+   * Parses a document with a reader whose nesting limit is {@code nestingLimit} instead of the default of the JSON library (255
+   * levels). For a document the engine writes itself, which has no nesting limit when it is written, so that what was stored can
+   * be read back.
+   */
+  public JSONObject(final String input, final int nestingLimit) {
+    if (input != null) {
+      try {
+        final JsonReader reader = new JsonReader(new StringReader(input));
+        reader.setStrictness(Strictness.LENIENT);
+        reader.setNestingLimit(nestingLimit);
+        object = JsonParser.parseReader(reader).getAsJsonObject();
+      } catch (Exception e) {
+        throw new JSONException("Invalid JSON object format: " + truncate(input), e);
+      }
+    } else
+      object = new JsonObject();
+  }
+
+  /**
    * A member name is DERIVED from a map key, it is not the key: the engine stores and returns maps keyed by anything (an Integer
    * from a {@code MAP} property, the {@code T} enum of a Gremlin {@code elementMap()}, a {@code null}), and a JSON object can
    * only name a member by text. A {@code null} key is named {@code "null"}, as {@code JsonSerializer.serializeMap} and the Gremlin
@@ -735,9 +754,10 @@ public class JSONObject implements Map<String, Object> {
       if (c == 'e' || c == 'E') {
         long exponent = 0;
         for (int j = i + 1; j < token.length(); j++) {
-          final char d = token.charAt(j);
-          if (d >= '0' && d <= '9') {
-            exponent = exponent * 10 + (d - '0');
+          // THE DIGITS OF EVERY SCRIPT, AS BigDecimal READS THEM
+          final int digit = Character.digit(token.charAt(j), 10);
+          if (digit >= 0) {
+            exponent = exponent * 10 + digit;
             // STOP BEFORE A LONG EXPONENT WRAPS AROUND TO A SMALL ONE (1e18446744073709551617) AND REACHES new BigDecimal(), WHICH REFUSES IT
             if (exponent > MAX_BIG_NUMBER_EXPONENT)
               return false;
