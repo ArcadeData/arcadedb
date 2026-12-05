@@ -24,6 +24,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.TimeoutException;
@@ -1751,6 +1752,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     if (!"key".equalsIgnoreCase(key.toString()))
       throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
 
+    if (!index.supportsOrderedIterations())
+      throw rangeNotSupported(index);
+
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
 
@@ -1820,6 +1824,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
   private IndexCursor createCursor(final BinaryCompareOperator operator, final Object value, final CommandContext context) {
     // TODO: WHAT TO DO WITH ASC ORDER?
+    if (!(operator instanceof EqualsCompareOperator) && !index.supportsOrderedIterations())
+      throw rangeNotSupported(index);
 
     final Object[] values;
     if (!(value instanceof Object[]))
@@ -1857,6 +1863,16 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     } else {
       throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
     }
+  }
+
+  /**
+   * A range on an index without ordered iterations (a HASH index) is the statement's error, as the index target without a
+   * condition is, not a server error (issue #14523).
+   */
+  static CommandSemanticException rangeNotSupported(final Index index) {
+    // the condition is not quoted: a SELECT holds it with its literals already replaced by internal parameters
+    return new CommandSemanticException("Index " + index.getName()
+        + " does not support a range condition on key (>, >=, <, <=, BETWEEN): it has no ordered iterations, so it answers only = and IN");
   }
 
   /**
