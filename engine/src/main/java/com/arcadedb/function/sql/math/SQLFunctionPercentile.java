@@ -131,6 +131,9 @@ public class SQLFunctionPercentile extends SQLAggregatedFunction {
 
     final double lower = lowerValue.doubleValue();
     final double upper = upperValue.doubleValue();
+    if (Double.isInfinite(lower) || Double.isInfinite(upper))
+      // -INF + DIF * (+INF) IS NaN: WEIGHTING EACH END ANSWERS THE INFINITY, AND NaN ONLY BETWEEN -INF AND +INF (ISSUE #14931)
+      return lower * (1 - dif) + upper * dif;
     return lower + dif * (upper - lower);
   }
 
