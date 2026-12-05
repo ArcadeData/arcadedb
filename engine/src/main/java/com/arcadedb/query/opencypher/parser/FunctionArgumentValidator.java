@@ -113,14 +113,23 @@ final class FunctionArgumentValidator {
     // never checked against them. Everything else reached here is a pattern that only uses names (a WHERE predicate,
     // a pattern comprehension) and must agree with the kind each name was declared as (issue #9292).
     private final Set<PathPattern> declaringPatterns;
+    // The CALL { } clause whose body the walk is about to enter, null everywhere else: that body sees only the names it imports, so
+    // the kinds it starts with are not the whole outer scope's (issue #14194)
+    private final SubqueryClause   callSubquery;
 
     private FunctionArgumentChecks(final Map<String, VarType> scope) {
       this(scope, Set.of());
     }
 
     private FunctionArgumentChecks(final Map<String, VarType> scope, final Set<PathPattern> declaringPatterns) {
+      this(scope, declaringPatterns, null);
+    }
+
+    private FunctionArgumentChecks(final Map<String, VarType> scope, final Set<PathPattern> declaringPatterns,
+        final SubqueryClause callSubquery) {
       this.scope = scope;
       this.declaringPatterns = declaringPatterns;
+      this.callSubquery = callSubquery;
     }
 
     @Override
@@ -218,7 +227,40 @@ final class FunctionArgumentValidator {
      */
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement nested) {
-      return new FunctionArgumentChecks(new HashMap<>(scope));
+      if (callSubquery == null)
+        return new FunctionArgumentChecks(new HashMap<>(scope));
+      // A UNION body is entered as a whole and then once per branch, and it is the branch that opens with an importing WITH or not
+      if (nested instanceof UnionStatement)
+        return this;
+      return new FunctionArgumentChecks(importedKinds(nested));
+    }
+
+    /**
+     * A {@code CALL { }} body sees the names it imports and no others, where the three subquery expressions see the whole outer row.
+     * What a pattern of the body uses a name of the outside for, it uses as the kind it has there only when the body imports that
+     * name: otherwise the name is the body's own (a new variable of a pattern comprehension or predicate) and Neo4j answers,
+     * wherever the outer one is a node and the body's a relationship (issue #14194). Importing is the scope clause of the call, with
+     * {@code (*)} for all of them, or the {@code WITH} that opens an implicit-scope body - which keeps only what it names, so the
+     * body opens on the whole scope and the {@code WITH} narrows it; a body with neither imports nothing.
+     */
+    private Map<String, VarType> importedKinds(final CypherStatement branch) {
+      final List<String> imported = callSubquery.getScopeVariables();
+      if (imported == null)
+        return VariableScopeValidator.startsWithImportingWith(branch) ? new HashMap<>(scope) : new HashMap<>();
+      if (imported.size() == 1 && "*".equals(imported.get(0)))
+        return new HashMap<>(scope);
+      final Map<String, VarType> kinds = new HashMap<>();
+      for (final String name : imported) {
+        final VarType kind = scope.get(name);
+        if (kind != null)
+          kinds.put(name, kind);
+      }
+      return kinds;
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forCallSubquery(final SubqueryClause clause) {
+      return new FunctionArgumentChecks(scope, declaringPatterns, clause);
     }
 
     @Override

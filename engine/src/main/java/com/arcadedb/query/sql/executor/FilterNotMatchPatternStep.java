@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 
 public class FilterNotMatchPatternStep extends AbstractExecutionStep {
+  private static final String HEADER = "+ NOT";
 
   private final List<AbstractExecutionStep> subSteps;
 
@@ -182,10 +183,16 @@ public class FilterNotMatchPatternStep extends AbstractExecutionStep {
     final String spaces = ExecutionStepInternal.getIndent(depth, indent);
     final StringBuilder result = new StringBuilder();
     result.append(spaces);
-    result.append("+ NOT (\n");
+    result.append(HEADER).append(" (\n");
     this.subSteps.forEach(x -> result.append(x.prettyPrint(depth + 1, indent)).append("\n"));
     result.append(spaces);
     result.append("  )");
     return result.toString();
+  }
+
+  /** The steps of the pattern are nodes under this step, each described by its own: only the header is this step's. */
+  @Override
+  public String getOwnDescription() {
+    return HEADER;
   }
 }

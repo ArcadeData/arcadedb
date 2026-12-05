@@ -50,6 +50,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -1299,6 +1300,69 @@ class PropertyValueConversionTest {
       assertThat(roundTrip("Ok9110", "i", 12L)).isEqualTo(12);
     }
 
+    /**
+     * Issue #14919: a top-level byte[] is refused by a STRING property, but a list or a map holding one was stored as the text of the
+     * collection, which embeds the array's identity hash ("[[B@5d94a2dc]"). The nested array follows the top-level rule.
+     */
+    @Test
+    void aCollectionOrAMapHoldingAnArrayWithoutTextIsRefusedByAStringProperty() {
+      database.getSchema().createDocumentType("Nested14919").createProperty("s", Type.STRING);
+
+      assertRefused("Nested14919", "s", new ArrayList<>(List.of("hello".getBytes(StandardCharsets.UTF_8))));
+      assertRefused("Nested14919", "s", new LinkedHashMap<>(Map.of("a", "hello".getBytes(StandardCharsets.UTF_8))));
+      assertRefused("Nested14919", "s", new ArrayList<>(List.of(new ArrayList<>(List.of(new byte[] { 1 })))));
+      assertRefused("Nested14919", "s", new ArrayList<>(List.of(new LinkedHashMap<>(Map.of("a", new byte[] { 1 })))));
+      assertRefused("Nested14919", "s", new LinkedHashMap<>(Map.of("a", new ArrayList<>(List.of(new byte[] { 1 })))));
+      assertRefused("Nested14919", "s", new ArrayList<>(List.of(new int[] { 1, 2 })));
+      assertRefused("Nested14919", "s", new ArrayList<>(List.of((Object) new String[] { "a" })));
+
+      assertThat(database.countType("Nested14919", false)).as("nothing was stored").isZero();
+    }
+
+    /**
+     * Issue #14919: the two arrays a STRING property takes at the top level (a long[] / double[] an HTTP request leaves for a nested
+     * list, issue #12896) are written as their content inside a collection or a map too, and a collection or a map without an array
+     * keeps the text it always had.
+     */
+    @Test
+    void aCollectionOrAMapIsStoredInAStringPropertyAsTheTextOfItsContent() {
+      database.getSchema().createDocumentType("Text14919").createProperty("s", Type.STRING);
+
+      assertThat(roundTrip("Text14919", "s", new ArrayList<>(List.of(new long[] { 1, 2 }, new double[] { 1.5 })))).isEqualTo(
+          "[[1, 2], [1.5]]");
+      final Map<String, Object> map = new LinkedHashMap<>();
+      map.put("a", new long[] { 1, 2 });
+      map.put("b", new ArrayList<>(List.of(new double[] { 2.5 })));
+      assertThat(roundTrip("Text14919", "s", map)).isEqualTo("{a=[1, 2], b=[[2.5]]}");
+
+      final List<Object> plain = new ArrayList<>(List.of("a", 1, 1.0));
+      assertThat(roundTrip("Text14919", "s", plain)).isEqualTo(plain.toString());
+      final Map<String, Object> plainMap = new LinkedHashMap<>();
+      plainMap.put("a", 1);
+      plainMap.put("b", new ArrayList<>(List.of("x", 2.0)));
+      plainMap.put("c", null);
+      assertThat(roundTrip("Text14919", "s", plainMap)).isEqualTo(plainMap.toString());
+    }
+
+    /**
+     * Issue #14919: without a property (the STRING key of an index on an undeclared property, issue #11578) a list was already written
+     * as its content, but a map, alone or inside a list, still wrote a nested array as its identity hash.
+     */
+    @Test
+    void aMapHoldingAnArrayIsTheTextOfItsContentWithoutAProperty() {
+      final Map<String, Object> map = new LinkedHashMap<>();
+      map.put("a", new byte[] { 1, 2 });
+      assertThat(Type.convert(database, map, String.class, null)).isEqualTo("{a=[1, 2]}");
+      assertThat(Type.convert(database, new ArrayList<>(List.of(map)), String.class, null)).isEqualTo("[{a=[1, 2]}]");
+      assertThat(Type.canonicalListKey(new ArrayList<>(List.of(map)))).isEqualTo("[{a=[1, 2]}]");
+
+      final Map<String, Object> plainMap = new LinkedHashMap<>();
+      plainMap.put("a", 1.0);
+      assertThat(Type.convert(database, plainMap, String.class, null)).isEqualTo(plainMap.toString());
+      assertThat(Type.canonicalListKey(new ArrayList<>(List.of(plainMap)))).as("a map inside a list key keeps its text")
+          .isEqualTo("[{a=1.0}]");
+    }
+
     @Test
     void indexedAndPlainPropertiesAgree() {
       final DocumentType type = database.getSchema().createDocumentType("Idx9110");
@@ -1476,6 +1540,58 @@ class PropertyValueConversionTest {
 
     private BinarySerializer serializer() {
       return ((DatabaseInternal) database).getSerializer();
+    }
+  }
+
+  /**
+   * Regression for #15235: a number is the epoch milliseconds of a datetime, and a column coarser than the millisecond keeps less of
+   * it. Every other spelling of a value (text, a {@code java.time} value) is truncated to the precision of the property, so the value
+   * the record holds in memory reads back the same once it is written; the number was not, so a key looked up as a number was never
+   * the value the column stored.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class Issue15235EpochMillisecondsAreTruncatedToTheColumn extends TestHelper {
+    // 2024-02-29 13:45:10.123 UTC
+    private static final long EPOCH_MILLIS = 1_709_214_310_123L;
+
+    @Test
+    void aNumberIsTruncatedToThePrecisionOfTheDatetimeColumn() {
+      final DocumentType type = database.getSchema().createDocumentType("Issue15235Epoch");
+      type.createProperty("seconds", Type.DATETIME_SECOND);
+      type.createProperty("millis", Type.DATETIME);
+      type.createProperty("micros", Type.DATETIME_MICROS);
+
+      assertThat(Type.convert(database, EPOCH_MILLIS, LocalDateTime.class, type.getProperty("seconds"))).isEqualTo(
+          LocalDateTime.of(2024, 2, 29, 13, 45, 10));
+      assertThat(Type.convert(database, EPOCH_MILLIS, LocalDateTime.class, type.getProperty("millis"))).isEqualTo(
+          LocalDateTime.of(2024, 2, 29, 13, 45, 10, 123_000_000));
+      assertThat(Type.convert(database, EPOCH_MILLIS, LocalDateTime.class, type.getProperty("micros"))).isEqualTo(
+          LocalDateTime.of(2024, 2, 29, 13, 45, 10, 123_000_000));
+    }
+
+    @Test
+    void aRecordHoldsTheNumberAsItsColumnStoresIt() {
+      final DocumentType type = database.getSchema().createDocumentType("Issue15235Record");
+      type.createProperty("seconds", Type.DATETIME_SECOND);
+      type.createProperty("millis", Type.DATETIME);
+
+      database.transaction(() -> {
+        final MutableDocument doc = database.newDocument("Issue15235Record").set("seconds", EPOCH_MILLIS).set("millis", EPOCH_MILLIS)
+            .save();
+        assertThat(doc.get("seconds")).isEqualTo(LocalDateTime.of(2024, 2, 29, 13, 45, 10));
+        assertThat(doc.get("millis")).isEqualTo(LocalDateTime.of(2024, 2, 29, 13, 45, 10, 123_000_000));
+      });
+
+      // and reads back as it was held
+      database.transaction(() -> {
+        try (final ResultSet rs = database.query("sql", "SELECT FROM Issue15235Record")) {
+          final Result row = rs.next();
+          assertThat(row.<Object>getProperty("seconds")).isEqualTo(LocalDateTime.of(2024, 2, 29, 13, 45, 10));
+          assertThat(row.<Object>getProperty("millis")).isEqualTo(LocalDateTime.of(2024, 2, 29, 13, 45, 10, 123_000_000));
+        }
+      });
     }
   }
 }

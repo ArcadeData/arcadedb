@@ -224,6 +224,68 @@ class MixedPhaseTest {
     phase.check();
   }
 
+  /** Loops whose every ingest batch also removes a batch: a corpus that does not grow (the soak, #13737). */
+  private static final class SteadyLoops implements MixedPhase.Loops {
+    final AtomicLong    removed = new AtomicLong();
+    final AtomicInteger forgot  = new AtomicInteger();
+    volatile boolean    stuck;
+
+    @Override
+    public OperationLoop.Operation open(final String loop, final int thread, final List<AutoCloseable> resources,
+        final AtomicLong answered) {
+      if (!"ingest".equals(loop))
+        return quick(loop, answered);
+      return () -> {
+        if (stuck && thread == 0)
+          pause(30_000);
+        pause(1);
+        removed.addAndGet(MixedPhase.INGEST_BATCH);
+      };
+    }
+
+    @Override
+    public long removed() {
+      return removed.get();
+    }
+
+    @Override
+    public void forget() {
+      forgot.incrementAndGet();
+    }
+  }
+
+  @Test
+  void theExpectationsTakeOffWhatTheLoopsRemoved() throws Exception {
+    final FakeDatabase db = new FakeDatabase(10, 0);
+    final SteadyLoops loops = new SteadyLoops();
+    final MixedPhase phase = phase(10, loops, db);
+    final MixedPhase.Result result = phase.run(Duration.ofMillis(100));
+    assertThat(result.failures()).isEmpty();
+    assertThat(result.latencies().get("ingest").count()).isPositive();
+    // every batch inserted was matched by one removed: the corpus is the base, window after window
+    assertThat(phase.expectedDocs()).isEqualTo(10);
+    assertThat(phase.run(Duration.ofMillis(100)).failures()).isEmpty();
+    assertThat(phase.expectedDocs()).isEqualTo(10);
+    db.points.set(phase.expectedPoints());
+    phase.check();
+  }
+
+  @Test
+  void aLostWindowMakesTheLoopsForgetWhatTheyHold() throws Exception {
+    final FakeDatabase db = new FakeDatabase(10, 0);
+    final SteadyLoops loops = new SteadyLoops();
+    loops.stuck = true;
+    final MixedPhase phase = new MixedPhase(10, loops, db, JOIN_BOUND, Duration.ofSeconds(10));
+    assertThat(phase.run(Duration.ofMillis(100)).failures()).isNotEmpty();
+    assertThat(loops.forgot.get()).isZero();
+
+    loops.stuck = false;
+    assertThat(phase.run(Duration.ofMillis(100)).failures()).isEmpty();
+    // the re-baseline read the counts back, and the loops no longer remove a batch nobody can vouch for
+    assertThat(loops.forgot.get()).isEqualTo(1);
+    assertThat(phase.expectedDocs()).isEqualTo(10);
+  }
+
   @Test
   void theReadBackWaitsForTheCountsToSettleAndDropsLeftoverScratchTypes() throws Exception {
     final AtomicBoolean stuck = new AtomicBoolean(true);
