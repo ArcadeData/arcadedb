@@ -36,6 +36,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -97,10 +98,23 @@ class SecurityDocumentsConfirmationTest {
     assertThat(fixture.security.calls("seedSecurityStateClusterWide")).isEmpty();
   }
 
+  /** An up-to-date answer confirms the caller's documents, which copies that are not confirmed themselves cannot do. */
   @Test
-  void aCatchUpWithMatchingFingerprintsIsStillAnsweredUpToDate() {
+  void aCatchUpWithMatchingFingerprintsIsNotAnsweredUpToDateWhileUnconfirmed() {
     final Fixture fixture = new Fixture();
     fixture.sm.getSecurityCatchUp().afterSnapshotInstall(null, null);
+
+    final ExecutionResponse response = fixture.handler.execute(null, TestServerHelper.securityUser("root"),
+        catchUpRequest(fingerprintsOf(fixture.security)));
+
+    assertThat(response.getCode()).isEqualTo(503);
+    assertThat(new JSONObject(response.getResponse()).getBoolean("upToDate", false)).isFalse();
+    assertThat(fixture.security.calls("seedSecurityStateClusterWide")).isEmpty();
+  }
+
+  @Test
+  void aConfirmedNodeAnswersACatchUpWithMatchingFingerprintsUpToDate() {
+    final Fixture fixture = new Fixture();
 
     final ExecutionResponse response = fixture.handler.execute(null, TestServerHelper.securityUser("root"),
         catchUpRequest(fingerprintsOf(fixture.security)));
@@ -198,6 +212,59 @@ class SecurityDocumentsConfirmationTest {
     final ArcadeStateMachine again = stateMachine();
     again.getSecurityCatchUp().keepForcedSeedIn(stateMachineDirectory.toFile());
     assertThat(again.hasLeaderServiceGap()).isFalse();
+  }
+
+  /**
+   * An attempt that outlives its state machine must not clear the marker: after an in-place restart a replacement state
+   * machine may have written it for an install of its own.
+   */
+  @Test
+  void aClosedCatchUpDoesNotClearTheMarker(@TempDir final Path stateMachineDirectory) {
+    final Path marker = stateMachineDirectory.resolve(SecurityCatchUp.UNCONFIRMED_MARKER);
+    final SecurityCatchUp closed = new SecurityCatchUp();
+    closed.keepForcedSeedIn(stateMachineDirectory.toFile());
+    closed.afterSnapshotInstall(null, null);
+    final long askedAt = closed.installGeneration();
+    closed.close();
+
+    closed.confirmedSince(askedAt);
+
+    assertThat(marker).exists();
+    assertThat(closed.isUnconfirmedSinceInstall()).isTrue();
+  }
+
+  /**
+   * A follower whose catch-up ran out of attempts asks again while its documents are unconfirmed, paced, and never
+   * while it leads or once they are confirmed.
+   */
+  @Test
+  void anUnconfirmedFollowerAsksTheLeaderAgainPaced() {
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create();
+    final FakeRaftHAServer follower = FakeRaftHAServer.detached(server).leader(false);
+    final FakeRaftHAServer leader = FakeRaftHAServer.detached(server).leader(true);
+    final long interval = TimeUnit.MILLISECONDS.toNanos(SecurityCatchUp.UNCONFIRMED_RETRY_INTERVAL_MS);
+
+    try (final SecurityCatchUp catchUp = new SecurityCatchUp()) {
+      assertThat(catchUp.askAgainIfUnconfirmed(server, follower, 1_000L)).as("confirmed: nothing to ask").isFalse();
+
+      catchUp.afterSnapshotInstall(null, null);
+      assertThat(catchUp.askAgainIfUnconfirmed(server, leader, 1_000L)).as("a leader has nobody to ask").isFalse();
+
+      catchUp.takeRequestForTests();
+      assertThat(catchUp.askAgainIfUnconfirmed(server, follower, 1_000L)).as("a request in flight answers for it")
+          .isFalse();
+      catchUp.rearmForTests();
+
+      assertThat(catchUp.askAgainIfUnconfirmed(server, follower, 1_000L)).isTrue();
+      // What the submitted attempt does when it settles without having asked anybody (no Raft plugin here)
+      catchUp.rearmForTests();
+      assertThat(catchUp.askAgainIfUnconfirmed(server, follower, 1_000L + interval - 1)).as("paced").isFalse();
+      assertThat(catchUp.askAgainIfUnconfirmed(server, follower, 1_000L + interval)).isTrue();
+      catchUp.rearmForTests();
+
+      catchUp.confirmedSince(catchUp.installGeneration());
+      assertThat(catchUp.askAgainIfUnconfirmed(server, follower, 1_000L + 4 * interval)).isFalse();
+    }
   }
 
   @Test

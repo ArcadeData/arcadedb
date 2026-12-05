@@ -4518,6 +4518,17 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
     return sm != null && sm.getMembershipSecuritySeeder().rerunOwedSeedIfDue();
   }
 
+  /**
+   * Asks the leader again to confirm this node's security documents while they are unconfirmed since a snapshot
+   * install. See {@link SecurityCatchUp#askAgainIfUnconfirmed}.
+   *
+   * @return whether a request was submitted
+   */
+  boolean askAgainIfSecurityUnconfirmed() {
+    final ArcadeStateMachine sm = getStateMachine();
+    return sm != null && sm.getSecurityCatchUp().askAgainIfUnconfirmed(getServer(), this, System.nanoTime());
+  }
+
   public boolean allPeersSupport(final String capability) {
     return capabilityMonitor.allPeersSupport(capability);
   }

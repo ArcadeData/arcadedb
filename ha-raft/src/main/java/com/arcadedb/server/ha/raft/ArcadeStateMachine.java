@@ -2721,8 +2721,9 @@ public class ArcadeStateMachine extends BaseStateMachine {
   /**
    * Why this node must not publish its own copies of the cluster security documents right now, or {@code null} when it
    * may. The one check every leader-side seed goes through: {@link MembershipSecuritySeeder} asks it before each seed
-   * runs (configuration change, admission, catch-up, owed re-run), and {@link PostSecuritySeedHandler} asks it before a
-   * catch-up whose fingerprints differ, answering 503 so the caller retries.
+   * runs (configuration change, admission, catch-up, owed re-run), and {@link PostSecuritySeedHandler} asks it before it
+   * answers any request, a matching catch-up included (that answer confirms the caller's documents), with a 503 so the
+   * caller retries.
    * <p>
    * Today one condition: the documents have not been confirmed against a leader since the last snapshot install (see
    * {@link SecurityCatchUp#isUnconfirmedSinceInstall}). The snapshot carries none of them, so until then they can be

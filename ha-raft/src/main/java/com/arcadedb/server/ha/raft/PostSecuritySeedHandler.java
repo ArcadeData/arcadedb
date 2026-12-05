@@ -153,6 +153,22 @@ public class PostSecuritySeedHandler extends AbstractServerHttpHandler {
       return new ExecutionResponse(400, new JSONObject().put("error", e.getMessage()).toString());
     }
 
+    // A seed publishes THIS node's documents to every node. While they are not confirmed since a snapshot install they
+    // can be older than the caller's, so nothing is submitted and the caller is told to retry: a catch-up retries with
+    // its own backoff, an admission reports the documents as not seeded. The same check holds back every other seed
+    // this node would run (MembershipSecuritySeeder), and the state hands leadership to a peer that is not in it.
+    //
+    // Before the comparison, not after it: an up-to-date answer is what the caller takes as confirmation of its own
+    // documents, and a match against copies that are not confirmed themselves confirms nothing.
+    final String refusal = raftHAServer.getStateMachine().securitySeedRefusal();
+    if (refusal != null) {
+      LogManager.instance().log(this, Level.WARNING, "Security seed requested for %s and not run: %s", reason, refusal);
+      return new ExecutionResponse(503, new JSONObject()
+          .put("seeded", false)
+          .put("error", "The cluster security seed was not run: " + refusal)
+          .toString());
+    }
+
     if (fingerprints != null && isUpToDate(security.usersFingerprint(), security.groupsFingerprint(),
         security.apiTokensFingerprint(), fingerprints)) {
       LogManager.instance().log(this, Level.FINE,
@@ -162,19 +178,6 @@ public class PostSecuritySeedHandler extends AbstractServerHttpHandler {
           .put("upToDate", true)
           .put("seeded", false)
           .put("failedSeeds", new JSONArray())
-          .toString());
-    }
-
-    // A seed publishes THIS node's documents to every node. While they are not confirmed since a snapshot install they
-    // can be older than the caller's, so nothing is submitted and the caller is told to retry: a catch-up retries with
-    // its own backoff, an admission reports the documents as not seeded. The same check holds back every other seed
-    // this node would run (MembershipSecuritySeeder), and the state hands leadership to a peer that is not in it.
-    final String refusal = raftHAServer.getStateMachine().securitySeedRefusal();
-    if (refusal != null) {
-      LogManager.instance().log(this, Level.WARNING, "Security seed requested for %s and not run: %s", reason, refusal);
-      return new ExecutionResponse(503, new JSONObject()
-          .put("seeded", false)
-          .put("error", "The cluster security seed was not run: " + refusal)
           .toString());
     }
 

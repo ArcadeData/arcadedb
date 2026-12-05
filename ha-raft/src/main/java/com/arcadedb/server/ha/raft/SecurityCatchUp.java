@@ -131,6 +131,9 @@ final class SecurityCatchUp implements AutoCloseable {
    */
   private static final long START_JITTER_MS      = 3_000L;
 
+  /** The least time between two requests {@link #askAgainIfUnconfirmed} submits. */
+  static final long UNCONFIRMED_RETRY_INTERVAL_MS = 30_000L;
+
   /** Latch value meaning nobody holds the once-per-start request. Tokens are always greater than zero. */
   private static final long FREE = 0L;
 
@@ -182,6 +185,14 @@ final class SecurityCatchUp implements AutoCloseable {
   private final AtomicLong         installGeneration   = new AtomicLong();
   /** Where {@link #unconfirmed} is kept across restarts, or null when there is nowhere to keep it. */
   private volatile Path            unconfirmedMarker;
+  /**
+   * Set by {@link #close()}, under the {@link #unconfirmed} lock, and never cleared. An attempt that outlives its state
+   * machine (the close waits for it only so long) must not clear the marker, which a replacement state machine may have
+   * written for an install of its own since.
+   */
+  private          boolean         closedForConfirmation;
+  /** When {@link #askAgainIfUnconfirmed} last submitted a request, in nanoseconds; 0 before the first. */
+  private volatile long            lastUnconfirmedRetryNanos;
   /**
    * The executor's current worker, recorded by its thread factory, so {@link #awaitTermination(long)} can tell by
    * identity that it is running on it (issue #8364). One worker at a time, and one running a task is never replaced.
@@ -451,11 +462,12 @@ final class SecurityCatchUp implements AutoCloseable {
   /**
    * A leader answered this node's catch-up with nothing left uncommitted: in step, or seeded. Clears the unconfirmed
    * state and its marker, unless a snapshot install happened after the attempt recorded {@code generation}, whose
-   * documents that answer does not cover.
+   * documents that answer does not cover, or this instance was closed: the marker it shares with a replacement state
+   * machine may record that one's install.
    */
   void confirmedSince(final long generation) {
     synchronized (unconfirmed) {
-      if (installGeneration.get() != generation || !unconfirmed.get())
+      if (closedForConfirmation || installGeneration.get() != generation || !unconfirmed.get())
         return;
       unconfirmed.set(false);
       final Path marker = unconfirmedMarker;
@@ -476,6 +488,30 @@ final class SecurityCatchUp implements AutoCloseable {
    */
   boolean isUnconfirmedSinceInstall() {
     return unconfirmed.get();
+  }
+
+  /**
+   * Asks the leader again while this node's documents are unconfirmed and no request is in flight, at most every
+   * {@link #UNCONFIRMED_RETRY_INTERVAL_MS}. Without it a catch-up whose attempts all reported documents the leader could
+   * not commit left the state set until the next leader change or install, even after the leader's owed seed had put
+   * the documents back in step. Driven by the capability monitor's schedule on every role; a no-op on the leader, which
+   * has nobody to ask, and one volatile read while the documents are confirmed.
+   *
+   * @return whether a request was submitted
+   */
+  boolean askAgainIfUnconfirmed(final ArcadeDBServer server, final RaftHAServer raft, final long nowNanos) {
+    if (!unconfirmed.get() || server == null || raft == null || raft.isLeader())
+      return false;
+    final long last = lastUnconfirmedRetryNanos;
+    if (last != 0L && nowNanos - last < TimeUnit.MILLISECONDS.toNanos(UNCONFIRMED_RETRY_INTERVAL_MS))
+      return false;
+    // Only while nobody holds the latch: a request in flight, an install's included, answers for this one
+    final long token = tryTakeRequest();
+    if (token == FREE)
+      return false;
+    lastUnconfirmedRetryNanos = nowNanos == 0L ? 1L : nowNanos;
+    submit(token, server, raft, "security documents not confirmed since a snapshot install", false);
+    return true;
   }
 
   private void writeForcedSeedMarker() {
@@ -668,7 +704,7 @@ final class SecurityCatchUp implements AutoCloseable {
         //
         // Those seeds are the way this node's copies WOULD reach the cluster while it leads, so they are held back
         // for as long as its documents are unconfirmed since a snapshot install (isUnconfirmedSinceInstall): every
-        // seed is refused, a catch-up whose fingerprints differ is answered with a retryable 503, and the state
+        // seed is refused, every catch-up request is answered with a retryable 503, and the state
         // counts as a leader service gap, so leadership is handed to a peer that is not in it.
         LogManager.instance().log(this, Level.INFO,
             "This node leads the cluster by the time its security catch-up ran (after %s), so there was no peer "
@@ -746,6 +782,9 @@ final class SecurityCatchUp implements AutoCloseable {
    */
   @Override
   public void close() {
+    synchronized (unconfirmed) {
+      closedForConfirmation = true;
+    }
     executor.shutdownNow();
   }
 
