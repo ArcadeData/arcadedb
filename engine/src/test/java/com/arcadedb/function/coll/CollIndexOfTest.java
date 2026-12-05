@@ -25,10 +25,10 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Issue #13814: {@code apoc.coll.indexOf} answers -1 for a null value, and for a null list, as APOC does: a value that is not in the
- * list. ArcadeDB's own {@code coll.indexOf} keeps answering null for them (issue #3445).
+ * coll.indexOf and apoc.coll.indexOf. Issue #13814: {@code apoc.coll.indexOf} answers -1 for a null value, and for a null list, as
+ * APOC does: a value that is not in the list. ArcadeDB's own {@code coll.indexOf} keeps answering null for them (issue #3445).
  */
-class Issue13814CollIndexOfNullTest extends TestHelper {
+class CollIndexOfTest extends TestHelper {
 
   @Test
   void apocAnswersMinusOneForANullValue() {
@@ -54,8 +54,18 @@ class Issue13814CollIndexOfNullTest extends TestHelper {
     assertThat(value("RETURN coll.indexOf([1, 2], 2) AS v")).isEqualTo(1L);
   }
 
+  @Test
+  void sqlReachesTheApocAnswerToo() {
+    assertThat(value("sql", "SELECT apoc.coll.indexOf([1, 2, 3], null) AS v")).isEqualTo(-1L);
+    assertThat(value("sql", "SELECT apoc.coll.indexOf([1, 2, 3], 3) AS v")).isEqualTo(2L);
+  }
+
   private Object value(final String query) {
-    try (final ResultSet rs = database.query("opencypher", query)) {
+    return value("opencypher", query);
+  }
+
+  private Object value(final String language, final String query) {
+    try (final ResultSet rs = database.query(language, query)) {
       final Object value = rs.next().getProperty("v");
       return value instanceof Number n ? (Object) n.longValue() : value;
     }
