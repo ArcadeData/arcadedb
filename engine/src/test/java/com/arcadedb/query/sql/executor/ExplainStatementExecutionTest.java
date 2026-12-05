@@ -296,12 +296,11 @@ class ExplainStatementExecutionTest extends TestHelper {
    * <p>
    * Uses {@code INSERT}, not {@code UPDATE}/{@code DELETE}: reaching this path at all requires
    * {@code Statement.refersToParent()} on the wrapped statement, which {@code UpdateStatement},
-   * {@code DeleteStatement}, {@code CreateVertexStatement}, {@code CreateEdgeStatement} and
-   * {@code DDLStatement} have never implemented - {@code LET $x = (UPDATE ...)} throws
-   * {@code UnsupportedOperationException} regardless of EXPLAIN, so those aren't a silent-write
-   * risk here, just a pre-existing, unrelated gap out of scope for this fix.
-   * {@code InsertStatement.refersToParent()} already returns {@code false}, so INSERT is the one
-   * write statement that actually reaches {@code ExplainExecutionPlan} through this path today.
+   * {@code DeleteStatement} and {@code DDLStatement} do not implement - {@code LET $x = (UPDATE ...)} is
+   * refused as a sub-query regardless of EXPLAIN (issue #14755), so those aren't a silent-write risk here.
+   * {@code InsertStatement}, {@code CreateVertexStatement} and {@code CreateEdgeStatement} answer it, so they are the
+   * write statements that actually reach {@code ExplainExecutionPlan} through this path
+   * ({@code NonSelectSubStatementTest} covers the CREATE VERTEX one).
    */
   @Test
   void explainInsertInsideSelectLetDoesNotExecuteWrite() {

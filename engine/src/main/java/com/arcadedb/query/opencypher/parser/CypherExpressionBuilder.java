@@ -1652,7 +1652,7 @@ class CypherExpressionBuilder {
         spelling.append(' ');
       spelling.append(ctx.vectorCoordinateType().getChild(i).getText().toUpperCase(Locale.ROOT));
     }
-    final String coordinateType = CypherTypeName.canonical(spelling.toString());
+    final String coordinateType = CypherTypeName.canonicalCoordinate(spelling.toString());
     args.add(new LiteralExpression(coordinateType, coordinateType));
     return new FunctionCallExpression("vector.create", args, false);
   }

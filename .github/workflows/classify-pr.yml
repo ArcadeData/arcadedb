@@ -56,7 +56,9 @@ jobs:
   # A job `if:` cannot see the PR on a dispatch and cannot call the API, so this job fetches the PR
   # and decides. Every later job runs only when it says run=true, so none depends on a skipped one.
   gate:
-    runs-on: ubuntu-latest
+    # Pull requests of the bulk accounts are never built, scanned or reviewed here: they are not merged (their issues are fixed in groups).
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'pull_request_target' || !contains(fromJSON('["shaunpatterson","iklas-titan","ruispereira"]'), github.event.pull_request.user.login) }}
+    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
     timeout-minutes: 5
     permissions:
       contents: read
@@ -140,7 +142,7 @@ jobs:
   classify:
     needs: gate
     if: needs.gate.outputs.run == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
     timeout-minutes: 30
     permissions:
       contents: read
@@ -276,6 +278,11 @@ jobs:
           # unless they are allow-listed here. It is honoured only because github_token is set. The
           # containment is the tool list below and the read-only permissions above, not the actor.
           allowed_non_write_users: "*"
+          # Since v1.0.290 the action skips every pull_request_target run from a fork unless this is
+          # set, and the classifier then returns no verdict on every contributor PR. The containment is
+          # the same as above: the base branch is checked out (never the PR head), the PR reaches the
+          # model only as three data files, and the model has Read/Grep/Glob and nothing else.
+          allow_fork_prs: "true"
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ needs.gate.outputs.number }}
@@ -402,7 +409,7 @@ jobs:
   apply:
     needs: [gate, classify]
     if: always() && needs.gate.outputs.run == 'true' && !cancelled()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim   # a small job: a separate runner pool, so it never queues behind the full CI
     timeout-minutes: 10
     permissions:
       contents: read
@@ -440,6 +447,9 @@ jobs:
           CLASSIFY_RESULT: ${{ needs.classify.result }}
           DECISION_SAVED: ${{ needs.classify.outputs.decision_saved }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run != false }}
+          # Optional regular expression (a repository variable; unset means none): the review of a PR of this repository
+          # whose head branch matches it is limited to what the code does (see withholdPurpose in the apply script).
+          WITHHOLD_HEAD_REF: ${{ vars.CLASSIFY_PR_WITHHOLD_HEAD_REF }}
         with:
           # Label names, colours and the marker prefix live in .github/scripts/issue-workflow-config.js;
           # the cases in .github/scripts/tests/test-pr-workflow-scripts.js pin them.
