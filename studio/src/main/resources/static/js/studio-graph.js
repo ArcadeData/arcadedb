@@ -136,7 +136,7 @@ function exportGraph(format) {
       break;
 
     case "json":
-      var json = JSON.parse(JSON.stringify(globalResultset));
+      var json = studioParseJson(JSON.stringify(globalResultset));
       json.records = [];
       json.settings = globalGraphSettings;
       var jsonBlob = new Blob([JSON.stringify(json)], { type: "application/javascript;charset=utf-8" });
