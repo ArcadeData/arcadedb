@@ -247,6 +247,7 @@ public class SelectExecutionPlanner {
     info.groupBy = this.statement.getGroupBy() == null ? null : this.statement.getGroupBy().copy();
     info.orderBy = this.statement.getOrderBy() == null ? null : this.statement.getOrderBy().copy();
     info.unwind = this.statement.getUnwind() == null ? null : this.statement.getUnwind().copy();
+    resolveSelectListPositions(context);
     info.skip = this.statement.getSkip();
     info.limit = this.statement.getLimit();
     // Only the statement's own clause. SELECT used to synthesize a Timeout out of arcadedb.command.timeout when
@@ -274,6 +275,56 @@ public class SelectExecutionPlanner {
     info.writtenGroupBy = info.groupBy;
 
     initFacets(context);
+  }
+
+  /**
+   * An integer literal in ORDER BY or GROUP BY is a position in the select list ({@code ORDER BY 2 DESC}, {@code GROUP BY 1}), as in
+   * SQL-92. It was read as a constant key, so {@code ORDER BY 1} returned the rows unsorted and {@code GROUP BY 1} put every row in one
+   * group; BI tools, ORMs and dbt models that talk the Postgres protocol write {@code GROUP BY 1 ORDER BY 1}. ORDER BY then sorts by the
+   * column that item gives the row, as {@code ORDER BY <alias>} does, and GROUP BY groups by the item's expression. A position outside the
+   * list, or one counted in a select list that is not explicit (no projection, {@code *}), is refused: there is no column to use.
+   * Works on the statement's copies of the clauses, so the cached statement keeps what the user wrote.
+   */
+  private void resolveSelectListPositions(final CommandContext context) {
+    if (info.orderBy != null && info.orderBy.getItems() != null)
+      for (final OrderByItem item : info.orderBy.getItems()) {
+        final Long position = selectListPosition(item.expression);
+        if (position == null)
+          continue;
+        final ProjectionItem column = selectListItem("ORDER BY", position);
+        item.expression = null;
+        item.setAlias(column.getProjectionAliasAsString());
+      }
+
+    if (info.groupBy != null)
+      for (int i = 0; i < info.groupBy.getItems().size(); i++) {
+        final Long position = selectListPosition(info.groupBy.getItems().get(i));
+        if (position == null)
+          continue;
+        final ProjectionItem column = selectListItem("GROUP BY", position);
+        if (column.isAggregate(context))
+          throw new CommandExecutionException("GROUP BY position " + position + " is an aggregate function of the select list");
+        info.groupBy.getItems().set(i, column.getExpression().copy());
+      }
+  }
+
+  /** The value of {@code expression} when it is a bare integer literal, otherwise null. */
+  private static Long selectListPosition(final Expression expression) {
+    if (expression != null && expression.getMathExpression() instanceof final BaseExpression base && base.number != null
+        && base.identifier == null && base.modifier == null && base.inputParam == null && base.string == null && base.expression == null
+        && (base.number.getValue() instanceof Integer || base.number.getValue() instanceof Long))
+      return base.number.getValue().longValue();
+    return null;
+  }
+
+  private ProjectionItem selectListItem(final String clause, final long position) {
+    final List<ProjectionItem> items = info.projection == null ? null : info.projection.getItems();
+    if (items == null || items.isEmpty() || items.stream().anyMatch(ProjectionItem::isAll))
+      throw new CommandExecutionException(
+          clause + " position " + position + " needs an explicit select list: name the columns instead of * or no projection");
+    if (position < 1 || position > items.size())
+      throw new CommandExecutionException(clause + " position " + position + " is not in the select list (" + items.size() + " columns)");
+    return items.get((int) position - 1);
   }
 
   /**
