@@ -145,10 +145,14 @@ public class Console {
 // feed it a safe dummy input stream so it never traps System.in monitor locks.
         java.io.InputStream inputStream = systemTerminal ? System.in : new ByteArrayInputStream(new byte[0]);
 
+        // THE NATIVE (JNI) PROVIDER BUILDS A NON-SYSTEM TERMINAL ON A PSEUDO-TERMINAL WHOSE OUTPUT A BACKGROUND PUMP THREAD COPIES TO
+        // System.out: terminal.close() STOPS THAT THREAD, SO WHAT THE LAST COMMANDS WROTE WAS CUT OFF, MID-LINE, WHENEVER STDOUT IS A
+        // PIPE OR A FILE. WITHOUT IT THE TERMINAL IS AN ExternalTerminal, WHICH WRITES SYNCHRONOUSLY. THE NATIVE PROVIDER IS ONLY
+        // NEEDED FOR THE REAL TERMINAL
         terminal = TerminalBuilder.builder()
                 .system(systemTerminal)
                 .streams(inputStream, System.out) // Use decoupled stream
-                .jni(true)
+                .jni(systemTerminal)
                 .build();
 
 
