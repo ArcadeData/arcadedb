@@ -79,6 +79,7 @@ import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.opencypher.ast.ConditionalStatement;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsComponents;
 import com.arcadedb.query.opencypher.query.CypherRoutineCommands;
 import com.arcadedb.query.opencypher.query.CypherSchemaCommands;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
@@ -727,8 +728,8 @@ public class BoltNetworkExecutor extends Thread {
    */
   private Map<String, Object> buildHelloSuccessMetadata() {
     final Map<String, Object> metadata = new LinkedHashMap<>();
-    metadata.put("server", "Neo4j/5.26.0 compatible (ArcadeDB " + Constants.getRawVersion() + ")");
-    metadata.put("connection_id", "bolt-" + Thread.currentThread().getId());
+    metadata.put("server", "Neo4j/" + DbmsComponents.NEO4J_COMPATIBLE_VERSION + " compatible (ArcadeDB " + Constants.getRawVersion() + ")");
+    metadata.put("connection_id", "bolt-" + Thread.currentThread().threadId());
     return metadata;
   }
 
@@ -2180,11 +2181,13 @@ public class BoltNetworkExecutor extends Thread {
   private boolean handleSystemQuery(final String query, final BoltQueryStream stream) throws IOException {
     final String normalized = BoltSystemProcedures.normalize(query);
 
-    if (BoltSystemProcedures.isSystemCall(normalized, "dbms.components")) {
-      // CALL dbms.components() - returns server version info
-      stream.fields = List.of("name", "versions", "edition");
-      stream.syntheticResults = new ArrayList<>();
-      stream.syntheticResults.add(List.of("Neo4j Kernel", List.of("5.26.0"), "community"));
+    final BoltSystemProcedures.Served system = BoltSystemProcedures.serveSystemProcedure(database, normalized);
+    if (system != null) {
+      // CALL dbms.components() / dbms.info() / db.ping() / dbms.clientConfig(): answered from CypherProcedureRegistry, the same
+      // entries the engine runs for these calls in any other position and over HTTP and gRPC (issue #13719). A null answer
+      // means the call carries arguments, which the engine reports as the arity error it reports for every other client.
+      stream.fields = system.fields();
+      stream.syntheticResults = system.rows();
       return true;
 
     } else if (BoltSystemProcedures.isShowDatabasesQuery(normalized) || BoltSystemProcedures.isSystemCall(normalized, "dbms.showdatabase")
@@ -2226,26 +2229,7 @@ public class BoltNetworkExecutor extends Thread {
       stream.syntheticResults.add(userRecord);
       return true;
 
-    } else if (BoltSystemProcedures.isSystemCall(normalized, "dbms.info")) {
-      // CALL dbms.info() - returns basic server info
-      stream.fields = List.of("id", "name", "creationDate");
-      stream.syntheticResults = new ArrayList<>();
-      stream.syntheticResults.add(List.of("arcadedb-" + server.getServerName(), server.getServerName(), ""));
-      return true;
-
-    } else if (BoltSystemProcedures.isSystemCall(normalized, "db.ping")) {
-      // CALL db.ping() - health check
-      stream.fields = List.of("success");
-      stream.syntheticResults = new ArrayList<>();
-      stream.syntheticResults.add(List.of(true));
-      return true;
-
-    } else if (BoltSystemProcedures.isSystemCall(normalized, "dbms.clientconfig")) {
-      // CALL dbms.clientConfig() - client configuration
-      stream.fields = List.of("name", "value");
-      stream.syntheticResults = new ArrayList<>();
-      return true;
-
+    // dbms.components, dbms.info, db.ping and dbms.clientConfig are registry procedures (#13719): the engine answers them
     } else if (BoltSystemProcedures.isShowRoutinesQuery(normalized)) {
       // SHOW PROCEDURES / SHOW [ALL | BUILT IN | USER DEFINED] FUNCTIONS: the rows are the engine's, from its registries (#13541), plus
       // the dbms.* and db.ping calls this layer answers itself. Served here rather than run as a query so the columns are reported
