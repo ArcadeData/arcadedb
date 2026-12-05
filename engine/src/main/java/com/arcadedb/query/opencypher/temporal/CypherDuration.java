@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.temporal;
 
 import com.arcadedb.exception.ArithmeticErrorException;
+import com.arcadedb.schema.Type;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -300,15 +301,14 @@ public class CypherDuration implements CypherTemporalValue {
   }
 
   /**
-   * The whole value of a map field. A floating point number outside the long range has no fraction and so reaches the
-   * integral paths, where {@code longValue()} would saturate at {@code Long.MAX_VALUE} without a word: it overflows instead.
+   * The whole value of a map field. A number outside the long range has no fraction and so reaches the integral paths, where
+   * {@code longValue()} would saturate a floating point number at {@code Long.MAX_VALUE} and wrap a BigDecimal or a BigInteger
+   * (a JSON parameter past 2^63, or a sum() past the long range) to its low 64 bits, without a word: it overflows instead
+   * (issue #14645).
    */
   private static long longOf(final Number number) {
-    if (number instanceof Double || number instanceof Float) {
-      final double d = number.doubleValue();
-      if (d < -0x1p63 || d >= 0x1p63)
-        throw new ArithmeticException("long overflow: " + number);
-    }
+    if (Type.isBeyondLongRange(number))
+      throw new ArithmeticException("long overflow: " + number);
     return number.longValue();
   }
 
