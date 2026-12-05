@@ -385,6 +385,59 @@ class CypherProcedureReadBeforeSubqueryWriteIssue15274Test extends TestHelper {
   }
 
   @Test
+  void aFunctionInsideTheArgumentOfAScalarFunctionStillReadsTheEntity() {
+    final String query = """
+        MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
+        CALL probe15274.k5(%s) YIELD values
+        SET r.seen = true
+        RETURN count(*) AS c""";
+    // toJson reads every key of r, whatever size() makes of its answer
+    assertThat(explain(query.formatted("size(apoc.convert.toJson(head([r])))"))).contains("EAGER");
+    assertThat(explain(query.formatted("size(apoc.convert.toJson(r))"))).contains("EAGER");
+    // the entity handed as it is, alone or in a list literal, is only counted or identified
+    assertThat(explain(query.formatted("size([r, r])"))).doesNotContain("EAGER");
+  }
+
+  @Test
+  void theAliasOfAScalarFunctionAnswerHoldsNoEntityAndKeepsTheWriteStreaming() {
+    final String query = """
+        MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
+        WITH r, %s AS i
+        CALL probe15274.k5(i) YIELD values
+        SET r.seen = true
+        RETURN count(*) AS c""";
+    assertThat(explain(query.formatted("id(r)"))).doesNotContain("EAGER");
+    assertThat(explain(query.formatted("size([r])"))).doesNotContain("EAGER");
+    // an alias of the entity itself is the entity
+    assertThat(explain(query.formatted("r"))).contains("EAGER");
+  }
+
+  @Test
+  void aFunctionOfAScalarImportedByASubqueryBodyKeepsTheWriteStreaming() {
+    final String query = """
+        UNWIND [1, 2, 3] AS i
+        CALL (i) {
+          RETURN toString(i) AS s
+        }
+        MATCH (n:Probe {id: 0})
+        SET n.seen = i
+        RETURN count(*) AS c""";
+    assertThat(explain(query)).doesNotContain("EAGER");
+    // the body binds i to a relationship before the function is handed it
+    final String rebound = """
+        UNWIND [1, 2, 3] AS i
+        CALL (i) {
+          MATCH (:Probe)-[r:LINK]->(:Probe)
+          WITH r AS i
+          RETURN toString(i) AS s
+        }
+        MATCH (n:Probe {id: 0})
+        SET n.seen = true
+        RETURN count(*) AS c""";
+    assertThat(explain(rebound)).contains("EAGER");
+  }
+
+  @Test
   void aScalarImportedByASubqueryBodyKeepsTheWriteStreaming() {
     // a batch of plain values handed through CALL (row) { CALL proc(row) } holds no record: no barrier before the write
     final String query = """
