@@ -23,6 +23,7 @@ import com.arcadedb.bolt.structure.BoltStructureMapper;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * RUN message for executing Cypher queries.
@@ -30,6 +31,11 @@ import java.util.Map;
  * Fields: query (String), parameters (Map), extra (Map)
  */
 public class RunMessage extends BoltMessage {
+  private static final String   REDACTED          = "***";
+  // The statements of user management are short; a longer one is classified by a plain scan for the words, which bounds the regex work on client input
+  private static final int      MAX_SECRET_STATEMENT_LENGTH = 4096;
+  // CREATE/ALTER USER ... PASSWORD: the statement carries a secret, as a literal or as the value of a parameter
+  private static final Pattern  PASSWORD_STATEMENT = Pattern.compile("(?is)\\b(?:create|alter)\\b.*?\\buser\\b.*?\\bpassword\\b");
   private final String              query;
   private final Map<String, Object> extra;
   // Until the first getParameters() call of a parsed message these are the parameters as the request decoded them. A
@@ -89,8 +95,36 @@ public class RunMessage extends BoltMessage {
     writer.writeMap(extra);
   }
 
+  /**
+   * The statement and its parameters as they may be written to a log. A statement that sets a user's password ({@code CREATE USER} /
+   * {@code ALTER USER} ... {@code PASSWORD}, or one too long to be classified that talks of the three) is logged as
+   * {@code <password statement omitted>} with the names of its parameters and none of their values: no redaction is attempted on its text,
+   * because a pattern cannot tell a string literal from a quote in a comment or in a backquoted name ({@code CREATE USER `a'` SET PASSWORD
+   * 'secret' SET HOME DATABASE `'b`}), and every such bypass writes the password to the log. Like the credentials of a HELLO (issue #6801),
+   * the password would otherwise reach the log of an operator who turned {@code arcadedb.bolt.debug} on to troubleshoot (issue #13593).
+   */
+  public static String loggable(final String query, final Map<String, Object> parameters) {
+    if (query == null)
+      return "query='" + query + "', parameters=" + parameters;
+    final boolean classified = query.length() > MAX_SECRET_STATEMENT_LENGTH ?
+        mentions(query, "password") && mentions(query, "user") && (mentions(query, "create") || mentions(query, "alter")) :
+        PASSWORD_STATEMENT.matcher(query).find();
+    if (!classified)
+      return "query='" + query + "', parameters=" + parameters;
+    return "query=<password statement omitted>, parameters="
+        + (parameters == null || parameters.isEmpty() ? parameters : "{" + String.join(", ", parameters.keySet()) + ": " + REDACTED + "}");
+  }
+
+  private static boolean mentions(final String text, final String word) {
+    final int last = text.length() - word.length();
+    for (int i = 0; i <= last; i++)
+      if (text.regionMatches(true, i, word, 0, word.length()))
+        return true;
+    return false;
+  }
+
   @Override
   public String toString() {
-    return "RUN{query='" + query + "', parameters=" + parameters + ", extra=" + extra + "}";
+    return "RUN{" + loggable(query, parameters) + ", extra=" + extra + "}";
   }
 }
