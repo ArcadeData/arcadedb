@@ -205,6 +205,23 @@ public class CypherExecutionPlanner {
             if (node.getVariable() != null && node.hasLabels())
               labeledVariables.add(node.getVariable());
 
+    // A relationship variable that two fixed-length hops name denotes one relationship: the second hop keeps only the rows whose
+    // relationship is the bound one, in the direction and with the endpoint labels it declares. The logical plan lowers every hop as an
+    // independent expansion and the ExpandInto of the second one sets the variable again, so rows came out twice and an edge of another
+    // identity or direction replaced the bound one (issue #14044). The step path compares the bound edge (MatchRelationshipStep).
+    // A variable-length hop is not concerned: the variable is a list there, and VarLengthExpand matches the list an earlier clause
+    // bound (issue #9828).
+    final Set<String> relationshipVariables = new HashSet<>();
+    for (final MatchClause match : statement.getMatchClauses())
+      if (match.hasPathPatterns())
+        for (final PathPattern path : match.getPathPatterns())
+          for (int ri = 0; ri < path.getRelationshipCount(); ri++) {
+            final RelationshipPattern relationship = path.getRelationship(ri);
+            if (!relationship.isVariableLength() && relationship.getVariable() != null
+                && !relationshipVariables.add(relationship.getVariable()))
+              return false;
+          }
+
     // Check for OPTIONAL MATCH, unlabeled nodes, and disconnected patterns
     for (final MatchClause match : statement.getMatchClauses()) {
       if (match.isOptional())
