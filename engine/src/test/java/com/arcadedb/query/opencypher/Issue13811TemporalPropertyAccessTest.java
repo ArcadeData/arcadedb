@@ -23,6 +23,12 @@ import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.util.Map;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -73,6 +79,47 @@ class Issue13811TemporalPropertyAccessTest extends TestHelper {
   }
 
   @Test
+  void anUnknownFieldThroughASubscriptIsATypeError() {
+    assertThatThrownBy(() -> single("RETURN datetime('2020-01-01T00:00:00')['name'] AS v"))
+        .isInstanceOf(TypeMismatchException.class)
+        .hasMessageContaining("No such field: name");
+    assertThatThrownBy(() -> single("RETURN duration('PT1H')['name'] AS v"))
+        .isInstanceOf(TypeMismatchException.class)
+        .hasMessageContaining("No such field: name");
+  }
+
+  @Test
+  void aKnownFieldThroughASubscriptAnswersTheField() {
+    assertThat(single("RETURN datetime('2020-01-01T00:00:00')['year'] AS v")).isEqualTo(2020L);
+    assertThat(single("RETURN date('2020-03-01')['month'] AS v")).isEqualTo(3L);
+    assertThat(single("RETURN duration('P1Y2M')['months'] AS v")).isEqualTo(14L);
+  }
+
+  @Test
+  void anUnknownFieldOfATemporalParameterIsATypeError() {
+    final Map<String, Object> params = Map.of("p", LocalDateTime.of(2020, 1, 1, 0, 0), "z",
+        ZonedDateTime.of(2020, 1, 1, 0, 0, 0, 0, ZoneId.of("UTC")), "d", LocalDate.of(2020, 1, 1));
+
+    for (final String query : new String[] { "RETURN $p.name AS v", "RETURN $z.name AS v", "RETURN $d.name AS v",
+        "RETURN $p['name'] AS v" })
+      assertThatThrownBy(() -> single(query, params))
+          .as(query)
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("No such field: name");
+  }
+
+  @Test
+  void aKnownFieldOfATemporalParameterAnswersTheField() {
+    final Map<String, Object> params = Map.of("p", LocalDateTime.of(2020, 1, 1, 0, 0), "z",
+        ZonedDateTime.of(2020, 1, 1, 0, 0, 0, 0, ZoneId.of("UTC")), "d", LocalDate.of(2020, 1, 1));
+
+    assertThat(single("RETURN $p.year AS v", params)).isEqualTo(2020L);
+    assertThat(single("RETURN $z.year AS v", params)).isEqualTo(2020L);
+    assertThat(single("RETURN $d.year AS v", params)).isEqualTo(2020L);
+    assertThat(single("RETURN $p['year'] AS v", params)).isEqualTo(2020L);
+  }
+
+  @Test
   void aTemporalWithoutTheFieldAskedForKeepsItsOwnError() {
     // date() built from a time reads the year of a value that has none: the error is the one of date(), not one about a field.
     assertThatThrownBy(() -> single("RETURN date(time('10:00:00')) AS v"))
@@ -81,6 +128,12 @@ class Issue13811TemporalPropertyAccessTest extends TestHelper {
 
   private Object single(final String query) {
     try (final ResultSet rs = database.command("opencypher", query)) {
+      return rs.next().getProperty("v");
+    }
+  }
+
+  private Object single(final String query, final Map<String, Object> params) {
+    try (final ResultSet rs = database.command("opencypher", query, params)) {
       return rs.next().getProperty("v");
     }
   }

@@ -18,6 +18,8 @@
  */
 package com.arcadedb.query.opencypher.temporal;
 
+import com.arcadedb.exception.TypeMismatchException;
+
 /**
  * Common interface for all OpenCypher temporal value types.
  * Temporal values support property access (e.g., date.year, time.hour)
@@ -44,12 +46,12 @@ public interface CypherTemporalValue extends Comparable<CypherTemporalValue> {
    *
    * @return the value of the field
    *
-   * @throws com.arcadedb.exception.TypeMismatchException if the temporal value has no such field
+   * @throws TypeMismatchException if the temporal value has no such field
    */
   default Object getTemporalPropertyOrThrow(final String name) {
     final Object value = getTemporalProperty(name);
     if (value == null)
-      throw new com.arcadedb.exception.TypeMismatchException("No such field: " + name);
+      throw new TypeMismatchException("No such field: " + name);
     return value;
   }
 
