@@ -102,6 +102,10 @@ import java.util.Set;
  * type, one after the other ({@link EdgeIndexSeedPlanner#planSeeks}); the relationship's inline property map, which no filter above
  * the step re-applies, is checked on each edge here; and so are the labels and inline properties of the endpoints, which let the
  * seek answer {@code (n:Entity)-[e:T]->(m:Entity)} instead of a scan of every Entity and an expansion of every edge.
+ * <p>
+ * Since issue #13268 the hop may be undirected, {@code (n:Entity)-[e:T]-(m:Entity)}: each edge found is bound once in each order of
+ * its endpoints, the written order first, and a self-loop once, which is what the expansion of an undirected pattern answers. The
+ * labels and inline properties of the endpoints are checked in each order.
  */
 public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   /** One seek per relationship type of the pattern, walked in order. */
@@ -332,10 +336,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
             if (!edge.getType().instanceOf(seek.edgeType()))
               continue;
 
-            final ResultInternal result = bindEdge(edge, direction, sourceVariable, relationshipVariable, targetVariable,
-                selfLoopOnly, relationshipProperties, sourceFilter, targetFilter, context);
-            if (result != null)
-              buffer.add(result);
+            bindEdge(edge, direction, sourceVariable, relationshipVariable, targetVariable, selfLoopOnly, relationshipProperties,
+                sourceFilter, targetFilter, context, buffer);
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
@@ -396,57 +398,71 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
   }
 
   /**
-   * The row of one edge a seek found, or null when the pattern rejects it: the endpoints bound from the edge in the written
-   * direction, after the checks no filter above the seek re-applies (the self-loop a repeated endpoint variable asks for, the
-   * relationship's inline map, the endpoints' labels and inline maps). Shared by the seek by index and the seek by id
-   * ({@link MatchEdgeByIdStep}).
+   * Adds to {@code into} the rows of one edge a seek found, none when the pattern rejects it: the endpoints bound from the edge in
+   * the written direction, after the checks no filter above the seek re-applies (the self-loop a repeated endpoint variable asks
+   * for, the relationship's inline map, the endpoints' labels and inline maps). An undirected hop binds the edge in both orders of
+   * its endpoints, a self-loop once, as the expansion of an undirected pattern does (issue #13268). Shared by the seek by index and
+   * the seek by id ({@link MatchEdgeByIdStep}).
    */
-  static ResultInternal bindEdge(final Edge edge, final Direction direction, final String sourceVariable,
+  static void bindEdge(final Edge edge, final Direction direction, final String sourceVariable,
       final String relationshipVariable, final String targetVariable, final boolean selfLoopOnly,
       final Map<String, Object> relationshipProperties, final EdgeIndexSeedPlanner.EndpointFilter sourceFilter,
-      final EdgeIndexSeedPlanner.EndpointFilter targetFilter, final CommandContext context) {
+      final EdgeIndexSeedPlanner.EndpointFilter targetFilter, final CommandContext context, final List<Result> into) {
     try {
       // A repeated endpoint variable constrains the hop to self-loops. This reads the two RIDs the edge carries rather than
       // resolving the vertex records, so a rejected edge costs no extra load - but getOut()/getIn() still lazy-load the EDGE's
       // own content, so the comparison has to sit under the dangling-entry guard.
-      if (selfLoopOnly && !edge.getOut().equals(edge.getIn()))
-        return null;
+      final boolean selfLoop = edge.getOut().equals(edge.getIn());
+      if (selfLoopOnly && !selfLoop)
+        return;
 
       // The inline map is a filter only the seek applies: the WHERE above does not hold it (issue #11481). It also
       // decides what the index key conversion let through, a '5' found by the key 5
       if (relationshipProperties != null && !InlineProperties.matches(edge, relationshipProperties, EMPTY_RESULT, context))
-        return null;
+        return;
 
-      final ResultInternal result = new ResultInternal();
-      if (relationshipVariable != null && !relationshipVariable.isEmpty())
-        result.setProperty(relationshipVariable, edge);
-
-      // An endpoint the pattern does not label is checked by no type up front (requireReadable asks the labels only), and it is bound
-      // without its record being read through its bucket: its bucket is asked here, as loading it would, so a row never hands out a
-      // vertex of a type the user may not read (issue #12134)
       final DatabaseInternal database = context.getDatabase();
-      if (sourceFilter.isEmpty())
-        database.checkPermissionsOnFile((direction == Direction.IN ? edge.getIn() : edge.getOut()).getBucketId(),
-            SecurityDatabaseUser.ACCESS.READ_RECORD);
-      if (targetFilter.isEmpty())
-        database.checkPermissionsOnFile((direction == Direction.IN ? edge.getOut() : edge.getIn()).getBucketId(),
-            SecurityDatabaseUser.ACCESS.READ_RECORD);
+      final int orientations = direction == Direction.BOTH && !selfLoop ? 2 : 1;
+      // The endpoints are read once, whichever the order they are bound in
+      Vertex outVertex = null;
+      Vertex inVertex = null;
+      for (int orientation = 0; orientation < orientations; orientation++) {
+        // Bind the endpoints from the edge, honouring the written direction. For OUT the source is the edge's OUT vertex; for IN
+        // the pattern is written (a)<-[t]-(b), so the source (a) is the edge's IN vertex. An undirected hop tries the written
+        // order first and the reverse second.
+        final boolean reversed = direction == Direction.IN || orientation == 1;
 
-      // Bind the endpoints from the edge, honouring the written direction. For OUT the source is the edge's OUT vertex; for IN
-      // the pattern is written (a)<-[t]-(b), so the source (a) is the edge's IN vertex.
-      final Vertex source = direction == Direction.IN ? edge.getInVertex() : edge.getOutVertex();
-      final Vertex target = direction == Direction.IN ? edge.getOutVertex() : edge.getInVertex();
-      // The endpoints' labels and inline properties, which the seek answers instead of a scan of the label (#11481)
-      if (!sourceFilter.isEmpty() && !sourceFilter.matches(source, EMPTY_RESULT, context))
-        return null;
-      if (!targetFilter.isEmpty() && !targetFilter.matches(target, EMPTY_RESULT, context))
-        return null;
-      result.setProperty(sourceVariable, source);
-      result.setProperty(targetVariable, target);
-      return result;
+        // An endpoint the pattern does not label is checked by no type up front (requireReadable asks the labels only), and it is
+        // bound without its record being read through its bucket: its bucket is asked here, as loading it would, so a row never
+        // hands out a vertex of a type the user may not read (issue #12134)
+        if (sourceFilter.isEmpty())
+          database.checkPermissionsOnFile((reversed ? edge.getIn() : edge.getOut()).getBucketId(),
+              SecurityDatabaseUser.ACCESS.READ_RECORD);
+        if (targetFilter.isEmpty())
+          database.checkPermissionsOnFile((reversed ? edge.getOut() : edge.getIn()).getBucketId(),
+              SecurityDatabaseUser.ACCESS.READ_RECORD);
+
+        if (outVertex == null) {
+          outVertex = edge.getOutVertex();
+          inVertex = edge.getInVertex();
+        }
+        final Vertex source = reversed ? inVertex : outVertex;
+        final Vertex target = reversed ? outVertex : inVertex;
+        // The endpoints' labels and inline properties, which the seek answers instead of a scan of the label (#11481)
+        if (!sourceFilter.isEmpty() && !sourceFilter.matches(source, EMPTY_RESULT, context))
+          continue;
+        if (!targetFilter.isEmpty() && !targetFilter.matches(target, EMPTY_RESULT, context))
+          continue;
+
+        final ResultInternal result = new ResultInternal();
+        if (relationshipVariable != null && !relationshipVariable.isEmpty())
+          result.setProperty(relationshipVariable, edge);
+        result.setProperty(sourceVariable, source);
+        result.setProperty(targetVariable, target);
+        into.add(result);
+      }
     } catch (final RecordNotFoundException e) {
-      // A removed edge, or a ghost endpoint (dangling edge left by a rollback/HA resync): skip the row.
-      return null;
+      // A removed edge, or a ghost endpoint (dangling edge left by a rollback/HA resync): the edge binds no further row.
     }
   }
 
@@ -646,6 +662,8 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
       types.append(types.isEmpty() ? ":" : "|").append(seek.edgeType());
     if (direction == Direction.IN)
       builder.append("<-[").append(arrowRel).append(types).append("]-");
+    else if (direction == Direction.BOTH)
+      builder.append("-[").append(arrowRel).append(types).append("]-");
     else
       builder.append("-[").append(arrowRel).append(types).append("]->");
     builder.append("(").append(targetVariable).append(labelsOf(targetFilter)).append(")");
