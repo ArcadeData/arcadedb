@@ -140,6 +140,12 @@ final class SecurityCatchUp implements AutoCloseable {
   static final String FORCED_SEED_MARKER = "security-reseed-required";
 
   /**
+   * The file that records, across restarts, that this node's security documents have not been confirmed against a
+   * leader since its last snapshot install. Kept beside {@link #FORCED_SEED_MARKER}, in the state-machine directory.
+   */
+  static final String UNCONFIRMED_MARKER = "security-unconfirmed-since-install";
+
+  /**
    * The once-per-start latch, as the token of the request that currently holds it, or {@link #FREE}.
    * <p>
    * A bare boolean cannot say WHOSE request it is, so whichever attempt finished first released it - including
@@ -162,6 +168,20 @@ final class SecurityCatchUp implements AutoCloseable {
   private final AtomicBoolean      forceSeed           = new AtomicBoolean();
   /** Where {@link #forceSeed} is kept across restarts, or null when there is nowhere to keep it (issue #7752). */
   private volatile Path            forcedSeedMarker;
+  /**
+   * Set by every snapshot install, and by a restart that finds {@link #UNCONFIRMED_MARKER}: this node's users, groups
+   * and API tokens are not in the snapshot, so until a leader has answered this node's catch-up - in step, or seeded
+   * with nothing left uncommitted - they may be older than the cluster's. While it is set this node does not publish
+   * its own copies to the cluster (see {@code ArcadeStateMachine.securitySeedRefusal}) and reports a leader service
+   * gap, so leadership is handed to a peer that is not in this state.
+   * <p>
+   * Cleared only by an attempt that started after the last install: {@link #installGeneration} tells the two apart.
+   */
+  private final AtomicBoolean      unconfirmed         = new AtomicBoolean();
+  /** Counted up by every snapshot install, so an answer to a request made before the latest one clears nothing. */
+  private final AtomicLong         installGeneration   = new AtomicLong();
+  /** Where {@link #unconfirmed} is kept across restarts, or null when there is nowhere to keep it. */
+  private volatile Path            unconfirmedMarker;
   /**
    * The executor's current worker, recorded by its thread factory, so {@link #awaitTermination(long)} can tell by
    * identity that it is running on it (issue #8364). One worker at a time, and one running a task is never replaced.
@@ -370,6 +390,7 @@ final class SecurityCatchUp implements AutoCloseable {
    * configuration directory, because that is the volume whose writes failed.
    */
   void afterSnapshotInstall(final ArcadeDBServer server, final RaftHAServer raft, final boolean undurableSecurityCovered) {
+    markUnconfirmed();
     if (undurableSecurityCovered)
       // Under the same lock as forcedSeedMade, so an attempt finishing on the worker cannot read the flag clear, lose
       // the race to this install and then delete the marker it re-armed
@@ -400,21 +421,79 @@ final class SecurityCatchUp implements AutoCloseable {
           "A forced re-seed of the security documents was still pending when this node stopped: asking the leader for "
               + "them at the first opportunity (issue #7752)");
     }
+    unconfirmedMarker = directory.toPath().resolve(UNCONFIRMED_MARKER);
+    if (Files.exists(unconfirmedMarker)) {
+      unconfirmed.set(true);
+      LogManager.instance().log(this, Level.INFO,
+          "This node's security documents were not confirmed against a leader since its last snapshot install when it "
+              + "stopped: it does not seed them to the cluster, and does not keep leadership, until a leader confirms them");
+    }
+  }
+
+  /**
+   * Records that this node's security documents are not confirmed since a snapshot install, in memory and in
+   * {@link #UNCONFIRMED_MARKER}. Under the same lock as {@link #confirmedSince}, so an attempt finishing on the worker
+   * cannot clear the state an install has just set.
+   */
+  private void markUnconfirmed() {
+    synchronized (unconfirmed) {
+      installGeneration.incrementAndGet();
+      unconfirmed.set(true);
+      writeMarker(unconfirmedMarker, "the unconfirmed state of the security documents");
+    }
+  }
+
+  /** The install generation an attempt about to ask the leader records, for {@link #confirmedSince}. */
+  long installGeneration() {
+    return installGeneration.get();
+  }
+
+  /**
+   * A leader answered this node's catch-up with nothing left uncommitted: in step, or seeded. Clears the unconfirmed
+   * state and its marker, unless a snapshot install happened after the attempt recorded {@code generation}, whose
+   * documents that answer does not cover.
+   */
+  void confirmedSince(final long generation) {
+    synchronized (unconfirmed) {
+      if (installGeneration.get() != generation || !unconfirmed.get())
+        return;
+      unconfirmed.set(false);
+      final Path marker = unconfirmedMarker;
+      if (marker != null)
+        try {
+          Files.deleteIfExists(marker);
+        } catch (final IOException e) {
+          // A marker left behind only means one more catch-up round trip after the next restart
+          LogManager.instance().log(this, Level.FINE, "Could not remove '%s': %s", marker, e.getMessage());
+        }
+    }
+    LogManager.instance().log(this, Level.FINE, "Security documents confirmed against the leader");
+  }
+
+  /**
+   * Whether this node's security documents have not been confirmed against a leader since its last snapshot install.
+   * One volatile read: asked on every health tick and before every cluster security seed.
+   */
+  boolean isUnconfirmedSinceInstall() {
+    return unconfirmed.get();
   }
 
   private void writeForcedSeedMarker() {
-    final Path marker = forcedSeedMarker;
+    writeMarker(forcedSeedMarker, "the pending security re-seed");
+  }
+
+  private void writeMarker(final Path marker, final String what) {
     if (marker == null)
       return;
     try {
       Files.createFile(marker);
       syncDirectory(marker.getParent());
     } catch (final FileAlreadyExistsException alreadyPending) {
-      // Pending already: the marker records THAT a seed is owed, not how many
+      // Recorded already: the marker records THAT the state holds, not how many times it was set
     } catch (final IOException e) {
       LogManager.instance().log(this, Level.WARNING,
-          "Could not record the pending security re-seed in '%s'; it is still made, but a restart before it commits "
-              + "forgets it: %s", e, marker, e.getMessage());
+          "Could not record %s in '%s'; it holds in memory, but a restart forgets it: %s", e, what, marker,
+          e.getMessage());
     }
   }
 
@@ -586,6 +665,11 @@ final class SecurityCatchUp implements AutoCloseable {
         // theirs, which in the scenario this class exists for are the NEWER ones. So the outcome is
         // NOBODY_TO_ASK rather than ASKED: the request is kept, and made on the leader change that puts this
         // node back under somebody who can answer it.
+        //
+        // Those seeds are the way this node's copies WOULD reach the cluster while it leads, so they are held back
+        // for as long as its documents are unconfirmed since a snapshot install (isUnconfirmedSinceInstall): every
+        // seed is refused, a catch-up whose fingerprints differ is answered with a retryable 503, and the state
+        // counts as a leader service gap, so leadership is handed to a peer that is not in it.
         LogManager.instance().log(this, Level.INFO,
             "This node leads the cluster by the time its security catch-up ran (after %s), so there was no peer "
                 + "to validate its %s, %s and %s against and none was asked. Leading does not publish this "
@@ -599,6 +683,8 @@ final class SecurityCatchUp implements AutoCloseable {
       // Read BEFORE the fingerprints the request carries, so a match proves the documents are the cluster's as of
       // at least this position (issue #8346). See RuntimeJoinDetector.onSecurityDocumentsMatchedLeader.
       final long appliedBeforeRead = raft.getLastAppliedIndex();
+      // Read before the fingerprints too: an install after this point replaces documents the answer did not cover
+      final long generation = installGeneration();
       final boolean force = takeForcedSeed();
       final ClusterSecuritySeedQuery.SeedAnswer answer;
       try {
@@ -607,9 +693,11 @@ final class SecurityCatchUp implements AutoCloseable {
         forcedSeedNotMade(force);
         throw e;
       }
-      if (answer.failedSeeds().isEmpty())
+      if (answer.failedSeeds().isEmpty()) {
         forcedSeedMade(force);
-      else
+        // In step, or seeded with every document committed: this node's copies are the cluster's again
+        confirmedSince(generation);
+      } else
         forcedSeedNotMade(force);
       if (answer.upToDate())
         // The leader compared and submitted nothing. On a runtime joiner that caught up by snapshot install past its

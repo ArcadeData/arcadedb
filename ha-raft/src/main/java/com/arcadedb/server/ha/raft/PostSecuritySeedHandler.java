@@ -165,6 +165,19 @@ public class PostSecuritySeedHandler extends AbstractServerHttpHandler {
           .toString());
     }
 
+    // A seed publishes THIS node's documents to every node. While they are not confirmed since a snapshot install they
+    // can be older than the caller's, so nothing is submitted and the caller is told to retry: a catch-up retries with
+    // its own backoff, an admission reports the documents as not seeded. The same check holds back every other seed
+    // this node would run (MembershipSecuritySeeder), and the state hands leadership to a peer that is not in it.
+    final String refusal = raftHAServer.getStateMachine().securitySeedRefusal();
+    if (refusal != null) {
+      LogManager.instance().log(this, Level.WARNING, "Security seed requested for %s and not run: %s", reason, refusal);
+      return new ExecutionResponse(503, new JSONObject()
+          .put("seeded", false)
+          .put("error", "The cluster security seed was not run: " + refusal)
+          .toString());
+    }
+
     LogManager.instance().log(this, Level.INFO, "Seeding the cluster security documents, requested for %s", reason);
 
     // Issue #8689: an admission served by a follower carries the HTTP address the operator declared for the peer, which
