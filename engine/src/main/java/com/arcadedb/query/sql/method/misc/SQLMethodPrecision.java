@@ -25,13 +25,18 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 import com.arcadedb.utility.DateUtils;
 
+import java.time.DayOfWeek;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
+import java.time.temporal.TemporalAdjusters;
 import java.util.Calendar;
 import java.util.Date;
 
+import static java.time.temporal.ChronoUnit.DAYS;
 import static java.time.temporal.ChronoUnit.MILLIS;
 
 /**
@@ -55,24 +60,42 @@ public class SQLMethodPrecision extends AbstractSQLMethod {
 
     final ChronoUnit targetPrecision = DateUtils.parsePrecision(params[0].toString());
 
-    if (value instanceof LocalDateTime localDateTime)
-      return localDateTime.truncatedTo(targetPrecision);
+    if (value == null)
+      return null;
+    else if (value instanceof LocalDateTime localDateTime)
+      return truncate(localDateTime, targetPrecision);
     else if (value instanceof ZonedDateTime zonedDateTime)
-      return zonedDateTime.truncatedTo(targetPrecision);
+      return ZonedDateTime.ofLocal(truncate(zonedDateTime.toLocalDateTime(), targetPrecision), zonedDateTime.getZone(),
+          zonedDateTime.getOffset());
     else if (value instanceof Instant instant)
-      return instant.truncatedTo(targetPrecision);
-    else if (value instanceof Date date) {
-      if (targetPrecision == MILLIS)
-        return value;
-      return DateUtils.dateTime(context.getDatabase(), date.getTime(), MILLIS, LocalDateTime.class, targetPrecision);
-    } else if (value instanceof Calendar calendar) {
-      if (targetPrecision == MILLIS)
-        return calendar;
-      return DateUtils.dateTime(context.getDatabase(), calendar.getTimeInMillis(), MILLIS, LocalDateTime.class, targetPrecision);
-    }
+      return targetPrecision.compareTo(DAYS) <= 0 ?
+          instant.truncatedTo(targetPrecision) :
+          truncate(LocalDateTime.ofInstant(instant, ZoneOffset.UTC), targetPrecision).toInstant(ZoneOffset.UTC);
+    else if (value instanceof LocalDate localDate)
+      // a date holds no time, so a unit of a day or less leaves it as it is (issue #14882)
+      return targetPrecision.compareTo(DAYS) <= 0 ? localDate : truncate(localDate.atStartOfDay(), targetPrecision).toLocalDate();
+    else if (value instanceof Date date)
+      return targetPrecision == MILLIS ? value : truncate(LocalDateTime.ofInstant(date.toInstant(), ZoneOffset.UTC), targetPrecision);
+    else if (value instanceof Calendar calendar)
+      return targetPrecision == MILLIS ?
+          calendar :
+          truncate(LocalDateTime.ofInstant(calendar.toInstant(), ZoneOffset.UTC), targetPrecision);
 
     // a value that holds no time is the caller's receiver, not a server fault (issue #12020)
-    throw new TypeMismatchException("precision() expects a date or a datetime, but received " + (value == null ? "null" :
-        value.getClass().getSimpleName() + " " + InvalidArgumentException.quote(value)));
+    throw new TypeMismatchException("precision() expects a date or a datetime, but received " + value.getClass().getSimpleName() + " "
+        + InvalidArgumentException.quote(value));
+  }
+
+  /**
+   * {@link LocalDateTime#truncatedTo} refuses a unit longer than a day (issue #14882): a week starts on Monday, as the ISO week
+   * {@code date.field(t, 'week')} counts, a month on its first day and a year on January 1st.
+   */
+  private static LocalDateTime truncate(final LocalDateTime value, final ChronoUnit unit) {
+    return switch (unit) {
+      case WEEKS -> value.truncatedTo(DAYS).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+      case MONTHS -> value.truncatedTo(DAYS).withDayOfMonth(1);
+      case YEARS -> value.truncatedTo(DAYS).withDayOfYear(1);
+      default -> value.truncatedTo(unit);
+    };
   }
 }

@@ -24,6 +24,7 @@ import com.arcadedb.utility.NanoClock;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
@@ -85,6 +86,17 @@ class SQLMethodPrecisionTest {
     Object result = method.execute(now, null, null, new String[] { "millisecond" });
     assertThat(result).isInstanceOf(Date.class);
     assertThat(result).isEqualTo(now);
+  }
+
+  @Test
+  void dateToADayOrLonger() {
+    // issue #14882: a java.util.Date truncated to a day or longer, read in UTC as the finer units always were
+    final Date date = Date.from(Instant.parse("2021-02-03T12:34:56.789Z"));
+    assertThat(method.execute(date, null, null, new String[] { "hour" })).isEqualTo(LocalDateTime.of(2021, 2, 3, 12, 0));
+    assertThat(method.execute(date, null, null, new String[] { "day" })).isEqualTo(LocalDateTime.of(2021, 2, 3, 0, 0));
+    assertThat(method.execute(date, null, null, new String[] { "week" })).isEqualTo(LocalDateTime.of(2021, 2, 1, 0, 0));
+    assertThat(method.execute(Instant.parse("2021-02-03T12:34:56Z"), null, null, new String[] { "year" })).isEqualTo(
+        Instant.parse("2021-01-01T00:00:00Z"));
   }
 
   private void testPrecision(final String precisionAsString, final Callable<Object> getNow) throws Exception {
