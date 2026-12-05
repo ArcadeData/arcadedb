@@ -309,6 +309,20 @@ public class InExpression implements BooleanExpression {
   }
 
   /**
+   * Whether a value that is neither a collection nor a sequence array, read for the list operand of a list comprehension, a list
+   * predicate ({@code any/all/none/single}) or {@code reduce()}, is a one-element list rather than refused: the rule of
+   * {@link #listOperand(Object, boolean)}, so that {@code [x IN n.p | x]} and {@code x IN n.p} read a stored scalar alike (issues
+   * #13563, #13851). Neo4j cannot type {@code n.p} before it runs, where a literal or a parameter, whose type it knows, is refused.
+   * A BINARY value stays one opaque value that is no list (issue #8098).
+   *
+   * @param listExpression the expression the value was read from
+   * @param listValue      the value, not {@code null}
+   */
+  public static boolean isReadAsOneElementList(final Expression listExpression, final Object listValue) {
+    return isTypedAtRunTime(listExpression) && !(listValue instanceof byte[]);
+  }
+
+  /**
    * Whether the right side of an {@code IN} reads a value out of a record, a map or a list ({@code n.p}, {@code n['p']},
    * {@code m.k}, {@code a.b.c}, {@code $m.k}, {@code $ids[0]}), whose type is only known at run time.
    */

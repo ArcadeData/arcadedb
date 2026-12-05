@@ -412,6 +412,26 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * Answers a number read from the input as one of the two numeric types Cypher has: an INTEGER (a {@code Long}) for a
+   * {@code Long}, {@code Integer}, {@code Short} or {@code Byte}, a FLOAT (a {@code Double}) for anything else. A stored
+   * property keeps the Java type of its schema type ({@code Integer}, {@code Float}, {@code BigDecimal} ...), so an
+   * aggregation that answers one of its input values (a percentile, issue #13794) must not hand that type back as it is.
+   */
+  public static Number asCypherNumber(final Number value) {
+    if (value instanceof Long)
+      return value;
+    if (value instanceof Integer i)
+      return i.longValue();
+    if (value instanceof Short s)
+      return s.longValue();
+    if (value instanceof Byte b)
+      return b.longValue();
+    if (value instanceof Double)
+      return value;
+    return value.doubleValue();
+  }
+
+  /**
    * Resolves the argument of a numeric Cypher function - {@code abs()}, {@code sqrt()}, {@code sign()}, {@code round()},
    * the trigonometric and logarithmic ones - to a Number.
    * <p>
@@ -1148,9 +1168,14 @@ public final class CypherFunctionHelper {
    * {@code X.realtime()} at each evaluation. One source keeps the two clocks in the same zone, so
    * {@code localdatetime.realtime()} and {@code localdatetime()} never differ by a zone offset, and {@code datetime.realtime()}
    * carries the zone {@code datetime()} carries (issue #13853).
+   * <p>
+   * The reading is in UTC, not in the JVM's default zone: the reference implementation's clock answers UTC whatever the host's
+   * time zone is (its default statement time zone is {@code Z}), so {@code datetime()} renders {@code ...Z} with timezone
+   * {@code Z}, and {@code date()}, {@code localtime()} and {@code localdatetime()} answer the UTC calendar day and wall time
+   * (issue #13822).
    */
   private static ZonedDateTime readWallClock() {
-    return ZonedDateTime.now();
+    return ZonedDateTime.now(ZoneOffset.UTC);
   }
 
   /**

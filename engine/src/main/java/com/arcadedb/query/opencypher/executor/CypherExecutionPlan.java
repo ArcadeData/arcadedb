@@ -98,6 +98,7 @@ import com.arcadedb.query.opencypher.optimizer.rules.IndexSelectionRule;
 import com.arcadedb.query.opencypher.optimizer.statistics.CostModel;
 import com.arcadedb.query.opencypher.optimizer.statistics.IndexStatistics;
 import com.arcadedb.query.opencypher.optimizer.statistics.StatisticsProvider;
+import com.arcadedb.query.opencypher.parser.ReturnScope;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
@@ -224,6 +225,11 @@ public class CypherExecutionPlan {
    * the records a write of the body targets (issue #12593). Null for a statement of its own.
    */
   private SelectionPredicates enclosingSelection;
+
+  /** Marks {@link #declaredColumns} as read and found unknown before the run. */
+  private static final Object NO_DECLARED_COLUMNS = new Object();
+  /** The columns the statement declares, read once (see {@link #declaredColumns()}): null until then. */
+  private volatile Object declaredColumns;
 
   // UNION support
   private final List<CypherExecutionPlan> unionSubqueryPlans;
@@ -387,6 +393,25 @@ public class CypherExecutionPlan {
   }
 
   /**
+   * The columns this statement declares, in order, by the rule Bolt and HTTP announce them with ({@link ReturnScope#declaredColumns}):
+   * its RETURN items, or the fields a standalone CALL yields. {@code null} when they are not known before it runs (a write with no
+   * RETURN, a {@code RETURN *} over a scope only the run knows, a CALL of a procedure not known without an explicit YIELD) and for a
+   * {@code UNION}, whose branches answer for themselves. Read from the statement once, on the first call: a plan a cache keeps
+   * and runs again does not walk the statement on every run.
+   */
+  @SuppressWarnings("unchecked")
+  public List<String> declaredColumns() {
+    Object columns = declaredColumns;
+    if (columns == null) {
+      final List<String> declared =
+          statement == null || statement instanceof UnionStatement ? null : ReturnScope.declaredColumns(statement);
+      columns = declared != null ? List.copyOf(declared) : NO_DECLARED_COLUMNS;
+      declaredColumns = columns;
+    }
+    return columns == NO_DECLARED_COLUMNS ? null : (List<String>) columns;
+  }
+
+  /**
    * The LIMIT this statement declares on the rows it answers, evaluated against its parameters, or 0 when it declares none
    * or it cannot be evaluated here (the execution reports that error itself). A {@code UNION} answers at most the sum of the
    * LIMITs of its branches, and is unbounded when one branch is.
@@ -499,6 +524,7 @@ public class CypherExecutionPlan {
     // transaction's copies of the records they hold (issue #12565)
     context.setCurrentRecordsOnly(WrittenCopy.holdsCurrentRecordsOnly(statement.isReadOnly(), outerContext));
     setupFunctionResolver(context);
+    bindConfiguration(context);
     installCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);
     inheritIncomingEdgeLookup(context, outerContext);
@@ -799,6 +825,7 @@ public class CypherExecutionPlan {
     // The seed row comes from the enclosing statement: it holds only current records when that statement does (issue #12565)
     context.setCurrentRecordsOnly(WrittenCopy.holdsCurrentRecordsOnly(statement.isReadOnly(), outerContext));
     setupFunctionResolver(context);
+    bindConfiguration(context);
     // Only share the outer statistics accumulator for a write CALL body: getStatistics() lazily
     // allocates, so sharing it unconditionally would allocate a QueryStatistics even for a
     // fully read-only CALL, violating the "read queries allocate nothing" constraint.
@@ -1187,6 +1214,17 @@ public class CypherExecutionPlan {
   }
 
   /**
+   * Hands the context the configuration the command was given, which for a command a server runs is the server's own: a database
+   * the server opens inherits none of it, so a step that reads a server setting (LOAD CSV, the directories local files may be
+   * read from) finds it nowhere else. A command given none leaves the context with the defaults, which read the process-wide
+   * values.
+   */
+  private void bindConfiguration(final BasicCommandContext context) {
+    if (configuration != null)
+      context.setConfiguration(configuration);
+  }
+
+  /**
    * Makes the functions of {@code factory} resolvable by a {@link FunctionCallExpression} evaluated against {@code context}.
    * Every context an expression is evaluated against needs it, not only an execution plan's: a logical expression calls
    * {@link FunctionCallExpression#evaluate} directly (issue #9940, the condition of a conditional query).
@@ -1470,6 +1508,7 @@ public class CypherExecutionPlan {
     context.setDatabase(database);
     context.setInputParameters(parameters);
     setupFunctionResolver(context);
+    bindConfiguration(context);
     installCommandDeadline(context, null);
     context.setProfiling(true);
     context.openGraphViewPins();

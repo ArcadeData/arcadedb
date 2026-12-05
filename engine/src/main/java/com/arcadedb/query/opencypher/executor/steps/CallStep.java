@@ -26,6 +26,7 @@ import com.arcadedb.exception.HeapLimitExceededException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.TimeoutException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.function.FunctionDefinition;
 import com.arcadedb.function.StatelessFunction;
@@ -618,10 +619,12 @@ public class CallStep extends AbstractExecutionStep {
     try {
       function.validateArgs(args);
       return functionResult(function.execute(args, context));
-    } catch (final CommandParsingException clientError) {
+    } catch (final CommandParsingException | TypeMismatchException clientError) {
       // OPTIONAL suppresses "no rows", not "your call is malformed": a wrong argument count or a bad argument type is
       // the same mistake inside OPTIONAL CALL as outside it, and answering null there would hide it behind a result
-      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602).
+      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602). A bad argument
+      // type known only at run time is a TypeMismatchException, which is not a CommandParsingException: it is rethrown as it
+      // is too, so it keeps the class every protocol maps to its type error (issue #13726).
       throw clientError;
     } catch (final NeedRetryException | HeapLimitExceededException | QueryHeapBudgetExceededException refusal) {
       // a conflict keeps its type, OPTIONAL or not: Database.transaction(..., retries) retries on it (#9487). So does a refusal of
