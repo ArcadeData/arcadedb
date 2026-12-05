@@ -4899,17 +4899,25 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       indexId.indexName = (Identifier) visit(ctx.identifier());
       indexId.type = IndexIdentifier.Type.INDEX;
     } else if (ctx.INDEXVALUES_IDENTIFIER() != null) {
-      indexId.indexNameString = ctx.INDEXVALUES_IDENTIFIER().getText();
+      indexId.indexName = indexValuesName(ctx.INDEXVALUES_IDENTIFIER().getText());
       indexId.type = IndexIdentifier.Type.VALUES;
     } else if (ctx.INDEXVALUESASC_IDENTIFIER() != null) {
-      indexId.indexNameString = ctx.INDEXVALUESASC_IDENTIFIER().getText();
+      indexId.indexName = indexValuesName(ctx.INDEXVALUESASC_IDENTIFIER().getText());
       indexId.type = IndexIdentifier.Type.VALUESASC;
     } else if (ctx.INDEXVALUESDESC_IDENTIFIER() != null) {
-      indexId.indexNameString = ctx.INDEXVALUESDESC_IDENTIFIER().getText();
+      indexId.indexName = indexValuesName(ctx.INDEXVALUESDESC_IDENTIFIER().getText());
       indexId.type = IndexIdentifier.Type.VALUESDESC;
     }
 
     return indexId;
+  }
+
+  /**
+   * The index name of an {@code indexvalues:}, {@code indexvaluesasc:} or {@code indexvaluesdesc:} token, which the lexer reads as
+   * one token with its prefix: the name is what follows the colon, so the index is looked up by its own name.
+   */
+  private static Identifier indexValuesName(final String tokenText) {
+    return new Identifier(tokenText.substring(tokenText.indexOf(':') + 1));
   }
 
   /**
