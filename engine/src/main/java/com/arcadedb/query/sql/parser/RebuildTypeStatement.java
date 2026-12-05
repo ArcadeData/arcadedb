@@ -81,6 +81,15 @@ public class RebuildTypeStatement extends DDLStatement {
   public RebuildTypeStatement() {
   }
 
+  /**
+   * Commits every {@code batchSize} records itself when it runs outside a transaction of its caller, and only then clears
+   * {@code needsRepartition} (#14703): the auto-commit wrapper of {@code POST /api/v1/command} must not be opened around it.
+   */
+  @Override
+  public boolean managesItsOwnTransactions() {
+    return true;
+  }
+
   @Override
   public ResultSet executeDDL(final CommandContext context) {
     int batchSize = DEFAULT_BATCH_SIZE;
@@ -150,6 +159,9 @@ public class RebuildTypeStatement extends DDLStatement {
    * single-transaction memory + WAL budget; operators should split the workflow into a
    * standalone {@code REBUILD TYPE ... WITH repartition = true} followed by the bare
    * {@code ALTER TYPE ...} (without {@code WITH repartition = true}) when the type is large.
+   * <p>
+   * In a caller-supplied transaction the {@code needsRepartition} flag is left set (#14703): the flag is schema and a rollback
+   * would not take its clearing back. Re-running the rebuild outside a transaction after the commit clears it.
    */
   ResultSet executeRebuild(final CommandContext context, final int finalBatchSize, final boolean finalRepartition) {
     // Rebuilding a type rewrites its records and, on success, the schema's needsRepartition flag: schema maintenance,
@@ -216,6 +228,7 @@ public class RebuildTypeStatement extends DDLStatement {
     final List<RID> pendingMoveRids = finalRepartition ? new ArrayList<>() : null;
 
     final long startNanos = System.nanoTime();
+    boolean flagKept = false;
     try {
       db.scanType(typeName.getStringValue(), polymorphic, rec -> {
         if (finalRepartition) {
@@ -335,8 +348,17 @@ public class RebuildTypeStatement extends DDLStatement {
         db.commit();
       // Clear the needsRepartition flag only after the whole scan succeeded. Mid-rebuild crash
       // leaves the flag set so a re-run is correct.
-      if (finalRepartition && type instanceof LocalDocumentType ldt)
-        ldt.setNeedsRepartition(false);
+      // And only when this statement owns the transaction (#14703). In a caller's transaction the moves are still pending, and a
+      // rollback puts the records back in their old buckets, while the flag is schema, saved at once, which no rollback takes
+      // back: pruned lookups would then miss the records. An after-commit callback cannot clear it either, it runs under the
+      // database read lock and a schema save needs the write lock. The flag stays set, queries keep reading every bucket, and a
+      // re-run outside the transaction (nothing left to move once it committed) clears it.
+      if (finalRepartition && type instanceof LocalDocumentType ldt) {
+        if (implicitTx)
+          ldt.setNeedsRepartition(false);
+        else
+          flagKept = true;
+      }
       final long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
       LogManager.instance().log(this, Level.INFO,
           "REBUILD TYPE '%s' completed: %,d records re-serialised (repartition moves=%,d, skipped as deleted=%,d) in %,d ms",
@@ -394,6 +416,15 @@ public class RebuildTypeStatement extends DDLStatement {
           + "queued record updates haven't been flushed yet. Re-run REBUILD TYPE outside a transaction (or "
           + "commit and re-run) to drop the now-empty paired buckets.";
       result.setProperty("warning", warning);
+      LogManager.instance().log(this, Level.WARNING, warning);
+    }
+    if (flagKept) {
+      final String warning = "REBUILD TYPE " + typeName.getStringValue()
+          + " WITH repartition = true ran inside a caller-supplied transaction; the type keeps needsRepartition = true "
+          + "(partition pruning stays off) because a rollback would undo the moves. Commit and re-run REBUILD TYPE "
+          + typeName.getStringValue() + " WITH repartition = true outside a transaction to clear it.";
+      final String previous = result.getProperty("warning");
+      result.setProperty("warning", previous != null ? previous + " " + warning : warning);
       LogManager.instance().log(this, Level.WARNING, warning);
     }
     final InternalResultSet rs = new InternalResultSet();
