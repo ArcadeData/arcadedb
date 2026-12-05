@@ -26,6 +26,7 @@ import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -37,7 +38,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * names the parser made out of raw expression text), which is what a quoted name with a space, a dash or a brace is, so such a
  * reference read null.
  */
-class Issue13723UndefinedQuotedVariableTest extends TestHelper {
+class CypherUndefinedQuotedVariableIssue13723Test extends TestHelper {
 
   @Override
   protected void beginTest() {
@@ -94,6 +95,94 @@ class Issue13723UndefinedQuotedVariableTest extends TestHelper {
     assertUndefined("MATCH (n:T) RETURN n.name AS name ORDER BY `no{such}`", "no{such}");
     assertUndefined("MATCH (n:T) RETURN n.name AS name ORDER BY `no``such`", "no`such");
     assertUndefined("MATCH (n:T) RETURN n.name AS name ORDER BY `match`", "match");
+  }
+
+  /** A dot inside the quotes is part of the name: `no.such` is one variable, not the property such of a variable no. */
+  @Test
+  void anUndefinedQuotedNameWithADotIsRefused() {
+    assertUndefined("MATCH (n:T) RETURN n.name AS name ORDER BY `no.such`", "no.such");
+    assertUndefined("MATCH (n:T) RETURN n.name AS name, `no.such` AS x", "no.such");
+    assertUndefined("MATCH (n:T) WHERE `no.such` = 1 RETURN n.name AS name", "no.such");
+    assertUndefined("MATCH (n:T) RETURN `no.such`.name AS x", "no.such");
+    assertUndefined("MATCH (n:T) RETURN `n.name` AS x", "n.name");
+    // the dotted name in scope is found, and is not the property it spells
+    assertThat(rows("MATCH (n:T) WITH n.name AS `n.name` RETURN `n.name` AS x ORDER BY `n.name`")).extracting(r -> r.getProperty("x"))
+        .containsExactly("a", "b");
+  }
+
+  /** The receiver of a map projection and its shorthand element ({@code n {v}}) read a variable each. */
+  @Test
+  void anUndefinedQuotedNameOfAMapProjectionIsRefused() {
+    assertUndefined("MATCH (n:T) RETURN `no such` {.name} AS m", "no such");
+    assertUndefined("MATCH (n:T) RETURN n {.name, `no such`} AS m", "no such");
+    assertUndefined("MATCH (n:T) RETURN n {.name, k: `no such`} AS m", "no such");
+    assertThat(rows("MATCH (`a b`:T) WITH `a b`, 1 AS `c d` RETURN `a b` {.name, `c d`} AS m ORDER BY m.name"))
+        .extracting(r -> r.<Map<String, Object>>getProperty("m").get("c d")).containsExactly(1L, 1L);
+  }
+
+  /** The target of SET, REMOVE and DELETE is a reference: an undefined one used to write nothing and answer no error. */
+  @Test
+  void anUndefinedQuotedTargetOfAWritingClauseIsRefused() {
+    for (final String command : List.of(
+        "MATCH (n:T) SET `no such`.z = 1",
+        "MATCH (n:T) SET (`no such`).z = 1",
+        "MATCH (n:T) SET `no such`.a.b = 1",
+        "MATCH (n:T) SET `no such`['z'] = 1",
+        "MATCH (n:T) SET `no such` = {z: 1}",
+        "MATCH (n:T) SET `no such` += {z: 1}",
+        "MATCH (n:T) SET `no such`:L",
+        "MATCH (n:T) SET `no such` IS L",
+        "MATCH (n:T) SET n.z = `no such`",
+        "MATCH (n:T) REMOVE `no such`.name",
+        "MATCH (n:T) REMOVE (`no such`).name",
+        "MATCH (n:T) REMOVE `no such`.a.b",
+        "MATCH (n:T) REMOVE `no such`['name']",
+        "MATCH (n:T) REMOVE `no such`:T",
+        "MATCH (n:T) REMOVE `no such` IS T",
+        "MATCH (n:T) DELETE `no such`",
+        "MATCH (n:T) DETACH DELETE `no such`"))
+      assertThatThrownBy(() -> database.transaction(() -> write(command))).as(command).isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("UndefinedVariable: Variable 'no such' not defined");
+    // nothing was written
+    assertThat(rows("MATCH (n:T) WHERE n.z IS NOT NULL OR n.name IS NULL RETURN n")).isEmpty();
+  }
+
+  /** The import list of a CALL subquery and the variables of a pattern predicate read the outer scope. */
+  @Test
+  void anUndefinedQuotedNameOfASubqueryImportOrAPatternPredicateIsRefused() {
+    assertUndefined("MATCH (n:T) CALL (`no such`) { RETURN 1 AS x } RETURN x", "no such");
+    assertUndefined("MATCH (n:T) CALL (n, `no such`) { RETURN n.name AS x } RETURN x", "no such");
+    assertUndefined("MATCH (n:T) WHERE (n)-[]->(`no such`) RETURN n.name AS name", "no such");
+    assertUndefined("MATCH (n:T) WHERE (n)-[`no such`]->() RETURN n.name AS name", "no such");
+    assertUndefined("MATCH (n:T) WHERE (`no such`)-[]->(n) RETURN n.name AS name", "no such");
+    assertThat(rows("MATCH (`a b`:T), (`c d`:T) WHERE (`a b`)-[]->(`c d`) RETURN `a b`.name AS x")).extracting(r -> r.getProperty("x"))
+        .containsExactly("a");
+  }
+
+  /**
+   * A variable of the outer query that a CALL subquery did not import may not be bound again by a CREATE of the body. The check
+   * skipped a quoted name with a space, so the body created a node of its own under the name.
+   */
+  @Test
+  void aQuotedOuterNameNotImportedIsNotBoundAgainInTheSubquery() {
+    final String command = "MATCH (`a b`:T) CALL () { CREATE (`a b`)-[:R]->(:X) RETURN 1 AS ok } RETURN ok";
+    assertThatThrownBy(() -> database.transaction(() -> write(command))).isInstanceOf(CommandSemanticException.class)
+        .hasMessageContaining("UndefinedVariable: Variable 'a b' not defined");
+    assertThatThrownBy(() -> database.transaction(() -> write(command.replace("`a b`", "ab"))))
+        .isInstanceOf(CommandSemanticException.class).hasMessageContaining("UndefinedVariable: Variable 'ab' not defined");
+    assertThat(database.getSchema().existsType("X")).isFalse();
+  }
+
+  /** The targets of the writing clauses that are in scope keep working, parenthesised and chained ones too. */
+  @Test
+  void aQuotedTargetInScopeIsWritten() {
+    database.transaction(() -> {
+      write("MATCH (`a b`:T) SET (`a b`).z = 1, `a b`['y'] = 2, `a b` += {w: 3}, `a b`:L");
+      write("MATCH (`a b`:T) REMOVE (`a b`).z, `a b`['y']");
+    });
+    assertThat(rows("MATCH (n:L) WHERE n.w = 3 AND n.z IS NULL AND n.y IS NULL RETURN n")).hasSize(2);
+    database.transaction(() -> write("MATCH (`a b`:T) REMOVE `a b`:L"));
+    assertThat(rows("MATCH (n:L) RETURN n")).isEmpty();
   }
 
   /** The unquoted spellings were refused before, and still are. */

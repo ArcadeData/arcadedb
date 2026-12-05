@@ -68,13 +68,6 @@ public class ParserUtils {
   }
 
   /**
-   * Strips backticks from an escaped symbolic name.
-   * Handles both regular backticks and double backticks (escaped backticks).
-   *
-   * @param name the name potentially wrapped in backticks
-   * @return the name without backticks
-   */
-  /**
    * True when {@code text} is exactly one backtick-quoted identifier: opening and closing backtick, and every backtick between
    * them doubled (an escaped backtick). Text that merely starts and ends with a backtick, such as {@code `a` + `b`}, is not.
    */
@@ -91,6 +84,13 @@ public class ParserUtils {
     return true;
   }
 
+  /**
+   * Strips backticks from an escaped symbolic name.
+   * Handles both regular backticks and double backticks (escaped backticks).
+   *
+   * @param name the name potentially wrapped in backticks
+   * @return the name without backticks
+   */
   public static String stripBackticks(final String name) {
     if (name == null || name.length() < 2)
       return name;

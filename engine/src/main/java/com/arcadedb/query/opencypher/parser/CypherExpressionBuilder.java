@@ -1614,7 +1614,8 @@ class CypherExpressionBuilder {
       } else if (elemCtx.variable() != null) {
         // variable (include another variable's value)
         final String varName = CypherASTBuilder.stripBackticks(elemCtx.variable().getText());
-        elements.add(new MapProjectionExpression.ProjectionElement(varName, new VariableExpression(varName)));
+        elements.add(new MapProjectionExpression.ProjectionElement(varName,
+            new VariableExpression(varName, ParserUtils.isQuotedIdentifier(elemCtx.variable().getText()))));
       } else if (elemCtx.DOT() != null && elemCtx.TIMES() != null) {
         // .* (all properties)
         elements.add(new MapProjectionExpression.ProjectionElement(true));

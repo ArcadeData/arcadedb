@@ -570,7 +570,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         } else if (baseExpr1.parenthesizedExpression() != null) {
           // Try to parse as a complex expression (e.g., CASE WHEN ... THEN t END)
           final Expression targetExpr = expressionBuilder.parseExpression(baseExpr1.parenthesizedExpression().expression());
-          if (targetExpr instanceof VariableExpression) {
+          if (isVariableReference(targetExpr)) {
             items.add(new SetClause.SetItem(((VariableExpression) targetExpr).getVariableName(), propertyName, valueExpr));
           } else {
             items.add(new SetClause.SetItem(targetExpr, propertyName, valueExpr));
@@ -631,7 +631,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
       final List<Cypher25Parser.PropertyContext> accessors) {
     Expression target;
     if (baseExpr1.variable() != null)
-      target = new VariableExpression(stripBackticks(baseExpr1.variable().getText()));
+      target = new VariableExpression(stripBackticks(baseExpr1.variable().getText()),
+          ParserUtils.isQuotedIdentifier(baseExpr1.variable().getText()));
     else if (baseExpr1.parenthesizedExpression() != null)
       target = expressionBuilder.parseExpression(baseExpr1.parenthesizedExpression().expression());
     else
@@ -639,7 +640,7 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
     for (int i = 0; i < accessors.size() - 1; i++) {
       final String name = stripBackticks(accessors.get(i).propertyKeyName().getText());
       target = i == 0 && target instanceof VariableExpression variable ?
-          new PropertyAccessExpression(variable.getVariableName(), name) :
+          new PropertyAccessExpression(variable.getVariableName(), name, variable.isQuoted()) :
           new ChainedPropertyAccessExpression(target, name);
     }
     return target;
@@ -715,8 +716,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         final Expression target = accessors.size() > 1 ? chainedTarget(baseExpr1, accessors) : removeTarget(baseExpr1);
         if (target == null)
           items.add(new RemoveClause.RemoveItem(stripBackticks(baseExpr1.variable().getText()), propertyName));
-        else if (target instanceof VariableExpression variable)
-          items.add(new RemoveClause.RemoveItem(variable.getVariableName(), propertyName));
+        else if (isVariableReference(target))
+          items.add(new RemoveClause.RemoveItem(((VariableExpression) target).getVariableName(), propertyName));
         else
           items.add(new RemoveClause.RemoveItem(null, target, propertyName, null));
       } else if (itemCtx instanceof Cypher25Parser.RemoveDynamicPropContext dynCtx) {
@@ -727,8 +728,8 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
         final Expression target = removeTarget(baseExpr1);
         if (target == null)
           items.add(new RemoveClause.RemoveItem(stripBackticks(baseExpr1.variable().getText()), keyExpr));
-        else if (target instanceof VariableExpression variable)
-          items.add(new RemoveClause.RemoveItem(variable.getVariableName(), keyExpr));
+        else if (isVariableReference(target))
+          items.add(new RemoveClause.RemoveItem(((VariableExpression) target).getVariableName(), keyExpr));
         else
           items.add(new RemoveClause.RemoveItem(null, target, null, keyExpr));
       } else if (itemCtx instanceof Cypher25Parser.RemoveLabelsContext labelsCtx) {
@@ -756,6 +757,17 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
    * null for a plain variable ({@code REMOVE n.p}), otherwise the expression - a {@link VariableExpression} when a
    * parenthesised one is only a variable ({@code REMOVE (n).p}).
    */
+  /**
+   * True when a parenthesised SET or REMOVE target is a variable and nothing else, so the item can name it: one written as a
+   * quoted identifier, whatever characters it holds, or a plain name. A {@link VariableExpression} the expression parser made out
+   * of text it could not read otherwise is not one: it stays the expression it is, and the item names no variable. The scope
+   * check relies on it: the variable of an item is always looked up (issue #13723).
+   */
+  private static boolean isVariableReference(final Expression target) {
+    return target instanceof VariableExpression variable && (variable.isQuoted() || CypherSemanticValidator.isValidVariableName(
+        variable.getVariableName()));
+  }
+
   private Expression removeTarget(final Cypher25Parser.Expression1Context baseExpr1) {
     if (baseExpr1.variable() != null)
       return null;
