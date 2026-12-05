@@ -3555,7 +3555,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
       reconcileInstalmentFiles(instalmentState.shippedFiles, addFiles, removeFiles);
 
-      // Issue #9762: the files a type rename moved before opening this session. A follower moves the same files before it
+      // Issue #9762: the files a type rename moved inside this session. A follower moves the same files before it
       // loads the schema below, which names them by their new names.
       final Map<Integer, String> renameFiles = proxied.getFileManager().getRecordedRenames();
 
