@@ -71,8 +71,10 @@ public class InsertExecutionPlanner {
   public InsertExecutionPlan createExecutionPlan(final CommandContext context) {
 
     if (targetType != null && targetType.getStringValue().startsWith("$")) {
-      String variable = (String) context.getVariable(targetType.getStringValue());
-      targetType = new Identifier(variable);
+      // the variable holds whatever the script bound: only text names a type, any other value is named as it is and answered by the
+      // schema lookup as a type that does not exist (it used to be cast to String)
+      final Object variable = context.getVariable(targetType.getStringValue());
+      targetType = new Identifier(variable == null ? null : variable.toString());
     }
 
     final InsertExecutionPlan result = new InsertExecutionPlan(context);
