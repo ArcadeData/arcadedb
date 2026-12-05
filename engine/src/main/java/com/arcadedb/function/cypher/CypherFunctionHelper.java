@@ -1162,9 +1162,14 @@ public final class CypherFunctionHelper {
    * {@code X.realtime()} at each evaluation. One source keeps the two clocks in the same zone, so
    * {@code localdatetime.realtime()} and {@code localdatetime()} never differ by a zone offset, and {@code datetime.realtime()}
    * carries the zone {@code datetime()} carries (issue #13853).
+   * <p>
+   * The reading is in UTC, not in the JVM's default zone: the reference implementation's clock answers UTC whatever the host's
+   * time zone is (its default statement time zone is {@code Z}), so {@code datetime()} renders {@code ...Z} with timezone
+   * {@code Z}, and {@code date()}, {@code localtime()} and {@code localdatetime()} answer the UTC calendar day and wall time
+   * (issue #13822).
    */
   private static ZonedDateTime readWallClock() {
-    return ZonedDateTime.now();
+    return ZonedDateTime.now(ZoneOffset.UTC);
   }
 
   /**
