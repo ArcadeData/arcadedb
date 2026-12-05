@@ -43,6 +43,7 @@ import com.arcadedb.query.opencypher.ast.UnionStatement;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WithClause;
 import com.arcadedb.query.opencypher.executor.CypherExecutionPlan;
+import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
@@ -1030,8 +1031,9 @@ public class SubqueryStep extends AbstractExecutionStep {
    * through the database. {@code lookupByRID} consults the transaction cache first,
    * so a {@link com.arcadedb.database.MutableDocument} saved by the inner subquery
    * (via {@code SET}/{@code REMOVE}) replaces the pre-mutation snapshot.
-   * Deleted records are left as-is: the user will hit the normal "deleted record"
-   * error path on access rather than seeing a silent {@code null}.
+   * A record the subquery deleted is bound as a {@link DeletedEntityMarker}, as a top-level DELETE binds it: labels, keys,
+   * property reads and writes raise DeletedEntityAccess, while id() still answers (issue #14547). The lookup alone does not
+   * reveal the deletion, as it builds a record of a known type without reading it.
    */
   private void refreshDocumentBindings(final Result row) {
     if (!(row instanceof ResultInternal mutable))
@@ -1053,17 +1055,20 @@ public class SubqueryStep extends AbstractExecutionStep {
     if (propsToRefresh == null)
       return;
 
+    final TransactionContext tx = database.getTransactionIfExists();
     for (final String name : propsToRefresh) {
       final Document current = (Document) row.getProperty(name);
       final RID rid = current.getIdentity();
+      if (tx != null && tx.isDeletedInTransaction(rid)) {
+        mutable.setProperty(name, DeletedEntityMarker.of(current));
+        continue;
+      }
       try {
         final Record refreshed = database.lookupByRID(rid, false);
         if (refreshed instanceof Document refreshedDoc && refreshedDoc != current)
           mutable.setProperty(name, refreshedDoc);
       } catch (final RecordNotFoundException ignored) {
-        // Record was deleted inside the subquery. Keep the stale binding so callers
-        // can observe a non-null (now logically dangling) reference, matching the
-        // pre-fix behaviour for DELETE on imported variables.
+        mutable.setProperty(name, DeletedEntityMarker.of(current));
       }
     }
   }
