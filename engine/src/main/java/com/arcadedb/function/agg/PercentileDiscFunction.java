@@ -19,6 +19,7 @@
 package com.arcadedb.function.agg;
 
 import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.HeapBufferingFunction;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
@@ -80,6 +81,12 @@ public class PercentileDiscFunction implements StatelessFunction, HeapBufferingF
         ownLimit = true;
       }
       limit.add(values.size(), number);
+    } else if (args[0] != null) {
+      // A null is skipped; a value that is not a number is not: Neo4j raises a type error for it, where ignoring it answered a
+      // number computed from the other values, or null (issue #13832, the gap #5799 closed for sum() and avg()).
+      throw new TypeMismatchException(
+          "TypeError: percentileDisc() can only handle numerical values or null, but received a " + CypherFunctionHelper.cypherTypeName(args[0])
+              + " value");
     }
     return null;
   }
