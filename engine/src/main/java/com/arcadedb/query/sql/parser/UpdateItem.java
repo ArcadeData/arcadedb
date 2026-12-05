@@ -23,6 +23,7 @@ package com.arcadedb.query.sql.parser;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
@@ -164,7 +165,11 @@ public class UpdateItem extends SimpleNode {
       // A missing property must always be written, even when the new value is null: getProperty() returns null both
       // for an absent property and for a present-but-null one, so without the hasProperty() guard `set x = null` on a
       // record without x would be wrongly skipped, leaving x undefined instead of defined-with-null.
-      if (!doc.hasProperty(propName) || !valuesEqual(doc.getProperty(propName), newValue))
+      // The comparison is CypherValues.equalValues, as the openCypher SET uses (#12981): an INTEGER and a FLOAT are two
+      // values, so SET x = 1.0 over a stored 1 is written (#14808), while for a property declared with a type the new
+      // value is compared in the form the write stores it (SET price = 1 over a DOUBLE column is no change).
+      if (!doc.hasProperty(propName) || !CypherValues.equalValues(doc.getProperty(propName),
+          CypherValues.asStored(doc.toElement(), propName, newValue)))
         doc.setProperty(propName, newValue);
       return;
     }
@@ -190,19 +195,6 @@ public class UpdateItem extends SimpleNode {
       case OPERATOR_STARASSIGN -> calculateNewValue(doc, context, rightValue, MathExpression.Operator.STAR);
       default -> throw new IllegalArgumentException("Operator '" + operator + "' not supported in update");
     };
-  }
-
-  private static boolean valuesEqual(final Object a, final Object b) {
-    if (a == null)
-      return b == null;
-    if (a.equals(b))
-      return true;
-    // Numeric type-safe comparison: Integer(1) equals Long(1). Float vs Double may report unequal
-    // after widening (0.1f != 0.1d): conservative on purpose, the only cost is a redundant write.
-    if (a instanceof Number && b instanceof Number)
-      return ((Number) a).longValue() == ((Number) b).longValue()
-          && Double.compare(((Number) a).doubleValue(), ((Number) b).doubleValue()) == 0;
-    return false;
   }
 
   private Object convertToPropertyType(final ResultInternal res, final Identifier attrName, Object newValue) {
