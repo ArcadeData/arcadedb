@@ -23,6 +23,9 @@ import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
  * Quantizes a float vector to binary (1-bit per dimension) using median threshold.
  * Reduces memory usage from 4 bytes/value to 1 bit/value (32x compression).
@@ -34,7 +37,7 @@ import com.arcadedb.query.sql.executor.CommandContext;
  * 3. Pack bits into byte array (8 bits per byte)
  * 4. Return byte array and median for hamming distance calculation
  *
- * Returns a BinaryQuantizationResult with:
+ * Returns a map with (see BinaryQuantizationResult.toMap()):
  * - packed bits as byte array
  * - median value for distance calculation
  * - original vector length for unpacking
@@ -91,7 +94,8 @@ public class SQLFunctionVectorQuantizeBinary extends SQLFunctionVectorAbstract {
       }
     }
 
-    return new BinaryQuantizationResult(packed, median, vector.length);
+    // A map: the record itself has no representation outside the engine
+    return new BinaryQuantizationResult(packed, median, vector.length).toMap();
   }
 
 
@@ -103,6 +107,37 @@ public class SQLFunctionVectorQuantizeBinary extends SQLFunctionVectorAbstract {
      * Result of binary quantization containing packed bits and metadata.
      */
     public record BinaryQuantizationResult(byte[] packed, float median, int originalLength) {
+
+    /**
+     * The value {@code vector.quantizeBinary()} returns. A map, not this record, so that a client can read it and a record
+     * can store it: the record reached an HTTP client as its {@code toString()} and was stored as null (issue #15000).
+     */
+    public Map<String, Object> toMap() {
+      final Map<String, Object> map = new LinkedHashMap<>(4);
+      map.put("packed", packed);
+      map.put("median", median);
+      map.put("originalLength", originalLength);
+      return map;
+    }
+
+    /**
+     * Reads a {@code vector.quantizeBinary()} result back: this record, or the map {@link #toMap()} builds, also once it has
+     * been stored in a record or sent by a client. Null when the value is neither. A length the packed bits cannot hold is
+     * refused, as it would read past them.
+     */
+    public static BinaryQuantizationResult of(final Object value) {
+      if (value instanceof BinaryQuantizationResult result)
+        return result;
+      if (!(value instanceof Map<?, ?> map) || !map.containsKey("packed"))
+        return null;
+      final byte[] packed = resultBytes(map, "packed", NAME);
+      final float median = resultFloat(map, "median", NAME);
+      final float length = resultFloat(map, "originalLength", NAME);
+      if (length < 1 || length > packed.length * 8L || length != (int) length)
+        throw new CommandSQLParsingException(
+            "A " + NAME + "() result needs an originalLength in [1, " + packed.length * 8L + "], found: " + map.get("originalLength"));
+      return new BinaryQuantizationResult(packed, median, (int) length);
+    }
 
     /**
        * Calculate Hamming distance to another binary quantized vector.
