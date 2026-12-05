@@ -64,11 +64,18 @@ public class NamedParameter extends InputParameter {
    * prefixed name, the plain name, or the position (issue #11098).
    */
   boolean isBoundIn(final Map<String, Object> params) {
+    return isBoundByNameIn(params) || (params != null && paramNumber >= 0 && params.containsKey(String.valueOf(paramNumber)));
+  }
+
+  /**
+   * {@link #isBoundIn} without the position: for a text parsed apart from the statement that carries the parameters, where the
+   * position counts the placeholders of that text and so names another value of the statement, or none (issue #13232).
+   */
+  boolean isBoundByNameIn(final Map<String, Object> params) {
     if (params == null)
       return false;
     final String prefixed = prefixedName().prefixed;
-    return params.containsKey(paramName) || (prefixed != null && params.containsKey(prefixed)) || (paramNumber >= 0
-        && params.containsKey(String.valueOf(paramNumber)));
+    return params.containsKey(paramName) || (prefixed != null && params.containsKey(prefixed));
   }
 
   @Override

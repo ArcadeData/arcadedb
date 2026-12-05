@@ -21,6 +21,8 @@ package com.arcadedb.remote;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -266,16 +268,16 @@ class RemoteGraphBatchTest {
     assertThat(sb.toString()).isEqualTo("{\"embedding\":[0.1,0.2],\"label\":\"a\"}");
   }
 
-  // Code review follow-up: locks in that NaN/Infinity elements in a numeric array (plausible in
-  // embedding data after a zero-norm normalization) are emitted as bare (unquoted) tokens, matching
-  // what the server's lenient JSON parser (Gson Strictness.LENIENT) accepts on the way back in.
+  // NaN/Infinity elements in a numeric array (plausible in embedding data after a zero-norm normalization) used to be emitted as
+  // bare (unquoted) tokens, which the server's lenient JSON parser (Gson Strictness.LENIENT) reads as the STRINGS "NaN" and
+  // "Infinity", not as numbers: a declared ARRAY_OF_FLOATS then refused the whole batch (issue #15232). They are typed markers now.
   @Test
-  void appendJsonValueSerializesNaNAndInfinityInFloatArrayAsBareTokens() {
+  void appendJsonValueSerializesNaNAndInfinityInFloatArrayAsTypedMarkers() {
     final StringBuilder sb = new StringBuilder();
 
     RemoteGraphBatch.appendJsonValue(sb, new float[] { Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY });
 
-    assertThat(sb.toString()).isEqualTo("[NaN,Infinity,-Infinity]");
+    assertThat(sb.toString()).isEqualTo("[{\"$float\":\"NaN\"},{\"$float\":\"PosInfinity\"},{\"$float\":\"NegInfinity\"}]");
   }
 
   // Code review follow-up: com.arcadedb.serializer.json.JSONArray is Iterable<Object> but
@@ -305,5 +307,164 @@ class RemoteGraphBatchTest {
     RemoteGraphBatch.appendJsonValue(sb, json);
 
     assertThat(sb.toString()).isEqualTo("{\"embedding\":[0.1,0.2],\"label\":\"a\"}");
+  }
+
+  // A property name starting with '@' is reserved by the batch encoding: the batch refuses it on the client, before
+  // anything is buffered, instead of writing a line the server would read differently from what the caller meant.
+  @ParameterizedTest
+  @ValueSource(strings = { "@class", "@type", "@id", "@from", "@to" })
+  void createVertexRefusesReservedPropertyName(final String name) {
+    final RemoteGraphBatch batch = newBatch();
+
+    assertThatThrownBy(() -> batch.createVertex("Person", "name", "Alice", name, "Other"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Invalid property name '" + name + "'");
+
+    // The refused vertex left no trace: the next one is still the first of the batch.
+    assertThat(batch.createVertex("Person", "name", "Bob")).isEqualTo("v0");
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "@class", "@type", "@id", "@from", "@to" })
+  void createEdgeRefusesReservedPropertyName(final String name) {
+    final RemoteGraphBatch batch = newBatch();
+
+    assertThatThrownBy(() -> batch.createEdge("KNOWS", "#3:0", "#3:1", "since", 2020, name, "Other"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Invalid property name '" + name + "'");
+
+    // The refused edge left no trace: the batch has no edges, so it still accepts vertices.
+    assertThat(batch.createVertex("Person", "name", "Bob")).isEqualTo("v0");
+  }
+
+  @Test
+  void createVertexRefusesAnyPropertyNameStartingWithAt() {
+    final RemoteGraphBatch batch = newBatch();
+
+    assertThatThrownBy(() -> batch.createVertex("Person", "@rid", "#3:0"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Invalid property name '@rid'");
+  }
+
+  @Test
+  void createVertexRefusesNullPropertyName() {
+    final RemoteGraphBatch batch = newBatch();
+
+    assertThatThrownBy(() -> batch.createVertex("Person", null, "Alice"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Property name must be a string");
+  }
+
+  @Test
+  void createVertexRefusesNonStringPropertyName() {
+    final RemoteGraphBatch batch = newBatch();
+
+    assertThatThrownBy(() -> batch.createVertex("Person", 42, "Alice"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Property name must be a string");
+  }
+
+  @Test
+  void createVertexRefusesOddNumberOfPropertyArguments() {
+    final RemoteGraphBatch batch = newBatch();
+
+    assertThatThrownBy(() -> batch.createVertex("Person", "name", "Alice", "age"))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("key-value pairs");
+
+    assertThat(batch.createVertex("Person", "name", "Bob")).isEqualTo("v0");
+  }
+
+  @Test
+  void appendPropertiesRefusesReservedPropertyName() {
+    final StringBuilder sb = new StringBuilder();
+
+    assertThatThrownBy(() -> RemoteGraphBatch.appendProperties(sb, new Object[] { "name", "Alice", "@class", "Other" }))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Invalid property name '@class'");
+  }
+
+  @Test
+  void propertyNamesThatDoNotStartWithAtAreAccepted() {
+    final RemoteGraphBatch batch = newBatch();
+
+    assertThat(batch.createVertex("Person", "name", "Alice", "class", "Other", "type", "x", "id", 1, "from", "a", "to", "b",
+        "email@example", "a@b", "", "empty")).isEqualTo("v0");
+    batch.createEdge("KNOWS", "v0", "v0", "class", "x", "from", 1);
+
+    final StringBuilder sb = new StringBuilder();
+    RemoteGraphBatch.appendProperties(sb, new Object[] { "class", "x", "a@b", 1 });
+    assertThat(sb.toString()).isEqualTo(",\"class\":\"x\",\"a@b\":1");
+  }
+
+  // Issue #15232: JSON has no literal for NaN and the infinities. The writer appended the Java text of the number, a bare NaN or
+  // Infinity token that the server reads as the STRING "NaN" or "Infinity", so an undeclared property was stored as a STRING and a
+  // float[] holding one NaN failed the whole batch. The batch writes them as the typed markers the command route already sends.
+
+  @Test
+  void appendJsonValueSerializesNonFiniteDoubleAsMarker() {
+    assertThat(jsonOf(Double.NaN)).isEqualTo("{\"$double\":\"NaN\"}");
+    assertThat(jsonOf(Double.POSITIVE_INFINITY)).isEqualTo("{\"$double\":\"PosInfinity\"}");
+    assertThat(jsonOf(Double.NEGATIVE_INFINITY)).isEqualTo("{\"$double\":\"NegInfinity\"}");
+  }
+
+  @Test
+  void appendJsonValueSerializesNonFiniteFloatAsMarker() {
+    assertThat(jsonOf(Float.NaN)).isEqualTo("{\"$float\":\"NaN\"}");
+    assertThat(jsonOf(Float.POSITIVE_INFINITY)).isEqualTo("{\"$float\":\"PosInfinity\"}");
+    assertThat(jsonOf(Float.NEGATIVE_INFINITY)).isEqualTo("{\"$float\":\"NegInfinity\"}");
+  }
+
+  @Test
+  void appendJsonValueKeepsFiniteDoubleAndFloatAsPlainNumbers() {
+    assertThat(jsonOf(1.5d)).isEqualTo("1.5");
+    assertThat(jsonOf(Double.MAX_VALUE)).isEqualTo(String.valueOf(Double.MAX_VALUE));
+    assertThat(jsonOf(2.5f)).isEqualTo("2.5");
+    assertThat(jsonOf(Float.MIN_VALUE)).isEqualTo(String.valueOf(Float.MIN_VALUE));
+  }
+
+  @Test
+  void appendJsonValueSerializesNonFiniteElementOfFloatArrayAsMarker() {
+    assertThat(jsonOf(new float[] { 1f, Float.NaN, Float.NEGATIVE_INFINITY, 2.5f }))
+        .isEqualTo("[1.0,{\"$float\":\"NaN\"},{\"$float\":\"NegInfinity\"},2.5]");
+  }
+
+  @Test
+  void appendJsonValueSerializesNonFiniteElementOfDoubleArrayAsMarker() {
+    assertThat(jsonOf(new double[] { Double.POSITIVE_INFINITY, 1.5, Double.NaN }))
+        .isEqualTo("[{\"$double\":\"PosInfinity\"},1.5,{\"$double\":\"NaN\"}]");
+  }
+
+  @Test
+  void appendJsonValueSerializesNonFiniteItemsOfCollectionsAndObjectArraysAsMarkers() {
+    assertThat(jsonOf(List.of(1.5d, Double.NaN, 2.5f, Float.POSITIVE_INFINITY)))
+        .isEqualTo("[1.5,{\"$double\":\"NaN\"},2.5,{\"$float\":\"PosInfinity\"}]");
+    assertThat(jsonOf(new Double[] { Double.NEGATIVE_INFINITY, 1.5d })).isEqualTo("[{\"$double\":\"NegInfinity\"},1.5]");
+    assertThat(jsonOf(new Object[] { 1, Float.NaN, "x" })).isEqualTo("[1,{\"$float\":\"NaN\"},\"x\"]");
+  }
+
+  @Test
+  void appendJsonValueSerializesNonFiniteValueOfMapAsMarker() {
+    final Map<String, Object> map = new LinkedHashMap<>();
+    map.put("a", Double.NaN);
+    map.put("b", 1.5d);
+    map.put("c", new float[] { Float.POSITIVE_INFINITY });
+
+    assertThat(jsonOf(map)).isEqualTo("{\"a\":{\"$double\":\"NaN\"},\"b\":1.5,\"c\":[{\"$float\":\"PosInfinity\"}]}");
+  }
+
+  @Test
+  void appendPropertiesSerializesNonFiniteNumberAsMarker() {
+    final StringBuilder sb = new StringBuilder();
+
+    RemoteGraphBatch.appendProperties(sb, new Object[] { "d", Double.NaN, "f", Float.NEGATIVE_INFINITY, "ok", 1.5d });
+
+    assertThat(sb.toString()).isEqualTo(",\"d\":{\"$double\":\"NaN\"},\"f\":{\"$float\":\"NegInfinity\"},\"ok\":1.5");
+  }
+
+  private static String jsonOf(final Object value) {
+    final StringBuilder sb = new StringBuilder();
+    RemoteGraphBatch.appendJsonValue(sb, value);
+    return sb.toString();
   }
 }

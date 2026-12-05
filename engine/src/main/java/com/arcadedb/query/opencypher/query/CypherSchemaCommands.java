@@ -26,6 +26,7 @@ import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.columnar.ColumnarIndex;
 import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
+import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.index.vector.LSMVectorIndex;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement.ConstraintKind;
 import com.arcadedb.query.opencypher.ast.CypherShowSchemaStatement;
@@ -76,7 +77,7 @@ public final class CypherSchemaCommands {
   static final List<String> CONSTRAINT_DEFAULT_COLUMNS = List.of("id", "name", "type", "entityType", "labelsOrTypes", "properties",
       "ownedIndex", "propertyType");
   static final List<String> CONSTRAINT_ALL_COLUMNS     = List.of("id", "name", "type", "entityType", "labelsOrTypes", "properties",
-      "enforcedLabel", "ownedIndex", "propertyType", "options", "createStatement");
+      "ownedIndex", "propertyType", "options", "createStatement");
   static final List<String> INDEX_DEFAULT_COLUMNS      = List.of("id", "name", "state", "populationPercent", "type", "entityType",
       "labelsOrTypes", "properties", "indexProvider", "owningConstraint", "lastRead", "readCount");
   static final List<String> INDEX_ALL_COLUMNS          = List.of("id", "name", "state", "populationPercent", "type", "entityType",
@@ -101,7 +102,8 @@ public final class CypherSchemaCommands {
   static ResultSet execute(final DatabaseInternal database, final CypherShowSchemaStatement statement, final String query,
       final Map<String, Object> parameters) {
     final ShowCommandTail.Table untailed = table(database, statement, ShowCommandTail.hasTail(query));
-    final ShowCommandTail.Table table = ShowCommandTail.apply(database, query, untailed.fields(), untailed.rows(), parameters);
+    final ShowCommandTail.Table table = ShowCommandTail.apply(database, query, untailed.fields(), untailed.rows(), parameters,
+        untailed.defaultFields());
     final InternalResultSet resultSet = new InternalResultSet();
     for (final List<Object> row : table.rows()) {
       final ResultInternal result = new ResultInternal();
@@ -147,8 +149,9 @@ public final class CypherSchemaCommands {
       final boolean allColumns) {
     if (statement.getKind() == CypherShowSchemaStatement.Kind.CONSTRAINTS)
       return new ShowCommandTail.Table(allColumns ? CONSTRAINT_ALL_COLUMNS : CONSTRAINT_DEFAULT_COLUMNS,
-          constraintRows(database, statement, allColumns));
-    return new ShowCommandTail.Table(allColumns ? INDEX_ALL_COLUMNS : INDEX_DEFAULT_COLUMNS, indexRows(database, statement, allColumns));
+          constraintRows(database, statement, allColumns), CONSTRAINT_DEFAULT_COLUMNS);
+    return new ShowCommandTail.Table(allColumns ? INDEX_ALL_COLUMNS : INDEX_DEFAULT_COLUMNS, indexRows(database, statement, allColumns),
+        INDEX_DEFAULT_COLUMNS);
   }
 
   // ---------------------------------------------------------------------------------------------------------------- CONSTRAINTS
@@ -167,8 +170,8 @@ public final class CypherSchemaCommands {
       if (!matches(c, statement.getConstraintFilter(), statement.getEntityFilter()))
         continue;
       final List<Object> row = allColumns ?
-          Arrays.asList(id, c.name(), c.type(), c.entityType(), List.of(c.label()), c.properties(), null, c.ownedIndex(),
-              c.propertyType(), c.options(), c.createStatement()) :
+          Arrays.asList(id, c.name(), c.type(), c.entityType(), List.of(c.label()), c.properties(), c.ownedIndex(), c.propertyType(),
+              c.options(), c.createStatement()) :
           Arrays.asList(id, c.name(), c.type(), c.entityType(), List.of(c.label()), c.properties(), c.ownedIndex(), c.propertyType());
       rows.add(row);
       ++id;
@@ -405,7 +408,7 @@ public final class CypherSchemaCommands {
       for (final TypeIndex index : type.getAllIndexes(false)) {
         if (spanned.contains(index.getName()) || !visited.add(index.getName()))
           continue;
-        final String neoType = indexType(index.getType());
+        final String neoType = indexType(index);
         if (statement.getIndexType() != null && !statement.getIndexType().equals(neoType))
           continue;
         // The index a constraint enforces through is that constraint's, and Neo4j lists it under the constraint's name, with the
@@ -428,7 +431,7 @@ public final class CypherSchemaCommands {
     }
     for (final MultiTypeIndexes.Entry entry : logicalEntries) {
       final List<TypeIndex> members = MultiTypeIndexes.resolve(database.getSchema(), entry.name());
-      final String neoType = indexType(members.getFirst().getType());
+      final String neoType = indexType(members.getFirst());
       if (statement.getIndexType() != null && !statement.getIndexType().equals(neoType))
         continue;
       found.add(new Object[] { members.getFirst(), neoType, entry.relationship(), entry.labels(), null, entry.name(), null });
@@ -449,11 +452,11 @@ public final class CypherSchemaCommands {
       final String state = ready ? "ONLINE" : index.isComplete() ? "POPULATING" : "FAILED";
       final List<Object> row = new ArrayList<>(Arrays.asList(id++, name, state, ready ? 100.0 : 0.0,
           neoType, edge ? "RELATIONSHIP" : "NODE", labels, new ArrayList<>(index.getPropertyNames()),
-          indexProvider(index.getType()), owner, null, null));
+          indexProvider(index), owner, null, null));
       if (allColumns) {
         final Map<String, Object> indexConfig = indexConfig(index);
         row.add(null);
-        row.add(Map.of("indexProvider", indexProvider(index.getType()), "indexConfig", indexConfig != null ? indexConfig : Map.of()));
+        row.add(Map.of("indexProvider", indexProvider(index), "indexConfig", indexConfig != null ? indexConfig : Map.of()));
         row.add("");
         row.add(o[6] != null ? o[6] : indexCreateStatement(index, name, neoType, edge, labels, indexConfig));
       }
@@ -489,6 +492,9 @@ public final class CypherSchemaCommands {
     final IndexInternal first = bucketIndexes.length > 0 ? bucketIndexes[0] : null;
     if (index.getType() == Schema.INDEX_TYPE.LSM_VECTOR && first instanceof LSMVectorIndex vector)
       return CypherIndexOptions.vectorIndexConfig(vector.getMetadata());
+    // a TEXT index has no setting, as in Neo4j
+    if (TextTrigramAnalyzer.isTextIndex(index))
+      return Map.of();
     if (index.getType() == Schema.INDEX_TYPE.FULL_TEXT && first instanceof LSMTreeFullTextIndex fullText) {
       final FullTextIndexMetadata metadata = fullText.getFullTextMetadata();
       return metadata != null ? CypherIndexOptions.fullTextIndexConfig(metadata) : Map.of();
@@ -520,7 +526,7 @@ public final class CypherSchemaCommands {
         "";
     if (index.getType() == Schema.INDEX_TYPE.LSM_VECTOR && indexConfig != null)
       return head + " ON " + props + options;
-    if (index.getType() == Schema.INDEX_TYPE.FULL_TEXT && indexConfig != null)
+    if (index.getType() == Schema.INDEX_TYPE.FULL_TEXT && !"TEXT".equals(neoType) && indexConfig != null)
       return head + " ON EACH [" + props + "]" + options;
     return head + " ON (" + props + ")";
   }
@@ -540,6 +546,15 @@ public final class CypherSchemaCommands {
     if (!settings.isEmpty())
       statement.append(" METADATA ").append(settings);
     return statement.toString();
+  }
+
+  /** The Neo4j type of the index: a FULL_TEXT index over trigrams is the one a {@code CREATE TEXT INDEX} built (issue #13472). */
+  private static String indexType(final TypeIndex index) {
+    return TextTrigramAnalyzer.isTextIndex(index) ? "TEXT" : indexType(index.getType());
+  }
+
+  private static String indexProvider(final TypeIndex index) {
+    return TextTrigramAnalyzer.isTextIndex(index) ? "text-2.0" : indexProvider(index.getType());
   }
 
   private static String indexType(final Schema.INDEX_TYPE type) {
