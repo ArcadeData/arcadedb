@@ -148,12 +148,15 @@ public abstract class BoltMessage {
     // Bolt <=4.3 sends db::String; Bolt 4.4+ sends extra::Map{db, imp_user} (issue #4916). The name is taken only when it is
     // a String: nothing else is a database name, and rendering an arbitrary decoded value as text costs as much as it is large
     final String database;
+    final Object impUser;
     if (thirdField instanceof Map<?, ?> extra) {
       database = extra.get("db") instanceof final String name ? name : null;
+      impUser = extra.get("imp_user");
     } else {
       database = (String) thirdField;
+      impUser = null;
     }
-    return new RouteMessage(routing, bookmarks, database);
+    return new RouteMessage(routing, bookmarks, database, impUser);
   }
 
   public static String signatureName(final byte sig) {
