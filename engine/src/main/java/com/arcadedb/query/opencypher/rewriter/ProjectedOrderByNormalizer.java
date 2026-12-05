@@ -255,17 +255,6 @@ public class ProjectedOrderByNormalizer {
   }
 
   /**
-   * The output column of a projection keeping its input rows that holds the value of the whole ORDER BY expression, or null
-   * (issue #12368). As {@link #findProjectedOutputName}, and null also when the expression mentions a name another item's output
-   * shadows: after {@code RETURN n.y AS n, n.x AS x} the variable {@code n} of {@code ORDER BY n.x} is the column {@code n}, so
-   * the key is not the value the projection computed from the variable {@code n}.
-   */
-  public static String findPlainProjectedOutputName(final List<ReturnClause.ReturnItem> items, final String orderByExpressionText) {
-    final String outputName = findProjectedOutputName(items, orderByExpressionText);
-    return outputName == null || mentionsAny(orderByExpressionText, shadowingOutputNames(items)) ? null : outputName;
-  }
-
-  /**
    * The output names of a projection that hide a variable of the same name from the clauses after it: every output name but the
    * one of a variable projected as itself ({@code RETURN n} or {@code n AS n}). An expression that mentions one of them reads
    * the column after the projection and the variable inside it, so it means two different things there.

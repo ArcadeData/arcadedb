@@ -121,11 +121,13 @@ public class OrderByStep extends AbstractExecutionStep {
    * once per row, although the row already held it under {@code external_id}; a key that only contains a projected expression
    * ({@code ORDER BY coalesce(rel.confidence, -1.0)} next to {@code rel.confidence AS confidence}) reads that part from its column.
    * <p>
-   * The value is the same: the projection evaluated the same expression against the same input row. Where the two could differ
-   * - a projected name that shadows a variable the expression reads, as in {@code RETURN n.y AS n, n.x AS x ORDER BY n.x}, where
-   * the {@code n} of the ORDER BY is the column {@code n} - the key is evaluated as written, so the mapping never changes what a
-   * key means. This is done here, at execution, and not in the parsed ORDER BY, which the planner reads to answer the sort from an
-   * index and EXPLAIN prints as written.
+   * The value is the same: the projection evaluated the same expression against the same input row. A key that is a whole
+   * projected expression is that column also when a projected name shadows a variable the expression reads, as in
+   * {@code RETURN n.y AS n, n.x AS x ORDER BY n.x}: Neo4j replaces such a key by the alias before it resolves any name, so the key is
+   * the column {@code x}, not {@code n.x} of the column {@code n} (which is the old {@code n.y}). A key that only contains a projected
+   * expression and mentions a shadowed name ({@code ORDER BY n.x + 1}) is evaluated as written: its {@code n} is the column. This is
+   * done here, at execution, and not in the parsed ORDER BY, which the planner reads to answer the sort from an index and EXPLAIN
+   * prints as written.
    * <p>
    * A collapsing projection (DISTINCT, aggregation) had its ORDER BY rewritten at parse time already
    * ({@link ProjectedOrderByNormalizer}), so for it this finds nothing more to do.
@@ -144,7 +146,7 @@ public class OrderByStep extends AbstractExecutionStep {
     ProjectedExpressionSubstituter substituter = null;
     for (int i = 0; i < items.size(); i++) {
       final OrderByClause.OrderByItem item = items.get(i);
-      final String column = ProjectedOrderByNormalizer.findPlainProjectedOutputName(projected, item.getExpression());
+      final String column = ProjectedOrderByNormalizer.findProjectedOutputName(projected, item.getExpression());
       if (column != null) {
         if (columns == null)
           columns = new String[items.size()];
