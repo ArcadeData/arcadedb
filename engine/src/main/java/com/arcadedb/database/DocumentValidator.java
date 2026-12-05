@@ -1343,6 +1343,20 @@ public class DocumentValidator {
     }
   }
 
+  /**
+   * The value of a DECIMAL property as a {@link BigDecimal}. A record keeps the value it was written with, and a DECIMAL
+   * declared after the record was written (or a bound added to one) finds a DOUBLE, FLOAT or integer there: every other numeric bound
+   * reads the value as a {@link Number}, and this one cast it, so every later save of such a record failed with a
+   * {@link ClassCastException}.
+   */
+  private static BigDecimal asDecimal(final Object value) {
+    if (value instanceof BigDecimal decimal)
+      return decimal;
+    if (value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte)
+      return BigDecimal.valueOf(((Number) value).longValue());
+    return new BigDecimal(value.toString());
+  }
+
   private static void validateMaxValue(final Document document, final Property p, final Object fieldValue, final String max) {
     // CHECK MAX VALUE
     final Type type = p.getType();
@@ -1379,7 +1393,7 @@ public class DocumentValidator {
     }
     case DECIMAL -> {
       final BigDecimal maxAsDecimal = new BigDecimal(max);
-      if (((BigDecimal) fieldValue).compareTo(maxAsDecimal) > 0)
+      if (asDecimal(fieldValue).compareTo(maxAsDecimal) > 0)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
     }
     case STRING -> {
@@ -1463,7 +1477,7 @@ public class DocumentValidator {
       }
       case DECIMAL -> {
         final BigDecimal minAsDecimal = new BigDecimal(min);
-        if (((BigDecimal) fieldValue).compareTo(minAsDecimal) < 0)
+        if (asDecimal(fieldValue).compareTo(minAsDecimal) < 0)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
         yield new ValidationResult(false, null);
       }
