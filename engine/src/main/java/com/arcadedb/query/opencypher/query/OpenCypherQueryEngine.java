@@ -41,6 +41,7 @@ import com.arcadedb.exception.IndexDropFailedException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphTraversalProviderRegistry.ViewsPassedOver;
@@ -214,6 +215,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // The parser's own exception carries its kind (a CommandSemanticException is an undefined variable, not a syntax error) and
       // its reason: a wrapper would hide both from every caller that analyzes before executing (an HA follower, apoc.do.when), as
       // the execution path does not (issue #11785). GremlinQueryEngine.analyze() rethrows it the same way
+      throw e;
+    } catch (final UnknownProcedureException e) {
+      // The procedure a refused subquery body names, which nothing answers: it keeps its kind too, as the execution reports it
+      // (issue #13808)
       throw e;
     } catch (final Exception e) {
       throw new CommandParsingException("Error analyzing Cypher query: " + query, e);

@@ -79,6 +79,16 @@ class CypherSubqueryUnknownNameTest extends TestHelper {
         .isInstanceOf(UnknownProcedureException.class).hasMessageContaining("apoc.no.such.proc");
   }
 
+  /** A caller that analyzes before it executes (an HA follower, apoc.do.when) gets the same errors, not a wrapper of them. */
+  @Test
+  void analyzeNamesTheUnknownNameToo() {
+    assertThatThrownBy(() -> database.getQueryEngine("opencypher").analyze("RETURN EXISTS { MATCH (x) WHERE no.such.fn(1) = 1 } AS e"))
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("Unknown function 'no.such.fn'")
+        .hasCauseInstanceOf(UnknownFunctionException.class);
+    assertThatThrownBy(() -> database.getQueryEngine("opencypher").analyze("RETURN EXISTS { MATCH (x) CALL apoc.no.such.proc() } AS e"))
+        .isInstanceOf(UnknownProcedureException.class).hasMessageContaining("Unknown procedure/function: apoc.no.such.proc");
+  }
+
   /**
    * The guard of issue #6418 is not loosened: a name that resolves to a user-defined function is still refused in the three
    * bodies, on the query and on the command path, and its body writes nothing.
