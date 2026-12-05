@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.planner;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
@@ -2157,13 +2158,18 @@ public final class CypherEagernessAnalyzer {
     return !reachesRecord[0];
   }
 
-  /** Whether {@code call} answers a number, a string, a boolean or a list of them, whatever it is handed: never an entity. */
+  /**
+   * Whether {@code call} answers a number, a string, a boolean or a list of them, whatever it is handed: never an entity. A function
+   * an application bound to the name of a built-in is not the built-in, and is not known to answer anything in particular.
+   */
   private static boolean answersScalar(final FunctionCallExpression call) {
-    return call.getFunctionName() != null && SCALAR_FUNCTIONS.contains(call.getFunctionName().toLowerCase(Locale.ROOT));
+    return call.getFunctionName() != null && SCALAR_FUNCTIONS.contains(call.getFunctionName().toLowerCase(Locale.ROOT))
+        && CypherFunctionRegistry.isBuiltInOrUnregistered(call.getFunctionName());
   }
 
   private static boolean readsNoContent(final String functionName) {
-    return functionName != null && CONTENT_FREE_FUNCTIONS.contains(functionName.toLowerCase(Locale.ROOT));
+    return functionName != null && CONTENT_FREE_FUNCTIONS.contains(functionName.toLowerCase(Locale.ROOT))
+        && CypherFunctionRegistry.isBuiltInOrUnregistered(functionName);
   }
 
   /**

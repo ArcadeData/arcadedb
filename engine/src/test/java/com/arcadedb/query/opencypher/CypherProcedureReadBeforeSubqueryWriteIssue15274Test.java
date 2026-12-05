@@ -20,6 +20,10 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.function.Function;
+import com.arcadedb.function.FunctionRegistry;
+import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
@@ -426,6 +430,45 @@ class CypherProcedureReadBeforeSubqueryWriteIssue15274Test extends TestHelper {
         SET r.k5 = true
         RETURN count(*) AS c""";
     assertThat(explain(projected)).contains("EAGER");
+  }
+
+  @Test
+  void aFunctionBoundToTheNameOfAScalarBuiltInIsNotTakenForTheBuiltIn() {
+    final String query = """
+        MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
+        WITH r, id(r) AS x
+        WITH r, properties(x) AS before
+        SET r.k5 = true
+        RETURN before""";
+    // the built-in id() answers a number, so x holds no record and properties(x) reads nothing of r
+    assertThat(explain(query)).doesNotContain("EAGER");
+    final StatelessFunction originalCypher = CypherFunctionRegistry.get("id");
+    final Function originalUnified = FunctionRegistry.get("id");
+    CypherFunctionRegistry.registerOrReplace(new StatelessFunction() {
+      @Override
+      public String getName() {
+        return "id";
+      }
+
+      @Override
+      public Object execute(final Object[] args, final CommandContext context) {
+        return args[0];
+      }
+    });
+    try {
+      // an application replaced id() by a function that hands the entity back: x is the relationship, and properties(x) reads it
+      assertThat(explain(query)).contains("EAGER");
+    } finally {
+      if (originalCypher != null)
+        CypherFunctionRegistry.registerOrReplace(originalCypher);
+      else
+        CypherFunctionRegistry.unregister("id");
+      if (originalUnified != null)
+        FunctionRegistry.registerOrReplace(originalUnified);
+      else
+        FunctionRegistry.unregister("id");
+    }
+    assertThat(explain(query)).doesNotContain("EAGER");
   }
 
   @Test
