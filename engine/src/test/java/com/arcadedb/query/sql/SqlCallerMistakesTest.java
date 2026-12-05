@@ -262,7 +262,7 @@ class SqlCallerMistakesTest extends TestHelper {
       }).as(cypher).isInstanceOf(TypeMismatchException.class);
     // a MERGE property that is null at run time: nothing can match it (Neo4j: SemanticError)
     assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", "WITH null AS x MERGE (n:P {i: x}) RETURN n")
-        .close())).isInstanceOf(InvalidArgumentException.class).hasMessageContaining("MergeReadOwnWrites");
+        .close())).isInstanceOf(CommandSemanticException.class).hasMessageContaining("MergeReadOwnWrites");
     // a relationship endpoint bound to null
     assertThatThrownBy(() -> database.transaction(
         () -> database.command("opencypher", "OPTIONAL MATCH (x:P {i: 99}) CREATE (x)-[:K]->(:P {i: 3})").close())).isInstanceOf(
