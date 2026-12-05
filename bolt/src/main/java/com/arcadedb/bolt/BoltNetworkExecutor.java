@@ -911,6 +911,16 @@ public class BoltNetworkExecutor extends Thread {
    * Handle RUN message - execute a Cypher query.
    */
   private void handleRun(final RunMessage message) throws IOException {
+    // A RUN without a statement is not a request the server can run. Neo4j refuses it as an invalid request and keeps the
+    // connection usable, so a client that sends one by mistake can go on with the next request (issue #13817). Answered
+    // before anything is read from the message, so no stream is opened and no query is run.
+    final String rawStatement = message.getQuery();
+    if (rawStatement == null) {
+      sendFailure(BoltErrorCodes.PROTOCOL_ERROR,
+          "Illegal value for field \"statement\": Unexpected type: Expected STRING but got NONE");
+      return;
+    }
+
     // Every open stream pins an engine ResultSet (cursors, pages) for as long as its transaction lives, and
     // nothing in the protocol obliges a client ever to consume one, so an unbounded map here is a resource leak a
     // single authenticated session could drive. Read per RUN, like the other BOLT protocol limits, so a runtime
@@ -949,7 +959,7 @@ public class BoltNetworkExecutor extends Thread {
 
     // Neo4j's `CYPHER 5` preparser prefix selects nothing here: dropped before the query is analyzed, so it is classified as a read
     // or a write like the statement it prefixes
-    final String query = OpenCypherQueryEngine.stripCypherPreparser(message.getQuery());
+    final String query = OpenCypherQueryEngine.stripCypherPreparser(rawStatement);
 
     final BoltQueryStream stream = new BoltQueryStream(nextQid);
 
