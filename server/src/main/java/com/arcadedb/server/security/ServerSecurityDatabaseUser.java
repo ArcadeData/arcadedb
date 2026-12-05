@@ -304,8 +304,15 @@ public class ServerSecurityDatabaseUser implements SecurityDatabaseUser {
         continue;
 
       final JSONObject group = configuredGroups.getJSONObject(groupName);
-      if (group.has("access"))
-        access = group.getJSONArray("access");
+      if (group.has("access")) {
+        // THE DATABASE-LEVEL ACCESS OF ALL THE GROUPS OF THE USER ADDS UP, AS THE PER-TYPE ACCESS DOES, WHATEVER THE ORDER OF THE GROUPS:
+        // KEEPING ONLY THE LAST GROUP'S ARRAY TOOK UPDATESCHEMA AWAY FROM A USER IN ["admin", "readonly"] AND NOT FROM ONE IN ["readonly", "admin"]
+        if (access == null)
+          access = new JSONArray();
+        final JSONArray groupAccess = group.getJSONArray("access");
+        for (int i = 0; i < groupAccess.length(); i++)
+          access.put(groupAccess.get(i));
+      }
 
       if (group.has("resultSetLimit")) {
         final long value = group.getLong("resultSetLimit");
