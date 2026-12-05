@@ -44,6 +44,7 @@ import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.utility.NumberUtils;
 
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -1368,7 +1369,11 @@ public final class CypherFunctionHelper {
       return date;
     final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, false, false);
-    return TemporalMapFields.resolveDate(map, date, false);
+    try {
+      return TemporalMapFields.resolveDate(map, date, false);
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
   }
 
   /**
@@ -1381,7 +1386,11 @@ public final class CypherFunctionHelper {
       return time;
     final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, false, true, zoned);
-    return TemporalMapFields.adjustTruncatedTime(time, map);
+    try {
+      return TemporalMapFields.adjustTruncatedTime(time, map);
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
   }
 
   /**
@@ -1394,8 +1403,21 @@ public final class CypherFunctionHelper {
       return dt;
     final Map<String, Object> map = TemporalMapFields.canonicalKeys(adjustments);
     TemporalMapFields.checkAdjustmentKeys(map, true, true, zoned);
-    return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
-        TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));
+    try {
+      return LocalDateTime.of(TemporalMapFields.resolveDate(map, dt.toLocalDate(), false),
+          TemporalMapFields.adjustTruncatedTime(dt.toLocalTime(), map));
+    } catch (final DateTimeException e) {
+      throw outOfRangeAdjustment(e);
+    }
+  }
+
+  /**
+   * A field of a truncate() adjustment map outside its range (second 61, month 13, February 30) is the caller's error, as it is
+   * in the constructors, which answer it the same way: a bare {@link DateTimeException} reached the caller as a server fault
+   * (HTTP 500, "Internal error").
+   */
+  private static CommandSemanticException outOfRangeAdjustment(final DateTimeException e) {
+    return new CommandSemanticException("truncate() " + e.getMessage(), e);
   }
 
 }

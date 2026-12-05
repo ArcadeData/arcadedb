@@ -18,11 +18,15 @@
  */
 package com.arcadedb.function.temporal;
 
+import com.arcadedb.exception.ArithmeticErrorException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 
 import com.arcadedb.function.StatelessFunction;
+import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
 import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.CommandContext;
+
+import java.time.DateTimeException;
 
 /**
  * duration.inDays() function - computes the duration between two temporal values in days.
@@ -48,6 +52,13 @@ public class DurationInDaysFunction implements StatelessFunction {
     checkArity(args);
     if (args[0] == null || args[1] == null)
       return null;
-    return TemporalUtil.durationInDays(CypherFunctionHelper.wrapTemporal(args[0]), CypherFunctionHelper.wrapTemporal(args[1]));
+    final CypherTemporalValue from = CypherFunctionHelper.wrapTemporal(args[0]);
+    final CypherTemporalValue to = CypherFunctionHelper.wrapTemporal(args[1]);
+    try {
+      return TemporalUtil.durationInDays(from, to);
+    } catch (final DateTimeException e) {
+      // two values at the ends of the year range cannot be put on one time line: the caller's input, not a server fault
+      throw new ArithmeticErrorException("Temporal overflow: " + e.getMessage(), e);
+    }
   }
 }
