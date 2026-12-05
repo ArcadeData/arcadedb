@@ -21,7 +21,10 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.Document;
+import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 
+import java.util.Collection;
 import java.util.Map;
 
 public class ContainsKeyOperator extends SimpleNode implements BinaryCompareOperator {
@@ -30,13 +33,27 @@ public class ContainsKeyOperator extends SimpleNode implements BinaryCompareOper
 
   @Override
   public boolean execute(final DatabaseInternal database, final Object left, final Object right) {
-    if (left == null)
+    if (left == null || right == null)
       return false;
 
-    if (left instanceof Map<?, ?>) {
-      final Map<String, ?> map = (Map<String, ?>) left;
-      return map.containsKey(right);
-    }
+    if (left instanceof Map<?, ?> map)
+      return map.containsKey(right) || containsKey(map.keySet(), right);
+
+    // A DOCUMENT (AN EMBEDDED ONE, OR @this) IS THE MAP OF ITS PROPERTIES, AS keys() READS IT (ISSUE #14948)
+    if (left instanceof Document document)
+      return containsKey(document.getPropertyNames(), right);
+    return false;
+  }
+
+  /**
+   * Compares the keys the way {@code =} compares values, so {@code 1} finds the STRING key {@code '1'} as the BY KEY index (which
+   * converts the operand to the key type) and {@code map.keys() CONTAINS 1} do (issue #14948); {@link Map#containsKey} answered by
+   * plain {@code equals()}.
+   */
+  private static boolean containsKey(final Collection<?> keys, final Object right) {
+    for (final Object key : keys)
+      if (key != null && QueryOperatorEquals.equals(key, right))
+        return true;
     return false;
   }
 
