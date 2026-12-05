@@ -542,7 +542,23 @@ public enum Type {
   public static boolean isReadAsIndexKey(final Object original, final Object converted, final Class<?> targetClass) {
     if (original == null || targetClass == null || !isScalarKeyClass(targetClass))
       return true;
+    // A FRACTION IS NO KEY OF AN INTEGRAL TYPE: THE CONVERSION TRUNCATED IT (5.9 READ AS 5), WHICH MADE THE LOOKUP FIND THE RECORDS OF ANOTHER
+    // VALUE, WHERE THE SAME PREDICATE WITHOUT THE INDEX FINDS NONE
+    if (hasFraction(original) && (targetClass == Integer.class || targetClass == Long.class || targetClass == Short.class
+        || targetClass == Byte.class))
+      return false;
     return targetClass.isInstance(converted);
+  }
+
+  /** Whether {@code value} is a floating point or decimal number that is not a whole number (NaN and the infinities included). */
+  private static boolean hasFraction(final Object value) {
+    if (value instanceof BigDecimal decimal)
+      return decimal.stripTrailingZeros().scale() > 0;
+    if (value instanceof Double || value instanceof Float) {
+      final double d = ((Number) value).doubleValue();
+      return Double.isNaN(d) || Double.isInfinite(d) || d != Math.rint(d);
+    }
+    return false;
   }
 
   /**
