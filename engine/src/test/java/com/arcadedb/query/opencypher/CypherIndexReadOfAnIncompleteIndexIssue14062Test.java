@@ -36,6 +36,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -62,6 +63,7 @@ class CypherIndexReadOfAnIncompleteIndexIssue14062Test extends TestHelper {
   private static final int EDGES = 1_000;
   private static final int DOCS  = 400;
   private static final int TOP   = 300;
+  private static final int DECIMALS = 120;
 
   /**
    * One statement served by one index: the exact rows (the {@code c} column) it answers over the whole index, and a statement that
@@ -99,7 +101,10 @@ class CypherIndexReadOfAnIncompleteIndexIssue14062Test extends TestHelper {
         new Shape("relationship", "i3", "EdgeIndexSeek", "MATCH (a:L)-[r:R]->(b:L) WHERE r.w = 7 RETURN count(r) AS c", List.of(20L),
             "MATCH (a:L)-[r:R]->(b:L) WHERE r.w = 7 RETURN r LIMIT 1"),
         new Shape("text index", "tix", "NodeTextIndexSearch", "MATCH (n:D) WHERE n.body CONTAINS 'llo' RETURN count(n) AS c",
-            List.of((long) DOCS / 4), "MATCH (n:D) WHERE n.body CONTAINS 'llo' RETURN n LIMIT 1"));
+            List.of((long) DOCS / 4), "MATCH (n:D) WHERE n.body CONTAINS 'llo' RETURN n LIMIT 1"),
+        // a DOUBLE against a DECIMAL key reads the keys around it, a range of the index (issue #14700)
+        new Shape("double against a decimal key", "i5", "NodeIndexSeek", "MATCH (n:Y) WHERE n.m = 0.3 RETURN count(n) AS c",
+            List.of((long) DECIMALS / 2), "MATCH (n:Y) WHERE n.m = 0.3 RETURN n LIMIT 1"));
   }
 
   private static List<Object> concat(final int firstCount, final Object first, final int secondCount, final Object second) {
@@ -112,7 +117,7 @@ class CypherIndexReadOfAnIncompleteIndexIssue14062Test extends TestHelper {
   @Override
   protected void beginTest() {
     // the records of a type spread over its buckets, so every sub-index of an index holds some of the entries of a key
-    for (final String type : List.of("L", "M", "D", "X"))
+    for (final String type : List.of("L", "M", "D", "X", "Y"))
       database.getSchema().createVertexType(type, 3).setBucketSelectionStrategy(new RoundRobinBucketSelectionStrategy());
     database.getSchema().createEdgeType("R", 3).setBucketSelectionStrategy(new RoundRobinBucketSelectionStrategy());
     // declared, so the keys are numbers and ordered as such (an undeclared property is indexed as text, where 99 > 300)
@@ -121,6 +126,7 @@ class CypherIndexReadOfAnIncompleteIndexIssue14062Test extends TestHelper {
     database.getSchema().getType("M").createProperty("b", Type.INTEGER);
     database.getSchema().getType("X").createProperty("p", Type.INTEGER);
     database.getSchema().getType("R").createProperty("w", Type.INTEGER);
+    database.getSchema().getType("Y").createProperty("m", Type.DECIMAL);
     database.transaction(() -> {
       final List<MutableVertex> vertices = new ArrayList<>(NODES);
       for (int i = 0; i < NODES; i++) {
@@ -137,12 +143,17 @@ class CypherIndexReadOfAnIncompleteIndexIssue14062Test extends TestHelper {
       // every value once: the top one is held by one bucket only
       for (int i = 0; i <= TOP; i++)
         database.newVertex("X").set("p", i).save();
+      // half equal to the double 0.3, under two decimal keys that both narrow to it; the other half 0.5
+      for (int i = 0; i < DECIMALS; i++)
+        database.newVertex("Y").set("m", i % 2 == 1 ? new BigDecimal("0.5") :
+            new BigDecimal(i % 4 == 0 ? "0.3" : "0.30000000000000001")).save();
     });
     database.command("opencypher", "CREATE INDEX i1 IF NOT EXISTS FOR (n:L) ON (n.p)");
     database.command("opencypher", "CREATE INDEX i2 IF NOT EXISTS FOR (n:M) ON (n.a, n.b)");
     database.command("opencypher", "CREATE INDEX i3 IF NOT EXISTS FOR ()-[r:R]-() ON (r.w)");
     database.command("opencypher", "CREATE INDEX i4 IF NOT EXISTS FOR (n:X) ON (n.p)");
     database.command("opencypher", "CREATE TEXT INDEX tix IF NOT EXISTS FOR (n:D) ON (n.body)");
+    database.command("opencypher", "CREATE INDEX i5 IF NOT EXISTS FOR (n:Y) ON (n.m)");
   }
 
   @ParameterizedTest(name = "{0}")

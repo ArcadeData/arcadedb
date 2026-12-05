@@ -210,9 +210,10 @@ public class NodeTextIndexSearch extends AbstractPhysicalOperator {
        * error otherwise (issue #14062).
        */
       private void collectCandidates() {
+        // the snapshot first, then the readiness: a build that completes between the two is then caught by isUnchangedSince below
+        final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
         if (!index.isReadyForQueries())
           throw new StaleIndexException("Index '" + indexName + "' is not ready for queries: it is being built, rebuilt or dropped");
-        final IndexInternal[] subIndexes = index.getIndexesOnBuckets();
         heapLimit = OperationHeapLimit.of(context, "record addresses", "NodeTextIndexSearch");
         RidHashSet candidates = null;
         long chargedBytes = 0L;
