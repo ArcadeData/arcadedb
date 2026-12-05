@@ -94,6 +94,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private static final byte   SLOT_FIRST_ITEM              = 2;
   /** A CONTAINS over items that can nest: a one-item operand is its item and also the nested list it spells (issue #11730). */
   private static final byte   SLOT_ITEM_OR_WHOLE           = 3;
+  /** An IN: a multi-value slot whose sub-query rows are read like the scan reads them (issue #14743). */
+  private static final byte   SLOT_IN                      = 4;
   /** {@link #scalarsAsSingletonLists} answer for a scalar no element of the declared type equals: the seek matches nothing. */
   private static final Object[] NO_KEY                     = new Object[0];
 
@@ -776,6 +778,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       return SLOT_ITEM_OR_WHOLE;
     if (exp instanceof ContainsAllCondition || exp instanceof ContainsCondition)
       return SLOT_FIRST_ITEM;
+    if (exp instanceof InCondition)
+      return SLOT_IN;
     return SLOT_MULTI_VALUE;
   }
 
@@ -1608,7 +1612,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final boolean firstItem = slotKind == SLOT_FIRST_ITEM || slotKind == SLOT_ITEM_OR_WHOLE;
     Object value = firstItem ? unwrapSubQueryResult(ContainsAllCondition.firstLookupItem(keyValue)) : keyValue;
     final Expression nextElementInKey = firstItem ? toExpression(value) : keyExpression;
-    boolean expand = slotKind == SLOT_MULTI_VALUE && !(value instanceof Identifiable) && MultiValue.isMultiValue(value);
+    boolean expand = (slotKind == SLOT_MULTI_VALUE || slotKind == SLOT_IN) && !(value instanceof Identifiable) && MultiValue.isMultiValue(value);
     if (slotKind == SLOT_ITEM_OR_WHOLE && (keyValue instanceof Collection || MultiValue.isSequenceArray(keyValue))) {
       // `tags CONTAINS [3]` holds for the element 3 and for the element [3], which the index keys apart: one lookup each. The
       // planner hands a one-item operand only; a sub-query row stays one lookup, as it was (a link held in a nested list is keyed
@@ -1630,12 +1634,17 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       final PCollection tail = key.copy();
       tail.getExpressions().removeFirst();
       for (final Object elemInKey : MultiValue.getMultiValueIterable(value)) {
-        final PCollection newHead = new PCollection();
-        for (final Expression exp : head.getExpressions())
-          newHead.add(exp.copy());
-
-        newHead.add(toExpression(unwrapSubQueryResult(elemInKey)));
-        result.addAll(cartesianProduct(newHead, tail, slotKinds));
+        if (slotKind == SLOT_IN && elemInKey instanceof Result row && !row.isElement()) {
+          // A sub-query row is read the way the scan reads it (QueryOperatorEquals.comparesValues): its first column, and each
+          // item of it when it holds a list or an array. A map stays one value (issue #14743)
+          final Object rowValue = firstColumn(row);
+          result.addAll(cartesianProduct(withKey(head, rowValue), tail, slotKinds));
+          if (rowValue instanceof Collection || MultiValue.isSequenceArray(rowValue))
+            for (final Object item : MultiValue.getMultiValueIterable(rowValue))
+              if (item != null)
+                result.addAll(cartesianProduct(withKey(head, item), tail, slotKinds));
+        } else
+          result.addAll(cartesianProduct(withKey(head, unwrapSubQueryResult(elemInKey)), tail, slotKinds));
       }
       return result;
     } else {
@@ -1653,6 +1662,20 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
   private Expression toExpression(final Object value) {
     return new ValueExpression(value);
+  }
+
+  private PCollection withKey(final PCollection head, final Object keyValue) {
+    final PCollection newHead = new PCollection();
+    for (final Expression exp : head.getExpressions())
+      newHead.add(exp.copy());
+    newHead.add(toExpression(keyValue));
+    return newHead;
+  }
+
+  /** The value of a sub-query row's first column, or the row itself when it has none. */
+  private static Object firstColumn(final Result row) {
+    final Set<String> propertyNames = row.getPropertyNames();
+    return propertyNames.isEmpty() ? row : row.getProperty(propertyNames.iterator().next());
   }
 
   /**
