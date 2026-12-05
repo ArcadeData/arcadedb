@@ -117,6 +117,14 @@ public class ImporterSettings {
    */
   public Boolean allowLocalUrls;
 
+  /**
+   * The directories local sources may be read from, as the caller resolved them from the configuration it runs with (see {@link
+   * com.arcadedb.integration.importer.Importer#setAllowedLocalPaths}). {@code null} (the default) falls back to {@link
+   * com.arcadedb.GlobalConfiguration#SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS}. Like {@link #allowLocalUrls}, deliberately
+   * absent from {@link #parseParameter}: it must never be settable from SQL {@code WITH ...} syntax.
+   */
+  public String allowedLocalPaths;
+
   public final Map<String, Object> options = new HashMap<>();
 
   public ImporterSettings() {
