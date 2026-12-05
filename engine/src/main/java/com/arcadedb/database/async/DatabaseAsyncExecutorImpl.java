@@ -882,7 +882,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             // held a write it cannot reconstruct would silently omit that write while still reporting
             // success. No safe retry available: stop here and fall through to the abandon path below,
             // exactly as an un-retried commit failure always has for this batch shape. Checked before
-            // mayRetry(), which spends the one retry a duplicated key is given
+            // mayRetry(), which records the duplicated key it retries
             break;
           if (!retryPolicy.mayRetry(e))
             break;
