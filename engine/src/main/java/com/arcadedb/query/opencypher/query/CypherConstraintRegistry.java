@@ -67,6 +67,11 @@ import java.util.logging.Level;
  */
 final class CypherConstraintRegistry {
   static final String KEY_PREFIX = "cypher.constraint.";
+  /**
+   * The custom value CREATE VECTOR INDEX sets on a property it declared (as an array of floats) because the property had no
+   * declaration: the name of the index, so the mark means "declared for that index" only while that index exists.
+   */
+  static final String VECTOR_INDEX_DECLARATION = "cypherVectorIndexDeclaration";
   // One monitor per open database, held only by the constraint statements themselves: never the schema's own monitor, which
   // the schema takes internally while it changes files. Weakly keyed by the database instance, so a database closed or
   // dropped takes its monitor with it
@@ -544,8 +549,53 @@ final class CypherConstraintRegistry {
     }
   }
 
+  /**
+   * Whether the property is declared for the vector index that made the declaration, which still exists over it. Such a declaration is
+   * part of the index and not a property type constraint, as in Neo4j where the index creates none, so SHOW CONSTRAINTS does not list it
+   * and DROP CONSTRAINT does not match its generated name. The existence flags a NOT NULL constraint or SQL put on it do not change that,
+   * as they are listed on their own; any other attribute does: nothing but a type constraint would show it then.
+   */
+  static boolean isDeclaredByAVectorIndex(final DocumentType type, final Property property) {
+    final Object indexName = property.getCustomValue(VECTOR_INDEX_DECLARATION);
+    if (indexName == null || !carriesNoAttributeBeyondExistence(property))
+      return false;
+    for (final TypeIndex index : type.getAllIndexes(false))
+      if (index.getType() == Schema.INDEX_TYPE.LSM_VECTOR && index.getName().equals(indexName) && index.getPropertyNames()
+          .contains(property.getName()))
+        return true;
+    return false;
+  }
+
+  /**
+   * Gives back the declaration a dropped vector index made for itself, as Neo4j has nothing left of an index it dropped: the property
+   * is undeclared unless a type constraint was recorded over it since, another index is over it, or something other than its type was set
+   * on it. A declaration the user wrote (SQL CREATE PROPERTY, an explicit type constraint) carries no mark, and one made by another
+   * index is not this index's to give back. A declaration that stays is a declaration of its own from here on, as the index that made it
+   * is gone, so the mark is removed.
+   */
+  static void releaseVectorIndexDeclaration(final DocumentType type, final String propertyName, final String droppedIndexName) {
+    final Property property = type.getPropertyIfExists(propertyName);
+    if (property == null || !droppedIndexName.equals(property.getCustomValue(VECTOR_INDEX_DECLARATION)))
+      return;
+    if (isClaimed(type, propertyName) || !undeclareIfUnused(type, propertyName))
+      property.setCustomValue(VECTOR_INDEX_DECLARATION, null);
+  }
+
+  /** Whether a recorded constraint declared the property or is a type constraint over it. */
+  private static boolean isClaimed(final DocumentType type, final String propertyName) {
+    for (final Entry entry : entries(type))
+      if (entry.declared().contains(propertyName) || (entry.kind() == ConstraintKind.TYPED && entry.properties().contains(propertyName)))
+        return true;
+    return false;
+  }
+
   static boolean carriesOnlyItsType(final Property property) {
-    return !property.isMandatory() && !property.isNotNull() && !property.isReadonly() && !property.isHidden()
+    return !property.isMandatory() && !property.isNotNull() && carriesNoAttributeBeyondExistence(property);
+  }
+
+  /** The existence flags are listed by SHOW CONSTRAINTS as the existence constraint they are, apart from the declaration. */
+  private static boolean carriesNoAttributeBeyondExistence(final Property property) {
+    return !property.isReadonly() && !property.isHidden() && !property.isExternal() && "none".equals(property.getCompression())
         && property.getDefaultValueDefinition() == null && property.getMin() == null && property.getMax() == null
         && property.getRegexp() == null;
   }

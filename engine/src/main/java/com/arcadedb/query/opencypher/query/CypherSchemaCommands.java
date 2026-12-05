@@ -226,7 +226,9 @@ public final class CypherSchemaCommands {
         constraints.add(new Constraint(name, constraintType(ConstraintKind.NOT_NULL, edge), entityType, label, properties, null, null,
             createStatement(name, edge, label, properties, "IS NOT NULL")));
       }
-      if (!claimedTypes.contains(propertyName)) {
+      // the declaration a vector index made for itself is part of the index, not a type constraint: dropping it would take the index
+      // with it, so a tool that clears the schema (every constraint, then every index) would fail on it (issue #14412)
+      if (!claimedTypes.contains(propertyName) && !CypherConstraintRegistry.isDeclaredByAVectorIndex(type, property)) {
         final String name = CypherConstraintRegistry.generatedName(label, properties, TYPE_SUFFIX);
         final String propertyType = cypherTypeOf(property.getType(), SecurityHelper.readableOfType(database, property));
         constraints.add(new Constraint(name, constraintType(ConstraintKind.TYPED, edge), entityType, label, properties, null,
@@ -365,13 +367,13 @@ public final class CypherSchemaCommands {
             property.setNotNull(false);
           return true;
         }
-        if (!claimedTypes.contains(property.getName()) && name.equals(
-            CypherConstraintRegistry.generatedName(type.getName(), properties, TYPE_SUFFIX))) {
+        if (!claimedTypes.contains(property.getName()) && !CypherConstraintRegistry.isDeclaredByAVectorIndex(type, property)
+            && name.equals(CypherConstraintRegistry.generatedName(type.getName(), properties, TYPE_SUFFIX))) {
           if (!CypherConstraintRegistry.undeclareIfUnused(type, property.getName()))
             throw new SchemaException("Cannot drop the type constraint '" + name + "': the declaration of '" + type.getName() + "."
                 + property.getName() + "' also carries " + (CypherConstraintRegistry.carriesOnlyItsType(property) ?
                 "an index over it" :
-                "attributes no type constraint set (MANDATORY, NOT NULL, READONLY, HIDDEN, DEFAULT, MIN, MAX or REGEXP)")
+                "attributes no type constraint set (MANDATORY, NOT NULL, READONLY, HIDDEN, EXTERNAL, COMPRESSION, DEFAULT, MIN, MAX or REGEXP)")
                 + ", which would go with it. Drop or change those first");
           return true;
         }
