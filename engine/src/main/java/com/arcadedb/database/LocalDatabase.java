@@ -26,6 +26,7 @@ import com.arcadedb.database.async.DatabaseAsyncExecutor;
 import com.arcadedb.database.async.DatabaseAsyncExecutorImpl;
 import com.arcadedb.database.async.ErrorCallback;
 import com.arcadedb.database.async.OkCallback;
+import com.arcadedb.database.bucketselectionstrategy.PartitionedBucketSelectionStrategy;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.RawRecordCallback;
 import com.arcadedb.engine.ComponentFile;
@@ -1667,6 +1668,24 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
     createRecordReportingVeto(record, null);
   }
 
+  /**
+   * A record of a type with partitioned bucket selection goes only to the bucket its partition key maps to (issue #14697). The
+   * pruned lookups and the UNIQUE index of the type find a key only in that bucket, so a record in another one is missed by a lookup
+   * and lets a duplicate key in. Checked once the before-create listeners and the defaults have set the key. Refused rather than
+   * routed: the caller named the bucket, and a record created in another one than asked would hide the mistake.
+   */
+  private void checkPartitionBucket(final Document doc, final Bucket bucket) {
+    final DocumentType type = doc.getType();
+    if (type == null || !(type.getBucketSelectionStrategy() instanceof PartitionedBucketSelectionStrategy partitioned))
+      return;
+    final Bucket expected = type.getBucketIdByRecord(doc, false);
+    if (expected.getFileId() != bucket.getFileId())
+      throw new IllegalArgumentException(
+          "Cannot create a record of type '" + type.getName() + "' in bucket '" + bucket.getName() + "': the type selects buckets by the partition key "
+              + partitioned.getProperties() + ", and the record's partition key maps to bucket '" + expected.getName()
+              + "'. Omit the bucket, or name bucket '" + expected.getName() + "'");
+  }
+
   @Override
   public RecordEvents getEvents() {
     return events;
@@ -1761,9 +1780,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
       if (bucketName == null && record instanceof Document doc)
         bucket = (LocalBucket) doc.getType().getBucketIdByRecord(doc,
             DatabaseContext.INSTANCE.getContext(databasePath).perThreadBucketSelection);
-      else
+      else {
         // an internal bucket was refused above, where the bucket was looked up the first time
         bucket = (LocalBucket) schema.getBucketByName(bucketName);
+        if (record instanceof Document doc)
+          checkPartitionBucket(doc, bucket);
+      }
 
       ((RecordInternal) record).setIdentity(bucket.createRecord(record, discardRecordAfter));
 
