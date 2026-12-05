@@ -28,6 +28,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.exception.ValidationException;
 import com.arcadedb.index.IndexCursorEntry;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.log.LogManager;
@@ -534,7 +535,7 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     writeEntryValue(buffer, rid);
 
     if (buffer.size() > pageUsableSpace)
-      throw new IndexException(
+      throw new ValidationException(
           "Key/value size (" + FileUtils.getSizeAsString(buffer.size()) + ") is too big to fit in a single page ("
               + FileUtils.getSizeAsString(pageUsableSpace) + "). Define the index with larger pages");
   }
@@ -560,8 +561,9 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
       buffer.clear();
       writeKeys(buffer, keys);
 
+      // A value the index cannot hold is refused as the caller's (#14927): a plain IndexException is a server fault on every protocol
       if (buffer.size() > pageUsableSpace)
-        throw new IndexException("Key size (" + FileUtils.getSizeAsString(buffer.size()) + ") is too big to fit in a single page ("
+        throw new ValidationException("Key size (" + FileUtils.getSizeAsString(buffer.size()) + ") is too big to fit in a single page ("
             + FileUtils.getSizeAsString(pageUsableSpace) + "). Define the index with larger pages");
 
       final int written = writeEntryValues(buffer, values, availableSpaceInPage);
