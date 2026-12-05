@@ -252,7 +252,8 @@ public class JSONArray implements Iterable<Object> {
   public int getInt(final int i) {
     final JsonElement value = getNotNullElement(i);
     try {
-      return value.getAsInt();
+      // A NUMBER outside the int range is refused rather than read as its low 32 bits, as JSONObject.getInt() does
+      return value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber() ? JSONObject.toInt(value.getAsNumber()) : value.getAsInt();
     } catch (UnsupportedOperationException | IllegalStateException | NumberFormatException | ClassCastException e) {
       throw typeError(i, "int", value, e);
     }
