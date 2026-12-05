@@ -62,6 +62,14 @@ final class AggregationValidator {
           final WithClause withClause = entry.getTypedClause();
           if (withClause.getWhereClause() != null)
             checkAggregationInWhere(withClause.getWhereClause());
+        } else if (entry.getType() == ClauseEntry.ClauseType.CALL) {
+          final CallClause callClause = entry.getTypedClause();
+          // A procedure takes values, not groups of rows: the aggregate belongs in a WITH before the CALL (issue #14304)
+          for (final Expression argument : callClause.getArguments())
+            if (argument.containsAggregation())
+              throw new CommandParsingException("InvalidAggregation: Procedure call cannot take an aggregating function as argument, "
+                  + "please add a 'WITH' to your statement");
+          checkAggregationInWhere(callClause.getYieldWhere());
         }
       }
     }
