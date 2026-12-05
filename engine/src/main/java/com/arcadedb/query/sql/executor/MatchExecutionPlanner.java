@@ -158,10 +158,10 @@ public class MatchExecutionPlanner {
         .map(x -> x.getKey()).collect(Collectors.toSet());
     // AN OPTIONAL NODE WITH NOTHING TO MATCH IS BOUND TO null, IT DOES NOT EMPTY THE RESULT (ISSUE #12749)
     if (hasMandatoryEmptyAlias(estimatedRootEntries)) {
+      // NO ROW CAN MATCH, BUT THE RETURN STILL RUNS OVER THE EMPTY INPUT: A SCALAR AGGREGATE (count(*), sum(), ...) ANSWERS ITS ONE ROW, AS
+      // ON A SELECT OF AN EMPTY TYPE, AND THE SKIP STEP STILL REFUSES A NEGATIVE SKIP (ISSUE #12683)
       result.chain(new EmptyStep(context));
-      // the SKIP step is what refuses a negative SKIP, also when no row can come (issue #12683), as on a SELECT folded empty
-      if (skip != null)
-        result.chain(new SkipExecutionStep(skip, context));
+      addReturnSteps(result, context);
       return result;
     }
 
@@ -195,6 +195,16 @@ public class MatchExecutionPlanner {
       result.chain(new RemoveEmptyOptionalsStep(context));
     }
 
+    addReturnSteps(result, context);
+    return result;
+  }
+
+  /**
+   * Chains the steps that turn the matched rows into the {@code RETURN} of the statement: the binding of {@code $matched}, the projection
+   * or the {@code $elements}/{@code $paths} rows, {@code DISTINCT}, {@code GROUP BY}, {@code ORDER BY}, {@code SKIP}, {@code LIMIT} and the
+   * timeout. Shared by a plan that matches and by one that knows no row can: the aggregate of an empty input still answers its row.
+   */
+  private void addReturnSteps(final SelectExecutionPlan result, final CommandContext context) {
     result.chain(new MatchBindMatchedStep(context));
 
     if (returnElements || returnPaths || returnPatterns || returnPathElements) {
@@ -249,9 +259,6 @@ public class MatchExecutionPlanner {
     }
 
     handleTimeout(result, context);
-
-    return result;
-
   }
 
   /**
