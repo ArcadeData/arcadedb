@@ -78,6 +78,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
 import java.util.logging.Level;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static de.bwaldvogel.mongo.backend.Utils.markOkay;
@@ -563,28 +564,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final OperationHeapLimit heap = MongoResultHeap.of(database, "MongoDB aggregation");
     final Stream<Document> input = collection.queryAllAsStream();
     try {
-      Stream<Document> stream = input;
-      List<Document> segment = new ArrayList<>();
-      boolean split = false;
-      for (final Document stage : pipeline) {
-        if (stage.size() == 1 && stage.get("$match") instanceof Document query) {
-          stream = runSegment(segment, stream, collection, oplog);
-          segment = new ArrayList<>();
-          split = true;
-          final MongoQueryMatcher matcher = new MongoQueryMatcher();
-          stream = stream.filter(candidate -> matcher.matches(candidate, query));
-        } else {
-          if (stage.size() == 1 && stage.containsKey("$sort")) {
-            // the documents that reach the sort are all held until it has seen the last one
-            stream = runSegment(segment, stream, collection, oplog);
-            segment = new ArrayList<>();
-            split = true;
-            stream = heldBy(stream, heap);
-          }
-          segment.add(stage);
-        }
-      }
-      stream = split ? runSegment(segment, stream, collection, oplog) : aggregation.runStagesAsStream(stream);
+      final Stream<Document> stream = runPipeline(input, pipeline, aggregation, collection, oplog, heap);
 
       final List<Document> result = new ArrayList<>();
       stream.forEach(document -> {
@@ -613,6 +593,53 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * answer are counted against the same limit by their own count: the cap on elements applies to each of the two, the budget of bytes to
    * both.
    */
+  /**
+   * Runs the stages over {@code input}. A {@code $match} is run here, with the matcher of this plugin, as is the one of every branch of
+   * a {@code $facet} (the library's {@code $match} stage answers as its own matcher does, not as mongod: {@code {a: {}}} selected every
+   * document); the other stages are run by the library, in the segments between them.
+   *
+   * @param whole the aggregation of the whole pipeline, which runs it as one when no stage is run here, or null for a branch
+   */
+  private Stream<Document> runPipeline(final Stream<Document> input, final List<Document> pipeline, final Aggregation whole,
+      final MongoCollection<?> collection, final Oplog oplog, final OperationHeapLimit heap) {
+    Stream<Document> stream = input;
+    List<Document> segment = new ArrayList<>();
+    boolean split = false;
+    for (final Document stage : pipeline) {
+      if (stage.size() == 1 && stage.get("$match") instanceof Document query) {
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        final MongoQueryMatcher matcher = new MongoQueryMatcher();
+        matcher.validate(query);
+        stream = stream.filter(candidate -> matcher.matches(candidate, query));
+      } else if (stage.size() == 1 && stage.get("$facet") instanceof Document facets) {
+        stream = runSegment(segment, stream, collection, oplog);
+        segment = new ArrayList<>();
+        split = true;
+        final List<Document> held = heldBy(stream, heap).collect(Collectors.toList());
+        final Document answer = new Document();
+        for (final Map.Entry<String, Object> branch : facets.entrySet()) {
+          final List<Document> stages = new ArrayList<>();
+          for (final Object facetStage : (List<?>) branch.getValue())
+            stages.add((Document) facetStage);
+          answer.put(branch.getKey(), runPipeline(held.stream(), stages, null, collection, oplog, heap).collect(Collectors.toList()));
+        }
+        stream = Stream.of(answer);
+      } else {
+        if (stage.size() == 1 && stage.containsKey("$sort")) {
+          // the documents that reach the sort are all held until it has seen the last one
+          stream = runSegment(segment, stream, collection, oplog);
+          segment = new ArrayList<>();
+          split = true;
+          stream = heldBy(stream, heap);
+        }
+        segment.add(stage);
+      }
+    }
+    return split || whole == null ? runSegment(segment, stream, collection, oplog) : whole.runStagesAsStream(stream);
+  }
+
   private static Stream<Document> heldBy(final Stream<Document> stream, final OperationHeapLimit heap) {
     final long[] held = { 0L };
     return stream.peek(document -> MongoResultHeap.add(heap, ++held[0], document));
