@@ -115,6 +115,12 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    */
   private static final int    REQUEST_BODY_READ_BUFFER_SIZE = 8192;
   /**
+   * The floor of the buffer a request body is read into: a body of a few bytes is read into a buffer of this size, not
+   * of {@link #REQUEST_BODY_READ_BUFFER_SIZE}, and the floor keeps the number of reads of a client that understates
+   * the length of its body bounded.
+   */
+  private static final int    MIN_REQUEST_BODY_CHUNK        = 512;
+  /**
    * How much more of a body refused over {@code arcadedb.server.httpBodyContentMaxSize} is read and discarded after the
    * 413, so a client that sends a moderately larger body finishes it and keeps its connection (issue #8081). Past it the
    * request is cut off. See {@link #DISCARD_REFUSED_BODY_THEN_END_EXCHANGE}.
@@ -555,7 +561,13 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     final ByteArrayOutputStream buffered = new ByteArrayOutputStream(declaredLength > 0
         ? (int) Math.min(declaredLength, presizeCeiling)
         : REQUEST_BODY_READ_BUFFER_SIZE);
-    final byte[] chunk = new byte[REQUEST_BODY_READ_BUFFER_SIZE];
+    // THE CHUNK IS AS BIG AS THE BODY SAYS IT IS: A REQUEST WHOSE BODY IS A FEW BYTES (A QUERY, A COMMAND) READ
+    // ITSELF INTO AN 8 KB BUFFER THAT IS THROWN AWAY RIGHT AFTER, AND A SERVICE THAT SERVES THOUSANDS OF SMALL
+    // REQUESTS A SECOND PAID 8 KB OF GARBAGE FOR EACH OF THEM. THE FLOOR KEEPS THE NUMBER OF READS OF A CLIENT
+    // THAT UNDERSTATES ITS LENGTH BOUNDED
+    final byte[] chunk = new byte[declaredLength > 0
+        ? (int) Math.max(Math.min(declaredLength, REQUEST_BODY_READ_BUFFER_SIZE), MIN_REQUEST_BODY_CHUNK)
+        : REQUEST_BODY_READ_BUFFER_SIZE];
     long total = 0;
     try {
       final InputStream in = e.getInputStream();
