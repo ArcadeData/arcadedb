@@ -293,6 +293,20 @@ public class BasicCommandContext implements CommandContext {
     return null;
   }
 
+  /**
+   * The value this context itself binds to {@code name}, null when it binds none. Unlike {@link #getVariable(String)}, it does
+   * not fall back to the child, the parent contexts or the database's global variables: it is the binding
+   * {@link #setVariable(String, Object)} replaces, so a caller that binds a name for a while saves it with this method and
+   * gives it back with {@code setVariable}, leaving the context as it was (issue #13766).
+   */
+  Object getOwnVariable(String name) {
+    if (variables == null || name == null)
+      return null;
+    if (name.startsWith("$"))
+      name = name.substring(1);
+    return variables.get(name);
+  }
+
   public CommandContext setVariable(String name, final Object value) {
     if (name == null)
       return null;
