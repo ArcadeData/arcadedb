@@ -410,6 +410,22 @@ public final class CypherFunctionHelper {
   }
 
   /**
+   * Answers a number read from the input as one of the two numeric types Cypher has: an INTEGER (a {@code Long}) for a
+   * {@code Long}, {@code Integer}, {@code Short} or {@code Byte}, a FLOAT (a {@code Double}) for anything else. A stored
+   * property keeps the Java type of its schema type ({@code Integer}, {@code Float}, {@code BigDecimal} ...), so an
+   * aggregation that answers one of its input values (a percentile, issue #13794) must not hand that type back as it is.
+   */
+  public static Number asCypherNumber(final Number value) {
+    if (value instanceof Long)
+      return value;
+    if (value instanceof Integer || value instanceof Short || value instanceof Byte)
+      return value.longValue();
+    if (value instanceof Double)
+      return value;
+    return value.doubleValue();
+  }
+
+  /**
    * Resolves the argument of a numeric Cypher function - {@code abs()}, {@code sqrt()}, {@code sign()}, {@code round()},
    * the trigonometric and logarithmic ones - to a Number.
    * <p>

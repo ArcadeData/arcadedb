@@ -20,7 +20,11 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.schema.Type;
+import com.arcadedb.schema.VertexType;
 import org.junit.jupiter.api.Test;
+
+import java.math.BigDecimal;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -90,6 +94,55 @@ class Issue13794PercentileContResultTypeTest extends TestHelper {
 
     assertThat(value).isInstanceOf(Long.class);
     assertThat(value).isEqualTo(1500000000000000002L);
+  }
+
+  @Test
+  void aStoredIntegerShortOrByteAnswersACypherInteger() {
+    storeTypedValues();
+
+    for (final String property : new String[] { "i", "s", "b" })
+      for (final String function : new String[] { "percentileCont", "percentileDisc" }) {
+        final Object value = single("MATCH (n:Measure) RETURN " + function + "(n." + property + ", 0.5) AS v");
+        assertThat(value).as(function + "(n." + property + ")").isInstanceOf(Long.class).isEqualTo(2L);
+      }
+  }
+
+  @Test
+  void aStoredFloatOrDecimalAnswersACypherFloat() {
+    storeTypedValues();
+
+    for (final String property : new String[] { "f", "d" })
+      for (final String function : new String[] { "percentileCont", "percentileDisc" }) {
+        final Object value = single("MATCH (n:Measure) RETURN " + function + "(n." + property + ", 0.5) AS v");
+        assertThat(value).as(function + "(n." + property + ")").isInstanceOf(Double.class).isEqualTo(2.5);
+      }
+  }
+
+  @Test
+  void anInterpolatedPercentileOfStoredIntegersIsADouble() {
+    storeTypedValues();
+
+    final Object value = single("MATCH (n:Measure) RETURN percentileCont(n.i, 0.25) AS v");
+
+    assertThat(value).isInstanceOf(Double.class).isEqualTo(1.5);
+  }
+
+  /**
+   * Three vertices whose properties are stored with the Java types the schema gives them: Integer, Short, Byte, Float and
+   * BigDecimal. Cypher has only INTEGER (a long) and FLOAT (a double), so a percentile must not hand them back as they are.
+   */
+  private void storeTypedValues() {
+    final VertexType type = database.getSchema().createVertexType("Measure");
+    type.createProperty("i", Type.INTEGER);
+    type.createProperty("s", Type.SHORT);
+    type.createProperty("b", Type.BYTE);
+    type.createProperty("f", Type.FLOAT);
+    type.createProperty("d", Type.DECIMAL);
+    database.transaction(() -> {
+      for (int k = 1; k <= 3; k++)
+        database.newVertex("Measure").set("i", k).set("s", (short) k).set("b", (byte) k).set("f", k + 0.5f)
+            .set("d", new BigDecimal(k + ".5")).save();
+    });
   }
 
   private Object single(final String query) {

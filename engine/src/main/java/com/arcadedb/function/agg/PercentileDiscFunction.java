@@ -100,9 +100,7 @@ public class PercentileDiscFunction implements StatelessFunction, HeapBufferingF
     values.sort(BinaryComparator::compareNumbers);
     final int index = (int) Math.ceil(percentile * values.size()) - 1;
     final Number result = values.get(Math.max(0, Math.min(index, values.size() - 1)));
-    // Return as long if it's an integer type
-    if (result instanceof Long || result instanceof Integer)
-      return result.longValue();
-    return result.doubleValue();
+    // a Cypher INTEGER or FLOAT, whatever Java type the value was stored with (issue #13794)
+    return CypherFunctionHelper.asCypherNumber(result);
   }
 }
