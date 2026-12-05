@@ -31,7 +31,9 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.executor.SelfLoops;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Schema;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.IntHashSet;
 
 import java.util.Arrays;
@@ -170,7 +172,7 @@ public final class CSRCountUtils {
    * the two ends of this one overload. Every consumer here now branches on {@code null} alone and lets an empty set
    * fall through to the membership test, which keeps nothing.
    *
-   * @return null when no label was given, otherwise the label's bucket ids - empty when it is not a declared type
+   * @return null when no label was given, otherwise the label's bucket ids - empty when it is not a declared vertex type
    */
   public static IntHashSet buildValidBuckets(final Database db, final String label) {
     if (label == null)
@@ -178,7 +180,12 @@ public final class CSRCountUtils {
     final IntHashSet buckets = new IntHashSet();
     if (!db.getSchema().existsType(label))
       return buckets;
-    for (final var b : db.getSchema().getType(label).getBuckets(true))
+    final DocumentType type = db.getSchema().getType(label);
+    // A label naming a type that is not a vertex type (an edge type shares the namespace of the node labels) is carried by no node
+    // (issue #14076)
+    if (!(type instanceof VertexType))
+      return buckets;
+    for (final var b : type.getBuckets(true))
       buckets.add(b.getFileId());
     return buckets;
   }
