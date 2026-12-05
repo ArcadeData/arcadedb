@@ -209,6 +209,62 @@ class ClusterAuthSessionResolverTest {
   }
 
   @Test
+  void sessionForServesAHeldCopyOnlyWhileItsIssuerStillVouchesForIt() {
+    peer.answer.set(new HAServerPlugin.PeerAuthSession("alice", 0L));
+    final ClusterAuthSessionResolver resolver = resolver();
+    final HttpAuthSession copy = resolver.resolve(TOKEN_FROM_A);
+    peer.lookups.clear();
+
+    fakeNow += sessions.getRemoteRenewalIntervalMs() - 1;
+    assertThat(resolver.sessionFor(TOKEN_FROM_A, false, true)).as("inside its lease").isSameAs(copy);
+    assertThat(peer.lookups).isEmpty();
+
+    peer.answer.set(null);
+    fakeNow += 1;
+    assertThat(resolver.sessionFor(TOKEN_FROM_A, false, true)).as("lease due, the issuer no longer holds it").isNull();
+    assertThat(peer.lookups).hasSize(1);
+    assertThat(sessions.getSessionByToken(TOKEN_FROM_A)).as("the copy is dropped").isNull();
+  }
+
+  @Test
+  void sessionForAsksAboutATokenItHoldsNoCopyOfOnlyWhenTheCallerAllowsIt() {
+    peer.answer.set(new HAServerPlugin.PeerAuthSession("alice", 0L));
+    final ClusterAuthSessionResolver resolver = resolver();
+
+    assertThat(resolver.sessionFor(TOKEN_FROM_A, false, true)).isNull();
+    assertThat(peer.lookups).as("a caller that only serves copies already held never asks a peer").isEmpty();
+    assertThat(sessions.getSessionByToken(TOKEN_FROM_A)).isNull();
+
+    final HttpAuthSession copy = resolver.sessionFor(TOKEN_FROM_A, true, true);
+    assertThat(copy).isNotNull();
+    assertThat(copy.isRemote()).isTrue();
+    assertThat(peer.lookups).hasSize(1);
+  }
+
+  @Test
+  void sessionForServesALeaseThatFellDueAsItStandsWhenTheCallerMayNotWaitOnAPeer() {
+    peer.answer.set(new HAServerPlugin.PeerAuthSession("alice", 0L));
+    final ClusterAuthSessionResolver resolver = resolver();
+    final HttpAuthSession copy = resolver.resolve(TOKEN_FROM_A);
+    peer.lookups.clear();
+
+    peer.answer.set(null);
+    fakeNow += sessions.getRemoteRenewalIntervalMs();
+    assertThat(resolver.sessionFor(TOKEN_FROM_A, false, false)).isSameAs(copy);
+    assertThat(peer.lookups).isEmpty();
+  }
+
+  @Test
+  void sessionForServesALocalSessionWithoutAskingAnyone() {
+    final HttpAuthSession local = sessions.createSession(alice);
+    // Past the renewal interval, still inside the idle limit
+    fakeNow += 2 * sessions.getRemoteRenewalIntervalMs();
+
+    assertThat(resolver().sessionFor(local.getToken(), false, true)).isSameAs(local);
+    assertThat(peer.lookups).isEmpty();
+  }
+
+  @Test
   void logoutFansOutOnlyForClusterAwareTokens() {
     final ClusterAuthSessionResolver resolver = resolver();
 

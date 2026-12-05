@@ -25,6 +25,7 @@ import com.arcadedb.engine.Component;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
 import com.arcadedb.query.sql.SQLQueryEngine;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -207,18 +208,22 @@ public class CreateIndexIfNotExistsTest extends TestHelper {
   /**
    * Uniqueness is not the only part of the definition {@code IF NOT EXISTS} used to ignore: an index of a
    * different KIND on the same properties answered success too, leaving the caller with a full-text index
-   * where it asked for a range one.
+   * where it asked for a range one. Since issue #13472 a range index sits next to a full-text one, so the guarded
+   * statement creates the range index the caller asked for, and the full-text index stays.
    */
-  @DisplayName("#5675 guarded index type mismatch is reported")
+  @DisplayName("#5675 guarded index of another kind is not answered by the existing one")
   @Test
-  void guardedIndexTypeMismatchIsReported() {
+  void guardedIndexOfAnotherKindIsNotAnsweredByTheExistingOne() {
     database.command("sql", "CREATE INDEX ON T (Scalar) FULL_TEXT");
 
-    assertThatThrownBy(() -> database.command("sql", "CREATE INDEX IF NOT EXISTS ON T (Scalar) NOTUNIQUE"))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("FULL_TEXT");
+    try (final ResultSet rs = database.command("sql", "CREATE INDEX IF NOT EXISTS ON T (Scalar) NOTUNIQUE")) {
+      assertThat(rs.next().<Boolean>getProperty("created")).isTrue();
+    }
 
     assertThat(database.getSchema().getIndexByName("T[Scalar]").getType()).isEqualTo(Schema.INDEX_TYPE.FULL_TEXT);
+    assertThat(database.getSchema().getIndexByName("T[Scalar]_lsm_tree").getType()).isEqualTo(Schema.INDEX_TYPE.LSM_TREE);
+    assertThat(database.getSchema().getType("T").getPolymorphicIndexByProperties("Scalar").getType())
+        .isEqualTo(Schema.INDEX_TYPE.LSM_TREE);
   }
 
   /**
@@ -579,20 +584,31 @@ public class CreateIndexIfNotExistsTest extends TestHelper {
   }
 
   /**
-   * The settings are compared only once the structural definition matches: two index KINDS have unrelated key spaces,
-   * so the conflict to report is the kind, not a list of settings one of them does not have.
+   * The settings are compared only with an index of the requested kind: a FULL_TEXT index with settings is not answered by
+   * the key index already on the property, whose settings are unrelated. Since issue #13472 the two sit side by side, so the
+   * guarded statement creates the FULL_TEXT index, with its settings, next to the key one.
    */
-  @DisplayName("#5765 a kind mismatch is still reported as a kind mismatch")
+  @DisplayName("#5765 a guarded index of another kind is created next to the existing one")
   @Test
-  void aKindMismatchIsStillReportedAsAKindMismatch() {
+  void aGuardedIndexOfAnotherKindIsCreatedNextToTheExistingOne() {
     database.command("sql", "CREATE INDEX ON Doc (title) NOTUNIQUE");
 
-    assertThatThrownBy(() -> database.command("sql", "CREATE INDEX IF NOT EXISTS ON Doc (title) FULL_TEXT METADATA "
-        + "{\"analyzer\": \"org.apache.lucene.analysis.core.KeywordAnalyzer\"}"))
-        .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("LSM_TREE")
-        .hasMessageContaining("FULL_TEXT")
-        .hasMessageNotContaining("analyzer=");
+    try (final ResultSet rs = database.command("sql", "CREATE INDEX IF NOT EXISTS ON Doc (title) FULL_TEXT METADATA "
+        + "{\"analyzer\": \"org.apache.lucene.analysis.core.KeywordAnalyzer\"}")) {
+      assertThat(rs.next().<Boolean>getProperty("created")).isTrue();
+    }
+
+    assertThat(database.getSchema().getIndexByName("Doc[title]").getType()).isEqualTo(Schema.INDEX_TYPE.LSM_TREE);
+    final Index fullText = database.getSchema().getIndexByName("Doc[title]_fulltext");
+    assertThat(fullText.getType()).isEqualTo(Schema.INDEX_TYPE.FULL_TEXT);
+    assertThat(((LSMTreeFullTextIndex) ((TypeIndex) fullText).getIndexesOnBuckets()[0]).getFullTextMetadata().getAnalyzerClass())
+        .isEqualTo("org.apache.lucene.analysis.core.KeywordAnalyzer");
+
+    // the same guarded statement again is the no-op: the FULL_TEXT index it asks for is there now
+    try (final ResultSet rs = database.command("sql", "CREATE INDEX IF NOT EXISTS ON Doc (title) FULL_TEXT METADATA "
+        + "{\"analyzer\": \"org.apache.lucene.analysis.core.KeywordAnalyzer\"}")) {
+      assertThat(rs.next().<Boolean>getProperty("created")).isFalse();
+    }
   }
 
   /**
@@ -1185,22 +1201,24 @@ public class CreateIndexIfNotExistsTest extends TestHelper {
   /**
    * The name is the LAST of the three things compared, so a request that gets both the definition and the name wrong
    * is still told about the definition - the harder problem, and the one the #5675 rule is about. Written with a
-   * manual name on purpose: that is the case where the two answers compete.
+   * manual name on purpose: that is the case where the two answers compete. A HASH and an LSM_TREE index are two kinds of
+   * the same family (key indexes, one per property list); a FULL_TEXT index sits next to a key index since issue #13472, so
+   * it is no conflict any more.
    */
   @DisplayName("#6921 a kind conflict is still reported as a kind conflict")
   @Test
   void aKindConflictIsStillReportedAsAKindConflict() {
-    database.command("sql", "CREATE INDEX rgFt ON RgDoc (body) FULL_TEXT");
+    database.command("sql", "CREATE INDEX rgHash ON RgDoc (body) UNIQUE_HASH");
 
     assertThatThrownBy(() -> database.command("sql", "CREATE INDEX rgIdx IF NOT EXISTS ON RgDoc (body) UNIQUE"))
         .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("FULL_TEXT")
+        .hasMessageContaining("HASH")
         .hasMessageContaining("LSM_TREE");
 
     // ...and the unnamed form, where nothing competes, reports the same conflict.
     assertThatThrownBy(() -> database.command("sql", "CREATE INDEX IF NOT EXISTS ON RgDoc (body) UNIQUE"))
         .isInstanceOf(IllegalArgumentException.class)
-        .hasMessageContaining("FULL_TEXT")
+        .hasMessageContaining("HASH")
         .hasMessageContaining("LSM_TREE");
   }
 

@@ -38,6 +38,7 @@ import com.arcadedb.index.vector.VectorUtils;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.security.SecurityHelper;
 import com.arcadedb.utility.IntHashSet;
 import com.arcadedb.utility.RidHashSet;
 
@@ -138,6 +139,9 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
     if (sparseIndexes.isEmpty())
       throw new CommandSQLParsingException(
           "Index '" + indexSpec + "' is not a sparse vector index");
+
+    // The read permission of every bucket searched, asked before any of them is
+    SecurityHelper.checkReadOnIndexedBuckets(context.getDatabase(), sparseIndexes);
 
     // Checked after the index is resolved, so a bad index spec stays loud. A filter that matched nothing is not "no filter":
     // no record can satisfy it (issue #8959)
@@ -303,7 +307,7 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
         searches.add(() -> idx.topKGroupedWeighted(queryIndices, weights, groupBudget, fetchGroupSize, allowedRIDs,
             groupKeyResolver, overlay, searchGuard));
     }
-    final List<List<RidScore>> perIndex = SparseVectorScoringPool.runAll(searches, serial, guard);
+    final List<List<RidScore>> perIndex = SparseVectorScoringPool.runAll(context.getDatabase(), searches, serial, guard);
     for (final List<RidScore> partial : perIndex) {
       merged.addAll(partial);
       // Any sub-index at its budget may hold more, so the answer as a whole can grow. Over several sub-indexes this can
@@ -343,7 +347,7 @@ public class SQLFunctionVectorSparseNeighbors extends SQLFunctionVectorAbstract 
           topUpSearches.add(() -> idx.topKForGroupsWeighted(queryIndices, weights, topUp.groupKeys(), fetchGroupSize,
               topUp.floor(), allowedRIDs, groupKeyResolver, overlay, searchGuard));
         }
-        for (final List<RidScore> partial : SparseVectorScoringPool.runAll(topUpSearches, serial, guard))
+        for (final List<RidScore> partial : SparseVectorScoringPool.runAll(context.getDatabase(), topUpSearches, serial, guard))
           merged.addAll(partial);
       }
     }

@@ -1114,14 +1114,20 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
 
   /**
    * The query weights actually scored: the caller's, times each dim's IDF when the index was created with
-   * {@code modifier = "IDF"}. The IDF is a property of the TYPE (its document frequency over every bucket index, against
-   * its record count), so it is the same whichever bucket index resolves it, and a caller searching several bucket indexes
-   * resolves it once and passes the result to the {@code *Weighted} searches instead of letting each one count again.
+   * {@code modifier = "IDF"}. The IDF is a property of the TYPE INDEX (its document frequency over every bucket index, against
+   * the record count of the buckets of those indexes, the buckets of a sub-type included), so it is the same whichever bucket
+   * index resolves it, and a caller searching several bucket indexes resolves it once and passes the result to the
+   * {@code *Weighted} searches instead of letting each one count again. As it is made of what every one of those buckets
+   * holds, the record count asks the read permission of each of them, the super type's buckets included when a sub-type is
+   * searched.
    * <p>
    * Every bucket index of the type counts its own postings, concurrently on the {@link SparseVectorScoringPool} as the
    * per-bucket searches of a fan-out are, so the counting takes about what counting one bucket's postings does. It runs on
    * the calling thread alone when the caller holds uncommitted changes (a worker could not see a segment its transaction
    * flushed) or is itself a pool worker.
+   * <p>
+   * Inside a transaction both counts are the transaction's view: {@code N} counts its pending rows, so {@code df} counts the
+   * vectors its overlay leaves the touched rows with instead of their committed postings (issue #14709).
    */
   public float[] effectiveWeights(final int[] queryIndices, final float[] queryValues) {
     return effectiveWeights(queryIndices, queryValues, WorkGuard.forCommandDeadline(null));
@@ -1143,17 +1149,21 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
     final WorkGuard countGuard = guard.withoutInterrupt();
     final List<LSMSparseVectorIndex> typeIndexes = bucketIndexesOfType();
     final List<Callable<long[]>> counts = new ArrayList<>(typeIndexes.size());
-    for (final LSMSparseVectorIndex bucketIndex : typeIndexes)
-      counts.add(() -> bucketIndex.countPostings(queryIndices, queryValues, countGuard));
-    final boolean serial = SparseVectorScoringPool.callerHoldsUncommittedChanges(
-        underlyingIndex.getMutableIndex().getDatabase().getDatabasePath());
+    for (final LSMSparseVectorIndex bucketIndex : typeIndexes) {
+      // Resolved here, on the caller's thread, for the reason the searches resolve theirs here: a pool worker sees no transaction.
+      // N counts the transaction's rows, so df has to count them too (issue #14709)
+      final SparseTransactionOverlay overlay = bucketIndex.transactionOverlay();
+      counts.add(() -> bucketIndex.countPostings(queryIndices, queryValues, overlay, countGuard));
+    }
+    final DatabaseInternal database = underlyingIndex.getMutableIndex().getDatabase();
+    final boolean serial = SparseVectorScoringPool.callerHoldsUncommittedChanges(database.getDatabasePath());
 
     final long[] documentFrequency = new long[queryIndices.length];
-    for (final long[] partial : SparseVectorScoringPool.runAll(counts, serial, guard))
+    for (final long[] partial : SparseVectorScoringPool.runAll(database, counts, serial, guard))
       for (int i = 0; i < documentFrequency.length; i++)
         documentFrequency[i] += partial[i];
 
-    final long n = totalDocuments();
+    final long n = totalDocuments(typeIndexes);
     final float[] effectiveWeights = new float[queryValues.length];
     for (int i = 0; i < queryValues.length; i++)
       if (queryValues[i] != 0.0f)
@@ -1162,8 +1172,8 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Every bucket index of the type this index belongs to, itself included: the population an IDF document frequency is
-   * counted over, as {@code N} counts every record of the type. Just this index when it is not part of a type's indexes.
+   * Every bucket index of the type index this index belongs to, itself included (the buckets of a sub-type too): the
+   * population an IDF document frequency and {@code N} are counted over. Just this index when it is not part of a type's indexes.
    */
   private List<LSMSparseVectorIndex> bucketIndexesOfType() {
     final IndexInternal[] bucketIndexes = typeIndex != null ? typeIndex.getIndexesOnBuckets() : null;
@@ -1176,9 +1186,11 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   /**
    * The live postings of THIS bucket index under each query dim, aligned with {@code queryIndices}: the part of a document
    * frequency one bucket index holds. A dim with a zero weight is not scored and is not counted (0), and a dim repeated in
-   * the query is counted once. O(df) per distinct dim.
+   * the query is counted once. O(df) per distinct dim. With an {@code overlay}, the count is the transaction's view: the rows
+   * it touched are counted by the vector it leaves them with rather than by their committed postings.
    */
-  private long[] countPostings(final int[] queryIndices, final float[] queryValues, final WorkGuard guard) {
+  private long[] countPostings(final int[] queryIndices, final float[] queryValues, final SparseTransactionOverlay overlay,
+      final WorkGuard guard) {
     final long[] counts = new long[queryIndices.length];
     final HashMap<Integer, Long> dfCache = new HashMap<>();
     for (int i = 0; i < queryIndices.length; i++) {
@@ -1191,6 +1203,8 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
       if (df == null) {
         guard.check();
         df = countPostings(qDim, guard);
+        if (overlay != null)
+          df += overlay.countWithDim(qDim) - countLivePostings(qDim, overlay.touchedRIDsInPostingOrder(), guard);
         dfCache.put(qDim, df);
       }
       counts[i] = df;
@@ -1202,6 +1216,15 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   private long countPostings(final int dim, final WorkGuard guard) {
     try {
       return engine.countDim(dim, guard);
+    } catch (final IOException e) {
+      throw new IndexException("Failed to count postings for dim " + dim, e);
+    }
+  }
+
+  /** How many of {@code sortedRids} hold a committed live posting under one dimension. */
+  private long countLivePostings(final int dim, final RID[] sortedRids, final WorkGuard guard) {
+    try {
+      return engine.countLive(dim, sortedRids, guard);
     } catch (final IOException e) {
       throw new IndexException("Failed to count postings for dim " + dim, e);
     }
@@ -1219,13 +1242,16 @@ public class LSMSparseVectorIndex implements Index, IndexInternal {
   }
 
   /**
-   * Total number of documents in the indexed type, used as {@code N} in the IDF formula.
+   * {@code N} of the IDF formula: the records of the buckets whose postings the document frequency is counted over, so both
+   * count one population. The type's own record count left out the records of a sub-type, whose postings a parent index
+   * holds, and the weight of a dim the sub-type holds more often than the parent has records went negative (issue #14525).
    */
-  private long totalDocuments() {
-    final String typeName = getTypeName();
-    if (typeName == null)
-      return 0;
-    return underlyingIndex.getMutableIndex().getDatabase().countType(typeName, false);
+  private long totalDocuments(final List<LSMSparseVectorIndex> typeIndexes) {
+    final DatabaseInternal database = underlyingIndex.getMutableIndex().getDatabase();
+    long total = 0;
+    for (final LSMSparseVectorIndex bucketIndex : typeIndexes)
+      total += database.getSchema().getBucketById(bucketIndex.getAssociatedBucketId()).count();
+    return total;
   }
 
   /**
