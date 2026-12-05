@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.parser;
 
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 import java.util.ArrayList;
@@ -83,6 +84,15 @@ final class ExpressionPatternParser {
   private PathPattern parsePatternElement(final Cypher25Parser.PatternElementContext ctx) {
     final List<NodePattern> nodes = new ArrayList<>();
     final List<RelationshipPattern> relationships = new ArrayList<>();
+
+    // Two node patterns written next to each other are refused, as the MATCH-side builder does (issue #14037): the trailing one was discarded
+    for (int i = 0; i < ctx.getChildCount(); i++) {
+      // a parenthesized path was never read here: it was discarded, with anything it held, and the pattern ran without it
+      if (ctx.getChild(i) instanceof Cypher25Parser.ParenthesizedPathContext)
+        throw new CommandParsingException("InvalidSyntax: shortestPath(...) requires a pattern containing a single relationship");
+      if (i > 0 && ctx.getChild(i) instanceof Cypher25Parser.NodePatternContext && ctx.getChild(i - 1) instanceof Cypher25Parser.NodePatternContext)
+        throw new CommandParsingException("InvalidSyntax: Juxtaposition is currently only supported for quantified path patterns");
+    }
 
     // First node
     if (!ctx.nodePattern().isEmpty()) {
