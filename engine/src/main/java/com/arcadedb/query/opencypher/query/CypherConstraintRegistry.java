@@ -26,6 +26,7 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.ast.CypherDDLStatement.ConstraintKind;
 import com.arcadedb.query.opencypher.ast.CypherTypeName;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.MultiTypeIndexes;
 import com.arcadedb.schema.Property;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
@@ -341,9 +342,20 @@ final class CypherConstraintRegistry {
       return;
     final List<String> declared = indexDeclared(type, key);
     type.setCustomValue(key, null);
-    for (final String property : declared)
-      if (findUser(type, null, property) == null)
-        undeclareIfUnused(type, property);
+    for (final String propertyName : declared) {
+      // the one declaration an index makes is the ARRAY_OF_FLOATS of a vector index (#10678): a property of another type was
+      // declared again since, by someone else, and is not the index's to take back
+      final Property property = type.getPropertyIfExists(propertyName);
+      if (property == null || property.getType() != Type.ARRAY_OF_FLOATS)
+        continue;
+      // a constraint created since over the property needs the declaration: it is handed over, as a dropped constraint hands
+      // its own, so dropping that constraint later takes it back
+      final String heir = findUser(type, null, propertyName);
+      if (heir != null)
+        handDeclarationTo(type, heir, propertyName);
+      else
+        undeclareIfUnused(type, propertyName);
+    }
   }
 
   /**
@@ -367,12 +379,22 @@ final class CypherConstraintRegistry {
   /** Removes the markers of the type whose index no longer exists on it: they claim nothing and must not be revived. */
   static void clearStaleIndexDeclarations(final DocumentType type) {
     List<String> stale = null;
-    for (final String key : type.getCustomKeys())
-      if (key.startsWith(INDEX_DECLARED_PREFIX) && !isIndexOfType(type, key.substring(INDEX_DECLARED_PREFIX.length()))) {
-        if (stale == null)
-          stale = new ArrayList<>();
-        stale.add(key);
-      }
+    List<String> pendingMembers = null;
+    for (final String key : type.getCustomKeys()) {
+      if (!key.startsWith(INDEX_DECLARED_PREFIX))
+        continue;
+      final String indexName = key.substring(INDEX_DECLARED_PREFIX.length());
+      if (isIndexOfType(type, indexName))
+        continue;
+      // a member of a logical index still registered was taken by a drop that failed half-way: its retry needs the marker
+      if (pendingMembers == null)
+        pendingMembers = MultiTypeIndexes.ownedIndexNames(type.getSchema());
+      if (pendingMembers.contains(indexName))
+        continue;
+      if (stale == null)
+        stale = new ArrayList<>();
+      stale.add(key);
+    }
     if (stale != null)
       for (final String key : stale)
         type.setCustomValue(key, null);

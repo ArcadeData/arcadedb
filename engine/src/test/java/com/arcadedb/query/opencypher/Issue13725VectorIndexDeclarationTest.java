@@ -227,6 +227,44 @@ class Issue13725VectorIndexDeclarationTest extends TestHelper {
     assertThat(database.getSchema().getType("M2").existsProperty("e")).isFalse();
   }
 
+  @Test
+  void aConstraintCreatedAfterTheIndexInheritsTheDeclaration() {
+    command(VECTOR);
+    command("CREATE CONSTRAINT nn FOR (n:D) REQUIRE n.e IS NOT NULL");
+
+    command("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+    // the constraint holds the declaration now, and takes it back with it
+    command("DROP CONSTRAINT nn");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isFalse();
+    assertThat(rows("SHOW CONSTRAINTS")).isEmpty();
+  }
+
+  @Test
+  void aNewIndexKeepsTheMarkerAHalfDoneMultiLabelDropStillNeeds() {
+    command("CREATE VECTOR INDEX mv FOR (n:M1|M2) ON n.e OPTIONS {indexConfig: {`vector.dimensions`: 3, "
+        + "`vector.similarity_function`: 'cosine'}}");
+    final String member = database.getSchema().getType("M1").getIndexesByProperties("e").iterator().next().getName();
+    database.getSchema().dropIndex(member);
+    command("CREATE INDEX idx_m1 FOR (n:M1) ON (n.p)");
+
+    command("DROP INDEX mv");
+    assertThat(database.getSchema().getType("M1").existsProperty("e")).isFalse();
+  }
+
+  @Test
+  void aPropertyDeclaredAgainWithAnotherTypeIsNotTakenBack() {
+    command("CREATE VECTOR INDEX mv FOR (n:M1|M2) ON n.e OPTIONS {indexConfig: {`vector.dimensions`: 3, "
+        + "`vector.similarity_function`: 'cosine'}}");
+    final String member = database.getSchema().getType("M1").getIndexesByProperties("e").iterator().next().getName();
+    database.getSchema().dropIndex(member);
+    database.command("sql", "DROP PROPERTY M1.e");
+    database.command("sql", "CREATE PROPERTY M1.e STRING");
+
+    command("DROP INDEX mv");
+    assertThat(database.getSchema().getType("M1").getProperty("e").getType()).isEqualTo(Type.STRING);
+  }
+
   private void command(final String statement) {
     database.command("opencypher", statement).close();
   }
