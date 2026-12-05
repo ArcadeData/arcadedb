@@ -1668,13 +1668,15 @@ final class CypherStepBuilder {
                   statement.getWhereClause();
               final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
                   shortestPathPattern, FilterPushdown.extractShortestPathPredicate(pathWhere, pathVariable,
-                  legacyBoundVariables, matchVariables), context);
+                  ShortestPathStep.relationshipVariableOf(shortestPathPattern), legacyBoundVariables, matchVariables), context);
               if (currentStep != null) {
                 shortestStep.setPrevious(currentStep);
               }
               currentStep = shortestStep;
               if (pathVariable != null)
                 matchVariables.add(pathVariable);
+              if (shortestStep.getRelationshipVariable() != null)
+                matchVariables.add(shortestStep.getRelationshipVariable());
 
               if (isOptional && matchChainStart == null) {
                 matchChainStart = shortestStep;
