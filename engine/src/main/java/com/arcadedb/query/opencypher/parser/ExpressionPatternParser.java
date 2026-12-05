@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.parser;
 
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.*;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 import java.util.ArrayList;
@@ -83,6 +84,12 @@ final class ExpressionPatternParser {
   private PathPattern parsePatternElement(final Cypher25Parser.PatternElementContext ctx) {
     final List<NodePattern> nodes = new ArrayList<>();
     final List<RelationshipPattern> relationships = new ArrayList<>();
+
+    // Only a path of the shape (a)-[...]-(b) can be searched for its shortest path. A parenthesised path pattern has no node
+    // pattern of its own here: Neo4j answers "requires a pattern containing a single relationship", where this used to end in an
+    // IndexOutOfBoundsException on the first node, reported as an unexplained "Failed to parse Cypher query"
+    if (ctx.nodePattern().isEmpty())
+      throw new CommandParsingException("shortestPath() and allShortestPaths() require a pattern containing a single relationship, such as (a)-[:TYPE*]-(b)");
 
     // First node
     if (!ctx.nodePattern().isEmpty()) {
