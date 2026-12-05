@@ -57,9 +57,11 @@ import java.time.temporal.TemporalAccessor;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
@@ -101,6 +103,9 @@ public class Neo4jImporter {
   private              long                           beginTimeEdgesCreation;
   private              boolean                        error                    = false;
   private final        ImporterContext                context;
+  // THE LINES ALREADY COUNTED IN context.errors: THE FILE IS READ THREE TIMES, SO A BAD LINE IS MET IN EVERY PASS, AND ONE THAT ONLY A
+  // LATER PASS FAILS ON (A NODE WITH NO id IS READ BY THE VERTEX PASS ONLY) MUST STILL BE COUNTED
+  private final        Set<Long>                      errorLines = new HashSet<>();
   private final        Map<String, Map<String, Type>> schemaProperties         = new HashMap<>();
   // Optional fractional seconds, zone offset and bracketed zone region id, so ISO-8601 values Neo4j
   // actually emits for LocalDateTime/OffsetDateTime/ZonedDateTime properties (e.g.
@@ -879,11 +884,11 @@ public class Neo4jImporter {
                 callback.call(json);
               else {
                 log("Invalid 'type' content on line %d of the input JSONL file. The line will be ignored. JSON: %s", lineNumber, line);
-                context.errors.incrementAndGet();
+                countLineError(lineNumber);
               }
             } catch (final JSONException e) {
               log("Error on parsing json on line %d of the input JSONL file. The line will be ignored.", lineNumber);
-              context.errors.incrementAndGet();
+              countLineError(lineNumber);
             }
           }
         }
@@ -911,6 +916,12 @@ public class Neo4jImporter {
     }
   }
 
+  /** Counts the bad line once, whichever pass meets it first. */
+  private void countLineError(final long lineNumber) {
+    if (errorLines.add(lineNumber))
+      context.errors.incrementAndGet();
+  }
+
   /**
    * Simplified file reader for vertex/edge passes that use GraphBatch.
    * GraphBatch handles its own transaction management, so this method just reads and dispatches.
@@ -930,11 +941,11 @@ public class Neo4jImporter {
               callback.call(json);
             else {
               log("Invalid 'type' content on line %d of the input JSONL file. The line will be ignored. JSON: %s", lineNumber, line);
-              context.errors.incrementAndGet();
+              countLineError(lineNumber);
             }
           } catch (final JSONException e) {
             log("Error on parsing json on line %d of the input JSONL file. The line will be ignored.", lineNumber);
-            context.errors.incrementAndGet();
+            countLineError(lineNumber);
           }
         }
       }
