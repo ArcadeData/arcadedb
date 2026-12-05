@@ -62,6 +62,7 @@ import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.DatabaseIsClosedException;
 import com.arcadedb.exception.DeletedEntityException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ExternalResourceException;
@@ -689,6 +690,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   private final LocalDatabase  proxied;
   private final RaftHAServer   raftHAServer;
   private final HttpClient     httpClient;
+  /** The marker a schema session of this database leaves for the next start (issue #14592). */
+  private final SchemaSessionMarker schemaSessionMarker;
+  /** One instance for every transaction end, which asks it only while a marker stands. */
+  private final BooleanSupplier     schemaSessionMarkerStillOwed = this::isSchemaSessionMarkerStillOwed;
 
   public RaftReplicatedDatabase(final ArcadeDBServer server, final LocalDatabase proxied, final RaftHAServer raftHAServer) {
     this(server, proxied, raftHAServer, null);
@@ -722,6 +727,10 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           : HttpClient.newHttpClient();
     }
     this.proxied.setWrappedDatabaseInstance(this);
+    this.schemaSessionMarker = new SchemaSessionMarker(proxied.getName(), () -> {
+      final ArcadeStateMachine stateMachine = stateMachineOrNull();
+      return stateMachine != null ? stateMachine.appliedIndexes : null;
+    });
     // A peer of a build that predates the fixed-width float arrays could not read a record holding one (issue #10856)
     final BinarySerializer serializer = proxied.getSerializer();
     if (serializer != null)
@@ -958,7 +967,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             // Nothing to write, but still a commit: the same end commit() gives it off HA (issue #8784)
             tx.concludeCommitWithoutPublishing();
           // THIS ARM RUNS ONLY ON THE THREAD OF AN OPEN recordFileChanges FRAME, WHICH WRITES THE FILE ON ITS WAY OUT (#8635)
-          getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
+          saveSchemaAtTransactionEnd();
         } catch (final ArcadeDBException e) {
           // Issue #8149: the same answer as the ordinary arm below. Without it a refused DDL commit left its
           // transaction ACTIVE - the pop in the finally removes nothing from a single-level stack - with the read
@@ -1038,7 +1047,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         // BEFORE THE POP ON PURPOSE: A FAILED SAVE AFTER IT WOULD POP AGAIN IN THE CATCH BELOW, TAKING THE ENCLOSING
         // TRANSACTION WITH IT. THE SAVE TELLS A NESTED TRANSACTION FROM ITS STACK DEPTH, WHICHEVER SIDE OF THE POP (#8635)
         if (leader)
-          getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
+          saveSchemaAtTransactionEnd();
         popEndedTransaction(current, tx);
         return null;
       } catch (final ArcadeDBException e) {
@@ -1611,7 +1620,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         if (outcome == LocalCommit.Outcome.PUBLISHED) {
           try {
             payload.tx().completeCommit();
-            getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
+            saveSchemaAtTransactionEnd();
             return null;
           } catch (final Exception e) {
             // The pages are published: only the bookkeeping after them failed (completeCommit fenced and reset the
@@ -1703,7 +1712,7 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
         payload.tx().commit2ndPhase(payload.phase1());
 
-        getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
+        saveSchemaAtTransactionEnd();
       } catch (final Exception e) {
         // NOTE (#5075 review): this catch can fire after commit2ndPhase SUCCEEDED, when the failure came from the
         // bookkeeping after it (the schema save itself never throws). Reconciling then replays the payload WAL
@@ -2347,7 +2356,15 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
 
   @Override
   public void close() {
-    proxied.close();
+    // Read while the database is open: a closed one refuses to hand out its schema. The close writes a schema whose save a
+    // transaction postponed, which is what the marker of a schema session waits for (issue #14592)
+    final LocalSchema schema = schemaSessionMarker.isOnDisk() ? embeddedSchemaOrNull() : null;
+    try {
+      proxied.close();
+    } finally {
+      if (schema != null)
+        schemaSessionMarker.schemaSaved(() -> isSchemaSessionMarkerStillOwed(schema));
+    }
   }
 
   @Override
@@ -2690,10 +2707,16 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
   }
 
   private void rollbackLevels(final boolean allNested) {
-    if (allNested)
-      proxied.rollbackAllNested();
-    else
-      proxied.rollback();
+    try {
+      if (allNested)
+        proxied.rollbackAllNested();
+      else
+        proxied.rollback();
+    } finally {
+      // The engine's rollback writes a schema whose save the transaction postponed, as a commit does (issue #8635): a schema
+      // change is not transactional. The marker of the session that made it has nothing left to say then (issue #14592)
+      schemaSessionMarker.schemaSaved(schemaSessionMarkerStillOwed);
+    }
   }
 
   /**
@@ -3465,6 +3488,8 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
     boolean callbackReturned = false;
     // Set once the session registered itself as a commit in flight (issue #10881), so the finally below ends it exactly once
     final boolean[] sessionInFlight = { false };
+    // Set once the session told its marker it is open (issue #14592), so the finally below ends it exactly once
+    boolean sessionMarked = false;
     // The ticket of this session once its callback runs (issue #14576), zero until then: see SchemaSessionTracker
     final long[] schemaSessionTicket = { 0L };
 
@@ -3481,6 +3506,11 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
             + "every entry committed before its term yet (waited up to " + quorumTimeoutOrZero()
             + " ms), so a schema change cannot allocate file ids safely right now. Please retry");
       }
+      // Before the callback changes a file: a process that ends inside the session leaves a copy no entry accounts for, and the
+      // next start quarantines it on the strength of this marker (see SchemaSessionMarker). Before the wait below, too: a
+      // commit it waits for cannot remove the marker of an open session
+      sessionMarked = true;
+      schemaSessionMarker.sessionOpened();
 
       // Issue #12098: the commits that passed the gate before this session opened end first, while no writer is queued ahead
       // of the shared lock they re-enter to conclude. Their entries then apply ahead of the exclusive window below, too.
@@ -3676,7 +3706,14 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
           // ending this binding after it would end that one (issue #9547).
           unbindSchemaSession(sessionTerm);
         } finally {
-          proxied.getFileManager().stopRecordingChanges();
+          try {
+            // After the quarantine above: a session that left an unpublished change has put it on record by now. The marker
+            // stays while schema.json is unsaved, see isSchemaSessionMarkerStillOwed
+            if (sessionMarked)
+              schemaSessionMarker.sessionEnded(schemaSessionMarkerStillOwed);
+          } finally {
+            proxied.getFileManager().stopRecordingChanges();
+          }
         }
       } finally {
         try {
@@ -3695,6 +3732,42 @@ public class RaftReplicatedDatabase implements DatabaseInternal, HAReplicatedDat
         }
       }
     }
+  }
+
+  /**
+   * Whether the marker of a schema session must outlive it (issue #14592). A DDL run inside a transaction (every HTTP command is
+   * one) postpones the save of schema.json to the end of that transaction (issue #8635), which is AFTER the entry is published: a
+   * leader that dies in between keeps a file that lacks a change the log commits, and the replay after its restart takes the entry
+   * for one this copy already applied. Writing the file before publishing would write it once per DDL instead of once per
+   * transaction, so the marker stays instead while the schema is unsaved, and the save that writes it removes it: a crash in
+   * between quarantines the copy, which is re-installed from the cluster. A quarantine already on record says the same and more.
+   */
+  private boolean isSchemaSessionMarkerStillOwed() {
+    final LocalSchema schema = embeddedSchemaOrNull();
+    // A database closed under the caller says nothing about its schema file: the marker stays, the safe side
+    return schema == null || isSchemaSessionMarkerStillOwed(schema);
+  }
+
+  private boolean isSchemaSessionMarkerStillOwed(final LocalSchema schema) {
+    if (!schema.isDirty())
+      return false;
+    final ArcadeStateMachine stateMachine = stateMachineOrNull();
+    return stateMachine == null || stateMachine.quarantineCause(getName()) == null;
+  }
+
+  /** The schema of the proxied database, or {@code null} when it is closed. */
+  private LocalSchema embeddedSchemaOrNull() {
+    try {
+      return proxied.getSchema().getEmbedded();
+    } catch (final DatabaseIsClosedException e) {
+      return null;
+    }
+  }
+
+  /** The save of schema.json a transaction end owes (issue #8635), and the end of the marker a session left until it is written. */
+  private void saveSchemaAtTransactionEnd() {
+    getSchema().getEmbedded().saveConfigurationAtTransactionEnd();
+    schemaSessionMarker.schemaSaved(schemaSessionMarkerStillOwed);
   }
 
   /**

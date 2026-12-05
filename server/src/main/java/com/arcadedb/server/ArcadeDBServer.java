@@ -1432,6 +1432,14 @@ public class ArcadeDBServer {
 
     status = STATUS.SHUTTING_DOWN;
 
+    // First, before any plugin is stopped (issue #15238): the plugins stop in the reverse of their discovery order, and a
+    // plugin ahead of the HA one in that order can wait for a long time in its stopService() (a running scheduled backup:
+    // up to 30 s), which a Kubernetes pod does not have. A leader hands its leadership off here, while it is still a full
+    // member of the cluster, so the followers do not wait out an election timeout for a leader that is going away.
+    final HAServerPlugin ha = haServer;
+    if (ha != null)
+      CodeUtils.executeIgnoringExceptions(ha::prepareForShutdown, "Error on preparing the HA service for shutdown", true);
+
     // Before the databases close: a check running now must not close one the shutdown is closing too
     CodeUtils.executeIgnoringExceptions(idleCloser::stop, "Error on stopping the idle database closer", false);
 
