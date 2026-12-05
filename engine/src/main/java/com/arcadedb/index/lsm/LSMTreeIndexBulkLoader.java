@@ -925,6 +925,9 @@ public final class LSMTreeIndexBulkLoader implements AutoCloseable {
     private void finishAndAttach() throws IOException, InterruptedException {
       streamWriter.finishIfActive();
       database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database);
+      // Issue #14462: written without the WAL, and the swap below (and on a live index the drop of the files it replaces)
+      // makes this file the only copy of the entries: it is forced first, and a page not on the disk fails the load before it
+      mainIndex.makeCompactedFileDurable(compactedIndex, 0);
       if (!replacingLiveIndexes) {
         mainIndex.splitIndex(mainIndex.getMutableIndex().getTotalPages(), compactedIndex, false);
         compactedIndex.setEntryCount(streamWriter.getWrittenEntries());
@@ -943,15 +946,26 @@ public final class LSMTreeIndexBulkLoader implements AutoCloseable {
       if (previousCompacted != null && previousCompacted != compactedIndex) {
         database.getSchema().getEmbedded().setMigratedFileId(previousCompacted.getFileId(),
             compactedIndex.getFileId(), false);
-        mainIndex.retireCompactedIndex(previousCompacted);
+        // As a full compaction does (issue #14462): a swap whose schema could not be saved keeps the previous file, which the
+        // schema on disk still reaches through the previous mutable file, and an HA leader keeps it until the swap is published
+        database.getWrappedDatabaseInstance().runOnceCompactionIsPublished(previousCompacted.getFileId(), () -> {
+          if (!mainIndex.isSwapNotPersisted())
+            mainIndex.retireCompactedIndex(previousCompacted);
+        });
       }
     }
 
     private void abort() {
-      if (attached)
+      // A swap that failed past its publication (issue #12348) left the index naming this file: dropping it would leave the
+      // index naming a file that is gone
+      if (attached || mainIndex.getMutableIndex().getSubIndex() == compactedIndex)
         return;
       try {
         database.getPageManager().waitAllPagesOfDatabaseAreFlushed(database);
+        // the filter file describes the file that goes: dropped with it, as a failed compaction does (issue #14462)
+        final LSMTreeIndexBloomFilter bloomFilter = compactedIndex.getBloomFilter();
+        if (bloomFilter != null)
+          bloomFilter.dropQuietly();
         database.transaction(() -> {
           try {
             database.getPageManager().deleteFile(database, compactedIndex.getFileId());
