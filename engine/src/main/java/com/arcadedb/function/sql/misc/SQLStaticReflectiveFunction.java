@@ -235,9 +235,13 @@ public class SQLStaticReflectiveFunction extends SQLFunctionAbstract {
       if (!iToClass.isPrimitive()) {
         return false;
       } else if (Integer.TYPE.equals(fromClass)) {
-        return Long.TYPE.equals(iToClass) || Float.TYPE.equals(iToClass) || Double.TYPE.equals(iToClass);
+        // never into a float: a float holds 24 bits, so math_round(123456789) read round(float) and answered 123456792. The
+        // double overload every such Math method has holds the whole int, and a Float argument still takes the float one
+        return Long.TYPE.equals(iToClass) || Double.TYPE.equals(iToClass);
       } else if (Long.TYPE.equals(fromClass)) {
-        return Float.TYPE.equals(iToClass) || Double.TYPE.equals(iToClass);
+        // as the int above, and a long is rounded by a float to 24 bits: math_round(1700000000000) read round(float) too and
+        // answered Integer.MAX_VALUE, the saturated int that overload returns
+        return Double.TYPE.equals(iToClass);
       } else if (Boolean.TYPE.equals(fromClass)) {
         return false;
       } else if (Double.TYPE.equals(fromClass)) {
