@@ -399,6 +399,63 @@ class CypherProcedureReadBeforeSubqueryWriteIssue15274Test extends TestHelper {
   }
 
   @Test
+  void aScalarFunctionOverFunctionsThatOnlyPassTheEntityOnKeepsTheWriteStreaming() {
+    final String query = """
+        MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
+        CALL probe15274.k5(%s) YIELD values
+        SET r.seen = true
+        RETURN count(*) AS c""";
+    assertThat(explain(query.formatted("size(coalesce([r], []))"))).doesNotContain("EAGER");
+    assertThat(explain(query.formatted("size(tail([r, r]))"))).doesNotContain("EAGER");
+  }
+
+  @Test
+  void aFunctionTheAnalyzerDoesNotKnowAboveAScalarFunctionSparesNothing() {
+    // a user-defined function can turn the number id(r) back into the record r, which the procedure then reads: toString is no
+    // function the analyzer knows to answer a scalar, so it stands for any of them
+    final String query = """
+        MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
+        CALL probe15274.k5(%s) YIELD values
+        SET r.k5 = true
+        RETURN count(*) AS c""";
+    assertThat(explain(query.formatted("toString(id(r))"))).contains("EAGER");
+    final String projected = """
+        MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
+        WITH r, toString(id(r)) AS x
+        CALL probe15274.k5(x) YIELD values
+        SET r.k5 = true
+        RETURN count(*) AS c""";
+    assertThat(explain(projected)).contains("EAGER");
+  }
+
+  @Test
+  void aYieldThatBindsTheNameAgainIsNoLongerAScalar() {
+    final String query = """
+        MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
+        WITH r, id(r) AS i
+        CALL probe15274.k5(i) YIELD values AS i
+        CALL probe15274.k5(i) YIELD values AS w
+        SET r.k5 = true
+        RETURN count(*) AS c""";
+    assertThat(explain(query)).contains("EAGER");
+    // the same name kept as a scalar, with the second call yielding another name, streams
+    assertThat(explain(query.replace("YIELD values AS i", "YIELD values AS j"))).doesNotContain("EAGER");
+  }
+
+  @Test
+  void aFunctionHandedTheEntityThroughAListOrAPassThroughFunctionReadsIt() {
+    // toJson(head([r])) reads every key of r, so the SET of one of them has to wait for it, with or without a scalar around it
+    final String projected = """
+        MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
+        WITH r, size(apoc.convert.toJson(head([r]))) AS i
+        CALL probe15274.k5(i) YIELD values
+        SET r.k5 = true
+        RETURN count(*) AS c""";
+    assertThat(explain(projected)).contains("EAGER");
+    assertThat(explain(projected.replace("size(apoc.convert.toJson(head([r])))", "id(r)"))).doesNotContain("EAGER");
+  }
+
+  @Test
   void theAliasOfAScalarFunctionAnswerHoldsNoEntityAndKeepsTheWriteStreaming() {
     final String query = """
         MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
