@@ -1218,6 +1218,11 @@ class CypherExpressionBuilder {
    */
   Expression parseLabelComparisonExpression(final Cypher25Parser.Expression7Context ctx) {
     final Expression leftExpr = parseExpressionFromText(ctx.expression6());
+    // a literal is never a node or a relationship: Neo4j refuses the statement (a null literal answers null), where the check answered false
+    // and hid a typo such as [1 : null, 3] (issue #14208)
+    if (leftExpr instanceof LiteralExpression literal && literal.getValue() != null || leftExpr instanceof ListExpression
+        || leftExpr instanceof MapExpression)
+      throw new CommandParsingException("Type mismatch: expected Node or Relationship but was a literal value in the label predicate " + ctx.getText());
     final Cypher25Parser.LabelComparisonContext labelCtx = (Cypher25Parser.LabelComparisonContext) ctx.comparisonExpression6();
     final Cypher25Parser.LabelExpressionContext labelExprCtx = labelCtx.labelExpression();
     TypePredicateBuilder.rejectDirectedPredicate(labelExprCtx);
