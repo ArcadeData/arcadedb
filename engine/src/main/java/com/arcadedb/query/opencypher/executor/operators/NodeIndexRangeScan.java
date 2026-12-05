@@ -57,9 +57,11 @@ import com.arcadedb.serializer.BinaryTypes;
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.function.Consumer;
 
@@ -1139,13 +1141,17 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * category is treated as compatible so existing typed-index paths are never over-restricted.
    */
   private static boolean boundMatchesIndexKey(final Type indexKeyType, final Object bound) {
-    if (bound == null || indexKeyType == null)
+    if (bound == null)
       return true;
     // A duration is stored as its ISO-8601 text and the index holds that text, so its keys order lexically (P10D before
-    // P2D) where durations compare component by component: no range of keys is the range of durations (issue #9348). The
-    // enclosing filter compares the real values
-    if (bound instanceof CypherDuration || bound instanceof TemporalAmount)
+    // P2D) where durations compare component by component: no range of keys is the range of durations (issue #9348). A
+    // list or a map is held as its text too (#11777), and [] < [2] is no text order either (issue #14521). The enclosing
+    // filter compares the real values. Checked before the key type, which a composite index does not report
+    if (bound instanceof CypherDuration || bound instanceof TemporalAmount || bound instanceof Collection<?>
+        || bound instanceof Map<?, ?> || bound.getClass().isArray())
       return false;
+    if (indexKeyType == null)
+      return true;
     final int keyCategory = categoryOf(indexKeyType);
     final int boundCategory = categoryOfBound(bound);
     if (keyCategory == 0 || boundCategory == 0)
