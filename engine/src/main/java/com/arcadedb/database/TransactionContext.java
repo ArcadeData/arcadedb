@@ -1849,6 +1849,16 @@ public class TransactionContext implements Transaction {
     return clientManaged;
   }
 
+  /** Makes each write of a UNIQUE key ask the committed index for it at once: see {@link TransactionIndexContext#armEarlyUniqueCheck()}. */
+  public void armEarlyUniqueCheck() {
+    indexChanges.armEarlyUniqueCheck();
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} was called since this transaction began. Released by {@link #reset()}. */
+  public boolean isEarlyUniqueCheckArmed() {
+    return indexChanges.isEarlyUniqueCheckArmed();
+  }
+
   /** Declares this transaction opened by the client. See {@link #isClientManaged()}. */
   public void setClientManaged(final boolean clientManaged) {
     this.clientManaged = clientManaged;
