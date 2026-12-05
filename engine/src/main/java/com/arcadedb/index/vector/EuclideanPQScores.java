@@ -27,6 +27,7 @@ import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtilSupport;
+import io.github.jbellis.jvector.vector.types.ByteSequence;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 
@@ -62,17 +63,24 @@ final class EuclideanPQScores {
    * one thread never share it.
    */
   static ScoreFunction.ApproximateScoreFunction scoreFunctionFor(final PQVectors codes, final VectorFloat<?> query) {
+    return scoreFunctionFor(codes, query, UTIL);
+  }
+
+  /** As {@link #scoreFunctionFor(PQVectors, VectorFloat)}, with the kernels of {@code util}. */
+  static ScoreFunction.ApproximateScoreFunction scoreFunctionFor(final PQVectors codes, final VectorFloat<?> query,
+      final VectorUtilSupport util) {
     final ProductQuantization pq = codes.getCompressor();
-    return scoreFunctionFor(codes, query, VTS.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount()));
+    return scoreFunctionFor(codes, query, VTS.createFloatVector(pq.getSubspaceCount() * pq.getClusterCount()), util);
   }
 
   /**
    * As {@link #scoreFunctionFor(PQVectors, VectorFloat)}, filling {@code partialSums} ({@code subspaces * clusters} long) with
    * the squared distance of every centroid of every subspace to the matching part of {@code query}. The function reads the
-   * table at every call, so it is valid until the table is filled again.
+   * table at every call, so it is valid until the table is filled again. The function owns the buffer its codes are copied
+   * into (see {@link #codeOf}), so like the table it belongs to the one thread that scores with it.
    */
   private static ScoreFunction.ApproximateScoreFunction scoreFunctionFor(final PQVectors codes, final VectorFloat<?> query,
-      final VectorFloat<?> partialSums) {
+      final VectorFloat<?> partialSums, final VectorUtilSupport util) {
     final ProductQuantization pq = codes.getCompressor();
     final int subspaces = pq.getSubspaceCount();
     final int clusters = pq.getClusterCount();
@@ -82,11 +90,26 @@ final class EuclideanPQScores {
     int offset = 0;
     for (int m = 0; m < subspaces; m++) {
       final int size = pq.getSubvectorSize(m);
-      UTIL.calculatePartialSums(pq.getCodebookVector(m), m, size, clusters, centredQuery, offset, VectorSimilarityFunction.EUCLIDEAN,
+      util.calculatePartialSums(pq.getCodebookVector(m), m, size, clusters, centredQuery, offset, VectorSimilarityFunction.EUCLIDEAN,
           partialSums);
       offset += size;
     }
-    return node -> 1 / UTIL.assembleAndSum(partialSums, clusters, codes.get(node));
+    final ByteSequence<?> code = VTS.createByteSequence(subspaces);
+    return node -> 1 / util.assembleAndSum(partialSums, clusters, codeOf(codes, node, code));
+  }
+
+  /**
+   * The code of {@code node}, copied into {@code into} (a sequence of its own, as long as a code) and answered as it.
+   * {@link PQVectors#get(int)} hands a code out as a slice of the chunk that holds it, and jvector's vector kernels
+   * ({@code assembleAndSum}, {@code assembleAndSumPQ}) take only a sequence over a whole array: where the preferred vector width
+   * of the CPU is 256 bits or more the Panama kernels cast the argument and a slice fails with a {@code ClassCastException}
+   * (the build of every index of 8 or more subspaces, issue #15216), where it is narrower the default kernels read through the
+   * interface and nothing is seen. jvector's own functions give the kernels the chunk and an offset, which are package private.
+   */
+  private static ByteSequence<?> codeOf(final PQVectors codes, final int node, final ByteSequence<?> into) {
+    final ByteSequence<?> code = codes.get(node);
+    System.arraycopy((byte[]) code.get(), code.offset(), (byte[]) into.get(), into.offset(), into.length());
+    return into;
   }
 
   /**
@@ -98,12 +121,19 @@ final class EuclideanPQScores {
    * function is used by the thread that asked for it, before that thread asks for the next.
    */
   static BuildScoreProvider buildScoreProvider(final PQVectors codes) {
+    return buildScoreProvider(codes, UTIL);
+  }
+
+  /** As {@link #buildScoreProvider(PQVectors)}, with the kernels of {@code util}. */
+  static BuildScoreProvider buildScoreProvider(final PQVectors codes, final VectorUtilSupport util) {
     final ProductQuantization pq = codes.getCompressor();
     final int subspaces = pq.getSubspaceCount();
     final int clusters = pq.getClusterCount();
     final int dimensions = codes.getOriginalSize() / Float.BYTES;
     final ThreadLocal<VectorFloat<?>> decoded = ThreadLocal.withInitial(() -> VTS.createFloatVector(dimensions));
     final ThreadLocal<VectorFloat<?>> partialSums = ThreadLocal.withInitial(() -> VTS.createFloatVector(subspaces * clusters));
+    // The code a diversity function compares with the one of its node: filled and read inside one call, so a thread shares it
+    final ThreadLocal<ByteSequence<?>> comparedCode = ThreadLocal.withInitial(() -> VTS.createByteSequence(subspaces));
     final VectorFloat<?> codebookPartialSums = pq.createCodebookPartialSums(VectorSimilarityFunction.EUCLIDEAN);
 
     return new BuildScoreProvider() {
@@ -119,7 +149,7 @@ final class EuclideanPQScores {
 
       @Override
       public SearchScoreProvider searchProviderFor(final VectorFloat<?> vector) {
-        return new DefaultSearchScoreProvider(scoreFunctionFor(codes, vector, partialSums.get()));
+        return new DefaultSearchScoreProvider(scoreFunctionFor(codes, vector, partialSums.get(), util));
       }
 
       @Override
@@ -136,8 +166,9 @@ final class EuclideanPQScores {
 
       @Override
       public ScoreFunction.ApproximateScoreFunction diversityScoreFunctionFor(final int node1) {
-        final var code1 = codes.get(node1);
-        return node2 -> 1 / UTIL.assembleAndSumPQ(codebookPartialSums, subspaces, code1, 0, codes.get(node2), 0, clusters);
+        final ByteSequence<?> code1 = codeOf(codes, node1, VTS.createByteSequence(subspaces));
+        return node2 -> 1 / util.assembleAndSumPQ(codebookPartialSums, subspaces, code1, 0, codeOf(codes, node2, comparedCode.get()), 0,
+            clusters);
       }
     };
   }
