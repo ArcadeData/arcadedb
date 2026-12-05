@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.GraphTraversalProvider;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.IncomingEdgeLookup;
@@ -60,6 +61,7 @@ import com.arcadedb.query.sql.parser.Timeout;
 import com.arcadedb.query.sql.parser.Unwind;
 import com.arcadedb.query.sql.parser.WhereClause;
 import com.arcadedb.schema.DocumentType;
+import com.arcadedb.schema.EdgeType;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.Pair;
@@ -622,9 +624,15 @@ public class MatchExecutionPlanner {
     // Sort the possible root vertices in order of estimated size, since we want to start with a small vertex set.
     final List<Pair<Long, String>> rootWeights = new ArrayList<>();
     // AN UNKNOWN ESTIMATE IS AN INDEXED FUNCTION: A BETTER ENTRY POINT THAN A SCAN OF A LARGE TYPE, BUT NOT BETTER THAN A RID OR A
-    // SET KNOWN TO BE SMALL. RANKED AS -1 IT BEAT EVEN THOSE (ISSUE #9908)
+    // SET KNOWN TO BE SMALL. RANKED AS -1 IT BEAT EVEN THOSE (ISSUE #9908). THE UNKNOWN ESTIMATE OF A TYPE THAT HOLDS LIGHT EDGES
+    // IS THE OPPOSITE: ITS FETCH WALKS THE EDGE LISTS OF EVERY VERTEX, SO IT RANKS LAST (ISSUE #14904)
     for (final Map.Entry<String, Long> root : estimatedRootEntries.entrySet()) {
-      rootWeights.add(new Pair<>(root.getValue() < 0 ? threshold : root.getValue(), root.getKey()));
+      final long estimate = root.getValue();
+      final String typeName = aliasTypes.get(root.getKey());
+      final long weight = estimate >= 0 ?
+          estimate :
+          typeName != null && EdgeType.holdsLightweightEdges(schema.getType(typeName)) ? Long.MAX_VALUE : threshold;
+      rootWeights.add(new Pair<>(weight, root.getKey()));
     }
     rootWeights.sort(Comparator.comparing(Pair::getFirst));
     preferRootsWalkingFromStoringSides(rootWeights, pattern, schema);
@@ -1630,15 +1638,22 @@ public class MatchExecutionPlanner {
 
       if (typeName != null) {
         final DocumentType oClass = schema.getType(typeName);
-        final long upperBound;
+        long upperBound;
         final WhereClause filter = aliasFilters.get(alias);
+        // A LIGHT EDGE KEEPS NO RECORD, SO NEITHER THE RECORD COUNT NOR A where: ESTIMATE SEES IT: THEIR 0 IS NOT AN EMPTY TYPE,
+        // AND AN ESTIMATE OF 0 EMPTIES THE WHOLE MATCH (ISSUE #14904). THE ESTIMATE OF A TYPE THAT HOLDS LIGHT EDGES IS UNKNOWN,
+        // AND SO IS A 0 ON ANY EDGE TYPE: A LIGHT EDGE CAN BE CREATED IN A TYPE NOT DECLARED LIGHTWEIGHT (AS CypherExecutionPlan
+        // .typeIsProvablyEmpty, ISSUE #9389)
+        if (EdgeType.holdsLightweightEdges(oClass))
+          upperBound = WhereClause.UNKNOWN_ESTIMATE;
         // A FILTER THAT READS $matched CANNOT BE ESTIMATED BEFORE THE ALIASES IT READS ARE BOUND (ISSUE #7434), NOR ONE THAT READS
         // $depth BEFORE A TRAVERSAL GIVES IT A VALUE (ISSUE #10216)
-        if (filter != null && matchedDependencies(filter).isEmpty() && !readsDepth(filter)) {
+        else if (filter != null && matchedDependencies(filter).isEmpty() && !readsDepth(filter))
           upperBound = filter.estimate(oClass, threshold, context);
-        } else {
+        else
           upperBound = context.getDatabase().countType(oClass.getName(), true);
-        }
+        if (upperBound == 0L && oClass.getType() == Edge.RECORD_TYPE)
+          upperBound = WhereClause.UNKNOWN_ESTIMATE;
         result.put(alias, upperBound);
       } else if (bucketName != null) {
         final Database db = context.getDatabase();
