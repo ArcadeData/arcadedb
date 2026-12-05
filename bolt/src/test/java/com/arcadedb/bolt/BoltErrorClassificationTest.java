@@ -313,7 +313,7 @@ class BoltErrorClassificationTest {
    * DatabaseError either. NOT Transaction.Terminated (code review): that title means "explicitly killed
    * by the user" and both the Neo4j driver and Spring Data Neo4j explicitly exclude it from their retry
    * predicates, so mapping a deadline to it would make Neo4j drivers treat a deadline as non-retryable
-   * for the wrong reason. TransactionTimedOut is Neo4j's own code for this case.
+   * for the wrong reason. TransactionTimedOutClientConfiguration is the code a live Neo4j answers for this case (issue #13717).
    */
   @Test
   void deadlineTimeoutClassifiesAsTransactionTimedOut() {
