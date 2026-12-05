@@ -120,15 +120,16 @@ public interface BasicDatabase extends AutoCloseable {
    * Executes a lambda in the transaction scope. If there is an active transaction, then the current transaction is temporarily parked and a new sub-transaction
    * is begun.  In case an exception is thrown inside the lambda method, the transaction is rolled back. If joinCurrentTx is true, otherwise the current active
    * transaction is joined. The difference with the method {@link #transaction(TransactionScope)} is that in case the NeedRetryException exception is thrown, the
-   * transaction is re-executed for a number of retries.
+   * transaction is re-executed, up to {@code attempts} executions of the block in total.
    *
    * @param txBlock       Transaction lambda to execute
    * @param joinCurrentTx if active joins the current transaction, otherwise always create a new one
-   * @param retries       number of retries in case the NeedRetryException exception is thrown
+   * @param attempts      maximum number of executions of the block in total, the first one included: 3 means the first run and at most two retries
+   *                      when NeedRetryException is thrown. A value below 1 runs the block once
    *
    * @return true if a new transaction has been created or false if an existent transaction has been joined
    */
-  boolean transaction(TransactionScope txBlock, boolean joinCurrentTx, int retries);
+  boolean transaction(TransactionScope txBlock, boolean joinCurrentTx, int attempts);
 
   /**
    * Executes a lambda in the transaction scope. If there is an active transaction, then the current transaction is parked and a new sub-transaction is begun
