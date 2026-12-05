@@ -2100,12 +2100,11 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
    * change to any of them would otherwise reopen without a test noticing.
    */
   public void stop() {
-    shutdownRequested = true;
     // First, while every monitor, the Raft client and the follower links are still up (issue #12240): the hand-off
     // ranks its candidates on the lag and reachability those keep current, and sends the transfer through the client.
-    // After shutdownRequested is raised, so no channel recovery or in-place restart starts while it runs.
-    CodeUtils.executeIgnoringExceptions(this::handOffLeadershipOnShutdown,
-        "Error on handing off the leadership before shutdown", true);
+    // After shutdownRequested is raised, so no channel recovery or in-place restart starts while it runs. A server
+    // shutdown has done it already (issue #15238): this is then a no-op that keeps that hand-off's outcome.
+    prepareForShutdown();
     final ApplyBackPressure backPressure = applyBackPressure;
     if (backPressure != null) {
       ApplyBackPressure.unregister(localPeerId.toString(), backPressure);
@@ -2238,9 +2237,44 @@ public class RaftHAServer implements HealthMonitor.HealthTarget {
 
   private volatile ShutdownHandOff shutdownHandOff;
 
+  /** Serialises {@link #prepareForShutdown()}: a second caller waits for the hand-off the first one runs, then finds it done. */
+  private final Object shutdownPreparationLock = new Object();
+  private       boolean shutdownPrepared;
+
   /** What the hand-off of the last {@link #stop()} did; {@code null} before the first stop. Package-private for tests. */
   ShutdownHandOff getShutdownHandOff() {
     return shutdownHandOff;
+  }
+
+  /**
+   * The first step of every shutdown of this node: raises {@link #shutdownRequested} and hands the leadership off
+   * ({@link #handOffLeadershipOnShutdown()}), once. It is the first call of {@link #stop()}, and
+   * {@code ArcadeDBServer.stopInternal()} asks for it through {@code RaftHAPlugin.prepareForShutdown()} before it stops
+   * any plugin (issue #15238): the plugins stop in the reverse of their discovery order, so those registered after the
+   * Raft plugin are stopped before {@code stop()} runs, and the auto-backup scheduler is one of them, waiting up to 30 s
+   * for a running backup. A leader that handed off only in {@code stop()} then kept the leadership for that wait, or was
+   * killed before it (a Kubernetes pod after its termination grace period) and left the followers to wait out an
+   * election timeout, the outage the hand-off exists to avoid (#12240).
+   * <p>
+   * Run again only when it has something left to do, so the outcome of the early hand-off is not overwritten by the one
+   * {@code stop()} would run next, which finds this node a follower: when this node is the leader again (Raft stays up
+   * until {@code stop()} closes it, so a follower can win an election while the plugins stop), and the earlier attempt
+   * did not already spend the budget without finding a follower to take the leadership (a second wait of the same
+   * length would double the shutdown for nothing). Never throws.
+   */
+  void prepareForShutdown() {
+    shutdownRequested = true;
+    CodeUtils.executeIgnoringExceptions(this::handOffLeadershipOnShutdownUnlessDone,
+        "Error on handing off the leadership before shutdown", true);
+  }
+
+  private void handOffLeadershipOnShutdownUnlessDone() {
+    synchronized (shutdownPreparationLock) {
+      if (shutdownPrepared && (shutdownHandOff == ShutdownHandOff.NOT_HANDED_OFF || !isLeader()))
+        return;
+      shutdownPrepared = true;
+      handOffLeadershipOnShutdown();
+    }
   }
 
   /**
