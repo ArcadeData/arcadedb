@@ -2184,11 +2184,24 @@ public class BoltNetworkExecutor extends Thread {
 
     } else if (normalized.startsWith("show current user") || BoltSystemProcedures.isSystemCall(normalized, "dbms.showcurrentuser")) {
       // SHOW CURRENT USER or CALL dbms.showCurrentUser()
-      stream.fields = List.of("user", "roles", "passwordChangeRequired", "suspended", "home");
+      final boolean procedure = BoltSystemProcedures.isSystemCall(normalized, "dbms.showcurrentuser");
+      // The procedure of Neo4j (4.x, and the one the neo4j-migrations tool calls when it finds it) yields (username, roles, flags): those
+      // come first, in that order, then the columns of SHOW CURRENT USER, so a client of either reads what it asked for (issue #13921)
+      stream.fields = procedure ? List.of("username", "roles", "flags", "user", "passwordChangeRequired", "suspended", "home") :
+          List.of("user", "roles", "passwordChangeRequired", "suspended", "home");
       stream.syntheticResults = new ArrayList<>();
-      final List<Object> userRecord = new ArrayList<>(5);
-      userRecord.add(user != null ? user.getName() : "anonymous");
-      userRecord.add(currentUserRoles());
+      final List<Object> userRecord = new ArrayList<>(7);
+      final String userName = user != null ? user.getName() : "anonymous";
+      final List<String> roles = currentUserRoles();
+      if (procedure) {
+        userRecord.add(userName);
+        userRecord.add(roles);
+        userRecord.add(List.of()); // the flags Neo4j lists, such as password_change_required: ArcadeDB has none to report
+        userRecord.add(userName);
+      } else {
+        userRecord.add(userName);
+        userRecord.add(roles);
+      }
       // ArcadeDB has neither a forced password change nor a suspended account, so false is the true answer for both
       userRecord.add(false);
       userRecord.add(false);
