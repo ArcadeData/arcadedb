@@ -49,6 +49,7 @@ import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.TypeResolution;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway.WriteReport;
 import com.arcadedb.exception.CauseChain;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.ErrorCategory;
@@ -148,6 +149,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -609,7 +611,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    */
   private static Status unknownTransactionStatus(final String txId) {
     return Status.FAILED_PRECONDITION.withDescription(
-        "Unknown or expired transaction id: " + txId + " (it may have been rolled back by the idle reaper)");
+        "Unknown or expired transaction id: " + txId
+            + " (it was committed or rolled back, ended by a terminated statement, or reaped as idle)");
   }
 
   /**
@@ -648,7 +651,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    * executor-internals exception up through the RPC's catch block (issue #6709 cycle-2 review).
    */
   <T> Future<T> submitToActiveTransaction(final TransactionContext txCtx, final Callable<T> task) {
-    return submitToActiveTransaction(txCtx, task, false);
+    return submitToActiveTransaction(txCtx, task, false, false);
+  }
+
+  <T> Future<T> submitToActiveTransaction(final TransactionContext txCtx, final Callable<T> task,
+      final boolean notFoundIsAnAnswer) {
+    return submitToActiveTransaction(txCtx, task, notFoundIsAnAnswer, false);
   }
 
   /**
@@ -660,9 +668,16 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
    *                           DeleteRecord): a record that does not exist is the answer to the call, which wrote nothing,
    *                           not a failure of the transaction. The HTTP client asks the same with a query that matches
    *                           nothing, which leaves its session open
+   * @param read               true for a call that only reads - a query through {@link Database#query}, which refuses a
+   *                           statement that writes, a lookup by RID, a search or a time-series read: a client that gives up
+   *                           on it - it cancels the call, its deadline expires, its connection drops - stops the read and
+   *                           leaves its transaction open, since a read leaves nothing half applied in it (issue #14732).
+   *                           The Java client cancels a stream it closes before its end. Any other terminate of the read
+   *                           still ends the transaction (issue #9689), as HTTP keeps a session's transaction when its
+   *                           client disconnects from a read (issue #9798)
    */
   <T> Future<T> submitToActiveTransaction(final TransactionContext txCtx, final Callable<T> task,
-      final boolean notFoundIsAnAnswer) {
+      final boolean notFoundIsAnAnswer, final boolean read) {
     // #8134: read HERE, on the thread the RPC was dispatched on, because that is where the gRPC Context is
     // attached - the transaction's dedicated executor thread has none. Every RPC that runs work inside a
     // CLIENT-MANAGED transaction comes through this method, which is why the sampling lives here rather than
@@ -704,7 +719,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         try {
           // The owner as it stands now, for every statement: the thread was bound once, when the transaction began
           bindOwnerToCurrentThread(txCtx);
-          return GrpcPackedArraysInterceptor.callWith(packedArrays, task);
+          final T result = GrpcPackedArraysInterceptor.callWith(packedArrays, task);
+          // The client's transaction stays the only level on this thread (issue #14670). Before the result is handed out: a
+          // statement whose own writes were just rolled back is a failed statement, and ends the transaction as one
+          if (endLevelsAboveClientTransaction(txCtx))
+            throw new CommandSemanticException("The command began a transaction (BEGIN or START TRANSACTION) inside transaction "
+                + txCtx.txId + " and did not end it: what it wrote in it was rolled back. End the block with COMMIT in the same "
+                + "command, or leave the BEGIN out: the statements of a client transaction already run in it");
+          return result;
         } catch (final Throwable t) {
           failure = t;
           throw t;
@@ -719,9 +741,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             binding.close();
           if (failure instanceof GrpcCallUser.NoLongerValid)
             endTransactionOfInvalidUser(txCtx);
-          else if (runningQuery != null && runningQuery.isTerminated())
-            endTerminatedTransaction(txCtx, runningQuery);
-          else if (failure != null && !(notFoundIsAnAnswer && failure instanceof RecordNotFoundException))
+          else if (runningQuery != null && runningQuery.isTerminated()) {
+            // A read its client gave up on keeps the transaction (issue #14732), and keeps it even when the read failed for
+            // a reason of its own while it was being stopped: this branch is tested before the failure one, and a read leaves
+            // nothing half applied for a later commit to publish, whichever way it ended. Any other terminate - of a
+            // statement that may write, or by anybody but the client of the call - ends the transaction (issue #9689)
+            if (!read || !GrpcAdmissionInterceptor.stoppedByItsClient(runningQuery))
+              endTerminatedTransaction(txCtx, runningQuery);
+          } else if (failure != null && !(notFoundIsAnAnswer && failure instanceof RecordNotFoundException))
             endFailedTransaction(txCtx);
           ProtocolContext.clear();
           // In a finally, because the statement that publishes half the block is often the same one that then
@@ -805,7 +832,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     txCtx.terminated = true;
     try {
       if (txCtx.db != null && txCtx.db.isTransactionActive())
-        txCtx.db.rollback();
+        // Every level: the statement that ends the transaction may have left one above the client's (issue #14670)
+        txCtx.db.rollbackAllNested();
       runningQuery.setRolledBack();
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error rolling back the transaction of a terminated statement txId=%s", e,
@@ -817,6 +845,43 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         txCtx.shutdown();
       }
     }
+  }
+
+  /**
+   * Ends every transaction level left above the client's own on the calling thread, which must be the transaction's (issue
+   * #14670). A SQL {@code BEGIN} or an openCypher {@code START TRANSACTION} run as a statement of a client transaction pushes a
+   * nested transaction, and this thread keeps its context from one call to the next: the statements that followed wrote into the
+   * nested level, could not see what the client had written before it, and {@code CommitTransaction} committed that level alone
+   * and answered {@code committed=true} while the client's own writes went away with the thread. Over HTTP the nested level ends
+   * with the request that opened it, so the later statements join the session's transaction: this does the same at the end of
+   * every statement, and the client's transaction is committed once, as a whole. One thread-local lookup per statement.
+   *
+   * @return true when a level that was rolled back held changes: writes of the statement that the caller must not report as done
+   */
+  private static boolean endLevelsAboveClientTransaction(final TransactionContext txCtx) {
+    if (txCtx.db == null)
+      return false;
+    final DatabaseContext.DatabaseContextTL context = DatabaseContext.INSTANCE.getContextIfExists(
+        ((DatabaseInternal) txCtx.db).getDatabasePath());
+    if (context == null)
+      return false;
+
+    boolean lostChanges = false;
+    int depth;
+    while ((depth = context.getTransactionDepth()) > 1) {
+      // The engine's transaction, fully qualified as everywhere in this file: the short name is this service's own class
+      final com.arcadedb.database.TransactionContext level = context.getLastTransaction();
+      if (level.isActive()) {
+        if (!level.hasChangedNothing())
+          lostChanges = true;
+        // Through the database, so a replicated one runs what the rolled back level owes
+        txCtx.db.rollback();
+      }
+      if (context.getTransactionDepth() >= depth)
+        // Not active: nothing to roll back, only to take off the stack
+        context.popIfNotLastTransaction();
+    }
+    return lostChanges;
   }
 
   /**
@@ -842,7 +907,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     txCtx.failed = true;
     try {
       if (txCtx.db != null && txCtx.db.isTransactionActive())
-        txCtx.db.rollback();
+        // Every level: the statement that ends the transaction may have left one above the client's (issue #14670)
+        txCtx.db.rollbackAllNested();
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error rolling back the transaction of a user no longer valid txId=%s", e,
           txCtx.txId);
@@ -885,7 +951,8 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     txCtx.failed = true;
     try {
       if (txCtx.db != null && txCtx.db.isTransactionActive())
-        txCtx.db.rollback();
+        // Every level: the statement that ends the transaction may have left one above the client's (issue #14670)
+        txCtx.db.rollbackAllNested();
     } catch (final Exception e) {
       LogManager.instance().log(this, Level.WARNING, "Error rolling back the transaction of a failed statement txId=%s", e,
           txCtx.txId);
@@ -919,7 +986,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           try {
             // A failed statement already rolled it back (issue #11961)
             if (!txCtx.failed)
-              txCtx.db.rollback();
+              txCtx.db.rollbackAllNested();
           } catch (final Exception e) {
             LogManager.instance().log(this, Level.WARNING, "Failed to rollback abandoned transaction %s during reaping",
                 e, txCtx.txId);
@@ -960,7 +1027,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
             try {
               // A failed statement already rolled it back (issue #11961)
               if (!txCtx.failed)
-                txCtx.db.rollback();
+                txCtx.db.rollbackAllNested();
             } catch (Exception e) {
               LogManager.instance().log(this, Level.WARNING, "Failed to rollback transaction %s during shutdown", e,
                   txCtx.txId);
@@ -1530,7 +1597,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     if (txCtx != null) {
       try {
         final Future<LookupByRidResponse> future =
-            submitToActiveTransaction(txCtx, () -> lookupByRidInternal(req, txCtx.db), true);
+            submitToActiveTransaction(txCtx, () -> lookupByRidInternal(req, txCtx.db), true, true);
         resp.onNext(future.get());
         responded = true;
         resp.onCompleted();
@@ -1923,7 +1990,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     boolean txResponded = false;
     try {
       final Future<ExecuteQueryResponse> future =
-          submitToActiveTransaction(txCtx, () -> executeQueryInternal(request, txCtx.db));
+          submitToActiveTransaction(txCtx, () -> executeQueryInternal(request, txCtx.db), false, true);
       final ExecuteQueryResponse response = future.get();
       responseObserver.onNext(response);
       txResponded = true;
@@ -2381,10 +2448,14 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           } catch (final GrpcCallUser.NoLongerValid e) {
             // An owner that can no longer act publishes nothing
             txCtx.failed = true;
-            if (txCtx.db.isTransactionActive())
-              txCtx.db.rollback();
+            txCtx.db.rollbackAllNested();
             throw e;
           }
+          // The client's transaction is the only level here: every statement ended the levels it left above it (issue #14670,
+          // endLevelsAboveClientTransaction), so this one commit publishes all the client wrote, or nothing. Asked once more as
+          // the last line of defence: a commit of a level left above it would publish that level alone, answer committed=true
+          // and lose the client's own writes with the thread
+          endLevelsAboveClientTransaction(txCtx);
           txCtx.db.commit();
         } finally {
           ProtocolContext.clear();
@@ -2487,7 +2558,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // A failed statement already rolled it back (issue #11961): this call only ends it, and answers rolledBack=true
         // so a client's rollback in its error handling does not fail on top of the statement
         if (!txCtx.failed)
-          txCtx.db.rollback();
+          txCtx.db.rollbackAllNested();
       });
       rollbackFuture.get(); // Wait for rollback to complete
 
@@ -2572,7 +2643,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         final Future<?> future = submitToActiveTransaction(txCtx, () -> {
           dispatchStream(streamDb, request, batchSize, scso, cancelled, serverTimedOut, admission, projectionConfig, language);
           return null;
-        });
+        }, false, true);
         try {
           future.get();
         } catch (final InterruptedException ie) {
@@ -2958,45 +3029,60 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     admission.giveBack();
 
+    // Both waits below end when the client cancels, and when the statement is terminated (issue #15259): this thread runs the
+    // stream, so its entry is the one the statement was listed with
+    final RunningQuery running = RunningQuery.current();
+    final BooleanSupplier abandoned = running != null ? () -> cancelled.get() || running.isTerminated() : cancelled::get;
+
     // Honor transport readiness, but bound the wait: a slow or abandoned client must not pin this worker
     // thread (and the open ResultSet/transaction) indefinitely.
     final long timeoutMs = serverConfiguration().getValueAsLong(GlobalConfiguration.SERVER_GRPC_STREAM_WRITE_TIMEOUT_MS);
-    if (!awaitTransportReady(scso::isReady, cancelled, timeoutMs)) {
-      // Not ready: either the caller already cancelled, or we hit the deadline / were interrupted. In the
-      // latter case mark the stream cancelled so the surrounding loop stops, rolls back, and releases the
+    if (!awaitTransportReady(scso::isReady, abandoned, timeoutMs)) {
+      // Not ready: either the caller already cancelled, the statement was terminated, or we hit the deadline / were
+      // interrupted. On the deadline mark the stream cancelled so the surrounding loop stops, rolls back, and releases the
       // ResultSet/transaction instead of busy-waiting forever, and flag it as a server-induced timeout so the
       // caller surfaces an explicit DEADLINE_EXCEEDED to the client rather than silently dropping the stream.
-      if (!cancelled.get()) {
-        serverTimedOut.set(true);
-        cancelled.set(true);
-        LogManager.instance().log(this, Level.WARNING,
-            "gRPC stream aborted: client transport not ready within %d ms (slow or abandoned consumer)", timeoutMs);
+      if (cancelled.get())
+        return;
+      if (running != null && running.isTerminated()) {
+        stopTerminatedStream(running, cancelled);
+        return;
       }
+      serverTimedOut.set(true);
+      cancelled.set(true);
+      LogManager.instance().log(this, Level.WARNING,
+          "gRPC stream aborted: client transport not ready within %d ms (slow or abandoned consumer)", timeoutMs);
       return;
     }
 
-    if (producesMore && !cancelled.get()) {
-      // The wait for a slot ends when the client cancels, and when the statement is terminated: this thread runs the stream, so
-      // its entry is the one the statement was listed with
-      final RunningQuery running = RunningQuery.current();
-      final BooleanSupplier abandoned = running != null ? () -> cancelled.get() || running.isTerminated() : cancelled::get;
-      if (!admission.admitAgain(abandoned)) {
-        // A terminated statement fails as it does when the engine notices it
-        if (running != null)
-          running.checkNotTerminated("the stream");
+    if (producesMore && !cancelled.get() && !admission.admitAgain(abandoned)) {
+      if (running != null && running.isTerminated())
+        stopTerminatedStream(running, cancelled);
+      else
         cancelled.set(true);
-      }
     }
   }
 
   /**
+   * Stops a stream whose statement was terminated while it waited. A terminate by the client of the call is its cancel, which
+   * gRPC reports on the same Context a moment apart: the stream stops quietly as for a cancel, the client is gone. Any other
+   * terminate fails the stream as it does when the engine notices it, so the client is told the statement was terminated.
+   */
+  private static void stopTerminatedStream(final RunningQuery running, final AtomicBoolean cancelled) {
+    if (!GrpcAdmissionInterceptor.stoppedByItsClient(running))
+      running.checkNotTerminated("the stream");
+    cancelled.set(true);
+  }
+
+  /**
    * Waits for {@code ready} to report {@code true}, bounded by {@code timeoutMs}. Returns {@code true} only if
-   * the transport became ready; returns {@code false} if {@code cancelled} is set, the deadline elapses, or the
-   * thread is interrupted. A non-positive {@code timeoutMs} means wait indefinitely (legacy behavior).
+   * the transport became ready; returns {@code false} if {@code abandoned} reports {@code true} (the client cancelled, or the
+   * statement was terminated), the deadline elapses, or the thread is interrupted. A non-positive {@code timeoutMs} means wait
+   * indefinitely (legacy behavior).
    *
    * <p>Extracted from {@link #waitUntilReady} so the deadline can be unit-tested without a live gRPC transport.
    */
-  static boolean awaitTransportReady(final BooleanSupplier ready, final AtomicBoolean cancelled, final long timeoutMs) {
+  static boolean awaitTransportReady(final BooleanSupplier ready, final BooleanSupplier abandoned, final long timeoutMs) {
     if (ready.getAsBoolean())
       return true;
     // Use a monotonic clock for the deadline: System.nanoTime() is immune to wall-clock adjustments (NTP/manual)
@@ -3005,7 +3091,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final long startNanos = System.nanoTime();
     final long timeoutNanos = timeoutMs > 0 ? TimeUnit.MILLISECONDS.toNanos(timeoutMs) : Long.MAX_VALUE;
     while (!ready.getAsBoolean()) {
-      if (cancelled.get())
+      if (abandoned.getAsBoolean())
         return false;
       if (timeoutMs > 0 && (System.nanoTime() - startNanos) >= timeoutNanos)
         return false;
@@ -4309,7 +4395,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           streamFuture = submitToActiveTransaction(txCtx, () -> {
             streamTimeSeries(call, cancelled, serverTimedOut, admission, req, (DatabaseInternal) txCtx.db);
             return null;
-          });
+          }, false, true);
           streamFuture.get();
         } catch (final ExecutionException e) {
           // Surface the real failure - the resolution status, the RESOURCE_EXHAUSTED ceiling,
@@ -5061,6 +5147,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final AtomicReference<InsertContext> ref = new AtomicReference<>();
     final AtomicBoolean cancelled = new AtomicBoolean(false);
     final AtomicBoolean started = new AtomicBoolean(false);
+    // Issue #15236: the highest chunk_seq this stream has acknowledged for a chunk it applied or tried, to refuse a sequence
+    // that skips ahead. Per stream, like the session itself
+    final AtomicLong answeredSeq = new AtomicLong();
     // Issue #6795: the external TransactionContext resolved from Start.transaction, if any. CHUNK dispatches
     // its insertRows() call onto this transaction's own dedicated executor (mirroring insertStream/bulkInsert),
     // since the ArcadeDB transaction begun there is bound via ThreadLocal to that executor's thread, not to
@@ -5245,6 +5334,17 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   throw Status.INVALID_ARGUMENT.withDescription(
                       "insertBidirectional: chunk_seq must be 1 or more (1, 2, 3, ...), got " + c.getChunkSeq()).asRuntimeException();
 
+                // A sequence that skips ahead of the one due next is refused, as the /ws insert session does (issue #15236): the
+                // watermark follows what is applied, so chunk 3 sent before chunk 2 moved it to 3 and chunk 2 then read as a
+                // replay below it, its rows dropped with a successful-looking acknowledgement. The one due next follows the last
+                // chunk ANSWERED, applied or failed: a failed chunk is acknowledged as failed and the session goes on with the
+                // chunk after it (issue #12130), though the watermark stays below it
+                final long answered = answeredSeq.get();
+                if (c.getChunkSeq() > answered + 1)
+                  throw Status.INVALID_ARGUMENT.withDescription(
+                      "insertBidirectional: chunk " + c.getChunkSeq() + " skips ahead: the session has answered up to chunk " + answered
+                          + " and expects " + (answered + 1) + " next. Chunk sequences must be contiguous from 1").asRuntimeException();
+
                 // idempotent replay guard
                 final long hi = sessionWatermark.getOrDefault(ctx.sessionId, 0L);
 
@@ -5279,6 +5379,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                     insertRows(ctx, c.getRowsList().iterator(), perChunk);
                   ctx.totals.add(perChunk);
                   sessionWatermark.put(ctx.sessionId, c.getChunkSeq());
+                  answeredSeq.accumulateAndGet(c.getChunkSeq(), Math::max);
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
@@ -5314,7 +5415,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
                   ctx.totals.received += notApplied;
                   recordTransactionFailure(ctx.totals, ctx, notApplied, error);
                   recordTransactionFailure(perChunk, ctx, notApplied, error);
-                  // intentionally do not advance watermark on failure; client may replay safely
+                  // intentionally do not advance watermark on failure; client may replay safely. The chunk is answered all the
+                  // same, so the one after it is the next due
+                  answeredSeq.accumulateAndGet(c.getChunkSeq(), Math::max);
 
                   sendResponse.accept(InsertResponse.newBuilder()
                       .setBatchAck(BatchAck.newBuilder().setSessionId(ctx.sessionId).setChunkSeq(c.getChunkSeq())
@@ -6774,7 +6877,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
       return asGrpcProtocol(() -> body.apply(getDatabase(databaseName, credentials)));
 
     try {
-      return submitToActiveTransaction(txCtx, () -> asGrpcProtocol(() -> body.apply(txCtx.db))).get();
+      return submitToActiveTransaction(txCtx, () -> asGrpcProtocol(() -> body.apply(txCtx.db)), false, true).get();
     } catch (final ExecutionException e) {
       // Unwrap so the caller's mapper (toSearchStatus, or GrpcErrorMapper for TimeSeriesLatest) sees the real
       // failure - an explicit gRPC status raised by requireTransactionStillActive, or the

@@ -154,6 +154,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -239,6 +240,8 @@ public class SelectExecutionPlanner {
     // cached Statement to whichever type the first execution resolved $var to - and racing any concurrent first
     // execution on the same node.
     info.target = this.statement.getTarget() == null ? null : this.statement.getTarget().copy();
+    if (info.target != null)
+      rewriteInformationSchemaTarget(info.target.getItem(), context);
     info.whereClause = this.statement.getWhereClause() == null ? null : this.statement.getWhereClause().copy();
     info.perRecordLetClause = this.statement.getLetClause() == null ? null : this.statement.getLetClause().copy();
     info.groupBy = this.statement.getGroupBy() == null ? null : this.statement.getGroupBy().copy();
@@ -1345,7 +1348,7 @@ public class SelectExecutionPlanner {
    * none of these early-exit conditions holds.
    */
   private static boolean canAddOrderByProjections(final QueryPlanningInfo info) {
-    return !(info.orderApplied || info.expand || info.unwind != null || info.orderBy == null || info.orderBy.getItems().size() == 0
+    return !(info.orderApplied || info.expand || info.orderBy == null || info.orderBy.getItems().size() == 0
         || info.projection == null || info.projection.getItems() == null || (info.projection.getItems().size() == 1
         && info.projection.getItems().getFirst().isAll()));
   }
@@ -1364,7 +1367,13 @@ public class SelectExecutionPlanner {
     for (final ProjectionItem item : info.projection.getItems())
       if (!item.exclude)
         projectedAliases.add(item.getProjectionAliasAsString());
-    final List<ProjectionItem> additionalOrderByProjections = calculateAdditionalOrderByProjections(projectedAliases, newOrderBy);
+    // With UNWIND the sort runs on the unwound rows, while a generated column is computed before the unwind: a key that reads the
+    // unwound value or an alias only the projected row holds stays on the row, any other key is computed like without UNWIND, or
+    // the sort read it as null on every row (#14720). An excluded field (`!v`) is the record's own field, so a key on it is
+    // computed before the unwind too, as #12453 does without UNWIND
+    final Set<String> rowOnlyNames = info.unwind != null ? namesReadOnlyAfterProjection(info, false) : null;
+    final List<ProjectionItem> additionalOrderByProjections = calculateAdditionalOrderByProjections(projectedAliases, newOrderBy,
+        rowOnlyNames, context);
     if (additionalOrderByProjections.size() > 0) {
       info.orderBy = newOrderBy;//the ORDER BY has changed
     }
@@ -1385,6 +1394,13 @@ public class SelectExecutionPlanner {
           final ProjectionItem excluded = projectionFromAlias(item.getAlias());
           excluded.exclude = true;
           info.projectionAfterOrderBy.getItems().add(excluded);
+        }
+      if (info.unwind != null)
+        // the alias of UNWIND <operand> AS <alias> is a column of the unwound rows the projection does not list (#14720)
+        for (int i = 0; i < info.unwind.getItems().size(); i++) {
+          final Identifier alias = info.unwind.getItems().get(i);
+          if (info.unwind.getExpression(i) != null && !projectedAliases.contains(alias.getStringValue()))
+            info.projectionAfterOrderBy.getItems().add(projectionFromAlias(alias));
         }
 
       for (final ProjectionItem item : additionalOrderByProjections) {
@@ -1442,7 +1458,7 @@ public class SelectExecutionPlanner {
     final List<String> unwindAliases = new ArrayList<>();
 
     // an aggregated row is not a record, so no operand can be evaluated against the record there
-    final Set<String> lateNames = info.preAggregateProjection == null ? namesReadOnlyAfterProjection(info) : null;
+    final Set<String> lateNames = info.preAggregateProjection == null ? namesReadOnlyAfterProjection(info, true) : null;
     boolean[] overRecord = null;
 
     final List<Identifier> unwindItems = info.unwind.getItems();
@@ -1556,11 +1572,14 @@ public class SelectExecutionPlanner {
    * record's field of that name does not hold (a renamed, computed, excluded or nested item), and every UNWIND item,
    * whose value exists only once the UNWIND has written it. A plain item ({@code name}, {@code @rid}, {@code a.b}),
    * whose alias is its own expression, holds what the record holds and is not one of them.
+   *
+   * @param withExcluded whether an excluded item ({@code !v}) counts: an UNWIND operand evaluated on the row laid over the record
+   *                     must not see it, while an ORDER BY key on it reads the record's field like any other unprojected key
    */
-  private static Set<String> namesReadOnlyAfterProjection(final QueryPlanningInfo info) {
+  private static Set<String> namesReadOnlyAfterProjection(final QueryPlanningInfo info, final boolean withExcluded) {
     final Set<String> names = new HashSet<>();
     for (final ProjectionItem item : info.projection.getItems()) {
-      if (item.isAll())
+      if (item.isAll() || (item.exclude && !withExcluded))
         continue;
       final String alias = item.getProjectionAliasAsString();
       if (item.exclude || item.nestedProjection != null || item.getExpression() == null || !alias.equals(
@@ -1647,11 +1666,21 @@ public class SelectExecutionPlanner {
    * @return a list of additional projections to add to the existing projections to allow ORDER BY calculation (empty if nothing has
    * to be added).
    */
-  private static List<ProjectionItem> calculateAdditionalOrderByProjections(final List<String> allAliases, final OrderBy orderBy) {
+  private static List<ProjectionItem> calculateAdditionalOrderByProjections(final List<String> allAliases, final OrderBy orderBy,
+      final Set<String> rowOnlyNames, final CommandContext context) {
     final List<ProjectionItem> result = new ArrayList<>();
     int nextAliasCount = 0;
     if (orderBy != null && orderBy.getItems() != null && !orderBy.getItems().isEmpty()) {
       for (final OrderByItem item : orderBy.getItems()) {
+        // a record attribute (@rid) is not a name any of them writes, and the unwound row has no identity to read it from: it is
+        // computed before the unwind like any other unprojected key (#14745)
+        if (rowOnlyNames != null && item.getRecordAttr() == null && !(item.expression != null && item.expression.isAggregate(
+            context))) {
+          final StringBuilder text = new StringBuilder();
+          item.toString(new HashMap<>(), text);
+          if (mentionsAnyName(text.toString(), rowOnlyNames))
+            continue;
+        }
         if (!allAliases.contains(item.getName())) {
           final ProjectionItem newProj = new ProjectionItem();
           if (item.expression != null) {
@@ -1938,13 +1967,13 @@ public class SelectExecutionPlanner {
       final String identifierValue = target.getIdentifier().getStringValue();
       if (identifierValue.startsWith("$")) {
         // Resolve the variable first, then apply modifiers
-        variableValue = context.getVariable(identifierValue);
-        if (variableValue != null) {
-          variableValue = target.getModifier().execute((Result) null, variableValue, context);
-        } else {
-          // Variable not available at plan creation time (e.g., script LET variable).
-          // Defer resolution to execution time.
-          info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, target.getModifier(), context));
+        final Object variable = context.getVariable(identifierValue);
+        variableValue = variable != null ? target.getModifier().execute((Result) null, variable, context) : null;
+
+        // Variable not available at plan creation time (e.g., script LET variable): defer resolution to execution time. A
+        // projection row ($parent.$current over a projection) has no record to load: the step reads it as it is (issue #14674)
+        if (variable == null || FetchFromVariableStep.holdsProjectionRows(variableValue)) {
+          info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, target.getModifier(), true, context));
           return;
         }
       } else {
@@ -2007,6 +2036,11 @@ public class SelectExecutionPlanner {
             info.fetchExecutionPlan.chain(new FetchFromRidsStep(List.of(identifiable.getIdentity()), context));
             return;
           }
+          // A projection row has no record to load: the step reads it as it is (issue #14674)
+          else if (FetchFromVariableStep.holdsProjectionRows(variableValue)) {
+            info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, null, true, context));
+            return;
+          }
           // Handle variable containing a collection of RIDs or Identifiables
           else if (variableValue instanceof Iterable<?> iterable) {
             final List<RID> rids = new ArrayList<>();
@@ -2032,7 +2066,7 @@ public class SelectExecutionPlanner {
         } else {
           // Variable not available at plan creation time (e.g., script LET variable).
           // Defer resolution to execution time.
-          info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, null, context));
+          info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, null, true, context));
           return;
         }
       }
@@ -2415,6 +2449,39 @@ public class SelectExecutionPlanner {
     return null;
   }
 
+  /**
+   * Turns the target {@code information_schema.tables} (an identifier and a modifier, which every later step of the planning would
+   * read as a type and a field of it) into the schema target of the relation, as {@code schema:types} is, so it is planned and
+   * fetched like the other catalogs of the engine. Any other target is left as it is. A type of that name keeps its meaning, so a
+   * database that has one reads as it did before.
+   */
+  private static void rewriteInformationSchemaTarget(final FromItem target, final CommandContext context) {
+    final Identifier identifier = target.getIdentifier();
+    final Modifier modifier = target.getModifier();
+    if (identifier == null || modifier == null || modifier.next != null || modifier.suffix == null
+        || modifier.suffix.identifier == null
+        || !FetchFromInformationSchemaStep.INFORMATION_SCHEMA.equalsIgnoreCase(identifier.getStringValue()) || context == null
+        || context.getDatabase() == null || context.getDatabase().getSchema().existsType(identifier.getStringValue()))
+      return;
+
+    final FetchFromInformationSchemaStep.Relation relation = informationSchemaRelation(modifier.suffix.identifier.getStringValue());
+
+    final SchemaIdentifier schemaTarget = new SchemaIdentifier();
+    schemaTarget.name = FetchFromInformationSchemaStep.INFORMATION_SCHEMA + "." + relation.getRelationName();
+    target.setIdentifier(null);
+    target.setModifier(null);
+    target.setSchema(schemaTarget);
+  }
+
+  /** The information_schema relation named {@code name}, or a {@link SchemaException} when the engine does not serve it. */
+  private static FetchFromInformationSchemaStep.Relation informationSchemaRelation(final String name) {
+    final FetchFromInformationSchemaStep.Relation relation = FetchFromInformationSchemaStep.Relation.byName(name);
+    if (relation == null)
+      throw new SchemaException(
+          "Invalid information_schema relation: " + name + " (the SQL engine serves tables, columns and schemata)");
+    return relation;
+  }
+
   private void handleSchemaAsTarget(final SelectExecutionPlan plan, final SchemaIdentifier metadata, final CommandContext context) {
     switch (metadata.getName().toLowerCase(Locale.ROOT)) {
     case "types" -> plan.chain(new FetchFromSchemaTypesStep(context));
@@ -2429,7 +2496,10 @@ public class SelectExecutionPlanner {
     case "dictionary" -> plan.chain(new FetchFromSchemaDictionaryStep(context));
     default -> {
       final String name = metadata.getName().toLowerCase(Locale.ROOT);
-      if (name.startsWith("bucket:"))
+      if (name.startsWith(FetchFromInformationSchemaStep.INFORMATION_SCHEMA + "."))
+        plan.chain(new FetchFromInformationSchemaStep(
+            informationSchemaRelation(name.substring(FetchFromInformationSchemaStep.INFORMATION_SCHEMA.length() + 1)), context));
+      else if (name.startsWith("bucket:"))
         plan.chain(new FetchFromSchemaBucketDetailStep(metadata.getName().substring("bucket:".length()), context));
       else if (name.startsWith("index:"))
         plan.chain(new FetchFromSchemaIndexDetailStep(metadata.getName().substring("index:".length()), context));
@@ -5915,13 +5985,7 @@ public class SelectExecutionPlanner {
    * considered: both fall back to the null sub-plan, which is always correct.
    */
   private static boolean cannotHoldNull(final DocumentType type, final String propertyName, final QueryPlanningInfo info) {
-    // Polymorphic: a subtype inherits the MANDATORY NOTNULL property of its supertype, whose index then holds every one of
-    // its records too. Looking only at the subtype's own properties sent ORDER BY k ASC on the subtype to a scan of it for
-    // null keys that cannot exist (#11701)
-    final Property property = type.getPolymorphicPropertyIfExists(propertyName);
-    // NOTNULL alone only rejects an explicit null: a record that never sets the property is legal and is not in the index
-    // either (#8701). Only NOTNULL together with MANDATORY rules out both cases the index does not hold.
-    if (property != null && property.isNotNull() && property.isMandatory())
+    if (everyRecordHoldsAValue(type, propertyName))
       return true;
 
     if (info.flattenedWhereClause == null || info.flattenedWhereClause.isEmpty())
@@ -5937,6 +6001,30 @@ public class SelectExecutionPlanner {
       if (!excludes)
         return false;
     }
+    return true;
+  }
+
+  /**
+   * True when every record a polymorphic read of {@code type} returns holds a non-null value for {@code propertyName}, so an index on it
+   * holds every one of them: the type and every type below it resolve the name to a MANDATORY NOTNULL declaration. NOTNULL alone only
+   * rejects an explicit null: a record that never sets the property is legal and is not in the index either (#8701). The read goes
+   * down to the sub types, whose records are validated against the declaration THEY resolve: their own, or the one of the first super
+   * type in their lineage that declares the name, which is not the queried type's when the sub type declares the name itself or
+   * inherits it first from another super type (#14765). A sub type that inherits the queried type's declaration (#11701) passes.
+   */
+  public static boolean everyRecordHoldsAValue(final DocumentType type, final String propertyName) {
+    return everyRecordHoldsAValue(type, propertyName, Collections.newSetFromMap(new IdentityHashMap<>()));
+  }
+
+  private static boolean everyRecordHoldsAValue(final DocumentType type, final String propertyName, final Set<DocumentType> visited) {
+    if (!visited.add(type))
+      return true;
+    final Property property = type.getPolymorphicPropertyIfExists(propertyName);
+    if (property == null || !property.isNotNull() || !property.isMandatory())
+      return false;
+    for (final DocumentType subType : type.getSubTypes())
+      if (!everyRecordHoldsAValue(subType, propertyName, visited))
+        return false;
     return true;
   }
 

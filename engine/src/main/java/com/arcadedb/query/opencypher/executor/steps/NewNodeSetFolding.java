@@ -24,6 +24,7 @@ import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.SetClause;
+import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
 import com.arcadedb.query.sql.executor.CommandContext;
@@ -174,8 +175,14 @@ final class NewNodeSetFolding {
       return counted;
     }
     vertex.save();
+    // The second save completes the creation, so a READONLY property it gives a value to is allowed as it is when the SET is folded
+    // into the first save (issue #14551)
+    final CreatedReadonlyRecords created = CreatedReadonlyRecords.of(context);
+    created.register(vertex);
     final int counted = apply(items, vertex, result, evaluator, context);
-    vertex.save();
+    try (final DocumentValidator.ReadonlyDeferral ignored = created.completing(vertex)) {
+      vertex.save();
+    }
     return counted;
   }
 

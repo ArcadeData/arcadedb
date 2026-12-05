@@ -776,6 +776,8 @@ public class CypherExecutionPlan {
         LabelReplacements.inherit(ctx, outerContext);
         // A write in the body of a CALL reaches the copies of lists and maps the outer clauses indexed (issue #11754)
         HeldCollectionRefresher.inherit(ctx, outerContext);
+        // ...and the nodes and relationships the statement created, which its outer clauses may still write (issue #14551)
+        CreatedReadonlyRecords.inherit(ctx, outerContext);
       }
       final UnionStep unionStep = new UnionStep(branchPlans, removeDuplicates,
           branchPlan -> branchPlan.executeWithSeedRow(seedRow, outerContext, batchSize), ctx);
@@ -812,6 +814,8 @@ public class CypherExecutionPlan {
       // ...and so does the refresher of the lists and maps the statement holds: a write in the body has to reach the copies
       // the outer clauses indexed (issue #11754)
       HeldCollectionRefresher.inherit(context, outerContext);
+      // ...and the record of what the statement created, which the body and the outer clauses write alike (issue #14551)
+      CreatedReadonlyRecords.inherit(context, outerContext);
     }
     inheritCommandDeadline(context, outerContext);
     CypherFunctionHelper.inheritStatementTime(context, outerContext);

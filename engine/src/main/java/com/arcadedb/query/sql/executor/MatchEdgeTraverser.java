@@ -129,7 +129,7 @@ public class MatchEdgeTraverser {
   }
 
   /**
-   * Returns {@code false} for a while/maxDepth pattern item: {@link GraphTraversalProvider#isConnectedTo} only
+   * Returns {@code false} for a while/maxDepth pattern item: {@link GraphTraversalProvider#countEdgesBetween} only
    * ever answers whether two vertices are joined by a single hop, so a variable-depth item must keep going
    * through the recursive {@link #executeTraversal} instead of taking the expand-into fast path.
    */
@@ -160,7 +160,7 @@ public class MatchEdgeTraverser {
         startingElem = result.getElement().orElse(null);
       }
 
-      // Expand-into optimization: when both endpoints are already bound, use isConnectedTo()
+      // Expand-into optimization: when both endpoints are already bound, use countEdgesBetween()
       // for O(log degree) binary search instead of traversing all neighbors. This does not re-check the
       // endpoint's own filters/class/cluster/rid (unlike executeTraversal(), which calls matchesFilters() etc.
       // per candidate): those were already applied when the endpoint alias was first bound, and next()'s
@@ -179,7 +179,7 @@ public class MatchEdgeTraverser {
         // Only a plain out()/in()/both() hop is eligible: the fast path returns just the bound vertex, which is
         // wrong for outE()/inE()/bothE()/outV()/inV() (an edge/vertex object is expected) and item.getMethod() is
         // null for a FieldMatchPathItem/MultiMatchPathItem (no single direction to ask the provider about). A
-        // while/maxDepth item is a variable-depth traversal - isConnectedTo() only ever answers a single hop, so
+        // while/maxDepth item is a variable-depth traversal - countEdgesBetween() only ever answers a single hop, so
         // it must keep going through the recursive executeTraversal() below instead.
         final Vertex.DIRECTION direction = targetElem != null && edge != null && isSingleHopExpandable(item)
             ? getExpandIntoDirection() : null;
@@ -194,15 +194,18 @@ public class MatchEdgeTraverser {
           if (provider != null) {
             final int srcId = provider.getNodeId(sourceVertex.getIdentity());
             final int tgtId = provider.getNodeId(targetElem.getIdentity());
-            if (srcId >= 0 && tgtId >= 0) {
-              if (provider.isConnectedTo(srcId, tgtId, direction, edgeTypes)) {
-                // Connected: return the target as the single result
-                final Document doc = (Document) targetElem.getRecord();
-                downstream = List.of(new ResultInternal(doc)).iterator();
-                return;
-              } else {
-                // Not connected: empty result
-                downstream = Collections.emptyIterator();
+            // A pattern hop matches once per edge, so a pair joined by parallel edges yields one row per edge, as the
+            // slow path does (issue #14711). A negative count means the provider cannot answer exactly: take the slow
+            // path. So does a both() self-loop: the slow path reaches it from each of the two adjacency lists, while
+            // the provider counts it once.
+            if (srcId >= 0 && tgtId >= 0 && (direction != Vertex.DIRECTION.BOTH || srcId != tgtId)) {
+              final long edges = provider.countEdgesBetween(srcId, tgtId, direction, edgeTypes);
+              // A count past Integer.MAX_VALUE cannot be expressed as row copies: the slow path walks the edges instead
+              if (edges >= 0 && edges <= Integer.MAX_VALUE) {
+                // next() only reads the element of each row, so one row object serves every copy
+                downstream = edges == 0 ?
+                    Collections.emptyIterator() :
+                    Collections.nCopies((int) edges, new ResultInternal((Document) targetElem.getRecord())).iterator();
                 return;
               }
             }

@@ -39,6 +39,7 @@ import com.arcadedb.query.opencypher.ast.PathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.ast.SetClause;
 import com.arcadedb.query.opencypher.ast.Direction;
+import com.arcadedb.query.opencypher.executor.CreatedReadonlyRecords;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.CypherValues;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
@@ -74,6 +75,9 @@ public class CreateStep extends AbstractExecutionStep {
   // The items of the SET clause that follows this CREATE and that this step writes with the node they name, by node
   // variable (issue #8735); null when no SET was absorbed
   private       Map<String, List<SetClause.SetItem>> absorbedSetItems;
+  // The statement's record of the nodes and relationships it created whose type has a READONLY property (issue #14551), resolved on
+  // the first creation
+  private       CreatedReadonlyRecords               createdRecords;
 
   // Detailed profiling metrics
   private long vertexCreationTime = 0;
@@ -344,6 +348,12 @@ public class CreateStep extends AbstractExecutionStep {
     return createdResults;
   }
 
+  private CreatedReadonlyRecords createdRecords() {
+    if (createdRecords == null)
+      createdRecords = CreatedReadonlyRecords.of(context);
+    return createdRecords;
+  }
+
   /**
    * Creates a complete path (vertices and edges).
    * <p>
@@ -477,6 +487,7 @@ public class CreateStep extends AbstractExecutionStep {
       assignedBySet = 0;
       vertex.save();
     }
+    createdRecords().register(vertex);
 
     final QueryStatistics stats = context.getStatistics();
     stats.incNodesCreated();
@@ -532,6 +543,7 @@ public class CreateStep extends AbstractExecutionStep {
     final MutableEdge edge = edgeProperties != null
         ? fromVertex.newEdge(type, toVertex, edgeProperties)
         : fromVertex.newEdge(type, toVertex);
+    createdRecords().register(edge);
 
     final QueryStatistics stats = context.getStatistics();
     stats.incRelationshipsCreated();
