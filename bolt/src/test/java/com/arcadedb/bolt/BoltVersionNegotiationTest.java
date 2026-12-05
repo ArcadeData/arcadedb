@@ -19,6 +19,8 @@
 package com.arcadedb.bolt;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -109,19 +111,18 @@ class BoltVersionNegotiationTest {
   }
 
   @Test
-  void rangeMatchFallsBackToV4_0() {
+  void rangeMatchPicksHighestSupportedVersion() {
     // Client proposes v4.2 with range=2 (supports 4.0, 4.1, 4.2)
-    // Server has v4.4 (too high) but also v4.0 (in range)
+    // Server has v4.4 (too high) and every lower 4.x version.
     final int result = negotiate(new int[] { 0x00020204, 0, 0, 0 });
-    assertThat(result).isEqualTo(0x00000004); // v4.0
+    assertThat(result).isEqualTo(0x00000204); // v4.2
   }
 
-  @Test
-  void serverVersionOutsideClientRange() {
-    // Client proposes v4.3 with range=0 (only 4.3 exactly)
-    // Server supports v4.4 and v4.0, neither is 4.3
-    final int result = negotiate(new int[] { 0x00000304, 0, 0, 0 });
-    assertThat(result).isEqualTo(0);
+  @ParameterizedTest
+  @ValueSource(ints = { 0x00000104, 0x00000204, 0x00000304 })
+  void exactMatchEveryBolt4MinorVersion(final int version) {
+    final int result = negotiate(new int[] { version, 0, 0, 0 });
+    assertThat(result).isEqualTo(version);
   }
 
   @Test

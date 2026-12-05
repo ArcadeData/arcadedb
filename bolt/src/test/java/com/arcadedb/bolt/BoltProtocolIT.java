@@ -27,6 +27,8 @@ import com.arcadedb.schema.Type;
 import org.assertj.core.data.Offset;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.neo4j.driver.AuthTokens;
 import org.neo4j.driver.Config;
 import org.neo4j.driver.Driver;
@@ -99,6 +101,22 @@ public class BoltProtocolIT extends BaseBoltServerTest {
   void connection() {
     try (Driver driver = getDriver()) {
       driver.verifyConnectivity();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = { 0x00000104, 0x00000204, 0x00000304 })
+  void exactBolt4MinorVersionHandshake(final int version) throws Exception {
+    try (Socket socket = new Socket("localhost", getServerBoltPort())) {
+      final DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+      out.writeInt(0x6060B017);
+      out.writeInt(version);
+      out.writeInt(0);
+      out.writeInt(0);
+      out.writeInt(0);
+      out.flush();
+
+      assertThat(new DataInputStream(socket.getInputStream()).readInt()).isEqualTo(version);
     }
   }
 
