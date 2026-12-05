@@ -2063,6 +2063,12 @@ public class SelectExecutionPlanner {
           else if (variableValue instanceof String typeName) {
             target.setIdentifier(new Identifier(typeName));
           }
+          // Any other value (a single Result, as a FOREACH variable holds, a Map, a collection without records) is
+          // resolved the way a variable unset at plan time is, never looked up as a type named "$..."
+          if (!(variableValue instanceof String)) {
+            info.fetchExecutionPlan.chain(new FetchFromVariableStep(identifierValue, null, context));
+            return;
+          }
         } else {
           // Variable not available at plan creation time (e.g., script LET variable).
           // Defer resolution to execution time.
