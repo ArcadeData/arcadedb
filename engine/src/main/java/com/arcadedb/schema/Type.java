@@ -1314,8 +1314,9 @@ public enum Type {
           // #11025)
           if (isDateProperty(property))
             return dateNumberToLocalDateTime(DateUtils.numberToEpochUnits(number));
-          // epoch MILLIS of a DATETIME, not the day count DateUtils.date() reads (issue #9324)
-          return DateUtils.localDateTimeFromEpochMillis(DateUtils.numberToEpochUnits(number));
+          // epoch MILLIS of a DATETIME, not the day count DateUtils.date() reads (issue #9324), truncated to the precision the column
+          // declares as every other value is, so the value held in memory is the one the column stores (issue #15235)
+          return truncateToPropertyPrecision(DateUtils.localDateTimeFromEpochMillis(DateUtils.numberToEpochUnits(number)), property);
         } else if (value instanceof LocalDate date) {
           return truncateToPropertyPrecision(date.atStartOfDay(), property);
         } else if (value instanceof Instant instant) {

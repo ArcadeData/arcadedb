@@ -187,6 +187,109 @@ class JsonlBatchRecordStreamTest {
     }
   }
 
+  // Issue #15232: a bare NaN or Infinity token is read by the lenient JSON reader as the STRING "NaN" or "Infinity", so the line
+  // carries a non-finite number as the same typed marker the command route reads ({"$double": "NaN"}, {"$float": ...}).
+
+  @Test
+  void parseNonFiniteMarkersAsTheNumbersTheyStandFor() throws Exception {
+    final String input = "{\"@type\":\"vertex\",\"@class\":\"V\",\"@id\":\"a\",\"d\":{\"$double\":\"NaN\"},"
+        + "\"f\":{\"$float\":\"NegInfinity\"},\"p\":{\"$double\":\"PosInfinity\"},\"ok\":1.5}\n";
+
+    try (final JsonlBatchRecordStream stream = new JsonlBatchRecordStream(toStream(input))) {
+      assertThat(stream.hasNext()).isTrue();
+      final BatchRecord rec = stream.next();
+
+      assertThat(rec.propertyCount).isEqualTo(4);
+      assertThat(rec.properties[0]).isEqualTo("d");
+      assertThat(rec.properties[1]).isInstanceOf(Double.class);
+      assertThat((Double) rec.properties[1]).isNaN();
+      assertThat(rec.properties[3]).isInstanceOf(Float.class).isEqualTo(Float.NEGATIVE_INFINITY);
+      assertThat(rec.properties[5]).isInstanceOf(Double.class).isEqualTo(Double.POSITIVE_INFINITY);
+      assertThat(((Number) rec.properties[7]).doubleValue()).isEqualTo(1.5);
+    }
+  }
+
+  @Test
+  void parseNonFiniteMarkersInAList() throws Exception {
+    final String input = "{\"@type\":\"vertex\",\"@class\":\"V\",\"@id\":\"a\","
+        + "\"emb\":[1.5,{\"$float\":\"NaN\"},{\"$double\":\"PosInfinity\"},2]}\n";
+
+    try (final JsonlBatchRecordStream stream = new JsonlBatchRecordStream(toStream(input))) {
+      assertThat(stream.hasNext()).isTrue();
+      final BatchRecord rec = stream.next();
+
+      final List<Object> emb = (List<Object>) rec.properties[1];
+      assertThat(emb).hasSize(4);
+      assertThat(((Number) emb.get(0)).doubleValue()).isEqualTo(1.5);
+      assertThat(emb.get(1)).isInstanceOf(Float.class);
+      assertThat((Float) emb.get(1)).isNaN();
+      assertThat(emb.get(2)).isInstanceOf(Double.class).isEqualTo(Double.POSITIVE_INFINITY);
+      assertThat(((Number) emb.get(3)).intValue()).isEqualTo(2);
+    }
+  }
+
+  @Test
+  void parseNonFiniteMarkersNestedInMapsAndLists() throws Exception {
+    final String input = "{\"@type\":\"vertex\",\"@class\":\"V\",\"@id\":\"a\","
+        + "\"m\":{\"x\":{\"$double\":\"NegInfinity\"},\"l\":[[{\"$float\":\"NaN\"}]],\"y\":1}}\n";
+
+    try (final JsonlBatchRecordStream stream = new JsonlBatchRecordStream(toStream(input))) {
+      assertThat(stream.hasNext()).isTrue();
+      final BatchRecord rec = stream.next();
+
+      final Map<String, Object> m = (Map<String, Object>) rec.properties[1];
+      assertThat(m.get("x")).isInstanceOf(Double.class).isEqualTo(Double.NEGATIVE_INFINITY);
+      final List<Object> inner = (List<Object>) ((List<Object>) m.get("l")).get(0);
+      assertThat((Float) inner.get(0)).isNaN();
+      assertThat(((Number) m.get("y")).intValue()).isEqualTo(1);
+    }
+  }
+
+  @Test
+  void parseNonFiniteMarkerOnAnEdge() throws Exception {
+    final String input = "{\"@type\":\"edge\",\"@class\":\"E\",\"@from\":\"a\",\"@to\":\"b\",\"w\":{\"$double\":\"PosInfinity\"}}\n";
+
+    try (final JsonlBatchRecordStream stream = new JsonlBatchRecordStream(toStream(input))) {
+      assertThat(stream.hasNext()).isTrue();
+      final BatchRecord rec = stream.next();
+
+      assertThat(rec.kind).isEqualTo(BatchRecord.Kind.EDGE);
+      assertThat(rec.properties[1]).isInstanceOf(Double.class).isEqualTo(Double.POSITIVE_INFINITY);
+    }
+  }
+
+  @Test
+  void aQuotedNonFiniteTextAndAnObjectThatIsNotAMarkerStayAsTheyWere() throws Exception {
+    // a STRING property that says "NaN" is text, and an object with a "$double" key among others is data, not a marker
+    final String input = "{\"@type\":\"vertex\",\"@class\":\"V\",\"@id\":\"a\",\"s\":\"NaN\","
+        + "\"o\":{\"$double\":\"NaN\",\"other\":1}}\n";
+
+    try (final JsonlBatchRecordStream stream = new JsonlBatchRecordStream(toStream(input))) {
+      assertThat(stream.hasNext()).isTrue();
+      final BatchRecord rec = stream.next();
+
+      assertThat(rec.properties[1]).isEqualTo("NaN");
+      final Map<String, Object> o = (Map<String, Object>) rec.properties[3];
+      assertThat(o).hasSize(2).containsEntry("$double", "NaN");
+    }
+  }
+
+  @Test
+  void refuseNonFiniteMarkerThatDoesNotDecode() {
+    for (final String payload : new String[] { "\"nope\"", "1.5", "null", "[\"NaN\"]", "\"nan\"" }) {
+      final String input = "{\"@type\":\"vertex\",\"@class\":\"V\",\"@id\":\"a\",\"d\":{\"$double\":" + payload + "}}\n";
+
+      assertThatThrownBy(() -> {
+        try (final JsonlBatchRecordStream stream = new JsonlBatchRecordStream(toStream(input))) {
+          stream.hasNext();
+        }
+      }).isInstanceOf(IllegalArgumentException.class)
+          .isNotInstanceOf(MalformedBatchRecordException.class)
+          .hasMessageContaining("line 1")
+          .hasMessageContaining("$double");
+    }
+  }
+
   private static ByteArrayInputStream toStream(final String s) {
     return new ByteArrayInputStream(s.getBytes(StandardCharsets.UTF_8));
   }

@@ -474,6 +474,21 @@ public class CypherOptimizer {
           || !rangeScan.getPropertyName().equals(indexProperties.getFirst()))
         return null;
       rangeScan.setIndexOrder(ascending, NodeIndexRangeScan.NullKeys.NONE);
+      // The scan with no bound is the walk that answers n.p IS NOT NULL (issue #12285): it holds exactly the vertices the filter
+      // above it keeps. Left there, the filter reads every vertex the walk passes over to test a property its index entry says is
+      // set, so a SKIP or a LIMIT loads the rows it drops (issue #11954)
+      if (rangeScan.getPredicates().isEmpty() && logicalPlan.getNodes().get(variable).getProperties().isEmpty()
+          && onlyExcludesNullKeys(logicalPlan, variable, rangeScan.getPropertyName())) {
+        // the filter the scan took, or the one above it: nothing else filters this node
+        if (rootOperator == rangeScan) {
+          rangeScan.clearPushedFilter();
+          return rangeScan;
+        }
+        if (rootOperator instanceof FilterOperator filter && filter.getChild() == rangeScan) {
+          rangeScan.clearPushedFilter();
+          return rangeScan;
+        }
+      }
       return rootOperator;
     }
 
@@ -491,13 +506,12 @@ public class CypherOptimizer {
       return null;
 
     final boolean nullKeysInIndex = index.getNullStrategy() == LSMTreeIndexAbstract.NULL_STRATEGY.INDEX;
-    final Property schemaProperty = type.getPolymorphicPropertyIfExists(property);
-    if (schemaProperty == null)
+    if (type.getPolymorphicPropertyIfExists(property) == null)
       return null;
-    // MANDATORY makes the vertex carry the property and NOTNULL its value: NOTNULL alone leaves a vertex that never sets it,
-    // and such a vertex is not in the index either (issue #8701). The constraint is trusted as SQL trusts it: SQL ALTER PROPERTY
+    // MANDATORY makes the vertex carry the property and NOTNULL its value, on the label's type and on every type below it, whose
+    // vertices the label scan reads too (issues #8701, #14765). The constraint is trusted as SQL trusts it: SQL ALTER PROPERTY
     // refuses to add it over vertices that already violate it (#8943), so only the Java schema API can reach that state
-    final boolean everyVertexHasAKey = schemaProperty.isMandatory() && schemaProperty.isNotNull();
+    final boolean everyVertexHasAKey = SelectExecutionPlanner.everyRecordHoldsAValue(type, property);
 
     final NodeIndexRangeScan.NullKeys nullKeys;
     if (everyVertexHasAKey)

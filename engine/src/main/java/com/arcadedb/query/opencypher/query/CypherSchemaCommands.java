@@ -77,7 +77,7 @@ public final class CypherSchemaCommands {
   static final List<String> CONSTRAINT_DEFAULT_COLUMNS = List.of("id", "name", "type", "entityType", "labelsOrTypes", "properties",
       "ownedIndex", "propertyType");
   static final List<String> CONSTRAINT_ALL_COLUMNS     = List.of("id", "name", "type", "entityType", "labelsOrTypes", "properties",
-      "enforcedLabel", "ownedIndex", "propertyType", "options", "createStatement");
+      "ownedIndex", "propertyType", "options", "createStatement");
   static final List<String> INDEX_DEFAULT_COLUMNS      = List.of("id", "name", "state", "populationPercent", "type", "entityType",
       "labelsOrTypes", "properties", "indexProvider", "owningConstraint", "lastRead", "readCount");
   static final List<String> INDEX_ALL_COLUMNS          = List.of("id", "name", "state", "populationPercent", "type", "entityType",
@@ -166,8 +166,8 @@ public final class CypherSchemaCommands {
       if (!matches(c, statement.getConstraintFilter(), statement.getEntityFilter()))
         continue;
       final List<Object> row = allColumns ?
-          Arrays.asList(id, c.name(), c.type(), c.entityType(), List.of(c.label()), c.properties(), null, c.ownedIndex(),
-              c.propertyType(), null, c.createStatement()) :
+          Arrays.asList(id, c.name(), c.type(), c.entityType(), List.of(c.label()), c.properties(), c.ownedIndex(), c.propertyType(),
+              null, c.createStatement()) :
           Arrays.asList(id, c.name(), c.type(), c.entityType(), List.of(c.label()), c.properties(), c.ownedIndex(), c.propertyType());
       rows.add(row);
       ++id;

@@ -497,7 +497,7 @@ class OrderByPlanningTest extends TestHelper {
     }
     assertThat(plain).containsExactly("2:a", "1:a", "1:b");
 
-    // UNWIND is an early-exit shape: the aggregate stays out of the split path, and no row is lost or duplicated
+    // with UNWIND and no GROUP BY the aggregate key is evaluated per record: no row is lost or duplicated
     final List<String> withAggregate = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", "SELECT k, tags FROM U ORDER BY count(*) UNWIND tags")) {
       while (rs.hasNext()) {

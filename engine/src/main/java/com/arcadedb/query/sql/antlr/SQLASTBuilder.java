@@ -2705,8 +2705,11 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
           final SQLParser.BaseExpressionContext baseCtx = ((SQLParser.BaseContext) mathCtx).baseExpression();
           if (baseCtx instanceof final SQLParser.ParenthesizedStmtContext parenCtx) {
             if (parenCtx.statement() != null) {
-              // IN (SELECT ...) - extract the subquery
-              condition.rightStatement = (SelectStatement) visit(parenCtx.statement());
+              // IN (SELECT ...), IN (MATCH ...), IN (TRAVERSE ...) - extract the subquery
+              final Object subquery = visit(parenCtx.statement());
+              if (!(subquery instanceof SelectStatement) && !(subquery instanceof MatchStatement) && !(subquery instanceof TraverseStatement))
+                throw new CommandSQLParsingException("The right side of IN takes a list or a SELECT, MATCH or TRAVERSE sub-query, got: " + subquery);
+              condition.rightStatement = (Statement) subquery;
               return condition;
             }
           }
