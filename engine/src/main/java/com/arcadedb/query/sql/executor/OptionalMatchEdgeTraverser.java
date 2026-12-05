@@ -19,9 +19,12 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Database;
+import com.arcadedb.database.Document;
+import com.arcadedb.database.Identifiable;
+import com.arcadedb.query.sql.parser.FieldMatchPathItem;
+import com.arcadedb.query.sql.parser.MultiMatchPathItem;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Collections;
 import java.util.NoSuchElementException;
 
 /**
@@ -30,46 +33,72 @@ import java.util.NoSuchElementException;
 public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
   public static final Result EMPTY_OPTIONAL = new ResultInternal((Database) null);
 
+  // A NESTED PATH .(...) OR A FIELD HOP .l HAS NO METHOD: ITS CANDIDATES COME FROM THE TRAVERSER MatchStep PICKS FOR IT (ISSUE #14869)
+  private final MatchEdgeTraverser pathTraverser;
+  private boolean emitted;
+
   public OptionalMatchEdgeTraverser(final Result lastUpstreamRecord, final EdgeTraversal edge) {
     super(lastUpstreamRecord, edge);
+    if (item instanceof MultiMatchPathItem)
+      pathTraverser = new MatchMultiEdgeTraverser(lastUpstreamRecord, edge);
+    else if (item instanceof FieldMatchPathItem)
+      pathTraverser = new MatchFieldTraverser(lastUpstreamRecord, edge);
+    else
+      pathTraverser = null;
   }
 
+  @Override
+  protected Iterable<ResultInternal> traversePatternEdge(final Identifiable startingPoint, final CommandContext iCommandContext) {
+    if (pathTraverser != null)
+      return pathTraverser.traversePatternEdge(startingPoint, iCommandContext);
+    return super.traversePatternEdge(startingPoint, iCommandContext);
+  }
+
+  /**
+   * The hop gives the row once per candidate that agrees with the other hops into the same optional node, or once with the node
+   * null when none does: an optional node never removes a row (issue #14947).
+   */
+  @Override
+  public boolean hasNext(final CommandContext context) {
+    init(context);
+    return downstream.hasNext() || !emitted;
+  }
+
+  @Override
   protected void init(final CommandContext context) {
     if (downstream == null) {
-      super.init(context);
-      if (!downstream.hasNext()) {
-        final List x = new ArrayList();
-        x.add(EMPTY_OPTIONAL);
-        downstream = x.iterator();
-      }
+      final String endPointAlias = getEndpointAlias();
+      final Object prevValue = sourceRecord.getProperty(endPointAlias);
+      // BOUND TO null BY AN EARLIER HOP THAT FOUND NOTHING: THE NODE STAYS null, THERE IS NOTHING TO TRAVERSE
+      if (isEmptyOptional(prevValue) || prevValue == null && sourceRecord.hasProperty(endPointAlias))
+        downstream = Collections.emptyIterator();
+      else
+        super.init(context);
     }
   }
 
+  /**
+   * @return null for a candidate another hop into the same optional node disagrees with: {@link MatchStep} skips it
+   */
+  @Override
   public Result next(final CommandContext context) {
     init(context);
-    if (!downstream.hasNext()) {
-      throw new NoSuchElementException();
-    }
-
     final String endPointAlias = getEndpointAlias();
     final Object prevValue = sourceRecord.getProperty(endPointAlias);
-    final ResultInternal next = downstream.next();
 
-    if (isEmptyOptional(prevValue)) {
-      return sourceRecord;
-    }
-    if (!isEmptyOptional(next)) {
-      if (prevValue != null && !equals(prevValue, next.getElement().get())) {
-        return null;
-      }
+    if (!downstream.hasNext()) {
+      if (emitted)
+        throw new NoSuchElementException();
+      emitted = true;
+      return copySourceWith(endPointAlias, null, context);
     }
 
-    final ResultInternal result = new ResultInternal(context.getDatabase());
-    for (final String prop : sourceRecord.getPropertyNames()) {
-      result.setProperty(prop, sourceRecord.getProperty(prop));
-    }
-    result.setProperty(endPointAlias, next.getElement().map(x -> toResult(x)).orElse(null));
-    return result;
+    final Document candidate = downstream.next().getElement().orElse(null);
+    if (prevValue != null ? !equals(prevValue, candidate) : !reachedByOtherHops(endPointAlias, candidate, context))
+      return null;
+
+    emitted = true;
+    return copySourceWith(endPointAlias, toResult(candidate), context);
   }
 
   public static boolean isEmptyOptional(final Object elem) {
@@ -78,5 +107,40 @@ public class OptionalMatchEdgeTraverser extends MatchEdgeTraverser {
     }
     return elem instanceof Result r && EMPTY_OPTIONAL == r.getElement().orElse(null);
 
+  }
+
+  private ResultInternal copySourceWith(final String endPointAlias, final Object value, final CommandContext context) {
+    final ResultInternal result = new ResultInternal(context.getDatabase());
+    for (final String prop : sourceRecord.getPropertyNames())
+      result.setProperty(prop, sourceRecord.getProperty(prop));
+    result.setProperty(endPointAlias, value);
+    return result;
+  }
+
+  /**
+   * Whether every other hop into this optional node whose start is already bound reaches the candidate too. The hop that binds
+   * the node checks them all, so the hops after it only confirm the value it chose.
+   */
+  // EACH CANDIDATE WALKS EVERY OTHER HOP ONCE: A HOP WITH BOTH ENDS BOUND TAKES THE EXPAND-INTO PATH WHEN A PROVIDER EXISTS
+  private boolean reachedByOtherHops(final String endPointAlias, final Document candidate, final CommandContext context) {
+    ResultInternal probe = null;
+    for (final PatternEdge other : edge.edge.in.in) {
+      if (other == edge.edge || sourceRecord.getProperty(other.out.alias) == null)
+        continue;
+      if (probe == null)
+        probe = copySourceWith(endPointAlias, toResult(candidate), context);
+      final MatchEdgeTraverser traverser = MatchStep.traverserFor(probe, new EdgeTraversal(other, true));
+      try {
+        boolean reached = false;
+        // null: A CANDIDATE OF THE OTHER HOP THAT IS NOT THIS ONE
+        while (!reached && traverser.hasNext(context))
+          reached = traverser.next(context) != null;
+        if (!reached)
+          return false;
+      } finally {
+        traverser.close();
+      }
+    }
+    return true;
   }
 }
