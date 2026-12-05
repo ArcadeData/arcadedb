@@ -257,6 +257,15 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       final AnalyzedEntity entity = sourceSchema.getSchema().getEntity(settings.documentTypeName);
       checkAnalysisFoundUsableRows(entity, entityType, settings);
 
+      // THE VERTICES ROUTE REFUSES A typeIdProperty THE SOURCE HAS NO COLUMN FOR (loadVertices()); THE DOCUMENTS ROUTE CREATED THE
+      // PROPERTY AND ITS INDEX ANYWAY AND IMPORTED EVERY DOCUMENT WITHOUT A KEY, ANSWERING OK. AGAINST THE COLUMNS THE HEADER
+      // DECLARES, NOT THE PROPERTIES THE ANALYSIS DERIVED: A HEADER-ONLY SOURCE DERIVES NONE, AND A SAMPLE OF SHORT ROWS ONLY SOME
+      final List<String> headerNames = sourceSchema.getSchema().getHeaderNames(settings.documentTypeName);
+      if (settings.typeIdProperty != null && settings.vertices == null && settings.edges == null && headerNames != null
+          && !headerNames.contains(settings.typeIdProperty))
+        throw new IllegalArgumentException(
+            "Property Id '" + settings.documentTypeName + "." + settings.typeIdProperty + "' is null. Importing is aborted");
+
       // The null check covers BOTH branches below, where it used to guard only the second: a source the analysis
       // derived no entity from - a header-only file, or one whose every row was refused - reached
       // entity.getProperties() in the include-list branch and threw NullPointerException, while the same source with
@@ -1476,6 +1485,9 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     } catch (final IOException e) {
       throw new ImportException("Error on importing CSV", e);
     }
+
+    if (!fieldNames.isEmpty())
+      analyzedSchema.setHeaderNames(entityName, fieldNames);
 
     // END OF PARSING. THIS DETERMINES THE TYPE
     analyzedSchema.endParsing();
