@@ -369,6 +369,54 @@ class CypherProcedureReadBeforeSubqueryWriteIssue15274Test extends TestHelper {
     assertThat(explain(streaming.replace("id(r) AS i", "apoc.convert.toJson(r) AS i"))).contains("EAGER");
   }
 
+  @Test
+  void aProcedureHandedTheAnswerOfAScalarFunctionHoldsNoEntityAndKeepsTheWriteStreaming() {
+    final String query = """
+        MATCH (a:Probe)-[:LINK]->(b:Probe)-[r:LINK]->(c:Probe)
+        CALL probe15274.k5(%s) YIELD values
+        SET r.seen = true
+        RETURN count(*) AS c""";
+    assertThat(explain(query.formatted("id(r)"))).doesNotContain("EAGER");
+    assertThat(explain(query.formatted("size([r])"))).doesNotContain("EAGER");
+    // the entity itself, or one a function hands on, is read by the procedure
+    assertThat(explain(query.formatted("r"))).contains("EAGER");
+    assertThat(explain(query.formatted("head([r])"))).contains("EAGER");
+    assertThat(explain(query.formatted("coalesce(r, null)"))).contains("EAGER");
+  }
+
+  @Test
+  void aScalarImportedByASubqueryBodyKeepsTheWriteStreaming() {
+    // a batch of plain values handed through CALL (row) { CALL proc(row) } holds no record: no barrier before the write
+    final String query = """
+        UNWIND [1, 2, 3] AS i
+        CALL (i) {
+          CALL probe15274.k5(i) YIELD values
+          RETURN values AS v
+        }
+        MATCH (n:Probe {id: 0})
+        SET n.seen = i
+        RETURN count(*) AS c""";
+    assertThat(explain(query)).doesNotContain("EAGER");
+    assertThat(explain(query.replace("CALL (i) {", "CALL {\n  WITH i"))).doesNotContain("EAGER");
+  }
+
+  @Test
+  void aSubqueryBodyThatBindsTheNameAgainStillReadsTheEntityItBinds() {
+    // the body rebinds i to a relationship before the call: it is not the scalar the outer query holds
+    final String query = """
+        UNWIND [1, 2, 3] AS i
+        CALL (i) {
+          MATCH (:Probe)-[r:LINK]->(:Probe)
+          WITH r AS i
+          CALL probe15274.k5(i) YIELD values
+          RETURN values AS v
+        }
+        MATCH (n:Probe {id: 0})
+        SET n.seen = true
+        RETURN count(*) AS c""";
+    assertThat(explain(query)).contains("EAGER");
+  }
+
   private String explain(final String query) {
     try (final ResultSet resultSet = database.command("opencypher", "EXPLAIN " + query)) {
       return resultSet.next().getProperty("executionPlanAsString");

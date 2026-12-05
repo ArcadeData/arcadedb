@@ -184,9 +184,13 @@ public final class CypherEagernessAnalyzer {
   private       GraphReadCollector  patternReadCollector;
 
   // The functions that answer from the identity or the shape of the entity they are handed (its id, its type, the ends of a
-  // relationship, the elements of a path) and never from the value of a property: a property write cannot change what they answer
+  // relationship, the elements of a path) and never from the value of a property: a property write cannot change what they answer.
+  // A function that gains an overload reading a property (or any value of the entity's content) must leave this list
   private static final Set<String> CONTENT_FREE_FUNCTIONS = Set.of("id", "elementid", "labels", "type", "startnode", "endnode", "nodes",
       "relationships", "length", "size", "head", "last", "tail", "coalesce", "isempty", "exists");
+
+  // The functions that answer a scalar and never the entity they are handed: a procedure handed their answer holds no entity
+  private static final Set<String> SCALAR_FUNCTIONS = Set.of("id", "elementid", "labels", "type", "length", "size", "isempty", "exists");
 
   /** An analyzer that weighs every write it is asked about: the shape of a statement it is not told about. */
   public CypherEagernessAnalyzer() {
@@ -1495,6 +1499,65 @@ public final class CypherEagernessAnalyzer {
     }
   }
 
+  /**
+   * Collects the entities the arguments of a procedure call hand over, as a read of every key and of the labels (issue #15274):
+   * the variables of an argument, but not the ones inside the arguments of a function that answers a scalar, and not a name that is
+   * a value holding no record as seen from the call, which a subquery body that imports it and does not bind it again still sees.
+   * What {@link WholeEntityReadCollector} does for the clauses that read an entity whole, with the two exceptions that only a value
+   * handed to a procedure has.
+   */
+  private final class ProcedureArgumentReadCollector implements CypherExpressionWalker.Visitor {
+    private final boolean     nested;
+    private final Set<String> shadowed;
+    private final Set<String> bodyBound;
+    // the variables inside the arguments of a function that answers a scalar, met before the walk reaches them
+    private       Set<Expression> scalarArguments;
+
+    private ProcedureArgumentReadCollector(final boolean nested, final Set<String> shadowed, final Set<String> bodyBound) {
+      this.nested = nested;
+      this.shadowed = shadowed;
+      this.bodyBound = bodyBound;
+    }
+
+    @Override
+    public void visit(final Expression expression) {
+      if (expression instanceof FunctionCallExpression call) {
+        if (call.getFunctionName() != null && SCALAR_FUNCTIONS.contains(call.getFunctionName().toLowerCase(Locale.ROOT))) {
+          if (scalarArguments == null)
+            scalarArguments = Collections.newSetFromMap(new IdentityHashMap<>());
+          for (final Expression argument : call.getArguments())
+            CypherExpressionWalker.walk(argument, inner -> {
+              if (inner instanceof VariableExpression)
+                scalarArguments.add(inner);
+            });
+        }
+        return;
+      }
+      if (!(expression instanceof VariableExpression variable) || (scalarArguments != null && scalarArguments.contains(expression)))
+        return;
+      final String name = variable.getVariableName();
+      final boolean local = name == null || shadowed.contains(name);
+      // a name of the outer query: neither a local binding nor one a body around the call binds itself
+      if (!local && !bodyBound.contains(name) && nonRecordVariables.contains(name))
+        return;
+      final String known = !nested && !local ? name : null;
+      observePropertyRead(pendingPropertyReads, known, null, null);
+      pendingLabelReads.add(known);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      return new ProcedureArgumentReadCollector(true, shadowed, withBoundBy(bodyBound, statement));
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forLocalBindings(final String... variables) {
+      final Set<String> local = new HashSet<>(shadowed);
+      local.addAll(Arrays.asList(variables));
+      return new ProcedureArgumentReadCollector(nested, local, bodyBound);
+    }
+  }
+
   private void observePropertyWrite(final String property, final Expression keyExpression) {
     if (property == null || keyExpression != null)
       writesAnyPropertyKey = true;
@@ -1561,7 +1624,7 @@ public final class CypherEagernessAnalyzer {
 
     // the walk above reaches the procedure calls of a subquery body (PropertyReadCollector#forClauseEntry), not the clause itself
     if (entry.getType() == ClauseEntry.ClauseType.CALL)
-      observeProcedureArguments(entry.getTypedClause(), false, Set.of());
+      observeProcedureArguments(entry.getTypedClause(), false, Set.of(), Set.of());
 
     switch (entry.getType()) {
     case MATCH -> {
@@ -1615,18 +1678,96 @@ public final class CypherEagernessAnalyzer {
    * of an earlier row had already written to a relationship the two paths share, and the same query with a pass-through
    * {@code WITH *} answered otherwise.
    * <p>
-   * A literal or a parameter hands over no entity of the row, and a variable known to hold no record (an UNWIND of a literal list)
-   * is left out by {@link #observePropertyRead}, so the shapes that pass plain values keep streaming.
+   * A literal or a parameter hands over no entity of the row, so the shapes that pass plain values keep streaming: a variable known
+   * to hold no record (an UNWIND of a literal list, a parameter of plain maps), also when the call is in the body of a subquery that
+   * imports it and does not bind the name again, and the variables inside the arguments of a function that answers a scalar
+   * ({@code id(r)}, {@code size([r])}): the procedure gets the number, not the entity.
    *
-   * @param nested   whether the call is in the body of a subquery, whose variables are not the outer ones
-   * @param shadowed the names a local binding shadows at the call
+   * @param nested    whether the call is in the body of a subquery, whose variables are not the outer ones
+   * @param shadowed  the names a local binding shadows at the call
+   * @param bodyBound the names the bodies around the call bind themselves, see {@link #withBoundBy}
    */
-  private void observeProcedureArguments(final CallClause callClause, final boolean nested, final Set<String> shadowed) {
+  private void observeProcedureArguments(final CallClause callClause, final boolean nested, final Set<String> shadowed,
+      final Set<String> bodyBound) {
     if (callClause == null || callClause.getArguments() == null || callClause.getArguments().isEmpty())
       return;
-    final WholeEntityReadCollector collector = new WholeEntityReadCollector(nested, shadowed);
+    final ProcedureArgumentReadCollector collector = new ProcedureArgumentReadCollector(nested, shadowed, bodyBound);
     for (final Expression argument : callClause.getArguments())
       CypherExpressionWalker.walk(argument, collector);
+  }
+
+  /**
+   * The names bound by the bodies around a clause: {@code enclosing} plus the names the clauses of {@code body} bind (its patterns,
+   * its UNWIND variables, what its procedures YIELD, what its WITH projects, what its subqueries RETURN). A variable of the body
+   * that is not among them can only be one the outer query bound and the body imports. Position does not matter, so a name bound
+   * after the clause that reads it still counts: that only makes an answer more careful. {@link #EVERY_NAME_BOUND} when the names
+   * cannot be told (a body that kept no clause order, a {@code YIELD *}, a {@code RETURN *}).
+   */
+  private static Set<String> withBoundBy(final Set<String> enclosing, final CypherStatement body) {
+    if (enclosing == EVERY_NAME_BOUND)
+      return enclosing;
+    final Set<String> names = new HashSet<>(enclosing);
+    return addNamesBoundBy(body, names) ? names : EVERY_NAME_BOUND;
+  }
+
+  private static boolean addNamesBoundBy(final CypherStatement body, final Set<String> names) {
+    if (body == null)
+      return false;
+    if (body instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        if (!addNamesBoundBy(branch, names))
+          return false;
+      return true;
+    }
+    final List<ClauseEntry> clauses = body.getClausesInOrder();
+    if (clauses == null || clauses.isEmpty())
+      return false;
+    final Set<String> ignored = new HashSet<>();
+    for (final ClauseEntry clause : clauses)
+      switch (clause.getType()) {
+      case MATCH -> bindNames(((MatchClause) clause.getClause()).getPathPatterns(), names, ignored);
+      case CREATE -> bindNames(((CreateClause) clause.getClause()).getPathPatterns(), names, ignored);
+      case MERGE -> {
+        final PathPattern merged = ((MergeClause) clause.getClause()).getPathPattern();
+        if (merged != null)
+          bindNames(List.of(merged), names, ignored);
+      }
+      case UNWIND -> names.add(((UnwindClause) clause.getClause()).getVariable());
+      case LOAD_CSV -> names.add(((LoadCSVClause) clause.getClause()).getVariable());
+      case FOREACH -> names.add(((ForeachClause) clause.getClause()).getVariable());
+      case CALL -> {
+        final CallClause call = clause.getTypedClause();
+        if (call.isYieldAll())
+          return false;
+        if (call.hasYield())
+          for (final CallClause.YieldItem item : call.getYieldItems())
+            names.add(item.getOutputName());
+      }
+      case WITH -> {
+        for (final ReturnClause.ReturnItem item : ((WithClause) clause.getClause()).getItems())
+          // WITH i keeps the value the name already had (the import of a CALL { WITH i ... }): not a new binding
+          if (!item.isStar() && !(item.getExpression() instanceof VariableExpression variable && variable.getVariableName() != null
+              && variable.getVariableName().equals(item.getOutputName())))
+            names.add(item.getOutputName());
+      }
+      case SUBQUERY -> {
+        final CypherStatement inner = ((SubqueryClause) clause.getClause()).getInnerStatement();
+        // a UNION answers the RETURN of its first branch only
+        final CypherStatement returning = inner instanceof UnionStatement union && !union.getQueries().isEmpty() ?
+            union.getQueries().getFirst() :
+            inner;
+        final ReturnClause returnClause = returning != null ? returning.getReturnClause() : null;
+        if (returnClause != null)
+          for (final ReturnClause.ReturnItem item : returnClause.getReturnItems()) {
+            if (item.isStar())
+              return false;
+            names.add(item.getOutputName());
+          }
+      }
+      default -> {
+      }
+      }
+    return true;
   }
 
   /**
@@ -2030,13 +2171,22 @@ public final class CypherEagernessAnalyzer {
     // the reads of a MATCH that look an entity up by the same key of another variable, each to the variable of the other side
     private final Map<Object, String> pairs;
 
+    // the names the bodies around the clause bind themselves, which a name read in the clause may be instead of an outer one
+    private final Set<String> bodyBound;
+
     private PropertyReadCollector(final Set<PropertyReadSite> sink, final boolean nested, final Set<String> shadowed,
         final List<PathPattern> ownPatterns, final Map<Object, String> pairs) {
+      this(sink, nested, shadowed, ownPatterns, pairs, Set.of());
+    }
+
+    private PropertyReadCollector(final Set<PropertyReadSite> sink, final boolean nested, final Set<String> shadowed,
+        final List<PathPattern> ownPatterns, final Map<Object, String> pairs, final Set<String> bodyBound) {
       this.sink = sink;
       this.nested = nested;
       this.shadowed = shadowed;
       this.ownPatterns = ownPatterns;
       this.pairs = pairs;
+      this.bodyBound = bodyBound;
     }
 
     @Override
@@ -2086,14 +2236,14 @@ public final class CypherEagernessAnalyzer {
 
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
-      return new PropertyReadCollector(sink, true, shadowed, List.of(), Map.of());
+      return new PropertyReadCollector(sink, true, shadowed, List.of(), Map.of(), withBoundBy(bodyBound, statement));
     }
 
     @Override
     public CypherExpressionWalker.Visitor forLocalBindings(final String... variables) {
       final Set<String> local = new HashSet<>(shadowed);
       local.addAll(Arrays.asList(variables));
-      return new PropertyReadCollector(sink, nested, local, ownPatterns, pairs);
+      return new PropertyReadCollector(sink, nested, local, ownPatterns, pairs, bodyBound);
     }
 
     @Override
@@ -2101,11 +2251,11 @@ public final class CypherEagernessAnalyzer {
       if (entry.getType() == ClauseEntry.ClauseType.FOREACH) {
         final Set<String> local = new HashSet<>(shadowed);
         local.add(((ForeachClause) entry.getClause()).getVariable());
-        return new PropertyReadCollector(sink, nested, local, ownPatterns, pairs);
+        return new PropertyReadCollector(sink, nested, local, ownPatterns, pairs, bodyBound);
       }
       // a procedure of a subquery body reads through the entities it is handed (issue #15274)
       if (entry.getType() == ClauseEntry.ClauseType.CALL)
-        observeProcedureArguments(entry.getTypedClause(), nested, shadowed);
+        observeProcedureArguments(entry.getTypedClause(), nested, shadowed, bodyBound);
       return this;
     }
 
