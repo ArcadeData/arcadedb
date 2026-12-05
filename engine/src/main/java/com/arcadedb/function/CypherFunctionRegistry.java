@@ -278,10 +278,12 @@ public final class CypherFunctionRegistry {
     // issue #13814: apoc.coll.indexOf answers -1 for a null list or value, as APOC does; coll.indexOf keeps its null (issue #3445)
     register(new ApocCollIndexOf());
     register(new CollInsert());
+    register(new ApocCollInsert());
     register(new CollMax());
     register(new CollMin());
     register(new CollPairsMin());
     register(new CollRemove());
+    register(new ApocCollRemove());
     register(new CollSort());
     register(new CollSum());
     register(new CollToSet());
