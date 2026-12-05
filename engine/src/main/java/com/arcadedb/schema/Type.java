@@ -1035,10 +1035,12 @@ public enum Type {
         for (int i = 0; i < src.length; i++)
           array[i] = (short) narrowToIntegral(src[i], Short.MIN_VALUE, Short.MAX_VALUE, "SHORT", property);
         return array;
-      } else if (targetClass.equals(byte[].class) && value instanceof Collection<?> collection) {
+      } else if (targetClass.equals(byte[].class) && (value instanceof Collection<?> || isPrimitiveNumberArray(value))) {
         // Convert Collection to byte[] for a BINARY property (issue #6061 follow-up): a JSON array
         // received over the wire (e.g. from RemoteGraphBatch) parses into a List<Number>, which had
         // no narrowing path back to byte[] and was silently stored as an untyped List instead.
+        // The same list nested in a map parameter arrives as a primitive array (long[], issue #14769): its elements are read the same way
+        final Collection<?> collection = value instanceof Collection<?> c ? c : primitiveArrayToList(value);
         final byte[] array = new byte[collection.size()];
         int i = 0;
         for (final Object item : collection)
