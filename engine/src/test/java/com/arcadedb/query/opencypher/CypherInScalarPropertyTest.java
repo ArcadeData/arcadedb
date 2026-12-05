@@ -152,6 +152,81 @@ class CypherInScalarPropertyTest extends TestHelper {
         "IN requires a list");
   }
 
+  /**
+   * Issue #14912: a stored value bound to a variable (WITH, UNWIND) or returned by coalesce/head/last/CASE keeps the type Neo4j cannot
+   * know before the run, so a scalar there is a one-element list as through {@code n.p} (every answer below is Neo4j 5.26's).
+   */
+  @Test
+  void aStoredScalarThroughAVariableOrAFunctionIsAOneElementList() {
+    database.getSchema().createVertexType("In");
+    database.transaction(() -> database.command("opencypher", "CREATE (:In {i: 5, s: 'ab'})").close());
+
+    for (final String query : new String[] {
+        "MATCH (n:In) WITH n.i AS x RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH n, n.i AS x WHERE 5 IN x RETURN true AS r",
+        "MATCH (n:In) WITH n.i AS x WITH x AS y RETURN 5 IN y AS r",
+        "MATCH (n:In) WITH n.s AS x RETURN 'ab' IN x AS r",
+        "MATCH (n:In) RETURN 5 IN coalesce(n.i, 0) AS r",
+        "MATCH (n:In) RETURN 5 IN head([n.i]) AS r",
+        "MATCH (n:In) RETURN 5 IN last([0, n.i]) AS r",
+        "MATCH (n:In) RETURN 5 IN CASE WHEN true THEN n.i END AS r",
+        "MATCH (n:In) RETURN 5 IN n.i + 0 AS r",
+        "MATCH (n:In) WITH collect(n.i) AS c UNWIND c AS x RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH n.i AS x RETURN [y IN [1] WHERE 5 IN x] <> [] AS r",
+        "MATCH (n:In) WITH collect(n.i) AS c RETURN 5 IN head(c) AS r",
+        "MATCH (n:In) RETURN 5 IN head(collect(n.i)) AS r",
+        "MATCH (n:In) WITH *, n.i AS x RETURN 5 IN x AS r" })
+      assertThat(flags(query, Map.of())).as(query).containsExactly(true);
+
+    assertThat(flags("UNWIND [5, [5], 6] AS x RETURN 5 IN x AS r", Map.of())).containsExactly(true, true, false);
+    assertThat(flags("UNWIND $p AS x RETURN 5 IN x AS r", Map.of("p", List.of(5, 6)))).containsExactly(true, false);
+    assertThat(flags("MATCH (n:In) WITH n.x AS x RETURN 5 IN x AS r", Map.of())).containsExactly((Boolean) null);
+  }
+
+  /**
+   * A variable bound to a stored value on the right side answers alike whether the left property is indexed or not (issue #14912): a
+   * value bound per row is no seek key, so both labels are answered by the filter of the traditional execution.
+   */
+  @Test
+  void aVariableBoundToAStoredValueIsAnsweredAlikeWithAndWithoutTheIndex() {
+    database.getSchema().createVertexType("Idx").createProperty("k", "INTEGER");
+    database.getSchema().createVertexType("Plain").createProperty("k", "INTEGER");
+    database.command("sql", "CREATE INDEX ON Idx (k) NOTUNIQUE");
+    database.transaction(() -> database.command("opencypher",
+        "CREATE (:Idx {k: 5}), (:Idx {k: 6}), (:Plain {k: 5}), (:Plain {k: 6}), (:Src {i: 5}), (:Src {i: [5, 6]})").close());
+
+    for (final String label : new String[] { "Idx", "Plain" })
+      assertThat(flags("MATCH (s:Src) WITH s.i AS x MATCH (b:" + label + ") WHERE b.k IN x RETURN b.k = 5 AS r ORDER BY b.k",
+          Map.of())).as(label).containsExactly(true, true, false);
+  }
+
+  /** What Neo4j types before the run and is no list stays refused, through a variable too (issue #14912). */
+  @Test
+  void aValueTypedBeforeTheRunIsStillRefusedThroughAVariable() {
+    database.getSchema().createVertexType("In");
+    database.transaction(() -> database.command("opencypher", "CREATE (:In {i: 5, l: [5, 6]})").close());
+
+    for (final String query : new String[] {
+        "MATCH (n:In) WITH 5 AS x RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH 5 AS x WITH x AS y RETURN 5 IN y AS r",
+        "MATCH (n:In) WITH $p AS x RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH 5 AS x RETURN 5 IN coalesce(x, 1) AS r",
+        "MATCH (n:In) RETURN 5 IN coalesce(5, 0) AS r",
+        "MATCH (n:In) RETURN 5 IN head([5]) AS r",
+        "MATCH (n:In) RETURN 5 IN toInteger(n.i) AS r",
+        "MATCH (n:In) UNWIND [5, 6] AS x RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH n.i AS x WITH 5 AS x RETURN 5 IN x AS r",
+        "MATCH (n:In) WITH n.i AS x RETURN [x IN [5] WHERE 5 IN x] AS r",
+        // an element of a stored list is one of the scalars a property holds, which Neo4j types
+        "MATCH (n:In) RETURN 5 IN head(n.l) AS r",
+        "MATCH (n:In) WITH n.l AS c RETURN 5 IN last(c) AS r",
+        "MATCH (n:In) UNWIND n.l AS x RETURN 5 IN x AS r" })
+      assertThatThrownBy(() -> flags(query, Map.of("p", 5))).as(query).hasStackTraceContaining("IN requires a list");
+
+    // the refusal names the Cypher type, not the Java class
+    assertThatThrownBy(() -> flags("RETURN 5 IN $p AS r", Map.of("p", 5))).hasStackTraceContaining("got INTEGER");
+  }
+
   private long count(final String query, final Map<String, Object> parameters) {
     try (final ResultSet rs = database.query("opencypher", query, parameters)) {
       return ((Number) rs.next().getProperty("c")).longValue();
@@ -165,6 +240,15 @@ class CypherInScalarPropertyTest extends TestHelper {
         ids.add(((Number) rs.next().getProperty("id")).intValue());
     }
     return ids;
+  }
+
+  private List<Boolean> flags(final String query, final Map<String, Object> parameters) {
+    final List<Boolean> flags = new ArrayList<>();
+    try (final ResultSet rs = database.query("opencypher", query, parameters)) {
+      while (rs.hasNext())
+        flags.add(rs.next().getProperty("r"));
+    }
+    return flags;
   }
 
   private List<String> keys(final String query, final Map<String, Object> parameters) {
