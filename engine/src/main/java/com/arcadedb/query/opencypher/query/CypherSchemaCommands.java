@@ -370,7 +370,8 @@ public final class CypherSchemaCommands {
             throw new SchemaException("Cannot drop the type constraint '" + name + "': the declaration of '" + type.getName() + "."
                 + property.getName() + "' also carries " + (CypherConstraintRegistry.carriesOnlyItsType(property) ?
                 "an index over it" :
-                "attributes no type constraint set (MANDATORY, NOT NULL, READONLY, HIDDEN, DEFAULT, MIN, MAX or REGEXP)")
+                "attributes no type constraint set (MANDATORY, NOT NULL, READONLY, HIDDEN, DEFAULT, MIN, MAX, REGEXP, EXTERNAL, "
+                    + "COMPRESSION or custom metadata)")
                 + ", which would go with it. Drop or change those first");
           return true;
         }

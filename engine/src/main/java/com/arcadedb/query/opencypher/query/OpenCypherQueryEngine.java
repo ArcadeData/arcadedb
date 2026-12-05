@@ -1925,11 +1925,13 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // the properties the statement declared for the indexes it just dropped go too, or the types keep a declaration nobody
       // asked for, which coerces every later write (issue #8999)
       for (final BuiltIndex built : builtSoFar) {
-        try {
-          CypherConstraintRegistry.forgetIndexDeclaration(schema.getType(built.typeName()), built.index().getName());
-        } catch (final RuntimeException dropFailure) {
-          e.addSuppressed(dropFailure);
-        }
+        // only the marker this statement wrote: an index an IF NOT EXISTS reused keeps its own (#13725)
+        if (!built.declared().isEmpty())
+          try {
+            CypherConstraintRegistry.forgetIndexDeclaration(schema.getType(built.typeName()), built.index().getName());
+          } catch (final RuntimeException dropFailure) {
+            e.addSuppressed(dropFailure);
+          }
         for (final String declared : built.declared())
           try {
             final DocumentType type = schema.getType(built.typeName());
@@ -2002,6 +2004,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
 
     final boolean existedBefore = indexExistsOnProperties(schema, typeName, propertyNames);
+    // a marker left by an index dropped outside Cypher must not be revived by this one, even when it declares nothing (#13725)
+    CypherConstraintRegistry.clearStaleIndexDeclarations(type);
     final TypeIndexBuilder generic = schema.buildTypeIndex(typeName, propertyNames);
     generic.withUnique(false);
     generic.withIgnoreIfExists(ddl.isIfNotExists());
@@ -2274,8 +2278,14 @@ public class OpenCypherQueryEngine implements QueryEngine {
       for (final String owned : logical.owned())
         ownedTypes.add(CypherConstraintRegistry.indexTypeName(schema, owned));
       MultiTypeIndexes.drop(schema, logical);
-      for (int i = 0; i < ownedTypes.size(); i++)
-        CypherConstraintRegistry.releaseIndexDeclaration(schema, ownedTypes.get(i), logical.owned().get(i));
+      for (int i = 0; i < ownedTypes.size(); i++) {
+        final String owned = logical.owned().get(i);
+        // a member index an earlier, failed, drop of the same name took already: its marker is on one of the labels
+        final String ownedType = ownedTypes.get(i) != null ?
+            ownedTypes.get(i) :
+            CypherConstraintRegistry.typeHoldingIndexDeclaration(schema, logical.labels(), owned);
+        CypherConstraintRegistry.releaseIndexDeclaration(schema, ownedType, owned);
+      }
       stats.incIndexesRemoved();
       return;
     }

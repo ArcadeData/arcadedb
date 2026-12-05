@@ -174,6 +174,59 @@ class Issue13725VectorIndexDeclarationTest extends TestHelper {
     assertThat(database.getSchema().getType("F1").getCustomKeys()).noneMatch(k -> k.startsWith("cypher.index.declared."));
   }
 
+  @Test
+  void anIndexRecreatedOverTheDeclarationASqlDropLeftDoesNotTakeItOver() {
+    command(VECTOR);
+    database.command("sql", "DROP INDEX `v_d`");
+    // the property is declared already, so the new index declares nothing: the old marker must not count for it
+    command(VECTOR);
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("constraint_D_e_type");
+
+    command("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+  }
+
+  @Test
+  void aFailedIfNotExistsOverSeveralLabelsKeepsTheMarkerOfTheIndexItReused() {
+    command("CREATE VECTOR INDEX v1 FOR (n:R1) ON n.e "
+        + "OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}");
+    database.command("sql", "CREATE VERTEX TYPE R2");
+    database.command("sql", "CREATE PROPERTY R2.e ARRAY_OF_FLOATS");
+    database.command("sql", "CREATE INDEX ON R2 (e) LSM_VECTOR METADATA {dimensions: 4, similarity: 'COSINE'}");
+
+    assertThatThrownBy(() -> command("CREATE VECTOR INDEX rv IF NOT EXISTS FOR (n:R1|R2) ON n.e OPTIONS {indexConfig: {"
+        + "`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}")).isInstanceOf(RuntimeException.class);
+
+    // v1 is still there, so its declaration is still part of it
+    assertThat(database.getSchema().existsIndex("v1")).isTrue();
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("constraint_R2_e_type");
+    command("DROP INDEX v1");
+    assertThat(database.getSchema().getType("R1").existsProperty("e")).isFalse();
+  }
+
+  @Test
+  void aDeclarationWithCustomMetadataStaysAfterDropIndex() {
+    command(VECTOR);
+    database.command("sql", "ALTER PROPERTY D.e CUSTOM note = 'kept'");
+
+    command("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+    assertThat(database.getSchema().getType("D").getProperty("e").getCustomValue("note")).isEqualTo("kept");
+  }
+
+  @Test
+  void aMultiLabelDropFindsTheMarkerOfAMemberIndexAlreadyGone() {
+    command("CREATE VECTOR INDEX mv FOR (n:M1|M2) ON n.e OPTIONS {indexConfig: {`vector.dimensions`: 3, "
+        + "`vector.similarity_function`: 'cosine'}}");
+    final String member = database.getSchema().getType("M1").getIndexesByProperties("e").iterator().next().getName();
+    // what a drop that failed half-way leaves: one member index gone, the logical index still registered
+    database.getSchema().dropIndex(member);
+
+    command("DROP INDEX mv");
+    assertThat(database.getSchema().getType("M1").existsProperty("e")).isFalse();
+    assertThat(database.getSchema().getType("M2").existsProperty("e")).isFalse();
+  }
+
   private void command(final String statement) {
     database.command("opencypher", statement).close();
   }

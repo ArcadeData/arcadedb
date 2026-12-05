@@ -346,13 +346,26 @@ final class CypherConstraintRegistry {
         undeclareIfUnused(type, property);
   }
 
+  /**
+   * The type among {@code typeNames} that holds the marker of the index, for an index already gone: a multi-label drop that
+   * failed half-way dropped some member indexes, and its retry can no longer read their types from the schema. The member
+   * indexes are named after their own type, so the marker is looked for only on the labels of the logical index.
+   */
+  static String typeHoldingIndexDeclaration(final Schema schema, final List<String> typeNames, final String indexName) {
+    final String key = INDEX_DECLARED_PREFIX + indexName;
+    for (final String typeName : typeNames)
+      if (schema.existsType(typeName) && schema.getType(typeName).getCustomValue(key) != null)
+        return typeName;
+    return null;
+  }
+
   private static boolean isIndexOfType(final DocumentType type, final String indexName) {
     final Schema schema = type.getSchema();
     return schema.existsIndex(indexName) && type.getName().equals(schema.getIndexByName(indexName).getTypeName());
   }
 
   /** Removes the markers of the type whose index no longer exists on it: they claim nothing and must not be revived. */
-  private static void clearStaleIndexDeclarations(final DocumentType type) {
+  static void clearStaleIndexDeclarations(final DocumentType type) {
     List<String> stale = null;
     for (final String key : type.getCustomKeys())
       if (key.startsWith(INDEX_DECLARED_PREFIX) && !isIndexOfType(type, key.substring(INDEX_DECLARED_PREFIX.length()))) {
@@ -643,7 +656,8 @@ final class CypherConstraintRegistry {
   static boolean carriesOnlyItsType(final Property property) {
     return !property.isMandatory() && !property.isNotNull() && !property.isReadonly() && !property.isHidden()
         && property.getDefaultValueDefinition() == null && property.getMin() == null && property.getMax() == null
-        && property.getRegexp() == null;
+        && property.getRegexp() == null && !property.isExternal() && "none".equalsIgnoreCase(property.getCompression())
+        && property.getCustomKeys().isEmpty();
   }
 
   /**
