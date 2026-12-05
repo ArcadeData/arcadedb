@@ -99,6 +99,8 @@ public class UpdateExecutionPlanner {
     handleLimit(result, context, this.limit);
     handleReturnBefore(result, context, this.returnBefore);
     handleOperations(result, context, this.operations);
+    if (upsert)
+      result.chain(new UpsertStep.KeepWhereKeys(this.whereClause, context));
     handleApplyDefaults(result, context, this.applyDefaults);
     handleSave(result, target.getItem().getBucket(), context);
     handleBatch(result, context, this.batch);
