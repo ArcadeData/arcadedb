@@ -1352,6 +1352,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     }
 
     parserSettings.setReadInputOnSeparateThread(false);
+    applyTrimText(parserSettings, settings);
 
     disableComments(parserSettings);
 
@@ -1488,6 +1489,16 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     return "CSV";
   }
 
+  /**
+   * {@code -trimText} (default true) decides whether the whitespace around an unquoted value is dropped. It was only read by the XML
+   * importer: for a CSV or TSV source the parser's own default (always trim) applied, so {@code trimText = false} was accepted and
+   * ignored and the whitespace of {@code " a "} could not be imported.
+   */
+  private static void applyTrimText(final CommonParserSettings<?> parserSettings, final ImporterSettings settings) {
+    parserSettings.setIgnoreLeadingWhitespaces(settings.trimText);
+    parserSettings.setIgnoreTrailingWhitespaces(settings.trimText);
+  }
+
   protected AbstractParser createCSVParser(final ImporterSettings settings) {
     final String delimiter = delimiterFor(settings);
 
@@ -1495,6 +1506,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       final TsvParserSettings tsvParserSettings = new TsvParserSettings();
       tsvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", tsvParserSettings.getMaxColumns()));
       tsvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", tsvParserSettings.getMaxCharsPerColumn()));
+      applyTrimText(tsvParserSettings, settings);
       disableComments(tsvParserSettings);
       return new TsvParser(tsvParserSettings);
     } else {
@@ -1512,6 +1524,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         applyDelimiter(csvParserSettings, delimiter);
       csvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", csvParserSettings.getMaxColumns()));
       csvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", csvParserSettings.getMaxCharsPerColumn()));
+      applyTrimText(csvParserSettings, settings);
       // After setFormat() above, which brings the comment character of the detected format along.
       disableComments(csvParserSettings);
       return new CsvParser(csvParserSettings);
