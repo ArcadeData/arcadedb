@@ -1017,13 +1017,16 @@ public class OpenCypherQueryEngine implements QueryEngine {
     if (!schema.existsType(typeName))
       return false;
     final List<String> properties = Arrays.asList(propertyNames);
-    for (final TypeIndex index : schema.getType(typeName).getAllIndexes(true)) {
+    final DocumentType type = schema.getType(typeName);
+    for (final TypeIndex index : type.getAllIndexes(true)) {
       if (index.getType() == Schema.INDEX_TYPE.COLUMNAR || !index.getPropertyNames().equals(properties))
         continue;
       final boolean fullText = index.getType() == Schema.INDEX_TYPE.FULL_TEXT;
       final boolean matches = switch (kind) {
         case TEXT -> TextTrigramAnalyzer.isTextIndex(index);
         case FULLTEXT -> fullText && !TextTrigramAnalyzer.isTextIndex(index);
+        // a point index is an LSM_TREE, told apart from a range one by the kind recorded on the type (issue #14107)
+        case POINT -> !fullText && CypherIndexKinds.isOfKind(type, index.getName(), kind);
         case RANGE, VECTOR -> !fullText;
       };
       if (matches)
@@ -2021,7 +2024,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
           () -> dimensionsOfExistingVectors(schema, typeName, propertyNames[0]), database.getConfiguration());
       case FULLTEXT -> CypherIndexOptions.fullTextMetadata(evaluateIndexOptions(ddl, parameters), typeName, propertyNames);
       case TEXT -> CypherIndexOptions.textMetadata();
-      case RANGE -> null;
+      case RANGE, POINT -> null;
     };
 
     final BuiltIndex built = buildTypeIndex(ddl, schema, typeName, propertyNames, indexName, indexMetadata);
@@ -2066,7 +2069,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
         case VECTOR -> CypherIndexOptions.vectorMetadata(options, label, propertyNames,
             () -> dimensionsOfExistingVectors(schema, label, propertyNames[0]), database.getConfiguration());
         case FULLTEXT -> CypherIndexOptions.fullTextMetadata(options, label, propertyNames);
-        case RANGE, TEXT -> throw new CommandParsingException("Only a vector or a full-text index can span several labels");
+        case RANGE, TEXT, POINT -> throw new CommandParsingException("Only a vector or a full-text index can span several labels");
       });
 
     final List<String> indexNames = new ArrayList<>(labels.size());
@@ -2203,6 +2206,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
       for (final Index bucketIndex : created.getIndexesOnBuckets())
         if (bucketIndex instanceof LSMVectorIndex vectorIndex)
           vectorIndex.buildVectorGraphNow();
+
+    // The kind a point index was asked for is not in the physical index (an LSM_TREE, the only index ArcadeDB holds over a
+    // property set), so it is recorded on the type, under the name of the index (issue #14107)
+    if (!existedBefore)
+      CypherIndexKinds.record(type, created.getName(), ddl.getIndexKind());
 
     return new BuiltIndex(created, existedBefore, typeName, declaredHere);
   }
@@ -2448,6 +2456,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
     MultiTypeIndexes.requireNotMember(schema, indexName);
     // the bucket index of a type index goes with the type index, never alone (#11303)
     TypeIndex.requireNotABucketIndex(schema, indexName);
+    // the kind the index was created with goes with it (issue #14107)
+    for (final DocumentType type : schema.getTypes())
+      if (type.getCustomValue(CypherIndexKinds.KEY_PREFIX + indexName) != null)
+        CypherIndexKinds.record(type, indexName, null);
     schema.dropIndex(indexName);
     stats.incIndexesRemoved();
   }
