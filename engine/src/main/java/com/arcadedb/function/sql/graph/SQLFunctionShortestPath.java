@@ -211,6 +211,15 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
         context.setVariable(CommandContext.CSR_ACCELERATED_VAR, true);
     }
 
+    // THE INCOMING SIDE OF A UNIDIRECTIONAL TYPE IS NOT STORED, AND A FUNCTION CALLED ON ITS OWN READS WHAT THE VERTICES STORE (ISSUE #8625)
+    final boolean storedSideOnly = !IncomingEdgeLookup.isWalkingPattern() && IncomingEdgeLookup.isAnyUnidirectional(
+        shortestPathContext.sourceVertex.getDatabase().getSchema(),
+        shortestPathContext.edgeTypeParam != null ? shortestPathContext.edgeTypeParam : new String[0]);
+    // The view's reverse index holds that side, so a walk that reads it (IN, BOTH) would answer more than the records do
+    // (issue #8939): the same rows with and without a view
+    if (storedSideOnly && shortestPathContext.provider != null && shortestPathContext.directionLeft != Vertex.DIRECTION.OUT)
+      shortestPathContext.provider = null;
+
     shortestPathContext.queueLeft.add(shortestPathContext.sourceVertex);
     shortestPathContext.leftVisited.add(shortestPathContext.sourceVertex.getIdentity());
 
@@ -222,6 +231,25 @@ public class SQLFunctionShortestPath extends SQLFunctionMathAbstract {
     // the configured timeout (issue #6459). The deadline is checked once per BFS layer, matching the
     // per-layer granularity already used by the Cypher unconstrained allShortestPaths() BFS.
     final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+
+    if (storedSideOnly) {
+      // The function walks what the vertices store, from the source only (issue #8625). The destination end of the bidirectional
+      // search below walks the opposite direction, which for a unidirectional type is the side that is not stored: it has nothing to
+      // expand, and the search ended on that at once, answering no path for one that follows stored edges
+      int expansion = 1;
+      while (!shortestPathContext.queueLeft.isEmpty()) {
+        if (shortestPathContext.maxDepth != null && expansion > shortestPathContext.maxDepth)
+          break;
+        if (Thread.interrupted())
+          throw new CommandExecutionException("The shortestPath() function has been interrupted");
+        guard.check();
+        final List<RID> found = walkLeft(shortestPathContext);
+        if (found != null)
+          return found;
+        expansion++;
+      }
+      return new ArrayList<>();
+    }
 
     // Every walkLeft()/walkRight() expands one BFS layer, and the k-th expansion is the one that finds a path of k
     // edges, so `depth` is the number of the expansion about to run and maxDepth bounds the edges on the path, the same
