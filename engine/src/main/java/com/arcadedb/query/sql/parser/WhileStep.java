@@ -25,7 +25,6 @@ import com.arcadedb.query.sql.executor.BreakStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.EmptyStep;
 import com.arcadedb.query.sql.executor.ExecutionStepInternal;
-import com.arcadedb.query.sql.executor.InternalExecutionPlan;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.query.sql.executor.ScriptExecutionPlan;
@@ -82,14 +81,8 @@ public class WhileStep extends AbstractExecutionStep {
       if (stm.originalStatement == null)
         stm.originalStatement = stm;
 
-      InternalExecutionPlan subPlan;
-      if (stm.getOriginalStatement().contains("?"))
-        // cannot cache execution plans with positional parameters inside scripts
-        subPlan = stm.createExecutionPlanNoCache(subCtx1);
-      else
-        subPlan = stm.createExecutionPlan(subCtx1);
-
-      plan.chain(subPlan);
+      // cannot cache execution plans with positional parameters inside scripts
+      plan.chain(stm, stm.getOriginalStatement().contains("?"), 0);
     }
     return plan;
   }
