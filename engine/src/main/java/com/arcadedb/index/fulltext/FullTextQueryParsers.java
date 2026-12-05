@@ -38,6 +38,8 @@ import org.apache.lucene.search.TermRangeQuery;
 import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * Builds the parsers of the full-text query syntax. They are Lucene's classic parsers but for two clauses, the regexp
@@ -146,6 +148,21 @@ final class FullTextQueryParsers {
   }
 
   /**
+   * Compiles the pattern of a {@code /pattern/} clause.
+   *
+   * @throws FullTextQueryParseException when the pattern is malformed: it is the caller's mistake, the same as any other query
+   *                                     that does not parse, and a clause that silently matched nothing would also change the
+   *                                     answer of the query around it (issue #14673)
+   */
+  static Pattern compileRegexp(final String regexp) {
+    try {
+      return Pattern.compile(regexp);
+    } catch (final PatternSyntaxException e) {
+      throw new FullTextQueryParseException("Invalid search query: malformed regular expression /" + regexp + "/: " + e.getDescription(), e);
+    }
+  }
+
+  /**
    * @param defaultField     the field a clause targets when it is not field-qualified
    * @param restrictedFields the fields an unqualified clause is expanded over, or null to leave it on {@code defaultField}
    */
@@ -221,6 +238,8 @@ final class FullTextQueryParsers {
   static final class RegexpClause extends TermPatternClause {
     private RegexpClause(final Term term) {
       super(term);
+      // refused while the query is parsed, before any index work
+      compileRegexp(term.text());
     }
 
     @Override
