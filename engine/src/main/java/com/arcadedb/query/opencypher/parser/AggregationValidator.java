@@ -62,7 +62,9 @@ final class AggregationValidator {
           final WithClause withClause = entry.getTypedClause();
           if (withClause.getWhereClause() != null)
             checkAggregationInWhere(withClause.getWhereClause());
-        }
+        } else if (entry.getType() == ClauseEntry.ClauseType.CREATE || entry.getType() == ClauseEntry.ClauseType.MERGE
+            || entry.getType() == ClauseEntry.ClauseType.SET || entry.getType() == ClauseEntry.ClauseType.FOREACH)
+          CypherExpressionWalker.walk(entry, NO_AGGREGATION_IN_WRITE);
       }
     }
     if (statement.getWhereClause() != null)
@@ -241,6 +243,25 @@ final class AggregationValidator {
         checkNestedAggregation(caseExpr.getElseExpression(), insideAggregation);
     }
   }
+
+  /**
+   * A write clause (CREATE, MERGE and its ON CREATE / ON MATCH SET, SET, FOREACH) evaluates its expressions once per row:
+   * an aggregate there has no group to fold, and evaluated alone it answered its per-row step (null for collect()) and the
+   * write stored it. The body of a COUNT / COLLECT / EXISTS subquery is its own statement, validated on its own.
+   */
+  private static final CypherExpressionWalker.Visitor NO_AGGREGATION_IN_WRITE = new CypherExpressionWalker.Visitor() {
+    @Override
+    public void visit(final Expression expression) {
+      if (expression instanceof FunctionCallExpression func && func.isAggregation())
+        throw new CommandParsingException(
+            "InvalidAggregation: Invalid use of aggregating function " + func.getFunctionName() + "(...) in a CREATE, MERGE, SET or FOREACH clause");
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      return null;
+    }
+  };
 
   private static final Set<String> NON_DETERMINISTIC_FUNCTIONS = Set.of("rand", "randomuuid");
 
