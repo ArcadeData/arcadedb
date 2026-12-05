@@ -178,7 +178,8 @@ public class CypherSemanticValidator {
     }
 
     // Check that all queries have the same return columns: the columns each one answers, with a star expanded to the variables
-    // in scope at its RETURN (issue #11775), not the texts of its items, which read RETURN * as a column named "*"
+    // in scope at its RETURN (issue #11775), not the texts of its items, which read RETURN * as a column named "*". The branches
+    // are matched by column name, in any order, as Neo4j does: the first branch names the columns of the result
     List<String> firstColumns = null;
     for (final CypherStatement query : unionStmt.getQueries()) {
       final ReturnClause returnClause = query.getReturnClause();
@@ -190,10 +191,15 @@ public class CypherSemanticValidator {
         continue;
       if (firstColumns == null)
         firstColumns = columns;
-      else if (!firstColumns.equals(columns))
+      else if (!sameColumnNames(firstColumns, columns))
         throw new CommandParsingException(
             "DifferentColumnsInUnion: All sub queries in a UNION must have the same return column names");
     }
+  }
+
+  /** Whether two branches of a UNION answer the same column names, in whatever order they write them. */
+  private static boolean sameColumnNames(final List<String> first, final List<String> other) {
+    return first.size() == other.size() && new HashSet<>(first).equals(new HashSet<>(other));
   }
 
   // ========================

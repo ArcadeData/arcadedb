@@ -242,8 +242,8 @@ class CypherTypeConversionTest {
   /**
    * Regression test for issue #5294: passing an unsupported argument type to a Cypher scalar conversion
    * function ({@code toFloat}, {@code toInteger}, {@code toBoolean}) must fail as a client-side type error
-   * ({@link CommandSemanticException}, mapped to HTTP 400), never as an unhandled {@code CommandExecutionException}
-   * (mapped to HTTP 500). This mirrors the toString() fix from issue #5203.
+   * ({@link TypeMismatchException}, mapped to HTTP 400 and to Neo4j's TypeError over Bolt, issue #13726), never as
+   * a plain {@code CommandExecutionException} (mapped to HTTP 500). This mirrors the toString() fix from issue #5203.
    *
    * <p>Behaviour matches the Neo4j reference implementation:
    * <ul>
@@ -260,25 +260,25 @@ class CypherTypeConversionTest {
     // ===================== toFloat() =====================
 
     @Test
-    void toFloatWithBooleanTrueThrowsSemanticError() {
+    void toFloatWithBooleanTrueIsATypeError() {
       // Issue #5294: RETURN toFloat(true) used to crash with a 500 CommandExecutionException.
       assertThatThrownBy(() -> database.command("opencypher", "RETURN toFloat(true) AS r").stream().toList())
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("toFloat")
           .hasMessageContaining("Boolean");
     }
 
     @Test
-    void toFloatWithBooleanFalseThrowsSemanticError() {
+    void toFloatWithBooleanFalseIsATypeError() {
       assertThatThrownBy(() -> database.command("opencypher", "RETURN toFloat(false) AS r").stream().toList())
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("toFloat");
     }
 
     @Test
-    void toFloatWithListThrowsSemanticError() {
+    void toFloatWithListIsATypeError() {
       assertThatThrownBy(() -> database.command("opencypher", "RETURN toFloat([1, 2, 3]) AS r").stream().toList())
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("toFloat");
     }
 
@@ -316,25 +316,25 @@ class CypherTypeConversionTest {
     }
 
     @Test
-    void toIntegerWithListThrowsSemanticError() {
+    void toIntegerWithListIsATypeError() {
       assertThatThrownBy(() -> database.command("opencypher", "RETURN toInteger([1, 2, 3]) AS r").stream().toList())
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("toInteger");
     }
 
     // ===================== toBoolean() =====================
 
     @Test
-    void toBooleanWithFloatThrowsSemanticError() {
+    void toBooleanWithFloatIsATypeError() {
       assertThatThrownBy(() -> database.command("opencypher", "RETURN toBoolean(1.5) AS r").stream().toList())
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("toBoolean");
     }
 
     @Test
-    void toBooleanWithListThrowsSemanticError() {
+    void toBooleanWithListIsATypeError() {
       assertThatThrownBy(() -> database.command("opencypher", "RETURN toBoolean([1, 2, 3]) AS r").stream().toList())
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("toBoolean");
     }
   }
@@ -526,7 +526,7 @@ class CypherTypeConversionTest {
     @Test
     void toStringRefusesABinaryProperty() {
       assertThatThrownBy(() -> evaluate("MATCH (n:Blob) RETURN toString(n.bin) AS v"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("toString() cannot convert byte[]");
     }
 
@@ -534,7 +534,7 @@ class CypherTypeConversionTest {
     @Test
     void toStringRefusesABytesParameter() {
       assertThatThrownBy(() -> evaluate("RETURN toString($b) AS v"))
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("toString() cannot convert byte[]");
     }
 

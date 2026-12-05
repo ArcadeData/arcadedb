@@ -326,6 +326,15 @@ final class FunctionArgumentValidator {
     final CypherFunctionHelper.NumericSignature numeric = CypherFunctionHelper.NUMERIC_ARGUMENT_FUNCTIONS.get(name);
     if (numeric != null)
       checkStaticallyKnownNumericArgs(numeric, args);
+    // range() takes INTEGER arguments, and Neo4j refuses a FLOAT literal before the query runs, from the type of the expression
+    // (issue #5477). A FLOAT that arrives at run time - a parameter - is accepted when it is whole, so the refusal of a literal
+    // is made here, where a literal can be told from a run-time value, and not inside RangeFunction (issue #13830).
+    if ("range".equals(name))
+      for (final Expression arg : args) {
+        final Double literal = floatLiteralValue(arg);
+        if (literal != null)
+          throw CypherFunctionHelper.typeMismatch("range", "an INTEGER", literal);
+      }
     if (args.size() == 1) {
       final Expression arg = args.get(0);
       if (numeric == null)
@@ -363,6 +372,22 @@ final class FunctionArgumentValidator {
         }
       }
     }
+  }
+
+  /**
+   * The value of a FLOAT written in the query text, or {@code null} when the argument is not one: a float literal, or one with a
+   * sign ({@code -3.0}, which the builder reads as {@code 0 - 3.0}). A signed value that arrives at run time ({@code -$f}) is not
+   * one.
+   */
+  private static Double floatLiteralValue(final Expression arg) {
+    if (arg instanceof LiteralExpression literal)
+      return literal.getValue() instanceof Double || literal.getValue() instanceof Float ? ((Number) literal.getValue()).doubleValue() : null;
+    if (arg instanceof ArithmeticExpression arithmetic && arithmetic.getOperator() == ArithmeticExpression.Operator.SUBTRACT
+        && arithmetic.getLeft() instanceof LiteralExpression zero && Long.valueOf(0L).equals(zero.getValue())) {
+      final Double operand = floatLiteralValue(arithmetic.getRight());
+      return operand != null ? -operand : null;
+    }
+    return null;
   }
 
   /**

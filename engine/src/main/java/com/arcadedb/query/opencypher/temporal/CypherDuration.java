@@ -575,8 +575,17 @@ public class CypherDuration implements CypherTemporalValue {
   }
 
   private long subSecondTotal(final long unitsPerSecond, final long fraction, final String name) {
+    // A negative duration is a negative 'seconds' plus a positive fraction, so 'seconds * unitsPerSecond' alone can pass
+    // Long.MIN_VALUE while the total does not (the duration of exactly Long.MIN_VALUE nanoseconds, issue #13715). Borrowing
+    // one second makes both terms non-positive: then an overflow can only mean the total itself does not fit
+    long wholeSeconds = seconds;
+    long rest = fraction;
+    if (wholeSeconds < 0 && rest > 0) {
+      ++wholeSeconds;
+      rest -= unitsPerSecond;
+    }
     try {
-      return Math.addExact(Math.multiplyExact(seconds, unitsPerSecond), fraction);
+      return Math.addExact(Math.multiplyExact(wholeSeconds, unitsPerSecond), rest);
     } catch (final ArithmeticException e) {
       throw new ArithmeticErrorException("Duration " + this + " does not fit the '" + name + "' accessor");
     }

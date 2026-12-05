@@ -21,6 +21,7 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.query.opencypher.parser.CypherSemanticValidator.VarType;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.ast.*;
 import java.util.*;
 
@@ -433,8 +434,10 @@ final class VariableScopeValidator {
     if (removeClause == null || removeClause.isEmpty())
       return;
     for (final RemoveClause.RemoveItem item : removeClause.getItems()) {
+      // The variable of an item is one the grammar read as a variable, never expression text: it is looked up whatever
+      // characters a quoted one holds (issue #13723)
       final String var = item.getVariable();
-      if (CypherSemanticValidator.isValidVariableName(var) && !scope.contains(var))
+      if (var != null && !scope.contains(var))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + var + "' not defined");
       final Expression target = item.getTargetExpression();
       if (target != null) {
@@ -472,7 +475,8 @@ final class VariableScopeValidator {
       else {
         explicitSeed = new Scope();
         for (final String v : scopeVariables) {
-          if (CypherSemanticValidator.isValidVariableName(v) && !outerScope.contains(v))
+          // an import is a variable by grammar: a quoted one is looked up whatever characters it holds (issue #13723)
+          if (!outerScope.contains(v))
             throw new CommandSemanticException("UndefinedVariable: Variable '" + v + "' not defined");
           explicitSeed.add(v);
         }
@@ -682,7 +686,8 @@ final class VariableScopeValidator {
   }
 
   private static void checkVarNotShadowed(final String var, final Set<String> scope, final Set<String> shadowed) {
-    if (var != null && CypherSemanticValidator.isValidVariableName(var) && !scope.contains(var) && shadowed.contains(var))
+    // shadowed holds declared variables only, so the name needs no check of its own: `my n` is shadowed as n is (issue #13723)
+    if (var != null && !scope.contains(var) && shadowed.contains(var))
       throw new CommandSemanticException("UndefinedVariable: Variable '" + var
           + "' not defined: it is declared in an outer scope but not imported into the CALL subquery");
   }
@@ -818,22 +823,25 @@ final class VariableScopeValidator {
     if (expr instanceof VariableExpression) {
       final String varName = ((VariableExpression) expr).getVariableName();
       // Skip synthetic variable names that are really expression text (AST builder artifacts)
-      // The AST builder creates VariableExpression from raw text in some cases
-      if (!CypherSemanticValidator.isValidVariableName(varName))
+      // The AST builder creates VariableExpression from raw text in some cases. A reference written as one quoted identifier is a
+      // variable whatever it holds (`my var`): it is looked up like any other (issue #13723)
+      if (!((VariableExpression) expr).isQuoted() && !CypherSemanticValidator.isValidVariableName(varName))
         return;
       if (!scope.contains(varName))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + varName + "' not defined");
     } else if (expr instanceof PropertyAccessExpression) {
       final String varName = ((PropertyAccessExpression) expr).getVariableName();
-      if (CypherSemanticValidator.isValidVariableName(varName) && !scope.contains(varName))
+      if ((((PropertyAccessExpression) expr).isVariableQuoted() || CypherSemanticValidator.isValidVariableName(varName))
+          && !scope.contains(varName))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + varName + "' not defined");
     } else if (expr instanceof ChainedPropertyAccessExpression chained) {
       // (n {id:1}).id: the receiver of the property read is an expression of its own (issue #11693)
       checkExpressionScope(chained.getBaseExpression(), scope);
     } else if (expr instanceof MapProjectionExpression projection) {
       // n {.id} reads n just as RETURN n does, so an unbound n is refused rather than projected as null (issue #11693)
+      // The receiver is a variable by grammar, whatever characters a quoted one holds (issue #13723)
       final String varName = projection.getVariableName();
-      if (CypherSemanticValidator.isValidVariableName(varName) && !scope.contains(varName))
+      if (varName != null && !scope.contains(varName))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + varName + "' not defined");
       for (final MapProjectionExpression.ProjectionElement element : projection.getElements())
         checkExpressionScope(element.getExpression(), scope);
@@ -1019,16 +1027,20 @@ final class VariableScopeValidator {
   }
 
   private static void checkPatternPredicateVariables(final PathPattern path, final Set<String> scope) {
-    for (final NodePattern node : path.getNodes()) {
-      final String var = node.getVariable();
-      if (var != null && !var.isEmpty() && CypherSemanticValidator.isValidVariableName(var) && !scope.contains(var))
-        throw new CommandSemanticException("UndefinedVariable: Variable '" + var + "' not defined");
-    }
-    for (final RelationshipPattern rel : path.getRelationships()) {
-      final String var = rel.getVariable();
-      if (var != null && !var.isEmpty() && CypherSemanticValidator.isValidVariableName(var) && !scope.contains(var))
-        throw new CommandSemanticException("UndefinedVariable: Variable '" + var + "' not defined");
-    }
+    for (final NodePattern node : path.getNodes())
+      checkPatternPredicateVariable(node.getVariable(), scope);
+    for (final RelationshipPattern rel : path.getRelationships())
+      checkPatternPredicateVariable(rel.getVariable(), scope);
+  }
+
+  /**
+   * The variable of a pattern element is one the query wrote, quoted or not, or one the parser generated for an element it had to
+   * name (a label expression): only the generated one, which no scope holds, is not looked up. A quoted name with a space or a
+   * dash is written by the query like any other (issue #13723).
+   */
+  private static void checkPatternPredicateVariable(final String var, final Set<String> scope) {
+    if (var != null && !var.isEmpty() && !InternalVariables.isInternal(var) && !scope.contains(var))
+      throw new CommandSemanticException("UndefinedVariable: Variable '" + var + "' not defined");
   }
 
   static boolean isLiteralListExpression(final Expression expr) {
@@ -1100,7 +1112,9 @@ final class VariableScopeValidator {
     if (setClause == null || setClause.isEmpty())
       return;
     for (final SetClause.SetItem item : setClause.getItems()) {
-      if (CypherSemanticValidator.isValidVariableName(item.getVariable()) && !scope.contains(item.getVariable()))
+      // The variable of an item is one the grammar read as a variable, never expression text: it is looked up whatever
+      // characters a quoted one holds (issue #13723)
+      if (item.getVariable() != null && !scope.contains(item.getVariable()))
         throw new CommandSemanticException("UndefinedVariable: Variable '" + item.getVariable() + "' not defined");
       final Expression target = item.getTargetExpression();
       if (target != null) {

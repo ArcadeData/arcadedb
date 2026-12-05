@@ -1203,7 +1203,7 @@ class CypherPointTest {
     @Test
     void toStringStillRefusesAPlainMap() {
       assertThatThrownBy(() -> database.query("cypher", "RETURN toString({a: 1}) AS v").next())
-          .isInstanceOf(CommandSemanticException.class)
+          .isInstanceOf(TypeMismatchException.class)
           .hasMessageContaining("cannot convert");
     }
 
