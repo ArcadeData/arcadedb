@@ -282,6 +282,21 @@ final class CypherConstraintRegistry {
   }
 
   /**
+   * Whether a recorded constraint of that name enforces through a unique index, which is how {@code SHOW INDEXES} lists that
+   * index: under the constraint's name, as Neo4j does.
+   */
+  static boolean enforcesThroughIndex(final Schema schema, final String constraintName) {
+    final DocumentType type = findOwner(schema, constraintName);
+    if (type == null)
+      return false;
+    for (final Entry entry : entries(type))
+      if (entry.name().equals(constraintName) && (entry.kind() == ConstraintKind.UNIQUE || entry.kind() == ConstraintKind.KEY)
+          && uniqueIndexOver(type, entry.properties()) != null)
+        return true;
+    return false;
+  }
+
+  /**
    * Drops the named constraint, undoing what it owns unless another constraint on the same type still requires it.
    * <p>
    * A type constraint that replaced the declaration of a property puts that declaration back first, before anything else is
