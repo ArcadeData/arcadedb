@@ -81,9 +81,8 @@ public class ReduceExpression implements Expression {
       // A byte[] (BINARY) is deliberately excluded: it is one opaque value everywhere in openCypher, the same
       // rule UNWIND already applies, not a sequence to explode one byte at a time (issue #8098).
       iterable = arrayToList(listValue);
-    else if (InExpression.isTypedAtRunTime(listExpression) && !(listValue instanceof byte[]))
-      // Neo4j cannot type n.p before it runs, so a scalar stored there is a one-element list, where a literal or a parameter, whose
-      // type it knows, is refused; the rule of x IN n.p (issues #13563, #13851). A BINARY value stays one opaque value (#8098).
+    else if (InExpression.isReadAsOneElementList(listExpression, listValue))
+      // A scalar stored in n.p is a one-element list, as for x IN n.p (issues #13563, #13851)
       iterable = List.of(listValue);
     else
       throw new IllegalArgumentException("reduce() requires a list, got: " + listValue.getClass().getSimpleName());

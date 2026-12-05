@@ -34,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * a stored scalar reads it as a one-element list (as {@code x IN n.p} already does, #13563). A parameter or a literal, whose type
  * Neo4j knows, stays refused.
  */
-class Issue13851ScalarPropertyAsListTest extends TestHelper {
+class CypherScalarPropertyAsListTest extends TestHelper {
 
   @BeforeEach
   void load() {
@@ -122,7 +122,7 @@ class Issue13851ScalarPropertyAsListTest extends TestHelper {
     if (value instanceof Number number && !(value instanceof Double) && !(value instanceof Float))
       return number.longValue();
     if (value instanceof List<?> list)
-      return list.stream().map(Issue13851ScalarPropertyAsListTest::normalized).toList();
+      return list.stream().map(CypherScalarPropertyAsListTest::normalized).toList();
     return value;
   }
 }
