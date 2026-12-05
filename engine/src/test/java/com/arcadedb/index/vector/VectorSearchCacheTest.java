@@ -18,16 +18,22 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.RID;
+import com.arcadedb.engine.ComponentFile;
+import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.VectorApiSupport;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.jupiter.api.AfterEach;
@@ -38,14 +44,26 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 import static org.assertj.core.data.Offset.offset;
 
@@ -130,10 +148,11 @@ class VectorSearchCacheTest {
             for (int i = 0; i < cold.size(); i++) {
               assertThat(warm.get(i).getFirst()).as("row %d", i).isEqualTo(cold.get(i).getFirst());
               assertThat(warm.get(i).getSecond()).as("distance of row %d", i).isCloseTo(cold.get(i).getSecond(), within(1e-6f));
-              final float expected = LSMVectorIndex.scoreToDistance(function,
-                  function.compare(VTS.createFloatVector(query), VTS.createFloatVector(stored.get(cold.get(i).getFirst()))));
-              assertThat(cold.get(i).getSecond()).as("distance of row %d is the similarity of the stored vector", i)
-                  .isCloseTo(expected, within(1e-6f));
+              // Derived straight from the stored vectors, not through the search's own scoring helpers,
+              // so a conversion error in those helpers cannot pass this assertion.
+              final float expected = distanceFromRawVectors(function, query, stored.get(cold.get(i).getFirst()));
+              assertThat(cold.get(i).getSecond()).as("distance of row %d matches the stored vector", i)
+                  .isCloseTo(expected, within(1e-5f));
             }
           }
         } finally {
@@ -197,6 +216,38 @@ class VectorSearchCacheTest {
       for (int i = 0; i < DIMENSIONS; i++)
         vector[i] *= scale;
       return vector;
+    }
+
+    /**
+     * The distance the search reports for {@code query} against {@code stored}, computed in double precision
+     * straight from the raw vectors - deliberately not through {@link FlatVectorCache#similarity} or
+     * {@link LSMVectorIndex#scoreToDistance}, so a range-dependent conversion error in those helpers cannot
+     * pass the assertion that uses it. The 1e-5f tolerance on that assertion covers the float rounding of the
+     * search's own pipeline, not a formula error, which would be orders of magnitude larger.
+     */
+    private static float distanceFromRawVectors(final VectorSimilarityFunction function, final float[] query,
+        final float[] stored) {
+      double dot = 0;
+      double queryNorm = 0;
+      double storedNorm = 0;
+      double squaredDistance = 0;
+      for (int i = 0; i < query.length; i++) {
+        final double q = query[i];
+        final double v = stored[i];
+        dot += q * v;
+        queryNorm += q * q;
+        storedNorm += v * v;
+        final double diff = q - v;
+        squaredDistance += diff * diff;
+      }
+      return switch (function) {
+        // The EUCLIDEAN score is 1/d^2, so the reported distance is the squared L2 distance itself.
+        case EUCLIDEAN -> (float) squaredDistance;
+        // The COSINE score is (1 + cos)/2 and the reported distance is 2 * (1 - score), i.e. 1 - cos.
+        case COSINE -> (float) (1.0 - dot / Math.sqrt(queryNorm * storedNorm));
+        // The DOT_PRODUCT score is (1 + dot)/2 and the reported distance is its negation.
+        case DOT_PRODUCT -> (float) (-(1.0 + dot) / 2.0);
+      };
     }
   }
 
@@ -282,8 +333,11 @@ class VectorSearchCacheTest {
       assertThat(cache.allocatedBytes()).isEqualTo((long) capacity * 4 * Float.BYTES);
 
       final VectorFloat<?> query = vector(0f, 0f, 0f, 0f);
-      assertThat(cache.similarity(99, query, VectorSimilarityFunction.EUCLIDEAN))
-          .isEqualTo(VectorSimilarityFunction.EUCLIDEAN.compare(query, vector(99f, 1f, 2f, 3f)));
+      // The cached score is the engine's EUCLIDEAN score, so it reads back as the squared L2 distance
+      // (issue #14155): (99-0)^2 + 1^2 + 2^2 + 3^2 = 9815
+      assertThat(LSMVectorIndex.scoreToDistance(VectorSimilarityFunction.EUCLIDEAN,
+          cache.similarity(99, query, VectorSimilarityFunction.EUCLIDEAN)))
+          .isCloseTo(9815.0f, within(1e-3f));
 
       // Past the capacity an id takes the slot of the remainder: 105 that of 5
       cache.put(105, vector(105f, 0f, 0f, 0f));
@@ -394,6 +448,395 @@ class VectorSearchCacheTest {
         nb += b[i] * b[i];
       }
       return 1 - dot / Math.sqrt(na * nb);
+    }
+  }
+
+  /**
+   * Regression for #12391: the automatically sized search cache of every vector index planned on the whole percent of the heap
+   * free when it grew, and at least 8,192 entries, so 48 bucket caches of a 3 GB heap planned on 3.4 GB and filled 2.1 GB of it.
+   * The percent is now the database's: what the other indexes' caches plan on is charged first.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class SearchCacheSharedBudget extends TestHelper {
+    private static final int DIMENSIONS = 32;
+    /** The floor of the first cache, and the smallest cache worth publishing after it (LSMVectorIndex.MIN_SEARCH_CACHE_SIZE). */
+    private static final int FLOOR      = 8_192;
+
+    // Regression: #12391
+    @Test
+    void theSearchCachesOfTheDatabaseShareOnePercentOfTheHeap() {
+      final LSMVectorIndex[] buckets = createBucketIndexes(database, "Doc", 2, null);
+      final LSMVectorIndex index = buckets[0];
+      final LSMVectorIndex sibling = buckets[1];
+      final long bytesPerEntry = FlatVectorCache.bytesPerVector(DIMENSIONS);
+
+      assertThat(index.affordableSearchCacheEntries(1, bytesPerEntry, 0L, false))
+          .as("the database's first cache keeps the floor, even with nothing free").isEqualTo(FLOOR);
+
+      final FlatVectorCache siblingCache = sibling.getSearchVectorCache();
+      assertThat(siblingCache).as("precondition: the other bucket's index has a search cache").isNotNull();
+      final long siblingPlans = siblingCache.capacity() * bytesPerEntry;
+
+      // 1% of what is free is what the sibling plans on, plus a useful cache
+      final long available = (siblingPlans + (FLOOR + 30) * bytesPerEntry) * 100;
+      assertThat(index.affordableSearchCacheEntries(1, bytesPerEntry, available, false))
+          .as("what the other index's cache plans on is charged to the same budget").isEqualTo(FLOOR + 30);
+
+      assertThat(index.affordableSearchCacheEntries(1, bytesPerEntry, (siblingPlans + 30 * bytesPerEntry) * 100, false))
+          .as("a remainder under the smallest useful cache is no cache: it would only churn its slots").isZero();
+
+      assertThat(index.affordableSearchCacheEntries(1, bytesPerEntry, siblingPlans * 100, false))
+          .as("a budget the other caches have taken leaves this one none, not the floor").isZero();
+
+      // The heap reading is the one of the last collection: a sibling that fills its cache after it is in no figure the budget
+      // can trust, so what it holds must not be credited back as free heap (code review on PR #12392)
+      final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
+      final float[] vector = new float[DIMENSIONS];
+      for (int id = 0; id < 4_000; id++) {
+        vector[id % DIMENSIONS] = id;
+        siblingCache.put(id, vts.createFloatVector(vector.clone()));
+      }
+      assertThat(siblingCache.allocatedBytes()).as("precondition: the sibling's cache holds vectors now").isPositive();
+      assertThat(index.affordableSearchCacheEntries(1, bytesPerEntry, available, false))
+          .as("filling the sibling's cache under the same heap reading does not grow this one's share").isEqualTo(FLOOR + 30);
+    }
+
+    // Regression: #12391
+    /**
+     * A BINARY index holds two search caches, the vectors and the one-bit codes: sizing one of them charges the other, and
+     * only the one being sized is left out.
+     */
+    @Test
+    void aBinaryIndexChargesItsOtherCacheToTheSameBudget() {
+      final LSMVectorIndex index = createBucketIndexes(database, "Bin", 1, "BINARY")[0];
+      final FlatVectorCache vectors = index.getSearchVectorCache();
+      assertThat(vectors).as("precondition: the index has a vector cache").isNotNull();
+      final long vectorsPlan = vectors.capacity() * FlatVectorCache.bytesPerVector(DIMENSIONS);
+      final long bytesPerCode = BinaryCodeCache.bytesPerCode(DIMENSIONS);
+
+      final long available = (vectorsPlan + (FLOOR + 30) * bytesPerCode) * 100;
+      assertThat(index.affordableSearchCacheEntries(1, bytesPerCode, available, true))
+          .as("the codes are charged the vector cache of the same index").isEqualTo(FLOOR + 30);
+      assertThat(index.affordableSearchCacheEntries(1, FlatVectorCache.bytesPerVector(DIMENSIONS), 0L, false))
+          .as("the vector cache being sized is not charged to itself: alone in the database, it keeps the floor")
+          .isEqualTo(FLOOR);
+    }
+
+    // Regression: #12391
+    /**
+     * The behaviour the issue reports, through the getter every search calls: the bucket indexes of one type each used to be
+     * handed the floor and the whole percent of what was free, however many of them there were.
+     */
+    @Test
+    void theBucketIndexesOfATypeAreHandedNoMoreThanOneBudgetBetweenThem() {
+      final LSMVectorIndex[] buckets = createBucketIndexes(database, "Doc", 4, null);
+      final long bytesPerEntry = FlatVectorCache.bytesPerVector(DIMENSIONS);
+      final long planOfAFloorCache = FLOOR * bytesPerEntry;
+      final long budget = planOfAFloorCache * 5 / 2;
+      final long available = availableFor(budget);
+
+      final FlatVectorCache first = buckets[0].getSearchVectorCache(() -> available);
+      final FlatVectorCache second = buckets[1].getSearchVectorCache(() -> available);
+      assertThat(first).as("the first cache is the floor").isNotNull();
+      assertThat(first.capacity()).isEqualTo(FLOOR);
+      assertThat(second).as("room for one more whole cache is left").isNotNull();
+      assertThat(second.capacity()).isEqualTo(FLOOR);
+
+      assertThat(buckets[2].getSearchVectorCache(() -> available))
+          .as("half a cache is left, which is under the smallest useful one: none, not the floor and not a sliver").isNull();
+      assertThat(buckets[3].getSearchVectorCache(() -> available)).as("and nothing for the one after").isNull();
+
+      long planned = 0L;
+      for (final LSMVectorIndex bucket : buckets)
+        planned += plannedBytes(bucket);
+      assertThat(planned).as("the caches of the type plan on no more than the budget").isLessThanOrEqualTo(budget);
+    }
+
+    // Regression: #12391
+    /**
+     * Two bucket indexes growing at once each read a budget the other was about to take. 16 threads, room for three caches.
+     */
+    @Test
+    void bucketIndexesGrowingAtOnceDoNotTakeTheSameRoom() throws Exception {
+      final int threads = 16;
+      final LSMVectorIndex[] buckets = createBucketIndexes(database, "Doc", threads, null);
+      final long budget = FLOOR * FlatVectorCache.bytesPerVector(DIMENSIONS) * 7 / 2;
+      final long available = availableFor(budget);
+
+      final ExecutorService pool = Executors.newFixedThreadPool(threads);
+      try {
+        final CountDownLatch ready = new CountDownLatch(threads);
+        final CountDownLatch go = new CountDownLatch(1);
+        final List<Future<FlatVectorCache>> grown = new ArrayList<>();
+        for (final LSMVectorIndex bucket : buckets)
+          grown.add(pool.submit(() -> {
+            ready.countDown();
+            go.await();
+            return bucket.getSearchVectorCache(() -> available);
+          }));
+        assertThat(ready.await(30, TimeUnit.SECONDS)).isTrue();
+        go.countDown();
+
+        int withCache = 0;
+        for (final Future<FlatVectorCache> future : grown)
+          if (future.get(60, TimeUnit.SECONDS) != null)
+            withCache++;
+        assertThat(withCache).as("room for three whole caches, and no more than that handed out").isEqualTo(3);
+
+        long planned = 0L;
+        for (final LSMVectorIndex bucket : buckets)
+          planned += plannedBytes(bucket);
+        assertThat(planned).isLessThanOrEqualTo(budget);
+      } finally {
+        pool.shutdownNow();
+      }
+    }
+
+    // Regression: #12391
+    /**
+     * An index left with no room is asked again on every search: that must not cost a heap reading and a walk over the schema
+     * each time.
+     */
+    @Test
+    void anIndexWithNoRoomDoesNotPayForTheBudgetOnEverySearch() {
+      final LSMVectorIndex[] buckets = createBucketIndexes(database, "Doc", 2, null);
+      final long available = availableFor(FLOOR * FlatVectorCache.bytesPerVector(DIMENSIONS));
+      assertThat(buckets[0].getSearchVectorCache(() -> available)).as("precondition: the first index takes the budget").isNotNull();
+
+      final AtomicInteger readings = new AtomicInteger();
+      final int searches = 1_000;
+      for (int i = 0; i < searches; i++)
+        assertThat(buckets[1].getSearchVectorCache(() -> {
+          readings.incrementAndGet();
+          return available;
+        })).as("the budget is taken").isNull();
+
+      // A decline is remembered for about a second, and a stop-the-world pause longer than that between two searches costs one
+      // more reading: the bound is a tripwire between "once in a while" and "on every search", not a latency
+      assertThat(readings.get()).as("heap readings in %d searches", searches).isPositive().isLessThan(searches / 10);
+    }
+
+    // Regression: #12391
+    /**
+     * The share is the database's: a second database in the same JVM is not charged for the caches of the first.
+     */
+    @Test
+    void twoDatabasesDoNotChargeEachOther() {
+      final LSMVectorIndex[] mine = createBucketIndexes(database, "Doc", 2, null);
+      assertThat(mine[0].getSearchVectorCache(() -> 0L)).as("the first cache of this database is the floor").isNotNull();
+      assertThat(mine[1].getSearchVectorCache(() -> 0L)).as("nothing is left for the second").isNull();
+
+      final Database other = createDatabase("target/databases/Issue12391SearchCacheSharedBudgetTestOther");
+      try {
+        final LSMVectorIndex first = createBucketIndexes(other, "Doc", 1, null)[0];
+        final FlatVectorCache cache = first.getSearchVectorCache(() -> 0L);
+        assertThat(cache).as("the first cache of the other database is the floor too, whatever this one holds").isNotNull();
+        assertThat(cache.capacity()).isEqualTo(FLOOR);
+      } finally {
+        other.drop();
+      }
+    }
+
+    private static LSMVectorIndex[] createBucketIndexes(final Database db, final String typeName, final int buckets,
+        final String quantization) {
+      db.transaction(() -> {
+        db.getSchema().buildDocumentType().withName(typeName).withTotalBuckets(buckets).create()
+            .createProperty("embedding", Type.ARRAY_OF_FLOATS);
+        db.command("sql", "CREATE INDEX ON " + typeName + " (embedding) LSM_VECTOR METADATA { \"dimensions\": " + DIMENSIONS
+            + ", \"similarity\": \"COSINE\"" + (quantization != null ? ", \"quantization\": \"" + quantization + "\"" : "")
+            + " }");
+      });
+      final IndexInternal[] indexes = ((TypeIndex) db.getSchema().getIndexByName(typeName + "[embedding]")).getIndexesOnBuckets();
+      assertThat(indexes).hasSize(buckets);
+      final LSMVectorIndex[] result = new LSMVectorIndex[buckets];
+      for (int i = 0; i < buckets; i++)
+        result[i] = (LSMVectorIndex) indexes[i];
+      return result;
+    }
+
+    /** The smallest heap reading whose share of the percent the database is configured with affords {@code budgetBytes}. */
+    private long availableFor(final long budgetBytes) {
+      final int percent = Math.min(((DatabaseInternal) database).getConfiguration()
+          .getValueAsInteger(GlobalConfiguration.VECTOR_INDEX_SEARCH_CACHE_MAX_HEAP_PERCENT), 90);
+      assertThat(percent).as("precondition: the search cache is sized from a share of the heap").isPositive();
+      return (budgetBytes / percent + 1) * 100;
+    }
+
+    private static long plannedBytes(final LSMVectorIndex index) {
+      final FlatVectorCache cache = index.getSearchVectorCache(() -> 0L);
+      return cache != null ? cache.capacity() * FlatVectorCache.bytesPerVector(DIMENSIONS) : 0L;
+    }
+  }
+
+  /**
+   * Regression for #12544, the reverse of #12511: a search cache sized while a graph build runs on another vector index of the
+   * database used to plan on the heap the build's cache had just taken, since that cache is local to the build, preloaded at
+   * once and missing from the available-heap reading until a collection of the old generation. The build's cache is now
+   * published while it lives and charged to the search caches, to the other builds and to the delta payload budget.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class BuildCacheChargedToSearchCaches extends TestHelper {
+    private static final int DIMENSIONS = 32;
+    private static final int VECTORS    = 500;
+    /** The floor of the first cache, and the smallest cache worth publishing after it (LSMVectorIndex.MIN_SEARCH_CACHE_SIZE). */
+    private static final int FLOOR      = 8_192;
+
+    // Regression: #12544
+    @Test
+    void aSearchCacheSizedDuringABuildIsChargedTheBuildCache() {
+      final LSMVectorIndex[] buckets = createBucketIndexes("Doc", null);
+      final LSMVectorIndex building = buckets[0];
+      final LSMVectorIndex searched = buckets[1];
+      fill(building, VECTORS);
+
+      final long bytesPerEntry = FlatVectorCache.bytesPerVector(DIMENSIONS);
+      final long buildPlan = VECTORS * VectorHeapBudget.bytesPerCachedVector(DIMENSIONS);
+      // 1% of this reading is the build's cache plus a useful search cache
+      final long available = (buildPlan + (FLOOR + 30) * bytesPerEntry) * 100;
+      final long tight = buildPlan * 100;
+
+      assertThat(searched.graphBuildCachesPlannedBytes(true)).as("no build runs yet").isZero();
+      final long withNoBuild = searched.affordableSearchCacheEntries(1, bytesPerEntry, available, false);
+      assertThat(withNoBuild).as("with no build running, the whole percent is the first cache's")
+          .isEqualTo(available / 100 / bytesPerEntry);
+      assertThat(searched.affordableSearchCacheEntries(1, bytesPerEntry, tight, false))
+          .as("with no build running, the first cache keeps at least the floor").isGreaterThanOrEqualTo(FLOOR);
+
+      final AtomicBoolean observed = new AtomicBoolean();
+      final AtomicLong plannedDuringBuild = new AtomicLong();
+      final AtomicLong entriesDuringBuild = new AtomicLong();
+      final AtomicLong entriesWhenTight = new AtomicLong();
+      final AtomicLong searchedHeapForABuild = new AtomicLong();
+      final AtomicLong buildingHeapForItsBuild = new AtomicLong();
+      final AtomicLong buildingHeapForDeltas = new AtomicLong();
+      building.buildVectorGraphNow((phase, processed, total, accesses) -> {
+        if (observed.getAndSet(true))
+          return;
+        plannedDuringBuild.set(searched.graphBuildCachesPlannedBytes(true));
+        entriesDuringBuild.set(searched.affordableSearchCacheEntries(1, bytesPerEntry, available, false));
+        entriesWhenTight.set(searched.affordableSearchCacheEntries(1, bytesPerEntry, tight, false));
+        searchedHeapForABuild.set(searched.availableHeapNetOfSearchCaches(available));
+        buildingHeapForItsBuild.set(building.availableHeapNetOfSearchCaches(available));
+        buildingHeapForDeltas.set(building.availableHeapNetOfVectorCaches(available));
+      });
+
+      assertThat(observed.get()).as("precondition: the build reported progress while its cache was alive").isTrue();
+      assertThat(plannedDuringBuild.get()).as("the build publishes what its cache plans on: one float vector per vector walked")
+          .isEqualTo(buildPlan);
+      assertThat(entriesDuringBuild.get()).as("a search cache sized during the build is charged the build's cache")
+          .isEqualTo(FLOOR + 30).isLessThan(withNoBuild);
+      assertThat(entriesWhenTight.get()).as("a budget the build's cache takes whole leaves no search cache, not the floor").isZero();
+      assertThat(searchedHeapForABuild.get()).as("a build sized on another index is charged the running build's cache")
+          .isEqualTo(available - buildPlan);
+      assertThat(buildingHeapForItsBuild.get()).as("a build is never charged its own cache").isEqualTo(available);
+      assertThat(buildingHeapForDeltas.get()).as("the delta payloads are charged the build's cache, the own index's included")
+          .isEqualTo(available - buildPlan);
+
+      assertThat(searched.graphBuildCachesPlannedBytes(true)).as("the build's cache is no longer charged once the build ended")
+          .isZero();
+      assertThat(searched.affordableSearchCacheEntries(1, bytesPerEntry, available, false))
+          .as("and the search cache gets back the budget it had before the build").isEqualTo(withNoBuild);
+    }
+
+    // Regression: #12544
+    /**
+     * A schema reload publishes a successor for every index, and the build of the predecessor may still be running and holding
+     * its cache: a walk over the schema's indexes no longer finds that build, the database's ledger still does (code review on
+     * PR #12555).
+     */
+    @Test
+    void aBuildOfAnIndexASchemaReloadReplacedIsStillCharged() {
+      final LSMVectorIndex[] buckets = createBucketIndexes("Doc", null);
+      final LSMVectorIndex building = buckets[0];
+      fill(building, VECTORS);
+      final String siblingName = buckets[1].getName();
+      final long buildPlan = VECTORS * VectorHeapBudget.bytesPerCachedVector(DIMENSIONS);
+
+      final AtomicBoolean observed = new AtomicBoolean();
+      final AtomicLong plannedAfterReload = new AtomicLong(-1L);
+      final AtomicBoolean predecessorStillListed = new AtomicBoolean(true);
+      building.buildVectorGraphNow((phase, processed, total, accesses) -> {
+        if (observed.getAndSet(true))
+          return;
+        try {
+          ((LocalSchema) database.getSchema().getEmbedded()).load(ComponentFile.MODE.READ_WRITE, true);
+        } catch (final IOException e) {
+          throw new UncheckedIOException(e);
+        }
+        final LSMVectorIndex successor = (LSMVectorIndex) database.getSchema().getIndexByName(siblingName);
+        predecessorStillListed.set(Arrays.stream(database.getSchema().getIndexes()).anyMatch(index -> index == building));
+        plannedAfterReload.set(successor.graphBuildCachesPlannedBytes(true));
+      });
+
+      assertThat(observed.get()).as("precondition: the build reported progress while its cache was alive").isTrue();
+      assertThat(predecessorStillListed.get()).as("precondition: the reload replaced the index being built").isFalse();
+      assertThat(plannedAfterReload.get()).as("the replaced index's running build is still charged").isEqualTo(buildPlan);
+      assertThat(((LSMVectorIndex) database.getSchema().getIndexByName(siblingName)).graphBuildCachesPlannedBytes(true))
+          .as("and released when it ends").isZero();
+    }
+
+    // Regression: #12544
+    @Test
+    void aFailedBuildStopsChargingItsCache() {
+      final LSMVectorIndex[] buckets = createBucketIndexes("Doc", null);
+      final LSMVectorIndex building = buckets[0];
+      fill(building, VECTORS);
+
+      final AtomicLong plannedDuringBuild = new AtomicLong();
+      assertThatThrownBy(() -> building.buildVectorGraphNow((phase, processed, total, accesses) -> {
+        plannedDuringBuild.set(buckets[1].graphBuildCachesPlannedBytes(true));
+        throw new IllegalStateException("build aborted by the test");
+      })).hasStackTraceContaining("build aborted by the test");
+
+      assertThat(plannedDuringBuild.get()).as("precondition: the cache was charged while the build lived").isPositive();
+      assertThat(buckets[1].graphBuildCachesPlannedBytes(true)).as("a failed build no longer charges its cache").isZero();
+    }
+
+    // Regression: #12544
+    @Test
+    void aBuildKeepingQuantizedRowsIsChargedTheRowsAndTheSmallFloatCache() {
+      final LSMVectorIndex index = createBucketIndexes("Int8", "INT8")[0];
+      final long perFloat = VectorHeapBudget.bytesPerCachedVector(DIMENSIONS);
+
+      assertThat(index.graphBuildCachePlannedBytes(100, 0, 1_000)).as("a float cache is charged its capacity")
+          .isEqualTo(100 * perFloat);
+      assertThat(index.graphBuildCachePlannedBytes(5_000, 0, 1_000)).as("a float cache holds no more than the corpus")
+          .isEqualTo(1_000 * perFloat);
+      assertThat(index.graphBuildCachePlannedBytes(100, 400, 1_000)).as("quantized rows, and the small float cache beside them")
+          .isEqualTo(400 * QuantizedBuildVectors.bytesPerVector(VectorQuantizationType.INT8, DIMENSIONS) + 64 * perFloat);
+    }
+
+    private LSMVectorIndex[] createBucketIndexes(final String typeName, final String quantization) {
+      database.transaction(() -> {
+        database.getSchema().buildDocumentType().withName(typeName).withTotalBuckets(2).create()
+            .createProperty("embedding", Type.ARRAY_OF_FLOATS);
+        database.command("sql", "CREATE INDEX ON " + typeName + " (embedding) LSM_VECTOR METADATA { \"dimensions\": " + DIMENSIONS
+            + ", \"similarity\": \"COSINE\"" + (quantization != null ? ", \"quantization\": \"" + quantization + "\"" : "")
+            + " }");
+      });
+      final IndexInternal[] indexes = ((TypeIndex) database.getSchema().getIndexByName(typeName + "[embedding]"))
+          .getIndexesOnBuckets();
+      assertThat(indexes).hasSize(2);
+      return new LSMVectorIndex[] { (LSMVectorIndex) indexes[0], (LSMVectorIndex) indexes[1] };
+    }
+
+    /** Writes {@code count} vectors into the bucket of {@code index} only, so the other index of the type stays empty. */
+    private void fill(final LSMVectorIndex index, final int count) {
+      final String bucketName = database.getSchema().getBucketById(index.getAssociatedBucketId()).getName();
+      final String typeName = database.getSchema().getTypeByBucketId(index.getAssociatedBucketId()).getName();
+      final Random random = new Random(12544);
+      database.transaction(() -> {
+        for (int i = 0; i < count; i++) {
+          final float[] vector = new float[DIMENSIONS];
+          for (int d = 0; d < DIMENSIONS; d++)
+            vector[d] = random.nextFloat() + 0.01f;
+          database.newDocument(typeName).set("embedding", vector).save(bucketName);
+        }
+      });
     }
   }
 }

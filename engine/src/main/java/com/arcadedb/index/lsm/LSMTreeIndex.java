@@ -31,6 +31,7 @@ import com.arcadedb.engine.ComponentFile;
 import com.arcadedb.engine.MutablePage;
 import com.arcadedb.engine.PageId;
 import com.arcadedb.engine.PaginatedComponent;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
@@ -75,6 +76,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 
 /**
@@ -89,6 +91,8 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   private final        RWLockContext                 lock         = new RWLockContext();
   // Test seam: runs in splitIndex() once the swap is published and saved, before the previous mutable file is dropped
   private static final ThreadLocal<Runnable>         AFTER_SWAP_TEST_HOOK = new ThreadLocal<>();
+  // Test seam (issue #14462): answers true for a file a compaction publishes whose force must fail, as an fsync the disk refused
+  private static final ThreadLocal<Predicate<PaginatedComponent>> FORCE_FAILURE_TEST_HOOK = new ThreadLocal<>();
   protected final      AtomicReference<INDEX_STATUS> status       = new AtomicReference<>(INDEX_STATUS.AVAILABLE);
   /**
    * Set on a bucket index {@code REBUILD INDEX} created for a bucket its type index lacked, from its creation until it is filled,
@@ -287,6 +291,63 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
   /** Whether the schema save of the last swap failed, so the files it replaced must stay (issue #11240). */
   boolean isSwapNotPersisted() {
     return swapNotPersisted;
+  }
+
+  /**
+   * Makes the pages a compaction wrote to a compacted file, and to its bloom filters, durable before a swap publishes it
+   * (issue #14462). They are written WITHOUT the WAL and were never forced, and the swap saves the schema that names the file
+   * and then drops the files it replaces: a power loss or an OS crash after that lost those index entries for good, with
+   * nothing left to replay and the source pages gone. Waits for any page of the series still queued for the flush (up to
+   * {@link GlobalConfiguration#FLUSH_ALL_PAGES_TIMEOUT}; a full data page is queued when the next one starts, and a finished
+   * series is rewritten synchronously, so normally there is none) and forces the file and its bloom filter, so the swap only
+   * has the few pages it writes itself left to force.
+   * <p>
+   * Only the pages from {@code firstWrittenPage} on are looked up in the flush queue: the pages before them were made durable
+   * by the round that wrote them, so a round costs what it wrote, not the size of the file. The bloom filter is only forced:
+   * every page of it is written synchronously, none is ever queued.
+   *
+   * @param firstWrittenPage the first page of the compacted file this compaction wrote, 0 for a file it created
+   *
+   * @throws TimeoutException when a page is not on the disk at the deadline (a flush suspended by a backup, or lagging
+   *                          behind) or a file could not be forced: the compaction must not be published, and is retried later
+   */
+  void makeCompactedFileDurable(final LSMTreeIndexCompacted compactedIndex, final int firstWrittenPage) {
+    final DatabaseInternal database = getDatabase();
+    final long timeout = database.getConfiguration().getValueAsLong(GlobalConfiguration.FLUSH_ALL_PAGES_TIMEOUT);
+    // 0 is "wait forever" for this setting
+    final long maxWaitMillis = timeout > 0 ? timeout : Long.MAX_VALUE / 2;
+    final int[] notOnDisk = database.getPageManager()
+        .flushAndSyncWithoutWAL(database, compactedIndex.getFileId(), firstWrittenPage, compactedIndex.getTotalPages(),
+            maxWaitMillis);
+    if (notOnDisk.length > 0)
+      throw new TimeoutException(
+          "Cannot publish the compaction of index '" + name + "': " + notOnDisk.length + " pages of file '" + compactedIndex.getName()
+              + "' are not on the disk yet");
+    // forced already by the call above unless the fsync failed, which this retries and reports
+    if (!forceFile(database, compactedIndex))
+      throw notForced(compactedIndex);
+
+    final LSMTreeIndexBloomFilter bloomFilter = compactedIndex.getBloomFilter();
+    if (bloomFilter != null && !forceFile(database, bloomFilter))
+      // a filter page lost under a directory page that survived answers "absent" for a key the series holds
+      throw notForced(bloomFilter);
+  }
+
+  private TimeoutException notForced(final PaginatedComponent component) {
+    return new TimeoutException(
+        "Cannot publish the compaction of index '" + name + "': file '" + component.getName() + "' could not be forced to the disk");
+  }
+
+  /**
+   * Forces one file a compaction publishes, with its directory entry when it was created or renamed (issue #14462).
+   *
+   * @return false when the fsync failed: the file is not durable and the compaction must not be published
+   */
+  private static boolean forceFile(final DatabaseInternal database, final PaginatedComponent component) {
+    final Predicate<PaginatedComponent> failing = FORCE_FAILURE_TEST_HOOK.get();
+    if (failing != null && failing.test(component))
+      return false;
+    return database.getFileManager().syncFile(component.getFileId());
   }
 
   synchronized void dropRetiredCompactedIndexes() {
@@ -540,6 +601,17 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       AFTER_SWAP_TEST_HOOK.set(hook);
   }
 
+  /**
+   * TEST SEAM ONLY, package-private (issue #14462): the files of a compaction for which {@code failing} answers true are reported as
+   * not forced, as when the disk refuses the fsync. Per thread; the caller removes it (null) in a finally.
+   */
+  static void setForceFailureTestHook(final Predicate<PaginatedComponent> failing) {
+    if (failing == null)
+      FORCE_FAILURE_TEST_HOOK.remove();
+    else
+      FORCE_FAILURE_TEST_HOOK.set(failing);
+  }
+
   /** See {@link #awaitingFill}. */
   @Override
   public boolean isAwaitingFill() {
@@ -670,11 +742,16 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * this instance (issue #12358). That is an {@link IndexReplacedException}, an {@link IndexException} as for an index dropped
    * or rebuilt under a statement, which plans the statement again on the current generation, and retryable on every wire; not
    * the {@link IllegalArgumentException} a missing or closed file is reported with, which a client takes for a bad request.
+   * <p>
+   * Nor the {@link ConcurrentModificationException} the page manager raises for a page of a file caught in the middle of its
+   * drop (issue #12139): marked dropped and closed, but still registered. A replica retiring the superseded files of a
+   * compaction leaves them in that state for a moment, and a read resolving them then failed the statement instead of planning
+   * it again (issue #13728).
    */
   private IndexCursor readLive(final Callable<IndexCursor> read) {
     try {
       return lock.executeInReadLock(read);
-    } catch (final IllegalArgumentException e) {
+    } catch (final IllegalArgumentException | ConcurrentModificationException e) {
       throw replacedOrSelf(mutable, getName(), e);
     }
   }
@@ -686,8 +763,7 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
    * created: on an HA replica the files a replicated compaction supersedes are deleted as soon as the generation that no
    * longer reads them is published, while a query of the previous generation may still be iterating (issue #12358).
    */
-  static RuntimeException replacedOrSelf(final LSMTreeIndexMutable read, final String indexName,
-      final IllegalArgumentException e) {
+  static RuntimeException replacedOrSelf(final LSMTreeIndexMutable read, final String indexName, final RuntimeException e) {
     final LSMTreeIndexCompacted subIndex = read.getSubIndex();
     if (!isRetired(read, read.getFileId()) && (subIndex == null || !isRetired(read, subIndex.getFileId())))
       return e;
@@ -1272,54 +1348,78 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
         newMutableIndex.setStoreTermFrequency(mutable.isStoreTermFrequency());
         database.getSchema().getEmbedded().registerFile(newMutableIndex);
 
-        LogManager.instance().log(this, Level.FINE,
-            "splitIndex: replaced mutable for index '%s' (oldName='%s' oldFileId=%d) with newName='%s' newFileId=%d",
-            null, getName(), mutable.getName(), mutable.getFileId(), newName, newMutableIndex.getFileId());
+        // Issue #14462: what page 0 of the compacted file published before this swap rewrote it, put back when the swap fails
+        int previousPublishedPages = -1;
+        try {
+          LogManager.instance().log(this, Level.FINE,
+              "splitIndex: replaced mutable for index '%s' (oldName='%s' oldFileId=%d) with newName='%s' newFileId=%d",
+              null, getName(), mutable.getName(), mutable.getFileId(), newName, newMutableIndex.getFileId());
 
-        // LOCK NEW FILE. #4960: check the outcome instead of ignoring it - the id is brand new so a
-        // failure can only be a bug, but proceeding unlocked would corrupt the swap in silence.
-        final LockManager.LOCK_STATUS newFileLocked = database.getTransactionManager()
-            .tryLockFile(newMutableIndex.getFileId(), 0, Thread.currentThread());
-        if (newFileLocked == LockManager.LOCK_STATUS.NO)
-          throw new IllegalStateException(
-              "Cannot replace compacted index because cannot lock the new index file " + newMutableIndex.getFileId());
-        lockedNewFileId.set(newMutableIndex.getFileId());
+          // LOCK NEW FILE. #4960: check the outcome instead of ignoring it - the id is brand new so a
+          // failure can only be a bug, but proceeding unlocked would corrupt the swap in silence.
+          final LockManager.LOCK_STATUS newFileLocked = database.getTransactionManager()
+              .tryLockFile(newMutableIndex.getFileId(), 0, Thread.currentThread());
+          if (newFileLocked == LockManager.LOCK_STATUS.NO)
+            throw new IllegalStateException(
+                "Cannot replace compacted index because cannot lock the new index file " + newMutableIndex.getFileId());
+          lockedNewFileId.set(newMutableIndex.getFileId());
 
-        final List<MutablePage> modifiedPages = new ArrayList<>(2 + mutable.getTotalPages() - startingFromPage);
+          final List<MutablePage> modifiedPages = new ArrayList<>(2 + mutable.getTotalPages() - startingFromPage);
 
-        final MutablePage subIndexMainPage = compactedIndex.setCompactedTotalPages();
-        modifiedPages.add(database.getPageManager().updatePageVersion(subIndexMainPage, false));
+          final int publishedPages = compactedIndex.getPublishedTotalPages();
+          final MutablePage subIndexMainPage = compactedIndex.setCompactedTotalPages();
+          modifiedPages.add(database.getPageManager().updatePageVersion(subIndexMainPage, false));
 
-        // KEEP METADATA AND LEAVE IT EMPTY
-        final MutablePage rootPage = newMutableIndex.createNewPage();
-        modifiedPages.add(database.getPageManager().updatePageVersion(rootPage, true));
+          // KEEP METADATA AND LEAVE IT EMPTY
+          final MutablePage rootPage = newMutableIndex.createNewPage();
+          modifiedPages.add(database.getPageManager().updatePageVersion(rootPage, true));
 
-        newMutableIndex.updatePageCount(1);
+          newMutableIndex.updatePageCount(1);
 
-        for (int i = 0; i < mutable.getTotalPages() - startingFromPage; ++i) {
-          final BasePage currentPage = database.getTransaction()
-              .getPage(new PageId(database, mutable.getFileId(), i + startingFromPage), pageSize);
+          for (int i = 0; i < mutable.getTotalPages() - startingFromPage; ++i) {
+            final BasePage currentPage = database.getTransaction()
+                .getPage(new PageId(database, mutable.getFileId(), i + startingFromPage), pageSize);
 
-          // COPY THE ENTIRE PAGE TO THE NEW INDEX
-          final MutablePage newPage = newMutableIndex.createNewPage();
+            // COPY THE ENTIRE PAGE TO THE NEW INDEX
+            final MutablePage newPage = newMutableIndex.createNewPage();
 
-          final ByteBuffer pageContent = currentPage.getContent();
-          pageContent.rewind();
-          newPage.getContent().put(pageContent);
+            final ByteBuffer pageContent = currentPage.getContent();
+            pageContent.rewind();
+            newPage.getContent().put(pageContent);
 
-          modifiedPages.add(database.getPageManager().updatePageVersion(newPage, true));
-          newMutableIndex.updatePageCount(i + 2);
+            modifiedPages.add(database.getPageManager().updatePageVersion(newPage, true));
+            newMutableIndex.updatePageCount(i + 2);
+          }
+
+          // from here on the header may be on the disk: a failure puts it back
+          previousPublishedPages = publishedPages;
+          database.getPageManager().writePages(modifiedPages, false);
+
+          newMutableIndex.setCurrentMutablePages(newMutableIndex.getTotalPages() - 1);
+          if (compactedIndex.getTotalPages() < 1)
+            compactedIndex.updatePageCount(1);
+
+          newMutableIndex.removeTempSuffix();
+
+          // Issue #14462: the header page of the compacted file and the pages of the new mutable file were just written without
+          // the WAL and without an fsync, and the new mutable file was just renamed. The schema saved below names them and the
+          // files they replace are dropped next, so they are forced first (with their directory entry), and BEFORE the swap is
+          // published: a swap published on files that are not durable would take the commits that follow into a file the schema
+          // on disk does not name. The series were forced before (makeCompactedFileDurable), so this forces only what the swap
+          // wrote. A file that cannot be forced fails the swap here, the replaced files stay the live ones, and the round is
+          // rolled back by its caller and retried later. The header goes last: forced, it publishes the series on the disk
+          if (!forceFile(database, newMutableIndex))
+            throw new IOException("Cannot publish the compaction of index '" + name + "': file '" + newMutableIndex.getName()
+                + "' could not be forced to the disk");
+          if (!forceFile(database, compactedIndex))
+            throw new IOException("Cannot publish the compaction of index '" + name + "': file '" + compactedIndex.getName()
+                + "' could not be forced to the disk");
+        } catch (final Throwable e) {
+          abandonSwap(database, compactedIndex, newMutableIndex, previousPublishedPages, e);
+          throw e;
         }
 
-        database.getPageManager().writePages(modifiedPages, false);
-
-        newMutableIndex.setCurrentMutablePages(newMutableIndex.getTotalPages() - 1);
-        if (compactedIndex.getTotalPages() < 1)
-          compactedIndex.updatePageCount(1);
-
         // SWAP OLD WITH NEW INDEX IN EXCLUSIVE LOCK (NO READ/WRITE ARE POSSIBLE IN THE MEANTIME)
-        newMutableIndex.removeTempSuffix();
-
         mutable = newMutableIndex;
         updateCaseInsensitiveKeys();
 
@@ -1386,6 +1486,30 @@ public class LSMTreeIndex implements RangeIndex, IndexInternal {
       if (locked == LockManager.LOCK_STATUS.YES)
         // RELEASE THE DELETED FILE ONLY IF THE LOCK WAS ACQUIRED HERE
         database.getTransactionManager().unlockFile(fileId, Thread.currentThread());
+    }
+  }
+
+  /**
+   * Undoes a swap that failed before it was published (issue #14462): the header page of the compacted file names again what
+   * it named before, so the series of the round stay unpublished as after any failed round (#4946) and are overwritten by the
+   * next one, and the new mutable file, which nothing names, is dropped. The replaced files stay the live ones. A failure here
+   * is attached to {@code cause}, which the caller throws.
+   *
+   * @param previousPublishedPages what the header named before the swap, or -1 when the swap failed before it could write it
+   */
+  private static void abandonSwap(final DatabaseInternal database, final LSMTreeIndexCompacted compactedIndex,
+      final LSMTreeIndexMutable newMutableIndex, final int previousPublishedPages, final Throwable cause) {
+    if (previousPublishedPages > -1)
+      try {
+        final MutablePage header = compactedIndex.setCompactedTotalPages(previousPublishedPages);
+        database.getPageManager().writePages(List.of(database.getPageManager().updatePageVersion(header, false)), false);
+      } catch (final Throwable e) {
+        cause.addSuppressed(e);
+      }
+    try {
+      newMutableIndex.drop();
+    } catch (final Throwable e) {
+      cause.addSuppressed(e);
     }
   }
 

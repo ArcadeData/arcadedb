@@ -55,7 +55,9 @@ public class CypherLocalTime implements CypherTemporalValue {
    * A local time from a map of fields, optionally adjusting the {@code time:} base the map names; see
    * {@link TemporalMapFields} (issue #12297).
    */
-  public static CypherLocalTime fromMap(final Map<String, Object> map) {
+  public static CypherLocalTime fromMap(final Map<String, Object> fields) {
+    // The keys are read case-insensitively, as Neo4j reads them (issue #13923)
+    final Map<String, Object> map = TemporalMapFields.canonicalKeys(fields);
     if (map.containsKey("timezone"))
       throw new IllegalArgumentException("Cannot assign time zone if also assigning other fields.");
     TemporalMapFields.checkKeys(map, false, true, TIME_SELECTIONS);

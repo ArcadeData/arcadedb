@@ -22,10 +22,13 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
+import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -33,14 +36,27 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
- * Type functions and conversions: special floats, toFloat on booleans and strict numeric types.
+ * Type functions and conversions: special floats, toFloat on booleans, strict numeric types, the text parsing of toInteger()
+ * and toBoolean(), toString() of a byte[], and string concatenation with a graph entity (refused) or a temporal (printed as
+ * toString() prints it).
  * <p>
- * Each nested class holds the regression tests of the GitHub issue its name carries.
+ * Each nested class holds the regression tests of the GitHub issue its name or its Javadoc carries.
  */
 class CypherTypeConversionTest {
   /**
@@ -79,8 +95,8 @@ class CypherTypeConversionTest {
     @CsvSource({
         "INT8, BYTE", "INTEGER8, BYTE",
         "INT16, SHORT", "INTEGER16, SHORT",
-        "INT32, INTEGER", "INTEGER32, INTEGER", "INT, INTEGER",
-        "INT64, LONG", "INTEGER64, LONG", "INTEGER, LONG", "SIGNED INTEGER, LONG",
+        "INT32, INTEGER", "INTEGER32, INTEGER",
+        "INT, LONG", "INT64, LONG", "INTEGER64, LONG", "INTEGER, LONG", "SIGNED INTEGER, LONG",
         "FLOAT32, FLOAT",
         "FLOAT64, DOUBLE", "FLOAT, DOUBLE" })
     void gqlNumericTypeMapsToArcadeWidth(final String gqlType, final Type expected) {
@@ -115,7 +131,7 @@ class CypherTypeConversionTest {
       }
     }
 
-    // ---- INT is the 32-bit alias (consistent with the IS TYPED read side) ------------------------
+    // ---- INT32 is the 32-bit integer, INT is the 64-bit one as in Neo4j (issue #14314) ------------
 
     @ParameterizedTest
     @CsvSource({
@@ -320,6 +336,625 @@ class CypherTypeConversionTest {
       assertThatThrownBy(() -> database.command("opencypher", "RETURN toBoolean([1, 2, 3]) AS r").stream().toList())
           .isInstanceOf(CommandSemanticException.class)
           .hasMessageContaining("toBoolean");
+    }
+  }
+
+  /**
+   * Regression test for issue #12400: the text parsing of {@code toInteger()} and {@code toBoolean()} differed from
+   * Neo4j 5 on the surrounding whitespace and on the integers out of the 64-bit range. The expected values are the ones
+   * Neo4j 5.26.33 answers (measured for this issue):
+   * <ul>
+   *   <li>{@code toInteger(' 12 ')} is {@code null}, a text is parsed as it is written</li>
+   *   <li>{@code toInteger('12.5')} is {@code 12}, a fraction is truncated</li>
+   *   <li>{@code toInteger('9223372036854775808')} raises "integer, 9223372036854775808, is too large"</li>
+   *   <li>{@code toIntegerOrNull('9223372036854775808')} is {@code null}</li>
+   *   <li>{@code toBoolean(' true ')} is {@code true}, a boolean text is trimmed</li>
+   * </ul>
+   */
+  @Nested
+  class ToIntegerToBooleanParsing extends TestHelper {
+
+    // Regression: #12400
+    @Test
+    void anIntegerTextIsNotTrimmed() {
+      assertThat(single("RETURN toInteger(' 12 ') AS r")).isNull();
+      assertThat(single("RETURN toInteger('\\t12\\n') AS r")).isNull();
+      assertThat(single("RETURN toInteger(' 12.5 ') AS r")).isNull();
+      assertThat(single("RETURN toInteger('  1e3  ') AS r")).isNull();
+      assertThat(single("RETURN toInteger('12 ') AS r")).isNull();
+    }
+
+    // Regression: #12400
+    @Test
+    void anIntegerTextIsParsedAsItIsWritten() {
+      assertThat(single("RETURN toInteger('12') AS r")).isEqualTo(12L);
+      assertThat(single("RETURN toInteger('+12') AS r")).isEqualTo(12L);
+      assertThat(single("RETURN toInteger('12.5') AS r")).isEqualTo(12L);
+      assertThat(single("RETURN toInteger('-12.5') AS r")).isEqualTo(-12L);
+      assertThat(single("RETURN toInteger('1e3') AS r")).isEqualTo(1000L);
+      assertThat(single("RETURN toInteger('9223372036854775807') AS r")).isEqualTo(Long.MAX_VALUE);
+      assertThat(single("RETURN toInteger('-9223372036854775808') AS r")).isEqualTo(Long.MIN_VALUE);
+    }
+
+    // Regression: #12400
+    @Test
+    void aTextThatIsNotANumberIsNull() {
+      assertThat(single("RETURN toInteger('not a number') AS r")).isNull();
+      assertThat(single("RETURN toInteger('12abc') AS r")).isNull();
+      assertThat(single("RETURN toInteger('') AS r")).isNull();
+    }
+
+    // Regression: #12400
+    @Test
+    void anIntegerTextOutOfThe64BitRangeIsAClientError() {
+      assertThatThrownBy(() -> consume("RETURN toInteger('9223372036854775808') AS r"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("too large");
+      assertThatThrownBy(() -> consume("RETURN toInteger('99999999999999999999') AS r"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("too large");
+      assertThatThrownBy(() -> consume("RETURN toInteger('1e19') AS r"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("too large");
+      assertThatThrownBy(() -> consume("RETURN toInteger('12.5e30') AS r"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("too large");
+      assertThatThrownBy(() -> consume("RETURN toInteger('-9223372036854775809') AS r"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("too large");
+      // the range is checked on the value as it is written, before the truncation
+      assertThatThrownBy(() -> consume("RETURN toInteger('9223372036854775807.9') AS r"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("too large");
+      assertThatThrownBy(() -> consume("RETURN toInteger('-9223372036854775808.9') AS r"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("too large");
+    }
+
+    // Regression: #12400
+    @Test
+    void aTextThatFitsIsTruncatedTowardsZero() {
+      assertThat(single("RETURN toInteger('9223372036854775806.9') AS r")).isEqualTo(9223372036854775806L);
+      assertThat(single("RETURN toInteger('9223372036854775807.0') AS r")).isEqualTo(Long.MAX_VALUE);
+      assertThat(single("RETURN toInteger('1e18') AS r")).isEqualTo(1000000000000000000L);
+      assertThat(single("RETURN toInteger('1e-30') AS r")).isEqualTo(0L);
+    }
+
+    // Regression: #12400
+    /** The text is short, the divisor a plain truncation would build is 10^1000000000: the answer must come back at once. */
+    @Test
+    void aTinyFractionIsZeroWithoutBuildingAHugeDivisor() {
+      assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+        assertThat(single("RETURN toInteger('1e-1000000000') AS r")).isEqualTo(0L);
+        assertThat(single("RETURN toInteger('-1e-1000000000') AS r")).isEqualTo(0L);
+      });
+    }
+
+    // Regression: #12400
+    @Test
+    void theOrNullAndListFormsAnswerNullForATextOutOfRange() {
+      assertThat(single("RETURN toIntegerOrNull('9223372036854775808') AS r")).isNull();
+      assertThat(single("RETURN toIntegerOrNull(' 12 ') AS r")).isNull();
+      assertThat(list("RETURN toIntegerList([' 12 ']) AS r")).containsExactly((Object) null);
+      assertThat(list("RETURN toIntegerList(['9223372036854775808']) AS r")).containsExactly((Object) null);
+      assertThat(list("RETURN toIntegerList(['12','13']) AS r")).containsExactly(12L, 13L);
+    }
+
+    // Regression: #12400
+    @Test
+    void aBooleanTextIsTrimmed() {
+      assertThat(single("RETURN toBoolean(' true ') AS r")).isEqualTo(Boolean.TRUE);
+      assertThat(single("RETURN toBoolean('true ') AS r")).isEqualTo(Boolean.TRUE);
+      assertThat(single("RETURN toBoolean(' false') AS r")).isEqualTo(Boolean.FALSE);
+      assertThat(single("RETURN toBoolean('FALSE ') AS r")).isEqualTo(Boolean.FALSE);
+      assertThat(single("RETURN toBoolean('TrUe') AS r")).isEqualTo(Boolean.TRUE);
+    }
+
+    // Regression: #12400
+    @Test
+    void aTextThatIsNotABooleanIsNull() {
+      assertThat(single("RETURN toBoolean('yes') AS r")).isNull();
+      assertThat(single("RETURN toBoolean('1') AS r")).isNull();
+      assertThat(single("RETURN toBoolean('  ') AS r")).isNull();
+    }
+
+    // Regression: #12400
+    /** Neo4j 5.26.33: the text is stripped by Character.isWhitespace, so a NUL or a no-break space around it is not stripped. */
+    @Test
+    void aBooleanTextIsStrippedByCharacterIsWhitespace() {
+      assertThat(single("RETURN toBoolean('\\u0000true\\u0000') AS r")).isNull();
+      assertThat(single("RETURN toBoolean('\\u00a0true\\u00a0') AS r")).isNull();
+      assertThat(single("RETURN toBoolean('\\u2003true\\u2003') AS r")).isEqualTo(Boolean.TRUE);
+      assertThat(single("RETURN toBoolean('\\ttrue\\n') AS r")).isEqualTo(Boolean.TRUE);
+    }
+
+    // Regression: #12400
+    @Test
+    void theOrNullAndListFormsOfToBooleanTrimAsWell() {
+      assertThat(single("RETURN toBooleanOrNull(' true ') AS r")).isEqualTo(Boolean.TRUE);
+      assertThat(list("RETURN toBooleanList([' true ']) AS r")).containsExactly(Boolean.TRUE);
+      assertThat(list("RETURN toBooleanList(['bogus']) AS r")).containsExactly((Object) null);
+    }
+
+    // Regression: #12400
+    @Test
+    void toFloatIsNotAffected() {
+      assertThat(single("RETURN toFloat(' 1.5 ') AS r")).isEqualTo(1.5d);
+    }
+
+    private Object single(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        return rs.next().getProperty("r");
+      }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Object> list(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        assertThat(rs.hasNext()).isTrue();
+        return (List<Object>) rs.next().getProperty("r");
+      }
+    }
+
+    private void consume(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        while (rs.hasNext())
+          rs.next();
+      }
+    }
+  }
+
+  /**
+   * Issue #12780: {@code toString()}, {@code toStringOrNull()} and {@code apoc.convert.toJson()} answered the Java identity
+   * string {@code [B@...} for a byte[] (a BINARY property or a bytes parameter). {@code toString()} must refuse it like any
+   * other value it cannot convert, {@code toStringOrNull()} must then answer null, and {@code toJson()} must serialize it as
+   * the JSON array of signed bytes it already gives for a byte[] nested in a map. Indexing into a byte[] stays refused
+   * (#8098), with a message that names the byte[] rather than calling it a list.
+   */
+  @Nested
+  class BinaryToString extends TestHelper {
+    private static final byte[] BYTES = { 1, -1 };
+
+    @BeforeEach
+    void createBinaryProperty() {
+      database.command("sql", "CREATE VERTEX TYPE Blob IF NOT EXISTS");
+      database.transaction(() -> database.command("sql", "INSERT INTO Blob SET bin = decode('Af8=', 'base64')"));
+    }
+
+    // Regression: #12780
+    @Test
+    void toStringRefusesABinaryProperty() {
+      assertThatThrownBy(() -> evaluate("MATCH (n:Blob) RETURN toString(n.bin) AS v"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("toString() cannot convert byte[]");
+    }
+
+    // Regression: #12780
+    @Test
+    void toStringRefusesABytesParameter() {
+      assertThatThrownBy(() -> evaluate("RETURN toString($b) AS v"))
+          .isInstanceOf(CommandSemanticException.class)
+          .hasMessageContaining("toString() cannot convert byte[]");
+    }
+
+    // Regression: #12780
+    @Test
+    void toStringOrNullAnswersNullForABinaryValue() {
+      assertThat(evaluate("MATCH (n:Blob) RETURN toStringOrNull(n.bin) AS v")).isNull();
+      assertThat(evaluate("RETURN toStringOrNull($b) AS v")).isNull();
+    }
+
+    // Regression: #12780
+    @Test
+    @SuppressWarnings("unchecked")
+    void toStringListAnswersNullForABinaryElement() {
+      // toStringList() converts each element through toString() and answers null for one it cannot convert
+      assertThat((List<Object>) evaluate("MATCH (n:Blob) RETURN toStringList([n.bin, 7]) AS v")).containsExactly(null, "7");
+      assertThat((List<Object>) evaluate("RETURN toStringList([$b]) AS v")).containsExactly((Object) null);
+    }
+
+    // Regression: #12780
+    @Test
+    void toJsonSerializesABinaryValueAsTheArrayOfItsSignedBytes() {
+      assertThat(evaluate("MATCH (n:Blob) RETURN apoc.convert.toJson(n.bin) AS v")).isEqualTo("[1,-1]");
+      assertThat(evaluate("RETURN apoc.convert.toJson($b) AS v")).isEqualTo("[1,-1]");
+    }
+
+    // Regression: #12780
+    @Test
+    void nestedToJsonIsUnchanged() {
+      assertThat(evaluate("RETURN apoc.convert.toJson({b: $b}) AS v")).isEqualTo("{\"b\":[1,-1]}");
+    }
+
+    // Regression: #12780
+    @Test
+    void indexingIntoABinaryValueIsStillRefusedWithoutCallingItAList() {
+      assertThatThrownBy(() -> evaluate("MATCH (n:Blob) RETURN n.bin[0] AS v"))
+          .hasMessageContaining("Cannot index into type: byte[]")
+          .hasMessageNotContaining("LIST");
+      assertThatThrownBy(() -> evaluate("RETURN $b[0] AS v"))
+          .hasMessageContaining("Cannot index into type: byte[]")
+          .hasMessageNotContaining("LIST");
+    }
+
+    private Object evaluate(final String query) {
+      try (final ResultSet result = database.query("opencypher", query, Map.of("b", BYTES))) {
+        return result.next().getProperty("v");
+      }
+    }
+  }
+
+  /**
+   * Concatenating a string with a node, a relationship or a path is a type error, as it is in Neo4j (issue #12622). The {@code +}
+   * operator used to answer the Java {@code toString()} of the record ({@code x:#1:0[name=Alice]}), which leaks the internal RID
+   * and the storage spelling into a user-facing string. Issue #12397 refused a map and a point the same way.
+   *
+   * @author lvca (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class StringConcatGraphEntity {
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/CypherTypeConversionTest-StringConcatGraphEntity");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+      database.getSchema().createDocumentType("Doc");
+      database.transaction(() -> database.command("opencypher", "CREATE (a:Person {name:'Alice'})-[:Knows]->(b:Person {name:'Bob'})"));
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    // Regression: #12622
+    @Test
+    void concatenatingAStringWithANodeIsRefused() {
+      assertRefused("MATCH (a:Person {name:'Alice'}) RETURN 'x:' + a AS v", "Node");
+    }
+
+    // Regression: #12622
+    @Test
+    void concatenatingANodeWithAStringIsRefused() {
+      assertRefused("MATCH (a:Person {name:'Alice'}) RETURN a + ':x' AS v", "Node");
+    }
+
+    // Regression: #12622
+    @Test
+    void concatenatingANodeCarriedThroughWithIsRefused() {
+      assertRefused("MATCH (a:Person {name:'Alice'}) WITH a AS n RETURN 'x:' + n AS v", "Node");
+    }
+
+    // Regression: #12622
+    @Test
+    void concatenatingAStringWithARelationshipIsRefused() {
+      assertRefused("MATCH ()-[r:Knows]->() RETURN 'r:' + r AS v", "Relationship");
+    }
+
+    // Regression: #12622
+    @Test
+    void concatenatingARelationshipWithAStringIsRefused() {
+      assertRefused("MATCH ()-[r:Knows]->() RETURN r + ':r' AS v", "Relationship");
+    }
+
+    // Regression: #12622
+    @Test
+    void concatenatingAStringWithAPathIsRefused() {
+      assertRefused("MATCH p = (a:Person {name:'Alice'})-->() RETURN 'p:' + p AS v", "Path");
+    }
+
+    // Regression: #12622
+    @Test
+    void concatenatingAPathWithAStringIsRefused() {
+      assertRefused("MATCH p = (a:Person {name:'Alice'})-->() RETURN p + ':p' AS v", "Path");
+    }
+
+    // Regression: #12622
+    @Test
+    void concatenatingAStringWithAShortestPathIsRefused() {
+      assertRefused("MATCH p = shortestPath((a:Person {name:'Alice'})-[*]->(b:Person {name:'Bob'})) RETURN 'p:' + p AS v", "Path");
+    }
+
+    // Regression: #12622
+    @Test
+    void concatenatingAStringWithAVariableLengthRelationshipListAppends() {
+      // a variable-length relationship binds a LIST, and + appends a string to a list: no record is turned into a string
+      final ResultSet rs = database.query("opencypher", "MATCH (a:Person {name:'Alice'})-[r*1..1]->() RETURN r + 'x' AS v");
+      assertThat(rs.hasNext()).isTrue();
+      final Object v = rs.next().getProperty("v");
+      assertThat(v).isInstanceOf(List.class);
+      assertThat((List<?>) v).hasSize(2);
+      assertThat(((List<?>) v).get(1)).isEqualTo("x");
+    }
+
+    // Regression: #12622
+    @Test
+    void concatenatingAStringWithADocumentIsRefused() {
+      final Document[] doc = new Document[1];
+      database.transaction(() -> {
+        final MutableDocument d = database.newDocument("Doc");
+        d.set("name", "Carol");
+        d.save();
+        doc[0] = d;
+      });
+      final Document loaded = doc[0].getIdentity().asDocument();
+      assertThatThrownBy(() -> database.query("opencypher", "RETURN 'd:' + $d AS v", Map.of("d", loaded)).next())
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("but was Map");
+    }
+
+    // Regression: #12622
+    /** The controls: strings, numbers, booleans, a temporal value and a RID keep concatenating. */
+    @Test
+    void concatenatingScalarsIsUntouched() {
+      assertThat(scalar("RETURN 'a' + 'b' AS v")).isEqualTo("ab");
+      assertThat(scalar("RETURN 'a' + 1 AS v")).isEqualTo("a1");
+      assertThat(scalar("RETURN 1.5 + 'a' AS v")).isEqualTo("1.5a");
+      assertThat(scalar("RETURN 'a' + true AS v")).isEqualTo("atrue");
+      assertThat(scalar("MATCH (a:Person {name:'Alice'}) RETURN 'x:' + a.name AS v")).isEqualTo("x:Alice");
+      assertThat(scalar("RETURN 'd:' + date('2020-01-02') AS v")).startsWith("d:2020-01-02");
+      final RID rid = new RID(1, 0);
+      assertThat((String) database.query("opencypher", "RETURN 'r:' + $rid AS v", Map.of("rid", rid)).next().getProperty("v"))
+          .isEqualTo("r:" + rid);
+    }
+
+    private void assertRefused(final String query, final String typeName) {
+      assertThatThrownBy(() -> {
+        final ResultSet rs = database.query("opencypher", query);
+        while (rs.hasNext())
+          rs.next();
+      })
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("but was " + typeName);
+    }
+
+    private String scalar(final String query) {
+      final ResultSet rs = database.query("opencypher", query);
+      assertThat(rs.hasNext()).as("no row for: %s", query).isTrue();
+      return (String) rs.next().getProperty("v");
+    }
+  }
+
+  /**
+   * Concatenating a string with a temporal prints the temporal as {@code toString()} does (issue #13183). Since #11912
+   * {@code toString()} gives the Neo4j 5 text (seconds always present, no trailing zeros in the fraction), while {@code +}
+   * still used the Java text of the value, so {@code '' + localtime('10:00')} gave {@code 10:00} and
+   * {@code toString(localtime('10:00'))} gave {@code 10:00:00}.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class TemporalConcat {
+    private Database database;
+
+    @BeforeEach
+    void setUp() {
+      final DatabaseFactory factory = new DatabaseFactory("./target/databases/CypherTypeConversionTest-TemporalConcat");
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    // Regression: #13183
+    @Test
+    void issueExamples() {
+      assertThat(scalar("RETURN '' + localtime('10:00') AS v")).isEqualTo("10:00:00");
+      assertThat(scalar("RETURN 'x' + datetime('2020-01-01T10:00:00.500Z') AS v")).isEqualTo("x2020-01-01T10:00:00.5Z");
+    }
+
+    // Regression: #13183
+    @ParameterizedTest
+    @ValueSource(strings = { "localtime('10:00')", "localtime('10:00:00.120')", "time('09:00Z')", "time('09:00:01.500+02:00')",
+        "localdatetime('2020-01-01T10:00')", "localdatetime('2020-01-01T10:00:00.250')", "datetime('2020-01-01T10:00:00.500Z')",
+        "datetime('2020-01-01T10:00[Europe/Rome]')", "date('2020-01-02')", "duration('P1DT2H')" })
+    void concatenationPrintsTheTemporalAsToStringDoes(final String temporal) {
+      final Result row = database.query("opencypher",
+          "WITH " + temporal + " AS t RETURN 'x' + t AS left, t + 'x' AS right, '' + t AS empty, 'x' + toString(t) AS leftText, "
+              + "toString(t) + 'x' AS rightText, toString(t) AS text").next();
+      assertThat((String) row.getProperty("left")).isEqualTo(row.getProperty("leftText"));
+      assertThat((String) row.getProperty("right")).isEqualTo(row.getProperty("rightText"));
+      assertThat((String) row.getProperty("empty")).isEqualTo(row.getProperty("text"));
+    }
+
+    // Regression: #13183
+    @Test
+    void constantFoldedConcatenationAgreesToo() {
+      // literal operands are folded at plan time: the folded value must be the same text
+      assertThat(scalar("RETURN 'a' + localtime('10:00') + 'b' AS v")).isEqualTo("a10:00:00b");
+      assertThat(scalar("RETURN localdatetime('2020-01-01T10:00:00.500') + '!' AS v")).isEqualTo("2020-01-01T10:00:00.5!");
+    }
+
+    // Regression: #13183
+    @Test
+    void nativeTemporalParametersPrintAsTheCypherTemporal() {
+      final Map<String, Object> params = Map.of(//
+          "lt", LocalTime.of(10, 0),//
+          "ot", OffsetTime.of(9, 0, 0, 0, ZoneOffset.UTC),//
+          "ldt", LocalDateTime.of(2020, 1, 1, 10, 0, 0, 500_000_000),//
+          "zdt", ZonedDateTime.of(2020, 1, 1, 10, 0, 0, 500_000_000, ZoneOffset.UTC));
+      final Result row = database.query("opencypher",
+          "RETURN 'x' + $lt AS lt, 'x' + toString($lt) AS ltText, $ot + 'x' AS ot, toString($ot) + 'x' AS otText, "
+              + "'x' + $ldt AS ldt, 'x' + toString($ldt) AS ldtText, 'x' + $zdt AS zdt, 'x' + toString($zdt) AS zdtText", params).next();
+      assertThat((String) row.getProperty("lt")).isEqualTo("x10:00:00").isEqualTo(row.getProperty("ltText"));
+      assertThat((String) row.getProperty("ot")).isEqualTo(row.getProperty("otText"));
+      assertThat((String) row.getProperty("ldt")).isEqualTo("x2020-01-01T10:00:00.5").isEqualTo(row.getProperty("ldtText"));
+      assertThat((String) row.getProperty("zdt")).isEqualTo("x2020-01-01T10:00:00.5Z").isEqualTo(row.getProperty("zdtText"));
+    }
+
+    // Regression: #13183
+    @Test
+    void storedTemporalPropertyPrintsAsToStringDoes() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:Event {at: localdatetime('2020-01-01T10:00'), t: localtime('08:30')})"));
+      final Result row = database.query("opencypher",
+          "MATCH (e:Event) RETURN 'at ' + e.at AS at, 'at ' + toString(e.at) AS atText, e.t + '' AS t, toString(e.t) AS tText").next();
+      assertThat((String) row.getProperty("at")).isEqualTo("at 2020-01-01T10:00:00").isEqualTo(row.getProperty("atText"));
+      assertThat((String) row.getProperty("t")).isEqualTo("08:30:00").isEqualTo(row.getProperty("tText"));
+    }
+
+    private String scalar(final String query) {
+      final ResultSet rs = database.query("opencypher", query);
+      assertThat(rs.hasNext()).as("no row for: %s", query).isTrue();
+      return (String) rs.next().getProperty("v");
+    }
+  }
+
+  /**
+   * valueType() of a list, as Neo4j answers it (issue #12395).
+   * <p>
+   * Every list answered {@code LIST<ANY> NOT NULL}, whatever its elements held, so a type check written against Neo4j
+   * ({@code WHERE valueType(x) = 'LIST<INTEGER NOT NULL> NOT NULL'}) was false for every list.
+   */
+  @Nested
+  class ValueTypeOfList {
+    private Database database;
+
+    @BeforeEach
+    void setUp(final TestInfo testInfo) {
+      final DatabaseFactory factory = new DatabaseFactory(
+          "./target/databases/ValueTypeOfList-" + testInfo.getTestMethod().get().getName());
+      if (factory.exists())
+        factory.open().drop();
+      database = factory.create();
+    }
+
+    @AfterEach
+    void tearDown() {
+      if (database != null) {
+        database.drop();
+        database = null;
+      }
+    }
+
+    // Regression: #12395
+    /** A list of elements of one type reports that type. */
+    @Test
+    void listOfOneTypeReportsThatType() {
+      assertThat(valueType("[1, 2]")).isEqualTo("LIST<INTEGER NOT NULL> NOT NULL");
+      assertThat(valueType("['a']")).isEqualTo("LIST<STRING NOT NULL> NOT NULL");
+      assertThat(valueType("[1.5]")).isEqualTo("LIST<FLOAT NOT NULL> NOT NULL");
+      assertThat(valueType("[true]")).isEqualTo("LIST<BOOLEAN NOT NULL> NOT NULL");
+    }
+
+    // Regression: #12395
+    /** An empty list has no element type at all: Neo4j answers LIST&lt;NOTHING&gt;. */
+    @Test
+    void emptyListReportsNothing() {
+      assertThat(valueType("[]")).isEqualTo("LIST<NOTHING> NOT NULL");
+    }
+
+    // Regression: #12395
+    /** A list holding a null element has a nullable element type. */
+    @Test
+    void listHoldingANullHasANullableElementType() {
+      assertThat(valueType("[1, null]")).isEqualTo("LIST<INTEGER> NOT NULL");
+      assertThat(valueType("[null]")).isEqualTo("LIST<NULL> NOT NULL");
+      assertThat(valueType("[1, 'a', null]")).isEqualTo("LIST<STRING | INTEGER> NOT NULL");
+    }
+
+    // Regression: #12395
+    /** A list holding elements of more than one type reports the union of them, in the order Neo4j renders it. */
+    @Test
+    void listOfSeveralTypesReportsTheirUnion() {
+      assertThat(valueType("[1, 'a']")).isEqualTo("LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL");
+      assertThat(valueType("['a', 1]")).isEqualTo("LIST<STRING NOT NULL | INTEGER NOT NULL> NOT NULL");
+      assertThat(valueType("[1, 'a', true]")).isEqualTo("LIST<BOOLEAN NOT NULL | STRING NOT NULL | INTEGER NOT NULL> NOT NULL");
+      assertThat(valueType("[1, 2.5]")).isEqualTo("LIST<INTEGER NOT NULL | FLOAT NOT NULL> NOT NULL");
+    }
+
+    // Regression: #12395
+    /** A list of lists reports the type of the lists it holds. */
+    @Test
+    void listOfListsReportsTheTypeOfItsElements() {
+      assertThat(valueType("[[1]]")).isEqualTo("LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1], ['a']]")).isEqualTo(
+          "LIST<LIST<STRING NOT NULL> NOT NULL | LIST<INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1], [true]]")).isEqualTo(
+          "LIST<LIST<BOOLEAN NOT NULL> NOT NULL | LIST<INTEGER NOT NULL> NOT NULL> NOT NULL");
+      assertThat(valueType("[[]]")).isEqualTo("LIST<LIST<NOTHING> NOT NULL> NOT NULL");
+    }
+
+    // Regression: #12395
+    /** A list of lists holding a null element has a nullable element type, as any other list does. */
+    @Test
+    void listOfListsHoldingANullHasANullableElementType() {
+      assertThat(valueType("[[1], null]")).isEqualTo("LIST<LIST<INTEGER NOT NULL>> NOT NULL");
+      assertThat(valueType("[[1], ['a'], null]")).isEqualTo(
+          "LIST<LIST<STRING NOT NULL> | LIST<INTEGER NOT NULL>> NOT NULL");
+    }
+
+    // Regression: #12395
+    /** A point is a point, and a map is a map, inside a list as well. */
+    @Test
+    void listOfMapsAndPointsReportsThem() {
+      assertThat(valueType("[{a: 1}]")).isEqualTo("LIST<MAP NOT NULL> NOT NULL");
+      assertThat(valueType("[point({x: 1, y: 2})]")).isEqualTo("LIST<POINT NOT NULL> NOT NULL");
+    }
+
+    // Regression: #12395
+    /** The controls: the types that are not lists are untouched. */
+    @Test
+    void typesThatAreNotListsAreUntouched() {
+      assertThat(valueType("1")).isEqualTo("INTEGER NOT NULL");
+      assertThat(valueType("1.5")).isEqualTo("FLOAT NOT NULL");
+      assertThat(valueType("'a'")).isEqualTo("STRING NOT NULL");
+      assertThat(valueType("true")).isEqualTo("BOOLEAN NOT NULL");
+      assertThat(valueType("null")).isEqualTo("NULL");
+      assertThat(valueType("{a: 1}")).isEqualTo("MAP NOT NULL");
+      assertThat(valueType("point({x: 1, y: 2})")).isEqualTo("POINT NOT NULL");
+      assertThat(valueType("date()")).isEqualTo("DATE NOT NULL");
+    }
+
+    // Regression: #12395
+    /** An array, which asListOrNull reads as a list, is a list here too: the numeric-array parameter of issue #4284. */
+    @Test
+    void aPrimitiveArrayIsAListOfItsElementType() {
+      assertThat(valueTypeOf(new long[] { 1L, 2L })).isEqualTo("LIST<INTEGER NOT NULL> NOT NULL");
+      assertThat(valueTypeOf(new double[] { 1.5d })).isEqualTo("LIST<FLOAT NOT NULL> NOT NULL");
+      assertThat(valueTypeOf(new int[0])).isEqualTo("LIST<NOTHING> NOT NULL");
+      // and as an element of a list
+      assertThat(valueTypeOf(List.of(new long[] { 1L }, new long[] { 2L })))
+          .isEqualTo("LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL");
+    }
+
+    // Regression: #12395
+    /** The union does not depend on the order the elements come in; the values are the ones Neo4j 5.26.33 answers. */
+    @Test
+    void theUnionOfNestedListsDoesNotDependOnTheOrderOfTheElements() {
+      final String expected = "LIST<LIST<LIST<INTEGER NOT NULL> NOT NULL> NOT NULL | LIST<LIST<INTEGER> NOT NULL> NOT NULL> NOT NULL";
+      assertThat(valueType("[[[1]], [[1, null]]]")).isEqualTo(expected);
+      assertThat(valueType("[[[1, null]], [[1]]]")).isEqualTo(expected);
+      // two members with the same key that differ only in the nullability of their elements
+      assertThat(valueType("[[1], [1, null]]")).isEqualTo(valueType("[[1, null], [1]]"));
+      // different element types are ordered by type, whatever the order of the elements
+      assertThat(valueType("[[1], [1.5, null]]")).isEqualTo("LIST<LIST<INTEGER NOT NULL> NOT NULL | LIST<FLOAT> NOT NULL> NOT NULL");
+      assertThat(valueType("[[1.5, null], [1]]")).isEqualTo("LIST<LIST<INTEGER NOT NULL> NOT NULL | LIST<FLOAT> NOT NULL> NOT NULL");
+    }
+
+    private String valueType(final String expression) {
+      final ResultSet rs = database.query("cypher", "RETURN valueType(" + expression + ") AS v");
+      assertThat(rs.hasNext()).as("no row for: %s", expression).isTrue();
+      return (String) rs.next().getProperty("v");
+    }
+
+    private String valueTypeOf(final Object parameter) {
+      final ResultSet rs = database.query("cypher", "RETURN valueType($xs) AS v", Map.of("xs", parameter));
+      assertThat(rs.hasNext()).isTrue();
+      return (String) rs.next().getProperty("v");
     }
   }
 }

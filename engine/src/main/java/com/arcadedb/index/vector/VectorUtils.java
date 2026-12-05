@@ -18,10 +18,14 @@
  */
 package com.arcadedb.index.vector;
 
+import com.arcadedb.database.Database;
+import com.arcadedb.engine.Bucket;
+import com.arcadedb.index.IndexException;
+import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.TypeIndex;
+import com.arcadedb.log.LogManager;
 import com.arcadedb.utility.NumberUtils;
 import com.arcadedb.utility.VectorApiSupport;
-import com.arcadedb.index.IndexInternal;
-import com.arcadedb.log.LogManager;
 import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
@@ -696,7 +700,9 @@ public final class VectorUtils {
       final VectorizationProvider vp = VectorApiSupport.jvectorProvider();
       final VectorFloat<?> jv1 = vp.getVectorTypeSupport().createFloatVector(v1);
       final VectorFloat<?> jv2 = vp.getVectorTypeSupport().createFloatVector(v2);
-      return cosine(jv1, jv2);
+      // JVector forms the dot product and the two norms in float, so two vectors of the same (or the opposite) direction can come
+      // out a rounding step beyond 1 (or -1): the documented range is [-1, 1], and 1 - cosine is a distance that must not go negative
+      return Math.max(-1.0f, Math.min(1.0f, cosine(jv1, jv2)));
     } catch (final Exception e) {
       // Fallback to scalar implementation
       return scalarCosineSimilarity(v1, v2);
@@ -864,6 +870,42 @@ public final class VectorUtils {
       subIndexes.add(indexType.cast(bucketIndex));
     }
     return subIndexes;
+  }
+
+  /**
+   * Refuses a search through a type index that has no usable bucket index for a bucket that holds records (issue #13347). Such an index is not valid
+   * ({@link TypeIndex#isValid()}) and the engine logs it so at startup, but the sub-indexes a vector search collects are the ones the type index has, so
+   * the search answered the records of the other buckets and no error: a server killed during {@code DROP INDEX} of a multi-bucket vector index leaves
+   * exactly this state. A vector search has no scan to fall back on, so it refuses, as {@code lookupByKey} does (#11303).
+   * <p>
+   * Only a bucket the search covers counts, and only one that holds records: {@code ALTER TYPE ... BUCKET +} adds an empty bucket before its bucket
+   * index, and nothing is missing from the answer in between. A bucket index that exists but is awaiting its fill ({@link IndexInternal#isAwaitingFill()})
+   * does not cover its bucket: the rule is {@link TypeIndex#getBucketsWithoutFilledIndex()}, the one {@link TypeIndex#isComplete()} applies, and the
+   * buckets are the index's own type's, so a type renamed or gone under a stale index still answers this error. The common, complete index costs one
+   * cached {@link TypeIndex#isComplete()}.
+   *
+   * @param typeIndex     the index a vector search resolved
+   * @param database      the database the search runs on
+   * @param bucketAllowed tests a bucket id the search covers; {@code null} covers every bucket
+   *
+   * @throws IndexException when a covered bucket with records has no usable bucket index
+   */
+  public static void requireBucketIndexes(final TypeIndex typeIndex, final Database database, final IntPredicate bucketAllowed) {
+    if (typeIndex.isComplete())
+      return;
+    List<String> missing = null;
+    for (final Bucket bucket : typeIndex.getBucketsWithoutFilledIndex()) {
+      if (bucketAllowed != null && !bucketAllowed.test(bucket.getFileId()))
+        continue;
+      if (database.countBucket(bucket.getName()) > 0) {
+        if (missing == null)
+          missing = new ArrayList<>(2);
+        missing.add(bucket.getName());
+      }
+    }
+    if (missing != null)
+      throw new IndexException("Index '" + typeIndex.getName() + "' has no bucket index for the buckets " + missing + ", which hold records: a vector search"
+          + " through it would answer only the records of the other buckets. Drop the index and create it again to repair it");
   }
 
   private static boolean containsSame(final List<? extends IndexInternal> collected, final IndexInternal candidate) {

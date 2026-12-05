@@ -26,8 +26,10 @@ import com.arcadedb.database.RID;
 import com.arcadedb.database.async.AsyncQuiesce;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.EquivalentIndexException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.SchemaException;
@@ -37,6 +39,8 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.index.fulltext.LSMTreeFullTextIndex;
+import com.arcadedb.index.geospatial.LSMTreeGeoIndex;
 import com.arcadedb.index.lsm.LSMTreeIndex;
 import com.arcadedb.index.lsm.LSMTreeIndexAbstract;
 import com.arcadedb.index.lsm.LSMTreeIndexBulkLoader;
@@ -539,6 +543,13 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
       }
     }
 
+    // A definition the statement alone gets wrong is refused here, before anything is built, so it reaches the caller as the client
+    // error it is: refused by the index factory inside the build, it came out as the IndexException of a failed build (issue #12809)
+    if (indexType == Schema.INDEX_TYPE.FULL_TEXT)
+      LSMTreeFullTextIndex.LSMTreeFullTextIndexFactoryHandler.checkDefinition(unique, keyTypes, metadata.propertyNames);
+    else if (indexType == Schema.INDEX_TYPE.GEOSPATIAL)
+      LSMTreeGeoIndex.GeoIndexFactoryHandler.checkDefinition(unique, keyTypes);
+
     final List<Bucket> buckets = type.getBuckets(true);
     final Index[] indexes = new Index[buckets.size()];
     final boolean sortedBuild = buildMode == IndexBuildMode.SORTED || isSortedBuildChosenFor(buckets);
@@ -644,6 +655,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           final ReplacedIndexDefinition definition = ReplacedIndexDefinition.of(current);
           current.drop();
           replaced[0] = definition;
+        }
+
+        // The derived name may be taken by the index of the other family on the same properties (issue #13472). Decided here,
+        // under the lock and after the replaced index is dropped, so two builds of the two families cannot both take it. A
+        // name the metadata already carries (a manual one, or the one of an index put back by restoreReplacedIndex) stays
+        if (metadata.typeIndexName == null || metadata.typeIndexName.isEmpty()) {
+          final String derived = LocalDocumentType.defaultIndexName(schema, metadata.typeName, metadata.propertyNames, indexType);
+          if (!derived.equals(LocalDocumentType.defaultIndexName(metadata.typeName, metadata.propertyNames, indexType)))
+            metadata.typeIndexName = derived;
         }
 
         if (deferredUniqueCheck) {
@@ -752,7 +772,9 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
         builtInCallerTransaction = sharesCallerTransaction && !sortedBuild;
       } else
         created = null;
-    } catch (final NeedRetryException e) {
+    } catch (final NeedRetryException | DatabaseIsReadOnlyException e) {
+      // The refusal of a database open in read-only mode reaches the caller as it is, like the one of every other schema
+      // change (issue #14360): wrapped in an IndexException below, a caller could not tell it from a failed build
       if (cleanedUp(cleanedInSession[0], schema, indexes, e)
           && (recoveryMarker[0] == null || recoveryMarker[0].baselineRestored(database)))
         clearRecoveryMarker(recoveryMarker[0], e);
@@ -910,7 +932,15 @@ public class TypeIndexBuilder extends IndexBuilder<TypeIndex> {
           + Arrays.asList(metadata.propertyNames) + "' for type '" + metadata.typeName + "'" + (satisfied ?
           ". It already provides what was requested: use IF NOT EXISTS to make this statement idempotent" :
           ". Drop it first if the definition has to change");
-      throw satisfied ? new EquivalentIndexException(message) : new IllegalArgumentException(message);
+      if (!satisfied)
+        throw new IllegalArgumentException(message);
+      // The name the request asked for, or derives when it names none: an equivalent index under another one is what Neo4j
+      // answers as IndexAlreadyExists, under the same one as an equivalent schema rule (issue #13664)
+      final String requestedName = indexName != null && !indexName.isEmpty() ?
+          indexName :
+          LocalDocumentType.defaultIndexName(metadata.typeName, metadata.propertyNames, indexType);
+      throw new EquivalentIndexException(message, AlreadyExistsException.Kind.INDEX,
+          !requestedName.equals(existingTypeIndex.getName()));
     }
   }
 

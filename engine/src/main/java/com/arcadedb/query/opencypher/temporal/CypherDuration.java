@@ -59,7 +59,7 @@ public class CypherDuration implements CypherTemporalValue {
   private static final BigInteger SECONDS_PER_DAY           = BigInteger.valueOf(86_400L);
   private static final BigInteger NANOS_PER_SECOND_BIG      = BigInteger.valueOf(NANOS_PER_SECOND);
   private static final String[] WHOLE_UNIT_KEYS = { "years", "quarters", "months", "weeks", "days", "hours", "minutes", "seconds" };
-  private static final Set<String> DURATION_KEYS = Set.of("years", "quarters", "months", "weeks", "days", "hours", "minutes", "seconds",
+  static final Set<String> DURATION_KEYS = Set.of("years", "quarters", "months", "weeks", "days", "hours", "minutes", "seconds",
       "milliseconds", "microseconds", "nanoseconds");
 
   private final long months;
@@ -195,10 +195,12 @@ public class CypherDuration implements CypherTemporalValue {
   }
 
   public static CypherDuration fromMap(final Map<String, Object> map) {
+    // The keys are read case-insensitively, as Neo4j reads them (issue #13923)
+    final Map<String, Object> fields = TemporalMapFields.canonicalKeys(map);
     try {
-      return fromMapInternal(map);
+      return fromMapInternal(fields);
     } catch (final ArithmeticException e) {
-      throw new ArithmeticErrorException("Duration fields overflow: " + map);
+      throw new ArithmeticErrorException("Duration fields overflow: " + fields);
     }
   }
 
