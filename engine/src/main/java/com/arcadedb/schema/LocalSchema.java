@@ -28,6 +28,7 @@ import com.arcadedb.database.DocumentValidator;
 import com.arcadedb.database.LocalDatabase;
 import com.arcadedb.database.Document;
 import com.arcadedb.database.MutableDocument;
+import com.arcadedb.database.ReadOnlyScope;
 import com.arcadedb.database.Record;
 import com.arcadedb.database.RecordEventsRegistry;
 import com.arcadedb.database.TransactionContext;
@@ -52,6 +53,7 @@ import com.arcadedb.event.*;
 import com.arcadedb.exception.AlreadyExistsException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.ConfigurationException;
+import com.arcadedb.exception.DatabaseIsReadOnlyException;
 import com.arcadedb.exception.DatabaseMetadataException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -130,6 +132,11 @@ public class LocalSchema implements Schema {
   public static final String                                 DEFAULT_ENCODING              = "UTF-8";
   public static final String                                 SCHEMA_FILE_NAME              = "schema.json";
   public static final String                                 SCHEMA_PREV_FILE_NAME         = "schema.prev.json";
+  /**
+   * The nesting limit of the reader of the schema document, in levels. The default of the JSON library is 255, while the
+   * document is written with no limit and holds values of the users (custom values, defaults), nested as they were set.
+   */
+  public static final int                                    SCHEMA_JSON_NESTING_LIMIT     = 1000;
   public static final String                                 CACHED_COUNT_FILE_NAME_LEGACY = "cached-count.json"; // DEPRECATED FROM v25.2.1
   public static final String                                 STATISTICS_FILE_NAME          = "statistics.json";
   private static final String                                TYPES                         = "types";
@@ -215,6 +222,10 @@ public class LocalSchema implements Schema {
       LSMTreeIndexCompacted.UNIQUE_INDEX_EXT, //
       LSMTreeIndexCompacted.NOTUNIQUE_INDEX_EXT, //
       LSMTreeIndexBloomFilter.FILE_EXT);
+
+  // The statuses an index is taken out of service from, and given back from, by the statements that drop indexes (executeDroppingFiles)
+  private static final IndexInternal.INDEX_STATUS[]          AVAILABLE_ONLY                = { IndexInternal.INDEX_STATUS.AVAILABLE };
+  private static final IndexInternal.INDEX_STATUS[]          UNAVAILABLE_ONLY              = { IndexInternal.INDEX_STATUS.UNAVAILABLE };
 
   final               IndexFactory                           indexFactory                  = new IndexFactory();
   /**
@@ -315,6 +326,12 @@ public class LocalSchema implements Schema {
    * publishes a new generation single-writer.
    */
   private volatile    boolean                                bucketTypeMapsStale           = false;
+  /**
+   * How many times the bucket maps were marked stale. A rebuild resets {@link #bucketTypeMapsStale} only when this has not
+   * moved since it started reading the types: a mark is a plain write that does not wait for a rebuild in flight on another
+   * thread, and a reset over it would lose it (issue #13736).
+   */
+  private final       AtomicLong                             bucketTypeMapsStaleMarks      = new AtomicLong();
   /** Length of the last schema file written, to size the buffer of the next one (issue #10247). */
   private             int                                    lastSchemaFileLength          = 0;
   private             long                                   bucketTypeMapRebuilds         = 0;
@@ -511,6 +528,8 @@ public class LocalSchema implements Schema {
   private             boolean                                loadInRamCompleted            = false;
   // True when the last readConfiguration() built the schema from schema.prev.json instead of schema.json (issue #11224)
   private volatile    boolean                                loadedFromPreviousSchema      = false;
+  // Why the last readConfiguration() could not read the schema, null when it could
+  private volatile    UnreadableSchema                       unreadableSchema;
   // statistics.json reflects the last graceful close: applied once on open, never over live state on a later reload.
   private             boolean                                storedStatisticsApplied     = false;
   private             boolean                                multipleUpdate                = false;
@@ -567,6 +586,7 @@ public class LocalSchema implements Schema {
    */
   private             boolean                                recordingSavePending          = false;
   private final       AtomicLong                             versionSerial                 = new AtomicLong();
+  private final       AtomicLong                             saveRequests                  = new AtomicLong();
   private volatile    UnidirectionalFlag                     unidirectionalFlag;
   private final       AtomicLong                             typesChangeSerial             = new AtomicLong();
   private final       Map<String, FunctionLibraryDefinition> functionLibraries             = new ConcurrentHashMap<>();
@@ -750,9 +770,12 @@ public class LocalSchema implements Schema {
 
       indexEntriesReadAtLoad.clear();
       final boolean schemaRead = readConfiguration();
-      if (!schemaRead && mustKeepPreviousGeneration())
-        throw new SchemaException("Cannot load the schema from '" + SCHEMA_FILE_NAME
-            + "': it could not be read. The previous schema stays in place, see the log for the cause");
+      if (!schemaRead) {
+        if (mustKeepPreviousGeneration())
+          throw new SchemaException("Cannot load the schema from '" + SCHEMA_FILE_NAME
+              + "': it could not be read. The previous schema stays in place, see the log for the cause");
+        throw unreadableSchemaFailure();
+      }
 
       // Only over a schema read whole: not one read from schema.prev.json (it can predate the last indexes created, whose files
       // are no leftovers), and not one whose read failed part-way, which leaves only the index entries parsed before the error
@@ -1565,9 +1588,12 @@ public class LocalSchema implements Schema {
       for (final Component component : loaded)
         component.onAfterLoad();
 
-      if (!readConfiguration() && mustKeepPreviousGeneration())
-        throw new SchemaException("Cannot refresh the schema from '" + SCHEMA_FILE_NAME
-            + "': it could not be read. The previous schema stays in place, see the log for the cause");
+      if (!readConfiguration()) {
+        if (mustKeepPreviousGeneration())
+          throw new SchemaException("Cannot refresh the schema from '" + SCHEMA_FILE_NAME
+              + "': it could not be read. The previous schema stays in place, see the log for the cause");
+        throw unreadableSchemaFailure();
+      }
 
       // ...and every schema hook runs AFTER it, because those read what readConfiguration() just set on the index
       // metadata (a vector index loads its vectors only once its dimensions are known).
@@ -2796,16 +2822,23 @@ public class LocalSchema implements Schema {
       // sub-index before it dropped and saved - the wrapper kept covering a subset of the buckets, and the records of the others
       // were invisible to it. Everything that can refuse is asked before the first change
       final List<Integer> fileIds = new ArrayList<>();
+      final List<IndexInternal> subIndexes = new ArrayList<>();
       for (final String indexName : indexNames) {
         checkIndexIsNotBackingAConstraint(indexName);
         final IndexInternal index = lookupIndex(indexName);
-        if (index != null)
+        if (index != null) {
           fileIds.addAll(index.getFileIds());
+          // a type index is dropped through its sub-indexes, which are the ones a compaction holds: getIndexesOnBuckets() lists every one
+          if (index instanceof TypeIndex typeIndex)
+            subIndexes.addAll(Arrays.asList(typeIndex.getIndexesOnBuckets()));
+          else
+            subIndexes.add(index);
+        }
       }
 
       executeDroppingFiles(
           indexNames.size() == 1 ? "drop the index '" + indexNames.iterator().next() + "'" : "drop the indexes " + indexNames,
-          fileIds, () -> {
+          fileIds, fileIds, subIndexes, () -> {
             for (final String indexName : indexNames)
               dropIndexInternal(indexName);
             return null;
@@ -3591,10 +3624,7 @@ public class LocalSchema implements Schema {
       }
     }
 
-    if (timeSeriesMaintenanceScheduler != null) {
-      timeSeriesMaintenanceScheduler.shutdown();
-      timeSeriesMaintenanceScheduler = null;
-    }
+    shutdownTimeSeriesMaintenance();
 
     // A READ_ONLY handle writes nothing to the directory: its counters are those of its open, and a read-write process may have
     // committed since, so writing them back would rewind the writer's record counts (#10507)
@@ -3626,6 +3656,14 @@ public class LocalSchema implements Schema {
     if (timeSeriesMaintenanceScheduler == null)
       timeSeriesMaintenanceScheduler = new TimeSeriesMaintenanceScheduler();
     return timeSeriesMaintenanceScheduler;
+  }
+
+  /** Stops the automatic maintenance of every TIMESERIES type, and releases the threads of the scheduler. */
+  private synchronized void shutdownTimeSeriesMaintenance() {
+    if (timeSeriesMaintenanceScheduler != null) {
+      timeSeriesMaintenanceScheduler.shutdown();
+      timeSeriesMaintenanceScheduler = null;
+    }
   }
 
   /** Stops the automatic maintenance of a TIMESERIES type, without starting a scheduler only to find nothing scheduled in it. */
@@ -3799,6 +3837,37 @@ public class LocalSchema implements Schema {
   public void dropType(final String typeName) {
     database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
 
+    // A RENAME OF THE TYPE MOVES ITS FILES OUTSIDE THE WRITE LOCK, SO THE ONLY LOCK THAT KEEPS A DROP FROM RUNNING IN THE MIDDLE OF THOSE
+    // MOVES IS THE ONE OF THE TYPE: A DROP THAT DID TORE DOWN THE TYPE AND ITS BUCKETS, AND THE RENAME THEN PUBLISHED THE TYPE UNDER THE NEW
+    // NAME WITH NONE OF THEM (#14340). TAKEN BEFORE THE WRITE LOCK, THE ORDER THE RENAME TAKES THEM IN
+    while (true) {
+      final LocalDocumentType type = getTypeOrNull(typeName);
+      if (type == null) {
+        // NO SUCH TYPE: REFUSED AS EVER
+        dropTypeNotRenaming(typeName);
+        return;
+      }
+
+      if (bucketMapsWriter == Thread.currentThread()) {
+        // INSIDE A SCHEMA FRAME, SO HOLDING THE WRITE LOCK THAT A RENAME NEEDS TO GO ON: WAITING FOR IT HERE WOULD WAIT FOR EACH OTHER
+        if (!type.renameLock.tryLock())
+          throw new SchemaException("Cannot drop the type '" + type.getName() + "': it is being renamed. Retry when the rename is done");
+      } else
+        type.renameLock.lock();
+      try {
+        // THE NAME CAN HAVE BEEN GIVEN TO ANOTHER TYPE WHILE THE RENAME WAS RUNNING: THE ONE THIS CALL LOCKED IS NOT THE ONE IT WOULD DROP
+        if (getTypeOrNull(typeName) == type) {
+          dropTypeNotRenaming(typeName);
+          return;
+        }
+      } finally {
+        type.renameLock.unlock();
+      }
+    }
+  }
+
+  /** The drop of the type, called with the rename lock of the type held (or with no type of that name, which it refuses). */
+  private void dropTypeNotRenaming(final String typeName) {
     // A CHEAP EARLY-OUT ONLY: THE DECISION THAT COUNTS IS THE ONE REPEATED INSIDE THE CALLBACK, UNDER THE WRITE LOCK
     // (#9978). A view or an aggregate registered on this type after this check and before the lock below is taken would
     // otherwise be left naming a type the drop then removes - the shape #7672 fixed on dropProperty
@@ -3832,8 +3901,9 @@ public class LocalSchema implements Schema {
         // probed here, and the locks of the index files taken once, up front, so the drops below re-acquire what is held
         final List<Integer> filesOfTheDrop = new ArrayList<>();
         final List<Integer> indexFilesOfTheDrop = new ArrayList<>();
-        collectFilesOfTheDrop(type, filesOfTheDrop, indexFilesOfTheDrop);
-        executeDroppingFiles("drop the type '" + type.getName() + "'", filesOfTheDrop, indexFilesOfTheDrop, () -> {
+        final List<IndexInternal> subIndexesOfTheDrop = new ArrayList<>();
+        collectFilesOfTheDrop(type, filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop);
+        executeDroppingFiles("drop the type '" + type.getName() + "'", filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop, () -> {
           dropTypeInternal(type, typeName, canonicalTypeName);
           return null;
         });
@@ -3871,13 +3941,14 @@ public class LocalSchema implements Schema {
 
     final List<Integer> filesOfTheDrop = new ArrayList<>();
     final List<Integer> indexFilesOfTheDrop = new ArrayList<>();
+    final List<IndexInternal> subIndexesOfTheDrop = new ArrayList<>();
     final LocalDocumentType backingType = getTypeOrNull(backingTypeName);
     if (backingType != null) {
       // #12318: a sub type linked to the backing type before #11204 can hold an index on a property only the backing type declares
       checkNoSubTypeIndexLosesItsProperty(backingType);
-      collectFilesOfTheDrop(backingType, filesOfTheDrop, indexFilesOfTheDrop);
+      collectFilesOfTheDrop(backingType, filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop);
     }
-    return executeDroppingFiles(statement, filesOfTheDrop, indexFilesOfTheDrop, mutation);
+    return executeDroppingFiles(statement, filesOfTheDrop, indexFilesOfTheDrop, subIndexesOfTheDrop, mutation);
   }
 
   /**
@@ -4049,7 +4120,8 @@ public class LocalSchema implements Schema {
    * because their locks are taken up front. An index naming a type that does not exist is refused here: the drop of it would
    * fail on that name after the sub types were unlinked.
    */
-  private void collectFilesOfTheDrop(final LocalDocumentType type, final List<Integer> files, final List<Integer> indexFiles) {
+  private void collectFilesOfTheDrop(final LocalDocumentType type, final List<Integer> files, final List<Integer> indexFiles,
+      final List<IndexInternal> subIndexes) {
     final Set<Integer> ownBucketIds = new HashSet<>(type.getBucketIds(false));
     final Collection<TypeIndex> declared = type.getAllIndexes(false);
     for (final TypeIndex index : type.getAllIndexes(true)) {
@@ -4066,6 +4138,7 @@ public class LocalSchema implements Schema {
             throw new SchemaException("Cannot drop the type '" + type.getName() + "': its index '" + subIndex.getName()
                 + "' names the type '" + subIndex.getTypeName() + "', which does not exist. Nothing was changed");
           indexFiles.addAll(subIndex.getFileIds());
+          subIndexes.add(subIndex);
         }
     }
     files.addAll(indexFiles);
@@ -4162,8 +4235,91 @@ public class LocalSchema implements Schema {
    */
   public <RET> RET executeDroppingFiles(final String statement, final Collection<Integer> filesToProbe,
       final Collection<Integer> filesToLock, final Callable<RET> mutation) {
+    return executeDroppingFiles(statement, filesToProbe, filesToLock, List.of(), mutation);
+  }
+
+  /**
+   * As {@link #executeDroppingFiles(String, Collection, Collection, Callable)} for a statement that drops indexes: every one of
+   * {@code indexesToDrop} (the bucket-level indexes, not the type indexes that wrap them) is taken out of service before the mutation
+   * starts, and a compaction that holds one of them refuses the whole statement before it changes anything.
+   * <p>
+   * {@link TypeIndex#drop} takes the sub-indexes of ONE index and refuses with a {@link NeedRetryException} when one of them is being
+   * compacted, which is a refusal of that index only: asked one index at a time, it came after the sub types of a dropped type were
+   * unlinked, after the first index of {@code TRUNCATE TYPE} or {@code DROP INDEX *} was gone, and the schema was saved in that state.
+   * A compaction is scheduled by the commit of any writer, so no statement can know beforehand that none is.
+   */
+  public <RET> RET executeDroppingFiles(final String statement, final Collection<Integer> filesToProbe,
+      final Collection<Integer> filesToLock, final Collection<? extends IndexInternal> indexesToDrop, final Callable<RET> mutation) {
+    // BEFORE THE FIRST STATE CHANGE OF THE MUTATION, WHICH CAN BE ONE OF AN OBJECT IT DOES NOT RESTORE WHEN THE SCHEMA FRAME REFUSES IT
+    // LATER: A TypeIndex TAKES ITS SUB-INDEXES OUT OF SERVICE BEFORE IT ASKS THE SCHEMA TO DROP THEM (issue #14360), and so does the
+    // taking of the indexes below
+    requireReadWriteMode(statement);
     requireFilesCanBeDeleted(statement, filesToProbe);
-    return database.executeLockingFiles(filesToLock, mutation);
+    final List<IndexInternal> taken = takeIndexesOutOfServiceForDrop(statement, indexesToDrop);
+    try {
+      return database.executeLockingFiles(filesToLock, mutation);
+    } finally {
+      giveBackIndexes(taken);
+    }
+  }
+
+  /**
+   * Takes out of service (AVAILABLE to UNAVAILABLE), before the first change of a statement, every index it is going to drop. An
+   * index that is out of service already is accepted as it is, as {@link TypeIndex#drop} accepts it, and is not given back by
+   * {@link #giveBackIndexes}.
+   *
+   * @return the indexes this call took out of service
+   *
+   * @throws NeedRetryException when one of the indexes is being compacted: the ones taken are given back, nothing was changed
+   */
+  private List<IndexInternal> takeIndexesOutOfServiceForDrop(final String statement, final Collection<? extends IndexInternal> indexes) {
+    final List<IndexInternal> taken = new ArrayList<>(indexes.size());
+    for (final IndexInternal index : indexes) {
+      if (index.setStatus(AVAILABLE_ONLY, IndexInternal.INDEX_STATUS.UNAVAILABLE))
+        taken.add(index);
+      else if (!index.setStatus(UNAVAILABLE_ONLY, IndexInternal.INDEX_STATUS.UNAVAILABLE)) {
+        giveBackIndexes(taken);
+        throw new NeedRetryException("Cannot " + statement + " because the index '"
+            + (index.getTypeIndex() != null ? index.getTypeIndex().getName() : index.getName())
+            + "' is being compacted. Nothing was changed: retry the statement once the compaction is over");
+      }
+    }
+    return taken;
+  }
+
+  /**
+   * Gives back the indexes {@link #takeIndexesOutOfServiceForDrop} took and the statement did not drop. Not the sub-indexes of a type
+   * index whose drop has started ({@link TypeIndex#isDropping()}): a drop that fails past its first sub-index leaves the survivors out
+   * of service on purpose, the wrapper answers no query until the drop is run again, and a survivor given back could be taken by a
+   * compaction that refuses that run.
+   */
+  private void giveBackIndexes(final List<IndexInternal> taken) {
+    for (final IndexInternal index : taken) {
+      final TypeIndex typeIndex = index.getTypeIndex();
+      if (typeIndex != null && typeIndex.isDropping())
+        continue;
+
+      if (lookupIndex(index.getName()) == index)
+        index.setStatus(UNAVAILABLE_ONLY, IndexInternal.INDEX_STATUS.AVAILABLE);
+    }
+  }
+
+  /**
+   * Refuses, before anything changes, a statement that creates, moves or deletes files of a database open in read-only mode: that
+   * handle owns nothing of its directory, and the schema it would then write is never saved (issue #14360). The one test of the mode
+   * for every door a schema change takes: {@link #recordFileChanges}, {@link #executeDroppingFiles} and the rename of a type, which
+   * moves its files before it opens a frame. Never refuses while the schema is being loaded: that is no change of it, and
+   * {@link #recordFileChanges} does not frame it either.
+   *
+   * @param statement what the statement does, for the message: "drop the index 'T[p]'"
+   *
+   * @throws DatabaseIsReadOnlyException when the database is open in read-only mode
+   */
+  void requireReadWriteMode(final String statement) {
+    if (database.getMode() == ComponentFile.MODE.READ_ONLY && !readingFromFile && loadInRamCompleted)
+      throw new DatabaseIsReadOnlyException("Cannot " + statement + ": the database is open in read-only mode");
+    if (!readingFromFile && loadInRamCompleted)
+      ReadOnlyScope.checkWrite(statement);
   }
 
   /**
@@ -4686,16 +4842,18 @@ public class LocalSchema implements Schema {
         // issue #10589: the files of the indexes and of the bucket are probed before the first index is dropped
         final List<String> indexNames = new ArrayList<>();
         final List<Integer> indexFileIds = new ArrayList<>();
+        final List<IndexInternal> bucketIndexes = new ArrayList<>();
         for (final IndexInternal idx : new ArrayList<>(indexMap.values()))
           if (idx.getAssociatedBucketId() == bucket.getFileId()) {
             indexNames.add(idx.getName());
             indexFileIds.addAll(idx.getFileIds());
+            bucketIndexes.add(idx);
           }
 
         final List<Integer> filesOfTheDrop = new ArrayList<>(indexFileIds);
         filesOfTheDrop.add(bucket.getFileId());
 
-        executeDroppingFiles("drop the bucket '" + bucketName + "'", filesOfTheDrop, indexFileIds, () -> {
+        executeDroppingFiles("drop the bucket '" + bucketName + "'", filesOfTheDrop, indexFileIds, bucketIndexes, () -> {
           for (final String indexName : indexNames)
             dropIndexInternal(indexName);
 
@@ -4991,7 +5149,7 @@ public class LocalSchema implements Schema {
     if (graph == published.types()) {
       retireTimeSeriesTypesOf(graph);
       // the bucket maps describe the graph being emptied: rebuilt from the new one as it is assembled
-      bucketTypeMapsStale = true;
+      markBucketTypeMapsStale();
     }
     graph.clear();
     if (isStagingPublication())
@@ -5003,7 +5161,10 @@ public class LocalSchema implements Schema {
 
     boolean saveConfiguration = false;
     boolean readable = true;
+    // Whether the previous copy was read (or tried) already: it is then no way out of a failure, and is not offered as one
+    boolean previousCopyTried = false;
     schemaReadFromPreviousCopy = false;
+    unreadableSchema = null;
     try {
       File file = new File(databasePath + File.separator + SCHEMA_FILE_NAME);
       final File prevFile = new File(databasePath + File.separator + SCHEMA_PREV_FILE_NAME);
@@ -5014,12 +5175,13 @@ public class LocalSchema implements Schema {
 
         LogManager.instance().log(this, Level.WARNING, "Could not find schema file, loading the previous version saved");
         loadedFromPreviousSchema = true;
+        previousCopyTried = true;
       }
 
       JSONObject root;
       try (final FileInputStream fis = new FileInputStream(file)) {
         final String fileContent = FileUtils.readStreamAsString(fis, encoding);
-        root = new JSONObject(fileContent);
+        root = parseSchemaJSON(fileContent);
         schemaReadFromPreviousCopy = file == prevFile;
       } catch (final Exception e) {
         // The primary schema.json is non-empty but unparseable: this is the classic "server killed in the middle of a
@@ -5030,8 +5192,9 @@ public class LocalSchema implements Schema {
           LogManager.instance().log(this, Level.WARNING,
               "Schema file '%s' is corrupt (%s), loading the previous version saved in '%s'", null, file.getName(),
               e.getMessage(), prevFile.getName());
+          previousCopyTried = true;
           try (final FileInputStream fis = new FileInputStream(prevFile)) {
-            root = new JSONObject(FileUtils.readStreamAsString(fis, encoding));
+            root = parseSchemaJSON(FileUtils.readStreamAsString(fis, encoding));
           }
           loadedFromPreviousSchema = true;
           schemaReadFromPreviousCopy = true;
@@ -5292,6 +5455,7 @@ public class LocalSchema implements Schema {
                       // the full ancestor chain: reading it as anything else would make put/remove miss them.
                       index = new LSMTreeGeoIndex((LSMTreeIndex) index, precision, GeoIndexMetadata.readTokenization(indexJSON),
                           GeoIndexMetadata.readPlanar(indexJSON));
+                      ((LSMTreeGeoIndex) index).setBoundedDetail(GeoIndexMetadata.readBoundedDetail(indexJSON));
                       publishIndexDuringLoad(registeredName, index);
                     } else if (configuredIndexType.equalsIgnoreCase(Schema.INDEX_TYPE.LSM_SPARSE_VECTOR.toString())) {
                       final LSMSparseVectorIndexMetadata sparseMeta = new LSMSparseVectorIndexMetadata(typeName, properties, -1);
@@ -5580,16 +5744,21 @@ public class LocalSchema implements Schema {
 
     } catch (final Exception e) {
       readable = false;
-      LogManager.instance().log(this, Level.SEVERE,
-          mustKeepPreviousGeneration() ? "Error on loading schema. The previous schema stays in place" :
-              "Error on loading schema. The schema will be reset", e);
+      // What the load that asked reports to the operator. The previous copy is offered only when it reads back as a schema document
+      unreadableSchema = new UnreadableSchema(e, !previousCopyTried && isWholeSchema(getPreviousSchemaCopyFile()));
+      final boolean previousGenerationStays = mustKeepPreviousGeneration();
+      LogManager.instance().log(this, Level.SEVERE, "Error on loading schema. %s", e,
+          previousGenerationStays ? "The previous schema stays in place" : "The database is not opened");
+      // With nothing published, the maintenance the types read before the failure scheduled has no schema left to serve
+      if (!previousGenerationStays)
+        shutdownTimeSeriesMaintenance();
     } finally {
       readingFromFile = false;
       loadInRamCompleted = true;
 
       // Never over a schema file that could not be read: what is in memory is the fragment that got as far as the
       // error, and writing it out would destroy the file the operator has to fix (issue #8230).
-      if (dirtyGeneration.get() > savedGeneration && (readable || !mustKeepPreviousGeneration()))
+      if (dirtyGeneration.get() > savedGeneration && readable)
         saveConfiguration();
 
       // NO WRITER CHECK (issue #13696): EVERY CALLER (load(), loadIncremental()) RUNS INSIDE A STAGED PUBLICATION, SO ON THIS
@@ -5601,13 +5770,57 @@ public class LocalSchema implements Schema {
   }
 
   /**
-   * Whether a schema file that could not be read must stop the load in flight rather than be published (issue
-   * #8230): true when there is a published generation to protect, so a bad file cannot replace a good schema with
-   * an empty or half-built one. A load with no previous generation - the first open of a database - has nothing to
-   * lose and goes on with the reset schema, as it always has.
+   * Whether a schema file that could not be read leaves a published generation in place (issue #8230): true when there is one
+   * to protect. It decides what the load that stopped reports; every load stops on a schema file that could not be read, the
+   * first open of a database included, which used to go on with an empty schema.
    */
   private boolean mustKeepPreviousGeneration() {
     return isStagingPublication() && !published.types().isEmpty();
+  }
+
+  /**
+   * Why the last {@link #readConfiguration()} could not read the schema, and whether {@code schema.prev.json} is on offer as the
+   * way out: it is not when it was read already, or when it does not read back as a schema document.
+   */
+  private record UnreadableSchema(Exception cause, boolean previousCopyOffered) {
+  }
+
+  /**
+   * The failure of a load that could not read {@code schema.json} and has no published generation to leave in place: the
+   * database is not opened. It says where the previous version of the schema is, when there is one, and what to do with it.
+   */
+  private DatabaseMetadataException unreadableSchemaFailure() {
+    final UnreadableSchema failure = unreadableSchema;
+    final Exception cause = failure != null ? failure.cause() : null;
+
+    final StringBuilder message = new StringBuilder("Cannot load the schema of database '").append(database.getName())
+        .append("': the file '").append(configurationFile).append("' cannot be read");
+    if (cause != null) {
+      message.append(" (").append(cause.getMessage());
+      if (cause.getCause() != null && cause.getCause().getMessage() != null)
+        message.append(": ").append(cause.getCause().getMessage());
+      message.append(')');
+    }
+    message.append(". ");
+
+    if (failure != null && failure.previousCopyOffered())
+      message.append("The previous version of the schema in '").append(getPreviousSchemaCopyFile())
+          .append("' can be used instead: close the database, keep a copy of '").append(SCHEMA_FILE_NAME).append("', copy '")
+          .append(SCHEMA_PREV_FILE_NAME).append("' over it and open the database again. It is read with the same checks, and the open "
+              + "reports why if it cannot be read either");
+    else
+      message.append("There is no usable previous version of the schema ('").append(SCHEMA_PREV_FILE_NAME).append("')");
+
+    return new DatabaseMetadataException(message.toString(), cause);
+  }
+
+  /**
+   * Parses a schema document ({@code schema.json}, {@code schema.prev.json}, or the document a replica receives) with the nesting
+   * limit of {@link #SCHEMA_JSON_NESTING_LIMIT}: the document is written without one, so a value of a user nested past the default
+   * of the JSON library would otherwise make a file the engine itself wrote unreadable.
+   */
+  public static JSONObject parseSchemaJSON(final String schema) {
+    return new JSONObject(schema, SCHEMA_JSON_NESTING_LIMIT);
   }
 
   /**
@@ -5966,6 +6179,16 @@ public class LocalSchema implements Schema {
 
           final JSONObject funcsJSON = libraryJSON.getJSONObject("functions");
           for (final String funcName : funcsJSON.keySet()) {
+            // A function named like a built-in is never the one a call runs: the schema still loads, without it
+            if (FunctionLibraryFactory.isBuiltInName(libraryName, funcName)) {
+              if (source == SchemaMemberSource.IMPORTED_FILE)
+                ++failures;
+              LogManager.instance().log(this, Level.WARNING,
+                  "Skipped function '%s.%s' of the loaded schema: the name is already used by a built-in function", null, libraryName,
+                  funcName);
+              continue;
+            }
+
             final JSONObject funcJSON = funcsJSON.getJSONObject(funcName);
             final String[] params = funcJSON.getJSONArray("parameters").toListOfStrings().toArray(new String[0]);
             library.registerFunction(FunctionLibraryFactory.createFunction(database, language, funcName,
@@ -6272,6 +6495,7 @@ public class LocalSchema implements Schema {
    * @throws IOException when the file could not be written
    */
   private synchronized boolean writeConfiguration(final boolean ignoreOpenTransaction) throws IOException {
+    saveRequests.incrementAndGet();
     refreshBucketTypeMap();
 
     // A SCHEMA CHANGE MADE THROUGH THE JAVA API NEVER GOES THROUGH A COMMAND: MOVE THE MODIFICATION COUNTER HERE TOO, SO
@@ -6569,6 +6793,13 @@ public class LocalSchema implements Schema {
     if (library instanceof PolyglotFunctionLibraryDefinition)
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
 
+    // Only a library written to the schema file (the early return above took every library of native Java code) holds functions
+    // with the names DEFINE FUNCTION may take. A native Java library is the application's own, and a name of it that a built-in
+    // answers is simply answered by the built-in. The typed reference reads the elements of the raw type as functions
+    final FunctionLibraryDefinition<?> typedLibrary = library;
+    for (final FunctionDefinition function : typedLibrary.getFunctions())
+      FunctionLibraryFactory.checkNotBuiltInName(library.getName(), function.getName());
+
     recordFileChanges(() -> {
       if (functionLibraries.putIfAbsent(library.getName(), library) != null)
         throw new AlreadyExistsException(AlreadyExistsException.Kind.FUNCTION_LIBRARY,
@@ -6630,6 +6861,8 @@ public class LocalSchema implements Schema {
     // call to this public method is no way around it.
     if (function instanceof PolyglotFunctionDefinition)
       database.checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SECURITY);
+    // A call by the name of a built-in always runs the built-in, so a function defined under it would never be called
+    FunctionLibraryFactory.checkNotBuiltInName(libraryName, function.getName());
     recordFileChanges(() -> {
       final FunctionLibraryDefinition existing = functionLibraries.get(libraryName);
       if (existing != null) {
@@ -6873,6 +7106,16 @@ public class LocalSchema implements Schema {
     return versionSerial.get();
   }
 
+  /**
+   * How many times a change of this schema asked for it to be saved, whether the file was written or not. {@link #getVersion()} moves
+   * only when the file is written, which a transaction in progress postpones to its commit, so inside a transaction the version cannot
+   * tell that a statement changed the schema and this can (issue #14550). A change that asks for no save (a statement that finds the
+   * schema as it wants it) leaves it where it was.
+   */
+  public long getSaveRequests() {
+    return saveRequests.get();
+  }
+
   public synchronized void update(final JSONObject newSchema) throws IOException {
     // Validate before touching either file: getLong() throws on a non-numeric or explicitly null value, and a
     // rejected schema must leave both generations exactly as they were. An ABSENT version keeps the current one,
@@ -7040,7 +7283,7 @@ public class LocalSchema implements Schema {
     if (!file.exists() || file.length() == 0)
       return false;
     try (final FileInputStream fis = new FileInputStream(file)) {
-      final JSONObject root = new JSONObject(FileUtils.readStreamAsString(fis, encoding));
+      final JSONObject root = parseSchemaJSON(FileUtils.readStreamAsString(fis, encoding));
       // A member that is there but not an object throws, which the catch below reads as "not whole" too
       return root.has("schemaVersion") && root.getJSONObject("settings", null) != null && root.getJSONObject(TYPES, null) != null;
     } catch (final Exception e) {
@@ -7101,6 +7344,10 @@ public class LocalSchema implements Schema {
         throw new DatabaseOperationException("Error on updating the schema", e);
       }
     }
+
+    // A DATABASE OPEN IN READ-ONLY MODE OWNS NOTHING OF ITS DIRECTORY: A SCHEMA CHANGE THROUGH THE JAVA API USED TO CREATE FILES THERE AND, FOR A
+    // DROP, DELETE THE FILES OF THE TYPE OR THE INDEX (THE SQL STATEMENTS AND THE RECORD WRITES WERE REFUSED, THIS WAS NOT)
+    requireReadWriteMode("change the schema");
 
     // READ AND MARKED UNDER THE WRITE LOCK, INSIDE THE CALLBACK BELOW (issue #11040): read before the lock, it is stale by
     // the time a caller that waited for the lock decides whether to restore it
@@ -7181,7 +7428,7 @@ public class LocalSchema implements Schema {
                 // A change that failed part way may have attached or detached a bucket that a hook reported before the
                 // failure: the bucket maps are rebuilt from the types, as every save used to, rather than trusted, at once, so no
                 // lock-free reader resolves a bucket to a type through an entry the failed change left behind (issue #10247)
-                bucketTypeMapsStale = true;
+                markBucketTypeMapsStale();
                 try {
                   rebuildBucketTypeMap();
                 } catch (final RuntimeException e) {
@@ -7741,13 +7988,22 @@ public class LocalSchema implements Schema {
     if (isStagingPublication())
       stagedBucketOwners.remove(bucket.getFileId(), type);
     else
-      bucketTypeMapsStale = true;
+      markBucketTypeMapsStale();
   }
 
   /** A change of the buckets a type involves without owning them that only a full rebuild follows (issue #10247). */
   void bucketMembershipChanged() {
     if (!isStagingPublication())
-      bucketTypeMapsStale = true;
+      markBucketTypeMapsStale();
+  }
+
+  /**
+   * Marks the published bucket maps stale. The mark is counted before the flag is raised, which is what lets a rebuild that
+   * was reading the types while the mark arrived tell that its maps are older than the mark (issue #13736).
+   */
+  private void markBucketTypeMapsStale() {
+    bucketTypeMapsStaleMarks.incrementAndGet();
+    bucketTypeMapsStale = true;
   }
 
   /**
@@ -7844,6 +8100,8 @@ public class LocalSchema implements Schema {
    */
   private Map<Integer, LocalDocumentType>[] rebuildBucketTypeMap() {
     typesChanged();
+    // READ BEFORE THE TYPES ARE: A MARK COUNTED AFTER THIS MAY DESCRIBE A CHANGE THE MAPS BELOW DO NOT HOLD (issue #13736)
+    final long staleMarks = bucketTypeMapsStaleMarks.get();
     final Map<Integer, LocalDocumentType>[] maps = computeBucketTypeMaps();
 
     if (isStagingPublication()) {
@@ -7854,7 +8112,19 @@ public class LocalSchema implements Schema {
     }
 
     published = new SchemaState(published.types(), maps[0], maps[1]);
-    bucketTypeMapsStale = false;
+    // AGAIN ONCE THE MAPS ARE VISIBLE: AN ANSWER DERIVED FROM THE PREVIOUS MAPS AFTER THE FIRST MOVE (THE PER-BUCKET
+    // PERMISSIONS OF A PRINCIPAL) WOULD OTHERWISE CARRY THE CURRENT SERIAL AND NEVER BE DERIVED AGAIN
+    typesChanged();
+    // THE MAPS ARE CURRENT ONLY IF NOTHING MARKED THEM STALE WHILE THEY WERE BEING BUILT. A mark made outside a frame (a type
+    // rename moving its files before its frame opens) does not wait for this rebuild, and resetting the flag over it would
+    // publish the maps of before the change as current, with nothing left to say they are not. Left stale, the next lookup or
+    // refresh rebuilds them. The mark counts first and raises the flag second, so a mark that lands after the reset below is
+    // either seen by the comparison that follows it, or raises the flag after it (issue #13736)
+    if (bucketTypeMapsStaleMarks.get() == staleMarks) {
+      bucketTypeMapsStale = false;
+      if (bucketTypeMapsStaleMarks.get() != staleMarks)
+        bucketTypeMapsStale = true;
+    }
     ++bucketTypeMapRebuilds;
     requestColumnarReconcile();
     return maps;

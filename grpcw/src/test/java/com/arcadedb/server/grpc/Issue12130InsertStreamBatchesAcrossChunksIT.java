@@ -79,8 +79,8 @@ public class Issue12130InsertStreamBatchesAcrossChunksIT extends BaseGrpcServerT
     if (typeName != null)
       command("DROP TYPE " + typeName + " IF EXISTS UNSAFE");
     if (channel != null) {
-      // shutdownNow: an InsertBidirectional half-closed without COMMIT is rolled back but never completed by the server, and
-      // would otherwise hold the server's shutdown until its grace period runs out
+      // shutdownNow: an InsertBidirectional a test leaves open (never half-closed, e.g. after a failed assertion) would
+      // otherwise hold the server's shutdown until its grace period runs out
       channel.shutdownNow();
       channel.awaitTermination(5, TimeUnit.SECONDS);
     }

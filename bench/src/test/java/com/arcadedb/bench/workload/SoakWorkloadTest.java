@@ -253,7 +253,7 @@ class SoakWorkloadTest {
     // the run's 30 min step and 120 min case cap would cut the soak: it gets its own step, and a case cap that holds it
     final BenchRunner runner = new BenchRunner(3, 1, Duration.ofMinutes(30), Duration.ofMinutes(30), Duration.ofMinutes(120));
     assertThat(runner.stepLimitOf(soak)).isEqualTo(Duration.ofMinutes(150));
-    assertThat(runner.caseLimitOf(soak)).isEqualTo(Duration.ofMinutes(180));
+    assertThat(runner.caseLimitOf(soak, Scale.M)).isEqualTo(Duration.ofMinutes(180));
   }
 
   @Test

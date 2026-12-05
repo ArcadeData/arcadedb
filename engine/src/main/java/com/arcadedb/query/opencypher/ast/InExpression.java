@@ -494,9 +494,17 @@ public class InExpression implements BooleanExpression {
    * parameter is not one: it is one object already, which {@link #lookupFor} recognizes on its own.
    */
   private static boolean isConstantPerExecution(final List<Expression> list) {
-    if (list.size() != 1)
-      return false;
-    final Expression rightSide = list.get(0);
+    return list.size() == 1 && isConstantList(list.get(0));
+  }
+
+  /**
+   * Whether {@code rightSide}, the whole right side of an IN, gives the same list on every row of an execution and is built only
+   * from literals, parameters, the {@link #PURE_EXPRESSIONS} and the {@link #PURE_FUNCTIONS}: {@code range(1, 3)},
+   * {@code [1, 2] + [3]}, {@code [x IN range(1, 3) | x * 10]}. The rule this node evaluates such a right side once per execution
+   * by, shared with the planner, which seeks an index with it (issue #11890). Its items are numbers, texts, booleans or what the
+   * parameters hold: none of the {@link #PURE_FUNCTIONS} builds a Cypher temporal. A bare parameter is not one.
+   */
+  public static boolean isConstantList(final Expression rightSide) {
     if (rightSide instanceof ListExpression literal && onlyLiteralsAndParameters(literal))
       return true;
     if (!(rightSide instanceof ListExpression) && !(rightSide instanceof ListComprehensionExpression)
@@ -566,6 +574,59 @@ public class InExpression implements BooleanExpression {
         return (long) asDouble;
     }
     return null;
+  }
+
+  /**
+   * Whether {@code x IN rightSide} is answered in constant time per record by the filter of a scan that reads a property indexed
+   * with {@code keyType}: a range from its bounds, any other list from the hash {@link ListLookup} builds of it once the filter has
+   * met it twice. A scan that trades a long computed list for a seek asks this first, as the filter otherwise pays the walk of the
+   * list for every record it reads (issue #13966). That takes:
+   * <ul>
+   * <li>a right side the filter does not build again for every record: a pure one it evaluates once per execution
+   * ({@link #isConstantList}), or a variable or a parameter, whose list is the same object on every record. A comprehension that reads the row
+   * ({@code [x IN range(0, 9) | x + n.offset]}) is built anew for every record;</li>
+   * <li>a range for any property but a {@code DOUBLE}, {@code FLOAT} or {@code DECIMAL} one, whose values from {@code 2^53} up
+   * {@link #rangeMembership} leaves to the walk;</li>
+   * <li>a list of texts only for a {@code STRING} property, or of booleans and numbers {@link #hashKey} keys only for an integral
+   * or boolean one. A list holding a null, a NaN, a fraction, a temporal, a list or a map, mixing texts with other values, or of
+   * another kind than the values of the property (a text meeting a number is compared as the declared property stores it), is
+   * walked for every record instead, at a cost of its length.</li>
+   * </ul>
+   * Walks the list once and allocates nothing for a collection.
+   *
+   * @param rightSide the whole right side of the IN
+   * @param listValue its value, a list
+   * @param keyType   the type of the property the index keys, null when unknown: only a range is answered then
+   */
+  public static boolean isAnsweredInConstantTime(final Expression rightSide, final Object listValue, final Type keyType) {
+    if (listValue instanceof LongRangeList)
+      // A fractional property can hold a number from 2^53 up, which rangeMembership leaves to the walk of the range
+      return keyType != Type.DOUBLE && keyType != Type.FLOAT && keyType != Type.DECIMAL;
+    if (keyType == null || !(rightSide instanceof VariableExpression) && !(rightSide instanceof ParameterExpression) && !isConstantList(
+        rightSide))
+      return false;
+    boolean hasText = false;
+    boolean hasNonText = false;
+    for (final Object element : listOperand(listValue)) {
+      if (element instanceof String text) {
+        if (ListLookup.hasIsolatedSurrogate(text))
+          return false;
+        hasText = true;
+      } else if (hashKey(element) == null)
+        return false;
+      else
+        hasNonText = true;
+      if (hasText && hasNonText)
+        return false;
+    }
+    if (hasText)
+      return keyType == Type.STRING;
+    if (hasNonText)
+      return switch (keyType) {
+        case LONG, INTEGER, SHORT, BYTE, BOOLEAN -> true;
+        default -> false;
+      };
+    return true;
   }
 
   /**
