@@ -24,6 +24,8 @@ import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.opencypher.executor.DeletedEntityMarker;
 import com.arcadedb.query.opencypher.query.OpenCypherQueryEngine;
+import com.arcadedb.query.opencypher.temporal.CypherTemporalValue;
+import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
@@ -86,6 +88,20 @@ public class ListIndexExpression implements PropertyReadExpression {
       // a persisted node-valued property is a LINK: read through it as a.link.v does, rather than answer null (#9701)
       if (listValue instanceof RID rid)
         return PropertyAccessExpression.readLinkedProperty(rid, key);
+      // a temporal or a duration has fixed fields, which a subscript reads as a dot does: d['year'], duration['days']; a name that
+      // is not one of them is a type error (issue #13878). A native temporal (a parameter, a stored value) is wrapped first.
+      final Object temporal = TemporalUtil.isTemporalValue(listValue) && !(listValue instanceof CypherTemporalValue) ?
+          TemporalUtil.fromCoreJavaType(listValue) : listValue;
+      if (temporal instanceof CypherTemporalValue temporalValue) {
+        final Object field = temporalValue.getTemporalProperty(key);
+        if (field == null)
+          throw new TypeMismatchException("TypeError: No such field: " + key);
+        return field;
+      }
+      // a number, a string or a boolean has no properties: the caller's error, as the dot form of the access says (issue #13878)
+      if (listValue instanceof Number || listValue instanceof CharSequence || listValue instanceof Boolean)
+        throw new TypeMismatchException(
+            "TypeError: Cannot access property '" + key + "' on a " + CypherFunctionHelper.cypherTypeName(listValue) + " value");
       // List with string index is a type error in Cypher
       if (isListLike)
         throw new TypeMismatchException("TypeError: List index must be a number, got: STRING");
