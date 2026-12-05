@@ -1257,9 +1257,30 @@ public class SelectExecutionPlanner {
       info.flattenedWhereClause = moveFlattenedEqualitiesLeft(info.flattenedWhereClause);
     }
 
+    refuseStarWithAggregation(info, context);
     splitProjectionsForGroupBy(info, context);
     addOrderByProjections(info, context);
     addUnwindProjections(info, context);
+  }
+
+  /**
+   * A {@code *} stands for the fields of one record, while a GROUP BY or an aggregate in the projection collapses records into one row:
+   * there is no single record left to expand. The split carried the {@code *} forward as a column named "*" holding null, and the unsplit
+   * GROUP BY failed with a NullPointerException (#14850). An aggregate only in ORDER BY does not collapse the rows (#8973).
+   */
+  private static void refuseStarWithAggregation(final QueryPlanningInfo info, final CommandContext context) {
+    if (info.projection == null || info.projection.getItems() == null)
+      return;
+
+    boolean hasStar = false;
+    boolean aggregates = info.groupBy != null;
+    for (final ProjectionItem item : info.projection.getItems()) {
+      hasStar |= item.isAll();
+      aggregates |= item.isAggregate(context);
+    }
+    if (hasStar && aggregates)
+      throw new CommandSemanticException(
+          "'*' cannot be projected with GROUP BY or an aggregate function: project the GROUP BY keys and the aggregates");
   }
 
   private static void rewriteIndexChainsAsSubqueries(QueryPlanningInfo info, CommandContext context) {
