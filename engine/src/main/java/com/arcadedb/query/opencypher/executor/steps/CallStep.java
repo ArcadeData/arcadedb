@@ -617,7 +617,10 @@ public class CallStep extends AbstractExecutionStep {
                                   final CommandContext context) {
     try {
       function.validateArgs(args);
-      return functionResult(function.execute(args, context));
+      final Object value = function.execute(args, context);
+      // The function of a void procedure ran for what it checks or does: what it answers in expression position is not a row of the
+      // call (issue #13798)
+      return functionResult(function.isVoidProcedure() ? null : value);
     } catch (final CommandParsingException clientError) {
       // OPTIONAL suppresses "no rows", not "your call is malformed": a wrong argument count or a bad argument type is
       // the same mistake inside OPTIONAL CALL as outside it, and answering null there would hide it behind a result

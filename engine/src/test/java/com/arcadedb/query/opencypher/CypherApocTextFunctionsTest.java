@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -438,6 +439,104 @@ class CypherApocTextFunctionsTest {
         assertThat(row.<Object>getProperty("j")).isEqualTo(0.0);
         assertThat(row.<Object>getProperty("f")).isEqualTo("a-3");
       }
+    }
+
+    private Object value(final String expression, final Object... parameters) {
+      final Map<String, Object> params = new HashMap<>();
+      for (int i = 0; i < parameters.length; i += 2)
+        params.put((String) parameters[i], parameters[i + 1]);
+      try (final ResultSet rs = database.query("opencypher", "RETURN " + expression + " AS r", params)) {
+        final Object value = rs.next().getProperty("r");
+        return value instanceof Object[] array ? Arrays.asList(array) : value;
+      }
+    }
+  }
+
+  /**
+   * Issue #13812: sixteen {@code apoc.text} functions, {@code apoc.text.join} and {@code apoc.map.mergeList} answered a value for an
+   * argument of the wrong type, the string form of a boolean or of a number for instance, where Neo4j with APOC refuses the call
+   * with a type mismatch, so a node id or a number that was meant to be text was turned into text instead of being reported.
+   */
+  @Nested
+  class Issue13812WrongArgumentTypeIsRefused extends TestHelper {
+
+    /** The first argument is a boolean, the one the issue shows: every one of them is a type error. */
+    private static final List<String> BOOLEAN_FIRST_ARGUMENT = List.of(//
+        "apoc.text.capitalize(false)", "apoc.text.camelCase(false)", "apoc.text.upperCamelCase(false)", "apoc.text.snakeCase(false)",
+        "apoc.text.slug(false)", "apoc.text.decapitalize(false)", "apoc.text.decapitalizeAll(false)", "apoc.text.capitalizeAll(false)",
+        "apoc.text.format(false, ['a'])", "apoc.text.hexValue(false)", "apoc.text.indexOf(false, 'a')", "apoc.text.split(false, ',')",
+        "apoc.text.levenshteinDistance(false, 'a')", "apoc.text.levenshteinSimilarity(false, 'a')",
+        "apoc.text.jaroWinklerDistance(false, 'a')", "apoc.text.sorensenDiceSimilarity(false, 'a')");
+
+    /** The same functions with a number, a list or a map where a STRING goes, in the first position and in the others. */
+    private static final List<String> OTHER_WRONG_TYPES = List.of(//
+        "apoc.text.capitalize(1)", "apoc.text.capitalize(['a'])", "apoc.text.capitalize({a: 1})", "apoc.text.camelCase(1.5)",
+        "apoc.text.upperCamelCase(1)", "apoc.text.snakeCase(1)", "apoc.text.slug(1)", "apoc.text.slug('a b', 1)",
+        "apoc.text.decapitalize(1)", "apoc.text.decapitalizeAll(1)", "apoc.text.capitalizeAll(1)", "apoc.text.format(1, ['a'])",
+        "apoc.text.format('a', ['a'], 1)", "apoc.text.hexValue(['a'])", "apoc.text.hexValue({a: 1})", "apoc.text.indexOf(1, 'a')",
+        "apoc.text.indexOf('a', 1)", "apoc.text.split(1, ',')", "apoc.text.split('a,b', 1)", "apoc.text.levenshteinDistance(1, 'a')",
+        "apoc.text.levenshteinDistance('a', 1)", "apoc.text.levenshteinSimilarity('a', 1)", "apoc.text.jaroWinklerDistance('a', 1)",
+        "apoc.text.sorensenDiceSimilarity('a', 1)", "apoc.text.sorensenDiceSimilarity('a', 'b', 1)", "apoc.text.join([1, 2], ',')",
+        "apoc.text.join(['a', true], ',')", "apoc.text.join(['a'], 1)", "apoc.map.mergeList([55.5])", "apoc.map.mergeList([{a: 1}, 'x'])");
+
+    // Regression: #13812
+    @Test
+    void aBooleanWhereAStringGoesIsATypeMismatch() {
+      for (final String expression : BOOLEAN_FIRST_ARGUMENT)
+        assertThatThrownBy(() -> value(expression)).as(expression).isInstanceOf(CommandSemanticException.class)
+            .hasMessageContaining("Type mismatch");
+    }
+
+    // Regression: #13812
+    @Test
+    void anyOtherWrongTypeIsATypeMismatchToo() {
+      for (final String expression : OTHER_WRONG_TYPES)
+        assertThatThrownBy(() -> value(expression)).as(expression).isInstanceOf(CommandSemanticException.class)
+            .hasMessageContaining("Type mismatch");
+    }
+
+    // Regression: #13812
+    @Test
+    void theMessageNamesTheFunctionAndTheTypeItWasGiven() {
+      assertThatThrownBy(() -> value("apoc.text.capitalize(false)")).hasMessageContaining("text.capitalize()").hasMessageContaining("STRING")
+          .hasMessageContaining("BOOLEAN");
+      assertThatThrownBy(() -> value("apoc.text.join([1, 2], ',')")).hasMessageContaining("text.join()").hasMessageContaining("INTEGER");
+      assertThatThrownBy(() -> value("apoc.text.hexValue(false)")).hasMessageContaining("text.hexValue()").hasMessageContaining("INTEGER")
+          .hasMessageContaining("BOOLEAN");
+    }
+
+    // Regression: #13812
+    @Test
+    void aVariableHoldingTheWrongTypeIsRefusedAtRunTime() {
+      // the value is only known when the row reaches the call, so it is the function that has to refuse it
+      assertThatThrownBy(() -> value("apoc.text.capitalize($v)", "v", false)).isInstanceOf(CommandSemanticException.class);
+      assertThatThrownBy(() -> value("apoc.text.levenshteinDistance($v, 'a')", "v", 42L)).isInstanceOf(CommandSemanticException.class);
+    }
+
+    // Regression: #13812
+    @Test
+    void aStringAndANullStillAnswerWhatTheyDid() {
+      assertThat(value("apoc.text.capitalize('hello')")).isEqualTo("Hello");
+      assertThat(value("apoc.text.capitalize(null)")).isNull();
+      assertThat(value("apoc.text.camelCase('hello world')")).isEqualTo("helloWorld");
+      assertThat(value("apoc.text.slug('Hello World')")).isEqualTo("Hello-World");
+      assertThat(value("apoc.text.slug('Hello World', '_')")).isEqualTo("Hello_World");
+      assertThat(value("apoc.text.indexOf('abc', 'c')")).isEqualTo(2L);
+      assertThat(value("apoc.text.split('a,b', ',')")).isEqualTo(List.of("a", "b"));
+      assertThat(value("apoc.text.levenshteinDistance('kitten', 'sitting')")).isEqualTo(3L);
+      assertThat(value("apoc.text.format('%s-%d', ['a', 3])")).isEqualTo("a-3");
+      assertThat(value("apoc.text.join(['a', 'b'], ',')")).isEqualTo("a,b");
+      assertThat(value("apoc.text.join(['a', null, 'b'], ',')")).isEqualTo("a,null,b");
+      assertThat(value("apoc.text.join([], ',')")).isEqualTo("");
+      assertThat(value("apoc.map.mergeList([{a: 1}, {b: 2}])")).isEqualTo(Map.of("a", 1L, "b", 2L));
+    }
+
+    // Regression: #13812
+    @Test
+    void hexValueStillTakesANumberAStringAndNull() {
+      assertThat(value("apoc.text.hexValue(255)")).isEqualTo("00FF");
+      assertThat(value("apoc.text.hexValue(null)")).isNull();
+      assertThat(value("apoc.text.hexValue('a')")).isEqualTo("0061");
     }
 
     private Object value(final String expression, final Object... parameters) {
