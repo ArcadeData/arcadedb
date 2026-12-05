@@ -698,6 +698,9 @@ public class SubqueryStep extends AbstractExecutionStep {
     final TransactionContext batch = database.getTransactionIfExists();
     final boolean wroteSomething = batch != null && !batch.hasChangedNothing();
     database.commit();
+    if (wroteSomething)
+      // A chained MATCH after this step replays the scan it took for an earlier row only until a batch commits (issue #14803)
+      context.setVariable(MatchNodeStep.BATCH_COMMITS_KEY, ((Number) context.getVariable(MatchNodeStep.BATCH_COMMITS_KEY, 0L)).longValue() + 1);
     final TransactionContext survivor = database.getTransactionIfExists();
     if (wroteSomething && survivor != null && survivor != batch)
       survivor.reportBatchBoundaryOfNestedTransaction();
