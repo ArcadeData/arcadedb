@@ -757,6 +757,14 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
    * null for a plain variable ({@code REMOVE n.p}), otherwise the expression - a {@link VariableExpression} when a
    * parenthesised one is only a variable ({@code REMOVE (n).p}).
    */
+  private Expression removeTarget(final Cypher25Parser.Expression1Context baseExpr1) {
+    if (baseExpr1.variable() != null)
+      return null;
+    if (baseExpr1.parenthesizedExpression() != null)
+      return expressionBuilder.parseExpression(baseExpr1.parenthesizedExpression().expression());
+    return expressionBuilder.parseExpressionFromText(baseExpr1);
+  }
+
   /**
    * True when a parenthesised SET or REMOVE target is a variable and nothing else, so the item can name it: one written as a
    * quoted identifier, whatever characters it holds, or a plain name. A {@link VariableExpression} the expression parser made out
@@ -766,14 +774,6 @@ public class CypherASTBuilder extends Cypher25ParserBaseVisitor<Object> {
   private static boolean isVariableReference(final Expression target) {
     return target instanceof VariableExpression variable && (variable.isQuoted() || CypherSemanticValidator.isValidVariableName(
         variable.getVariableName()));
-  }
-
-  private Expression removeTarget(final Cypher25Parser.Expression1Context baseExpr1) {
-    if (baseExpr1.variable() != null)
-      return null;
-    if (baseExpr1.parenthesizedExpression() != null)
-      return expressionBuilder.parseExpression(baseExpr1.parenthesizedExpression().expression());
-    return expressionBuilder.parseExpressionFromText(baseExpr1);
   }
 
   @Override
