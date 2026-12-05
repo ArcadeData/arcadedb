@@ -25,6 +25,7 @@ import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.vector.LSMVectorIndex;
 
 import java.util.AbstractMap;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -56,7 +57,9 @@ import java.util.Set;
  * The record itself can be one whose content is not read yet (issue #10973, see {@code SQLFunctionVectorNeighbors}): its
  * {@code @rid} and {@code @type} are answered without reading it, and the first property asked of the row reads it. A record
  * found gone by that read (removed from its bucket behind the index's back) answers no property, rather than failing the
- * query that asked, and is reported by {@link StaleVectorEntryReporter} (issue #11202).
+ * query that asked, and is reported by {@link StaleVectorEntryReporter} (issue #11202). A record that took the RID of the one ranked
+ * since the search (a delete freed it, an insert took it) is the record of another vector: found so by the first read, it answers no
+ * property, as a deleted one does, and the {@code record} key answers null (issue #14881).
  */
 final class ScoredRecordRow extends AbstractMap<String, Object> {
   static final         String RECORD = "record";
@@ -70,22 +73,34 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
   private       LinkedHashMap<String, Object> materialized;
   // set once the `record` key was removed from the row: it no longer answers the record
   private       boolean                       recordKeyRemoved;
-  // set once a read found the record gone (issue #11202)
+  // set once a read found the record gone (issue #11202), or replaced by one that took its RID (issue #14881)
   private       boolean                       recordGone;
+  // the ids of the vectors the index held for the RID when the row was made, compared once after the first read; null when the
+  // record was read when the row was made, or once compared (issue #14881)
+  private       int[]                         rankedVectorIds;
+  // the data file of deferredBy when the row was made: a compaction writes a new one, and renumbers every id (issue #5870)
+  private final int                           rankedFileId;
+  private       boolean                       recordReplaced;
 
   ScoredRecordRow(final Document record, final String scoreKey, final float score) {
-    this(record, scoreKey, score, null);
+    this(record, scoreKey, score, null, null, -1);
   }
 
   /**
-   * @param deferredBy the vector index that made this row without reading its record (issue #10973), asked whether it still holds
-   *                   the vector when the record turns out to be gone; null for a row whose record was read when it was made
+   * @param deferredBy      the vector index that made this row without reading its record (issue #10973), asked whether it still
+   *                        holds the vector when the record turns out to be gone; null for a row whose record was read when it was made
+   * @param rankedVectorIds the ids {@code deferredBy} held for the RID when the row was made ({@link LSMVectorIndex#liveVectorIdsOf}),
+   *                        compared after the first read of a record that is not read yet; null when there is nothing to compare
+   * @param rankedFileId    the file id of {@code deferredBy}, taken before {@code rankedVectorIds}
    */
-  ScoredRecordRow(final Document record, final String scoreKey, final float score, final LSMVectorIndex deferredBy) {
+  ScoredRecordRow(final Document record, final String scoreKey, final float score, final LSMVectorIndex deferredBy,
+      final int[] rankedVectorIds, final int rankedFileId) {
     this.record = record;
     this.scoreKey = scoreKey;
     this.score = score;
     this.deferredBy = deferredBy;
+    this.rankedVectorIds = deferredBy != null ? rankedVectorIds : null;
+    this.rankedFileId = rankedFileId;
   }
 
   /**
@@ -110,8 +125,9 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
     if (name.equals(TYPE))
       return record.getTypeName();
     if (name.equals(RECORD))
-      // a property of the same name wins over the record, as it did in the eager copy
-      return has(RECORD) ? property(RECORD) : record;
+      // a property of the same name wins over the record, as it did in the eager copy. has() reads the record, so one replaced
+      // since the search is known as such here and not handed on (issue #14881)
+      return has(RECORD) ? property(RECORD) : rankedRecordOrNull();
     return property(name);
   }
 
@@ -189,7 +205,8 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
     if (recordGone)
       return null;
     try {
-      return record.get(name);
+      final Object value = record.get(name);
+      return isTheRankedRecord() ? value : null;
     } catch (final RecordNotFoundException e) {
       recordFoundGone();
       return null;
@@ -200,11 +217,36 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
     if (recordGone)
       return false;
     try {
-      return record.has(name);
+      final boolean has = record.has(name);
+      return isTheRankedRecord() && has;
     } catch (final RecordNotFoundException e) {
       recordFoundGone();
       return false;
     }
+  }
+
+  /** The record, or null once a read found it replaced by one that took its RID (issue #14881). */
+  private Document rankedRecordOrNull() {
+    return recordReplaced ? null : record;
+  }
+
+  /**
+   * Whether the record just read is the one the search ranked (issue #14881). Asked once, after the first read: the read pins the
+   * content, and a delete takes the ids of its record out of the index in its own commit, so ids still live after the read prove the
+   * read found the record ranked. A record that took the RID since has ids of its own. A compaction since the row was made renumbered
+   * every id, so they tell nothing: the row keeps what it read, as before the check. The ids are read before the file id, the
+   * compaction swaps the file before it publishes the new ids.
+   */
+  private boolean isTheRankedRecord() {
+    final int[] ranked = rankedVectorIds;
+    if (ranked == null)
+      return true;
+    rankedVectorIds = null;
+    if (Arrays.equals(deferredBy.liveVectorIdsOf(record.getIdentity()), ranked) || deferredBy.getFileId() != rankedFileId)
+      return true;
+    recordGone = true;
+    recordReplaced = true;
+    return false;
   }
 
   /**
@@ -235,6 +277,8 @@ final class ScoredRecordRow extends AbstractMap<String, Object> {
       if (!recordGone)
         try {
           names = record.getPropertyNames();
+          if (!isTheRankedRecord())
+            names = Set.of();
         } catch (final RecordNotFoundException e) {
           recordFoundGone();
         }
