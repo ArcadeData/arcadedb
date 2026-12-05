@@ -287,8 +287,10 @@ public final class InlineProperties {
   public static boolean matchesResolvedValue(final Object actual, final Object expected) {
     if (actual == null || expected == null)
       return false;
+    // equals() says a NaN equals itself and a null element equals a null element (List, Map); under = neither equals anything,
+    // so [1, null] = [1, null] is null, not true (issues #14825, #14963)
     if (actual.equals(expected))
-      return true;
+      return !holdsNull(actual, true);
     if (expected instanceof CypherTemporalValue wanted)
       return temporalEqual(actual, wanted);
     if (actual instanceof Number a && expected instanceof Number b)
@@ -300,6 +302,32 @@ public final class InlineProperties {
     // A native java.time value (a parameter, or an element of a list parameter) compares as its Cypher form does under =
     return !(expected instanceof String) && TemporalUtil.fromCoreJavaType(expected) instanceof CypherTemporalValue wanted
         && temporalEqual(actual, wanted);
+  }
+
+  /**
+   * Whether a list, an array or a map holds a null at any depth, or, with {@code orNaN}, whether the value is or holds a NaN:
+   * either one makes {@code =} answer null or false, never true, so an inline map holding it matches nothing.
+   */
+  public static boolean holdsNull(final Object value, final boolean orNaN) {
+    if (value instanceof Double d)
+      return orNaN && d.isNaN();
+    if (value instanceof Float f)
+      return orNaN && f.isNaN();
+    if (value instanceof List<?> list) {
+      for (final Object element : list)
+        if (element == null || holdsNull(element, orNaN))
+          return true;
+    } else if (value instanceof Map<?, ?> map) {
+      for (final Object element : map.values())
+        if (element == null || holdsNull(element, orNaN))
+          return true;
+    } else if (value != null && value.getClass().isArray() && !(value instanceof byte[]))
+      for (int i = 0, size = Array.getLength(value); i < size; i++) {
+        final Object element = Array.get(value, i);
+        if (element == null || holdsNull(element, orNaN))
+          return true;
+      }
+    return false;
   }
 
   /** A list, or an array that is not the BINARY {@code byte[]}: what {@code =} compares element by element. */
