@@ -1697,7 +1697,8 @@ class MaterializedViewRegressionTest {
 
     /**
      * An ALTER that replaces a grouped view while its pass runs copies the status the pass started from (found in review). The pass
-     * then fails: its rows are rolled back, so the replacement holds the rows from before the pass and must not stay VALID.
+     * then fails and its rows are rolled back. The MANUAL to INCREMENTAL ALTER runs its own full pass (#15043), but the failure of
+     * the replaced pass is still handed to the replacement, which must not stay VALID until a pass of its own settles it.
      */
     @Test
     void aGroupedViewReplacedWhileItsPassFailsIsNotLeftValid() {
@@ -1753,7 +1754,7 @@ class MaterializedViewRegressionTest {
       assertThat(alterFailure.get()).isNull();
       final MaterializedViewImpl replacement = (MaterializedViewImpl) schema.getMaterializedView("MG");
       assertThat(replacement).isNotSameAs(running);
-      assertThat(replacement.getStatus()).as("the replacement holds the rows from before the failed pass")
+      assertThat(replacement.getStatus()).as("the failure of the replaced pass is handed to the replacement")
           .isNotEqualTo("VALID");
       assertThat(savedStatus("materializedViews", "MG")).isNotEqualTo("VALID");
 
