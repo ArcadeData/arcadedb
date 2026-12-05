@@ -2269,9 +2269,13 @@ public class OpenCypherQueryEngine implements QueryEngine {
     final MultiTypeIndexes.Entry logical = MultiTypeIndexes.find(schema, indexName);
     if (logical != null) {
       // the indexes the statement built go with the name; one that was there before it stays
-      MultiTypeIndexes.drop(schema, logical);
+      // the type of each owned index is read before the drop: only its marker is the dropped index's (#13725)
+      final List<String> ownedTypes = new ArrayList<>(logical.owned().size());
       for (final String owned : logical.owned())
-        CypherConstraintRegistry.releaseIndexDeclaration(schema, owned);
+        ownedTypes.add(CypherConstraintRegistry.indexTypeName(schema, owned));
+      MultiTypeIndexes.drop(schema, logical);
+      for (int i = 0; i < ownedTypes.size(); i++)
+        CypherConstraintRegistry.releaseIndexDeclaration(schema, ownedTypes.get(i), logical.owned().get(i));
       stats.incIndexesRemoved();
       return;
     }
@@ -2288,9 +2292,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
     MultiTypeIndexes.requireNotMember(schema, indexName);
     // the bucket index of a type index goes with the type index, never alone (#11303)
     TypeIndex.requireNotABucketIndex(schema, indexName);
+    final String indexTypeName = CypherConstraintRegistry.indexTypeName(schema, indexName);
     schema.dropIndex(indexName);
     // a declaration the index made for itself goes with it (issue #13725)
-    CypherConstraintRegistry.releaseIndexDeclaration(schema, indexName);
+    CypherConstraintRegistry.releaseIndexDeclaration(schema, indexTypeName, indexName);
     stats.incIndexesRemoved();
   }
 

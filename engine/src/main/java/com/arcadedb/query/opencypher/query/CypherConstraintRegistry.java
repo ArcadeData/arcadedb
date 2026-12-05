@@ -293,16 +293,26 @@ final class CypherConstraintRegistry {
    * Stored as a custom value of the indexed type, which persists with the schema and replicates with it.
    */
   static void recordIndexDeclaration(final DocumentType type, final String indexName, final List<String> declared) {
+    // a marker whose index is gone (dropped by SQL, or by any path but Cypher DROP INDEX) would come back to life with a later
+    // index of the same name: it goes now, before it can claim a declaration it never made
+    clearStaleIndexDeclarations(type);
     type.setCustomValue(INDEX_DECLARED_PREFIX + indexName, new JSONArray(declared).toString());
   }
 
-  /** The properties of the type declared by an index that still exists: what is part of that index, not a constraint. */
+  /**
+   * The properties of the type declared by an index of THIS type that still exists: what is part of that index, not a
+   * constraint. A marker is matched by the name and the type of its index, so an index of the same name on another type, created
+   * after the one that wrote the marker was dropped outside Cypher, claims nothing here.
+   */
   static Set<String> declaredByIndexes(final DocumentType type) {
-    final Set<String> declared = new HashSet<>();
+    Set<String> declared = null;
     for (final String key : type.getCustomKeys())
-      if (key.startsWith(INDEX_DECLARED_PREFIX) && type.getSchema().existsIndex(key.substring(INDEX_DECLARED_PREFIX.length())))
+      if (key.startsWith(INDEX_DECLARED_PREFIX) && isIndexOfType(type, key.substring(INDEX_DECLARED_PREFIX.length()))) {
+        if (declared == null)
+          declared = new HashSet<>();
         declared.addAll(indexDeclared(type, key));
-    return declared;
+      }
+    return declared == null ? Set.of() : declared;
   }
 
   /** Forgets what the index declared, without touching the declarations: the statement that made them is taking them back itself. */
@@ -310,23 +320,49 @@ final class CypherConstraintRegistry {
     type.setCustomValue(INDEX_DECLARED_PREFIX + indexName, null);
   }
 
+  /** The name of the type the index is on, read before the index is dropped; {@code null} for an unknown index. */
+  static String indexTypeName(final Schema schema, final String indexName) {
+    return schema.existsIndex(indexName) ? schema.getIndexByName(indexName).getTypeName() : null;
+  }
+
   /**
-   * Undoes what a dropped index declared for itself: the declarations are removed unless something else needs them, which is a
-   * constraint over the property, another index over it (the schema refuses to undeclare an indexed property), or anything the
-   * declaration carries besides its type ({@link #undeclareIfUnused}). Called after the index is gone.
+   * Undoes what a dropped index declared for itself on the type it was on ({@link #indexTypeName}, read before the drop): the
+   * declarations are removed unless something else needs them, which is a constraint over the property, another index over it
+   * (the schema refuses to undeclare an indexed property), or anything the declaration carries besides its type
+   * ({@link #undeclareIfUnused}). Called after the index is gone. Only the marker of that type is read: a stale marker of the same
+   * name on another type is not the dropped index's.
    */
-  static void releaseIndexDeclaration(final Schema schema, final String indexName) {
-    final String key = INDEX_DECLARED_PREFIX + indexName;
-    for (final DocumentType type : schema.getTypes()) {
-      if (type.getCustomValue(key) == null)
-        continue;
-      final List<String> declared = indexDeclared(type, key);
-      type.setCustomValue(key, null);
-      for (final String property : declared)
-        if (findUser(type, null, property) == null)
-          undeclareIfUnused(type, property);
+  static void releaseIndexDeclaration(final Schema schema, final String typeName, final String indexName) {
+    if (typeName == null || !schema.existsType(typeName))
       return;
-    }
+    final DocumentType type = schema.getType(typeName);
+    final String key = INDEX_DECLARED_PREFIX + indexName;
+    if (type.getCustomValue(key) == null)
+      return;
+    final List<String> declared = indexDeclared(type, key);
+    type.setCustomValue(key, null);
+    for (final String property : declared)
+      if (findUser(type, null, property) == null)
+        undeclareIfUnused(type, property);
+  }
+
+  private static boolean isIndexOfType(final DocumentType type, final String indexName) {
+    final Schema schema = type.getSchema();
+    return schema.existsIndex(indexName) && type.getName().equals(schema.getIndexByName(indexName).getTypeName());
+  }
+
+  /** Removes the markers of the type whose index no longer exists on it: they claim nothing and must not be revived. */
+  private static void clearStaleIndexDeclarations(final DocumentType type) {
+    List<String> stale = null;
+    for (final String key : type.getCustomKeys())
+      if (key.startsWith(INDEX_DECLARED_PREFIX) && !isIndexOfType(type, key.substring(INDEX_DECLARED_PREFIX.length()))) {
+        if (stale == null)
+          stale = new ArrayList<>();
+        stale.add(key);
+      }
+    if (stale != null)
+      for (final String key : stale)
+        type.setCustomValue(key, null);
   }
 
   /** The properties an index-declaration entry holds; an entry this class did not write claims nothing. */

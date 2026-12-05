@@ -110,6 +110,70 @@ class Issue13725VectorIndexDeclarationTest extends TestHelper {
     assertThat(rows("SHOW CONSTRAINTS")).isEmpty();
   }
 
+  @Test
+  void aMarkerLeftByASqlDropIsNotRevivedByAnIndexOfTheSameNameOnAnotherType() {
+    command(VECTOR);
+    // a drop outside Cypher leaves the declaration (and the marker) behind: the declaration is the user's from now on
+    database.command("sql", "DROP INDEX `v_d`");
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("constraint_D_e_type");
+
+    command("CREATE VECTOR INDEX v_d FOR (n:E) ON n.e "
+        + "OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}");
+    // the new index is on E: the marker D kept from the old one claims nothing
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("constraint_D_e_type");
+
+    command("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("E").existsProperty("e")).isFalse();
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+    assertThat(rows("SHOW CONSTRAINTS YIELD name")).extracting(r -> r.get("name")).containsExactly("constraint_D_e_type");
+  }
+
+  @Test
+  void aMarkerLeftByASqlDropIsClearedByTheNextIndexOfTheType() {
+    command(VECTOR);
+    database.command("sql", "DROP INDEX `v_d`");
+    command("CREATE VECTOR INDEX v_d2 FOR (n:D) ON n.f "
+        + "OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}");
+
+    assertThat(database.getSchema().getType("D").getCustomKeys()).containsExactly(
+        "cypher.index.declared.v_d2");
+  }
+
+  @Test
+  void aDeclarationThatCarriesMoreThanItsTypeStaysAfterDropIndex() {
+    command(VECTOR);
+    database.command("sql", "ALTER PROPERTY D.e MANDATORY true");
+
+    command("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isTrue();
+    assertThat(database.getSchema().getType("D").getProperty("e").isMandatory()).isTrue();
+  }
+
+  @Test
+  void theMarkerSurvivesAReopen() {
+    command(VECTOR);
+    reopenDatabase();
+
+    assertThat(rows("SHOW CONSTRAINTS")).isEmpty();
+    command("DROP INDEX v_d");
+    assertThat(database.getSchema().getType("D").existsProperty("e")).isFalse();
+  }
+
+  @Test
+  void aFailedVectorIndexOverSeveralLabelsLeavesNoMarker() {
+    database.command("sql", "CREATE VERTEX TYPE F2");
+    // an index of another shape on the second label: the first label's index is built, then the statement is refused
+    database.command("sql", "CREATE PROPERTY F2.e ARRAY_OF_FLOATS");
+    database.command("sql", "CREATE INDEX ON F2 (e) LSM_VECTOR METADATA {dimensions: 4, similarity: 'COSINE'}");
+
+    assertThatThrownBy(() -> command("CREATE VECTOR INDEX fv FOR (n:F1|F2) ON n.e OPTIONS {indexConfig: {"
+        + "`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}")).isInstanceOf(RuntimeException.class);
+
+    assertThat(database.getSchema().existsType("F1")).isTrue();
+    assertThat(database.getSchema().getType("F1").existsProperty("e")).isFalse();
+    assertThat(database.getSchema().getType("F1").getCustomKeys()).noneMatch(k -> k.startsWith("cypher.index.declared."));
+  }
+
   private void command(final String statement) {
     database.command("opencypher", statement).close();
   }
