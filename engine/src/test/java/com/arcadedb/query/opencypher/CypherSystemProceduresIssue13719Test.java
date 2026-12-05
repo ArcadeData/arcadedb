@@ -18,8 +18,11 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
@@ -100,6 +103,30 @@ class CypherSystemProceduresIssue13719Test extends TestHelper {
     for (final String call : List.of("dbms.components(1)", "dbms.info(1)", "db.ping(1)", "dbms.clientConfig(1)"))
       assertThatThrownBy(() -> rows("UNWIND [1] AS x CALL " + call + " YIELD * RETURN x")).as(call)
           .isInstanceOf(RuntimeException.class);
+  }
+
+  /**
+   * dbms.info names the server that opened the database, by the name that server bound to it: the server name is a server-scoped
+   * setting the database configuration does not carry. A database no server opened answers the configured value.
+   */
+  @Test
+  void dbmsInfoAnswersTheNameTheServerBound() {
+    final String configured = database.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_NAME);
+    final Result embedded = rows("CALL dbms.info()").getFirst();
+    assertThat(embedded.<String>getProperty("name")).isEqualTo(configured);
+    assertThat(embedded.<String>getProperty("id")).isEqualTo("arcadedb-" + configured);
+
+    final DatabaseInternal internal = (DatabaseInternal) database;
+    internal.setWrapper(DbmsInfo.SERVER_NAME_WRAPPER, "issue13719-node");
+    try {
+      for (final String statement : List.of("CALL dbms.info()", "UNWIND [1] AS x CALL dbms.info() YIELD id, name RETURN id, name")) {
+        final Result bound = rows(statement).getFirst();
+        assertThat(bound.<String>getProperty("name")).as(statement).isEqualTo("issue13719-node");
+        assertThat(bound.<String>getProperty("id")).as(statement).isEqualTo("arcadedb-issue13719-node");
+      }
+    } finally {
+      internal.setWrapper(DbmsInfo.SERVER_NAME_WRAPPER, null);
+    }
   }
 
   private List<Result> rows(final String statement) {

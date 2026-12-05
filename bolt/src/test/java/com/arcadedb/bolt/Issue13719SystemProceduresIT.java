@@ -18,6 +18,7 @@
  */
 package com.arcadedb.bolt;
 
+import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -41,6 +42,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * auto-commit query and in the read and write transactions of a driver.
  */
 public class Issue13719SystemProceduresIT extends BaseBoltServerTest {
+  // Set in the server's own configuration only, as server-configuration.json and every server of an in-JVM cluster do: the
+  // static GlobalConfiguration value keeps the default, which is what a database opened by the server reads back
+  private static final String SERVER_NAME = "issue13719-node";
+
+  @Override
+  protected void onServerConfiguration(final ContextConfiguration config) {
+    config.setValue(GlobalConfiguration.SERVER_NAME, SERVER_NAME);
+  }
 
   @Override
   public void setTestConfiguration() {
@@ -104,6 +113,24 @@ public class Issue13719SystemProceduresIT extends BaseBoltServerTest {
 
       assertThat(session.run("CALL dbms.components() YIELD versions, edition UNWIND versions AS version RETURN version, edition")
           .single().get("version").asString()).isEqualTo("5.26.0");
+    }
+  }
+
+  /**
+   * dbms.info names the server the statement runs on, by the name that server was configured with, whichever way the call is
+   * reached: the standalone form used to read it from the server and must not start answering the static default.
+   */
+  @Test
+  void dbmsInfoNamesTheServerItRunsOn() {
+    assertThat(getServer(0).getServerName()).isEqualTo(SERVER_NAME);
+    assertThat(GlobalConfiguration.SERVER_NAME.getValueAsString()).isNotEqualTo(SERVER_NAME);
+    try (final Driver driver = driver(); final Session session = session(driver)) {
+      for (final String query : List.of("CALL dbms.info()", "CALL dbms.info() YIELD id, name RETURN id, name",
+          "UNWIND [1] AS x CALL dbms.info() YIELD id, name RETURN id, name")) {
+        final Record record = session.run(query).single();
+        assertThat(record.get("name").asString()).as(query).isEqualTo(SERVER_NAME);
+        assertThat(record.get("id").asString()).as(query).isEqualTo("arcadedb-" + SERVER_NAME);
+      }
     }
   }
 

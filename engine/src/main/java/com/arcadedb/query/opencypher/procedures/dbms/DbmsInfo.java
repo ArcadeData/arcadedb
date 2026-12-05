@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.procedures.dbms;
 
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
@@ -35,9 +36,18 @@ import java.util.stream.Stream;
  * database, which ArcadeDB does not have; the server is the closest thing. A registry procedure so it answers wherever a
  * {@code CALL} is allowed and over every protocol (issue #13719).
  * </p>
+ * <p>
+ * The server name is the one the server binds to every database it opens, under {@link #SERVER_NAME_WRAPPER}: the engine cannot
+ * see the server, and {@link GlobalConfiguration#SERVER_NAME} is a server-scoped setting a database does not carry - the server
+ * opens its databases from a path, without its own configuration - so reading it from the database answers the static default
+ * whenever the name was set in the server's configuration (its configuration file, or one of several servers in a JVM). A
+ * database no server opened has no such binding and answers the configured value.
+ * </p>
  */
 public class DbmsInfo implements CypherProcedure {
-  public static final String NAME = "dbms.info";
+  public static final String NAME                = "dbms.info";
+  /** The {@link DatabaseInternal#setWrapper} name the server binds its own name to, as a String. */
+  public static final String SERVER_NAME_WRAPPER = "server-name";
 
   @Override
   public String getName() {
@@ -67,7 +77,10 @@ public class DbmsInfo implements CypherProcedure {
   @Override
   public Stream<Result> execute(final Object[] args, final Result inputRow, final CommandContext context) {
     validateArgs(args);
-    final String serverName = context.getDatabase().getConfiguration().getValueAsString(GlobalConfiguration.SERVER_NAME);
+    final DatabaseInternal database = context.getDatabase();
+    final String serverName = database.getWrappers().get(SERVER_NAME_WRAPPER) instanceof String bound ?
+        bound :
+        database.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_NAME);
     final ResultInternal result = new ResultInternal();
     result.setProperty("id", "arcadedb-" + serverName);
     result.setProperty("name", serverName);
