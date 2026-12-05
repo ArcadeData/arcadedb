@@ -321,9 +321,12 @@ class JavascriptFunctionUnderQueryTest extends TestHelper {
 
     database.begin();
     try {
-      // The search reports what its condition raised as its own failure, with the refusal as the cause
-      assertThatThrownBy(() -> readFirstRow(neighborsWhere("`js.addByApi`() = 1"))).hasStackTraceContaining("only reads");
-      assertThatThrownBy(() -> readFirstRow(neighborsWhere("`js.addBySql`() = 1"))).hasStackTraceContaining("only reads");
+      // Regression: #15253 the refusal is the statement's own answer, as eval() gives it: not a failure of the index with the
+      // refusal as its cause
+      assertThatThrownBy(() -> readFirstRow(neighborsWhere("`js.addByApi`() = 1"))).isInstanceOf(QueryNotIdempotentException.class)
+          .hasMessageContaining("only reads");
+      assertThatThrownBy(() -> readFirstRow(neighborsWhere("`js.addBySql`() = 1"))).isInstanceOf(QueryNotIdempotentException.class)
+          .hasMessageContaining("only reads");
       assertThat(items()).isEqualTo(1);
     } finally {
       database.rollback();

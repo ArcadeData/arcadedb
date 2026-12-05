@@ -20,10 +20,12 @@ package com.arcadedb.server.grpc;
 
 import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.database.Database;
+import com.arcadedb.exception.QueryTerminatedException;
 import com.arcadedb.query.RunningQuery;
 import com.arcadedb.query.sql.executor.QueryAdmissionGate;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
+import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.stub.ClientCallStreamObserver;
@@ -310,6 +312,69 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
     cancelAndAssertTheStreamIsGone(client, baseline);
   }
 
+  // Regression: #15259
+  /**
+   * A terminate of a stream that waits for its client stops it at once, as a client cancel does: the wait for the transport read
+   * only the cancel, so the stream stayed listed, with its worker thread and its result set, until the write timeout.
+   */
+  @Test
+  void aTerminatedStreamQueryWaitingForItsClientStopsWithoutACancel() throws Exception {
+    final int baseline = gate.getRunning();
+    final StalledClient<StreamQueryRequest, QueryResult> client = new StalledClient<>();
+    stub.streamQuery(streamQuery("SELECT FROM " + DOCUMENT_TYPE, null), client);
+
+    terminateAndAssertTheStreamIsGone(client, baseline);
+  }
+
+  // Regression: #15259
+  /** The same with every row in hand before the first batch leaves: the wait for the client is the only work left. */
+  @Test
+  void aTerminatedMaterializedStreamQueryWaitingForItsClientStopsWithoutACancel() throws Exception {
+    final int baseline = gate.getRunning();
+    final StalledClient<StreamQueryRequest, QueryResult> client = new StalledClient<>();
+    stub.streamQuery(streamQuery("SELECT FROM " + DOCUMENT_TYPE, null).toBuilder()
+        .setRetrievalMode(StreamQueryRequest.RetrievalMode.MATERIALIZE_ALL).build(), client);
+
+    terminateAndAssertTheStreamIsGone(client, baseline);
+  }
+
+  // Regression: #15259
+  /**
+   * Inside a client-managed transaction the waiting stream holds the transaction's thread: the terminate stops it, and, being a
+   * terminate by somebody else than the client of the call, ends the transaction (issue #9689), so the commit queued behind it
+   * is told the transaction is gone at once instead of after the write timeout.
+   */
+  @Test
+  void aTerminatedStreamQueryInsideATransactionStopsWithoutACancelAndEndsTheTransaction() throws Exception {
+    final ArcadeDbServiceGrpc.ArcadeDbServiceBlockingStub blocking = blockingStub();
+    final TransactionContext transaction = beginWithMarker(blocking);
+
+    final int baseline = gate.getRunning();
+    final StalledClient<StreamQueryRequest, QueryResult> client = new StalledClient<>();
+    stub.streamQuery(streamQuery("SELECT FROM " + DOCUMENT_TYPE + " ORDER BY i", transaction), client);
+    terminateAndAssertTheStreamIsGone(client, baseline);
+
+    assertThat(commit(blocking, transaction).getCommitted()).as("the read somebody else terminated ended the transaction").isFalse();
+    assertThat(countMarkers(blocking, null)).as("nothing of the ended transaction is published").isZero();
+  }
+
+  // Regression: #15259
+  @Test
+  void aTerminatedTimeSeriesQueryWaitingForItsClientStopsWithoutACancel() throws Exception {
+    createSeries();
+
+    final int baseline = gate.getRunning();
+    final StalledClient<TimeSeriesQueryRequest, TimeSeriesQueryResult> client = new StalledClient<>();
+    stub.timeSeriesQuery(TimeSeriesQueryRequest.newBuilder()
+        .setDatabase(getDatabaseName())
+        .setCredentials(credentials())
+        .setType(SERIES)
+        .setBatchSize(10)
+        .build(), client);
+
+    terminateAndAssertTheStreamIsGone(client, baseline);
+  }
+
   private StreamQueryRequest streamQuery(final String query, final TransactionContext transaction) {
     final StreamQueryRequest.Builder request = StreamQueryRequest.newBuilder()
         .setDatabase(getDatabaseName())
@@ -417,6 +482,32 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
     awaitNothingRunning(baseline, Duration.ofSeconds(10));
   }
 
+  /**
+   * The client has its first batch and reads no more, so the server is blocked on the transport with the stream listed. The
+   * listed statement is then terminated and the client does NOT cancel: the call must end as terminated, and the stream must
+   * leave the list, well before the write timeout of this fixture (120 s).
+   */
+  private void terminateAndAssertTheStreamIsGone(final StalledClient<?, ?> client, final int baseline) throws InterruptedException {
+    assertThat(client.firstMessage.await(30, TimeUnit.SECONDS)).as("the stream answered a first batch").isTrue();
+    final List<RunningQuery> running = getServer(0).getRunningQueries().getRunning();
+    assertThat(running).as("the stream is still running when it is terminated").hasSize(1);
+    await().atMost(Duration.ofSeconds(10)).untilAsserted(
+        () -> assertThat(gate.getRunning()).as("the stream waits for its client, holding no slot").isEqualTo(baseline));
+
+    assertThat(running.getFirst().terminate("root")).as("the stream had not been terminated before").isTrue();
+
+    // Still without reading on: the server stops the stream on the terminate alone
+    awaitNothingRunning(baseline, Duration.ofSeconds(10));
+    assertThat(client.closed.getCount()).as("the client has not cancelled, and has not read the end of the call yet").isOne();
+
+    // The client sees how the call ended only once it has read what the server sent before it: it reads on now
+    client.readAll();
+    assertThat(client.closed.await(30, TimeUnit.SECONDS)).as("the client saw its call end").isTrue();
+    assertThat(client.terminal.getCode()).as("the call ended as terminated").isEqualTo(Status.Code.CANCELLED);
+    assertThat(client.trailers.get(GrpcErrorMapper.EXCEPTION_CLASS_KEY)).as("the call ended as terminated")
+        .isEqualTo(QueryTerminatedException.class.getName());
+  }
+
   /** The work the client gave up on leaves the list of running statements and gives its slot of the admission gate back. */
   private void awaitNothingRunning(final int baseline, final Duration atMost) {
     await().atMost(atMost).untilAsserted(() -> {
@@ -444,6 +535,7 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
 
     private volatile RespT                          first;
     private volatile Status                         terminal;
+    private volatile Metadata                       trailers;
     private volatile ClientCallStreamObserver<ReqT> call;
 
     @Override
@@ -462,6 +554,7 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
     @Override
     public void onError(final Throwable t) {
       terminal = Status.fromThrowable(t);
+      trailers = Status.trailersFromThrowable(t);
       closed.countDown();
     }
 
@@ -473,6 +566,11 @@ public class GrpcCancelledStreamReleasesItsSlotIT extends BaseGrpcServerTest {
 
     void cancel() {
       call.cancel("the client is done", null);
+    }
+
+    /** Requests every message left, so the client reads the call to its end. */
+    void readAll() {
+      call.request(Integer.MAX_VALUE);
     }
   }
 }
