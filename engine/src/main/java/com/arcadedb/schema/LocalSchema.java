@@ -3051,8 +3051,14 @@ public class LocalSchema implements Schema {
       // Store trigger
       triggers.put(trigger.getName(), trigger);
 
-      // Register event listener
-      registerTriggerListener(trigger);
+      // Register event listener. Refused here for a JAVA trigger whose class cannot be loaded, once the trigger is in the map: a refused
+      // statement leaves nothing behind, so the trigger is taken out again, and the name can be created again
+      try {
+        registerTriggerListener(trigger);
+      } catch (final RuntimeException e) {
+        triggers.remove(trigger.getName(), trigger);
+        throw e;
+      }
 
       return null;
     });
