@@ -18,7 +18,11 @@
  */
 package com.arcadedb.function.coll;
 
+import com.arcadedb.TestHelper;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.function.FunctionRegistry;
+import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -30,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Issue #13797: apoc.coll.sum of an empty list is null, as APOC answers it and as apoc.coll.avg / apoc.coll.max / apoc.coll.min
  * already answer it; the ArcadeDB coll.sum keeps its 0.0.
  */
-class Issue13797CollSumEmptyTest {
+class Issue13797CollSumEmptyTest extends TestHelper {
 
   private final CollSum fn = new ApocCollSum();
 
@@ -63,5 +67,36 @@ class Issue13797CollSumEmptyTest {
   void theApocNameIsItsOwnFunction() {
     assertThat(CypherFunctionRegistry.get("apoc.coll.sum")).isInstanceOf(ApocCollSum.class);
     assertThat(CypherFunctionRegistry.get("coll.sum")).isNotInstanceOf(ApocCollSum.class);
+    assertThat(CypherFunctionRegistry.get("APOC.COLL.SUM")).isInstanceOf(ApocCollSum.class);
+    assertThat(FunctionRegistry.get("apoc.coll.sum")).isInstanceOf(ApocCollSum.class);
+  }
+
+  @Test
+  void openCypherQueryAnswersNullForTheApocNameAndZeroForTheOwnName() {
+    final Result row = single(database.query("opencypher",
+        "RETURN apoc.coll.sum([]) AS apocEmpty, coll.sum([]) AS ownEmpty, apoc.coll.sum(range(1, 0)) AS apocEmptyRange, "
+            + "apoc.coll.sum(null) AS apocNull, apoc.coll.sum([1, 2, 3]) AS apocSum, apoc.coll.sum(range(1, 10)) AS apocRange"));
+    assertThat((Object) row.getProperty("apocEmpty")).isNull();
+    assertThat((Object) row.getProperty("ownEmpty")).isEqualTo(0.0);
+    assertThat((Object) row.getProperty("apocEmptyRange")).isNull();
+    assertThat((Object) row.getProperty("apocNull")).isNull();
+    assertThat((Object) row.getProperty("apocSum")).isEqualTo(6.0);
+    assertThat((Object) row.getProperty("apocRange")).isEqualTo(55.0);
+  }
+
+  @Test
+  void sqlQueryAnswersNullForTheApocNameAndZeroForTheOwnName() {
+    final Result row = single(database.query("sql", "SELECT `apoc.coll.sum`([]) AS apocEmpty, `coll.sum`([]) AS ownEmpty"));
+    assertThat((Object) row.getProperty("apocEmpty")).isNull();
+    assertThat((Object) row.getProperty("ownEmpty")).isEqualTo(0.0);
+  }
+
+  private static Result single(final ResultSet rs) {
+    try (rs) {
+      assertThat(rs.hasNext()).isTrue();
+      final Result row = rs.next();
+      assertThat(rs.hasNext()).isFalse();
+      return row;
+    }
   }
 }
