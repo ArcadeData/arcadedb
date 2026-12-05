@@ -2431,6 +2431,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       return;
     }
     if (!schema.existsIndex(indexName)) {
+      // The index a constraint enforces through is listed under the constraint's name (SHOW INDEXES), and refused like any index
+      // a constraint owns, IF EXISTS or not, as Neo4j does (issue #13724)
+      if (CypherConstraintRegistry.enforcesThroughIndex(schema, indexName))
+        throw new IndexDropFailedException("Unable to drop index: Index belongs to constraint: `" + indexName + "`");
       if (ddl.isIfExists())
         return;
       // Neo4j's failure and words (issue #13686): a Bolt client tells a failed drop from a statement the schema cannot answer
@@ -2438,8 +2442,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
     }
     final String owner = CypherConstraintRegistry.findIndexOwner(schema, indexName);
     if (owner != null)
-      throw new IndexDropFailedException(
-          "Index '" + indexName + "' belongs to constraint '" + owner + "': use DROP CONSTRAINT " + owner + " to drop it");
+      throw new IndexDropFailedException("Unable to drop index: Index belongs to constraint: `" + owner + "`");
     MultiTypeIndexes.requireNotMember(schema, indexName);
     // the bucket index of a type index goes with the type index, never alone (#11303)
     TypeIndex.requireNotABucketIndex(schema, indexName);

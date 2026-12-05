@@ -287,6 +287,21 @@ final class CypherConstraintRegistry {
   }
 
   /**
+   * Whether a recorded constraint of that name enforces through a unique index, which is how {@code SHOW INDEXES} lists that
+   * index: under the constraint's name, as Neo4j does.
+   */
+  static boolean enforcesThroughIndex(final Schema schema, final String constraintName) {
+    final DocumentType type = findOwner(schema, constraintName);
+    if (type == null)
+      return false;
+    for (final Entry entry : entries(type))
+      if (entry.name().equals(constraintName) && (entry.kind() == ConstraintKind.UNIQUE || entry.kind() == ConstraintKind.KEY)
+          && uniqueIndexOver(type, entry.properties()) != null)
+        return true;
+    return false;
+  }
+
+  /**
    * Records that an index created the declarations of these properties for itself: a vector index reads its property as an
    * {@code ARRAY_OF_FLOATS}, so a Cypher {@code CREATE VECTOR INDEX} declares an undeclared one (#10678). The declaration is part
    * of the index, as a declaration a constraint makes for itself is part of that constraint (the {@code declared} of its entry):
