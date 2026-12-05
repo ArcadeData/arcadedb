@@ -171,9 +171,9 @@ class CypherUnionColumnOrderIssue13841Test extends TestHelper {
     assertThat(rows.get(1).<Long>getProperty("x")).isEqualTo(20L);
   }
 
-  /** A first branch that declares no column (a standalone CALL) leaves the order to its first row, and the later branches line up to it. */
+  /** A first branch that is a standalone CALL names the order of the columns, and the later branches line up to it. */
   @Test
-  void aFirstBranchThatDeclaresNoColumnNamesTheOrderByItsFirstRow() {
+  void aStandaloneCallFirstBranchNamesTheColumnOrder() {
     final List<Result> rows = rows("CALL apoc.meta.stats() YIELD relCount, nodeCount UNION ALL RETURN 20 AS nodeCount, 10 AS relCount");
     assertThat(rows).hasSize(2);
     final List<String> first = names(rows.getFirst());
@@ -182,6 +182,20 @@ class CypherUnionColumnOrderIssue13841Test extends TestHelper {
       assertThat(names(row)).isEqualTo(first);
     assertThat(rows.get(1).<Long>getProperty("nodeCount")).isEqualTo(20L);
     assertThat(rows.get(1).<Long>getProperty("relCount")).isEqualTo(10L);
+  }
+
+  /**
+   * A first branch that is a standalone CALL declares the fields it yields, in YIELD order, which is the order Bolt and HTTP announce:
+   * when it answers no row (no relationship type exists here) the later branches line up to that order, not to their own.
+   */
+  @Test
+  void anEmptyStandaloneCallFirstBranchNamesTheColumnOrderByItsYield() {
+    final List<Result> rows = rows(
+        "CALL apoc.meta.relTypeProperties() YIELD relType, propertyName UNION ALL RETURN 'b' AS propertyName, 'a' AS relType");
+    assertThat(rows).hasSize(1);
+    assertThat(names(rows.getFirst())).containsExactly("relType", "propertyName");
+    assertThat(rows.getFirst().<String>getProperty("relType")).isEqualTo("a");
+    assertThat(rows.getFirst().<String>getProperty("propertyName")).isEqualTo("b");
   }
 
   /** A UNION of whole nodes has one column per row, so there is no order to keep. */

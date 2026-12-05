@@ -104,15 +104,15 @@ public class UnionStep extends AbstractExecutionStep {
       private final Set<List<Object>> seenResults = removeDuplicates ? new HashSet<>() : null;
       private final OperationHeapLimit distinctLimit = removeDuplicates ? distinctHeapLimit(context, "UNION") : null;
       private boolean finished = false;
-      // The columns of the result, in the order of the first branch: the ones its RETURN declares, or those of the first row when it
-      // declares none it can name before it runs
-      private List<String> columns = null;
-      // How the rows of the branch being read reach the order of the columns, decided once per branch from what its RETURN declares
-      // (see LINING_*): the common case, a branch that writes the columns in the same order, then costs nothing per row
-      private int lining = LINING_PER_ROW;
+      private static final int LINING_PER_ROW  = 0;
       private static final int LINING_IN_ORDER = 1;
       private static final int LINING_PERMUTE  = 2;
-      private static final int LINING_PER_ROW  = 0;
+      // The columns of the result, in the order of the first branch: the ones it declares, or those of the first row when it
+      // declares none it can name before it runs
+      private List<String> columns = null;
+      // How the rows of the branch being read reach the order of the columns, decided once per branch from what it declares
+      // (see LINING_*): the common case, a branch that writes the columns in the same order, then costs nothing per row
+      private int lining = LINING_PER_ROW;
 
       @Override
       public boolean hasNext() {
@@ -235,7 +235,7 @@ public class UnionStep extends AbstractExecutionStep {
       }
 
       private Result permuted(final Result result) {
-        final ResultInternal lined = new ResultInternal();
+        final ResultInternal lined = new ResultInternal(context.getDatabase());
         for (final String column : columns)
           lined.setProperty(column, result.getProperty(column));
         return lined;
