@@ -515,7 +515,403 @@ class Issue6202SnapshotInstallGuardTest {
    */
   private static RaftServer stubRaftServer() {
     return (RaftServer) Proxy.newProxyInstance(
-        Issue6202SnapshotInstallGuardTest.class.getClassLoader(),
+        SnapshotInstallGuardTest.class.getClassLoader(),
+        new Class<?>[] { RaftServer.class },
+        (proxy, method, args) -> {
+          if ("getId".equals(method.getName()))
+            return RaftPeerId.valueOf("test-peer");
+          if ("close".equals(method.getName()) || "start".equals(method.getName()))
+            return null;
+          throw new UnsupportedOperationException("Stub: " + method.getName());
+        });
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // Issue #7253
+  // ------------------------------------------------------------------------------------------
+  /*
+   * Issue #7253: {@code installSnapshotFromLeader} must read the volatile {@code raftHAServer} field ONCE and use
+   * that instance for the whole install.
+   * <p>
+   * It used to read it twice: {@code resolveSnapshotSource(leaderId)} takes its own local precisely so it can
+   * <em>refuse</em> rather than throw when the field is unset, and two lines later the cluster token was read
+   * straight off the field again. That is the shape #7221 fixed one branch away, in
+   * {@code applyInstallDatabaseEntry}'s {@code forceSnapshot} arm (PR #7249), where {@code getLeaderId()} was
+   * evaluated as the ARGUMENT to {@code resolveSnapshotSource} and so ran before the null guard inside it.
+   * <p>
+   * <b>The window this pins.</b> Unlike the #7221 case the second read sat after the refusal check, so a field that
+   * was already null was refused before reaching it. What was left is the field turning null <em>between</em> the
+   * two reads - a teardown racing an in-flight install - and the test drives exactly that: the mocked HA server
+   * clears the state machine's reference as a side effect of the address resolution that happens inside
+   * {@code PeerDialAddress.resolve}. Before the fix the install then died with a {@link NullPointerException} on
+   * the automatic resync path, the one path #6202 exists because it had no checks at all.
+   *
+   */
+
+  private static final RaftPeerId LEADER = RaftPeerId.valueOf("leader-peer");
+
+  private static final RaftPeerId LOCAL  = RaftPeerId.valueOf("local-peer");
+
+  /** The first log index AFTER the snapshot, so the install records {@code getIndex() - 1}. */
+  private static final long FIRST_INDEX_IN_LOG = 10L;
+
+  // Regression for #7253: a teardown between the two reads no longer fails the install
+  @Test
+  void aTeardownBetweenTheTwoReadsNoLongerFailsTheInstall(@TempDir final Path raftDirectory,
+      @TempDir final Path databaseDirectory) throws Exception {
+
+    final ArcadeStateMachine sm = new ArcadeStateMachine();
+    final RaftStorage storage = RaftStorage.newBuilder()
+        .setDirectory(raftDirectory.toFile())
+        .setOption(RaftStorage.StartupOption.FORMAT)
+        .build();
+    try {
+      final FakeArcadeDBServer server = followerServer(databaseDirectory);
+      sm.setServer(server);
+      sm.initialize(stubServer(), RaftGroupId.valueOf(UUID.randomUUID()), storage);
+      // The install reads the leader's snapshot marker even with auto-acquire off (issue #8374); answer it locally.
+      NoNetworkMarkerReconciler.installInto(sm, server);
+      sm.setRaftHAServer(haServerThatIsTornDownMidResolution(sm));
+
+      final TermIndex installed = sm.notifyInstallSnapshotFromLeader(
+          leaderRoleInfoTeardown(), TermIndex.valueOf(3L, FIRST_INDEX_IN_LOG)).get();
+
+      assertThat(sm.getRaftHAServer())
+          .as("the teardown really happened while the install was resolving its source")
+          .isNull();
+      assertThat(installed.getIndex())
+          .as("the install completed from the instance it had already resolved against, instead of "
+              + "dereferencing the field a second time and throwing")
+          .isEqualTo(FIRST_INDEX_IN_LOG - 1);
+      assertThat(sm.readAppliedIndexCounter()).isEqualTo(FIRST_INDEX_IN_LOG - 1);
+    } finally {
+      sm.close();
+      storage.close();
+    }
+  }
+
+  /**
+   * A leader whose HTTP address resolves cleanly, and which clears {@code sm}'s reference to itself the moment it
+   * is asked for that address - the last read {@code PeerDialAddress.resolve} makes through its own local, and so
+   * the exact instant at which a second read of the field would see {@code null}.
+   */
+  private static FakeRaftHAServer haServerThatIsTornDownMidResolution(final ArcadeStateMachine sm) {
+    final FakeRaftHAServer raftHA = FakeRaftHAServer.detached();
+    raftHA.leader(false);
+    raftHA.localPeerId(LOCAL);
+    raftHA.leaderId(LEADER);
+    raftHA.clusterToken("cluster-token");
+    raftHA.on("getUnambiguousPeerHttpAddress", args -> {
+      if (!LEADER.equals(args[0]))
+        return null;
+      sm.setRaftHAServer(null);
+      return "leader-host:2480";
+    });
+    raftHA.localHttpAddress("local-host:2480");
+    raftHA.peerHttpsAddress(LEADER, null);
+    return raftHA;
+  }
+
+  /**
+   * A follower holding no databases, with auto-acquire off so the reconciler takes the refresh-existing path and,
+   * with the marker read stubbed, completes without dialling anything: this test is about which field read happens, not about the download.
+   */
+  private static FakeArcadeDBServer followerServer(final Path databaseDirectory) {
+    final ContextConfiguration configuration = new ContextConfiguration();
+    configuration.setValue(GlobalConfiguration.SERVER_DATABASE_DIRECTORY, databaseDirectory.toString());
+    configuration.setValue(GlobalConfiguration.HA_AUTO_ACQUIRE_DATABASES, false);
+
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create();
+    server.returns("getConfiguration", configuration);
+
+    return server;
+  }
+
+  /** The Ratis callback payload the install reads the leader id out of. */
+  private static RaftProtos.RoleInfoProto leaderRoleInfoTeardown() {
+    return RaftProtos.RoleInfoProto.newBuilder()
+        .setFollowerInfo(RaftProtos.FollowerInfoProto.newBuilder()
+            .setLeaderInfo(RaftProtos.ServerRpcProto.newBuilder()
+                .setId(RaftProtos.RaftPeerProto.newBuilder()
+                    .setId(ByteString.copyFromUtf8(LEADER.toString()))
+                    .build())
+                .build())
+            .build())
+        .build();
+  }
+
+  /** Minimal {@link RaftServer} stub: {@code BaseStateMachine.initialize()} only needs a non-null {@code getId()}. */
+  private static RaftServer stubServer() {
+    return (RaftServer) Proxy.newProxyInstance(
+        SnapshotInstallGuardTest.class.getClassLoader(),
+        new Class<?>[] { RaftServer.class },
+        (proxy, method, args) -> {
+          if ("getId".equals(method.getName()))
+            return RaftPeerId.valueOf("test-peer");
+          if ("close".equals(method.getName()) || "start".equals(method.getName()))
+            return null;
+          throw new UnsupportedOperationException("Stub: " + method.getName());
+        });
+  }
+
+  // ------------------------------------------------------------------------------------------
+  // Issue #8702
+  // ------------------------------------------------------------------------------------------
+  /*
+   * Regression test for issue #8702: a leader-driven snapshot install ({@code notifyInstallSnapshotFromLeader}) must not
+   * settle the pending bootstrap replacement (issue #8367) nor clear the bootstrap-divergence mark (issue #6124) of a
+   * database it did not reinstall.
+   * <p>
+   * The reconcile can leave a present database untouched two ways: it gave up on it ({@code notInstalled}, issue #6760)
+   * or the leader does not hold it ({@code leaderMissing}, issues #8559/#8588). Either way the copy on disk is still the
+   * one the committed bootstrap baseline rejected, so the readiness holder that keeps the node out of the Service and the
+   * #8363 request gate must stay, and so must the alert. Before the fix the install settled every pending replacement
+   * except the given-up ones, and cleared every divergence mark including the given-up ones - the full-resync sibling
+   * ({@code downloadAllDatabasesFrom}) already excluded both sets.
+   * <p>
+   * The pending replacements and marks are seeded through the persisted {@code bootstrap-baselines} file, the same way a
+   * node restarted with a replacement still pending finds them (issue #8411), so each one owns its readiness holder.
+   *
+   */
+
+  private static final long   FIRST_LOG_INDEX_BOOTSTRAP = 5_000L;
+
+  private static final String MISSING_DB      = "db-leader-missing";
+
+  private static final String GIVEN_UP_DB     = "db-given-up";
+
+  private static final String REINSTALLED_DB  = "db-reinstalled";
+
+  // Regression for #8702: a leader missing database keeps its pending replacement and divergence mark
+  /**
+   * The issue as reported: the reconcile reports a database LEADER_MISSING while its bootstrap replacement is pending.
+   * The install must leave the replacement pending with its readiness holder, and the divergence mark standing.
+   */
+  @Test
+  void aLeaderMissingDatabaseKeepsItsPendingReplacementAndDivergenceMark(@TempDir final Path tempDir) throws Exception {
+    final ArcadeStateMachine sm = newStateMachine(tempDir, Set.of(MISSING_DB, REINSTALLED_DB));
+    replaceReconciler(sm, new StubReconciler(Set.of(), Set.of(MISSING_DB)));
+    sm.setRaftHAServer(followerRaft());
+    try {
+      assertThat(sm.getPendingBootstrapReplacements())
+          .as("precondition: both replacements are pending before the install")
+          .containsExactly(MISSING_DB, REINSTALLED_DB);
+      assertThat(sm.getBootstrapInstallsInFlight()).containsExactly(MISSING_DB, REINSTALLED_DB);
+
+      sm.notifyInstallSnapshotFromLeader(leaderRoleInfoBootstrap(), TermIndex.valueOf(9L, FIRST_LOG_INDEX_BOOTSTRAP)).get();
+
+      assertThat(sm.getPendingBootstrapReplacements())
+          .as("the leader does not hold it, so nothing replaced the rejected copy: still pending")
+          .containsExactly(MISSING_DB);
+      assertThat(sm.getBootstrapInstallsInFlight())
+          .as("and its readiness holder still keeps the node out of the Service")
+          .containsExactly(MISSING_DB);
+      assertThat(sm.getBootstrapUnreconciledDatabases())
+          .as("the divergence alert stays for the copy nothing replaced")
+          .containsExactly(MISSING_DB);
+      assertThat(sm.hasLeaderServiceGap())
+          .as("the node must not advertise itself as a healthy leadership hand-off target (issues #8529/#8665)")
+          .isTrue();
+      assertPersisted(tempDir, MISSING_DB, true, true);
+      assertPersisted(tempDir, REINSTALLED_DB, false, false);
+    } finally {
+      sm.close();
+    }
+  }
+
+  // Regression for #8702: a given up database keeps its divergence mark
+  /**
+   * The older instance of the same shape the issue names: a database the install gave up on already kept its pending
+   * replacement, but lost its divergence mark.
+   */
+  @Test
+  void aGivenUpDatabaseKeepsItsDivergenceMark(@TempDir final Path tempDir) throws Exception {
+    final ArcadeStateMachine sm = newStateMachine(tempDir, Set.of(GIVEN_UP_DB, REINSTALLED_DB));
+    replaceReconciler(sm, new StubReconciler(Set.of(GIVEN_UP_DB), Set.of()));
+    sm.setRaftHAServer(followerRaft());
+    try {
+      sm.notifyInstallSnapshotFromLeader(leaderRoleInfoBootstrap(), TermIndex.valueOf(9L, FIRST_LOG_INDEX_BOOTSTRAP)).get();
+
+      assertThat(sm.getPendingBootstrapReplacements()).containsExactly(GIVEN_UP_DB);
+      assertThat(sm.getBootstrapInstallsInFlight()).containsExactly(GIVEN_UP_DB);
+      assertThat(sm.getBootstrapUnreconciledDatabases())
+          .as("the install gave up on it, so the copy the overwrite guard kept is still there")
+          .containsExactly(GIVEN_UP_DB);
+      assertPersisted(tempDir, GIVEN_UP_DB, true, true);
+      assertPersisted(tempDir, REINSTALLED_DB, false, false);
+    } finally {
+      sm.close();
+    }
+  }
+
+  // Regression for #8702: both unreplaced outcomes in one install
+  /** Both outcomes in one install: each database keeps its own state, the reinstalled one is settled. */
+  @Test
+  void bothUnreplacedOutcomesInOneInstall(@TempDir final Path tempDir) throws Exception {
+    final ArcadeStateMachine sm = newStateMachine(tempDir, Set.of(MISSING_DB, GIVEN_UP_DB, REINSTALLED_DB));
+    replaceReconciler(sm, new StubReconciler(Set.of(GIVEN_UP_DB), Set.of(MISSING_DB)));
+    sm.setRaftHAServer(followerRaft());
+    try {
+      sm.notifyInstallSnapshotFromLeader(leaderRoleInfoBootstrap(), TermIndex.valueOf(9L, FIRST_LOG_INDEX_BOOTSTRAP)).get();
+
+      assertThat(sm.getPendingBootstrapReplacements()).containsExactly(GIVEN_UP_DB, MISSING_DB);
+      assertThat(sm.getBootstrapInstallsInFlight()).containsExactly(GIVEN_UP_DB, MISSING_DB);
+      assertThat(sm.getBootstrapUnreconciledDatabases()).containsExactly(GIVEN_UP_DB, MISSING_DB);
+    } finally {
+      sm.close();
+    }
+  }
+
+  // Regression for #8702: each exclusion holds on its own
+  /**
+   * The two exclusions pinned independently: one LEADER_MISSING database carries only the divergence mark, another
+   * only the pending replacement. Each must keep exactly what it had.
+   */
+  @Test
+  void eachExclusionHoldsOnItsOwn(@TempDir final Path tempDir) throws Exception {
+    final String markOnlyDb = "db-mark-only";
+    final String pendingOnlyDb = "db-pending-only";
+    final JSONObject json = new JSONObject();
+    json.put(markOnlyDb, baselineEntry().put("unreconciled", true));
+    json.put(pendingOnlyDb, baselineEntry().put("pendingReplacement", true));
+    json.put(REINSTALLED_DB, baselineEntry().put("unreconciled", true).put("pendingReplacement", true));
+    final ArcadeStateMachine sm = newStateMachine(tempDir, Set.of(markOnlyDb, pendingOnlyDb, REINSTALLED_DB), json);
+    replaceReconciler(sm, new StubReconciler(Set.of(), Set.of(markOnlyDb, pendingOnlyDb)));
+    sm.setRaftHAServer(followerRaft());
+    try {
+      sm.notifyInstallSnapshotFromLeader(leaderRoleInfoBootstrap(), TermIndex.valueOf(9L, FIRST_LOG_INDEX_BOOTSTRAP)).get();
+
+      assertThat(sm.getBootstrapUnreconciledDatabases()).containsExactly(markOnlyDb);
+      assertThat(sm.getPendingBootstrapReplacements()).containsExactly(pendingOnlyDb);
+      assertThat(sm.getBootstrapInstallsInFlight()).containsExactly(pendingOnlyDb);
+      assertPersisted(tempDir, markOnlyDb, false, true);
+      assertPersisted(tempDir, pendingOnlyDb, true, false);
+      assertPersisted(tempDir, REINSTALLED_DB, false, false);
+    } finally {
+      sm.close();
+    }
+  }
+
+  // Regression for #8702: a full install still settles everything
+  /** Control: an install that replaced every database settles every replacement and clears every mark, as before. */
+  @Test
+  void aFullInstallStillSettlesEverything(@TempDir final Path tempDir) throws Exception {
+    final ArcadeStateMachine sm = newStateMachine(tempDir, Set.of(MISSING_DB, REINSTALLED_DB));
+    replaceReconciler(sm, new StubReconciler(Set.of(), Set.of()));
+    sm.setRaftHAServer(followerRaft());
+    try {
+      sm.notifyInstallSnapshotFromLeader(leaderRoleInfoBootstrap(), TermIndex.valueOf(9L, FIRST_LOG_INDEX_BOOTSTRAP)).get();
+
+      assertThat(sm.getPendingBootstrapReplacements()).isEmpty();
+      assertThat(sm.getBootstrapInstallsInFlight()).isEmpty();
+      assertThat(sm.getBootstrapUnreconciledDatabases()).isEmpty();
+      // The install leaves the security documents unconfirmed until a leader answers the catch-up it starts; once that
+      // is answered, nothing is left
+      final SecurityCatchUp catchUp = sm.getSecurityCatchUp();
+      assertThat(catchUp.isUnconfirmedSinceInstall()).isTrue();
+      catchUp.confirmedSince(catchUp.installGeneration());
+      assertThat(sm.hasLeaderServiceGap()).isFalse();
+      assertPersisted(tempDir, MISSING_DB, false, false);
+      assertPersisted(tempDir, REINSTALLED_DB, false, false);
+    } finally {
+      sm.close();
+    }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Helpers
+  // -----------------------------------------------------------------------------------------------
+
+  /** A reconciler that touches nothing and reports exactly the outcome the test wants. */
+  private static class StubReconciler extends DatabaseReconciler {
+    private final Set<String> notInstalled;
+    private final Set<String> leaderMissing;
+
+    private StubReconciler(final Set<String> notInstalled, final Set<String> leaderMissing) {
+      this.notInstalled = notInstalled;
+      this.leaderMissing = leaderMissing;
+    }
+
+    @Override
+    ReconcileFromLeaderResult reconcileDatabasesFromLeader(final String leaderPeerId, final String leaderHttpAddr,
+        final String leaderHttpsAddr, final String clusterToken, final long installedBoundaryIndex) {
+      return new ReconcileFromLeaderResult(notInstalled, leaderMissing, null);
+    }
+  }
+
+  private static void assertPersisted(final Path tempDir, final String dbName, final boolean pendingReplacement,
+      final boolean unreconciled) throws IOException {
+    final JSONObject entry = new JSONObject(Files.readString(baselinesFile(tempDir)).trim()).getJSONObject(dbName);
+    assertThat(entry.getBoolean("pendingReplacement", false)).as("persisted pendingReplacement of '%s'", dbName)
+        .isEqualTo(pendingReplacement);
+    assertThat(entry.getBoolean("unreconciled", false)).as("persisted unreconciled mark of '%s'", dbName)
+        .isEqualTo(unreconciled);
+  }
+
+  private static Path baselinesFile(final Path tempDir) {
+    return tempDir.resolve("databases").resolve(".raft").resolve("bootstrap-baselines");
+  }
+
+  private static JSONObject baselineEntry() {
+    return new JSONObject().put("fingerprint", "0".repeat(64)).put("lastTxId", 5L);
+  }
+
+  /** Every database starts with a baseline, a divergence mark and a pending replacement, as after a restart. */
+  private static JSONObject markedAndPending(final Set<String> databaseNames) {
+    final JSONObject json = new JSONObject();
+    for (final String dbName : databaseNames)
+      json.put(dbName, baselineEntry().put("unreconciled", true).put("pendingReplacement", true));
+    return json;
+  }
+
+  private static RaftHAServer followerRaft() {
+    final FakeRaftHAServer raft = FakeRaftHAServer.detached();
+    raft.leader(false);
+    raft.leaderId(RaftPeerId.valueOf(LEADER_PEER_ID));
+    raft.peerHttpAddress(RaftPeerId.valueOf(LEADER_PEER_ID), "peer-b:2480");
+    raft.localHttpAddress("localhost:2480");
+    return raft;
+  }
+
+  private static RaftProtos.RoleInfoProto leaderRoleInfoBootstrap() {
+    return RaftProtos.RoleInfoProto.newBuilder()
+        .setFollowerInfo(RaftProtos.FollowerInfoProto.newBuilder()
+            .setLeaderInfo(RaftProtos.ServerRpcProto.newBuilder()
+                .setId(RaftProtos.RaftPeerProto.newBuilder()
+                    .setId(ByteString.copyFromUtf8(LEADER_PEER_ID)))))
+        .build();
+  }
+
+  private static ArcadeStateMachine newStateMachine(final Path tempDir, final Set<String> databaseNames)
+      throws IOException {
+    return newStateMachine(tempDir, databaseNames, markedAndPending(databaseNames));
+  }
+
+  /** Seeds the persisted bootstrap state first, so the state machine loads it the way a restarted node does. */
+  private static ArcadeStateMachine newStateMachine(final Path tempDir, final Set<String> databaseNames,
+      final JSONObject bootstrapState) throws IOException {
+    Files.createDirectories(baselinesFile(tempDir).getParent());
+    Files.writeString(baselinesFile(tempDir), bootstrapState.toString());
+
+    final ContextConfiguration config = new ContextConfiguration();
+    config.setValue(GlobalConfiguration.SERVER_DATABASE_DIRECTORY, tempDir.resolve("databases").toString());
+    config.setValue(GlobalConfiguration.HA_AUTO_ACQUIRE_DATABASES, false);
+    config.setValue(GlobalConfiguration.HA_SNAPSHOT_INSTALL_RETRIES, 0);
+
+    final FakeArcadeDBServer server = FakeArcadeDBServer.create((String) null, config);
+    server.databaseNames(databaseNames.toArray(new String[0]));
+
+    final ArcadeStateMachine sm = new ArcadeStateMachine();
+    sm.setServer(server);
+    sm.initialize(stubRaftServerBootstrap(), RaftGroupId.valueOf(UUID.randomUUID()),
+        RaftStorage.newBuilder().setDirectory(tempDir.resolve("raft").toFile()).setOption(RaftStorage.StartupOption.FORMAT)
+            .build());
+    return sm;
+  }
+
+  private static RaftServer stubRaftServerBootstrap() {
+    return (RaftServer) Proxy.newProxyInstance(
+        SnapshotInstallGuardTest.class.getClassLoader(),
         new Class<?>[] { RaftServer.class },
         (proxy, method, args) -> {
           if ("getId".equals(method.getName()))

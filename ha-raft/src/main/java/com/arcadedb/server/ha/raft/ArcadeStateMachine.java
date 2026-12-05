@@ -386,7 +386,7 @@ public class ArcadeStateMachine extends BaseStateMachine {
    */
   private volatile MembershipSecuritySeeder membershipSecuritySeeder = new MembershipSecuritySeeder(
       this::isLocalNodeRaftLeader, this::securitySeedRetryBudgetMs, this::seedSecurityStateClusterWide,
-      this::peersWithholdingSecurityEntries);
+      this::peersWithholdingSecurityEntries, this::securitySeedRefusal);
 
   /**
    * Records whether this node was added to the Raft configuration while running, which is what arms the
@@ -2718,6 +2718,23 @@ public class ArcadeStateMachine extends BaseStateMachine {
     return membershipSecuritySeeder.seedAfterInFlightAndReport(reason, timeoutMs);
   }
 
+  /**
+   * Why this node must not publish its own copies of the cluster security documents right now, or {@code null} when it
+   * may. The one check every leader-side seed goes through: {@link MembershipSecuritySeeder} asks it before each seed
+   * runs (configuration change, admission, catch-up, owed re-run), and {@link PostSecuritySeedHandler} asks it before it
+   * answers any request, a matching catch-up included (that answer confirms the caller's documents), with a 503 so the
+   * caller retries.
+   * <p>
+   * Today one condition: the documents have not been confirmed against a leader since the last snapshot install (see
+   * {@link SecurityCatchUp#isUnconfirmedSinceInstall}). The snapshot carries none of them, so until then they can be
+   * older than the cluster's, and a seed would replace the newer copies every other node holds. One volatile read.
+   */
+  String securitySeedRefusal() {
+    return securityCatchUp.isUnconfirmedSinceInstall()
+        ? "this node's security documents are not confirmed against a leader since its last snapshot install; retry later"
+        : null;
+  }
+
   /** Installs the detector {@link RaftHAServer} owns, so it outlives this state machine (issue #7819). */
   void setRuntimeJoinDetector(final RuntimeJoinDetector detector) {
     this.runtimeJoinDetector = detector;
@@ -3532,6 +3549,10 @@ public class ArcadeStateMachine extends BaseStateMachine {
    *       picks a peer that is not lagging, which rules out a peer behind on the log but NOT one that shares the same
    *       gap: lag is judged from the log index, and a gap is invisible to it. A gap every node shares is bounded by
    *       the back-off of hand-offs that moved leadership while the gap persisted, not avoided.</li>
+   *   <li>security documents not confirmed against a leader since the last snapshot install
+   *       ({@link SecurityCatchUp#isUnconfirmedSinceInstall}): no snapshot carries them, a leader is never asked to
+   *       confirm its own, and while the state holds this node refuses every seed ({@link #securitySeedRefusal}). A
+   *       peer whose documents are confirmed can serve the admissions and catch-ups this node refuses.</li>
    * </ul>
    * A quarantined database is not in the list: {@link RaftHAServer} hands that one off itself (issue #8483).
    * <p>
@@ -3539,7 +3560,8 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * collection or an unset floor. Only a non-empty unreconciled set costs a directory check per marked database.
    */
   boolean hasLeaderServiceGap() {
-    if (!replacement.databasesBeingReplaced.isEmpty() || staleSnapshotAppliedFloor.get() >= 0)
+    if (!replacement.databasesBeingReplaced.isEmpty() || staleSnapshotAppliedFloor.get() >= 0
+        || securityCatchUp.isUnconfirmedSinceInstall())
       return true;
     baselines.ensureBootstrapBaselinesLoaded();
     if (!bootstrapReplacementsPending.isEmpty())
@@ -3561,7 +3583,10 @@ public class ArcadeStateMachine extends BaseStateMachine {
    * {@code Issue8529LeaderServiceGapHandOffTest} pins the two against each other for every condition.
    */
   List<String> describeLeaderServiceGaps() {
-    final List<String> gaps = new ArrayList<>(4);
+    final List<String> gaps = new ArrayList<>(5);
+    if (securityCatchUp.isUnconfirmedSinceInstall())
+      gaps.add("security documents not confirmed against a leader since the last snapshot install, so this node does "
+          + "not seed them");
     final List<String> replacing = replacement.getDatabasesBeingReplaced();
     if (!replacing.isEmpty())
       gaps.add("replacing " + replacing + " with the leader's copy (issue #8491)");
