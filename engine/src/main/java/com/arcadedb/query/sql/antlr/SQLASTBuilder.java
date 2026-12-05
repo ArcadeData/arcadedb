@@ -7878,9 +7878,18 @@ public class SQLASTBuilder extends SQLParserBaseVisitor<Object> {
       stmt.statement = (Statement) visit(firstItem.statement());
     }
 
-    // Note: JavaCC LetStatement only stores one variable
-    // If there are multiple let items, we would need to create multiple LetStatements
-    // For now, matching JavaCC behavior and using only the first item
+    // The items after the first one are assignments too: `LET $a = 1, $b = 2` assigns both variables. They used to be
+    // dropped here, so the second variable stayed undefined and every read of it answered null (issue #14045).
+    for (int i = 1; i < letCtx.letItem().size(); i++) {
+      final SQLParser.LetItemContext itemCtx = letCtx.letItem(i);
+      final LetItem item = new LetItem();
+      item.setVarName((Identifier) visit(itemCtx.identifier()));
+      if (itemCtx.expression() != null)
+        item.setExpression((Expression) visit(itemCtx.expression()));
+      else if (itemCtx.statement() != null)
+        item.setQuery((Statement) visit(itemCtx.statement()));
+      stmt.additionalItems.add(item);
+    }
 
     return stmt;
   }

@@ -38,19 +38,34 @@ public class LetStatement extends SimpleExecStatement {
   public Statement  statement;
   public Expression expression;
 
+  /**
+   * The items of a LET that assigns more than one variable: {@code LET $a = 1, $b = 2}. The first item is in the fields above,
+   * the ones after it are here. They used to be dropped in silence, so the second variable stayed undefined and every read of it
+   * answered null (issue #14045).
+   */
+  public final List<LetItem> additionalItems = new ArrayList<>();
+
   public LetStatement() {
   }
 
   @Override
   public ResultSet executeSimple(final CommandContext context) {
-    final String varName = SQLQueryEngine.validateVariableName(variableName.getStringValue());
+    assign(variableName, expression, statement, context);
+    for (final LetItem item : additionalItems)
+      assign(item.getVarName(), item.getExpression(), item.getQuery(), context);
+    return new InternalResultSet();
+  }
+
+  /** Assigns one variable of a LET, the first one or any of the ones after it. */
+  private void assign(final Identifier name, final Expression expr, final Statement stmt, final CommandContext context) {
+    final String varName = SQLQueryEngine.validateVariableName(name.getStringValue());
 
     Object result;
-    if (expression != null) {
-      result = expression.execute((Result) null, context);
+    if (expr != null) {
+      result = expr.execute((Result) null, context);
     } else {
       final Map<String, Object> params = context.getInputParameters();
-      result = statement.execute(context.getDatabase(), params, context);
+      result = stmt.execute(context.getDatabase(), params, context);
     }
     if (result instanceof ResultSet set) {
       final List<Result> list = new ArrayList<>();
@@ -67,7 +82,6 @@ public class LetStatement extends SimpleExecStatement {
         // SET IN THE CURRENT CONTEXT
         context.setVariable(varName, result);
     }
-    return new InternalResultSet();
   }
 
   @Override
@@ -80,6 +94,10 @@ public class LetStatement extends SimpleExecStatement {
     } else {
       expression.toString(params, builder);
     }
+    for (final LetItem item : additionalItems) {
+      builder.append(", ");
+      item.toString(params, builder);
+    }
   }
 
   @Override
@@ -88,6 +106,7 @@ public class LetStatement extends SimpleExecStatement {
     result.variableName = variableName == null ? null : variableName.copy();
     result.statement = statement == null ? null : statement.copy();
     result.expression = expression == null ? null : expression.copy();
+    result.additionalItems.addAll(additionalItems.stream().map(LetItem::copy).toList());
     return result;
   }
 
@@ -104,6 +123,8 @@ public class LetStatement extends SimpleExecStatement {
       return false;
     if (!Objects.equals(statement, that.statement))
       return false;
+    if (!Objects.equals(additionalItems, that.additionalItems))
+      return false;
     return Objects.equals(expression, that.expression);
   }
 
@@ -112,11 +133,22 @@ public class LetStatement extends SimpleExecStatement {
     int result = variableName != null ? variableName.hashCode() : 0;
     result = 31 * result + (statement != null ? statement.hashCode() : 0);
     result = 31 * result + (expression != null ? expression.hashCode() : 0);
+    result = 31 * result + additionalItems.hashCode();
     return result;
   }
 
   public Identifier getVariableName() {
     return variableName;
+  }
+
+  /** The names of every variable this LET assigns, the first one and the ones after it. */
+  public List<String> getVariableNames() {
+    final List<String> names = new ArrayList<>();
+    if (variableName != null)
+      names.add(variableName.getStringValue());
+    for (final LetItem item : additionalItems)
+      names.add(item.getVarName().getStringValue());
+    return names;
   }
 
   @Override
