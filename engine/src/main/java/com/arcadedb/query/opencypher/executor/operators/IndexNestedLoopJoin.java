@@ -22,6 +22,7 @@ import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.ConsistentKeyLookup;
 import com.arcadedb.index.Index;
@@ -235,9 +236,16 @@ public class IndexNestedLoopJoin extends AbstractPhysicalOperator {
             servedHeapLimit.charge(RidHashSet.BYTES_PER_ENTRY);
           }
 
+          final Vertex vertex;
+          try {
+            vertex = identifiable.asVertex();
+          } catch (final RecordNotFoundException e) {
+            // DELETED BY A CONCURRENT COMMIT SINCE THE INDEX ANSWERED: NOTHING TO MATCH (ISSUE #14058)
+            continue;
+          }
+          // OUTSIDE THE CATCH: A RECORD THE PUSHED PREDICATE READS AND FINDS GONE FAILS THE QUERY, AS IN A FILTER (ISSUE #11873)
           ResultInternal row = rejectedRight;
           rejectedRight = null;
-          final Vertex vertex = identifiable.asVertex();
           if (row == null || !row.rebindSingleProperty(variable, vertex)) {
             row = new ResultInternal();
             row.setProperty(variable, vertex);

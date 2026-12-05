@@ -25,6 +25,7 @@ import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IntegralKeyBound;
 import com.arcadedb.index.TypeIndex;
@@ -50,6 +51,7 @@ import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
+import com.arcadedb.serializer.BinaryTypes;
 
 import java.time.temporal.TemporalAmount;
 import java.util.ArrayList;
@@ -58,6 +60,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.function.Consumer;
 
 /**
  * Physical operator that performs an index range scan for vertices.
@@ -166,6 +169,15 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   }
 
   /**
+   * Drops the predicates pushed into this scan, once the walk of the scan itself guarantees what they test: the whole-index walk
+   * of {@code n.p IS NOT NULL} (issue #12285) holds only the vertices whose {@code p} is set, and evaluating the predicate would
+   * load every vertex the walk passes over, a SKIP's included.
+   */
+  public void clearPushedFilter() {
+    this.whereFilter = null;
+  }
+
+  /**
    * Whether an execution of this scan can be served by a parallel scan of the label (issue #11873): an adaptive scan, whose
    * rows come in no order the statement can see, that holds the predicates a vertex must pass.
    */
@@ -179,11 +191,23 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * how to serve it, and when it would give way to a label scan, that scan runs in parallel with this scan's predicates and
    * {@code extraFilters} evaluated in the workers.
    *
+   * <p>
+   * When this execution is served sequentially after the range was read to decide, the rows that serve it, the entries that
+   * read holds included, go to {@code sequentialRows}: the caller owns them from then on, serves the statement from them and
+   * closes them, so the range is read once (issue #13761). Without them the sequential execution read it a second time.
+   * They are opened before the first pull, so they take no {@code nRecords} from it: that number only sizes the batches the
+   * rows are fetched in, never which rows or how many, and the default batch serves the same rows.
+   *
+   * @param skip           the rows the sequential execution passes over, as {@link #execute(CommandContext, int, int)} does. A
+   *                       plan passes a SKIP to the scan only when it reads the index in key order, which serves nothing in
+   *                       parallel, so it is 0 today; it is taken so the rows handed over stay the ones the step would open
+   * @param sequentialRows takes the rows of the sequential execution when the deciding read already started it
+   *
    * @return the scan, or {@code null} when this execution is served sequentially: the range is better served by the index, a
-   * predicate is not one the workers can evaluate, or the parallel scan declines (disabled, in a transaction, too small).
-   * The sequential execution decides again
+   * predicate is not one the workers can evaluate, or the parallel scan declines (disabled, in a transaction, too small)
    */
-  public ParallelRecordScan planParallelRows(final CommandContext context, final List<BooleanExpression> extraFilters) {
+  public ParallelRecordScan planParallelRows(final CommandContext context, final List<BooleanExpression> extraFilters,
+      final int skip, final Consumer<ResultSet> sequentialRows) {
     if (!mayServeInParallel() || !ParallelSafeExpressions.isParallelSafe(whereFilter, variable))
       return null;
     BooleanExpression filter = whereFilter;
@@ -192,8 +216,19 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         return null;
       filter = new LogicalExpression(LogicalExpression.Operator.AND, filter, extra);
     }
-    try (final RangeRows rows = open(context, 0, 0)) {
-      return rows.planParallelLabelScan(filter);
+    final RangeRows rows = open(context, 0, skip);
+    boolean handedOver = false;
+    try {
+      final ParallelRecordScan scan = rows.planParallelLabelScan(filter);
+      if (scan == null && rows.isDecided()) {
+        sequentialRows.accept(rows);
+        handedOver = true;
+      }
+      return scan;
+    } finally {
+      // THE ROWS THE CALLER DID NOT TAKE ONLY DECIDED: THE PARALLEL SCAN, OR AN EXECUTION THAT READS THE RANGE ITSELF, SERVES IT
+      if (!handedOver)
+        rows.close();
     }
   }
 
@@ -283,6 +318,12 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   private interface RangeRows extends ResultSet {
     /** @return the parallel scan of the label filtered by {@code filter}, or {@code null} when the range is not served by one */
     ParallelRecordScan planParallelLabelScan(BooleanExpression filter);
+
+    /**
+     * @return whether {@link #planParallelLabelScan} read the range and, finding no parallel scan, decided how these rows
+     * serve it: they then serve the execution without reading the range again
+     */
+    boolean isDecided();
   }
 
   private RangeRows open(final CommandContext context, final int nRecords, final int skip) {
@@ -299,6 +340,8 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       private int bufferIndex = 0;
       private boolean finished = false;
       private boolean opened = false;
+      // planParallelLabelScan read the range and these rows serve it from that read
+      private boolean decided = false;
       // The index and the bounds, with the parameters bound
       private Range range;
       // Adaptive mode: records served in physical order, or every vertex of the label
@@ -570,14 +613,24 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         final PhysicalOrderRidFetcher.Outcome outcome = readRangeToDecide();
         if (outcome == null)
           return false;
+        serve(outcome, parallelFilter);
+        return true;
+      }
 
+      /**
+       * Serves the range as the read that decided found best: the entries {@link #fetcher} holds, in physical order, or every
+       * vertex of the label.
+       *
+       * @param mayScanInParallel whether a label scan may run in the workers of a parallel scan
+       */
+      private void serve(final PhysicalOrderRidFetcher.Outcome outcome, final boolean mayScanInParallel) {
         if (outcome == PhysicalOrderRidFetcher.Outcome.SCAN) {
           fetcher.close();
           fetcher = null;
           // Every vertex of the label, passed through the pushed predicates and the pattern's WHERE downstream, exactly as
           // what the index returns is, so the rows that survive are the same. With predicates the workers can evaluate,
           // the label is scanned in parallel and the rows come back filtered, in the order the sequential scan reads them
-          final ParallelRecordScan parallelScan = parallelFilter ?
+          final ParallelRecordScan parallelScan = mayScanInParallel ?
               ParallelRecordScan.plan(context, label, () -> new NodeByLabelScan.VertexRowFilter(variable, filter)) : null;
           if (parallelScan != null) {
             parallelRows = parallelScan.pull(context);
@@ -587,7 +640,6 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
           servedByScan.set(true);
         } else
           servedByScan.set(false);
-        return true;
       }
 
       /**
@@ -627,22 +679,37 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
       @Override
       public ParallelRecordScan planParallelLabelScan(final BooleanExpression rowFilter) {
-        // THIS RESULT SET ONLY DECIDES: IT IS CLOSED RIGHT AFTER, AND THE ROWS ARE SERVED BY THE SCAN IT RETURNS OR BY ANOTHER EXECUTION
+        // ONLY A DECIDED RESULT SET SERVES ROWS: AN UNDECIDED ONE IS CLOSED RIGHT AFTER, THE ROWS SERVED BY THE SCAN IT RETURNS
+        // OR BY ANOTHER EXECUTION
         opened = true;
+        servedInParallel.set(false);
         if (!parallelFilter)
           return null;
         range = resolveRange(context);
         if (range == null)
           return null;
-        if (readRangeToDecide() != PhysicalOrderRidFetcher.Outcome.SCAN)
+        final PhysicalOrderRidFetcher.Outcome outcome = readRangeToDecide();
+        if (outcome == null)
           return null;
-        final ParallelRecordScan parallelScan = ParallelRecordScan.plan(context, label,
-            () -> new NodeByLabelScan.VertexRowFilter(variable, rowFilter));
-        if (parallelScan != null) {
-          servedByScan.set(true);
-          servedInParallel.set(true);
+        if (outcome == PhysicalOrderRidFetcher.Outcome.SCAN) {
+          final ParallelRecordScan parallelScan = ParallelRecordScan.plan(context, label,
+              () -> new NodeByLabelScan.VertexRowFilter(variable, rowFilter));
+          if (parallelScan != null) {
+            servedByScan.set(true);
+            servedInParallel.set(true);
+            return parallelScan;
+          }
         }
-        return parallelScan;
+        // SERVED SEQUENTIALLY, FROM WHAT THIS READ HOLDS (ISSUE #13761). A LABEL SCAN STAYS ON THIS THREAD: THE PARALLEL SCAN
+        // JUST DECLINED THIS EXECUTION
+        serve(outcome, false);
+        decided = true;
+        return null;
+      }
+
+      @Override
+      public boolean isDecided() {
+        return decided;
       }
 
       private void fetchAdaptively(final int n) {
@@ -692,10 +759,17 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
 
       /**
        * Adds what an index entry names, unless the index is inherited and the record belongs to another type of the
-       * hierarchy, which is rejected from its bucket without being loaded (issue #8834).
+       * hierarchy, which is rejected from its bucket without being loaded (issue #8834), or a concurrent commit deleted the
+       * record since the index answered: there is nothing to match, as in the other two loops that resolve entries.
        */
       private void addIndexed(final Identifiable identifiable) {
-        final Vertex vertex = resolveIndexed(identifiable);
+        final Vertex vertex;
+        try {
+          vertex = resolveIndexed(identifiable);
+        } catch (final RecordNotFoundException e) {
+          return;
+        }
+        // OUTSIDE THE CATCH: A RECORD THE PUSHED PREDICATE READS AND FINDS GONE FAILS THE QUERY, AS IN A FILTER (ISSUE #11873)
         if (vertex != null)
           addVertex(vertex);
       }
@@ -872,6 +946,19 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       upperBound = mapped;
       upperInclusive = true;
     }
+    // A DOUBLE or FLOAT bound on a DECIMAL key is equal to every decimal that narrows to it, which the index holds under keys of their
+    // own: the range reads the decimals next to the bound too, inclusive, and the comparison of the query evaluated on each vertex
+    // keeps the ones it selects (issue #14700)
+    if (keyTypes != null && keyTypes.length > 0 && keyTypes[0] == Type.DECIMAL) {
+      if (lowerBound != null && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, lowerBound)) {
+        lowerBound = FloatingKeyBound.below(BinaryTypes.TYPE_DECIMAL, lowerBound);
+        lowerInclusive = true;
+      }
+      if (upperBound != null && FloatingKeyBound.isLossy(BinaryTypes.TYPE_DECIMAL, upperBound)) {
+        upperBound = FloatingKeyBound.above(BinaryTypes.TYPE_DECIMAL, upperBound);
+        upperInclusive = true;
+      }
+    }
     // 11.5 < n.i < 11.9 maps to 12 <= n.i <= 11, which no key satisfies
     if (leadingKeyType >= 0 && lowerBound instanceof Number lower && upperBound instanceof Number upper
         && !IntegralKeyBound.isInexact(leadingKeyType, lower) && !IntegralKeyBound.isInexact(leadingKeyType, upper)
@@ -1033,12 +1120,13 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   }
 
   /**
-   * Returns the (single-property) key {@link Type} of a range index, or {@code null} when it cannot be
-   * determined. Used to detect when a query bound has a type incompatible with the index (issue #5225).
+   * Returns the key {@link Type} a range bound is compared with, or {@code null} when it cannot be determined: the key of a
+   * single-property index, the leading key of a composite one, whose leading column is what a one-element bound ranges over
+   * (issue #13849). Used to detect when a query bound has a type incompatible with the index (issue #5225).
    */
   private static Type keyTypeOf(final TypeIndex index) {
     final Type[] keyTypes = index.getKeyTypes();
-    return keyTypes != null && keyTypes.length == 1 ? keyTypes[0] : null;
+    return keyTypes != null && keyTypes.length > 0 ? keyTypes[0] : null;
   }
 
   /**

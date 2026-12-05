@@ -136,6 +136,38 @@ public final class ReturnScope {
   }
 
   /**
+   * The columns a statement answers, in order, read without running it: its RETURN items (see {@link #returnedColumns}), or the
+   * fields a standalone CALL yields (see {@link #standaloneCallColumns}). A UNION answers those of its first branch. {@code null}
+   * when the statement does not fix them before it runs: a FINISH, a write with no RETURN, a {@code RETURN *} over a scope only
+   * the run knows, or a CALL of a procedure the engine does not know without an explicit YIELD.
+   */
+  public static List<String> declaredColumns(final CypherStatement parsed) {
+    // The branches of a UNION answer the same columns, under the names of the first one
+    final CypherStatement statement = parsed instanceof UnionStatement union ? union.getQueries().getFirst() : parsed;
+    if (statement.hasFinishClause())
+      return null;
+
+    final ReturnClause returnClause = statement.getReturnClause();
+    if (returnClause == null)
+      return standaloneCallColumns(statement);
+    return returnedColumns(statement, returnClause);
+  }
+
+  /**
+   * The fields a statement made of a single CALL yields: its YIELD items, or every output of the procedure for {@code YIELD *}
+   * and for no YIELD at all. {@code null} for anything else, and for a procedure the engine does not know without an explicit
+   * YIELD (its outputs are not known before it runs).
+   */
+  private static List<String> standaloneCallColumns(final CypherStatement statement) {
+    final List<ClauseEntry> clauses = statement.getClausesInOrder();
+    if (clauses == null || clauses.size() != 1 || clauses.getFirst().getType() != ClauseEntry.ClauseType.CALL)
+      return null;
+    final CallClause call = clauses.getFirst().getTypedClause();
+    // no YIELD: a standalone CALL answers every output of the procedure
+    return call.hasYield() ? yieldedFields(call) : procedureOutputs(call);
+  }
+
+  /**
    * The columns a RETURN answers, in order: its items, with the variables in scope at it in place of {@code *}. {@code null}
    * when the scope of a {@code *} is not known without running the statement.
    */

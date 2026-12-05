@@ -106,14 +106,15 @@ public class ChainedPropertyAccessExpression implements PropertyReadExpression {
 
     // Handle temporal types (e.g., date().year, datetime().hour)
     if (baseValue instanceof CypherTemporalValue) {
-      return ((CypherTemporalValue) baseValue).getTemporalProperty(propertyName);
+      // A name that is not one of the fields of the temporal value is a type error, as in Neo4j (issue #13811).
+      return ((CypherTemporalValue) baseValue).getTemporalPropertyOrThrow(propertyName);
     }
     // A native temporal (a parameter, a value read off a map): every class fromCoreJavaType wraps, java.util.Calendar
     // included (issue #9647), where only LocalDate and LocalDateTime used to be accepted
     if (TemporalUtil.isNativeTemporal(baseValue)) {
       final Object coerced = TemporalUtil.fromCoreJavaType(baseValue);
       if (coerced instanceof CypherTemporalValue temporal)
-        return temporal.getTemporalProperty(propertyName);
+        return temporal.getTemporalPropertyOrThrow(propertyName);
     }
 
     // Type validation: property access only works on property-bearing types. Primitive types

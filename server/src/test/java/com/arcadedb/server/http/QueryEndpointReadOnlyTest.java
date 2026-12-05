@@ -263,13 +263,67 @@ class QueryEndpointReadOnlyTest extends BaseGraphServerTest {
       final HttpURLConnection post = open(serverIndex, "POST", "/api/v1/query/graph");
       final JSONObject payload = new JSONObject();
       payload.put("language", "sql");
-      payload.put("command", "SELECT fw8775.add() AS r");
+      payload.put("command", "SELECT `fw8775.add`() AS r");
       formatPayload(post, payload);
       final int status = post.getResponseCode();
       post.disconnect();
       // THE SAME ANSWER AS WITH THE AUTO-COMMIT WRAPPER: DROPPING IT DOES NOT LET A READ WRITE
       assertThat(status).isGreaterThanOrEqualTo(400);
       assertThat(database.countType("Fw8775", false)).isZero();
+    });
+  }
+
+  // A script is not a statement: nothing says before it runs what it will ask of the database, so the query that calls it holds it
+  // to what the query does. Inside the transaction of a session a write of the script would be committed with it.
+  @Test
+  void queryCallingAScriptThatWritesIsRefusedInsideASessionTransaction() throws Exception {
+    testEachServer(serverIndex -> {
+      final Database database = getServerDatabase(serverIndex, "graph");
+      if (!database.getSchema().existsType("FsScript"))
+        database.getSchema().createDocumentType("FsScript");
+      executeCommand(serverIndex, "sql",
+          "DEFINE FUNCTION fsscript.add \"database.command('sql', 'INSERT INTO FsScript SET x = 1'); return 1;\" LANGUAGE js");
+      executeCommand(serverIndex, "sql", "DEFINE FUNCTION fsscript.count \"return database.query('sql', "
+          + "'SELECT count(*) AS c FROM FsScript').next().getProperty('c');\" LANGUAGE js");
+
+      final HttpURLConnection begin = open(serverIndex, "POST", "/api/v1/begin/graph");
+      begin.setDoOutput(true);
+      begin.getOutputStream().close();
+      assertThat(begin.getResponseCode()).isEqualTo(204);
+      final String session = begin.getHeaderField("arcadedb-session-id");
+      begin.disconnect();
+      assertThat(session).isNotNull();
+
+      try {
+        final HttpURLConnection write = open(serverIndex, "POST", "/api/v1/query/graph");
+        write.setRequestProperty("arcadedb-session-id", session);
+        final JSONObject payload = new JSONObject();
+        payload.put("language", "sql");
+        payload.put("command", "SELECT `fsscript.add`() AS r");
+        formatPayload(write, payload);
+        assertThat(write.getResponseCode()).isGreaterThanOrEqualTo(400);
+        assertThat(readError(write)).contains("only reads");
+        write.disconnect();
+
+        final HttpURLConnection read = open(serverIndex, "POST", "/api/v1/query/graph");
+        read.setRequestProperty("arcadedb-session-id", session);
+        final JSONObject readPayload = new JSONObject();
+        readPayload.put("language", "sql");
+        readPayload.put("command", "SELECT `fsscript.count`() AS r");
+        formatPayload(read, readPayload);
+        assertThat(read.getResponseCode()).isEqualTo(200);
+        assertThat(new JSONObject(readResponse(read)).getJSONArray("result").length()).isEqualTo(1);
+        read.disconnect();
+      } finally {
+        // Committed, so that a write the script got through would stay
+        final HttpURLConnection commit = open(serverIndex, "POST", "/api/v1/commit/graph");
+        commit.setRequestProperty("arcadedb-session-id", session);
+        commit.setDoOutput(true);
+        commit.getOutputStream().close();
+        commit.getResponseCode();
+        commit.disconnect();
+      }
+      assertThat(database.countType("FsScript", false)).isZero();
     });
   }
 

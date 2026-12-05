@@ -20,6 +20,7 @@ package com.arcadedb.integration.importer;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.security.LocalSourceAccess;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -92,6 +93,16 @@ public class Importer extends AbstractImporter {
    */
   public Importer setAllowLocalUrls(final boolean allowLocalUrls) {
     settings.allowLocalUrls = allowLocalUrls;
+    return this;
+  }
+
+  /**
+   * Overrides {@link com.arcadedb.GlobalConfiguration#SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS} for this import. The SQL
+   * statement calls this reflectively with the value of the configuration its command runs with, which for a command a server
+   * runs is the server's own: a database the server opens inherits none of it.
+   */
+  public Importer setAllowedLocalPaths(final String allowedLocalPaths) {
+    settings.allowedLocalPaths = allowedLocalPaths;
     return this;
   }
 
@@ -280,7 +291,9 @@ public class Importer extends AbstractImporter {
     return new SourceDiscovery(url, settings.allowLocalUrls)
         // SO A REMOTE FETCH IS BOUNDED BY THE TIMEOUT THE OPERATOR CONFIGURED, WHICH LIVES IN THIS OVERLAY AND NOT
         // IN THE GlobalConfiguration ENUM (PR #7755 REVIEW)
-        .setConfiguration(database != null ? database.getConfiguration() : null);
+        .setConfiguration(database != null ? database.getConfiguration() : null)
+        // THE USER THE IMPORT RUNS AS, BOUND TO THIS THREAD: IT DECIDES WHICH LOCAL FILES THE SOURCES MAY BE
+        .setLocalAccess(settings.allowedLocalPaths, LocalSourceAccess.currentUser(database));
   }
 
   protected void closeDatabase() {

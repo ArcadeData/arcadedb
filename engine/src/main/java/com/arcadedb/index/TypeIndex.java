@@ -602,6 +602,11 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     return type.getName();
   }
 
+  /** The type this index belongs to. */
+  public DocumentType getDocumentType() {
+    return type;
+  }
+
   @Override
   public List<String> getPropertyNames() {
     checkIsValid();

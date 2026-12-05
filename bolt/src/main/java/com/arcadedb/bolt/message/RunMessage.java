@@ -81,6 +81,11 @@ public class RunMessage extends BoltMessage {
     return (String) extra.get("db");
   }
 
+  /** The {@code imp_user} of the extra map, the user the request names to run as, exactly as it was decoded: null when absent. */
+  public Object getImpUser() {
+    return extra.get("imp_user");
+  }
+
   @Override
   public void writeTo(final PackStreamWriter writer) throws IOException {
     writer.writeStructureHeader(signature, 3);
