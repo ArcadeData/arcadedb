@@ -20,6 +20,8 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.RID;
+import com.arcadedb.graph.EdgeIdentitySet;
 import com.arcadedb.query.sql.parser.PInteger;
 import com.arcadedb.query.sql.parser.TraverseProjectionItem;
 import com.arcadedb.query.sql.parser.WhereClause;
@@ -33,6 +35,15 @@ import static com.arcadedb.schema.Property.RID_PROPERTY;
  */
 public class BreadthFirstTraverseStep extends AbstractTraverseStep {
 
+  // The entry points come from the previous step in blocks, one walk per block, and what a block visited is not walked again by the next. With a bound on the
+  // walk (MAXDEPTH, or a WHILE that may read $depth) that loses records: an entry point a block reached through a path of d hops is skipped by the block it
+  // belongs to, where it starts at depth 0, so what lies within the bound of it but beyond the bound of the first path is never reached. A bounded walk keeps the
+  // smallest depth it reached each record at and walks a record again, and only walks it, when a block reaches it nearer; a record is emitted once, as ever. An
+  // unbounded walk has expanded everything a record reaches the first time and keeps the cheap path.
+  private final boolean           bounded;
+  private final Map<RID, Integer> bestDepthByRid = new HashMap<>();
+  private final EdgeIdentitySet   emitted        = new EdgeIdentitySet();
+
   public BreadthFirstTraverseStep(final List<TraverseProjectionItem> projections, final WhereClause whileClause, final PInteger maxDepth,
       final CommandContext context) {
     this(projections, whileClause, null, maxDepth, context);
@@ -41,6 +52,7 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
   public BreadthFirstTraverseStep(final List<TraverseProjectionItem> projections, final WhereClause whileClause, final WhereClause postFilter,
       final PInteger maxDepth, final CommandContext context) {
     super(projections, whileClause, postFilter, maxDepth, context);
+    this.bounded = maxDepth != null || whileClause != null;
   }
 
   @Override
@@ -66,7 +78,9 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
       }
       ((ResultInternal) item).setMetadata("$path", path);
 
-      if (item.isElement() && !traversed.contains(item.getElement().get().getIdentity())) {
+      if (item.isElement() && (bounded ?
+          improvesDepth(item.getElement().get().getIdentity(), 0) :
+          !traversed.contains(item.getElement().get().getIdentity()))) {
         tryAddEntryPointAtTheEnd(item, context);
         markTraversed(item.getElement().get().getIdentity());
       } else if (item.getProperty(RID_PROPERTY) instanceof Identifiable) {
@@ -80,8 +94,10 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
   protected void fetchNextResults(final CommandContext context, final int nRecords) {
     if (!this.entryPoints.isEmpty()) {
       final TraverseResult item = (TraverseResult) this.entryPoints.removeFirst();
-      // A row emitted stays charged until it is handed downstream; one filtered out leaves the frontier here
-      if (postFilter == null || postFilter.matchesFilters(item, context))
+      // A row emitted stays charged until it is handed downstream; one filtered out leaves the frontier here. A record walked again because a later block reached it
+      // nearer was emitted the first time (see bounded)
+      final RID rid = bounded ? item.getIdentity().orElse(null) : null;
+      if ((postFilter == null || postFilter.matchesFilters(item, context)) && (rid == null || emitted.add(rid)))
         this.results.add(item);
       else
         releaseFrontier(item);
@@ -117,9 +133,8 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
 
   private void addNextEntryPoint(final Identifiable nextStep, final int depth, final TraverseHops path, final TraverseHops stack,
       final CommandContext context) {
-    if (this.traversed.contains(nextStep.getIdentity())) {
+    if (bounded ? !improvesDepth(nextStep.getIdentity(), depth) : this.traversed.contains(nextStep.getIdentity()))
       return;
-    }
     final TraverseResult res = new TraverseResult((Document) nextStep.getRecord());
     res.depth = depth;
     res.setMetadata("$depth", depth);
@@ -135,7 +150,9 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
     if (!nextStep.isElement())
       return;
 
-    if (this.traversed.contains(nextStep.getElement().get().getIdentity()))
+    if (bounded ?
+        !improvesDepth(nextStep.getElement().get().getIdentity(), depth) :
+        this.traversed.contains(nextStep.getElement().get().getIdentity()))
       return;
 
     if (nextStep instanceof TraverseResult result) {
@@ -155,6 +172,24 @@ public class BreadthFirstTraverseStep extends AbstractTraverseStep {
       res.setMetadata("$stack", newPath.reversed());
       tryAddEntryPoint(res, context);
     }
+  }
+
+  /**
+   * Records {@code depth} as the smallest depth {@code rid} was reached at and returns true when it improves on any depth recorded before, so the caller queues the
+   * record to be walked (again).
+   */
+  private boolean improvesDepth(final RID rid, final int depth) {
+    final Integer previous = bestDepthByRid.get(rid);
+    if (previous != null && previous <= depth)
+      return false;
+    bestDepthByRid.put(rid, depth);
+    return true;
+  }
+
+  /** A bounded walk keeps, for each record visited, an entry of {@link #bestDepthByRid} and one of {@link #emitted} besides the visited set. */
+  @Override
+  protected int visitedEntryBytes() {
+    return bounded ? 2 * VISITED_ENTRY_BYTES + HeapEstimator.HASH_ENTRY_BYTES + 3 * HeapEstimator.OBJECT_BYTES : VISITED_ENTRY_BYTES;
   }
 
   private void tryAddEntryPoint(final Result res, final CommandContext context) {
