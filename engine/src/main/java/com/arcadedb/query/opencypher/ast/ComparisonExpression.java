@@ -430,6 +430,13 @@ public class ComparisonExpression implements BooleanExpression {
         if (ltResult == null)
           return null;
         final boolean isLess = Boolean.TRUE.equals(ltResult);
+        // Not equal and not less is greater only when the pair can be ordered at all: NaN is neither (issue #13856), and a list
+        // holding it has no order at that position, as Neo4j answers
+        if (!isLess && !Boolean.TRUE.equals(new ComparisonExpression(
+            new LiteralExpression(leftList.get(i), ""), Operator.GREATER_THAN,
+            new LiteralExpression(rightList.get(i), ""))
+            .evaluateTernary(null, null)))
+          return null;
         return switch (operator) {
           case LESS_THAN -> isLess;
           case GREATER_THAN -> !isLess;
