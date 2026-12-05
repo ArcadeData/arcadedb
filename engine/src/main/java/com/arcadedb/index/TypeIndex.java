@@ -23,6 +23,8 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.IndexCursorCollection;
 import com.arcadedb.database.RID;
+import com.arcadedb.database.TransactionContext;
+import com.arcadedb.database.TransactionIndexContext;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.PaginatedComponent;
 import com.arcadedb.exception.NeedRetryException;
@@ -280,9 +282,12 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       // For non-full-text indexes, use the original implementation
       Set<Identifiable> result = null;
 
+      // #14553: a duplicate of a committed key stays pending until the uniqueness check of the commit, so while the transaction
+      // holds entries for this index a unique key can have more than one record
+      final boolean mayHoldPendingDuplicate = holdsPendingEntries();
       for (final Index index : getIndexesByKeys(keys)) {
         // an all-null key is exempt from uniqueness, so a unique index holds an entry per record that has it (issue #9237)
-        final boolean unique = index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keys);
+        final boolean unique = index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keys) && !mayHoldPendingDuplicate;
 
         // #5662: try-with-resources - the unique branch returns from inside the loop, abandoning the cursor partway
         try (final IndexCursor cursor = index.get(keys, unique ? 1 : -1)) {
@@ -300,6 +305,20 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       }
       return keyedCursor(result != null ? result : Collections.emptyList(), keys);
     }
+  }
+
+  /** Whether the transaction of the current thread holds index entries it has not committed for one of the bucket indexes. */
+  private boolean holdsPendingEntries() {
+    final TransactionContext tx = ((DatabaseInternal) type.getSchema().getEmbedded().getDatabase()).getTransactionIfExists();
+    if (tx == null || !tx.isActive())
+      return false;
+    final TransactionIndexContext changes = tx.getIndexChanges();
+    if (changes.isEmpty())
+      return false;
+    for (final IndexInternal index : indexesOnBuckets)
+      if (changes.getIndexKeys(index.getName()) != null)
+        return true;
+    return false;
   }
 
   /**
