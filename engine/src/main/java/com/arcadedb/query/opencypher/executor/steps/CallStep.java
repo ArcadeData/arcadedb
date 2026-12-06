@@ -34,6 +34,7 @@ import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
 import com.arcadedb.query.opencypher.executor.ExpressionEvaluator;
+import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
@@ -252,6 +253,12 @@ public class CallStep extends AbstractExecutionStep {
    */
   private ResultSet executeChainedCall(final CommandContext context, final int nRecords) {
     // Pull rows from previous step
+    // A write procedure can move a node to another type (a label write: apoc.refactor.mergeNodes does when the labels differ),
+    // which deletes the record an input row still names. Like the other label-writing steps, the CALL of one creates the
+    // statement's map when it is first pulled, and points the rows it answers at the live records. A read procedure or a
+    // function moves nothing, and its rows are passed on as they are
+    final CypherProcedure procedure = callClause.resolveProcedure();
+    final LabelReplacements replacements = procedure != null && procedure.isWriteProcedure() ? LabelReplacements.of(context) : null;
     final ResultSet prevResults = prev.syncPull(context, nRecords);
     final boolean hasYield = callClause.hasYield() && !callClause.isYieldAll();
 
@@ -327,7 +334,7 @@ public class CallStep extends AbstractExecutionStep {
               // YIELD ... WHERE sees every variable in scope, not only the yielded ones, so it is evaluated against
               // the merged row: evaluated against the yielded fields alone, a predicate on an outer variable read it
               // as null and dropped every row (issue #11008)
-              final ResultInternal merged = mergeWithInputRow(currentInputRow, projectYield(converted));
+              final ResultInternal merged = mergeWithInputRow(currentInputRow, projectYield(converted), replacements);
               if (passesYieldWhere(merged)) {
                 currentYielded = true;
                 next = merged;
@@ -335,12 +342,12 @@ public class CallStep extends AbstractExecutionStep {
               }
             } else {
               currentYielded = true;
-              next = mergeWithInputRow(currentInputRow, converted);
+              next = mergeWithInputRow(currentInputRow, converted, replacements);
               return true;
             }
           } else if (optional && currentIter != null && !currentYielded) {
             currentYielded = true;
-            next = mergeWithInputRow(currentInputRow, nullYieldRow());
+            next = mergeWithInputRow(currentInputRow, nullYieldRow(), replacements);
             return true;
           } else if (pairIter.hasNext()) {
             final Map.Entry<Result, Iterator<?>> pair = pairIter.next();
@@ -407,8 +414,11 @@ public class CallStep extends AbstractExecutionStep {
   /**
    * Merges the call result with the input row properties.
    * The input row properties are preserved, and call result properties are added.
+   *
+   * @param replacements the statement's label replacements when the CALL runs a write procedure, else {@code null}
    */
-  private ResultInternal mergeWithInputRow(final Result inputRow, final ResultInternal callResult) {
+  private static ResultInternal mergeWithInputRow(final Result inputRow, final ResultInternal callResult,
+      final LabelReplacements replacements) {
     final ResultInternal merged = new ResultInternal();
 
     // Copy input row properties
@@ -424,6 +434,12 @@ public class CallStep extends AbstractExecutionStep {
         merged.setProperty(prop, callResult.getProperty(prop));
       }
     }
+
+    // The call has run for every input row of this pull by now, so the row follows every move the pull made, as a row does after
+    // SET n:Label: the clauses after the CALL read the live node under the alias they were matched by. A row of an earlier pull,
+    // already handed downstream, is pointed at the live records when the write statement ends (redirectHeldRows)
+    if (replacements != null)
+      replacements.redirect(merged);
 
     return merged;
   }
