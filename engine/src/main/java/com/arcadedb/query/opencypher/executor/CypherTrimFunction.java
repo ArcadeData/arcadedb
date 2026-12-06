@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.function.text.TrimFunction;
@@ -70,8 +71,9 @@ public class CypherTrimFunction implements StatelessFunction {
       final String trimChar = CypherFunctionHelper.requireStringArgument(args[1], getName());
       if (source == null || trimChar == null)
         return null;
+      // an empty set of characters removes nothing, as in Neo4j (issue #13949)
       if (trimChar.isEmpty())
-        return source.strip();
+        return source;
       return TrimFunction.strip(source, trimChar, true, true);
     }
 
@@ -88,13 +90,10 @@ public class CypherTrimFunction implements StatelessFunction {
       // a null mode is a null answer, as a null operand is: it was a NullPointerException on the switch (issue #12744)
       if (source == null || trimChar == null || mode == null)
         return null;
-      if (trimChar.isEmpty()) {
-        return switch (mode) {
-          case "LEADING" -> source.stripLeading();
-          case "TRAILING" -> source.stripTrailing();
-          default -> source.strip();
-        };
-      }
+      // an empty character is an argument error, as in Neo4j (issue #13949); a longer string stays accepted as the set of characters it is
+      // in the function forms
+      if (trimChar.isEmpty())
+        throw new CommandSemanticException("The argument `trimCharacterString` in the `trim()` function must be of length 1.");
 
       return switch (mode) {
         case "LEADING" -> TrimFunction.stripLeading(source, trimChar);
