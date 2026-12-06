@@ -26,7 +26,6 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.Direction;
-import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
 import com.arcadedb.query.opencypher.executor.CypherFunctionFactory;
@@ -544,19 +543,7 @@ public class ExpandPathStep extends AbstractExecutionStep implements DistinctEnd
    * expression may yield a single label or a collection of labels, all of which are required.
    */
   private List<String> resolveEffectiveLabels(final Result currentResult) {
-    final List<String> staticLabels = targetNodePattern.getLabels();
-    if (dynamicLabelEvaluator == null)
-      return staticLabels;
-
-    final List<String> labels = new ArrayList<>(staticLabels.size() + targetNodePattern.getDynamicLabels().size());
-    labels.addAll(staticLabels);
-    // (n:A|$([])) is A OR the empty conjunction: every node (issue #12338). Every operand is still evaluated, so a value that
-    // is not a label is the same type error whatever the order of the operands
-    boolean emptyDisjunct = false;
-    for (final Expression dynamicLabel : targetNodePattern.getDynamicLabels())
-      if (!Labels.appendDynamicMatchLabels(labels, dynamicLabelEvaluator.evaluate(dynamicLabel, currentResult, context)))
-        emptyDisjunct = true;
-    return emptyDisjunct && targetNodePattern.isLabelDisjunction() ? List.of() : labels;
+    return DynamicNodeLabels.resolveForMatch(targetNodePattern, currentResult, dynamicLabelEvaluator, context);
   }
 
   private boolean matchesTargetProperties(final Vertex vertex, final Result currentResult) {
