@@ -87,6 +87,27 @@ class MaterializedViewGroupedDeltaTest extends TestHelper {
         .isNotNull();
   }
 
+  /** GROUP BY 1 groups by the first column of the select list (issue #14590), so the view keeps its delta pass and its rows. */
+  @Test
+  void aGroupByPositionKeepsTheDeltaPlan() {
+    createSource();
+    final String positional = "SELECT cat, count(*) AS n, sum(v) AS s FROM I GROUP BY 1";
+    assertThat(MaterializedViewGroupedPlan.of(database, positional)).isNotNull();
+    assertThat(MaterializedViewGroupedPlan.of(database, "SELECT cat AS c, count(*) AS n FROM I GROUP BY 1")).isNotNull();
+
+    database.transaction(() -> {
+      for (int i = 0; i < 50; i++)
+        insert(CATS[i % CATS.length], i % 3, i, (long) i, "n" + i, null, "I");
+    });
+    final MaterializedViewImpl view = createView("GPos", positional);
+    assertThat(view.isGroupedDelta()).isTrue();
+    database.transaction(() -> insert("a", 0, 1, 1L, "x", null, "I"));
+    database.transaction(() -> insert("new", 0, 5, 5L, "y", null, "I"));
+    database.transaction(() -> database.command("sql", "DELETE FROM I WHERE cat = 'b'"));
+    assertThat(viewRows("GPos")).containsExactlyInAnyOrderElementsOf(queryRows(positional));
+    assertThat(viewRows("GPos")).hasSize(5);
+  }
+
   /** The WHERE shapes that read the record and nothing else: a closed list, anything outside it keeps the full pass. */
   @Test
   void recordOnlyWhereShapesHaveAPlan() {

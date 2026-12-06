@@ -206,6 +206,8 @@ public class MatchExecutionPlanner {
       }
 
       if (this.orderBy != null) {
+        // these rows have no select list a position could count (issue #14590): ORDER BY 1 is refused, not sorted by a constant
+        SelectExecutionPlanner.resolveSelectListPositions(null, orderBy, null, context);
         result.chain(new OrderByStep(orderBy, context, -1));
       }
 
@@ -237,6 +239,8 @@ public class MatchExecutionPlanner {
 
       info.groupBy = this.groupBy;
       info.orderBy = this.orderBy;
+      // ORDER BY 1 / GROUP BY 1 name a column of the RETURN, as in SELECT (issue #14590)
+      SelectExecutionPlanner.resolveSelectListPositions(info.projection, info.orderBy, info.groupBy, context);
       info.unwind = this.unwind;
       info.skip = this.skip;
       info.limit = this.limit;
