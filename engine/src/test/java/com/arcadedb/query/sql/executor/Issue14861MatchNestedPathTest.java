@@ -1,0 +1,176 @@
+/*
+ * Copyright © 2021-present Arcade Data Ltd (info@arcadedata.com)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd (info@arcadedata.com)
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package com.arcadedb.query.sql.executor;
+
+import com.arcadedb.TestHelper;
+import com.arcadedb.graph.MutableVertex;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Regression tests for #14861 and #14862, the items of a nested path {@code .( ... )} and the field hop of SQL MATCH. Every
+ * nested form is checked against the flat form it stands for.
+ * <ul>
+ *   <li>#14861: the {@code where:}, {@code type:} and {@code maxDepth:} of an item inside a nested path were ignored unless the
+ *   item also had a {@code while:}.</li>
+ *   <li>#14862: a nested path or a field hop has no backwards walk, yet the planner walked it from its target when the target
+ *   was the cheaper root, and the forward-only traverser then started from an unbound source: 0 rows.</li>
+ * </ul>
+ * Graph: the chain P(0) -K-> P(1) -K-> P(2); 20 X(n = 0..19) and one Y, with X(0..2) -K-> Y and X(0..1).l = Y.
+ */
+class Issue14861MatchNestedPathTest extends TestHelper {
+
+  @Override
+  protected void beginTest() {
+    database.getSchema().createVertexType("P");
+    database.getSchema().createVertexType("Q");
+    database.getSchema().createVertexType("X");
+    database.getSchema().createVertexType("Y");
+    database.getSchema().createEdgeType("K");
+    database.transaction(() -> {
+      final MutableVertex[] p = new MutableVertex[3];
+      for (int i = 0; i < 3; i++)
+        p[i] = database.newVertex("P").set("n", i).save();
+      p[0].newEdge("K", p[1]).save();
+      p[1].newEdge("K", p[2]).save();
+
+      final MutableVertex y = database.newVertex("Y").set("n", 100).save();
+      for (int i = 0; i < 20; i++) {
+        final MutableVertex x = database.newVertex("X").set("n", i);
+        if (i < 2)
+          x.set("l", y.getIdentity());
+        x.save();
+        if (i < 3)
+          x.newEdge("K", y).save();
+      }
+    });
+  }
+
+  @Test
+  void anInnerWhereRejectsLikeTheFlatForm() {
+    assertSame("MATCH {type: P, as: a, where: (n = 0)}.out('K'){where: (n = 99)}.out('K'){as: b} RETURN a.n AS a, b.n AS b",
+        "MATCH {type: P, as: a, where: (n = 0)}.(out('K'){where: (n = 99)}.out('K')){as: b} RETURN a.n AS a, b.n AS b");
+    assertThat(rows("MATCH {type: P, as: a, where: (n = 0)}.(out('K'){where: (n = 99)}.out('K')){as: b} RETURN a.n AS a, b.n AS b"))
+        .isEmpty();
+  }
+
+  @Test
+  void anInnerWhereThatMatchesKeepsThePath() {
+    assertThat(rows("MATCH {type: P, as: a, where: (n = 0)}.(out('K'){where: (n = 1)}.out('K')){as: b} RETURN a.n AS a, b.n AS b"))
+        .containsExactly("0,2");
+    assertThat(rows("MATCH {type: P, as: a}.(out('K'){where: (n = 1)}.out('K')){as: b} RETURN a.n AS a, b.n AS b"))
+        .containsExactly("0,2");
+  }
+
+  @Test
+  void anInnerTypeRejectsLikeTheFlatForm() {
+    assertSame("MATCH {type: P, as: a, where: (n = 0)}.out('K'){type: Q}.out('K'){as: b} RETURN a.n AS a, b.n AS b",
+        "MATCH {type: P, as: a, where: (n = 0)}.(out('K'){type: Q}.out('K')){as: b} RETURN a.n AS a, b.n AS b");
+    assertThat(rows("MATCH {type: P, as: a, where: (n = 0)}.(out('K'){type: NoSuchType}.out('K')){as: b} RETURN a.n AS a, b.n AS b"))
+        .isEmpty();
+  }
+
+  @Test
+  void aOneItemNestedPathAppliesItsWhere() {
+    assertThat(rows("MATCH {type: P, as: a, where: (n = 0)}.(out('K'){where: (n = 99)}){as: b} RETURN a.n AS a, b.n AS b")).isEmpty();
+  }
+
+  @Test
+  void anInnerWhereIsAppliedAtEveryDepthOfAnOuterWhile() {
+    assertThat(rows("MATCH {type: P, as: a, where: (n = 0)}.(out('K'){where: (n = 99)}){as: b, while: (true)} RETURN a.n AS a, b.n AS b"))
+        .containsExactly("0,0");
+    assertThat(rows("MATCH {type: P, as: a, where: (n = 0)}.(out('K'){where: (n = 1)}){as: b, while: (true)} RETURN a.n AS a, b.n AS b"))
+        .containsExactly("0,0", "0,1");
+  }
+
+  @Test
+  void anInnerEdgeWhereRejectsLikeTheFlatForm() {
+    assertSame("MATCH {type: P, as: a, where: (n = 0)}.outE('K'){where: (@rid IS NULL)}.inV(){as: b} RETURN a.n AS a, b.n AS b",
+        "MATCH {type: P, as: a, where: (n = 0)}.(outE('K'){where: (@rid IS NULL)}.inV()){as: b} RETURN a.n AS a, b.n AS b");
+  }
+
+  @Test
+  void anInnerMaxDepthWithoutWhileIsApplied() {
+    assertThat(rows("MATCH {type: P, as: a, where: (n = 0)}.(out('K'){where: (n = 2), maxDepth: 2}){as: b} RETURN a.n AS a, b.n AS b"))
+        .containsExactly("0,2");
+  }
+
+  @Test
+  void anInnerWhereReadsTheMatchedAliases() {
+    assertSame("MATCH {type: P, as: a, where: (n = 0)}.out('K'){where: ($matched.a.n = 0)}.out('K'){as: b} RETURN a.n AS a, b.n AS b",
+        "MATCH {type: P, as: a, where: (n = 0)}.(out('K'){where: ($matched.a.n = 0)}.out('K')){as: b} RETURN a.n AS a, b.n AS b");
+    assertThat(rows("MATCH {type: P, as: a, where: (n = 0)}.(out('K'){where: ($matched.a.n = 5)}.out('K')){as: b} RETURN a.n AS a, b.n AS b"))
+        .isEmpty();
+  }
+
+  @Test
+  void aNestedPathToACheaperTargetIsWalkedForward() {
+    final String flat = "MATCH {type: X, as: x}.out('K'){type: Y, as: y} RETURN x.n AS x, y.n AS y";
+    assertThat(rows(flat)).hasSize(3);
+
+    for (final String nested : new String[] { "MATCH {type: X, as: x}.(out('K')){type: Y, as: y} RETURN x.n AS x, y.n AS y",
+        "MATCH {type: X, as: x}.(outE('K').inV()){type: Y, as: y} RETURN x.n AS x, y.n AS y",
+        "MATCH {as: x}.(out('K')){type: Y, as: y} RETURN x.n AS x, y.n AS y" }) {
+      assertThat(explain(nested)).as(nested).doesNotContain("<----");
+      assertSame(flat, nested);
+    }
+  }
+
+  @Test
+  void aFieldHopToACheaperTargetIsWalkedForward() {
+    final String field = "MATCH {type: X, as: x}.l{type: Y, as: y} RETURN x.n AS x, y.n AS y";
+    assertThat(explain(field)).doesNotContain("<----");
+    assertThat(rows(field)).containsExactly("0,100", "1,100");
+    assertSame("MATCH {type: X, as: x}.l{as: y} RETURN x.n AS x, y.n AS y", field);
+    assertSame(field, "MATCH {as: x}.l{type: Y, as: y} RETURN x.n AS x, y.n AS y");
+    assertSame(field, "MATCH {type: Y, as: y}, {type: X, as: x}.l{as: y} RETURN x.n AS x, y.n AS y");
+  }
+
+  private void assertSame(final String expected, final String actual) {
+    assertThat(rows(actual)).as(actual).isEqualTo(rows(expected));
+  }
+
+  private String explain(final String match) {
+    try (final ResultSet rs = database.query("sql", "EXPLAIN " + match)) {
+      return rs.next().getProperty("executionPlanAsString");
+    }
+  }
+
+  private List<String> rows(final String match) {
+    final List<String> out = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", match)) {
+      while (rs.hasNext()) {
+        final Result row = rs.next();
+        final StringBuilder sb = new StringBuilder();
+        for (final String name : row.getPropertyNames()) {
+          if (!sb.isEmpty())
+            sb.append(',');
+          sb.append((Object) row.getProperty(name));
+        }
+        out.add(sb.toString());
+      }
+    }
+    out.sort(null);
+    return out;
+  }
+}
