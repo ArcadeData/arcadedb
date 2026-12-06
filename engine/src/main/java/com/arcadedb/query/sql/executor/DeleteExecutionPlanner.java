@@ -31,6 +31,7 @@ import com.arcadedb.query.sql.parser.Identifier;
 import com.arcadedb.query.sql.parser.IndexIdentifier;
 import com.arcadedb.query.sql.parser.Limit;
 import com.arcadedb.query.sql.parser.Projection;
+import com.arcadedb.query.sql.parser.Timeout;
 import com.arcadedb.query.sql.parser.WhereClause;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalTimeSeriesType;
@@ -48,6 +49,7 @@ public class DeleteExecutionPlanner {
   private final Projection  returnProjection;
   private final Limit       limit;
   private final Batch       batch;
+  private final Timeout     timeout;
   private final boolean     unsafe;
   private final boolean     deleteVertex;
   private final DmlSourcePlanKey sourcePlanKey;
@@ -60,6 +62,7 @@ public class DeleteExecutionPlanner {
     this.returnProjection = stm.getReturnProjection() == null ? null : stm.getReturnProjection().copy();
     this.limit = stm.getLimit();
     this.batch = stm.getBatch();
+    this.timeout = stm.getTimeout() == null ? null : stm.getTimeout().copy();
     this.unsafe = stm.isUnsafe();
     this.deleteVertex = stm.isDeleteVertex();
   }
@@ -87,11 +90,15 @@ public class DeleteExecutionPlanner {
       if (returnBefore)
         throw new CommandExecutionException("Cannot apply a RETURN BEFORE or a RETURNING on a delete from index");
 
+      if (timeout != null)
+        throw new CommandExecutionException("Cannot apply a TIMEOUT on a delete from index");
+
       handleReturn(result, context, this.returnBefore);
     } else {
       // Taken from the statement as written, before the source plan is built from it (issue #12593)
       final SubquerySourceSelection sourceSelection = SubquerySourceSelection.of(fromClause, whereClause, context);
       handleTarget(result, context, this.fromClause, this.whereClause);
+      handleTimeout(result, context);
       handleUnsafe(result, context, this.unsafe);
       handleLimit(result, context, this.limit);
       handleDelete(result, context, sourceSelection);
@@ -139,6 +146,8 @@ public class DeleteExecutionPlanner {
     if (returnBefore)
       throw new CommandExecutionException("Cannot apply a RETURN BEFORE or a RETURNING to a DELETE on the TIMESERIES type '" + tsType.getName()
           + "': a sample is not a record");
+    if (timeout != null)
+      throw new CommandExecutionException("Cannot apply a TIMEOUT to a DELETE on the TIMESERIES type '" + tsType.getName() + "'");
 
     final SelectExecutionPlanner.TimeSeriesDeleteScope scope = SelectExecutionPlanner.timeSeriesDeleteScope(tsType, whereClause, context);
     if (scope == null)
@@ -264,7 +273,14 @@ public class DeleteExecutionPlanner {
       final CommandContext context,
       final FromClause fromClause,
       final WhereClause whereClause) {
-    result.chain(new SubQueryStep(SelectExecutionPlanner.createSourcePlan(fromClause, whereClause, null, sourcePlanKey, context), context, context));
+    result.chain(new SubQueryStep(SelectExecutionPlanner.createSourcePlan(fromClause, whereClause, timeout, sourcePlanKey, context), context, context));
+  }
+
+  /** The TIMEOUT clause bounds the whole statement, the scan of its source included, as it does for UPDATE (issue #14812). */
+  private void handleTimeout(final DeleteExecutionPlan result, final CommandContext context) {
+    final TimeoutStep step = StatementTimeouts.stepFor(timeout, context);
+    if (step != null)
+      result.chain(step);
   }
 
   private BooleanExpression getKeyCondition(final AndBlock andBlock) {
