@@ -569,6 +569,26 @@ class HttpErrorStatusMappingIT extends BaseGraphServerTest {
     });
   }
 
+  /**
+   * A negative SKIP is the caller's mistake: the statement is refused (issue #12683) and the refusal must be a client
+   * error. The SKIP step raised a plain execution exception, which the remote protocols can only answer with the
+   * generic internal error, so a negative SKIP was a 500 where openCypher refuses the same mistake with a 400
+   * (issue #14081).
+   */
+  @Test
+  void negativeSkipReturns400() throws Exception {
+    testEachServer(serverIndex -> {
+      postCommand(serverIndex, "sql", "CREATE VERTEX TYPE NegSkip14081V", 200);
+      for (final String sql : new String[] { "SELECT id FROM NegSkip14081V SKIP -1",
+          "SELECT id FROM NegSkip14081V OFFSET -1",
+          "SELECT id FROM NegSkip14081V ORDER BY id SKIP -1 LIMIT 2",
+          "SELECT count(*) FROM NegSkip14081V SKIP -1" }) {
+        final JSONObject error = executeSql(serverIndex, sql, 400);
+        assertThat(error.getString("detail", "")).as(sql).contains("negative SKIP");
+      }
+    });
+  }
+
   private JSONObject executeSql(final int serverIndex, final String command, final int expectedStatus) throws Exception {
     return postCommand(serverIndex, "sql", command, expectedStatus);
   }
