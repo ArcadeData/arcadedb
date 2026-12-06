@@ -22,13 +22,20 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseContext;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.Bucket;
 import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.graph.Vertex;
+import com.arcadedb.query.sql.antlr.SQLAntlrParser;
+import com.arcadedb.query.sql.executor.BasicCommandContext;
+import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.schema.Type;
 import com.arcadedb.security.SecurityDatabaseUser;
 import org.junit.jupiter.api.AfterEach;
@@ -43,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.StreamSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -52,6 +60,72 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Regression tests, one nested class per reported case.
  */
 class SqlEdgeEndpointWalkTest {
+  /**
+   * Regression for #15036.
+   * <p>
+   * Issue #15036: {@code @in.id}, {@code in.id} and the same in a WHERE read the endpoint by its RID, so a concurrent DELETE VERTEX
+   * that removed it after the edge was read answered a RecordNotFoundException that no client retries, where {@code inV()} and
+   * every other read through the graph answer the retryable ConcurrentModificationException (#11713). A bare {@code @in} still
+   * answers the RID without a lookup.
+   */
+  @Nested
+  class EdgeEndpointDeletedConcurrently extends TestHelper {
+
+    @Test
+    void memberReadOfAnEndpointDeletedConcurrentlyIsARetryableConflict() throws Exception {
+      database.command("sql", "CREATE VERTEX TYPE A");
+      database.command("sql", "CREATE VERTEX TYPE B");
+      database.command("sql", "CREATE EDGE TYPE E");
+      final RID[] rids = new RID[2];
+      database.transaction(() -> {
+        rids[0] = database.command("sql", "INSERT INTO A SET id = 1").next().getIdentity().orElseThrow();
+        rids[1] = database.command("sql", "INSERT INTO B SET name = 'x'").next().getIdentity().orElseThrow();
+        database.command("sql", "CREATE EDGE E FROM " + rids[0] + " TO " + rids[1]);
+      });
+
+      database.begin();
+      try {
+        final Edge edge;
+        try (final ResultSet rs = database.query("sql", "SELECT FROM E")) {
+          edge = rs.next().getEdge().orElseThrow();
+        }
+        assertThat(edge.getIn()).isEqualTo(rids[1]);
+
+        deleteInAnotherTransaction(rids[1]);
+
+        final CommandContext context = new BasicCommandContext().setDatabase(database);
+        final SQLAntlrParser parser = new SQLAntlrParser(database);
+        assertThatThrownBy(() -> parser.parseExpression("@in.name").execute((Identifiable) edge, context))
+            .isInstanceOf(ConcurrentModificationException.class);
+        assertThatThrownBy(() -> parser.parseExpression("in.name").execute((Result) new ResultInternal(edge), context))
+            .isInstanceOf(ConcurrentModificationException.class);
+        assertThatThrownBy(() -> parser.parseCondition("@in.name = 'x'").matchesFilters((Identifiable) edge, context))
+            .isInstanceOf(ConcurrentModificationException.class);
+
+        // THE BARE ENDPOINT IS STILL THE RID, NOT LOOKED UP; THE ENDPOINT THAT IS STILL THERE READS AS BEFORE
+        assertThat(parser.parseExpression("@in").execute((Identifiable) edge, context)).isEqualTo(rids[1]);
+        assertThat(parser.parseExpression("@out.id").execute((Identifiable) edge, context)).isEqualTo(1);
+        assertThat(parser.parseExpression("out.id").execute((Result) new ResultInternal(edge), context)).isEqualTo(1);
+      } finally {
+        database.rollback();
+      }
+    }
+
+    private void deleteInAnotherTransaction(final RID vertex) throws Exception {
+      final AtomicReference<Throwable> failure = new AtomicReference<>();
+      final Thread writer = new Thread(() -> {
+        try {
+          database.transaction(() -> vertex.asVertex(true).delete());
+        } catch (final Throwable e) {
+          failure.set(e);
+        }
+      }, "concurrent-deleter");
+      writer.start();
+      writer.join();
+      assertThat(failure.get()).isNull();
+    }
+  }
+
   /**
    * Regression for #10684.
    * <p>
