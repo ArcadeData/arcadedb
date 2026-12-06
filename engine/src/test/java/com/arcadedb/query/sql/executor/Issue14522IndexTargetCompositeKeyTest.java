@@ -28,14 +28,28 @@ import java.util.Collection;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
  * Regression test for https://github.com/ArcadeData/arcadedb/issues/14522
  * <p>
  * On a composite index, a list in a condition of the SQL index target is the key, one item per indexed property. It was read as
  * one key component, so {@code key = [1, 'x']}, the ranges and {@code IN} matched nothing and DELETE removed nothing.
+ * <p>
+ * The keys are compared item by item, so an item no INTEGER key equals (1.5) decides a range on its own: {@code key >= [1.5, 'x']}
+ * is every key with {@code a >= 2}, and an equality on it matches nothing, on SELECT and on DELETE alike (issues #9021, #9125).
  */
 class Issue14522IndexTargetCompositeKeyTest extends TestHelper {
+  private static final List<Object> X1 = List.of(1, "x");
+  private static final List<Object> Y1 = List.of(1, "y");
+  private static final List<Object> X2 = List.of(2, "x");
+
+  /** {@code DELETE FROM index:...} removes index entries and keeps their records: the index no longer matches them, by design. */
+  @Override
+  protected boolean isCheckingDatabaseIntegrity() {
+    return false;
+  }
+
   @Override
   protected void beginTest() {
     database.transaction(() -> {
@@ -43,56 +57,178 @@ class Issue14522IndexTargetCompositeKeyTest extends TestHelper {
       database.command("sql", "CREATE PROPERTY T.a INTEGER");
       database.command("sql", "CREATE PROPERTY T.b STRING");
       database.command("sql", "CREATE INDEX ON T (a, b) NOTUNIQUE");
+      database.command("sql", "CREATE DOCUMENT TYPE P");
+      database.command("sql", "CREATE PROPERTY P.a INTEGER");
+      database.command("sql", "CREATE PROPERTY P.b INTEGER");
+      database.command("sql", "CREATE INDEX ON P (a, b) NOTUNIQUE");
       database.command("sql", "CREATE DOCUMENT TYPE L");
       database.command("sql", "CREATE PROPERTY L.l LIST");
       database.command("sql", "CREATE INDEX ON L (l) NOTUNIQUE");
       database.command("sql", "INSERT INTO T SET a = 1, b = 'x'");
       database.command("sql", "INSERT INTO T SET a = 1, b = 'y'");
       database.command("sql", "INSERT INTO T SET a = 2, b = 'x'");
+      database.command("sql", "INSERT INTO P SET a = 0, b = 1");
+      database.command("sql", "INSERT INTO P SET a = 1, b = 1");
+      database.command("sql", "INSERT INTO P SET a = 1, b = 2");
+      database.command("sql", "INSERT INTO P SET a = 2, b = 1");
       database.command("sql", "INSERT INTO L SET l = [1, 2]");
     });
   }
 
   @Test
   void equalityMatchesTheCompositeKey() {
-    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key = [1, 'x']")).containsExactly(List.of(1, "x"));
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key = [1, 'x']")).containsExactly(X1);
   }
 
   @Test
   void rangesCompareTheCompositeKey() {
-    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key >= [1, 'y']")).containsExactly(List.of(1, "y"), List.of(2, "x"));
-    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key < [1, 'y']")).containsExactly(List.of(1, "x"));
-    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key BETWEEN [1, 'a'] AND [1, 'z']")).containsExactly(List.of(1, "x"),
-        List.of(1, "y"));
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key >= [1, 'y']")).containsExactly(Y1, X2);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key > [1, 'x']")).containsExactly(Y1, X2);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key < [1, 'y']")).containsExactly(X1);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key <= [1, 'y']")).containsExactlyInAnyOrder(X1, Y1);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key BETWEEN [1, 'a'] AND [1, 'z']")).containsExactly(X1, Y1);
   }
 
   @Test
   void inMatchesEachCompositeKey() {
-    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key IN [[1, 'x'], [2, 'x']]")).containsExactlyInAnyOrder(List.of(1, "x"),
-        List.of(2, "x"));
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key IN [[1, 'x'], [2, 'x']]")).containsExactlyInAnyOrder(X1, X2);
   }
 
   @Test
   void deleteRemovesTheCompositeKey() {
-    database.transaction(() -> {
-      try (final ResultSet rs = database.command("sql", "DELETE FROM index:`T[a,b]` WHERE key = [1, 'x']")) {
-        assertThat(rs.next().<Number>getProperty("count").longValue()).isEqualTo(1L);
-      }
-    });
-    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(List.of(1, "y"), List.of(2, "x"));
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key = [1, 'x']")).isEqualTo(1L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(Y1, X2);
 
-    database.transaction(() -> {
-      try (final ResultSet rs = database.command("sql", "DELETE FROM index:`T[a,b]` WHERE key BETWEEN [1, 'a'] AND [1, 'z']")) {
-        assertThat(rs.next().<Number>getProperty("count").longValue()).isEqualTo(1L);
-      }
-    });
-    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(List.of(2, "x"));
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key BETWEEN [1, 'a'] AND [1, 'z']")).isEqualTo(1L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X2);
+  }
+
+  @Test
+  void deleteGreaterThanBoundsTheCompositeKey() {
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key > [1, 'x']")).isEqualTo(2L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X1);
+  }
+
+  @Test
+  void deleteGreaterOrEqualBoundsTheCompositeKey() {
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key >= [1, 'y']")).isEqualTo(2L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X1);
+  }
+
+  @Test
+  void deleteLessThanBoundsTheCompositeKey() {
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key < [1, 'y']")).isEqualTo(1L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(Y1, X2);
+  }
+
+  @Test
+  void deleteLessOrEqualBoundsTheCompositeKey() {
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key <= [1, 'y']")).isEqualTo(2L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X2);
+  }
+
+  /** 1.5 is no INTEGER key: no key equals a composite key holding it, and a range on it is decided by that item alone. */
+  @Test
+  void fractionalItemBoundsTheSelect() {
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key = [1.5, 'x']")).isEmpty();
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key >= [1.5, 'x']")).containsExactly(X2);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key > [1.5, 'z']")).containsExactly(X2);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key <= [1.5, 'a']")).containsExactlyInAnyOrder(X1, Y1);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key < [1.5, 'a']")).containsExactlyInAnyOrder(X1, Y1);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key BETWEEN [0.5, 'z'] AND [1.5, 'a']")).containsExactly(X1, Y1);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key BETWEEN [1.2, 'a'] AND [1.7, 'z']")).isEmpty();
+  }
+
+  @Test
+  void fractionalItemEqualityDeletesNothing() {
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key = [1.5, 'x']")).isEqualTo(0L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X1, Y1, X2);
+  }
+
+  @Test
+  void fractionalItemGreaterThanDeletesTheKeysAboveIt() {
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key > [1.5, 'z']")).isEqualTo(1L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X1, Y1);
+  }
+
+  @Test
+  void fractionalItemLessThanDeletesTheKeysBelowIt() {
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key < [1.5, 'a']")).isEqualTo(2L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X2);
+  }
+
+  @Test
+  void fractionalItemBetweenDeletesTheKeysBetween() {
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key BETWEEN [0.5, 'z'] AND [1.5, 'a']")).isEqualTo(2L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X2);
+  }
+
+  @Test
+  void fractionalItemEmptyBetweenDeletesNothing() {
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key BETWEEN [1.2, 'a'] AND [1.7, 'z']")).isEqualTo(0L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X1, Y1, X2);
+  }
+
+  /** A bound with fewer items than the index bounds every key that starts with it, whether a scalar or a list. */
+  @Test
+  void boundsOfDifferentLengthsBoundByTheirPrefix() {
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key BETWEEN 1 AND [1, 'x']")).containsExactly(X1);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key BETWEEN [1, 'y'] AND 2")).containsExactly(Y1, X2);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key BETWEEN 1.5 AND [2, 'x']")).containsExactly(X2);
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key BETWEEN [1] AND [1]")).containsExactly(X1, Y1);
+  }
+
+  @Test
+  void deleteWithBoundsOfDifferentLengths() {
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key BETWEEN [1, 'y'] AND 2")).isEqualTo(2L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X1);
+
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key BETWEEN 0.5 AND [1, 'x']")).isEqualTo(1L);
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).isEmpty();
+  }
+
+  /**
+   * An item past every INTEGER key (3e9) bounds the keys by the items before it: {@code [a, b] >= [1, 3e9]} is every key with
+   * {@code a > 1}, and {@code [a, b] <= [1, -3e9]} every key with {@code a < 1}.
+   */
+  @Test
+  void itemPastEveryKeyOfItsComponentBoundsByThePrefix() {
+    assertThat(keys("SELECT FROM index:`P[a,b]` WHERE key >= [1, 3000000000]")).containsExactly(List.of(2, 1));
+    assertThat(keys("SELECT FROM index:`P[a,b]` WHERE key <= [1, -3000000000]")).containsExactly(List.of(0, 1));
+    assertThat(keys("SELECT FROM index:`P[a,b]` WHERE key BETWEEN [0, 3000000000] AND [1, 3000000000]")).containsExactly(
+        List.of(1, 1), List.of(1, 2));
+    assertThat(keys("SELECT FROM index:`P[a,b]` WHERE key = [1, 3000000000]")).isEmpty();
+
+    assertThat(delete("DELETE FROM index:`P[a,b]` WHERE key >= [1, 3000000000]")).isEqualTo(1L);
+    assertThat(delete("DELETE FROM index:`P[a,b]` WHERE key <= [1, -3000000000]")).isEqualTo(1L);
+    assertThat(keys("SELECT FROM index:`P[a,b]`")).containsExactly(List.of(1, 1), List.of(1, 2));
+  }
+
+  /** A list with fewer items than the index is the same key as the scalar it holds: an equality on it answers alike. */
+  @Test
+  void aShorterListIsTheSameKeyAsItsScalar() {
+    final Throwable scalar = catchThrowable(() -> keys("SELECT FROM index:`T[a,b]` WHERE key = 1"));
+    final Throwable list = catchThrowable(() -> keys("SELECT FROM index:`T[a,b]` WHERE key = [1]"));
+    if (scalar == null)
+      assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key = [1]")).isEqualTo(keys("SELECT FROM index:`T[a,b]` WHERE key = 1"));
+    else
+      assertThat(list).isNotNull().hasMessage(scalar.getMessage());
   }
 
   /** A single-property index on a LIST property keeps the list as its one key. */
   @Test
   void aListKeyOfASinglePropertyIndexStaysOneKey() {
     assertThat(keys("SELECT FROM index:`L[l]` WHERE key = [1, 2]")).hasSize(1);
+  }
+
+  private long delete(final String sql) {
+    final long[] count = new long[1];
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("sql", sql)) {
+        count[0] = rs.next().<Number>getProperty("count").longValue();
+      }
+    });
+    return count[0];
   }
 
   private List<Object> keys(final String sql) {
