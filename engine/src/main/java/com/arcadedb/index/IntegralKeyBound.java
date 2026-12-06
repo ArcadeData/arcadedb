@@ -185,12 +185,7 @@ public final class IntegralKeyBound {
    * an equality on such a key matches no key. {@code keyTypes} are the binary key types of the index, null when not known.
    */
   public static boolean hasInexactItem(final byte[] keyTypes, final Object[] key) {
-    if (keyTypes == null || key == null)
-      return false;
-    for (int i = 0; i < key.length && i < keyTypes.length; i++)
-      if (isInexact(boundTypeOf(keyTypes[i]), key[i]))
-        return true;
-    return false;
+    return firstInexactItem(keyTypes, key) >= 0;
   }
 
   /**
@@ -211,20 +206,32 @@ public final class IntegralKeyBound {
    * the bounded side
    */
   public static RangeBound mapRangeBound(final byte[] keyTypes, final Object[] key, final boolean lower, final boolean inclusive) {
-    if (keyTypes != null && key != null)
-      for (int i = 0; i < key.length && i < keyTypes.length; i++) {
-        final byte boundType = boundTypeOf(keyTypes[i]);
-        if (!isInexact(boundType, key[i]))
-          continue;
-        final Object mapped = lower ? ceilingKey(boundType, key[i]) : floorKey(boundType, key[i]);
-        if (mapped == null)
-          // past every key of the component: only the keys after (or before) every key starting with the items before it remain
-          return i == 0 ? null : new RangeBound(Arrays.copyOf(key, i), false);
-        final Object[] mappedKey = Arrays.copyOf(key, i + 1);
-        mappedKey[i] = mapped;
-        return new RangeBound(mappedKey, true);
-      }
-    return new RangeBound(key, inclusive);
+    final int inexact = firstInexactItem(keyTypes, key);
+    if (inexact < 0)
+      return new RangeBound(key, inclusive);
+
+    final byte boundType = boundTypeOf(keyTypes[inexact]);
+    final Object mapped = lower ? ceilingKey(boundType, key[inexact]) : floorKey(boundType, key[inexact]);
+    if (mapped == null)
+      // past every key of the component: only the keys after (or before) every key starting with the items before it remain
+      return inexact == 0 ? null : new RangeBound(Arrays.copyOf(key, inexact), false);
+
+    final Object[] mappedKey = Arrays.copyOf(key, inexact + 1);
+    mappedKey[inexact] = mapped;
+    return new RangeBound(mappedKey, true);
+  }
+
+  /**
+   * The position of the first item of {@code key} that is a bound no key of its component equals ({@link #isInexact}), or -1 when
+   * there is none or the key types are not known.
+   */
+  private static int firstInexactItem(final byte[] keyTypes, final Object[] key) {
+    if (keyTypes == null || key == null)
+      return -1;
+    for (int i = 0; i < key.length && i < keyTypes.length; i++)
+      if (isInexact(boundTypeOf(keyTypes[i]), key[i]))
+        return i;
+    return -1;
   }
 
   /**
