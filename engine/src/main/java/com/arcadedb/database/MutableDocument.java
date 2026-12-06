@@ -820,6 +820,32 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     return value;
   }
 
+  /**
+   * The value an element written in place into the {@code LIST OF} or {@code MAP OF} property {@code name} (SQL
+   * {@code SET l[0] = v}, {@code SET m.k = v}) is stored as. That write lands in the collection the record already holds and never
+   * reaches {@link #set}, so the element is converted here, through the same path as an element of a whole-value write: a
+   * LIST OF DATE element at its precision, a number widened or narrowed to the declared one, a map into an embedded document of the
+   * declared type (issue #14979). Only the written element is converted, never the rest of the collection.
+   */
+  public Object convertCollectionElement(final String name, final Object element) {
+    final Property property = type != null ? type.getPolymorphicPropertyIfExists(name) : null;
+    if (element == null || property == null || property.getOfType() == null)
+      return element;
+
+    if (property.getType() == Type.LIST) {
+      final List<Object> wrapper = new ArrayList<>(1);
+      wrapper.add(Type.toRecordValue(element));
+      return ((List<?>) convertValueToSchemaType(name, setTransformValue(wrapper, name), type)).getFirst();
+    }
+    if (property.getType() == Type.MAP) {
+      // the key is a placeholder: only the value is converted, and "" cannot be read as the map's own "@type" entry
+      final Map<String, Object> wrapper = new LinkedHashMap<>(1);
+      wrapper.put("", Type.toRecordValue(element));
+      return ((Map<?, ?>) convertValueToSchemaType(name, setTransformValue(wrapper, name), type)).get("");
+    }
+    return element;
+  }
+
   private Object setTransformValue(final Object value, final String propertyName) {
     if (value instanceof EmbeddedDocument document) {
       if (fromAnotherDatabase(document)) {
@@ -1013,7 +1039,9 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
     final Object explicitType = CollectionUtils.getOrNullIfKeyRefused(map, TYPE_PROPERTY);
     final String embType = explicitType != null ? explicitType.toString() : ofType;
     requireEmbeddedTypeCompatible(embType, ofType, propertyName);
-    final MutableEmbeddedDocument embedded = newEmbeddedDocument(embType, propertyName);
+    // created, not attached: the caller places it in the collection it is building. newEmbeddedDocument() would also add it to
+    // the collection the property holds now, which an in-place SET l[0] = {...} writes into too (issue #14979)
+    final MutableEmbeddedDocument embedded = createEmbeddedDocument(embType, propertyName);
     embedded.fromMap(map);
     return embedded;
   }
