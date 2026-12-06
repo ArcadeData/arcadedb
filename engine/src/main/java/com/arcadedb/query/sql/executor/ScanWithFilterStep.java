@@ -19,14 +19,25 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.database.ImmutableDocument;
+import com.arcadedb.database.RID;
 import com.arcadedb.database.Record;
+import com.arcadedb.engine.Bucket;
 import com.arcadedb.engine.BucketIterator;
 import com.arcadedb.engine.LocalBucket;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.parser.AndBlock;
+import com.arcadedb.query.sql.parser.BinaryCondition;
+import com.arcadedb.query.sql.parser.BooleanExpression;
+import com.arcadedb.query.sql.parser.GeOperator;
+import com.arcadedb.query.sql.parser.GtOperator;
+import com.arcadedb.query.sql.parser.LeOperator;
+import com.arcadedb.query.sql.parser.LtOperator;
 import com.arcadedb.query.sql.parser.WhereClause;
 
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.logging.Level;
 
@@ -95,12 +106,26 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
     final long begin = context.isProfiling() ? System.nanoTime() : 0;
     try {
       if (iterator == null) {
-        if (fromPage > -1)
-          iterator = ((LocalBucket) context.getDatabase().getSchema().getBucketById(bucketId)).iterator(fromPage, toPage);
-        else if (FetchFromClusterExecutionStep.ORDER_DESC == order)
-          iterator = context.getDatabase().getSchema().getBucketById(bucketId).inverseIterator();
-        else
-          iterator = context.getDatabase().getSchema().getBucketById(bucketId).iterator();
+        final Bucket bucket = context.getDatabase().getSchema().getBucketById(bucketId);
+        if (fromPage < 0 && FetchFromClusterExecutionStep.ORDER_DESC == order)
+          iterator = bucket.inverseIterator();
+        else {
+          // A WHERE that bounds @rid (the keyset pagination idiom WHERE @rid > :last LIMIT n) only matches records of the
+          // pages from the bound's on: the scan starts there instead of loading every record before it just to reject it
+          final int[] ridPages = bucket instanceof final LocalBucket local ? ridPageRange(local, context) : null;
+          if (ridPages == null && fromPage < 0)
+            iterator = bucket.iterator();
+          else {
+            int from = Math.max(fromPage, 0);
+            int to = toPage;
+            if (ridPages != null) {
+              from = Math.max(from, ridPages[0]);
+              if (ridPages[1] > -1 && (to < 0 || ridPages[1] < to))
+                to = ridPages[1];
+            }
+            iterator = ((LocalBucket) bucket).iterator(from, to);
+          }
+        }
       }
 
       return new ResultSet() {
@@ -171,6 +196,48 @@ public class ScanWithFilterStep extends AbstractExecutionStep {
       if (context.isProfiling())
         cost += System.nanoTime() - begin;
     }
+  }
+
+  /**
+   * The pages of {@code bucket} that can hold a record the {@code @rid} bounds of the WHERE clause accept, as
+   * {@code {firstPage, pageAfterTheLast}} (the second one -1 for no upper bound), or null when the clause has no such bound
+   * on this bucket. Only the top-level conjuncts {@code @rid <, <=, >, >= value} count, so the clause still decides every
+   * record of the range: this only skips whole pages the bounds exclude. A bound that cannot be resolved without a record
+   * (a variable, a sub-query) narrows nothing.
+   */
+  private int[] ridPageRange(final LocalBucket bucket, final CommandContext context) {
+    final BooleanExpression base = whereClause.getBaseExpression();
+    if (base == null)
+      return null;
+    List<BooleanExpression> bounds = null;
+    final List<BooleanExpression> conjuncts = base instanceof final AndBlock and ? and.getSubBlocks() : List.of(base);
+    for (final BooleanExpression conjunct : conjuncts)
+      if (conjunct instanceof final BinaryCondition binary && RIDFilter.isPushable(binary) && binary.getRight().isLiteral(true)
+          && (binary.getOperator() instanceof GtOperator || binary.getOperator() instanceof GeOperator
+          || binary.getOperator() instanceof LtOperator || binary.getOperator() instanceof LeOperator)) {
+        if (bounds == null)
+          bounds = new ArrayList<>(2);
+        bounds.add(binary);
+      }
+    if (bounds == null)
+      return null;
+
+    final RIDFilter filter;
+    try {
+      filter = RIDFilter.resolve(bounds, context);
+    } catch (final RuntimeException e) {
+      return null;
+    }
+    final int maxRecordsInPage = bucket.getMaxRecordsInPage();
+    final RID lower = filter.lowerBound();
+    final RID upper = filter.upperBound();
+    final int from = lower != null && lower.getBucketId() == bucketId && lower.getPosition() > 0 ?
+        (int) (lower.getPosition() / maxRecordsInPage) :
+        0;
+    final int to = upper != null && upper.getBucketId() == bucketId && upper.getPosition() >= 0 ?
+        (int) (upper.getPosition() / maxRecordsInPage) + 1 :
+        -1;
+    return from == 0 && to < 0 ? null : new int[] { from, to };
   }
 
   /**
