@@ -150,6 +150,7 @@ public class Importer extends AbstractImporter {
         database.commit();
 
     } catch (final Exception e) {
+      discardTransactionOfFailedImport(e);
       if (settings.probeOnly)
         throw new IllegalArgumentException(e);
       else
@@ -162,6 +163,25 @@ public class Importer extends AbstractImporter {
     }
 
     return context.toMap();
+  }
+
+  /**
+   * A transaction the import began on a database it did not create and leaves open for {@code load()} to commit once every source
+   * is loaded (the lazy creation of a type, the vertices pass) is still on the caller's thread when a LATER source fails: a
+   * refused edges file, an edges source that is missing. Each row loop rolls back its own transaction, none of them can roll back
+   * one an earlier source left, so the caller kept an active transaction it never began (and could not even drop the database,
+   * "Cannot drop the database in transaction"). A transaction the caller had open on entry is the caller's and stays.
+   */
+  private void discardTransactionOfFailedImport(final Exception failure) {
+    if (database == null || databaseCreatedDuringImporting || context.callerTransactionActiveOnEntry)
+      return;
+
+    try {
+      for (int depth = 0; depth < 64 && database.isTransactionActive(); ++depth)
+        database.rollback();
+    } catch (final Exception rollbackFailure) {
+      failure.addSuppressed(rollbackFailure);
+    }
   }
 
   /**
