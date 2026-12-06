@@ -149,7 +149,8 @@ public class BoltNetworkExecutor extends Thread {
   // Encoding: [unused(8)][range(8)][minor(8)][major(8)] — major = value & 0xFF, minor = (value >> 8) & 0xFF
   static final int[] SUPPORTED_VERSIONS = {
       0x00000405, 0x00000305, 0x00000205, 0x00000105, 0x00000005, // v5.4, v5.3, v5.2, v5.1, v5.0
-      0x00000404, 0x00000004, 0x00000003                          // v4.4, v4.0, v3.0
+      0x00000404, 0x00000304, 0x00000204, 0x00000104, 0x00000004, // v4.4, v4.3, v4.2, v4.1, v4.0
+      0x00000003                                                  // v3.0
   };
 
   // Server states
