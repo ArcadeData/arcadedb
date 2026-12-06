@@ -20,6 +20,7 @@ package com.arcadedb.server.http;
 
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.net.HttpURLConnection;
@@ -28,6 +29,10 @@ import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+/**
+ * What the query endpoints run: only what cannot write (a writing statement, a JavaScript function that writes, or a request
+ * that does not await its response is refused before it runs), planned as the same read whichever query route carries it.
+ */
 class QueryEndpointReadOnlyTest extends BaseGraphServerTest {
 
   private static final String DATABASE_NAME = "graph";
@@ -358,5 +363,158 @@ class QueryEndpointReadOnlyTest extends BaseGraphServerTest {
     connection.setRequestProperty("Authorization",
         "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
     return connection;
+  }
+
+  // Regression: #14679
+  // The read-only query routes ran a SQL statement that calls a JavaScript library function, and kept what its body
+  // wrote. The body is not a statement, so nothing tells before it runs what it does: it runs with the limits of the query that
+  // calls it, where a write is refused. A function that only reads still answers, and {@code /command} is not limited.
+  @Nested
+  class JavaScriptFunction {
+    private static final String DATABASE_NAME = "graph";
+    private static final String CALL          = "SELECT `js14679.add`() AS r";
+
+    // Regression: #14679 POST and GET /query ran a JavaScript function that writes, and the write was kept
+    @Test
+    void queryRoutesRefuseAJavaScriptFunctionThatWritesAndWriteNothing() throws Exception {
+      testEachServer(serverIndex -> {
+        final Database database = defineFunctions(serverIndex);
+        final long before = database.countType("Fw14679", false);
+
+        // The call itself, the call from a SQL function, and the call from a text that is parsed while the statement runs
+        for (final String command : new String[] { CALL, "SELECT `sql14679.viaJs`() AS r", "SELECT eval('`js14679.add`() = 1') AS v" }) {
+          final HttpURLConnection post = open(serverIndex, "POST", "/api/v1/query/" + DATABASE_NAME);
+          formatPayload(post, new JSONObject().put("language", "sql").put("command", command));
+          try {
+            assertThat(post.getResponseCode()).as(command).isEqualTo(400);
+            assertThat(readError(post)).as(command).contains("only reads");
+          } finally {
+            post.disconnect();
+          }
+
+          final HttpURLConnection get = open(serverIndex, "GET", "/api/v1/query/" + DATABASE_NAME + "/sql/" + encode(command));
+          try {
+            assertThat(get.getResponseCode()).as(command).isEqualTo(400);
+            assertThat(readError(get)).as(command).contains("only reads");
+          } finally {
+            get.disconnect();
+          }
+        }
+
+        final HttpURLConnection cypher = open(serverIndex, "POST", "/api/v1/query/" + DATABASE_NAME);
+        formatPayload(cypher, new JSONObject().put("language", "cypher").put("command", "RETURN `js14679.add`() AS r"));
+        try {
+          assertThat(cypher.getResponseCode()).isEqualTo(400);
+          assertThat(readError(cypher)).contains("idempotent");
+        } finally {
+          cypher.disconnect();
+        }
+
+        assertThat(database.countType("Fw14679", false)).isEqualTo(before);
+
+        // The same call through /command runs and writes
+        final HttpURLConnection command = open(serverIndex, "POST", "/api/v1/command/" + DATABASE_NAME);
+        formatPayload(command, new JSONObject().put("language", "sql").put("command", CALL));
+        try {
+          assertThat(command.getResponseCode()).isEqualTo(200);
+        } finally {
+          command.disconnect();
+        }
+        assertThat(database.countType("Fw14679", false)).isEqualTo(before + 1);
+      });
+    }
+
+    // Regression: #14679 the refusal is of the write, not of the language: a function that only reads is still a query
+    @Test
+    void queryRoutesStillAnswerAJavaScriptFunctionThatOnlyReads() throws Exception {
+      testEachServer(serverIndex -> {
+        defineFunctions(serverIndex);
+        final String command = "SELECT `js14679.twice`(21) AS r";
+
+        final HttpURLConnection post = open(serverIndex, "POST", "/api/v1/query/" + DATABASE_NAME);
+        formatPayload(post, new JSONObject().put("language", "sql").put("command", command));
+        try {
+          assertThat(post.getResponseCode()).isEqualTo(200);
+          assertThat(new JSONObject(readResponse(post)).getJSONArray("result").getJSONObject(0).getInt("r")).isEqualTo(42);
+        } finally {
+          post.disconnect();
+        }
+
+        final HttpURLConnection get = open(serverIndex, "GET", "/api/v1/query/" + DATABASE_NAME + "/sql/" + encode(command));
+        try {
+          assertThat(get.getResponseCode()).isEqualTo(200);
+          assertThat(new JSONObject(readResponse(get)).getJSONArray("result").getJSONObject(0).getInt("r")).isEqualTo(42);
+        } finally {
+          get.disconnect();
+        }
+      });
+    }
+
+    private Database defineFunctions(final int serverIndex) {
+      final Database database = getServerDatabase(serverIndex, DATABASE_NAME);
+      if (!database.getSchema().existsType("Fw14679"))
+        database.getSchema().createDocumentType("Fw14679");
+      if (!database.getSchema().hasFunctionLibrary("js14679")) {
+        database.command("sql",
+            "DEFINE FUNCTION js14679.add \"database.command('sql', 'INSERT INTO Fw14679 SET x = 1'); return 1;\" LANGUAGE js");
+        database.command("sql", "DEFINE FUNCTION js14679.twice \"return n * 2;\" PARAMETERS [n] LANGUAGE js");
+        database.command("sql", "DEFINE FUNCTION sql14679.viaJs \"SELECT `js14679.add`() AS r\" LANGUAGE sql");
+      }
+      return database;
+    }
+
+    private static String encode(final String command) {
+      return URLEncoder.encode(command, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private HttpURLConnection open(final int serverIndex, final String method, final String path) throws Exception {
+      final HttpURLConnection connection = (HttpURLConnection) new URI(getServerHttpUrl(serverIndex, path)).toURL().openConnection();
+      connection.setRequestMethod(method);
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      return connection;
+    }
+  }
+
+  // Regression: #14680
+  // {@code POST /api/v1/query} with {@code "awaitResponse": false} ran the statement through the asynchronous command
+  // path, which skipped the read-only check: writes and DDL answered 202 and ran. The query route now refuses the flag.
+  @Nested
+  class AwaitResponseFalse {
+    @Test
+    void queryRefusesAwaitResponseFalseAndRunsNothing() throws Exception {
+      testEachServer(serverIndex -> {
+        final Database database = getServerDatabase(serverIndex, "graph");
+        if (!database.getSchema().existsType("Victim14680"))
+          database.getSchema().createDocumentType("Victim14680");
+
+        assertThat(postQuery(serverIndex, "sql", "INSERT INTO Victim14680 SET x = 1")).isEqualTo(400);
+        assertThat(postQuery(serverIndex, "sql", "CREATE DOCUMENT TYPE Sneak14680")).isEqualTo(400);
+        assertThat(postQuery(serverIndex, "cypher", "CREATE (:CyNode14680 {x: 2})")).isEqualTo(400);
+        assertThat(postQuery(serverIndex, "sql", "DROP TYPE Victim14680 UNSAFE")).isEqualTo(400);
+        // A read is refused too: nobody receives the rows of an asynchronous query
+        assertThat(postQuery(serverIndex, "sql", "SELECT 1 AS n")).isEqualTo(400);
+
+        // Refused before anything was handed to the asynchronous executor, so there is nothing to wait for
+        database.async().waitCompletion();
+        assertThat(database.getSchema().existsType("Victim14680")).isTrue();
+        assertThat(database.countType("Victim14680", false)).isZero();
+        assertThat(database.getSchema().existsType("Sneak14680")).isFalse();
+        assertThat(database.getSchema().existsType("CyNode14680")).isFalse();
+      });
+    }
+
+    private int postQuery(final int serverIndex, final String language, final String command) throws Exception {
+      final HttpURLConnection connection = (HttpURLConnection) new URL(getServerHttpUrl(serverIndex, "/api/v1/query/graph")).openConnection();
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      formatPayload(connection, new JSONObject().put("language", language).put("command", command).put("awaitResponse", false));
+      try {
+        return connection.getResponseCode();
+      } finally {
+        connection.disconnect();
+      }
+    }
   }
 }

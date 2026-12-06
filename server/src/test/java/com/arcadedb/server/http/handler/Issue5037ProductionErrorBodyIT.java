@@ -26,6 +26,7 @@ import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.Test;
 
 import java.io.DataOutputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -38,7 +39,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code buildErrorBody} in isolation). With {@code arcadedb.server.mode=production} a typed error over HTTP must:
  * conceal the free-form {@code detail} cause chain (no file paths / engine internals leaked), yet preserve the
  * {@code exception} class name and structured {@code exceptionArgs} on which the remote Java driver and HA
- * leader-exception reconstruction depend to rebuild the typed exception and its duplicate-key details.
+ * leader-exception reconstruction depend to rebuild the typed exception and its duplicate-key details. A refusal whose
+ * message is the answer, such as an unknown line-protocol precision (issue #11875), still names what the caller got wrong.
  */
 class Issue5037ProductionErrorBodyIT extends BaseGraphServerTest {
 
@@ -95,5 +97,35 @@ class Issue5037ProductionErrorBodyIT extends BaseGraphServerTest {
     }
     connection.connect();
     return connection;
+  }
+
+  // Regression: #11875
+  // The 400 for an unknown line-protocol precision names the accepted values in production mode too, where the
+  // 'detail' of a mapped exception is concealed.
+  @Test
+  void unknownPrecisionNamesTheAcceptedValuesInProductionMode() throws Exception {
+    command(0, "CREATE TIMESERIES TYPE precisionprod TIMESTAMP ts TAGS (host STRING) FIELDS (v DOUBLE)");
+
+    final HttpURLConnection connection = (HttpURLConnection) new URI(
+        "http://127.0.0.1:" + getServerHttpPort(0) + "/api/v1/ts/graph/write?precision=sec").toURL().openConnection();
+    try {
+      connection.setRequestMethod("POST");
+      connection.setRequestProperty("Authorization",
+          "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()));
+      connection.setRequestProperty("Content-Type", "text/plain");
+      connection.setDoOutput(true);
+      try (final OutputStream os = connection.getOutputStream()) {
+        os.write("precisionprod,host=a v=1 1700000000".getBytes(StandardCharsets.UTF_8));
+      }
+
+      assertThat(connection.getResponseCode()).isEqualTo(400);
+      final JSONObject json = new JSONObject(FileUtils.readStreamAsString(connection.getErrorStream(), "utf8"));
+      assertThat(json.getString("error")).contains("'sec'").contains("ns, us (or u), ms or s");
+    } finally {
+      connection.disconnect();
+    }
+
+    assertThat(executeCommand(0, "sql", "SELECT FROM precisionprod").getJSONObject("result").getJSONArray("records").length())
+        .isZero();
   }
 }
