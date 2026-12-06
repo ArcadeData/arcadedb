@@ -109,9 +109,9 @@ class CypherCallBodyWritesReadByOuterMatchTest extends TestHelper {
   }
 
   /**
-   * The actions of a MERGE of the outer statement are weighed by the pattern of the MERGE, which does not see that
-   * {@code ON MATCH SET n:C} relabels the node of the scan in flight; the body of a CALL weighs them as a SET, as it could answer
-   * 2899 rows, 1501 or 2900 for the 1500 nodes otherwise.
+   * The pattern of a MERGE does not see that {@code ON MATCH SET n:C} relabels the node of the scan in flight, so the body of a
+   * CALL weighs the label actions of its MERGE as a SET, as it could answer 2899 rows, 1501 or 2900 for the 1500 nodes otherwise.
+   * The MERGE of the outer statement is weighed the same way (issue #14873, {@code CypherLabelWriteRegressionTest}).
    */
   @ParameterizedTest
   @ValueSource(strings = {//
