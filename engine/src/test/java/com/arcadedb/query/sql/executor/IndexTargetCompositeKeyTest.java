@@ -39,7 +39,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
  * The keys are compared item by item, so an item no INTEGER key equals (1.5) decides a range on its own: {@code key >= [1.5, 'x']}
  * is every key with {@code a >= 2}, and an equality on it matches nothing, on SELECT and on DELETE alike (issues #9021, #9125).
  */
-class Issue14522IndexTargetCompositeKeyTest extends TestHelper {
+class IndexTargetCompositeKeyTest extends TestHelper {
   private static final List<Object> X1 = List.of(1, "x");
   private static final List<Object> Y1 = List.of(1, "y");
   private static final List<Object> X2 = List.of(2, "x");
@@ -167,6 +167,20 @@ class Issue14522IndexTargetCompositeKeyTest extends TestHelper {
   void fractionalItemEmptyBetweenDeletesNothing() {
     assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key BETWEEN [1.2, 'a'] AND [1.7, 'z']")).isEqualTo(0L);
     assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X1, Y1, X2);
+  }
+
+  /** An inexact item after the first keeps the prefix before it: {@code [a, b] > [1, 1.5]} is {@code [a, b] >= [1, 2]}. */
+  @Test
+  void inexactLaterItemBoundsSelectAndDeleteAlike() {
+    assertThat(keys("SELECT FROM index:`P[a,b]` WHERE key > [1, 1.5]")).containsExactly(List.of(1, 2), List.of(2, 1));
+    assertThat(keys("SELECT FROM index:`P[a,b]` WHERE key < [1, 1.5]")).containsExactlyInAnyOrder(List.of(0, 1), List.of(1, 1));
+    assertThat(keys("SELECT FROM index:`P[a,b]` WHERE key = [1, 1.5]")).isEmpty();
+
+    assertThat(delete("DELETE FROM index:`P[a,b]` WHERE key = [1, 1.5]")).isEqualTo(0L);
+    assertThat(delete("DELETE FROM index:`P[a,b]` WHERE key > [1, 1.5]")).isEqualTo(2L);
+    assertThat(keys("SELECT FROM index:`P[a,b]`")).containsExactly(List.of(0, 1), List.of(1, 1));
+    assertThat(delete("DELETE FROM index:`P[a,b]` WHERE key < [1, 1.5]")).isEqualTo(2L);
+    assertThat(keys("SELECT FROM index:`P[a,b]`")).isEmpty();
   }
 
   /** A bound with fewer items than the index bounds every key that starts with it, whether a scalar or a list. */
