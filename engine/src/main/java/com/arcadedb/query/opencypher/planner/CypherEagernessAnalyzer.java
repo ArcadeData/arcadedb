@@ -787,6 +787,14 @@ public final class CypherEagernessAnalyzer {
 
     @Override
     public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
+      if (entry.getType() == ClauseEntry.ClauseType.WITH && !found[0]) {
+        // WithStep evaluates SKIP and LIMIT against an empty row, so they are weighed with no name bound here; the walk that
+        // follows weighs them again against the projection, which can only find a subset of what this one finds
+        final WithClause withClause = entry.getTypedClause();
+        final DeletedReadDetector unbound = new DeletedReadDetector(Set.of(), List.of(), found);
+        CypherExpressionWalker.walk(withClause.getSkip(), unbound);
+        CypherExpressionWalker.walk(withClause.getLimit(), unbound);
+      }
       final List<PathPattern> created = createdPatterns(entry);
       final Set<String> bound = boundPast(entry);
       return created.isEmpty() && createdPatterns.isEmpty() && bound == boundVariables ?
