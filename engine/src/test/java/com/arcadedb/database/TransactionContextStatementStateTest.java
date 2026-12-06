@@ -125,6 +125,10 @@ class TransactionContextStatementStateTest {
     // readonly deferral, which the restore opens around its own saves and no statement opens. A value a write taken back left could only
     // allow the value that write completed the record with, never a value nobody was allowed to write
     CLASSIFICATION.put("readonlyValuesOfDeferredWrites", NOT_STATEMENT_STATE);
+    // Issue #14558: the pages an index lookup pinned during the attempt that may have to release them, journaled only while that lookup
+    // runs (opened and closed in a finally around its attempt) and gone with the last recording. It holds no state of a statement: a
+    // statement taken back finds it empty or null, and a page it lists that was released already is a no-op to release again
+    CLASSIFICATION.put("pinJournal", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("attachments", DELEGATED);
     // Issue #10687: work owed by a change made BESIDE the transaction (a TIMESERIES write commits its own), which a statement taken
     // back does not undo either: the callback has to stay, as it stays through a rollback of the whole transaction

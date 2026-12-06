@@ -173,6 +173,8 @@ public class TransactionContext implements Transaction {
   // default (1024 slots, sized for its aggregation use) is two 8 KB arrays per map, allocated and filled by every writing
   // transaction: 32 KB per autocommit write, more than the write itself.
   private static final int                           SMALL_PER_FILE_MAP     = 16;
+  // #14558: what beginPinRecording() answers for a transaction that pins nothing
+  public static final int                            NOT_RECORDING          = -1;
   // #10315: the two counters of a lightweight edge entry in lightEdgeEntryChanges
   private static final int                           REMOVED                = 0;
   private static final int                           APPENDED               = 1;
@@ -196,6 +198,11 @@ public class TransactionContext implements Transaction {
   // a stable order. See IndexReplayConclusion.
   private       Map<IndexInternal, IndexReplayConclusion> indexReplayConclusion = null;
   private       Map<PageId, ImmutablePage>           immutablePages        = new HashMap<>(PAGES_CACHE_CAPACITY);
+  // #14558: the pages this REPEATABLE_READ transaction pinned, in order, since the oldest lookup that is recording began, so that
+  // lookup can release the pages IT pinned and none that an earlier statement did. Null while no lookup records, which is almost
+  // always: a lookup records only for the length of one attempt, see beginPinRecording()
+  private       List<PageId>                         pinJournal;
+  private       int                                  pinRecorders;
   // #9070: per multi-page record this REPEATABLE_READ transaction assembled and validated, the (page, version) pairs of the
   // images it was assembled from. Pinned pages are taken one at a time, by different reads, so a chain whose pages happen
   // to all be pinned can still pair a head of one commit with tails of another: only a chain validated on exactly these
@@ -2580,9 +2587,12 @@ public class TransactionContext implements Transaction {
       // because PaginatedComponent is the only direct subclass of Component in the codebase.
       final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(pageId.getFileId());
       final boolean isNewPage = component == null || pageId.getPageNumber() >= component.getReadablePageCount();
-      if (!isNewPage)
+      if (!isNewPage) {
         // CACHE THE IMMUTABLE PAGE ONLY IF IT IS NOT NEW
         immutablePages.put(pageId, (ImmutablePage) page);
+        if (pinJournal != null)
+          pinJournal.add(pageId);
+      }
     }
 
     return page;
@@ -5986,6 +5996,8 @@ public class TransactionContext implements Transaction {
     modifiedRecordsCache = clearOrReplace(modifiedRecordsCache, RECORDS_CACHE_CAPACITY);
     immutableRecordsCache = clearOrReplace(immutableRecordsCache, RECORDS_CACHE_CAPACITY);
     immutablePages = clearOrReplace(immutablePages, PAGES_CACHE_CAPACITY);
+    pinJournal = null;
+    pinRecorders = 0;
     snapshotChunkChains = null;
     snapshotRecordContents = null;
     snapshotBucketCounts = null;
@@ -6041,20 +6053,74 @@ public class TransactionContext implements Transaction {
   }
 
   /**
-   * Drops the pages and records {@code REPEATABLE_READ} pinned for these files, so the next read of them is served from
-   * the committed state again. The pages this transaction modified are kept. Pages are pinned the first time they are
-   * read, so a transaction that read an index page before a commit and the record page after it holds two states that
-   * never coexisted (#9369); a caller that has caught that - an index entry whose record is gone - uses this to read both
-   * again against one state. This deliberately weakens the snapshot of those files for the rest of the transaction, and only
-   * a caller that detected a torn read may use it. {@code immutableRecordsCache} only holds records read through this
-   * transaction's pinned pages, never one it modified: those live in its modified-record bookkeeping, which this does not touch.
+   * Starts recording the pages this transaction pins, for a lookup that may find its read torn by a commit and has to release what
+   * it pinned to read again (#14558). Pages are pinned the first time they are read, so a lookup that read an index page before a
+   * commit and the record page after it holds two states that never coexisted (#9369); the fix is to read both again against one
+   * state, but only the pages the lookup pinned itself belong to the torn pair. The pages an earlier statement of the transaction
+   * pinned are the snapshot it was promised, and releasing them makes a second read of the same record answer another value, and a
+   * read-modify-write that read the old one commit over the newer.
+   * <p>
+   * Every call must be paired with {@link #endPinRecording(int)} in a {@code finally}. Recordings nest: a lookup that reads through
+   * another one gives its mark to its own {@link #releasePinsSince(int)} and leaves the outer one's pages in the journal.
+   *
+   * @return the mark to give to {@link #releasePinsSince(int)} and {@link #endPinRecording(int)}, or {@link #NOT_RECORDING} when
+   * the transaction is not {@code REPEATABLE_READ} and so pins nothing: both then do nothing
    */
-  public void unpinFiles(final Collection<Integer> fileIds) {
-    LogManager.instance().log(this, Level.FINE, "Releasing the pinned pages of files %s: a commit overlapped a read of this transaction", null, fileIds);
-    // A bucket is a file, so its id is the file id the pinned pages are keyed by
+  public int beginPinRecording() {
+    if (!isRepeatableRead())
+      return NOT_RECORDING;
+    if (pinJournal == null)
+      pinJournal = new ArrayList<>();
+    ++pinRecorders;
+    return pinJournal.size();
+  }
+
+  /**
+   * Releases the pages pinned since {@code mark} was taken by {@link #beginPinRecording()}, so the next read of them is served from
+   * the committed state again, and forgets them. The pages pinned before the mark and the pages this transaction modified are kept.
+   */
+  public void releasePinsSince(final int mark) {
+    if (mark < 0 || pinJournal == null || mark > pinJournal.size())
+      return;
+    final int size = pinJournal.size();
+    if (mark < size)
+      LogManager.instance().log(this, Level.FINE, "Releasing the %d pages pinned by a read that a commit overlapped", null, size - mark);
+    for (int i = size - 1; i >= mark; i--)
+      immutablePages.remove(pinJournal.get(i));
+    pinJournal.subList(mark, size).clear();
+  }
+
+  /** Ends the recording {@link #beginPinRecording()} started; the journal is dropped with the last one. */
+  public void endPinRecording(final int mark) {
+    if (mark < 0 || pinRecorders == 0)
+      return;
+    if (--pinRecorders == 0)
+      pinJournal = null;
+  }
+
+  /**
+   * Drops the page of the record {@code bucketId:position} this {@code REPEATABLE_READ} transaction pinned, so the next read of the
+   * record is served from the committed state. For a caller that was told by the page itself that it is stale: an index entry names
+   * a record the pinned page does not hold, because the record was created after the page was pinned (#13159). It deliberately weakens
+   * the snapshot of that ONE page, and only a caller that detected a torn read may use it.
+   */
+  public void unpinPageOf(final int bucketId, final long position) {
+    if (database.getSchema().getBucketByIdIfExists(bucketId) instanceof LocalBucket bucket)
+      immutablePages.remove(new PageId(database, bucketId, (int) (position / bucket.getMaxRecordsInPage())));
+  }
+
+  /**
+   * Drops the pages {@code REPEATABLE_READ} pinned for these index files, so the next read of them is served from the committed state
+   * again. The pages this transaction modified are kept. For a caller that has caught an index that disagrees with the records read
+   * through it, or with itself (a RID list that changed hands): the index is read again against the state the records are in. Index
+   * files only: the pages of a bucket hold the records the transaction read earlier, which a caller must never release wholesale
+   * (#14558), see {@link #unpinPageOf(int, long)} and {@link #releasePinsSince(int)}. {@code immutableRecordsCache} is not touched: it
+   * holds the immutable records this transaction wrote, never one read through a pinned page, and a page of an index has no record.
+   */
+  public void unpinIndexFiles(final Collection<Integer> fileIds) {
+    LogManager.instance().log(this, Level.FINE, "Releasing the pinned pages of index files %s: a read of this transaction found them torn", null, fileIds);
     final Set<Integer> files = new HashSet<>(fileIds);
     immutablePages.values().removeIf(page -> files.contains(page.getPageId().getFileId()));
-    immutableRecordsCache.values().removeIf(r -> files.contains(r.getIdentity().getBucketId()));
   }
 
   public void removeFile(final int fileId) {
