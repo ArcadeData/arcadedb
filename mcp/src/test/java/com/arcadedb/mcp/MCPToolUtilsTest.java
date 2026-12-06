@@ -19,6 +19,7 @@
 package com.arcadedb.mcp;
 
 import com.arcadedb.mcp.tools.MCPToolUtils;
+import com.arcadedb.query.search.VectorSearch;
 import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
@@ -113,6 +114,33 @@ class MCPToolUtilsTest {
         .isInstanceOf(MCPToolArgumentException.class)
         .hasMessageContaining("'limit'");
     assertThatThrownBy(() -> MCPToolUtils.intArgument(new JSONObject().put("limit", new JSONArray().put(1).put(2)), "limit", 20))
+        .isInstanceOf(MCPToolArgumentException.class);
+  }
+
+  /**
+   * A number outside the int range is refused, not read as its low 32 bits: 4294967297 used to be a limit of 1, and so passed the
+   * 1 to 100000 window the tools declare.
+   */
+  @Test
+  void intArgumentRefusesANumberOutsideTheIntRange() {
+    assertThat(MCPToolUtils.intArgument(new JSONObject().put("limit", Integer.MAX_VALUE), "limit", 20)).isEqualTo(Integer.MAX_VALUE);
+    for (final Object wrapped : new Object[] { 4294967297L, 3000000000L, -4294967295L, Long.MAX_VALUE, "4294967297" })
+      assertThatThrownBy(() -> MCPToolUtils.intArgument(new JSONObject().put("limit", wrapped), "limit", 20)).as(String.valueOf(wrapped))
+          .isInstanceOf(MCPToolArgumentException.class)
+          .hasMessageContaining("'limit'");
+  }
+
+  /** The shared search validators read k and efSearch the same way: a value that wraps into the window is refused. */
+  @Test
+  void searchArgumentsRefuseANumberOutsideTheIntRange() {
+    final JSONObject wrappedK = new JSONObject().put("indexName", "V[emb]").put("queryVector", new JSONArray().put(1).put(2).put(3))
+        .put("k", 4294967297L);
+    assertThatThrownBy(() -> MCPToolUtils.validateArguments(() -> VectorSearch.validateArguments(wrappedK)))
+        .isInstanceOf(MCPToolArgumentException.class);
+
+    final JSONObject wrappedEf = new JSONObject().put("indexName", "V[emb]").put("queryVector", new JSONArray().put(1).put(2).put(3))
+        .put("k", 3).put("efSearch", 4294967297L);
+    assertThatThrownBy(() -> MCPToolUtils.validateArguments(() -> VectorSearch.validateArguments(wrappedEf)))
         .isInstanceOf(MCPToolArgumentException.class);
   }
 
