@@ -141,6 +141,7 @@ public class MatchExecutionPlanner {
     checkOrderByRecordAttributes();
     buildPatterns(context);
     splitDisjointPatterns(context);
+    final String scoreAlias = scoreAlias(context);
 
     final SelectExecutionPlan result = new SelectExecutionPlan(context,  limit != null ? limit.getValue(context):0);
     final Map<String, Long> estimatedRootEntries = estimateRootEntries(aliasTypes, aliasBuckets, aliasRids, aliasFilters, context);
@@ -165,7 +166,7 @@ public class MatchExecutionPlanner {
       return result;
     }
 
-    addPrefetchSteps(result, aliasesToPrefetch, context);
+    addPrefetchSteps(result, aliasesToPrefetch, context, scoreAlias);
 
     if (subPatterns.size() > 1) {
       final CartesianProductStep step = new CartesianProductStep(context);
@@ -195,7 +196,7 @@ public class MatchExecutionPlanner {
       result.chain(new RemoveEmptyOptionalsStep(context));
     }
 
-    result.chain(new MatchBindMatchedStep(context));
+    result.chain(new MatchBindMatchedStep(context, scoreAlias));
 
     if (returnElements || returnPaths || returnPatterns || returnPathElements) {
       addReturnStep(result, context);
@@ -1249,7 +1250,7 @@ public class MatchExecutionPlanner {
       final PatternNode patternNode = edge.out ? edge.edge.out : edge.edge.in;
       final BasicCommandContext subContxt = new BasicCommandContext();
       subContxt.setParentWithoutOverridingChild(context);
-      plan.chain(new MatchFirstStep(context, patternNode, createRootPlan(patternNode.alias, subContxt), correlated));
+      plan.chain(new MatchFirstStep(context, patternNode, createRootPlan(patternNode.alias, subContxt), correlated, subContxt));
     }
     if (edge.edge.in.isOptionalNode()) {
       foundOptional = true;
@@ -1272,9 +1273,27 @@ public class MatchExecutionPlanner {
   }
 
   private void addPrefetchSteps(final SelectExecutionPlan result, final Set<String> aliasesToPrefetch,
-      final CommandContext context) {
+      final CommandContext context, final String scoreAlias) {
     for (final String alias : aliasesToPrefetch)
-      result.chain(new MatchPrefetchStep(context, createRootPlan(alias, context), alias));
+      result.chain(new MatchPrefetchStep(context, createRootPlan(alias, context), alias, alias.equals(scoreAlias)));
+  }
+
+  /**
+   * The alias whose {@code where:} gives the rows their {@code $score} (issue #14935): of the aliases whose {@code where:} sets it,
+   * the last one the pattern writes, as the last scoring operand of an AND gives it in SELECT. The rule follows the text, not the
+   * order the plan binds the aliases in, which depends on estimates. Its node is marked, so the step that binds it keeps the
+   * score in the row; null when no {@code where:} sets one.
+   */
+  private String scoreAlias(final CommandContext context) {
+    String scoreAlias = null;
+    for (final Map.Entry<String, WhereClause> entry : aliasFilters.entrySet()) {
+      final BooleanExpression where = entry.getValue().getBaseExpression();
+      if (where != null && where.setsScore(context))
+        scoreAlias = entry.getKey();
+    }
+    if (scoreAlias != null)
+      pattern.getAliasToNode().get(scoreAlias).bindsScore = true;
+    return scoreAlias;
   }
 
   /**
