@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.graph.GAVVertex;
 import com.arcadedb.graph.MutableEdge;
 import com.arcadedb.graph.MutableVertex;
 import com.arcadedb.schema.EdgeType;
@@ -100,6 +101,18 @@ class UnsavedRecordEqualsTest extends TestHelper {
     database.transaction(() -> saved[0] = database.newDocument("Note").set("n", 1).save().getIdentity());
 
     assertThat(saved[0].equals(database.newDocument("Note"))).isFalse();
+  }
+
+  @Test
+  void anAnalyticalViewVertexIsNotEqualToANewRecordAndDoesNotFailAskingForIt() {
+    final RID[] saved = new RID[1];
+    database.transaction(() -> saved[0] = database.newVertex("Person").set("n", 1).save().getIdentity());
+    final GAVVertex viewVertex = new GAVVertex(saved[0], 0, null, database);
+    final MutableVertex fresh = database.newVertex("Person");
+
+    assertThat(viewVertex.equals(fresh)).isFalse();
+    assertThat(fresh.equals(viewVertex)).isFalse();
+    assertThat(viewVertex.equals(saved[0])).isTrue();
   }
 
   @Test
