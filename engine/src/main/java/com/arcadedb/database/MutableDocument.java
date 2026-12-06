@@ -648,7 +648,11 @@ public class MutableDocument extends BaseDocument implements RecordInternal {
           result.append('[');
           result.append(Array.getLength(v));
           result.append(']');
-        } else
+        } else if (v instanceof Document nested)
+          // A record held in a property (a link not saved yet, or a record that refers to itself) is named by its identity: printing it whole
+          // recursed without end and ended in a StackOverflowError (issue #14031)
+          result.append(nested.getIdentity() != null ? nested.getIdentity() : "<unsaved " + nested.getTypeName() + ">");
+        else
           result.append(v);
         i++;
       }
