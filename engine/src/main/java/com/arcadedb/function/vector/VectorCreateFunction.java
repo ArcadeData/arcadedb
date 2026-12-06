@@ -72,7 +72,7 @@ public class VectorCreateFunction implements StatelessFunction {
       case "INT32" -> toInts(args[0]);
       case "INTEGER" -> toLongs(args[0]);
       case "FLOAT" -> toDoubles(args[0]);
-      case "FLOAT32" -> VectorUtils.toFloatArray(args[0]);
+      case "FLOAT32" -> toFloats(args[0]);
       default -> throw new InvalidArgumentException("Unsupported vector coordinate type: " + coordinateType);
     };
 
@@ -81,6 +81,9 @@ public class VectorCreateFunction implements StatelessFunction {
       // Issue #10850: a whole number or a type error - intValue() read 3.9 as 3 and 4294967299 as 3, so a dimension
       // the caller got wrong could match the vector
       final long expectedDimension = CypherFunctionHelper.requireWholeNumberArgument(args[1], getName(), "dimension");
+      // Issue #14997: no upper bound, ArcadeDB vectors go past the 4096 of Neo4j (arcadedb.vectorIndex.maxDimensions)
+      if (expectedDimension < 1)
+        throw new InvalidArgumentException("Vector dimension must be greater than 0, found: " + expectedDimension);
       final int length = Array.getLength(result);
       if (length != expectedDimension)
         throw new InvalidArgumentException("Vector dimension mismatch: expected " + expectedDimension + " but got " + length);
@@ -122,13 +125,40 @@ public class VectorCreateFunction implements StatelessFunction {
   }
 
   private static double[] toDoubles(final Object values) {
+    if (values instanceof String s) {
+      // read at double precision, not through float: '[1e39]' fits a double (issue #14997)
+      final String[] parts = VectorUtils.splitVectorString(s);
+      final double[] result = new double[parts.length];
+      for (int i = 0; i < parts.length; i++) {
+        result[i] = Double.parseDouble(parts[i]);
+        if (!Double.isFinite(result[i]))
+          throw new InvalidArgumentException("Vector coordinate " + parts[i] + " is not a finite number of FLOAT");
+      }
+      return result;
+    }
     final List<?> source = elements(values);
     final double[] result = new double[source.size()];
     for (int i = 0; i < result.length; i++) {
       if (!(source.get(i) instanceof Number number))
         throw new TypeMismatchException("Vector coordinate of type FLOAT must be a number, found: " + source.get(i));
       result[i] = number.doubleValue();
+      if (!Double.isFinite(result[i]))
+        throw new InvalidArgumentException("Vector coordinate " + number + " is not a finite number of FLOAT");
     }
+    return result;
+  }
+
+  /**
+   * FLOAT32 coordinates (issue #14997): NaN and an infinity are refused, and so is a finite value past the float range, which the
+   * narrowing would turn into an infinity.
+   */
+  private static float[] toFloats(final Object values) {
+    final float[] result = VectorUtils.toFloatArray(values);
+    for (int i = 0; i < result.length; i++)
+      if (!Float.isFinite(result[i]))
+        throw new InvalidArgumentException("Vector coordinate " + (values instanceof List<?> list ? list.get(i) :
+            values.getClass().isArray() ? Array.get(values, i) :
+                values instanceof String s ? VectorUtils.splitVectorString(s)[i] : result[i]) + " is not a finite number that fits FLOAT32");
     return result;
   }
 
