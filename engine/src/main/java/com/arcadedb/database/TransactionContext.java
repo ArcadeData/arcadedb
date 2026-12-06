@@ -36,6 +36,7 @@ import com.arcadedb.engine.WALFile;
 import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.exception.ExplicitLockViolationException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.SchemaException;
@@ -7384,7 +7385,7 @@ public class TransactionContext implements Transaction {
       // TreeSet: deterministic name ordering, so a multi-file violation always reads the same.
       final Set<String> resourceNames = left.stream().map(fileId -> database.getSchema().getFileById(fileId).getName())
           .collect(Collectors.toCollection(TreeSet::new));
-      throw new TransactionException(
+      throw new ExplicitLockViolationException(
           "Cannot commit transaction because not all the modified resources were locked: " + resourceNames);
     }
   }
@@ -7437,7 +7438,7 @@ public class TransactionContext implements Transaction {
       final Set<String> resourceNames = left.stream().map(fileId -> database.getSchema().getFileById(fileId).getName())
           .collect(Collectors.toSet());
 
-      throw new TransactionException(
+      throw new ExplicitLockViolationException(
           "Cannot commit transaction because not all the modified resources were locked: " + resourceNames);
     }
 
