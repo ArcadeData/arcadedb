@@ -86,6 +86,8 @@ public class ShortestPathStep extends AbstractExecutionStep {
   private final String pathVariable;
   private final ShortestPathPattern pattern;
   private final BooleanExpression   pathPredicate;
+  // the variable of the pattern's variable-length relationship ([r:R*]): the list of the relationships of the path found (issue #13944)
+  private final String              relationshipVariable;
 
   /**
    * Creates a shortest path step.
@@ -115,7 +117,20 @@ public class ShortestPathStep extends AbstractExecutionStep {
     this.targetVariable = targetVariable;
     this.pathVariable = pathVariable;
     this.pattern = pattern;
-    this.pathPredicate = pathVariable == null || pathVariable.isEmpty() ? null : pathPredicate;
+    this.relationshipVariable = relationshipVariableOf(pattern);
+    this.pathPredicate = (pathVariable == null || pathVariable.isEmpty()) && relationshipVariable == null ? null : pathPredicate;
+  }
+
+  /** The variable of the variable-length relationship of {@code pattern}, or {@code null} when it names none. */
+  public static String relationshipVariableOf(final ShortestPathPattern pattern) {
+    return pattern != null && pattern.getRelationshipCount() == 1 && pattern.getRelationship(0).isVariableLength()
+        && pattern.getRelationship(0).getVariable() != null && !pattern.getRelationship(0).getVariable().isEmpty() ?
+        pattern.getRelationship(0).getVariable() : null;
+  }
+
+  /** The variable of the pattern's relationship, which the step binds to the relationships of the path it finds, or {@code null}. */
+  public String getRelationshipVariable() {
+    return relationshipVariable;
   }
 
   @Override
@@ -244,6 +259,13 @@ public class ShortestPathStep extends AbstractExecutionStep {
         // Bolt client receives a path and valueType() answers PATH (issue #9913)
         if (pathVariable != null && !pathVariable.isEmpty()) {
           result.setProperty(pathVariable, TraversalPath.ofWalk(path));
+        }
+        // [r:R*] names the relationships of the path, in path order, as a list
+        if (relationshipVariable != null) {
+          final List<Object> relationships = new ArrayList<>(path.size() / 2);
+          for (int i = 1; i < path.size(); i += 2)
+            relationships.add(path.get(i));
+          result.setProperty(relationshipVariable, relationships);
         }
         return result;
       }
@@ -577,7 +599,14 @@ public class ShortestPathStep extends AbstractExecutionStep {
   }
 
   private boolean passes(final ResultInternal evalRow, final List<Object> path, final CommandContext context) {
-    evalRow.setProperty(pathVariable, TraversalPath.ofWalk(path));
+    if (pathVariable != null && !pathVariable.isEmpty())
+      evalRow.setProperty(pathVariable, TraversalPath.ofWalk(path));
+    if (relationshipVariable != null) {
+      final List<Object> relationships = new ArrayList<>(path.size() / 2);
+      for (int i = 1; i < path.size(); i += 2)
+        relationships.add(path.get(i));
+      evalRow.setProperty(relationshipVariable, relationships);
+    }
     return pathPredicate.evaluate(evalRow, context);
   }
 
