@@ -132,7 +132,7 @@
              #8081). A bump that renames them degrades the reset to CANCEL and fails
              HttpBodySizeLimitTest#http2BodyWithoutContentLengthOverLimitIsRefused. -->
         <undertow-core.version>2.4.4.Final</undertow-core.version>
-        <jboss-threads.version>3.11.1</jboss-threads.version>
+        <jboss-threads.version>3.12.0</jboss-threads.version>
         <mockito-core.version>5.25.0</mockito-core.version>
         <neo4j-driver.version>6.3.0</neo4j-driver.version>
         <!-- The byte-buddy-agent the surefire/failsafe argLine loads as -javaagent by its path in the local repository. It must
