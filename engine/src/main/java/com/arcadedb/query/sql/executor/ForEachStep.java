@@ -55,6 +55,9 @@ public class ForEachStep extends AbstractExecutionStep {
       return finalResult.syncPull(context, nRecords);
 
     init(context);
+    final String variable = loopVariable.getStringValue();
+    // The loop variable lives for the loop: a variable of the same name outside it is what it was after the loop ends or breaks
+    final Object outerValue = context.getVariable(variable);
     while (iterator != null && iterator.hasNext()) {
       context.setVariable(loopVariable.getStringValue(), iterator.next());
       final ScriptExecutionPlan plan = initPlan(context);
@@ -63,10 +66,12 @@ public class ForEachStep extends AbstractExecutionStep {
       if (result != null) {
         this.finalResult = result;
         this.returned = !(result instanceof BreakStep);
+        if (!returned)
+          context.setVariable(variable, outerValue);
         return result.syncPull(context, nRecords);
       }
     }
-    context.setVariable(loopVariable.getStringValue(), null);
+    context.setVariable(variable, outerValue);
 
     finalResult = new EmptyStep(context);
     return finalResult.syncPull(context, nRecords);
