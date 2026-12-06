@@ -437,7 +437,12 @@ public class LocalDatabase extends RWLockContext implements DatabaseInternal {
   }
 
   protected void open() {
-    if (!new File(databasePath).exists())
+    // A DIRECTORY THAT HOLDS NO SCHEMA IS NO DATABASE, THE SAME RULE DatabaseFactory.exists() AND create() APPLY: OPENING IT USED TO SUCCEED
+    // AND WRITE A DICTIONARY, A WAL AND A LOCK FILE (A READ_ONLY OPEN: THE DICTIONARY, THE LAST TRANSACTION ID AND THE STATISTICS) INTO
+    // WHATEVER DIRECTORY THE PATH NAMED, AN EMPTY ONE, A DIRECTORY OF DATABASES OR AN UNRELATED ONE
+    final File databaseDirectory = new File(databasePath);
+    if (!databaseDirectory.exists() || !new File(databaseDirectory, LocalSchema.SCHEMA_FILE_NAME).exists()
+        && !new File(databaseDirectory, LocalSchema.SCHEMA_PREV_FILE_NAME).exists())
       // The narrower type, not the generic DatabaseOperationException: "you named a database that is not here" is
       // permanent and the caller's, and a protocol that can say so - HTTP's 404, Bolt's DatabaseNotFound - could
       // otherwise tell it apart only by matching on this message's wording (issue #7874).
