@@ -145,6 +145,10 @@ public class MatchStep extends AbstractExecutionStep {
   }
 
   protected MatchEdgeTraverser createTraverser(final Result lastUpstreamRecord) {
+    return traverserFor(lastUpstreamRecord, edge);
+  }
+
+  static MatchEdgeTraverser traverserFor(final Result lastUpstreamRecord, final EdgeTraversal edge) {
     if (edge.edge.item instanceof MultiMatchPathItem) {
       return new MatchMultiEdgeTraverser(lastUpstreamRecord, edge);
     } else if (edge.edge.item instanceof FieldMatchPathItem) {
