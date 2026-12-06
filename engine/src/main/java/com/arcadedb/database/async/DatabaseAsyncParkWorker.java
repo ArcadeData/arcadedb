@@ -69,14 +69,12 @@ public class DatabaseAsyncParkWorker extends DatabaseAsyncAbstractTask {
           hook.accept(1);
 
         database.commit();
-        // #7615: those commands are durably committed now - drop the stale references so a LATER periodic
-        // boundary commit that fails and retries by replay (commitBatch()) cannot replay them a second time.
-        // #14450: before the callback below, which can fail with an Error that the worker loop answers by
-        // telling every buffered task its batch was abandoned
-        async.clearPendingBatchCommands();
         // #6470/#7673: a real, durable commit of the worker's shared batch, so the executor-wide durability
         // signal fires here too, exactly as at the periodic boundary (commitBatch()).
         async.onOk();
+        // #7615: those commands are durably committed now - drop the stale references so a LATER periodic
+        // boundary commit that fails and retries by replay (commitBatch()) cannot replay them a second time.
+        async.clearPendingBatchCommands();
       }
     } catch (final Exception e) {
       // The batch could not be published. Say so and still park: the quiescing caller has to be released either way,

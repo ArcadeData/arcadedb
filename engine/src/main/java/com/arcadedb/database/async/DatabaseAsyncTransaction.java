@@ -95,46 +95,23 @@ public class DatabaseAsyncTransaction extends DatabaseAsyncAbstractTask {
   private void executeTransaction(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
     ArcadeDBException lastException = null;
 
-    if (database.isTransactionActive()) {
-      try {
-        // #7615: this flushes out whatever tasks this worker had already run against its shared batch transaction before
-        // this transaction() task arrived. It is the same commit as the periodic boundary and the flush of waitCompletion()
-        // (DatabaseAsyncCompletion), so it goes through the same commitBatch(): the executor-wide durability signal
-        // (#6470/#7673), the buffered tasks dropped once durable, a retryable conflict retried by replaying them, and every
-        // one of them told when the batch is given up on. Under the flags runTask() just stamped on it, which are the ones
-        // its tasks ran under
-        final TransactionContext batch = database.getTransaction();
-        async.commitBatch(batch.isUseWAL(), batch.getWALFlush(), false);
-      } catch (final Exception e) {
-        // #14450: none of those tasks is this task's own doing, so their failure must neither become an implicit retry of
-        // THIS task's tx.execute() below, nor drop this task: rethrowing here ended it without ever reaching tx.execute(),
-        // and without telling its ok or error callback anything, so a submitter waiting for either was never told. Reported
-        // to the executor-wide callback here instead, and the block runs in a transaction of its own right after, exactly
-        // as closeTransactionBoundaryIfDurabilityPolicyChanged() does for the same failure on the next task.
-        // commitBatch() told the buffered tasks and rolled back already: both are repeated in case its rollback threw first
-        // (the notification is a no-op on an empty batch)
-        async.notifyPendingBatchCommandsAndAbandon(e);
-        async.onError(e);
+    try {
+      // The tasks this worker ran before this one are still in its open batch. A failure to commit them is theirs: it must
+      // not become a retry of THIS block, nor drop this task, which used to end here without running and without telling
+      // its callbacks (#14450). The block runs in a transaction of its own right after
+      async.flushBatchBeforeTask();
+    } catch (final Error e) {
+      async.notifyPendingBatchCommandsAndAbandon(e);
+      // An Error ends this task, which the rethrow below hands to the worker loop (it rolls back and tells the executor-wide
+      // callback): its own callback is told here, as the retry loop does for an Error of the block (#9575), or its submitter
+      // takes a transaction that never ran for one that committed. A callback that fails must not replace the Error
+      if (onErrorCallback != null)
         try {
-          if (database.isTransactionActive())
-            database.rollback();
-        } catch (final Exception rollbackError) {
-          LogManager.instance().log(this, Level.WARNING,
-              "Error rolling back the shared batch after its commit failed, before an async transaction", rollbackError);
+          onErrorCallback.call(e);
+        } catch (final Throwable callbackError) {
+          LogManager.instance().log(this, Level.WARNING, "Error on invoking the error callback of %s", callbackError, this);
         }
-      } catch (final Error e) {
-        async.notifyPendingBatchCommandsAndAbandon(e);
-        // An Error ends this task, which the rethrow below hands to the worker loop (it rolls back and tells the executor-wide
-        // callback): its own callback is told here, as the retry loop does for an Error of the block (#9575), or its submitter
-        // takes a transaction that never ran for one that committed. A callback that fails must not replace the Error
-        if (onErrorCallback != null)
-          try {
-            onErrorCallback.call(e);
-          } catch (final Throwable callbackError) {
-            LogManager.instance().log(this, Level.WARNING, "Error on invoking the error callback of %s", callbackError, this);
-          }
-        throw e;
-      }
+      throw e;
     }
 
     final ContextConfiguration configuration = database.getConfiguration();

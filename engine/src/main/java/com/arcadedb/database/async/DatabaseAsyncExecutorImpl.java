@@ -535,9 +535,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       try {
         if (database.isOpen() && database.isTransactionActive())
           database.commit();
-        // #14450: durable, so dropped before the callback can fail (see commitBatch())
-        clearBatchState();
         onOk();
+        clearBatchState();
       } catch (final Exception e) {
         // #7615: the worker is exiting - no point retrying - but every command buffered since the last
         // commit is discarded by this failed shutdown commit too, so tell each one individually instead
@@ -820,8 +819,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             hook.accept(++batchCommitAttempt);
 
           database.commit();
-          // #14450: dropped BEFORE the callback, which runs user code: the executor guards it against an Exception only,
-          // so an Error out of it reached the abandon below and told every task of a batch that is durable it was lost
+          // Dropped BEFORE the callback: it is user code guarded against an Exception only, and an Error out of it reached the
+          // abandon below, which told the tasks of a durable batch it was lost (#14450)
           clearBatchState();
           onOk();
 
@@ -953,6 +952,34 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
     }
 
     /**
+     * Commits the batch this worker holds open, for a task that runs outside it ({@link DatabaseAsyncTransaction},
+     * {@link DatabaseAsyncIndexCompaction}) and needs it closed first: the same commit as the periodic boundary, so through
+     * {@link #commitBatch}. A failure belongs to the tasks of the batch, which {@code commitBatch} tells before it throws, never
+     * to the caller, which still has its own work to do (issue #14450): it is reported to the executor-wide callback and the
+     * caller carries on with no transaction open. An {@link Error} propagates, for the caller to end its task.
+     */
+    void flushBatchBeforeTask() {
+      if (!database.isTransactionActive())
+        return;
+
+      final TransactionContext batch = database.getTransaction();
+      try {
+        commitBatch(batch.isUseWAL(), batch.getWALFlush(), false);
+      } catch (final Exception e) {
+        // commitBatch() rolls back and tells the batch before it throws, unless the rollback itself threw: then it is done here
+        notifyPendingBatchCommandsAndAbandon(e);
+        onError(e);
+        try {
+          if (database.isTransactionActive())
+            database.rollback();
+        } catch (final Exception rollbackError) {
+          LogManager.instance().log(this, Level.WARNING, "Error rolling back the batch after its commit failed (asyncThread=%s)",
+              rollbackError, getName());
+        }
+      }
+    }
+
+    /**
      * If a transaction is already open and was last stamped with different durability flags than
      * {@code currentUseWAL}/{@code currentSync}, commits it under its own (unmodified) flags before the
      * caller applies the new ones to anything - a no-op otherwise.
@@ -1011,7 +1038,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
       try {
         database.commit();
-        // #14450: durable, so dropped before the callback can fail (see commitBatch())
+        // Dropped before the callback can fail, as in commitBatch(): this catch would tell them a durable batch was lost
         clearBatchState();
         // #6470: another real commit of the shared batch, so the executor-wide durability signal fires here too.
         onOk();

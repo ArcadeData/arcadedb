@@ -20,7 +20,6 @@ package com.arcadedb.database.async;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
-import com.arcadedb.database.TransactionContext;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.log.LogManager;
@@ -36,36 +35,17 @@ public class DatabaseAsyncIndexCompaction extends DatabaseAsyncAbstractTask {
 
   @Override
   public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
-    if (database.isTransactionActive()) {
-      try {
-        // This task runs with requiresActiveTx() == false, so it can land mid-batch on a worker whose shared batch
-        // transaction still holds the tasks it ran before. That commit is the periodic boundary's, so it goes through the
-        // same commitBatch(): the executor-wide durability signal (#6470/#7673), the buffered tasks dropped once durable
-        // (#7615), a retryable conflict retried by replaying them, and every one of them told when the batch is given up on
-        final TransactionContext batch = database.getTransaction();
-        async.commitBatch(batch.isUseWAL(), batch.getWALFlush(), false);
-      } catch (final Exception e) {
-        // #14450: the failure belongs to the earlier tasks of the batch, not to this compaction, which must still run.
-        // Rethrowing here skipped it, and since only the compaction itself hands back the COMPACTION_SCHEDULED reservation
-        // DatabaseAsyncExecutorImpl.compact() took, the index then never compacted again until the database was reopened.
-        // commitBatch() told the buffered tasks and rolled back already: both are repeated in case its rollback threw first
-        async.notifyPendingBatchCommandsAndAbandon(e);
-        async.onError(e);
-        try {
-          if (database.isTransactionActive())
-            database.rollback();
-        } catch (final Exception rollbackError) {
-          LogManager.instance().log(this, Level.WARNING,
-              "Error rolling back the shared batch after its commit failed, before compacting index '%s'", rollbackError,
-              index.getName());
-        }
-      } catch (final Error e) {
-        async.notifyPendingBatchCommandsAndAbandon(e);
-        // An Error ends this task before the compaction: the reservation is handed back, or the index stops compacting
-        index.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
-            IndexInternal.INDEX_STATUS.AVAILABLE);
-        throw e;
-      }
+    try {
+      // This task can land mid-batch (requiresActiveTx() == false), so the tasks the worker ran before it are committed first.
+      // Their failure must not skip the compaction: only the compaction hands back the COMPACTION_SCHEDULED reservation
+      // DatabaseAsyncExecutorImpl.compact() took, so the index never compacted again until the database was reopened (#14450)
+      async.flushBatchBeforeTask();
+    } catch (final Error e) {
+      async.notifyPendingBatchCommandsAndAbandon(e);
+      // An Error ends this task before the compaction: the reservation is handed back, or the index stops compacting
+      index.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
+          IndexInternal.INDEX_STATUS.AVAILABLE);
+      throw e;
     }
 
     try {
