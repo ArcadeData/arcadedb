@@ -180,6 +180,27 @@ class ServerQueryProfilerTest extends StaticBaseServerTest {
   }
 
   @Test
+  void runsStoppedWithinTheSameSecondAreAllSaved() {
+    final ServerQueryProfiler profiler = server.getQueryProfiler();
+    // Back to back: the file name of a run has a resolution of one second
+    final int[] recorded = { 3, 1, 2 };
+    for (final int queries : recorded) {
+      profiler.start();
+      for (int i = 0; i < queries; i++)
+        profiler.recordQuery("testdb", "sql", "SELECT " + queries + " /* " + i + " */", 1_000_000, null);
+      profiler.stop();
+    }
+
+    final JSONArray savedRuns = profiler.listSavedRuns();
+    assertThat(savedRuns.length()).as("one saved run per recording").isEqualTo(recorded.length);
+
+    final List<Integer> totals = new ArrayList<>();
+    for (int i = 0; i < savedRuns.length(); i++)
+      totals.add(profiler.loadSavedRun(savedRuns.getJSONObject(i).getString("fileName")).getInt("totalQueries"));
+    assertThat(totals).as("every run keeps its own queries").containsExactlyInAnyOrder(3, 1, 2);
+  }
+
+  @Test
   void loadSavedRun() {
     final ServerQueryProfiler profiler = server.getQueryProfiler();
     profiler.start();
