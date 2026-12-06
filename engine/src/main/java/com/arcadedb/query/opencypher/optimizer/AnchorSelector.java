@@ -630,10 +630,11 @@ public class AnchorSelector {
   /**
    * Returns true if an inline property value is something the seek operator can turn into a key without a row: a literal, a
    * parameter or a part of one ({@code $data.uuid}, issue #11480), see {@link RowIndependentValues#isParameterDerived}. An
-   * expression that reads a row - {@code other.property} - or computes a value belongs in the Filter.
+   * expression that reads a row - {@code other.property} - or computes a value belongs in the Filter, and so does a null: an
+   * equality with null is never true, no seek starts from it and the anchor selection cannot hold it (issue #14047).
    */
   private static boolean isStaticallySeekable(final Object value) {
-    return RowIndependentValues.isSeekable(value);
+    return value != null && RowIndependentValues.isSeekable(value);
   }
 
   /**
@@ -862,9 +863,12 @@ public class AnchorSelector {
    * a value only a row can give, a computed one - is left to the Filter, see {@link RowIndependentValues#isParameterDerived}.
    */
   private static void putSeekValue(final Map<String, Object> predicates, final String property, final Expression value) {
-    if (value instanceof LiteralExpression literal)
-      predicates.putIfAbsent(property, literal.getValue());
-    else if (RowIndependentValues.isParameterDerived(value))
+    // an equality with a literal null is never true, so no seek starts from it: the WHERE above the anchor still decides every row, and
+    // the anchor selection cannot hold a null key (issue #14047)
+    if (value instanceof LiteralExpression literal) {
+      if (literal.getValue() != null)
+        predicates.putIfAbsent(property, literal.getValue());
+    } else if (RowIndependentValues.isParameterDerived(value))
       predicates.putIfAbsent(property, value);
   }
 
