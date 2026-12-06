@@ -134,7 +134,7 @@
         <undertow-core.version>2.4.4.Final</undertow-core.version>
         <jboss-threads.version>3.11.1</jboss-threads.version>
         <mockito-core.version>5.25.0</mockito-core.version>
-        <neo4j-driver.version>6.3.0</neo4j-driver.version>
+        <neo4j-driver.version>6.4.0</neo4j-driver.version>
         <!-- The byte-buddy-agent the surefire/failsafe argLine loads as -javaagent by its path in the local repository. It must
              be the version mockito-core depends on: nothing else downloads the jar, so a mockito bump that moves to a newer
              byte-buddy leaves the path pointing at a jar that is not there and every test JVM dies at startup ("Error opening
