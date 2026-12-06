@@ -21,7 +21,9 @@ package com.arcadedb.database.async;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseOperationException;
+import com.arcadedb.exception.TransactionException;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.TypeIndex;
@@ -295,6 +297,85 @@ class AsyncTransactionAfterFailedBatchFlushTest extends TestHelper {
       assertThat(row.<Integer>getProperty("w")).isEqualTo(1);
     }
     assertThat(database.query("sql", "select count(@rid) as c from T").next().<Long>getProperty("c")).isEqualTo(2L);
+  }
+
+  /**
+   * A replay of the batch must not run twice over what an earlier replay made durable. The buffered UPDATE matched one row when
+   * it ran, so its BATCH 2 boundary never committed and it was buffered as replayable. By the time the flush replays it, two
+   * more rows match, so the replay publishes two rows at the boundary before the next conflict. Replaying once more would add
+   * one to those two rows again.
+   */
+  @Test
+  @Timeout(60)
+  void aReplayThatPublishedPartOfTheBatchIsNotReplayedAgain() {
+    database.getSchema().createDocumentType("T");
+    database.transaction(() -> database.newDocument("T").set("id", 1, "v", 0).save());
+
+    database.async().setParallelLevel(1);
+    database.async().setCommitEvery(1_000);
+
+    final AtomicReference<Exception> commandError = new AtomicReference<>();
+    final AtomicInteger executorErrors = new AtomicInteger();
+    final AtomicInteger txOk = new AtomicInteger();
+    final AtomicReference<Throwable> competitorFailure = new AtomicReference<>();
+    database.async().onError(e -> executorErrors.incrementAndGet());
+
+    final AtomicInteger commits = new AtomicInteger();
+    DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = callNumber -> {
+      final int commit = commits.incrementAndGet();
+      if (commit == 1) {
+        // two more rows for the replay to match, committed by another thread, which takes none of the worker's locks
+        final Thread competitor = new Thread(() -> {
+          try {
+            database.transaction(() -> {
+              database.newDocument("T").set("id", 2, "v", 0).save();
+              database.newDocument("T").set("id", 3, "v", 0).save();
+            });
+          } catch (final Throwable e) {
+            competitorFailure.set(e);
+          }
+        });
+        competitor.start();
+        try {
+          competitor.join(30_000);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      // the first commit and the commit of the first replay conflict, the rest go through
+      if (commit <= 2)
+        throw new ConcurrentModificationException("simulated conflict " + commit);
+    };
+    try {
+      database.async().command("sql", "UPDATE T SET v = v + 1 BATCH 2", new AsyncResultsetCallback() {
+        @Override
+        public void onComplete(final ResultSet resultset) {
+        }
+
+        @Override
+        public void onError(final Exception exception) {
+          commandError.set(exception);
+        }
+      });
+      database.async().transaction(() -> database.newDocument("T").set("id", 4, "v", 0).save(), 3, txOk::incrementAndGet, null);
+
+      database.async().waitCompletion();
+    } finally {
+      DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = null;
+    }
+
+    assertThat(competitorFailure.get()).isNull();
+    // the replay stopped after the boundary it crossed: two rows hold its +1 once, the third row's +1 was rolled back
+    try (final ResultSet rs = database.query("sql", "select max(v) as m, sum(v) as s from T")) {
+      final Result row = rs.next();
+      assertThat(row.<Integer>getProperty("m")).isEqualTo(1);
+      assertThat(row.<Number>getProperty("s").longValue()).isEqualTo(2L);
+    }
+    // the command is told its batch stopped part way, as a failure nobody should retry as is
+    assertThat(commandError.get()).isInstanceOf(TransactionException.class);
+    assertThat(executorErrors.get()).isEqualTo(1);
+    // and the transaction queued behind it still ran
+    assertThat(txOk.get()).isEqualTo(1);
   }
 
   /**
