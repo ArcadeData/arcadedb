@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.InvalidPropertyTypeException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.AfterEach;
@@ -73,6 +74,35 @@ class CypherPathPropertyRefusedIssue15012Test {
   }
 
   @Test
+  void setReplaceMapRefusesAPathProperty() {
+    assertRefused(MATCH_PATH + "CREATE (n:N) SET n = {v: p}", false);
+  }
+
+  @Test
+  void pathSmuggledIntoAPointShapedMapIsRefused() {
+    assertRefused(MATCH_PATH + "CREATE (n:N {v: {x: 1, y: 2, crs: 'cartesian', extra: p}})", false);
+  }
+
+  @Test
+  void shortestPathIsRefused() {
+    assertRefused("MATCH p = shortestPath((:A {name: 'a'})-[:R*]->(:A {name: 'b'})) CREATE (n:N {v: p})", false);
+  }
+
+  @Test
+  void apocMergeNodeRefusesAPathProperty() {
+    assertRefusedByProcedure(MATCH_PATH + "CALL apoc.merge.node(['N'], {v: p}) YIELD node RETURN node");
+  }
+
+  @Test
+  void apocMergeRelationshipRefusesAPathProperty() {
+    assertRefusedByProcedure(MATCH_PATH + "MATCH (a:A {name: 'a'}), (b:A {name: 'b'}) "
+        + "CALL apoc.merge.relationship(a, 'S', {}, {v: p}, b) YIELD rel RETURN rel");
+    try (final ResultSet rs = database.query("opencypher", "MATCH ()-[s:S]->() RETURN count(s) AS c")) {
+      assertThat(rs.next().<Number>getProperty("c").longValue()).isZero();
+    }
+  }
+
+  @Test
   void mergeRefusesAPathProperty() {
     assertRefused(MATCH_PATH + "MERGE (n:N {v: p})", false);
   }
@@ -114,6 +144,19 @@ class CypherPathPropertyRefusedIssue15012Test {
         .hasMessageContaining("Property values can only be of primitive types or arrays thereof")
         .hasMessageContaining("Encountered a path" + (insideList ? " inside the list" : " assigned to"))
         .hasMessageContaining("'v'");
+    assertNoNodeWritten();
+  }
+
+  /** A procedure wraps what it throws in a CommandExecutionException; the refusal is its cause. */
+  private void assertRefusedByProcedure(final String query) {
+    assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher", query)))
+        .isInstanceOf(CommandExecutionException.class)
+        .hasCauseInstanceOf(InvalidPropertyTypeException.class)
+        .hasMessageContaining("Encountered a path assigned to property 'v'");
+    assertNoNodeWritten();
+  }
+
+  private void assertNoNodeWritten() {
     try (final ResultSet rs = database.query("opencypher", "MATCH (n:N) RETURN count(n) AS c")) {
       assertThat(rs.next().<Number>getProperty("c").longValue()).isZero();
     }
