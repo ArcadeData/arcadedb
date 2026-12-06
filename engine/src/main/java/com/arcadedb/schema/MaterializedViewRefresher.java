@@ -68,12 +68,7 @@ public class MaterializedViewRefresher {
     if (schema.isReadingFromFile() || schema.isTypeBeingDropped())
       return;
 
-    final List<MaterializedViewImpl> affected = new ArrayList<>();
-    synchronized (schema) {
-      for (final MaterializedViewImpl view : schema.materializedViews.values())
-        if (view.getRefreshMode() == MaterializedViewRefreshMode.INCREMENTAL && readsTypeOrAbove(view, superType))
-          affected.add(view);
-    }
+    final List<MaterializedViewImpl> affected = incrementalViewsReadingTypeOrAbove(schema, superType);
     if (affected.isEmpty())
       return;
 
@@ -87,10 +82,44 @@ public class MaterializedViewRefresher {
         break;
       }
 
-    final RecordIdentities moved = recordsOfSubtree(database, subType, cap);
+    final RecordIdentities moved = recordsOfSubtree(database, subType, true, cap);
     if (moved != null && moved.size() == 0)
       return;
 
+    refreshAfterHierarchyChange(database, affected, moved, superType.getName());
+  }
+
+  /**
+   * The REFRESH INCREMENTAL views that lose rows when {@code type} is dropped (issue #14691): the ones that read a super type of
+   * {@code type}, when {@code type} has records of its own. Empty when there is nothing to do. Asked before the drop, while the
+   * type is still linked to its super types and its buckets can be read. The records of its sub types stay: the drop links the
+   * sub types to its super types.
+   */
+  static List<MaterializedViewImpl> viewsLosingRowsOnDrop(final LocalSchema schema, final DocumentType type) {
+    if (type.getSuperTypes().isEmpty())
+      return List.of();
+    final List<MaterializedViewImpl> affected = incrementalViewsReadingTypeOrAbove(schema, type);
+    if (affected.isEmpty())
+      return affected;
+    final RecordIdentities own = recordsOfSubtree(schema.getDatabase(), type, false, 1);
+    return own != null && own.size() == 0 ? List.of() : affected;
+  }
+
+  /**
+   * Gives a full pass to the views {@link #viewsLosingRowsOnDrop} found, once the drop of {@code droppedTypeName} is complete (issue
+   * #14691). {@link #refreshViewsOverHierarchyChange} does nothing during the drop, which unlinks the sub types for a moment, and
+   * the records of the dropped type go with its buckets, so no listener of a view sees them go. A full pass, because those records
+   * cannot be read any more. A failed pass leaves the view STALE.
+   */
+  static void refreshViewsAfterTypeDrop(final LocalSchema schema, final List<MaterializedViewImpl> views,
+      final String droppedTypeName) {
+    if (!views.isEmpty())
+      refreshAfterHierarchyChange((DatabaseInternal) schema.getDatabase(), views, null, droppedTypeName);
+  }
+
+  /** A pass over each of {@code affected}: the records {@code moved}, or a full pass when {@code null}. */
+  private static void refreshAfterHierarchyChange(final DatabaseInternal database, final List<MaterializedViewImpl> affected,
+      final RecordIdentities moved, final String typeName) {
     database.getExecutionPlanCache().invalidate();
 
     for (final MaterializedViewImpl view : affected) {
@@ -107,20 +136,32 @@ public class MaterializedViewRefresher {
         persistStatus(database, view.getName(), view.getStatus());
         LogManager.instance().log(MaterializedViewRefresher.class, Level.WARNING,
             "Error refreshing materialized view '%s' after the subtypes of '%s' changed, marking as STALE: %s", e, view.getName(),
-            superType.getName(), e.getMessage());
+            typeName, e.getMessage());
       }
     }
   }
 
+  /** The REFRESH INCREMENTAL views whose source types reach the records of {@code type}. */
+  private static List<MaterializedViewImpl> incrementalViewsReadingTypeOrAbove(final LocalSchema schema, final DocumentType type) {
+    final List<MaterializedViewImpl> affected = new ArrayList<>();
+    synchronized (schema) {
+      for (final MaterializedViewImpl view : schema.materializedViews.values())
+        if (view.getRefreshMode() == MaterializedViewRefreshMode.INCREMENTAL && readsTypeOrAbove(view, type))
+          affected.add(view);
+    }
+    return affected;
+  }
+
   /**
-   * The records of {@code type} and the types below it, up to {@code cap}; {@code null} when there are more, or when they cannot be
+   * The records of {@code type}, and of the types below it when {@code polymorphic}, up to {@code cap}; {@code null} when there are more, or when they cannot be
    * read (the caller then owes a full pass, which makes no assumption about what moved).
    */
-  private static RecordIdentities recordsOfSubtree(final Database database, final DocumentType type, final int cap) {
+  private static RecordIdentities recordsOfSubtree(final Database database, final DocumentType type, final boolean polymorphic,
+      final int cap) {
     final RecordIdentities records = new RecordIdentities(Math.min(cap, 16));
     try {
       // The scan needs a transaction: the caller's when it has one, a read-only one of its own otherwise
-      database.transaction(() -> database.scanType(type.getName(), true, record -> {
+      database.transaction(() -> database.scanType(type.getName(), polymorphic, record -> {
         records.add(record.getIdentity());
         return records.size() <= cap;
       }));
