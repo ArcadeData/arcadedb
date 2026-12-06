@@ -146,7 +146,6 @@ class TransactionContextStatementStateTest {
     CLASSIFICATION.put("snapshotBucketCounts", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("lockedFiles", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("explicitLockedFiles", NOT_STATEMENT_STATE);
-    CLASSIFICATION.put("explicitLock", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("requester", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("statement", NOT_STATEMENT_STATE);
     CLASSIFICATION.put("pooledStatement", NOT_STATEMENT_STATE);

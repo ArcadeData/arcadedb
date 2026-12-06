@@ -555,7 +555,6 @@ public class TransactionContext implements Transaction {
   // save, and refused the record a restore completed and put back to that value. Only a restore fills it
   private       Map<RID, Map<String, Object>>        readonlyValuesOfDeferredWrites = null;
   private       Database.TRANSACTION_ISOLATION_LEVEL isolationLevel              = Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED;
-  private       LocalTransactionExplicitLock         explicitLock;
   // INVARIANT (#4941/#4959): this field is written by exactly two paths. (1) setRequester(), the explicit
   // protocol-session identity, which always wins. (2) captureRequester(), the lazy owner-thread capture,
   // called ONLY from the lock-ACQUISITION paths (lockFilesInOrder's tryLockFiles, LocalDatabase's
@@ -889,10 +888,14 @@ public class TransactionContext implements Transaction {
     return explicitLockedFiles != null;
   }
 
+  /**
+   * A new explicit lock request, with no type or bucket in it. Never a cached one: this context is reused by every transaction of the
+   * thread, and a request that outlived its transaction took the files of every type and bucket any earlier request on the thread had
+   * named into the next one, so a {@code LOCK TYPE A} also locked what a previous script locked and the commit check that every
+   * modified file is locked found a type the script never asked for covered.
+   */
   public LocalTransactionExplicitLock lock() {
-    if (explicitLock == null)
-      explicitLock = new LocalTransactionExplicitLock(this);
-    return explicitLock;
+    return new LocalTransactionExplicitLock(this);
   }
 
   public Database.TRANSACTION_ISOLATION_LEVEL getIsolationLevel() {
