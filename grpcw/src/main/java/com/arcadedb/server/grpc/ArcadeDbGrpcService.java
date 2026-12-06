@@ -3257,6 +3257,10 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
         // back. Do not insert further rows into the broken transaction; just keep draining the
         // remaining inbound chunks so the stream still reaches onCompleted and delivers the summary.
         if (streamFailed.get()) {
+          // The rows of the chunks that arrive after the failure are received and not applied: counted so, as the rows of the failing
+          // chunk the stream never reached are, or the summary reports fewer rows than the client sent
+          totals.received += c.getRowsCount();
+          totals.failed += c.getRowsCount();
           if (!cancelled.get())
             call.request(1);
           return;
