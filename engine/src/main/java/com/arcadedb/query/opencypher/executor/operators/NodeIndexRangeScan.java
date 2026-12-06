@@ -28,7 +28,6 @@ import com.arcadedb.graph.Vertex;
 import com.arcadedb.index.FloatingKeyBound;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IntegralKeyBound;
-import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
@@ -560,7 +559,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         if (nullKeysDone)
           return true;
         if (nullKeyCursor == null)
-          nullKeyCursor = range.index().iterator(true);
+          nullKeyCursor = range.index().iteratorForQuery(true);
         boolean reachedValues = false;
         while (buffer.size() < n && nullKeyCursor.hasNext()) {
           guard.check();
@@ -842,7 +841,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
   }
 
   /** The index a pass over the range reads and the bounds it reads between, with the parameters bound. */
-  private record Range(RangeIndex index, boolean inherited, Object lower, boolean lowerInclusive, Object upper,
+  private record Range(TypeIndex index, boolean inherited, Object lower, boolean lowerInclusive, Object upper,
                        boolean upperInclusive) {
   }
 
@@ -870,9 +869,6 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
       // silently drop rows the query must return, so fail instead.
       throw new CommandExecutionException(
           "Index '" + indexName + "' on type '" + label + "' is no longer available: re-plan the query");
-
-    if (!(typeIndex instanceof RangeIndex rangeIndex))
-      return null;
 
     // A hash index is a RangeIndex by type only: the planner never offers one to a range (issue #8835), so a plan that
     // reaches it was built before the schema changed
@@ -968,7 +964,7 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
         && !IntegralKeyBound.isInexact(leadingKeyType, lower) && !IntegralKeyBound.isInexact(leadingKeyType, upper)
         && lower.longValue() > upper.longValue())
       return null;
-    return new Range(rangeIndex, Labels.isInheritedIndex(typeIndex, label), lowerBound, lowerInclusive, upperBound,
+    return new Range(typeIndex, Labels.isInheritedIndex(typeIndex, label), lowerBound, lowerInclusive, upperBound,
         upperInclusive);
   }
 
@@ -978,23 +974,25 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * on to compare it with the bound. A descending pass starts from the upper bound.
    */
   private IndexCursor openCursor(final Range range) {
-    final RangeIndex rangeIndex = range.index();
+    // Through the guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no error,
+    // and a LIMIT or a max() stops at the first row it likes without ever reaching the end of the stream (issue #14062)
+    final TypeIndex index = range.index();
     final Object lowerBound = range.lower();
     final Object upperBound = range.upper();
     if (!ascending)
       return lowerBound == null && upperBound == null ?
-          rangeIndex.iterator(false) :
-          rangeIndex.range(false,
+          index.iteratorForQuery(false) :
+          index.rangeForQuery(false,
               upperBound != null ? new Object[] { upperBound } : null, range.upperInclusive(),
               lowerBound != null ? new Object[] { lowerBound } : null, range.lowerInclusive());
     if (lowerBound == null && upperBound == null)
       // Past the null keys that lead an index holding them (a null key sorts lowest), when they are not read here: the
       // first row is the first value. The skip in fetchMore is only a safety net for a comparator that disagrees
       return nullKeys == NullKeys.SKIPPED_IN_INDEX || nullKeys == NullKeys.PLACED_FROM_INDEX ?
-          rangeIndex.iterator(true, new Object[] { null }, false) : rangeIndex.iterator(true);
+          index.iteratorForQuery(true, new Object[] { null }, false) : index.iteratorForQuery(true);
     if (upperBound == null)
-      return rangeIndex.iterator(true, new Object[] { lowerBound }, range.lowerInclusive());
-    return rangeIndex.range(true,
+      return index.iteratorForQuery(true, new Object[] { lowerBound }, range.lowerInclusive());
+    return index.rangeForQuery(true,
         lowerBound != null ? new Object[] { lowerBound } : null, range.lowerInclusive(),
         new Object[] { upperBound }, range.upperInclusive());
   }
@@ -1007,9 +1005,9 @@ public class NodeIndexRangeScan extends AbstractPhysicalOperator {
    * bounds the entries READ: the scan reads every entry of the range, a sibling's included, to drop it, so a range the cap
    * stops is no cheaper than the label it would replace whoever its entries belong to.
    * <p>
-   * The refusals of {@link #resolveRange} ("re-plan the query", an index the schema no longer offers) and a timeout are not
-   * caught: the plan was built from the schema this call reads, so a failure here is a statement racing a DDL, which the scan
-   * refuses with the same exception.
+   * The refusals of {@link #resolveRange} ("re-plan the query", an index the schema no longer offers), the stale-index refusal of
+   * the guarded cursor (an index a DDL is changing, issue #14062) and a timeout are not caught: the plan was built from the schema
+   * this call reads, so a failure here is a statement racing a DDL, which the scan refuses with the same exception.
    *
    * @return the entries of the range, or {@code cap} when it reads that many or more
    */

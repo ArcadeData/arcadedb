@@ -30,6 +30,7 @@ import com.arcadedb.database.ExistingRecordsCheck;
 import com.arcadedb.database.IsolationLevels;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.AlreadyExistsException;
+import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParameterMissingException;
 import com.arcadedb.exception.CommandParsingException;
@@ -96,6 +97,7 @@ import com.arcadedb.function.sql.DefaultSQLFunctionFactory;
 import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
+import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
 import com.arcadedb.index.fulltext.TextTrigramAnalyzer;
 import com.arcadedb.index.vector.LSMVectorIndex;
@@ -900,6 +902,13 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // so the discard below is a no-op then, not a second deletion of the records check() just removed.
       if (deferredChecks != null)
         deferredChecks.discard();
+      // A write is not planned again on a stale index as a read is, it may already have written: it is refused with the retryable
+      // conflict, and the retry of the auto-commit transaction runs the whole statement again (issues #11835, #14062). A step may
+      // have wrapped it (a CommandExecutionException naming the clause), which must not turn it back into a plain failure
+      final StaleIndexException stale = e instanceof RuntimeException && !(e instanceof NeedRetryException) ?
+          CauseChain.find(e, StaleIndexException.class) : null;
+      if (stale != null)
+        throw stale.asWriteConflict();
       throw e;
     } finally {
       if (deferredChecks != null)

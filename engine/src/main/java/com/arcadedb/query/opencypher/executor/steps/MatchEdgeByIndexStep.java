@@ -32,6 +32,7 @@ import com.arcadedb.index.Index;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.RangeIndex;
+import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.Direction;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.ast.Expression;
@@ -256,9 +257,14 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
           return true;
         }
 
+        // Read through the guarded readers: an index a concurrent CREATE, REBUILD or DROP INDEX is changing answers short with no
+        // error otherwise (issue #14062)
+        final TypeIndex guardable = index instanceof TypeIndex type ? type : null;
         if (wholeKey && seekIndex == 0) {
           // every key of the seek is read with its records against ONE committed state (#9397)
-          cursor = ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
+          cursor = guardable != null ?
+              ConsistentKeyLookup.lookupCursorForQuery(context.getDatabase(), guardable, seekKeys) :
+              ConsistentKeyLookup.lookupCursor(context.getDatabase(), index, seekKeys);
           if (cursor != null) {
             seekIndex = seekKeys.size();
             source = cursor;
@@ -268,7 +274,12 @@ public class MatchEdgeByIndexStep extends AbstractExecutionStep {
         final Object[] key = seekKeys.get(seekIndex++);
         // A key covering every index column identifies at most one entry per RID; a shorter one matches a
         // contiguous range of the ordered index, which only the range cursor can walk.
-        cursor = wholeKey ? index.get(key) : ((RangeIndex) index).range(true, key, true, key, true);
+        if (guardable != null)
+          cursor = wholeKey ? guardable.getForQuery(key) : guardable.rangeForQuery(true, key, true, key, true);
+        else
+          // EdgeIndexSeedPlanner seeks the indexes of the edge type, each a TypeIndex; a name resolved meanwhile to another kind
+          // of index has no sub-index change counter to guard a read with, so it is read as before rather than refused
+          cursor = wholeKey ? index.get(key) : ((RangeIndex) index).range(true, key, true, key, true);
         source = cursor;
         return true;
       }
