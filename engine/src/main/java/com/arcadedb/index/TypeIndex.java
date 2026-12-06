@@ -39,6 +39,7 @@ import com.arcadedb.schema.LocalDocumentType;
 import com.arcadedb.schema.IndexMetadata;
 import com.arcadedb.schema.Schema;
 import com.arcadedb.schema.Type;
+import com.arcadedb.schema.TypeHierarchy;
 import com.arcadedb.serializer.BinaryComparator;
 import com.arcadedb.serializer.json.JSONObject;
 
@@ -1031,7 +1032,11 @@ public class TypeIndex implements RangeIndex, IndexInternal {
       List<IndexInternal> polymorphicIndexesOnKeys = type.getPolymorphicBucketIndexByBucketId(
           type.getBuckets(false).get(bucketIndex).getFileId(), propNames);
 
-      final List<DocumentType> subTypes = type.getSubTypes();
+      // EVERY TYPE BELOW, AT ANY DEPTH, ONCE: the records of a grandchild sit in the grandchild's own buckets, so stopping at the direct
+      // children made a lookup of a key held by a grandchild record answer nothing and the UNIQUE index of the root accept a duplicate
+      // of it. A type with two super types is below this one through two paths, and the walk meets it once, so its sub-indexes are
+      // listed once (the planner adds up the indexes of a key, and the unique check visits each of them)
+      final List<DocumentType> subTypes = TypeHierarchy.allSubTypes(type);
       if (!subTypes.isEmpty()) {
         // MODIFIABLE COPY
         polymorphicIndexesOnKeys = new ArrayList<>(polymorphicIndexesOnKeys);
