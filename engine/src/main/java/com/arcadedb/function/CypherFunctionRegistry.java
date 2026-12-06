@@ -290,6 +290,12 @@ public final class CypherFunctionRegistry {
     register(new CollToSet());
     register(new CollUnion());
     register(new CollUnionAll());
+    register(new CollContains());
+    register(new CollContainsAll());
+    register(new CollContainsDuplicates());
+    register(new CollDuplicates());
+    register(new CollDuplicatesWithCount());
+    register(new CollOccurrences());
   }
 
   private static void registerTextFunctions() {
