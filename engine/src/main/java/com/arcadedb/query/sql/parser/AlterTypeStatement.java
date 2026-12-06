@@ -31,6 +31,7 @@ import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
+import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 
 import java.util.*;
@@ -271,6 +272,11 @@ public class AlterTypeStatement extends DDLStatement {
       throw new CommandExecutionException(
           "Settings 'lightweight' and 'unique' apply to edge types only, and '" + type.getName() + "' is not one");
 
+    // The names the items refer to are looked up BEFORE the first one is applied: an item that names a super type or a bucket that does
+    // not exist used to be refused after the items in front of it had changed the type (a rename, a custom value, a link to a super
+    // type), and the statement was refused and half done
+    checkNamedTypesAndBucketsExist(context);
+
     // Every item, in the order written. This used to apply the LAST one only and answer "OK" regardless, because
     // the statement held one property rather than a list (issue #7920).
     for (final Item item : items)
@@ -352,6 +358,25 @@ public class AlterTypeStatement extends DDLStatement {
    * {@code type} is the live schema object, so an item that follows a {@code NAME} rename in the same statement
    * operates on the renamed type rather than on a stale lookup of the name the statement was written with.
    */
+  /** Refuses, with the exception the item would give, a super type or a bucket to remove that does not exist. Changes nothing. */
+  private void checkNamedTypesAndBucketsExist(final CommandContext context) {
+    final Schema schema = context.getDatabase().getSchema();
+    for (final Item item : items) {
+      if (item.property == null || item.identifierListValue == null)
+        continue;
+      final String property = item.property.toLowerCase(Locale.ENGLISH);
+      for (int i = 0; i < item.identifierListValue.size(); i++) {
+        final Identifier named = item.identifierListValue.get(i);
+        if (named == null)
+          continue;
+        if (property.equals("supertype"))
+          schema.getType(named.getStringValue()); // refuses a type that does not exist
+        if (property.equals("bucket") && Boolean.FALSE.equals(item.identifierListAddRemove.get(i)))
+          schema.getBucketByName(named.getStringValue());
+      }
+    }
+  }
+
   private void applyItem(final CommandContext context, final DocumentType type, final Item item,
       final ResultInternal result) {
     if (item.property == null) {
