@@ -33,6 +33,15 @@ import java.util.function.Consumer;
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
 public final class IndexBuildTestHooks {
+  /** Null outside tests. A test sets it and MUST reset it to null in a finally block. */
+  public static volatile RecordIndexedHook onRecordIndexed;
+
+  /**
+   * Called once a new bucket index is attached to its type index and before it is built or flagged awaiting fill (issue #14062):
+   * the instant a query could read it empty. Null outside tests; a test sets it and MUST reset it to null in a finally block.
+   */
+  public static volatile Consumer<IndexInternal> onBucketIndexAttached;
+
   /** Called by a build after the entries of one record were produced. */
   @FunctionalInterface
   public interface RecordIndexedHook {
@@ -42,15 +51,6 @@ public final class IndexBuildTestHooks {
      */
     void onRecordIndexed(Index index, RID rid);
   }
-
-  /** Null outside tests. A test sets it and MUST reset it to null in a finally block. */
-  public static volatile RecordIndexedHook onRecordIndexed;
-
-  /**
-   * Called once a new bucket index is attached to its type index and before it is built or flagged awaiting fill (issue #14062):
-   * the instant a query could read it empty. Null outside tests; a test sets it and MUST reset it to null in a finally block.
-   */
-  public static volatile Consumer<IndexInternal> onBucketIndexAttached;
 
   private IndexBuildTestHooks() {
   }
