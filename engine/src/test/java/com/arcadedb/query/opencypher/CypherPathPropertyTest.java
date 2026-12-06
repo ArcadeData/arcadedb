@@ -33,11 +33,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
+ * Path values written to a property in openCypher: every write clause refuses one, as Neo4j does, while the scalars and
+ * lists derived from a path still store.
+ * <p>
  * Regression tests for issue #15012: a path value written to a property answered success, but the record serializer
  * has no type for a path, so the property was dropped (or stored as null inside a list) and a MERGE on it never
  * matched. A path is now refused like a map, with the same InvalidPropertyType message.
  */
-class CypherPathPropertyRefusedIssue15012Test {
+class CypherPathPropertyTest {
   private static final String MATCH_PATH = "MATCH p = (:A {name: 'a'})-[:R]->() ";
 
   private Database database;
