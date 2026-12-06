@@ -48,8 +48,6 @@ import java.util.concurrent.Future;
  * Uses sorted intersection of CSR adjacency lists for triangle counting.
  */
 public final class PartitionedTriangleOp implements CountOp {
-  private static final RID[] NO_RIDS = new RID[0];
-
   private final String[] partitionEdgeTypes;
   private final Vertex.DIRECTION[] partitionDirections;
   private final String triangleEdgeType;
@@ -737,9 +735,18 @@ public final class PartitionedTriangleOp implements CountOp {
     final int count = persons.size();
     final int[][] adjacency = new int[count][];
     int[] buffer = new int[16];
+    // the persons a commit deleted since the partition pass scanned them, allocated on the first one (issue #14615)
+    boolean[] vanished = null;
     for (int i = 0; i < count; i++) {
       guard.check();
       final RID[] neighbors = getNeighborRIDs(db, gavProvider, persons.get(i), Vertex.DIRECTION.BOTH, triangleEdgeType);
+      if (neighbors == null) {
+        if (vanished == null)
+          vanished = new boolean[count];
+        vanished[i] = true;
+        adjacency[i] = new int[0];
+        continue;
+      }
       if (buffer.length < neighbors.length)
         buffer = new int[Math.max(neighbors.length, buffer.length * 2)];
       int size = 0;
@@ -752,6 +759,10 @@ public final class PartitionedTriangleOp implements CountOp {
       Arrays.sort(sorted);
       adjacency[i] = sorted;
     }
+    if (vanished != null)
+      // the rows read before the delete still name a vanished person: it is in no triangle, at any position
+      for (int i = 0; i < count; i++)
+        adjacency[i] = withoutVanished(adjacency[i], vanished);
 
     final Partitions[] partitions = personPartitions.toArray(new Partitions[0]);
     long total = 0;
@@ -800,10 +811,30 @@ public final class PartitionedTriangleOp implements CountOp {
     return total;
   }
 
+  /** The sorted row {@code row} without the indexes {@code vanished} marks, the row itself when it names none. */
+  private static int[] withoutVanished(final int[] row, final boolean[] vanished) {
+    int kept = 0;
+    for (final int index : row)
+      if (!vanished[index])
+        ++kept;
+    if (kept == row.length)
+      return row;
+    final int[] filtered = new int[kept];
+    int k = 0;
+    for (final int index : row)
+      if (!vanished[index])
+        filtered[k++] = index;
+    return filtered;
+  }
+
   /** The self loops of {@code vertex}: each one is listed once in its out adjacency, unlike the undirected one that lists it twice. */
   private long loopsOfOLTP(final Database db, final GraphTraversalProvider provider, final RID vertex) {
+    final RID[] neighbors = getNeighborRIDs(db, provider, vertex, Vertex.DIRECTION.OUT, triangleEdgeType);
+    // deleted by a commit since its adjacency was read: it has no loop left
+    if (neighbors == null)
+      return 0;
     long loops = 0;
-    for (final RID n : getNeighborRIDs(db, provider, vertex, Vertex.DIRECTION.OUT, triangleEdgeType))
+    for (final RID n : neighbors)
       if (n.equals(vertex))
         loops++;
     return loops;
@@ -816,6 +847,9 @@ public final class PartitionedTriangleOp implements CountOp {
 
   /**
    * Gets neighbor RIDs using GAV/CSR when available, falling back to OLTP.
+   *
+   * @return the neighbours, or null when the OLTP fallback finds that a commit deleted the vertex since the partition pass
+   * scanned it (issue #14615)
    */
   private static RID[] getNeighborRIDs(final Database db, final GraphTraversalProvider provider,
       final RID vertexRid, final Vertex.DIRECTION direction, final String edgeType) {
@@ -829,10 +863,10 @@ public final class PartitionedTriangleOp implements CountOp {
         return rids;
       }
     }
-    // OLTP fallback: a person a commit deleted since the partition pass scanned it has no neighbour left (issue #14615)
+    // OLTP fallback
     final Vertex v = CSRCountUtils.lookupVertexOrNull(db, vertexRid);
     if (v == null)
-      return NO_RIDS;
+      return null;
     final List<RID> list = new ArrayList<>();
     for (final RID rid : v.getConnectedVertexRIDs(direction, edgeType))
       list.add(rid);

@@ -117,6 +117,17 @@ class CountPushDownVanishedVertexTest extends TestHelper {
   }
 
   /**
+   * The last person whose neighbours are read: the rows of the two others, read before the delete, still name it, and the
+   * triangle through it must not be counted off them.
+   */
+  @Test
+  void aPartitionedTriangleCountSkipsAPersonTheRowsReadBeforeTheDeleteStillName() {
+    final RID[] rids = triangleGraph();
+    assertThat(countDeletingOnRead(TRIANGLE_QUERY, rids[3], Database.TRANSACTION_ISOLATION_LEVEL.READ_COMMITTED)).isZero();
+    assertThat(count(TRIANGLE_QUERY)).isZero();
+  }
+
+  /**
    * The vertex a non-last hop of a multi-hop star arm reached. Under READ_COMMITTED the lookup reads nothing and the lazy
    * load of the vanished vertex answers an empty edge list; under REPEATABLE_READ the lookup loads it, and failed.
    */
@@ -229,14 +240,16 @@ class CountPushDownVanishedVertexTest extends TestHelper {
    * Three persons who all know each other, in one country: person 1 lives in two cities of it, person 2 in the first one,
    * person 3 in a third one.
    *
-   * @return person 1, the second city of person 1, the only city of person 3
+   * @return person 1, the second city of person 1, the only city of person 3, person 3
    */
   private RID[] triangleGraph() {
-    for (final String type : new String[] { "Person", "City", "Country" })
+    // one bucket: the persons are scanned, and their neighbours read, in the order they were created
+    database.getSchema().buildVertexType().withName("Person").withTotalBuckets(1).create();
+    for (final String type : new String[] { "City", "Country" })
       database.getSchema().createVertexType(type);
     for (final String type : new String[] { "KNOWS", "IS_LOCATED_IN", "IS_PART_OF" })
       database.getSchema().createEdgeType(type);
-    final RID[] rids = new RID[3];
+    final RID[] rids = new RID[4];
     database.transaction(() -> {
       final MutableVertex country = database.newVertex("Country").save();
       final MutableVertex city1 = database.newVertex("City").save();
@@ -257,6 +270,7 @@ class CountPushDownVanishedVertexTest extends TestHelper {
       rids[0] = person1.getIdentity();
       rids[1] = city2.getIdentity();
       rids[2] = city3.getIdentity();
+      rids[3] = person3.getIdentity();
     });
     return rids;
   }
