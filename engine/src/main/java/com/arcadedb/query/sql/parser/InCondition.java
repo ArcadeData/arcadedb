@@ -610,7 +610,20 @@ public class InCondition extends BooleanExpression {
 
   @Override
   protected SimpleNode[] getCacheableElements() {
-    return new SimpleNode[] { left, rightStatement, rightMathExpression };
+    return new SimpleNode[] { left, rightStatement, rightMathExpression, right };
+  }
+
+  /**
+   * {@code rightMathExpression} is a {@link MathExpression}, whose split may come back as an {@link Expression} (an aggregate
+   * read back under its alias), so it is replaced here before the inherited walk splits the other operands (issue #14846).
+   */
+  @Override
+  protected void splitOperandsForAggregation(final AggregateProjectionSplit aggregateSplit, final CommandContext context) {
+    if (rightMathExpression != null && rightMathExpression.isAggregate(context)) {
+      final SimpleNode split = rightMathExpression.splitForAggregation(aggregateSplit, context);
+      rightMathExpression = split instanceof Expression expression ? expression.mathExpression : (MathExpression) split;
+    }
+    super.splitOperandsForAggregation(aggregateSplit, context);
   }
 
   public Expression getLeft() {
