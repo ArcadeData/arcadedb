@@ -1687,10 +1687,14 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
 
     // A bound no integral key equals moves onto the key that bounds the same keys, item by item for a composite key (#9021, #14522)
     final byte[] keyTypes = binaryKeyTypes();
-    final RangeBound from = IntegralKeyBound.mapRangeBound(keyTypes,
-        indexKeyOf(index, second.execute((Result) null, context)), true, true);
-    final RangeBound to = IntegralKeyBound.mapRangeBound(keyTypes,
-        indexKeyOf(index, third.execute((Result) null, context)), false, true);
+    final Object[] fromKey = indexKeyOf(index, second.execute((Result) null, context));
+    final Object[] toKey = indexKeyOf(index, third.execute((Result) null, context));
+    if (namesNoKey(keyTypes, fromKey) || namesNoKey(keyTypes, toKey)) {
+      cursor = null;
+      return;
+    }
+    final RangeBound from = IntegralKeyBound.mapRangeBound(keyTypes, fromKey, true, true);
+    final RangeBound to = IntegralKeyBound.mapRangeBound(keyTypes, toKey, false, true);
 
     if (from == null || to == null || IntegralKeyBound.isEmptyKeyRange(keyTypes, from.key(), to.key()))
       // no integral key lies between the bounds an inexact bound maps to (#9021)
@@ -1763,6 +1767,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final byte[] keyTypes = binaryKeyTypes();
     final boolean lower = operator instanceof GeOperator || operator instanceof GtOperator;
     final boolean upper = operator instanceof LeOperator || operator instanceof LtOperator;
+    if (namesNoKey(keyTypes, values))
+      return null;
     if (!(lower || upper)) {
       if (IntegralKeyBound.hasInexactItem(keyTypes, values) || !valuesConvertToIndexKeyTypes(values))
         // no key equals it, or it has no defined ordering against the index's declared key type (#5900)
@@ -1794,6 +1800,15 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     if (value instanceof List<?> list && !list.isEmpty() && index.getPropertyNames().size() > 1)
       return list.toArray();
     return new Object[] { value };
+  }
+
+  /**
+   * True when {@code key} has more items than the index has properties: it names no key of the index, as a condition or as a bound,
+   * and the index's key conversion would read a key type past its last one. {@code keyTypes} are the binary key types of the index,
+   * null when not known.
+   */
+  static boolean namesNoKey(final byte[] keyTypes, final Object[] key) {
+    return keyTypes != null && key != null && key.length > keyTypes.length;
   }
 
   /**

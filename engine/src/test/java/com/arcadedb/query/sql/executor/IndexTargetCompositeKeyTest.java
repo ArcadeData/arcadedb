@@ -230,6 +230,22 @@ class IndexTargetCompositeKeyTest extends TestHelper {
     assertThat(list).isNotNull().hasMessage(scalar.getMessage());
   }
 
+  /** A list with more items than the index has properties names no key: it matches nothing and removes nothing, never fails. */
+  @Test
+  void aLongerListMatchesNoKey() {
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key = [1, 'x', 3]")).isEmpty();
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key >= [1, 'x', 3]")).isEmpty();
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key <= [1, 'x', 3]")).isEmpty();
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key BETWEEN [1, 'a', 3] AND [1, 'z', 3]")).isEmpty();
+    assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key IN [[1, 'x', 3], [2, 'x']]")).containsExactly(X2);
+
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key = [1, 'x', 3]")).isZero();
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key >= [1, 'x', 3]")).isZero();
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key < [1, 'x', 3]")).isZero();
+    assertThat(delete("DELETE FROM index:`T[a,b]` WHERE key BETWEEN [1, 'a', 3] AND [1, 'z', 3]")).isZero();
+    assertThat(keys("SELECT FROM index:`T[a,b]`")).containsExactly(X1, Y1, X2);
+  }
+
   /** A single-property index on a LIST property keeps the list as its one key. */
   @Test
   void aListKeyOfASinglePropertyIndexStaysOneKey() {

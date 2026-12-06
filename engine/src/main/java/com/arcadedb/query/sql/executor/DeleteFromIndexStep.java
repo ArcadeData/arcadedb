@@ -219,10 +219,14 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     // A bound no integral key equals (11.5, 1e19) is moved onto the key that bounds the same keys, item by item for a composite key
     // ([1.5, 'x']): the index would otherwise truncate or clamp it and remove keys outside the range (issues #9125, #14522)
     final byte[] keyTypes = binaryKeyTypes();
-    final RangeBound from = IntegralKeyBound.mapRangeBound(keyTypes,
-        FetchFromIndexStep.indexKeyOf(index, second.execute((Result) null, context)), true, true);
-    final RangeBound to = IntegralKeyBound.mapRangeBound(keyTypes,
-        FetchFromIndexStep.indexKeyOf(index, third.execute((Result) null, context)), false, true);
+    final Object[] fromKey = FetchFromIndexStep.indexKeyOf(index, second.execute((Result) null, context));
+    final Object[] toKey = FetchFromIndexStep.indexKeyOf(index, third.execute((Result) null, context));
+    if (FetchFromIndexStep.namesNoKey(keyTypes, fromKey) || FetchFromIndexStep.namesNoKey(keyTypes, toKey)) {
+      cursor = new EmptyIndexCursor();
+      return;
+    }
+    final RangeBound from = IntegralKeyBound.mapRangeBound(keyTypes, fromKey, true, true);
+    final RangeBound to = IntegralKeyBound.mapRangeBound(keyTypes, toKey, false, true);
     if (from == null || to == null || IntegralKeyBound.isEmptyKeyRange(keyTypes, from.key(), to.key())) {
       // no key lies between the bounds
       cursor = new EmptyIndexCursor();
@@ -250,6 +254,8 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     // the index target applies (FetchFromIndexStep), so the two cannot answer for different keys
     final Object[] key = FetchFromIndexStep.indexKeyOf(index, operand);
     final byte[] keyTypes = binaryKeyTypes();
+    if (FetchFromIndexStep.namesNoKey(keyTypes, key))
+      return new EmptyIndexCursor();
 
     // The scan direction is irrelevant to a delete, so the order the step was built with is not consulted here.
     // Each operator is bounded on the side it needs: the cursor of a one-sided scan has no upper end, so = used to remove every
