@@ -1145,7 +1145,7 @@ public class BoltNetworkExecutor extends Thread {
       // to be drained first), so its identifiers are filled in here. Reading them from a connection-wide field
       // at build time, as this used to, meant the plan carried whatever the PREVIOUS query returned.
       if (stream.planMetadata != null)
-        stream.planMetadata.put("identifiers", stream.fields);
+        fillPlanColumns(stream.planMetadata, stream.fields);
 
       if (debug) {
         LogManager.instance().log(this, Level.FINE, "BOLT query fields=%s firstResult=%s", stream.fields,
@@ -2473,28 +2473,58 @@ public class BoltNetworkExecutor extends Thread {
       }
     }
 
+    // Neo4j's plan is a tree whose root is ProduceResults, and that operator's Details argument names what the statement returns: tools read it
+    // to learn the identifier of a query (issue #13874). The engine's own plan is the child, with the textual representation both carry.
+    final Map<String, Object> engine = new LinkedHashMap<>();
+    engine.put("operatorType", profileMode ? "ArcadeDB.OpenCypher.ProfilePlan" : "ArcadeDB.OpenCypher.Plan");
+    engine.put("identifiers", List.<String>of());
+    engine.put("args", new LinkedHashMap<>(args));
+    engine.put("children", List.<Map<String, Object>>of());
+
     final Map<String, Object> root = new LinkedHashMap<>();
-    root.put("operatorType", profileMode ? "ArcadeDB.OpenCypher.ProfilePlan" : "ArcadeDB.OpenCypher.Plan");
+    root.put("operatorType", PRODUCE_RESULTS);
     // Placeholder: the caller overwrites this with the query's own column list once it is known (the map keeps
     // the key's position). The plan has to be captured before the EXPLAIN rows are drained, i.e. before the
     // columns can be read off the result set.
     root.put("identifiers", List.<String>of());
     root.put("args", args);
-    root.put("children", List.<Map<String, Object>>of());
+    root.put("children", List.of(engine));
 
     if (profileMode) {
       // ProfilePlan inherits Plan and adds dbHits/rows/pageCacheHits/etc. We do not yet
       // collect per-operator stats, so report 0 instead of leaving the fields absent —
       // some drivers (e.g. neo4j-go-driver) check field presence and would otherwise
       // surface "no profile" even though we returned one.
-      root.put("dbHits", 0L);
-      root.put("rows", 0L);
-      root.put("pageCacheMisses", 0L);
-      root.put("pageCacheHits", 0L);
-      root.put("pageCacheHitRatio", 0.0d);
-      root.put("time", 0L);
+      for (final Map<String, Object> operator : List.of(root, engine)) {
+        operator.put("dbHits", 0L);
+        operator.put("rows", 0L);
+        operator.put("pageCacheMisses", 0L);
+        operator.put("pageCacheHits", 0L);
+        operator.put("pageCacheHitRatio", 0.0d);
+        operator.put("time", 0L);
+      }
     }
     return root;
+  }
+
+  private static final String PRODUCE_RESULTS = "ProduceResults";
+
+  /**
+   * Puts the columns of the statement into its plan: the identifiers of every operator, and the {@code Details} of the root, the text
+   * Neo4j writes there: the names separated by a comma, each in backticks when it is not a plain identifier ({@code `p.name`, `p.age`}).
+   */
+  @SuppressWarnings("unchecked")
+  static void fillPlanColumns(final Map<String, Object> root, final List<String> columns) {
+    root.put("identifiers", columns);
+    final StringBuilder details = new StringBuilder();
+    for (final String column : columns) {
+      if (details.length() > 0)
+        details.append(", ");
+      details.append(column.matches("[A-Za-z_][A-Za-z0-9_]*") ? column : "`" + column.replace("`", "``") + "`");
+    }
+    ((Map<String, Object>) root.get("args")).put("Details", details.toString());
+    for (final Map<String, Object> child : (List<Map<String, Object>>) root.get("children"))
+      child.put("identifiers", columns);
   }
 
   /**
