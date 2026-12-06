@@ -117,6 +117,11 @@ public class PercentileContFunction implements StatelessFunction, HeapBufferingF
     if (lower == upper)
       return CypherFunctionHelper.asCypherNumber(values.get(lower));
     final double fraction = pos - lower;
-    return values.get(lower).doubleValue() + fraction * (values.get(upper).doubleValue() - values.get(lower).doubleValue());
+    final double low = values.get(lower).doubleValue();
+    final double high = values.get(upper).doubleValue();
+    final double interpolated = low + fraction * (high - low);
+    // inf - inf is NaN: between two equal infinities, or an infinity and a finite value, the weighted form answers the infinity, as Neo4j does
+    // (issue #14069); every finite answer keeps the form above
+    return Double.isNaN(interpolated) ? low * (1 - fraction) + high * fraction : interpolated;
   }
 }
