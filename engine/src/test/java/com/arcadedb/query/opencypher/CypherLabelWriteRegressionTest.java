@@ -37,6 +37,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -353,6 +355,114 @@ class CypherLabelWriteRegressionTest extends TestHelper {
           rows.add(rs.next());
       }
       return rows;
+    }
+  }
+
+  /**
+   * Issue #14873: a label write in the {@code ON CREATE SET} / {@code ON MATCH SET} of a MERGE of the outer statement, or of a
+   * MERGE inside a FOREACH of the outer statement, got no eager barrier against the MATCH still in flight in front of it, as a
+   * plain {@code SET n:C} does. A label write rewrites the node under the type of its new label combination, and the scan of
+   * {@code :A} meets the rewritten node again once that type exists: the statements answered 2899, 1501 and 2900 rows for 1500
+   * :A nodes, where Neo4j answers 1500. The type of the combination is created first, as the issue does.
+   */
+  @Nested
+  class MergeLabelActionAfterMatch extends TestHelper {
+    private static final int SIZE = 1500;
+
+    @Override
+    protected void beginTest() {
+      // the type of the nodes that carry both labels has to exist before the statement starts, and the label has to have held
+      // more nodes than the statement scans, so the rewritten nodes land on pages the scan has not reached yet
+      run("CREATE (:A:C {p: 0})");
+      run("MATCH (n) DETACH DELETE n");
+      run("UNWIND range(1, 9000) AS i CREATE (:A {p: i})");
+      run("MATCH (n) DETACH DELETE n");
+      run("UNWIND range(1, " + SIZE + ") AS i CREATE (:A {p: i})");
+    }
+
+    // Regression: #14873
+    // The second column is the number of :A nodes the statement relabels: the first row creates the single :B node, so an
+    // ON CREATE action runs once and an ON MATCH action for the 1499 rows after it
+    @ParameterizedTest
+    @CsvSource(delimiter = ';', value = {//
+        "MATCH (n:A) MERGE (m:B {k: 1}) ON MATCH SET n:C RETURN count(*) AS c; 1499",
+        "MATCH (n:A) MERGE (m:B {k: 1}) ON CREATE SET n:C RETURN count(*) AS c; 1",
+        "MATCH (n:A) MERGE (n)-[:R]->(:B) ON CREATE SET n:C RETURN count(*) AS c; 1500",
+        "MATCH (n:A) MERGE (n)-[:R]->(:B) ON MATCH SET n:C ON CREATE SET n:C RETURN count(*) AS c; 1500",
+        "MATCH (n:A) FOREACH (x IN [1] | MERGE (m:B {k: 1}) ON MATCH SET n:C) RETURN count(*) AS c; 1499",
+        "MATCH (n:A) FOREACH (x IN [1] | MERGE (m:B {k: 1}) ON CREATE SET n:C) RETURN count(*) AS c; 1",
+        "MATCH (n:A) FOREACH (x IN [1] | FOREACH (y IN [1] | MERGE (m:B {k: 1}) ON MATCH SET n:C)) RETURN count(*) AS c; 1499",
+        "MATCH (n:A) SET n:C RETURN count(*) AS c; 1500" })
+    void aLabelActionOfAMergeDoesNotMakeTheScanRepeatTheNodes(final String statement, final long relabelled) {
+      assertThat(count(statement)).isEqualTo((long) SIZE);
+      assertThat(count("MATCH (n:A) RETURN count(n) AS c")).isEqualTo((long) SIZE);
+      assertThat(count("MATCH (n:A:C) RETURN count(n) AS c")).isEqualTo(relabelled);
+      assertThat(explain(statement)).contains("EAGER");
+    }
+
+    /**
+     * The node the MERGE matches can carry any label besides the ones its pattern names, so a label action of the MERGE's own
+     * variable can rewrite a node the scan in flight enumerates: {@code (:A:B {k: 1})} is met by the scan of :A.
+     */
+    // Regression: #14873
+    @Test
+    void anOnMatchLabelActionOfTheMergedNodeDoesNotMakeTheScanRepeatIt() {
+      run("CREATE (:A:B:C {tmp: true})");
+      run("MATCH (n {tmp: true}) DELETE n");
+      run("CREATE (:A:B {k: 1, p: 0})");
+      final String statement = "MATCH (n:A) MERGE (m:B {k: 1}) ON MATCH SET m:C RETURN count(*) AS c";
+      assertThat(count(statement)).isEqualTo(SIZE + 1L);
+      assertThat(count("MATCH (n:A:B:C) RETURN count(n) AS c")).isEqualTo(1L);
+      assertThat(explain(statement)).contains("EAGER");
+    }
+
+    /**
+     * A node the MERGE creates holds the labels of its pattern and nothing else, so its {@code ON CREATE SET} label is met by a
+     * read in flight only when that read names one of the labels the node ends with. The bulk-load shape, a MATCH feeding a MERGE
+     * that tags what it creates, keeps streaming.
+     */
+    // Regression: #14873
+    @Test
+    void anOnCreateLabelActionOfTheCreatedNodeIsWeighedByTheLabelsItEndsWith() {
+      final String tagged = "MATCH (n:A) MERGE (m:B {k: n.p}) ON CREATE SET m:New RETURN count(*) AS c";
+      assertThat(explain(tagged)).doesNotContain("EAGER");
+      assertThat(count(tagged)).isEqualTo((long) SIZE);
+      assertThat(count("MATCH (m:B:New) RETURN count(m) AS c")).isEqualTo((long) SIZE);
+
+      // the label the action adds is the one the scan reads: the created node becomes a node of the scan
+      run("CREATE (:A:D {tmp: true})");
+      run("MATCH (n {tmp: true}) DELETE n");
+      final String scanned = "MATCH (n:A) MERGE (m:D {k: n.p}) ON CREATE SET m:A RETURN count(*) AS c";
+      assertThat(explain(scanned)).contains("EAGER");
+      assertThat(count(scanned)).isEqualTo((long) SIZE);
+      assertThat(count("MATCH (n:A) RETURN count(n) AS c")).isEqualTo(2L * SIZE);
+
+      // a dynamic label can be any label, and a node an earlier clause bound can carry any label already
+      assertThat(explain("MATCH (n:A) MERGE (m:B {k: n.p}) ON CREATE SET m:$('A') RETURN count(*) AS c")).contains("EAGER");
+      assertThat(explain("MATCH (n:A) MATCH (o:B) MERGE (o)-[:R]->(:E) ON CREATE SET o:New RETURN count(*) AS c")).contains("EAGER");
+      // with no read in flight there is nothing to protect
+      assertThat(explain("UNWIND range(1, 10) AS i MERGE (m:B {k: i}) ON CREATE SET m:New ON MATCH SET m:Old RETURN count(*) AS c"))
+          .doesNotContain("EAGER");
+    }
+
+    private void run(final String cypher) {
+      database.transaction(() -> database.command("opencypher", cypher).close());
+    }
+
+    private String explain(final String cypher) {
+      try (final ResultSet plan = database.command("opencypher", "EXPLAIN " + cypher)) {
+        return plan.next().getProperty("executionPlanAsString");
+      }
+    }
+
+    private long count(final String cypher) {
+      final long[] count = new long[1];
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", cypher)) {
+          count[0] = ((Number) rs.next().getProperty("c")).longValue();
+        }
+      });
+      return count[0];
     }
   }
 
