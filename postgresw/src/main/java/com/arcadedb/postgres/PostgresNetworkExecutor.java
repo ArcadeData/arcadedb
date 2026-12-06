@@ -4047,22 +4047,28 @@ public class PostgresNetworkExecutor extends Thread {
       final String engineText = toEngineText(query.language, query.query);
       final int highestPlaceholder = highestParameterPlaceholder(engineText);
 
+      // The type PostgreSQL infers for a placeholder the client left untyped: the count of a LIMIT, SKIP or OFFSET is a bigint,
+      // so a driver that sends it as text (node-postgres, libpq, pgjdbc with stringtype=unspecified) or reads the type out of
+      // ParameterDescription (asyncpg, pgx, tokio-postgres) is understood, where a text value was refused by the engine as not a number
+      final Set<Integer> rowLimitPlaceholders = highestPlaceholder > 0 ? rowLimitPlaceholders(engineText) : Set.of();
+      final long rowLimitType = PostgresType.LONG.code;
+
       if (paramCount > 0) {
         portal.parameterTypes = new ArrayList<>(Math.max(paramCount, Math.min(highestPlaceholder, MAX_STATEMENT_PARAMETERS)));
-        for (final long declaredType : declaredTypes)
-          portal.parameterTypes.add(declaredType);
+        for (int i = 0; i < paramCount; i++)
+          portal.parameterTypes.add(declaredTypes[i] == 0L && rowLimitPlaceholders.contains(i + 1) ? rowLimitType : declaredTypes[i]);
         // The statement requires a value for every $N up to the highest its text references, declared or not (issue #11018):
         // PostgreSQL infers the type of the ones the client left out, and bindCommand() checks the count against this list.
         // UNSPECIFIED is what bindCommand() already deserialized those values as.
         if (highestPlaceholder <= MAX_STATEMENT_PARAMETERS)
           for (int i = paramCount; i < highestPlaceholder; i++)
-            portal.parameterTypes.add(0L);
+            portal.parameterTypes.add(rowLimitPlaceholders.contains(i + 1) ? rowLimitType : 0L);
       } else if (highestPlaceholder > 0 && highestPlaceholder <= MAX_STATEMENT_PARAMETERS) {
         // Client sent paramCount=0 (e.g., asyncpg, node-postgres): the $N placeholders in the query are the parameter count.
         // VARCHAR (OID 1043) rather than 0 (unspecified) keeps asyncpg from introspecting unknown types via pg_type.
         portal.parameterTypes = new ArrayList<>(highestPlaceholder);
         for (int i = 0; i < highestPlaceholder; i++)
-          portal.parameterTypes.add((long) PostgresType.VARCHAR.code);
+          portal.parameterTypes.add(rowLimitPlaceholders.contains(i + 1) ? rowLimitType : (long) PostgresType.VARCHAR.code);
       }
 
       final int actualParamCount = portal.parameterTypes != null ? portal.parameterTypes.size() : 0;
@@ -5503,9 +5509,38 @@ public class PostgresNetworkExecutor extends Thread {
    * the raw text, which counted {@code '$5'} as a fifth parameter.
    */
   static int highestParameterPlaceholder(final String query) {
-    int highest = 0;
+    final int[] highest = { 0 };
+    forEachPlaceholder(query, (position, start, previousWord) -> highest[0] = Math.max(highest[0], position));
+    return highest[0];
+  }
+
+  /**
+   * The numbers of the placeholders {@code $N} of {@code query} that are the operand of a {@code LIMIT}, {@code SKIP} or
+   * {@code OFFSET}: the count of rows is a bigint whatever the client sent it as, which is what PostgreSQL infers for them.
+   */
+  static Set<Integer> rowLimitPlaceholders(final String query) {
+    final Set<Integer> found = new HashSet<>();
+    forEachPlaceholder(query, (position, start, previousWord) -> {
+      if ("LIMIT".equalsIgnoreCase(previousWord) || "SKIP".equalsIgnoreCase(previousWord) || "OFFSET".equalsIgnoreCase(previousWord))
+        found.add(position);
+    });
+    return found;
+  }
+
+  private interface PlaceholderVisitor {
+    /** @param previousWord the word right before the placeholder, comments apart, or null when what precedes it is not a word */
+    void visit(int position, int start, String previousWord);
+  }
+
+  /**
+   * Calls {@code visitor} with the number, the index of the {@code $} and the preceding word of each placeholder, read as {@link
+   * #highestParameterPlaceholder} reads them. The preceding word is the last token before the placeholder that is not whitespace or a
+   * comment, if that token is a word: {@code LIMIT /* count *}{@code / $1} has {@code LIMIT}, and a keyword inside a comment is no word.
+   */
+  private static void forEachPlaceholder(final String query, final PlaceholderVisitor visitor) {
     final int length = query.length();
     int i = 0;
+    String previousWord = null;
     while (i < length) {
       final char c = query.charAt(i);
       if (c == '\'' || c == '"' || c == '`') {
@@ -5514,28 +5549,40 @@ public class PostgresNetworkExecutor extends Thread {
         while (i < length && query.charAt(i) != c)
           i += query.charAt(i) == '\\' ? 2 : 1;
         ++i;
+        previousWord = null;
       } else if (c == '-' && i + 2 < length && query.charAt(i + 1) == '-' && query.charAt(i + 2) == ' ') {
         while (i < length && query.charAt(i) != '\n')
           ++i;
       } else if (c == '/' && i + 1 < length && query.charAt(i + 1) == '*') {
         final int end = query.indexOf("*/", i + 2);
         i = end < 0 ? length : end + 2;
+      } else if (Character.isWhitespace(c)) {
+        ++i;
+      } else if (Character.isLetter(c)) {
+        int end = i + 1;
+        while (end < length && (Character.isLetterOrDigit(query.charAt(end)) || query.charAt(end) == '_'))
+          ++end;
+        previousWord = query.substring(i, end);
+        i = end;
       } else if (c == '$' && i + 1 < length && query.charAt(i + 1) >= '0' && query.charAt(i + 1) <= '9') {
         long position = 0;
         int j = i + 1;
         for (; j < length && query.charAt(j) >= '0' && query.charAt(j) <= '9'; ++j)
           position = Math.min(position * 10 + (query.charAt(j) - '0'), Integer.MAX_VALUE);
         final boolean partOfIdentifier = j < length && (Character.isLetterOrDigit(query.charAt(j)) || query.charAt(j) == '_');
-        if (!partOfIdentifier && position > highest)
-          highest = (int) position;
+        if (!partOfIdentifier)
+          visitor.visit((int) position, i, previousWord);
+        previousWord = null;
         i = j;
       } else if (c == '$') {
         final int end = endOfDollarQuotedLiteral(query, i);
         i = end > 0 ? end : i + 1;
-      } else
+        previousWord = null;
+      } else {
+        previousWord = null;
         ++i;
+      }
     }
-    return highest;
   }
 
   /**
