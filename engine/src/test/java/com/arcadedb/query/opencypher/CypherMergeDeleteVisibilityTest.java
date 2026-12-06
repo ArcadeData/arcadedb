@@ -358,6 +358,16 @@ class CypherMergeDeleteVisibilityTest {
     }
 
     @Test
+    void theSkipOfAWithIsEvaluatedWithNoNameBound() {
+      create250();
+
+      // WithStep evaluates SKIP against an empty row once it has pulled its input: a is a node of its own there, every A left
+      final String statement = "MATCH (a:A) DETACH DELETE a WITH 1 AS x SKIP COUNT { MATCH (a:A) } RETURN count(*) AS c";
+      assertThat(explain(statement)).contains(EAGER);
+      assertThat(single(statement)).isEqualTo(250L);
+    }
+
+    @Test
     void theWhereOfAWithSeesTheNamesBoundBeforeIt() {
       // the WHERE of a WITH is evaluated against the incoming row as well as the projection, so a is still the bound node there
       assertThat(explain("MATCH (a:A) DELETE a WITH a AS x WHERE EXISTS { MATCH (a) } RETURN count(*) AS c")).doesNotContain(EAGER);

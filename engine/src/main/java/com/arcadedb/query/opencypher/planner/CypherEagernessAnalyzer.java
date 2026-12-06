@@ -688,8 +688,10 @@ public final class CypherEagernessAnalyzer {
         if (orderBy != null && orderBy.getItems() != null)
           for (final OrderByClause.OrderByItem item : orderBy.getItems())
             CypherExpressionWalker.walk(item.getExpressionAST(), projected);
-        CypherExpressionWalker.walk(withClause.getSkip(), projected);
-        CypherExpressionWalker.walk(withClause.getLimit(), projected);
+        // SKIP and LIMIT are evaluated against an empty row, once the WITH has pulled its input
+        final DeletedReadDetector unbound = new DeletedReadDetector(Set.of(), List.of(), detector.found);
+        CypherExpressionWalker.walk(withClause.getSkip(), unbound);
+        CypherExpressionWalker.walk(withClause.getLimit(), unbound);
       }
       return detector.found[0];
     }
