@@ -266,6 +266,15 @@ class CypherMergeDeleteVisibilityTest {
     }
 
     @Test
+    void countSubqueryInATopKOrderByAfterADeleteReadsWhatIsLeft() {
+      create250();
+
+      // every row counts 0 A nodes, so the tie is broken by p: the top-k sort evaluates its key as each row arrives
+      assertThat(single("MATCH (a:A) WITH a, a.p AS p DETACH DELETE a RETURN p AS c ORDER BY COUNT { MATCH (b:A) } DESC, p DESC LIMIT 1"))
+          .isEqualTo(250L);
+    }
+
+    @Test
     void mergeAfterADeleteLooksUpWhatIsLeft() {
       create250();
 

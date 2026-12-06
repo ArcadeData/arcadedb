@@ -676,7 +676,8 @@ public final class CypherEagernessAnalyzer {
 
   /**
    * {@link #needsBarrierForDeletedReads(ClauseEntry, Set)} for what a statement evaluates per row after its last clause: the items
-   * of its RETURN and its statement-level WHERE. Its ORDER BY is not weighed: the sort reads every row before it compares any.
+   * of its RETURN, its statement-level WHERE and its ORDER BY. A top-k sort (an ORDER BY with a LIMIT) evaluates its key as each
+   * row arrives, while the DELETE of the rows not pulled yet is still to come.
    *
    * @param boundVariables the names bound when the RETURN runs
    */
@@ -691,6 +692,10 @@ public final class CypherEagernessAnalyzer {
     final WhereClause where = statement.getWhereClause();
     if (where != null && where.getConditionExpression() != null)
       CypherExpressionWalker.walk(where.getConditionExpression(), detector);
+    final OrderByClause orderBy = statement.getOrderByClause();
+    if (orderBy != null && orderBy.getItems() != null)
+      for (final OrderByClause.OrderByItem item : orderBy.getItems())
+        CypherExpressionWalker.walk(item.getExpressionAST(), detector);
     return detector.found[0];
   }
 
