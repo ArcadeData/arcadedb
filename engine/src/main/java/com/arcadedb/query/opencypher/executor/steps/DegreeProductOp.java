@@ -815,7 +815,17 @@ public final class DegreeProductOp implements CountOp {
         // the property predicate reads the neighbor, once per neighbor across the whole count (issue #9595)
         if (filter != null && !filter.acceptsRid(neighbor))
           continue;
-        count += lastHop ? 1 : countPath((VertexInternal) database.lookupByRID(neighbor, false), a, hop + 1);
+        if (lastHop)
+          ++count;
+        else {
+          // A vertex a commit deleted since the adjacency named it adds no path (issue #14615). Loaded here rather than lazily:
+          // countPath reads its edge-list head first thing, so the content is read either way (measured: same cost). A lazy
+          // record skipped a vanished vertex under READ_COMMITTED only because the edge-list read swallows the failure, and
+          // failed the count under REPEATABLE_READ, which loads on lookup
+          final Vertex next = CSRCountUtils.lookupVertexOrNull(database, neighbor);
+          if (next != null)
+            count += countPath((VertexInternal) next, a, hop + 1);
+        }
       }
       return count;
     }

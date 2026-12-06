@@ -48,6 +48,8 @@ import java.util.concurrent.Future;
  * Uses sorted intersection of CSR adjacency lists for triangle counting.
  */
 public final class PartitionedTriangleOp implements CountOp {
+  private static final RID[] NO_RIDS = new RID[0];
+
   private final String[] partitionEdgeTypes;
   private final Vertex.DIRECTION[] partitionDirections;
   private final String triangleEdgeType;
@@ -615,7 +617,10 @@ public final class PartitionedTriangleOp implements CountOp {
     for (int h = 0; h < partitionEdgeTypes.length; h++) {
       if (rids.length == 1) {
         // fast path: one vertex to expand, and when it has one neighbour that neighbour inherits its weight as it is
-        final Vertex from = h == 0 ? v : db.lookupByRID(rids[0], true).asVertex();
+        // the previous hop named it: one a commit deleted since then reaches no partition (issue #14615)
+        final Vertex from = h == 0 ? v : CSRCountUtils.lookupVertexOrNull(db, rids[0]);
+        if (from == null)
+          return null;
         final Iterator<RID> neighbors = from.getConnectedVertexRIDs(partitionDirections[h], partitionEdgeTypes[h]).iterator();
         RID first = null;
         while (first == null && neighbors.hasNext()) {
@@ -656,10 +661,15 @@ public final class PartitionedTriangleOp implements CountOp {
       }
 
       final HashMap<RID, Long> next = new HashMap<>();
-      for (int i = 0; i < rids.length; i++)
-        for (final RID n : db.lookupByRID(rids[i], true).asVertex().getConnectedVertexRIDs(partitionDirections[h], partitionEdgeTypes[h]))
+      for (int i = 0; i < rids.length; i++) {
+        // the previous hop named it: one a commit deleted since then adds no path (issue #14615)
+        final Vertex from = CSRCountUtils.lookupVertexOrNull(db, rids[i]);
+        if (from == null)
+          continue;
+        for (final RID n : from.getConnectedVertexRIDs(partitionDirections[h], partitionEdgeTypes[h]))
           if (passesHopLabel(db, n, h))
             next.merge(n, weights[i], Long::sum);
+      }
       if (next.isEmpty())
         return null;
       final int size = next.size();
@@ -819,8 +829,10 @@ public final class PartitionedTriangleOp implements CountOp {
         return rids;
       }
     }
-    // OLTP fallback
-    final Vertex v = (Vertex) db.lookupByRID(vertexRid, true);
+    // OLTP fallback: a person a commit deleted since the partition pass scanned it has no neighbour left (issue #14615)
+    final Vertex v = CSRCountUtils.lookupVertexOrNull(db, vertexRid);
+    if (v == null)
+      return NO_RIDS;
     final List<RID> list = new ArrayList<>();
     for (final RID rid : v.getConnectedVertexRIDs(direction, edgeType))
       list.add(rid);
