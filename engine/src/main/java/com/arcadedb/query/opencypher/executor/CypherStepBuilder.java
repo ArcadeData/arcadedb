@@ -294,6 +294,9 @@ final class CypherStepBuilder {
           currentStep = inRowOrder(currentStep, rowOrderWrite, context);
           rowOrderWrite = null;
         }
+        // A DELETE before it must have run for every row before this clause reads the graph again (issues #14502, #15226)
+        if (eagerness.needsBarrierForDeletedReads(entry, optimizerBoundVariables))
+          currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         // The physical plan runs every MATCH ahead of the clauses below: only one that starts the statement binds a row each.
         // An identity check on purpose: the loop walks the statement's own list, not a copy
         final boolean startsStatement = entry == clausesInOrder.getFirst();
@@ -459,6 +462,10 @@ final class CypherStepBuilder {
         }
       }
     }
+
+    // A RETURN that reads the graph per row after a DELETE reads it once the DELETE has run for every row (issue #15226)
+    if (currentStep != null && eagerness.needsBarrierForDeletedReadsInReturn(statement, optimizerBoundVariables))
+      currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
 
     // Statement-level WHERE clause (not scoped to any MATCH clause)
     if (statement.getWhereClause() != null && currentStep != null) {
@@ -783,6 +790,10 @@ final class CypherStepBuilder {
         currentStep = inRowOrder(currentStep, rowOrderWrite, context);
         rowOrderWrite = null;
       }
+      // A DELETE before it must have run for every row before this clause reads the graph again: a MATCH (issue #14502), but also a
+      // CALL body, an EXISTS / COUNT / COLLECT subquery, a pattern predicate or comprehension, the lookup of a MERGE (issue #15226)
+      if (currentStep != null && eagerness.needsBarrierForDeletedReads(entry, boundVariables))
+        currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
       switch (entry.getType()) {
       case UNWIND:
         final UnwindClause unwindClause = entry.getTypedClause();
@@ -817,9 +828,9 @@ final class CypherStepBuilder {
       case MATCH:
         final MatchClause matchClause = entry.getTypedClause();
         currentSegmentMatchClauses.add(matchClause);
-        // A property an earlier clause writes must be fully written before this one reads it (issue #8733), and a DELETE before it
-        // must have deleted every row before this one scans what is left (issue #14502)
-        if (currentStep != null && (eagerness.needsBarrier(matchClause) || eagerness.needsBarrierForDeletedReads(matchClause, boundVariables)))
+        // A property an earlier clause writes must be fully written before this one reads it (issue #8733); a DELETE before it got
+        // its barrier above (issue #14502)
+        if (currentStep != null && eagerness.needsBarrier(matchClause))
           currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
         eagerness.observeRead(matchClause);
         eagerness.observeClause(entry, currentStep == singleRowSource, boundVariables);
@@ -1121,6 +1132,9 @@ final class CypherStepBuilder {
         currentStep = subqueryStep;
         if (!subqueryClause.getInnerStatement().isReadOnly())
           eagerness.observeWriteClause();
+        // a read after a body that deletes runs once that body has run for every row (issue #15226)
+        if (EagerBarriers.subqueryBodyDeletes(subqueryBody))
+          eagerness.observeSubqueryDeletion();
         eagerness.observeClause(entry, false, boundVariables);
         // What the subquery returns joins the outer scope, exactly as a CALL's YIELD names do, so a following
         // MATCH can push a predicate that reads one of them into its scan instead of filtering behind it.
@@ -1144,6 +1158,10 @@ final class CypherStepBuilder {
       semiJoinStep.setPrevious(semiJoinOuter);
       currentStep = semiJoinStep;
     }
+
+    // A RETURN that reads the graph per row after a DELETE reads it once the DELETE has run for every row (issue #15226)
+    if (currentStep != null && eagerness.needsBarrierForDeletedReadsInReturn(statement, boundVariables))
+      currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
 
     // Apply statement-level WHERE clause if present
     if (statement.getWhereClause() != null && currentStep != null) {
