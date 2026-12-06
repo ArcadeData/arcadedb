@@ -227,6 +227,9 @@ public class Cypher25AntlrParser {
       }
 
       CypherSemanticValidator.validate(statement);
+      // After validation, which refuses a statement before anything is marked: an IN over a variable bound to a stored value
+      // compares a scalar there as a one-element list, like an IN over the property itself (issue #14912)
+      RunTimeTypedInOperands.mark(statement);
       // After validation too, which reports what the query wrote; the star of RETURN *, expr AS alias becomes the variables it
       // stands for, so no execution path has to know a star can share a RETURN with other items (issue #11556)
       ReturnScope.expandStarMixedWithItems(statement);

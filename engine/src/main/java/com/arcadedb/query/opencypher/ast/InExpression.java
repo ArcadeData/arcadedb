@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.ast;
 
 import com.arcadedb.database.RID;
 import com.arcadedb.function.CypherFunctionRegistry;
+import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.function.graph.IdFunction;
 import com.arcadedb.query.opencypher.InlineProperties;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
@@ -117,8 +118,13 @@ public class InExpression implements BooleanExpression {
    */
   private final boolean constantPerExecution;
 
-  /** Whether the right side is one value whose type is only known at run time, see {@link #listOperand(Object, boolean)}. */
-  private final boolean rightSideTypedAtRunTime;
+  /**
+   * Whether the right side is one value whose type is only known at run time, see {@link #listOperand(Object, boolean)}. Set when
+   * the node is built from the expression alone, and widened once by {@link #markRightSideTypedAtRunTime} when the statement is
+   * parsed, from what its variables are bound to, before any execution can read it. Volatile for the rule every node of a parallel
+   * scan holds (final or volatile, issue #11926).
+   */
+  private volatile boolean rightSideTypedAtRunTime;
 
   /**
    * The list the last row was asked about, and its lookup once built; see {@link #lookupFor}. One immutable holder in a
@@ -286,7 +292,7 @@ public class InExpression implements BooleanExpression {
       // applies (issue #8098).
       return MultiValue.getMultiValueAsList(listValue);
     throw new IllegalArgumentException(
-        "InvalidArgumentType: IN requires a list on the right side, got " + listValue.getClass().getSimpleName());
+        "InvalidArgumentType: IN requires a list on the right side, got " + CypherFunctionHelper.cypherTypeName(listValue));
   }
 
   /**
@@ -327,7 +333,76 @@ public class InExpression implements BooleanExpression {
    * {@code m.k}, {@code a.b.c}, {@code $m.k}, {@code $ids[0]}), whose type is only known at run time.
    */
   public static boolean isTypedAtRunTime(final Expression rightSide) {
-    return rightSide instanceof PropertyReadExpression;
+    return isTypedAtRunTime(rightSide, Set.of(), Set.of());
+  }
+
+  /**
+   * Whether the right side is a value whose type Neo4j does not know before the run, given the variables bound to one: a read out of
+   * a record, a map or a list, one of those variables, or {@code coalesce}, {@code head}, {@code last}, a CASE or a {@code +} over
+   * such a value (issue #14912). An allow-list: anything else (a literal, a parameter, a variable bound to either, a function whose
+   * result has one type such as {@code toInteger}) keeps the refusal of a value that is no list, as Neo4j refuses it.
+   *
+   * @param values the variables in scope bound to a value whose type is only known at run time
+   * @param lists  the variables in scope bound to a list of such values (see {@link #holdsTypedAtRunTime})
+   */
+  public static boolean isTypedAtRunTime(final Expression rightSide, final Set<String> values, final Set<String> lists) {
+    return switch (rightSide) {
+      case PropertyReadExpression ignored -> true;
+      case VariableExpression variable -> values.contains(variable.getVariableName());
+      case FunctionCallExpression call -> switch (call.getFunctionName()) {
+        case "coalesce" -> anyTypedAtRunTime(call.getArguments(), values, lists);
+        case "head", "last" -> call.getArguments().size() == 1 && holdsTypedAtRunTime(call.getArguments().getFirst(), values, lists);
+        default -> false;
+      };
+      case CaseExpression caseExpression -> isTypedAtRunTime(caseExpression.getElseExpression(), values, lists)
+          || caseExpression.getAlternatives().stream().anyMatch(a -> isTypedAtRunTime(a.getThenExpression(), values, lists));
+      // + of a value typed at run time may be a list concatenation as well as a sum
+      case ArithmeticExpression arithmetic -> arithmetic.getOperator() == ArithmeticExpression.Operator.ADD && (
+          isTypedAtRunTime(arithmetic.getLeft(), values, lists) || isTypedAtRunTime(arithmetic.getRight(), values, lists));
+      case null, default -> false;
+    };
+  }
+
+  /**
+   * Whether {@code expression} is a list whose elements are typed at run time: a list literal holding such a value, or a list next to
+   * other elements ({@code [5, [5]]}, whose elements Neo4j types as ANY), {@code collect()} of such a value, or a variable bound to one
+   * of these. What {@code head()}, {@code last()} and {@code UNWIND} take out of it is typed at run time. A stored list ({@code n.l})
+   * is not one: Neo4j types its elements as the scalars a property can hold, and refuses {@code 5 IN head(n.l)}.
+   */
+  public static boolean holdsTypedAtRunTime(final Expression expression, final Set<String> values, final Set<String> lists) {
+    return switch (expression) {
+      case ListExpression list -> list.getElements().stream().anyMatch(e -> e instanceof ListExpression || isTypedAtRunTime(e, values, lists));
+      case FunctionCallExpression call when "collect".equals(call.getFunctionName()) -> anyTypedAtRunTime(call.getArguments(), values, lists);
+      case VariableExpression variable -> lists.contains(variable.getVariableName());
+      case null, default -> false;
+    };
+  }
+
+  /**
+   * Widens the right side to typed at run time when it is so given the variables bound to such a value; called once per node when
+   * the statement is parsed (issue #14912).
+   */
+  public void markRightSideTypedAtRunTime(final Set<String> values, final Set<String> lists) {
+    if (!rightSideTypedAtRunTime && list.size() == 1 && isTypedAtRunTime(list.getFirst(), values, lists))
+      rightSideTypedAtRunTime = true;
+  }
+
+  /**
+   * A copy of this node over rewritten operands, keeping what {@link #markRightSideTypedAtRunTime} learned of the right side: the
+   * rewriters run after the statement was parsed, and a rewritten right side holds the same value.
+   */
+  public InExpression withOperands(final Expression expression, final List<Expression> list) {
+    final InExpression copy = new InExpression(expression, list);
+    if (rightSideTypedAtRunTime && list.size() == 1)
+      copy.rightSideTypedAtRunTime = true;
+    return copy;
+  }
+
+  private static boolean anyTypedAtRunTime(final List<Expression> expressions, final Set<String> values, final Set<String> lists) {
+    for (final Expression expression : expressions)
+      if (isTypedAtRunTime(expression, values, lists))
+        return true;
+    return false;
   }
 
   /**
