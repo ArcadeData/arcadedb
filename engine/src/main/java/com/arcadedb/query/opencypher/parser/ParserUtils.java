@@ -138,13 +138,36 @@ public class ParserUtils {
     if (ctx == null)
       return PathLength.FIXED_SINGLE_HOP;
     if (ctx.single != null) {
-      final int exact = Integer.parseInt(ctx.single.getText());
+      final int exact = parseHopBound(ctx.single.getText());
       return new PathLength(exact, exact);
     }
-    final Integer minHops = ctx.from != null ? Integer.parseInt(ctx.from.getText()) : null;
-    final Integer maxHops = ctx.to != null ? Integer.parseInt(ctx.to.getText()) : null;
+    final Integer minHops = ctx.from != null ? parseHopBound(ctx.from.getText()) : null;
+    final Integer maxHops = ctx.to != null ? parseHopBound(ctx.to.getText()) : null;
     // Bare * with no range: [*] means [*1..] (min=1, max=unbounded).
     return minHops == null && maxHops == null ? new PathLength(1, null) : new PathLength(minHops, maxHops);
+  }
+
+  /**
+   * Reads one hop bound of a variable-length relationship ({@code [*2..5]}) or a quantified path pattern ({@code {2,5}}).
+   * <p>
+   * The grammar accepts any run of decimal digits, and Cypher reads it as a 64-bit integer, so {@code [*1..9223372036854775807]}
+   * is a valid way to spell "no upper bound". The bounds are carried as ints, and no path of a graph that fits in memory is
+   * longer than {@link Integer#MAX_VALUE} relationships, so a bound past the int range is read as {@link Integer#MAX_VALUE}
+   * instead of failing the whole statement with a {@link NumberFormatException}.
+   *
+   * @param digits the text of an {@code UNSIGNED_DECIMAL_INTEGER} token
+   *
+   * @return the bound, capped at {@link Integer#MAX_VALUE}
+   */
+  public static int parseHopBound(final String digits) {
+    try {
+      return Integer.parseInt(digits);
+    } catch (final NumberFormatException e) {
+      // not an int: still a valid bound when it is only digits (a run of digits too long for an int), anything else is not a bound
+      if (digits.isEmpty() || !digits.chars().allMatch(c -> c >= '0' && c <= '9'))
+        throw e;
+      return Integer.MAX_VALUE;
+    }
   }
 
   /**
