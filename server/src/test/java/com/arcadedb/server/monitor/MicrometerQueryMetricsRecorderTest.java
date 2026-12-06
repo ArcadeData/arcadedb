@@ -46,8 +46,11 @@ class MicrometerQueryMetricsRecorderTest {
     // The cache and Metrics.globalRegistry are both JVM-wide, so the overflow test below would otherwise
     // leave its fill behind for every later test sharing the fork.
     MicrometerQueryMetricsRecorder.invalidateTimerCache();
-    final List<Meter> mine = new ArrayList<>(
-        Metrics.globalRegistry.find("arcadedb.query.duration").tag("protocol", OVERFLOW_PROTOCOL).meters());
+    MicrometerQueryMetricsRecorder.resetDatabaseBudget();
+    final List<Meter> mine = new ArrayList<>();
+    for (final Meter meter : Metrics.globalRegistry.find("arcadedb.query.duration").meters())
+      if (meter.getId().getTag("protocol") != null && meter.getId().getTag("protocol").startsWith(OVERFLOW_PROTOCOL))
+        mine.add(meter);
     mine.forEach(Metrics.globalRegistry::remove);
   }
 
@@ -127,22 +130,45 @@ class MicrometerQueryMetricsRecorderTest {
 
   @Test
   void theDatabaseTagCollapsesOnceTheCacheCeilingIsReached() {
-    // With the language bounded, database-name churn (create/drop in a loop) is the one dimension left that
-    // can still grow the cache, so past the ceiling it collapses onto a constant.
+    // With the language bounded and the database names bounded by their own budget, the cache is still the last backstop: names
+    // within the budget times protocol/type combinations can outgrow it. So the fill below is the whole budget of names on as
+    // many protocols as the ceiling needs.
     MicrometerQueryMetricsRecorder.invalidateTimerCache();
 
-    for (int i = 0; i < MicrometerQueryMetricsRecorder.MAX_QUERY_TIMERS; i++)
-      MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "db" + i, "sql", "query");
+    final int protocols = MicrometerQueryMetricsRecorder.MAX_QUERY_TIMERS / MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES;
+    for (int p = 0; p < protocols; p++)
+      for (int i = 0; i < MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES; i++)
+        MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL + p, "db" + i, "sql", "query");
 
     assertThat(MicrometerQueryMetricsRecorder.cachedTimerCount())
         .isGreaterThanOrEqualTo(MicrometerQueryMetricsRecorder.MAX_QUERY_TIMERS);
 
-    final Timer overflowed = MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "one-database-too-many",
-        "sql", "query");
+    // A name inside the budget, on a tuple that is new: the cache is full, so it collapses
+    final Timer overflowed = MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL + "-new", "db0", "sql", "query");
     assertThat(overflowed.getId().getTag("db")).isEqualTo("other");
 
-    // The collapsed tuple space is finite, so it is itself cacheable: a second overflowing name reuses it.
-    assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "another-one-too-many", "sql", "query"))
+    // The collapsed tuple space is finite, so it is itself cacheable: a second overflowing tuple reuses it.
+    assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL + "-new", "db1", "sql", "query"))
         .isSameAs(overflowed);
+  }
+
+  @Test
+  void aDatabaseNamePastTheBudgetCollapsesWithoutBeingCached() {
+    MicrometerQueryMetricsRecorder.invalidateTimerCache();
+
+    for (int i = 0; i < MicrometerQueryMetricsRecorder.MAX_DB_TAG_VALUES; i++)
+      MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "db" + i, "sql", "query");
+    final int cachedInsideTheBudget = MicrometerQueryMetricsRecorder.cachedTimerCount();
+
+    final Timer first = MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "past-the-budget-1", "sql", "query");
+    assertThat(first.getId().getTag("db")).isEqualTo("other");
+    assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "past-the-budget-2", "sql", "query")).isSameAs(first);
+
+    // Only the one collapsed tuple was added, not one per name
+    assertThat(MicrometerQueryMetricsRecorder.cachedTimerCount()).isEqualTo(cachedInsideTheBudget + 1);
+
+    // A name admitted earlier is still its own series
+    assertThat(MicrometerQueryMetricsRecorder.queryTimer(OVERFLOW_PROTOCOL, "db0", "sql", "query").getId().getTag("db"))
+        .isEqualTo("db0");
   }
 }

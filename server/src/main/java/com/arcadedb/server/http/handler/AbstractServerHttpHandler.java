@@ -57,6 +57,7 @@ import com.arcadedb.server.http.RequestStillInFlightException;
 import com.arcadedb.server.http.RequestBodyTooLargeException;
 import com.arcadedb.server.http.ResultSetTooLargeException;
 import com.arcadedb.server.http.RetryLaterException;
+import com.arcadedb.server.monitor.DatabaseTagBudget;
 import com.arcadedb.server.security.ApiTokenConfiguration;
 import com.arcadedb.server.ServerControlPlane;
 import com.arcadedb.server.security.ServerSecurityException;
@@ -275,6 +276,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
   // ceiling: the size test and the computeIfAbsent are not one atomic step, so concurrent misses right at the
   // boundary can overshoot it by a bounded handful of entries before the collapse engages.
   private static final int        MAX_HTTP_REQUEST_TIMERS = MAX_DB_TAG_VALUES * 10;
+  // The database names the "db" tag takes. The MeterFilter ArcadeDBServer.startMetrics() installs with MAX_DB_TAG_VALUES DENIES a
+  // meter whose db would be one name too many, and a denied meter records nothing, so the collapse onto OVERFLOW_DB_TAG has to
+  // engage at this number of names and not only at MAX_HTTP_REQUEST_TIMERS cached tuples: between the two every request on a new
+  // database was left out of the series, the "other" one included. Kept for the life of the JVM, like the filter's own count.
+  private static final DatabaseTagBudget DATABASE_BUDGET = new DatabaseTagBudget(MAX_DB_TAG_VALUES);
   // Cache of resolved arcadedb.http.requests timers keyed by the bounded tag tuple
   // (method|path|status|db). Avoids rebuilding the Timer.Builder/Tags/Meter.Id and doing a registry
   // hash lookup on every request. The key space is bounded because every tag is low-cardinality: the
@@ -2060,6 +2066,11 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
     if (cached != null)
       return cached;
 
+    // A name past the budget is collapsed before anything is cached or registered: the registry filter would deny its meter. The
+    // constants the tag carries for a route without a database, or one naming none that exists, are not names and cost no budget.
+    if (!isReservedDatabaseTag(db) && !DATABASE_BUDGET.admit(db))
+      return httpRequestTimer(method, path, status, OVERFLOW_DB_TAG);
+
     // Recurses at most once: the overflow tuple space is finite, so the collapsed key is always cacheable.
     if (HTTP_REQUEST_TIMERS.size() >= MAX_HTTP_REQUEST_TIMERS && !OVERFLOW_DB_TAG.equals(db))
       return httpRequestTimer(method, path, status, OVERFLOW_DB_TAG);
@@ -2073,6 +2084,19 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
             .tag("db", db)
             .publishPercentileHistogram()
             .register(Metrics.globalRegistry));
+  }
+
+  /** The values of the "db" tag that are no database name: the three RESERVED_DB_TAG_VALUES. */
+  private static boolean isReservedDatabaseTag(final String db) {
+    return "none".equals(db) || UNKNOWN_DB_TAG.equals(db) || OVERFLOW_DB_TAG.equals(db);
+  }
+
+  /**
+   * Forgets the database names admitted to the "db" tag. For tests only: a running server never releases one, because the registry
+   * filter it pairs with does not either.
+   */
+  static void resetDatabaseBudget() {
+    DATABASE_BUDGET.reset();
   }
 
   /**
