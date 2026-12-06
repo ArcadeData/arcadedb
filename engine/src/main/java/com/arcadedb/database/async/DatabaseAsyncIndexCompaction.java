@@ -20,11 +20,11 @@ package com.arcadedb.database.async;
 
 import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.LocalDatabase;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.log.LogManager;
 
-import java.util.function.IntConsumer;
 import java.util.logging.Level;
 
 public class DatabaseAsyncIndexCompaction extends DatabaseAsyncAbstractTask {
@@ -38,29 +38,32 @@ public class DatabaseAsyncIndexCompaction extends DatabaseAsyncAbstractTask {
   public void execute(final DatabaseAsyncExecutorImpl.AsyncThread async, final DatabaseInternal database) {
     if (database.isTransactionActive()) {
       try {
-        // #7615: same test-only fault-injection hook commitBatch() fires - lets a test reproduce a
-        // conflict on THIS out-of-band commit deterministically too, without a real compaction race.
-        final IntConsumer hook = DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK;
-        if (hook != null)
-          hook.accept(1);
-
-        database.commit();
-        // #6470/#7673: a real, durable commit of the worker's shared batch, so the executor-wide durability
-        // signal fires here for the same reason commitBatch() and
-        // closeTransactionBoundaryIfDurabilityPolicyChanged() fire it - a listener counting durable batches
-        // must not silently miss the ones an out-of-band commit site published.
-        async.onOk();
-        // #7615: those commands are durably committed now - drop the stale references so a LATER periodic
-        // boundary commit that fails and retries by replay (commitBatch()) cannot replay them a second
-        // time (this task runs with requiresActiveTx() == false, so it can land mid-batch on a worker that
-        // has commands from pendingBatchCommands still open in this very transaction).
-        async.clearPendingBatchCommands();
-      } catch (final Throwable e) {
-        // This commit closes out whatever DatabaseAsyncCommand tasks this worker had already run against
-        // its shared batch transaction before this compaction task ran - none of them are this task's own
-        // doing, so their failure must not vanish silently. Told individually instead; propagates
-        // unchanged otherwise, exactly as an uncaught commit failure here always has.
+        // This task runs with requiresActiveTx() == false, so it can land mid-batch on a worker whose shared batch
+        // transaction still holds the tasks it ran before. That commit is the periodic boundary's, so it goes through the
+        // same commitBatch(): the executor-wide durability signal (#6470/#7673), the buffered tasks dropped once durable
+        // (#7615), a retryable conflict retried by replaying them, and every one of them told when the batch is given up on
+        final TransactionContext batch = database.getTransaction();
+        async.commitBatch(batch.isUseWAL(), batch.getWALFlush(), false);
+      } catch (final Exception e) {
+        // #14450: the failure belongs to the earlier tasks of the batch, not to this compaction, which must still run.
+        // Rethrowing here skipped it, and since only the compaction itself hands back the COMPACTION_SCHEDULED reservation
+        // DatabaseAsyncExecutorImpl.compact() took, the index then never compacted again until the database was reopened.
+        // commitBatch() told the buffered tasks and rolled back already: both are repeated in case its rollback threw first
         async.notifyPendingBatchCommandsAndAbandon(e);
+        async.onError(e);
+        try {
+          if (database.isTransactionActive())
+            database.rollback();
+        } catch (final Exception rollbackError) {
+          LogManager.instance().log(this, Level.WARNING,
+              "Error rolling back the shared batch after its commit failed, before compacting index '%s'", rollbackError,
+              index.getName());
+        }
+      } catch (final Error e) {
+        async.notifyPendingBatchCommandsAndAbandon(e);
+        // An Error ends this task before the compaction: the reservation is handed back, or the index stops compacting
+        index.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
+            IndexInternal.INDEX_STATUS.AVAILABLE);
         throw e;
       }
     }
