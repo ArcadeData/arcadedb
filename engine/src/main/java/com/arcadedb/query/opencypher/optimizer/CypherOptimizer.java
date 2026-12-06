@@ -977,12 +977,13 @@ public class CypherOptimizer {
   }
 
   /**
-   * The cheapest relationship of a component its type's index can answer, or null (issue #11481): a fixed-length, directed, named
-   * relationship whose key, or a leading prefix of it, the {@code WHERE} clause pins with row-independent equalities or
+   * The cheapest relationship of a component its type's index can answer, or null (issue #11481): a fixed-length, named
+   * relationship, directed or not (an undirected hop binds each edge in both orders of its endpoints, issue #13268), whose
+   * key, or a leading prefix of it, the {@code WHERE} clause pins with row-independent equalities or
    * {@code IN}-lists, over every type it names (see {@link EdgeIndexSeedPlanner}). The seek binds both endpoints and checks their
    * labels; the whole {@code WHERE} clause still filters above it, inline node maps included, which the logical plan lowered into it.
-   * A relationship no index answers can still start the plan from a scan of its types, see {@link #edgeTypeScanSeedFor} (issue
-   * #11874).
+   * A directed relationship no index answers can still start the plan from a scan of its types, see {@link #edgeTypeScanSeedFor}
+   * (issue #11874).
    * <p>
    * Left out: a component holding a unidirectional type besides the seeded hop, whose reachability the anchor validation
    * reasons about from one node; and a prefix seek in a statement that writes, which could meet the entries its own writes move
@@ -997,7 +998,7 @@ public class CypherOptimizer {
       final String relVar = rel.getVariable();
       if (rel.isVariableLength() || relVar == null || relVar.isEmpty() || relVar.startsWith("  "))
         continue;
-      if (rel.getDirection() != Direction.OUT && rel.getDirection() != Direction.IN)
+      if (rel.getDirection() != Direction.OUT && rel.getDirection() != Direction.IN && rel.getDirection() != Direction.BOTH)
         continue;
       final RelationshipPattern pattern = rel.getPattern();
       if (pattern != null && (pattern instanceof QuantifiedPathPattern || pattern.hasProperties() || pattern.hasWhereExpression()))
@@ -1018,8 +1019,9 @@ public class CypherOptimizer {
           predicates);
       if (seeks == null) {
         // No index answers the predicates: a scan of the types does when the WHERE clause requires a property of the relationship,
-        // or when the statement only aggregates properties of it
-        final EdgeSeedPlan scan = edgeTypeScanSeedFor(logicalPlan, rel);
+        // or when the statement only aggregates properties of it. Only for a directed hop: an undirected one is not started from
+        // the scan of its types by this planner (issue #13268 widened the index seek, not the scan)
+        final EdgeSeedPlan scan = rel.getDirection() == Direction.BOTH ? null : edgeTypeScanSeedFor(logicalPlan, rel);
         if (scan != null && (best == null || scan.operator().getEstimatedCost() < best.operator().getEstimatedCost()))
           best = scan;
         continue;
@@ -1037,7 +1039,8 @@ public class CypherOptimizer {
       if (!wholeKeys && !statement.isReadOnly())
         continue;
 
-      final long rows = EdgeIndexSeedPlanner.estimateRows(seeks, edgeCount);
+      // an undirected hop answers every edge in both orders of its endpoints
+      final long rows = EdgeIndexSeedPlanner.estimateRows(seeks, edgeCount) * (rel.getDirection() == Direction.BOTH ? 2 : 1);
       // Each key is an index lookup; each edge found is read with its two endpoints, the work of an expansion step
       final double cost = keys * CostModel.INDEX_SEEK_COST
           + rows * (CostModel.INDEX_LOOKUP_COST_PER_ROW + CostModel.EXPAND_COST_PER_ROW);

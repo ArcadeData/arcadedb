@@ -85,6 +85,10 @@ class CypherIndexSeekAclTest {
       new Shape("MATCH (p:Secret)-[e:K]->(q) WHERE e.w = $v RETURN id(q) AS r", 13, 100),
       new Shape("MATCH (q)<-[e:K]-(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 13, 100),
       new Shape("MATCH (q:Open)-[e:K {w: $v}]->(p:Secret) RETURN id(q) AS r", 3, 100),
+      // the same, undirected (issue #13268): the seek binds each edge in both orders of its endpoints
+      new Shape("MATCH (q)-[e:K]-(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 3, 100),
+      new Shape("MATCH (p:Secret)-[e:K]-(q) WHERE e.w = $v RETURN id(q) AS r", 13, 100),
+      new Shape("MATCH (q:Open)-[e:K {w: $v}]-(p:Secret) RETURN id(q) AS r", 3, 100),
       // the range, a control: that step walks the label, so it is refused for both
       new Shape("MATCH (p:Secret) WHERE p.id < $v RETURN id(p) AS r", 100, -100));
 
@@ -174,6 +178,7 @@ class CypherIndexSeekAclTest {
     deny("K");
 
     for (final String statement : new String[] { "MATCH (q)-[e:K]->(p) WHERE e.w = $v RETURN id(q) AS r",
+        "MATCH (q)-[e:K]-(p) WHERE e.w = $v RETURN id(q) AS r",
         "MATCH (q:Open)-[e:K]->(p:Secret) WHERE e.w = $v RETURN id(q) AS r" })
       for (final int value : new int[] { 3, 100 })
         assertThat(refused(statement, value)).as(statement + " with $v = " + value).isTrue();
@@ -205,6 +210,10 @@ class CypherIndexSeekAclTest {
     assertThat(drain("MATCH (q)-[e:K]->(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 3)).isEqualTo(1);
     assertThat(drain("MATCH (q)-[e:K]->(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 100)).isZero();
     assertThat(drain("MATCH (p:Secret)-[e:K]->(q) WHERE e.w = $v RETURN id(q) AS r", 13)).isEqualTo(1);
+    // undirected: the edge of the key is bound in both orders, and the labelled endpoint keeps the one that has it
+    assertThat(drain("MATCH (q)-[e:K]-(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 3)).isEqualTo(1);
+    assertThat(drain("MATCH (q)-[e:K]-(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 100)).isZero();
+    assertThat(drain("MATCH (q)-[e:K]-(p) WHERE e.w = $v RETURN id(q) AS r", 3)).isEqualTo(2);
     assertThat(drain("MATCH (p:Base {id: $v}) RETURN id(p) AS r", 8)).isEqualTo(1);
   }
 
@@ -216,6 +225,7 @@ class CypherIndexSeekAclTest {
 
     assertThat(drain("MATCH (p:Secret {id: $v}) RETURN id(p) AS r", 3)).isEqualTo(1);
     assertThat(drain("MATCH (q)-[e:K]->(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 3)).isEqualTo(1);
+    assertThat(drain("MATCH (q)-[e:K]-(p:Secret) WHERE e.w = $v RETURN id(q) AS r", 3)).isEqualTo(1);
   }
 
   /*
