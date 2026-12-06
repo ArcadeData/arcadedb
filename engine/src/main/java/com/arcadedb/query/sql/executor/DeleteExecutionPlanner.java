@@ -19,6 +19,7 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.AndBlock;
@@ -197,23 +198,14 @@ public class DeleteExecutionPlanner {
       result.chain(new DeleteFromIndexStep(index, keyCondition, null, ridCondition, context));
       return true;
     case VALUES:
+    case VALUESASC:
+    case VALUESDESC:
+      // the order a delete visits the entries in changes nothing: every target removes every record the index points to
+      if (!index.supportsOrderedIterations())
+        throw new CommandSemanticException("Index " + indexName + " does not allow iteration on values");
       result.chain(new FetchFromIndexValuesStep(index, true, context));
       result.chain(new GetValueFromIndexEntryStep(context, null));
       break;
-    case VALUESASC:
-//      if (!index.supportsOrderedIterations()) {
-      throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-//      }
-//      result.chain(new FetchFromIndexValuesStep(index, true, context));
-//      result.chain(new GetValueFromIndexEntryStep(context, null));
-//      break;
-    case VALUESDESC:
-//      if (!index.supportsOrderedIterations()) {
-      throw new CommandExecutionException("Index " + indexName + " does not allow iteration on values");
-//      }
-//      result.chain(new FetchFromIndexValuesStep(index, false, context));
-//      result.chain(new GetValueFromIndexEntryStep(context, null));
-//      break;
     }
     return false;
   }
