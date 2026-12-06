@@ -135,6 +135,14 @@ public class CSVImporterFormat extends AbstractImporterFormat {
    * never opening a row. The comment character is cleared too because the format detector reads it straight from the
    * format and would otherwise still leave '#' rows out of its sample.
    */
+  /**
+   * A quoted value keeps the line break it was written with (RFC 4180): univocity replaces every CRLF and CR inside quotes by its own
+   * normalized line separator ("\n") unless told not to, so a value written with CRLF came back different from the file.
+   */
+  private static void keepLineBreaksInQuotes(final CsvParserSettings parserSettings) {
+    parserSettings.setNormalizeLineEndingsWithinQuotes(false);
+  }
+
   private static void disableComments(final CommonParserSettings<?> parserSettings) {
     parserSettings.setCommentProcessingEnabled(false);
     parserSettings.getFormat().setComment('\0');
@@ -1354,6 +1362,8 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     parserSettings.setReadInputOnSeparateThread(false);
 
     disableComments(parserSettings);
+    if (csvParserSettings != null)
+      keepLineBreaksInQuotes(csvParserSettings);
 
     final int maxProperties = settings.getIntValue("maxProperties", 0);
     if (maxProperties > 0)
@@ -1514,6 +1524,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       csvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", csvParserSettings.getMaxCharsPerColumn()));
       // After setFormat() above, which brings the comment character of the detected format along.
       disableComments(csvParserSettings);
+      keepLineBreaksInQuotes(csvParserSettings);
       return new CsvParser(csvParserSettings);
     }
 
