@@ -4027,7 +4027,7 @@ public class SelectExecutionPlanner {
     } catch (final IllegalArgumentException e) {
       return Long.MIN_VALUE;
     } catch (final DateTimeParseException e) {
-      throw new CommandExecutionException("Cannot parse timestamp: '" + value + "'", e);
+      throw new InvalidArgumentException("Cannot parse timestamp: '" + value + "'", e);
     }
   }
 

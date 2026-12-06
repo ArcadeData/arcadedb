@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.BooleanExpression;
@@ -82,10 +83,10 @@ public class DeleteExecutionPlanner {
         throw new CommandExecutionException("Cannot apply a LIMIT on a delete from index");
 
       if (unsafe)
-        throw new CommandExecutionException("Cannot apply a UNSAFE on a delete from index");
+        throw new InvalidArgumentException("Cannot apply a UNSAFE on a delete from index");
 
       if (returnBefore)
-        throw new CommandExecutionException("Cannot apply a RETURN BEFORE or a RETURNING on a delete from index");
+        throw new InvalidArgumentException("Cannot apply a RETURN BEFORE or a RETURNING on a delete from index");
 
       handleReturn(result, context, this.returnBefore);
     } else {
@@ -132,17 +133,17 @@ public class DeleteExecutionPlanner {
    */
   private void handleTimeSeriesTarget(final DeleteExecutionPlan result, final LocalTimeSeriesType tsType, final CommandContext context) {
     if (limit != null)
-      throw new CommandExecutionException("Cannot apply a LIMIT to a DELETE on the TIMESERIES type '" + tsType.getName()
+      throw new InvalidArgumentException("Cannot apply a LIMIT to a DELETE on the TIMESERIES type '" + tsType.getName()
           + "': it removes every sample the time range and the tags name");
     if (batch != null)
-      throw new CommandExecutionException("Cannot apply a BATCH to a DELETE on the TIMESERIES type '" + tsType.getName() + "'");
+      throw new InvalidArgumentException("Cannot apply a BATCH to a DELETE on the TIMESERIES type '" + tsType.getName() + "'");
     if (returnBefore)
-      throw new CommandExecutionException("Cannot apply a RETURN BEFORE or a RETURNING to a DELETE on the TIMESERIES type '" + tsType.getName()
+      throw new InvalidArgumentException("Cannot apply a RETURN BEFORE or a RETURNING to a DELETE on the TIMESERIES type '" + tsType.getName()
           + "': a sample is not a record");
 
     final SelectExecutionPlanner.TimeSeriesDeleteScope scope = SelectExecutionPlanner.timeSeriesDeleteScope(tsType, whereClause, context);
     if (scope == null)
-      throw new CommandExecutionException("Cannot DELETE from the TIMESERIES type '" + tsType.getName() + "' with this WHERE: it removes "
+      throw new InvalidArgumentException("Cannot DELETE from the TIMESERIES type '" + tsType.getName() + "' with this WHERE: it removes "
           + "the samples in a time range of the timestamp column '" + tsType.getTimestampColumn() + "' with the given values of the TAG "
           + "columns, joined by AND (for example WHERE " + tsType.getTimestampColumn() + " < '2024-01-01' AND <tag> = 'x'). A "
           + "predicate on a FIELD column, an OR, or any other expression is not supported: a sample is never updated, and the "
