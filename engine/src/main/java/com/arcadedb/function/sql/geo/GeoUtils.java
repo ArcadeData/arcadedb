@@ -22,6 +22,7 @@ import com.arcadedb.log.LogManager;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.GeometryCollection;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.Polygon;
 import org.locationtech.jts.geom.util.AffineTransformation;
@@ -29,6 +30,7 @@ import org.locationtech.jts.io.ParseException;
 import org.locationtech.jts.io.WKTReader;
 import org.locationtech.jts.io.WKTWriter;
 import org.locationtech.jts.operation.distance.DistanceOp;
+import org.locationtech.jts.operation.union.UnaryUnionOp;
 import org.locationtech.spatial4j.context.SpatialContext;
 import org.locationtech.spatial4j.context.SpatialContextFactory;
 import org.locationtech.spatial4j.context.jts.DatelineRule;
@@ -43,6 +45,7 @@ import org.locationtech.spatial4j.shape.SpatialRelation;
 import org.locationtech.spatial4j.shape.jts.JtsGeometry;
 import org.locationtech.spatial4j.shape.jts.JtsShapeFactory;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -185,15 +188,20 @@ public class GeoUtils {
 
     try {
       final GeometryFactory factory = geometry.getFactory();
-      Geometry result = null;
+      // a collection of mixed shapes keeps whatever the cut leaves of each member, any other shape only the parts that are what it is
+      final boolean mixed = geometry.getClass() == GeometryCollection.class;
+      final List<Geometry> parts = new ArrayList<>(3);
       for (int shift = -360; shift <= 360; shift += 360) {
         // the part that lands inside [-180, 180] once moved by 'shift'
-        final Geometry part = geometry.intersection(factory.toGeometry(new Envelope(-180 - shift, 180 - shift, -90, 90)));
+        Geometry part = geometry.intersection(factory.toGeometry(new Envelope(-180 - shift, 180 - shift, -90, 90)));
+        if (!mixed)
+          part = sameDimension(part, geometry.getDimension(), factory);
         if (part.isEmpty())
           continue;
-        final Geometry moved = AffineTransformation.translationInstance(shift, 0).transform(part);
-        result = result == null ? moved : result.union(moved);
+        parts.add(AffineTransformation.translationInstance(shift, 0).transform(part));
       }
+      // the union of a list takes geometries of every dimension, Geometry.union refuses a collection
+      final Geometry result = parts.isEmpty() ? null : UnaryUnionOp.union(parts);
       return result == null ? null : SPATIAL_CONTEXT.getShapeFactory().makeShapeFromGeometry(result);
     } catch (final RuntimeException e) {
       // an invalid shape (a self-intersecting polygon) fails in the overlay: not a geometry, like any other unreadable one
@@ -201,6 +209,22 @@ public class GeoUtils {
           e.getMessage());
       return null;
     }
+  }
+
+  /**
+   * What is left of a shape cut at the antimeridian that is still the kind of shape it was: a polygon that lies beyond the cut and
+   * touches it leaves a line (or a point) on it, which is its edge seen from the other side, not a part of the shape.
+   */
+  private static Geometry sameDimension(final Geometry part, final int dimension, final GeometryFactory factory) {
+    if (part.getDimension() == dimension && part.getClass() != GeometryCollection.class)
+      return part;
+    final List<Geometry> kept = new ArrayList<>();
+    for (int i = 0; i < part.getNumGeometries(); i++) {
+      final Geometry member = part.getGeometryN(i);
+      if (member.getDimension() == dimension)
+        kept.add(member);
+    }
+    return factory.buildGeometry(kept);
   }
 
   /**
