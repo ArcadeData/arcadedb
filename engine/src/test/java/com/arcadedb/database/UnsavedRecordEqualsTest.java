@@ -83,6 +83,28 @@ class UnsavedRecordEqualsTest extends TestHelper {
   }
 
   @Test
+  void aNewRecordAndAnEmbeddedDocumentWithTheSameContentAreNotEqualInEitherDirection() {
+    final MutableDocument host = database.newDocument("Note");
+    final MutableEmbeddedDocument embedded = host.newEmbeddedDocument("Note", "emb");
+    embedded.set("n", 1);
+    final MutableDocument fresh = database.newDocument("Note").set("n", 1);
+
+    // SAME CONTENT: THE EMBEDDED DOCUMENT COMPARES BY CONTENT, SO ONLY THE PENDING IDENTITY OF THE NEW RECORD TELLS THEM APART
+    assertThat(embedded.toMap()).isEqualTo(fresh.toMap());
+
+    assertThat(fresh).isNotEqualTo(embedded);
+    assertThat(embedded).isNotEqualTo(fresh);
+    assertThat(List.of(fresh).contains(embedded)).isFalse();
+    assertThat(List.of(embedded).contains(fresh)).isFalse();
+
+    // EMBEDDED DOCUMENTS KEEP COMPARING BY CONTENT WITH EACH OTHER
+    final MutableEmbeddedDocument twin = host.newEmbeddedDocument("Note", "twin");
+    twin.set("n", 1);
+    assertThat(embedded).isEqualTo(twin).hasSameHashCodeAs(twin);
+    assertThat(twin).isEqualTo(embedded);
+  }
+
+  @Test
   void aListOfNewRecordsFindsAndRemovesTheOneAsked() {
     final MutableDocument first = database.newDocument("Note").set("n", 1);
     final MutableDocument second = database.newDocument("Note").set("n", 2);
