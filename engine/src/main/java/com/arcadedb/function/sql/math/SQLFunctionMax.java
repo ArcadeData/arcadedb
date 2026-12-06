@@ -83,10 +83,12 @@ public class SQLFunctionMax extends SQLAggregatedFunction {
     return max;
   }
 
+  /**
+   * One argument aggregates across rows, several compare the arguments of one row. Whether the argument mentions
+   * {@code $current} does not matter (#14871): a LET expression calls an unconfigured instance, which never aggregates.
+   */
   public boolean aggregateResults() {
-    // LET definitions (contain $current) does not require results aggregation
-    return configuredParameters != null && ((configuredParameters.length == 1) && !configuredParameters[0].toString()
-        .contains("$current"));
+    return configuredParameters != null && configuredParameters.length == 1;
   }
 
   /** Folds one row's max into the cross-row one. */
