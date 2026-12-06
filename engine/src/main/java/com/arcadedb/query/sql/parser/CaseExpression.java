@@ -20,6 +20,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.query.sql.executor.QueryOperatorEquals;
 import com.arcadedb.query.sql.executor.Result;
 
 import java.util.List;
@@ -263,14 +264,12 @@ public class CaseExpression extends MathExpression {
   }
 
   /**
-   * Check if two values are equal, handling nulls properly.
+   * Whether the operand of {@code CASE <expression>} equals the value of a WHEN: the SQL {@code =}, as {@code CASE WHEN <expression> = <value>}
+   * reads it. A NULL on either side matches nothing, and a LONG, a DOUBLE or a DECIMAL equals the INTEGER literal of the same value
+   * ({@code Object.equals()} told {@code 1L} from {@code 1}, {@code 1.0} from {@code 1} and a decimal from an integer).
    */
   private boolean valuesEqual(final Object a, final Object b) {
-    if (a == null && b == null)
-      return true;
-    if (a == null || b == null)
-      return false;
-    return a.equals(b);
+    return a != null && b != null && QueryOperatorEquals.equals(a, b);
   }
 
   /**
