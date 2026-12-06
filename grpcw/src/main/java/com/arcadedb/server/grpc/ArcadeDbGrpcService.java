@@ -3657,7 +3657,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
     final long failed = lostInserted + lostUpdated + notApplied;
     // An error that cost no row is still one failure
     counts.failed += failed == 0 ? 1 : failed;
-    counts.errors.add(error);
+    counts.addError(error);
   }
 
   /**
@@ -5673,13 +5673,28 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
     final List<InsertError> errors = new ArrayList<>();
 
+    /**
+     * The most row errors a summary or an acknowledgement lists, as the time series write summary caps what it lists at 100:
+     * {@code failed} still counts every failed row. Unbounded, a load with many bad rows answered a response larger than a default
+     * gRPC client accepts (4 MB, about 25,000 failed rows) for a call that had committed the good ones, and held every error in
+     * memory for the life of the stream.
+     */
+    static final int MAX_REPORTED_ERRORS = 1000;
+
+    /** Lists {@code error}; a transaction-level one (row index -1) always, it explains the rows the others cannot. */
+    void addError(final InsertError error) {
+      if (errors.size() < MAX_REPORTED_ERRORS || error.getRowIndex() < 0)
+        errors.add(error);
+    }
+
     void add(Counts o) {
       received += o.received;
       inserted += o.inserted;
       updated += o.updated;
       ignored += o.ignored;
       failed += o.failed;
-      errors.addAll(o.errors);
+      for (final InsertError error : o.errors)
+        addError(error);
     }
 
     /**
@@ -5712,12 +5727,12 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
      */
     void err(long rowIndex, String code, String msg, String field) {
       failed++;
-      errors.add(InsertError.newBuilder().setRowIndex(rowIndex).setCode(code).setMessage(msg).setField(field).build());
+      addError(InsertError.newBuilder().setRowIndex(rowIndex).setCode(code).setMessage(msg).setField(field).build());
     }
 
     void err(final InsertError error) {
       failed++;
-      errors.add(error);
+      addError(error);
     }
   }
 
@@ -5832,7 +5847,7 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
 
               c.failed++;
 
-              c.errors.add(InsertError.newBuilder().setRowIndex(c.received - 1).setCode("MISSING_ENDPOINTS")
+              c.addError(InsertError.newBuilder().setRowIndex(c.received - 1).setCode("MISSING_ENDPOINTS")
                   .setMessage("Edge requires 'out' and 'in'").build());
             } else {
               // Both endpoints are read before the edge is created, as SQL CREATE EDGE does: the engine saves the edge record first
