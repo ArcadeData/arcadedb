@@ -18,97 +18,98 @@
  */
 package com.arcadedb.bolt;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.bolt.message.BoltMessage;
-import com.arcadedb.bolt.packstream.PackStreamWriter;
-import com.arcadedb.schema.Type;
-
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
-import java.io.DataInputStream;
-import java.io.OutputStream;
-import java.net.Socket;
-import java.nio.ByteBuffer;
+import java.io.IOException;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Issue #13826: a RUN without a statement was run as a query with a null statement, so the server answered
- * {@code Neo.DatabaseError.General.UnknownError} with the text of a Java NullPointerException
- * ("Cannot invoke \"String.trim()\" because \"query\" is null") and left the connection dead: the next request of the
- * client was never answered. Neo4j 5.26 refuses the request with
- * {@code Neo.ClientError.Request.Invalid} ("Illegal value for field \"statement\": Unexpected type: Expected STRING but
- * got NONE") and keeps the connection usable.
+ * {@code Neo.DatabaseError.General.UnknownError} with the text of a Java NullPointerException and left the connection dead: the
+ * next request of the client was never answered. A statement that is not a string failed the same way, with a ClassCastException.
+ * Neo4j refuses both with {@code Neo.ClientError.Request.Invalid} ("Illegal value for field "statement": Unexpected type: Expected
+ * STRING but got NONE") and answers the next request as usual.
  */
 class Issue13826NullStatementIT extends BaseBoltServerTest {
+  private static final int READ_TIMEOUT_MS = 10_000;
 
   @Override
   public void setTestConfiguration() {
     super.setTestConfiguration();
-    com.arcadedb.GlobalConfiguration.SERVER_PLUGINS.setValue("Bolt:com.arcadedb.bolt.BoltProtocolPlugin");
+    GlobalConfiguration.SERVER_PLUGINS.setValue("Bolt:com.arcadedb.bolt.BoltProtocolPlugin");
   }
 
-  @org.junit.jupiter.api.AfterEach
+  @AfterEach
   @Override
   public void endTest() {
-    com.arcadedb.GlobalConfiguration.SERVER_PLUGINS.setValue("");
+    GlobalConfiguration.SERVER_PLUGINS.setValue("");
     super.endTest();
   }
 
   @Test
   void aRunWithoutAStatementIsRefusedAndTheConnectionGoesOn() throws Exception {
-    try (Socket socket = new Socket("localhost", getServerBoltPort())) {
-      final OutputStream rawOut = socket.getOutputStream();
+    try (final BoltWireConnection bolt = connect()) {
+      // Twice: the refusal leaves nothing behind that changes how the next one is answered
+      for (int i = 0; i < 2; i++) {
+        bolt.runWithStatementField(null);
+        assertRefused(bolt.readSummary(), "NONE");
+      }
 
-      final ByteBuffer handshake = ByteBuffer.allocate(20);
-      handshake.put((byte) 0x60).put((byte) 0x60).put((byte) 0xB0).put((byte) 0x17);
-      handshake.putInt(0x00020404);
-      handshake.putInt(0x00000004);
-      handshake.putInt(0x00000003);
-      handshake.putInt(0x00000000);
-      handshake.flip();
-      rawOut.write(handshake.array());
-      rawOut.flush();
-
-      final DataInputStream rawIn = new DataInputStream(socket.getInputStream());
-      final byte[] negotiatedVersion = new byte[4];
-      rawIn.readFully(negotiatedVersion);
-
-      final BoltChunkedOutput chunkedOut = new BoltChunkedOutput(rawOut);
-      final BoltChunkedInput chunkedIn = new BoltChunkedInput(socket.getInputStream());
-
-      final PackStreamWriter hello = new PackStreamWriter();
-      hello.writeStructureHeader(BoltMessage.HELLO, 1);
-      hello.writeMap(Map.of("user_agent", "issue13826/1.0", "scheme", "basic",
-          "principal", "root", "credentials", DEFAULT_PASSWORD_FOR_TESTS));
-      chunkedOut.writeMessage(hello.toByteArray());
-      assertThat(chunkedIn.readMessage()[1]).as("HELLO must succeed").isEqualTo(BoltMessage.SUCCESS);
-
-      // A RUN without a statement
-      final PackStreamWriter run = new PackStreamWriter();
-      run.writeStructureHeader(BoltMessage.RUN, 3);
-      run.writeNull();
-      run.writeMap(Map.of());
-      run.writeMap(Map.of());
-      chunkedOut.writeMessage(run.toByteArray());
-
-      final byte[] failure = chunkedIn.readMessage();
-      assertThat(failure[1]).as("a RUN without a statement must be refused").isEqualTo(BoltMessage.FAILURE);
-      final String failureText = new String(failure, java.nio.charset.StandardCharsets.UTF_8);
-      assertThat(failureText).contains("Neo.ClientError.Request.Invalid");
-      assertThat(failureText).doesNotContain("NullPointerException");
-      assertThat(failureText).doesNotContain("\"query\" is null");
-
-      // The connection stays usable: the next request is answered
-      final PackStreamWriter next = new PackStreamWriter();
-      next.writeStructureHeader(BoltMessage.RUN, 3);
-      next.writeString("RETURN 1 AS x");
-      next.writeMap(Map.of());
-      next.writeMap(Map.of());
-      chunkedOut.writeMessage(next.toByteArray());
-
-      final byte[] success = chunkedIn.readMessage();
-      assertThat(success[1]).as("the connection must go on after the refusal").isEqualTo(BoltMessage.SUCCESS);
+      assertReturnsOne(bolt);
     }
+  }
+
+  @Test
+  void aRunWhoseStatementIsNotAStringIsRefusedAndTheConnectionGoesOn() throws Exception {
+    try (final BoltWireConnection bolt = connect()) {
+      bolt.runWithStatementField(42L);
+      assertRefused(bolt.readSummary(), "INTEGER");
+
+      bolt.runWithStatementField(Map.of("query", "RETURN 1"));
+      assertRefused(bolt.readSummary(), "MAP");
+
+      assertReturnsOne(bolt);
+    }
+  }
+
+  @Test
+  void aRunWithoutAStatementInsideATransactionLeavesTheTransactionUsable() throws Exception {
+    try (final BoltWireConnection bolt = connect()) {
+      bolt.begin(getDatabaseName());
+
+      bolt.runWithStatementField(null);
+      assertRefused(bolt.readSummary(), "NONE");
+
+      assertReturnsOne(bolt);
+      bolt.sendNoFields(BoltMessage.COMMIT);
+      assertThat(bolt.readSummary().signature()).as("the transaction must still commit").isEqualTo(BoltMessage.SUCCESS);
+    }
+  }
+
+  private BoltWireConnection connect() throws IOException {
+    final BoltWireConnection bolt = new BoltWireConnection(getServerBoltPort(), getDatabaseName());
+    bolt.setReadTimeout(READ_TIMEOUT_MS);
+    return bolt;
+  }
+
+  private static void assertRefused(final BoltWireConnection.Summary summary, final String sentType) {
+    assertThat(summary.signature()).as("a RUN whose statement is %s must be refused", sentType).isEqualTo(BoltMessage.FAILURE);
+    assertThat(summary.code()).isEqualTo("Neo.ClientError.Request.Invalid");
+    assertThat(summary.message()).isEqualTo(
+        "Illegal value for field \"statement\": Unexpected type: Expected STRING but got " + sentType);
+  }
+
+  private void assertReturnsOne(final BoltWireConnection bolt) throws IOException {
+    bolt.run("RETURN 1 AS x", Map.of("db", getDatabaseName()));
+    assertThat(bolt.readSummary().signature()).as("the connection must answer the next RUN").isEqualTo(BoltMessage.SUCCESS);
+    bolt.pull(-1, -1);
+    final BoltWireConnection.Summary pulled = bolt.readSummary();
+    assertThat(pulled.signature()).isEqualTo(BoltMessage.SUCCESS);
+    assertThat(pulled.records()).hasSize(1);
   }
 }

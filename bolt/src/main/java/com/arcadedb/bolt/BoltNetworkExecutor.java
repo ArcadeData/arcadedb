@@ -912,13 +912,13 @@ public class BoltNetworkExecutor extends Thread {
    * Handle RUN message - execute a Cypher query.
    */
   private void handleRun(final RunMessage message) throws IOException {
-    // A RUN without a statement is not a request the server can run. Neo4j refuses it as an invalid request and keeps the
-    // connection usable, so a client that sends one by mistake can go on with the next request (issue #13817). Answered
-    // before anything is read from the message, so no stream is opened and no query is run.
+    // A RUN whose statement is missing or not a string is not a request the server can run (issue #13826). Neo4j refuses it as an
+    // invalid request and answers the next request as usual, so the state is left as it is: a client that sent one by mistake goes
+    // on without a RESET. Answered before anything else is read from the message, so no stream is opened and no query is run
     final String rawStatement = message.getQuery();
     if (rawStatement == null) {
       sendFailure(BoltErrorCodes.PROTOCOL_ERROR,
-          "Illegal value for field \"statement\": Unexpected type: Expected STRING but got NONE");
+          "Illegal value for field \"statement\": Unexpected type: Expected STRING but got " + message.getStatementType());
       return;
     }
 
