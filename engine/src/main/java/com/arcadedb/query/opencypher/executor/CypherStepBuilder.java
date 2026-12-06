@@ -313,7 +313,7 @@ final class CypherStepBuilder {
         case CREATE: {
           final CreateClause createClause = entry.getTypedClause();
           if (!createClause.isEmpty()) {
-            if (eagerness.needsBarrier(createClause, optimizerBoundVariables))
+            if (eagerness.needsBarrier(createClause, optimizerBoundVariables) || eagerness.needsBarrierAfterMerge(createClause))
               currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
             final CreateStep createStep = new CreateStep(createClause, context, functionFactory);
             createStep.setPrevious(currentStep);
@@ -934,7 +934,7 @@ final class CypherStepBuilder {
       case CREATE:
         final CreateClause createClause = entry.getTypedClause();
         if (!createClause.isEmpty()) {
-          if (currentStep != null && eagerness.needsBarrier(createClause, boundVariables))
+          if (currentStep != null && (eagerness.needsBarrier(createClause, boundVariables) || eagerness.needsBarrierAfterMerge(createClause)))
             currentStep = EagerBarriers.withEagerBarrier(currentStep, context, eagerness);
           final CreateStep createStep = new CreateStep(createClause, context, functionFactory);
           if (currentStep != null) {

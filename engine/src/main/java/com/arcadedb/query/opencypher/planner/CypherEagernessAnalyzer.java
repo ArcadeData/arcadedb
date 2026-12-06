@@ -140,6 +140,11 @@ public final class CypherEagernessAnalyzer {
   private final Set<String> mergeReadLabels        = new HashSet<>();
   private       boolean     mergeReadsAnyKey       = false;
   private       boolean     mergeReadsAnyLabel     = false;
+  // the relationship types a MERGE matches on, whether it matches a relationship of any type, and whether it matches a node by
+  // properties alone (no label): what a CREATE or a subquery body adds can be found by a MERGE of a later row
+  private final Set<String> mergeReadTypes         = new HashSet<>();
+  private       boolean     mergeReadsAnyType      = false;
+  private       boolean     mergeReadsUnlabeledNode = false;
   // The keys among them a MERGE looks the entity it binds up by with the same key of another variable, (n {uuid: row.uuid}):
   // the entity variable, the key and the other variable. A SET n = row or SET n += row writes each such key with the value
   // the MERGE matched it by, so it changes no lookup: on every row the key already holds that value (issue #12640).
@@ -414,6 +419,9 @@ public final class CypherEagernessAnalyzer {
     mergeReadLabels.clear();
     mergeReadsAnyKey = false;
     mergeReadsAnyLabel = false;
+    mergeReadTypes.clear();
+    mergeReadsAnyType = false;
+    mergeReadsUnlabeledNode = false;
     mergeKeyPairs.clear();
     mergePending = false;
     deletePending = false;
@@ -450,10 +458,17 @@ public final class CypherEagernessAnalyzer {
         mergeReadsAnyLabel = true;
       else if (node.hasLabels())
         mergeReadLabels.addAll(node.getLabels());
+      else if (node.getProperties() != null && !node.getProperties().isEmpty() || node.getPropertiesParameterName() != null)
+        mergeReadsUnlabeledNode = true;
     }
-    for (final RelationshipPattern relationship : pathPattern.getRelationships())
+    for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
       observeMergeReadKeys(relationship.getVariable(), relationship.getProperties(), relationship.getPropertiesParameterName(),
           actionWrittenKeys);
+      if (relationship.hasTypes())
+        mergeReadTypes.addAll(relationship.getTypes());
+      else
+        mergeReadsAnyType = true;
+    }
   }
 
   /**
@@ -796,6 +811,9 @@ public final class CypherEagernessAnalyzer {
         case REMOVE -> needsBarrierAfterMerge((RemoveClause) clause.getClause());
         case MERGE -> needsBarrierAfterMerge((MergeClause) clause.getClause());
         case FOREACH -> needsBarrierAfterMerge((ForeachClause) clause.getClause());
+        case CREATE -> needsBarrierAfterMerge((CreateClause) clause.getClause());
+        // a node or relationship a body deletes is one a MERGE of a later row would have matched
+        case DELETE -> true;
         case SUBQUERY -> needsBarrierAfterMerge(((SubqueryClause) clause.getClause()).getInnerStatement());
         case CALL -> SimpleCypherStatement.isWriteProcedureCall((CallClause) clause.getClause());
         default -> false;
@@ -806,8 +824,45 @@ public final class CypherEagernessAnalyzer {
     return false;
   }
 
+  /**
+   * True when a CREATE needs the barrier in FRONT of it because it adds a node or relationship a MERGE before it matches on:
+   * Cypher runs the MERGE for every row before the CREATE runs for any of them, so streamed, the MERGE of the next row finds
+   * what the CREATE of the previous row added, matches it as well and hands the rows on once per match (a statement that
+   * creates a node of the label it merges then grows with every row). Weighed by labels and relationship types: a label-less
+   * created node can be found by a MERGE that matches by properties alone. A pattern element that only names a bound variable
+   * creates nothing and is skipped.
+   */
+  public boolean needsBarrierAfterMerge(final CreateClause createClause) {
+    if (createClause == null || createClause.isEmpty() || !mergeReadsAnything())
+      return false;
+    for (final PathPattern pathPattern : createClause.getPathPatterns()) {
+      for (final NodePattern node : pathPattern.getNodes()) {
+        final boolean reference = !node.hasLabels() && !node.hasDynamicLabels() && node.getVariable() != null
+            && (node.getProperties() == null || node.getProperties().isEmpty()) && node.getPropertiesParameterName() == null;
+        if (reference)
+          continue;
+        if (node.hasDynamicLabels() || mergeReadsAnyLabel || mergeReadsUnlabeledNode)
+          return true;
+        if (!node.hasLabels())
+          return true;
+        for (final String label : node.getLabels())
+          if (mergeReadLabels.contains(label))
+            return true;
+      }
+      for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+        if (mergeReadsAnyType || !relationship.hasTypes())
+          return true;
+        for (final String type : relationship.getTypes())
+          if (mergeReadTypes.contains(type))
+            return true;
+      }
+    }
+    return false;
+  }
+
   private boolean mergeReadsAnything() {
-    return mergeReadsAnyKey || mergeReadsAnyLabel || !mergeReadKeys.isEmpty() || !mergeReadLabels.isEmpty();
+    return mergeReadsAnyKey || mergeReadsAnyLabel || !mergeReadKeys.isEmpty() || !mergeReadLabels.isEmpty() || mergeReadsAnyType
+        || !mergeReadTypes.isEmpty() || mergeReadsUnlabeledNode;
   }
 
   /** Whether writing {@code key} (null: a key the planner cannot name) can change what a MERGE planned before it matches. */
