@@ -167,6 +167,7 @@ public class PostgresNetworkExecutor extends Thread {
    * protocol_violation: the SQLSTATE PostgreSQL answers an unsupported frontend protocol version with.
    */
   static final String SQLSTATE_PROTOCOL_VIOLATION = "08P01";
+  static final String SQLSTATE_PROGRAM_LIMIT_EXCEEDED = "54000";
 
   /** cannot_connect_now: the server is up but the database cannot take the connection at the moment (issue #10533). */
   static final String SQLSTATE_CANNOT_CONNECT_NOW = "57P03";
@@ -254,6 +255,8 @@ public class PostgresNetworkExecutor extends Thread {
   private final byte[]                      buffer                = new byte[BUFFER_LENGTH];
   // The bytes the last readString() took off the wire, its terminator included, for the messages that account for their own length
   private int                               lastStringBytes;
+  // Why readStatementText() answered null: the text is longer than the maximum, and not only unterminated within its message
+  private boolean                           statementTextTooLong;
   private final Map<String, PostgresPortal> portals               = new HashMap<>();
   // Prepared statements registered by PARSE, keyed by statement name (issue #6660 / CodeRabbit on #6658).
   // Read-only after PARSE creates the entry - bindCommand() clones from here via PostgresPortal.bindFrom()
@@ -1434,7 +1437,14 @@ public class PostgresNetworkExecutor extends Thread {
     try {
       final List<String> statements;
       try {
-        statements = splitSimpleQuery(readString());
+        final String text = readStatementText(Long.MAX_VALUE);
+        if (text == null) {
+          // Longer than a statement may be: the rest of the text is read off the wire and dropped, so the connection stays usable
+          readUntilTerminator(0);
+          failSimpleQuery("the statement text is " + statementTooLongMessage(), SQLSTATE_PROGRAM_LIMIT_EXCEEDED);
+          return;
+        }
+        statements = splitSimpleQuery(text);
       } catch (final Exception e) {
         failSimpleQuery(clientMessage("Error on executing query: " + e.getMessage(), e), sqlStateFor(e));
         return;
@@ -3980,8 +3990,12 @@ public class PostgresNetworkExecutor extends Thread {
    * the stream cannot be told apart from the rest of the message, so there is no point to resume reading from.
    */
   private void refuseMessageAndClose(final String message) {
+    refuseMessageAndClose(message, SQLSTATE_PROTOCOL_VIOLATION);
+  }
+
+  private void refuseMessageAndClose(final String message, final String sqlState) {
     setExtendedProtocolError();
-    writeError(ERROR_SEVERITY.FATAL, message, "08P01");
+    writeError(ERROR_SEVERITY.FATAL, message, sqlState);
     shutdown = true;
   }
 
@@ -3995,9 +4009,12 @@ public class PostgresNetworkExecutor extends Thread {
       }
       long bytesLeft = messageBodyLength - lastStringBytes;
 
-      final String statementTextAsSent = readString(bytesLeft);
+      final String statementTextAsSent = readStatementText(bytesLeft);
       if (statementTextAsSent == null) {
-        refuseMessageAndClose("parse message has a statement text that is too long or not terminated within the message");
+        if (statementTextTooLong)
+          refuseMessageAndClose("parse message has a statement text " + statementTooLongMessage(), SQLSTATE_PROGRAM_LIMIT_EXCEEDED);
+        else
+          refuseMessageAndClose("parse message has a statement text that is not terminated within the message");
         return;
       }
       bytesLeft -= lastStringBytes;
@@ -5413,6 +5430,60 @@ public class PostgresNetworkExecutor extends Thread {
     len = readUntilTerminator(len);
 
     throw new PostgresProtocolException("String content (" + len + ") too long (>" + BUFFER_LENGTH + ")");
+  }
+
+  /**
+   * Reads the null-terminated text of a statement, the one string of the protocol that is not a name: it may be far longer than the
+   * {@link #BUFFER_LENGTH} a name is read into (a generated INSERT, a long IN list, a script), as in PostgreSQL where it can take
+   * 1 GB. It is read into the buffer and, once that is full, into an array that grows with the bytes that actually arrive, up to
+   * {@link GlobalConfiguration#POSTGRES_MAX_PARAM_SIZE}, so a client that declares a long message and stops sending holds the bytes
+   * it sent and not the length it declared.
+   *
+   * @param limit the bytes the message has left; nothing is read past it
+   *
+   * @return the text, or null when the message ends before its terminator or the text is longer than the maximum ({@link
+   * #statementTextTooLong} tells which: a text past the maximum whose message ends before its terminator is an unterminated one),
+   * in which case the bytes read so far are dropped, and what is left of the message is read only to look for the terminator
+   */
+  private String readStatementText(final long limit) throws IOException {
+    final int maxLength = statementTextLimit();
+    byte[] bytes = buffer;
+    int len = 0;
+    statementTextTooLong = false;
+    while (true) {
+      if (len >= limit)
+        return null;
+      final int b = readNextByte();
+      if (b == 0) {
+        lastStringBytes = len + 1;
+        return new String(bytes, 0, len, DatabaseFactory.getDefaultCharset());
+      }
+      if (len >= maxLength) {
+        // Too long is told from unterminated only by the message's own end: what is left of it is read, not kept, to see whether
+        // the terminator is in it. A text with no bound (limit) is read to its terminator by the caller
+        statementTextTooLong = limit == Long.MAX_VALUE || hasTerminatorWithin(limit - len - 1);
+        return null;
+      }
+      if (len == bytes.length)
+        bytes = Arrays.copyOf(bytes, (int) Math.min(2L * len, maxLength));
+      bytes[len++] = (byte) b;
+    }
+  }
+
+  /** Reads at most {@code remaining} bytes, keeping none, and tells whether a terminator is among them. */
+  private boolean hasTerminatorWithin(final long remaining) throws IOException {
+    for (long i = 0; i < remaining; i++)
+      if (readNextByte() == 0)
+        return true;
+    return false;
+  }
+
+  private int statementTextLimit() {
+    return server.getConfiguration().getValueAsInteger(GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE);
+  }
+
+  private String statementTooLongMessage() {
+    return "longer than " + statementTextLimit() + " bytes (" + GlobalConfiguration.POSTGRES_MAX_PARAM_SIZE.getKey() + ")";
   }
 
   private void writeString(final String text) throws IOException {

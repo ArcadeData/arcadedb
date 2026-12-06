@@ -3597,7 +3597,7 @@ public enum GlobalConfiguration {
       behaviour where a double-quoted token is a string literal. Default is true""", Boolean.class, true),
 
   POSTGRES_MAX_PARAM_SIZE("arcadedb.postgres.maxParamSize", SCOPE.SERVER,
-      "Maximum size in bytes accepted for a single bind-message parameter value on the Postgres wire protocol. Values declaring a larger size are rejected before allocation. Default is 16MB",
+      "Maximum size in bytes accepted on the Postgres wire protocol for a single bind-message parameter value and for the text of a single statement (Parse and simple Query messages). A parameter declaring a larger size is rejected before allocation, a statement text is read as its bytes arrive and refused once it passes the limit. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
 
   POSTGRES_QUERY_MAX_ROWS("arcadedb.postgres.queryMaxRows", SCOPE.SERVER, """
