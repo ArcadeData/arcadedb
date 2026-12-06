@@ -23,6 +23,10 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.procedures.CypherProcedure;
 import com.arcadedb.query.opencypher.procedures.CypherProcedureRegistry;
 import com.arcadedb.query.opencypher.procedures.db.DbLabels;
+import com.arcadedb.query.opencypher.procedures.db.DbPing;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsClientConfig;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsComponents;
+import com.arcadedb.query.opencypher.procedures.dbms.DbmsInfo;
 import com.arcadedb.query.opencypher.procedures.db.DbPropertyKeys;
 import com.arcadedb.query.opencypher.procedures.db.DbRelationshipTypes;
 import com.arcadedb.query.sql.executor.BasicCommandContext;
@@ -67,11 +71,16 @@ final class BoltSystemProcedures {
   private static final Pattern  WHITESPACE    = Pattern.compile("\\s+");
   private static final Pattern  SHOW_ROUTINES = Pattern.compile(
       "show (?:procedures?|(?:all |built in |user defined )?functions?)(?![a-z0-9_])");
+  private static final Pattern  SHOW_DATABASES = Pattern.compile("show databases?(?![a-z0-9_])");
   private static final Pattern  FOREIGN_CLAUSE = Pattern.compile(
       "(?<![\\w$.])(?:create|merge|set|delete|detach|remove|foreach|call|load|match|optional|union|use|finish|insert|drop|alter|grant|deny|revoke|start|stop|terminate|enable|rename)\\b");
   private static final String   LABELS        = DbLabels.NAME.toLowerCase(Locale.ROOT);
   private static final String   RELATIONSHIPS = DbRelationshipTypes.NAME.toLowerCase(Locale.ROOT);
   private static final String   PROPERTY_KEYS = DbPropertyKeys.NAME.toLowerCase(Locale.ROOT);
+  // The procedures a standalone call of which the Bolt executor answers from the registry (issue #13719), lower-case as the
+  // normalized query is
+  private static final List<String> SYSTEM_PROCEDURES = Stream.of(DbmsComponents.NAME, DbmsInfo.NAME, DbPing.NAME,
+      DbmsClientConfig.NAME).map(name -> name.toLowerCase(Locale.ROOT)).toList();
   // The field each schema procedure yields, lower-case as the normalized query is. A single call is served only
   // when the answer cannot differ from the engine's: no alias, and no projection of anything but that field.
   private static final Map<String, Pattern> SINGLE_TAIL   = Map.of(
@@ -98,13 +107,6 @@ final class BoltSystemProcedures {
       "requestedStatus", "currentStatus", "statusMessage", "default", "home", "constituents");
 
   private static final List<BoltProcedure> BOLT_PROCEDURES = List.of(
-      new BoltProcedure("db.ping", "This procedure can be used by client side tooling to test whether they are correctly connected to a "
-          + "database. The procedure is available in all databases and always returns true. A faulty connection can be detected by not "
-          + "being able to call this procedure.", "READ", List.of("success")),
-      new BoltProcedure("dbms.clientConfig", "Returns the configuration settings of the server that clients may use.", "DBMS",
-          List.of("name", "value")),
-      new BoltProcedure("dbms.components", "List DBMS components and their versions.", "DBMS", List.of("name", "versions", "edition")),
-      new BoltProcedure("dbms.info", "Provides information regarding the DBMS.", "DBMS", List.of("id", "name", "creationDate")),
       new BoltProcedure("dbms.listDatabases", "Lists the databases the current user may access.", "DBMS", DATABASE_COLUMNS),
       new BoltProcedure("dbms.licenseAgreementDetails", "Returns the license agreement the server runs under.", "DBMS",
           List.of("name", "status", "version")),
@@ -166,6 +168,17 @@ final class BoltSystemProcedures {
    */
   static boolean isShowRoutinesQuery(final String normalized) {
     return SHOW_ROUTINES.matcher(normalized).lookingAt();
+  }
+
+  /**
+   * Answers whether the normalized query is a {@code SHOW DATABASE} or {@code SHOW DATABASES} command: those two keywords and not a
+   * longer word that starts with them ({@code SHOW DATABASESX}). What follows them is not looked at here: the name the command
+   * selects and its tail are the engine's grammar to check.
+   *
+   * @param normalized a query normalized by {@link #normalize(String)}
+   */
+  static boolean isShowDatabasesQuery(final String normalized) {
+    return SHOW_DATABASES.matcher(normalized).lookingAt();
   }
 
   /**
@@ -286,8 +299,9 @@ final class BoltSystemProcedures {
   }
 
   /**
-   * Answers whether the normalized query opens with a call to the named Bolt-only system procedure ({@code dbms.*},
-   * {@code db.ping}). Unlike the schema procedures these exist nowhere but in the Bolt interception, so a statement
+   * Answers whether the normalized query opens with a call to the named Bolt-only system procedure ({@code dbms.*}). These
+   * need the connection (its user, its address) and exist nowhere but in the Bolt interception - unlike the schema procedures
+   * and {@link #serveSystemProcedure the ones served from the registry} - so a statement
    * declined here would fail in the engine as an unknown procedure; what follows the call is therefore left to the
    * tail handling (YIELD / WHERE / UNWIND, as Neo4j Browser sends it). Only the anchoring and the token boundary are
    * required (plus no write or further-reading clause in the tail), which is what keeps a mere mention of the name
@@ -393,6 +407,39 @@ final class BoltSystemProcedures {
           "Error serving schema procedure from the registry, leaving the query to the engine", e);
       return null;
     }
+  }
+
+  /**
+   * Serves a standalone call of one of the system procedures out of the registry: {@code dbms.components},
+   * {@code dbms.info}, {@code db.ping} and {@code dbms.clientConfig} (issue #13719).
+   * <p>
+   * These used to exist nowhere but here, with their rows written inline in the Bolt executor, so every other position a
+   * {@code CALL} may stand in - after {@code UNWIND} or {@code WITH}, in a subquery, in a {@code UNION} branch - and every other
+   * protocol answered {@code ProcedureNotFound}. They are registry procedures now, and this answers a standalone call from the
+   * very entry the engine runs, the way it answers the schema procedures, so the two cannot drift apart. It stays an
+   * interception because the standalone form carries the tail handling Neo4j clients rely on (the {@code YIELD ... UNWIND ...}
+   * Spring Data Neo4j sends) and reports the columns of a call that yields no row.
+   * </p>
+   *
+   * @param database   the database the connection is bound to
+   * @param normalized a query normalized by {@link #normalize(String)}
+   *
+   * @return the records to stream, or null when the statement is not a standalone call of one of them, carries arguments (the
+   * registry reports the arity error through the engine), or running the procedure raised anything at all
+   */
+  static Served serveSystemProcedure(final Database database, final String normalized) {
+    for (final String name : SYSTEM_PROCEDURES) {
+      if (!isSystemCall(normalized, name))
+        continue;
+      try {
+        return serveOne(database, normalized, name);
+      } catch (final Exception e) {
+        LogManager.instance().log(BoltSystemProcedures.class, Level.FINE,
+            "Error serving a system procedure from the registry, leaving the query to the engine", e);
+        return null;
+      }
+    }
+    return null;
   }
 
   /**

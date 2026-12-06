@@ -126,8 +126,15 @@ final class SchemaEntryApplier {
     // entries added - an index, which a transaction committed through this node meanwhile then left out of its pages, on every
     // node - until the replay reached them again. Its files, its renames and its document are already there, or superseded:
     // only its pages are applied, which their versions keep idempotent.
+    //
+    // The file-name check is the safeguard for a copy with no creation boundary on record. With one, an entry of an earlier
+    // incarnation never gets here (issue #11919: the state machine skips it), so a file id the copy holds under another name
+    // is the file of THIS incarnation, renamed by a later entry of the stretch being replayed (issue #9762): refusing the id
+    // sent the database to the quarantine at every restart that came after a type rename, on every node of a cluster restarted
+    // together, and with no healthy copy left to resync from.
     final boolean appliedBefore = sm.appliedIndexes.appliedByPreviousSession(decoded.databaseName(), entryIndex)
-        && !createsAFileTheCopyHoldsUnderAnotherName(db, decoded.filesToAdd());
+        && (sm.appliedIndexes.createdIndex(decoded.databaseName()) != null
+        || !createsAFileTheCopyHoldsUnderAnotherName(db, decoded.filesToAdd()));
     if (appliedBefore)
       HALog.log(sm, HALog.DETAILED,
           "Schema entry %d of database '%s' was applied by the previous session: keeping the schema and the files of the copy",
@@ -239,7 +246,7 @@ final class SchemaEntryApplier {
         if (decoded.schemaDelta() != null)
           applySchemaDelta(db, decoded);
         else if (!sealedOnlyEntry && decoded.schemaJson() != null && !decoded.schemaJson().isEmpty())
-          db.getSchema().getEmbedded().update(new JSONObject(decoded.schemaJson()));
+          db.getSchema().getEmbedded().update(LocalSchema.parseSchemaJSON(decoded.schemaJson()));
       }
 
       // File ids this entry wrote pages into. The incremental refresh below re-runs the load hooks of the
@@ -508,7 +515,9 @@ final class SchemaEntryApplier {
         "Applying a %d-char schema delta to database '%s' (leader base version %d, local version %d)",
         delta.deltaJson().length(), db.getName(), delta.baseVersion(), schema.getVersion());
 
-    final JSONObject merged = SchemaDelta.apply(schema.toJSON(), new JSONObject(delta.deltaJson()));
+    // A changed value sits one level deeper in the delta than in the document (under "put" or "merge"), so it is read with one more
+    final JSONObject merged = SchemaDelta.apply(schema.toJSON(),
+        new JSONObject(delta.deltaJson(), LocalSchema.SCHEMA_JSON_NESTING_LIMIT + 1));
 
     // The MERGED document is what this entry publishes, so it - not the empty schemaJson slot - is what the
     // #4083 cross-reference has to look at. Only reached at DETAILED.
@@ -531,7 +540,7 @@ final class SchemaEntryApplier {
       return;
 
     try {
-      final JSONObject root = new JSONObject(schemaJson);
+      final JSONObject root = LocalSchema.parseSchemaJSON(schemaJson);
       if (!root.has("types"))
         return;
       final JSONObject types = root.getJSONObject("types");
@@ -571,6 +580,9 @@ final class SchemaEntryApplier {
    * others. Skipping its file creation and applying its pages would write them into those files whenever their versions line up,
    * so such an entry takes the full apply, whose {@link ArcadeStateMachine#createNewFiles} refuses the id and sends the database
    * to the quarantine and the resync, before any of its pages or its document is applied.
+   * <p>
+   * Asked only for a copy with no creation boundary on record (issue #14578): with one, the state machine has already skipped the
+   * entries of an earlier incarnation, and a file id held under another name is this incarnation's own file, renamed since.
    */
   private static boolean createsAFileTheCopyHoldsUnderAnotherName(final DatabaseInternal db, final Map<Integer, String> filesToAdd) {
     if (filesToAdd == null)
@@ -1059,7 +1071,7 @@ final class SchemaEntryApplier {
     if (schemaJson == null || !(schemaJson.contains(ContinuousAggregateImpl.INVALIDATED_FROM_KEY)
         || schemaJson.contains(ContinuousAggregateImpl.LATE_INVALIDATED_FROM_KEY)))
       return false;
-    final JSONObject aggregates = new JSONObject(schemaJson).getJSONObject("continuousAggregates", null);
+    final JSONObject aggregates = LocalSchema.parseSchemaJSON(schemaJson).getJSONObject("continuousAggregates", null);
     // the key elsewhere in the document (a property or type named after it) is no record: the entry stays a compaction's
     if (aggregates == null)
       return false;
