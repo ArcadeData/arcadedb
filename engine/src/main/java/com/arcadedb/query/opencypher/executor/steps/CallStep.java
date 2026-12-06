@@ -584,11 +584,13 @@ public class CallStep extends AbstractExecutionStep {
       // a conflict is not "no rows" either: it keeps its type, OPTIONAL or not, for Database.transaction(..., retries) (#9487).
       // Nor is a refusal of the heap limits, which says the query asked for too much, not that the call found nothing (#10160)
       throw refusal;
-    } catch (final CommandParsingException clientError) {
+    } catch (final CommandParsingException | UnknownProcedureException clientError) {
       closeAfterFailure(resultStream, clientError);
       // OPTIONAL suppresses "no rows", not "your call is malformed": a wrong argument count or a bad argument type is
       // the same mistake inside OPTIONAL CALL as outside it, and answering null there would hide it behind a result
-      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602).
+      // that looks legitimately empty. Matches Neo4j, where OPTIONAL CALL is about cardinality (issue #5602). So is a
+      // procedure nothing answers, named by the statement a procedure such as apoc.do.when runs: it is not a
+      // CommandParsingException, and it is rethrown as it is too (issue #13808).
       throw clientError;
     } catch (final Exception e) {
       closeAfterFailure(resultStream, e);

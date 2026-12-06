@@ -41,6 +41,7 @@ import com.arcadedb.exception.IndexDropFailedException;
 import com.arcadedb.exception.NeedRetryException;
 import com.arcadedb.exception.QueryNotIdempotentException;
 import com.arcadedb.exception.SchemaException;
+import com.arcadedb.exception.UnknownProcedureException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.graph.GraphTraversalProviderRegistry;
 import com.arcadedb.graph.GraphTraversalProviderRegistry.ViewsPassedOver;
@@ -215,6 +216,10 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // its reason: a wrapper would hide both from every caller that analyzes before executing (an HA follower, apoc.do.when), as
       // the execution path does not (issue #11785). GremlinQueryEngine.analyze() rethrows it the same way
       throw e;
+    } catch (final UnknownProcedureException e) {
+      // The procedure a refused subquery body names, which nothing answers: it keeps its kind too, as the execution reports it
+      // (issue #13808)
+      throw e;
     } catch (final Exception e) {
       throw new CommandParsingException("Error analyzing Cypher query: " + query, e);
     }
@@ -380,8 +385,20 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * is the name (issue #13564). A statement whose names all resolve passes, whatever it writes.
    */
   public static void checkCalledNamesResolve(final ParsedQuery parsed, final Database database) {
-    CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
-    CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.statement(), database);
+    checkCalledNamesResolve(parsed.namespacedFunctionCalls(), parsed.statement(), database);
+  }
+
+  /**
+   * The same for a statement that is not a whole parsed query, such as the body of an {@code EXISTS}, {@code COUNT} or
+   * {@code COLLECT} subquery the parse is about to refuse as a possible write (issue #13808).
+   *
+   * @param namespacedFunctionCalls the namespaced function calls no built-in answers, as written
+   * @param statement               the statement whose {@code CALL} clauses must resolve, nested ones included
+   */
+  public static void checkCalledNamesResolve(final List<String> namespacedFunctionCalls, final CypherStatement statement,
+      final Database database) {
+    CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(namespacedFunctionCalls, database);
+    CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
   }
 
   /**
