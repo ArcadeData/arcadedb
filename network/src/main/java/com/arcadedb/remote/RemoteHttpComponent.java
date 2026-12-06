@@ -1621,7 +1621,7 @@ public class RemoteHttpComponent extends RWLockContext {
         return new RemoteAlreadyExistsException(detail);
       } else if (exception.equals(ConnectException.class.getName())) {
         return new NeedRetryException(detail);
-      } else if ("com.arcadedb.server.ha.ReplicationException".equals(exception)) {
+      } else if ("com.arcadedb.server.ha.raft.ReplicationException".equals(exception)) {
         return new NeedRetryException(detail);
       } else if (exception.equals(NeedRetryException.class.getName())) {
         return new NeedRetryException(detail);
