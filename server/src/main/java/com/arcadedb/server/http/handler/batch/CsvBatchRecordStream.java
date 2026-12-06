@@ -93,11 +93,12 @@ public class CsvBatchRecordStream implements BatchRecordStream {
       return true;
 
     while (true) {
-      final String line = BatchInput.readLine(reader, lineNumber + 1);
+      final String line = reader.readLine();
       if (line == null)
         return false;
 
       lineNumber++;
+      BatchInput.requireValidUtf8(line, lineNumber);
 
       if (line.isBlank()) {
         linesSkipped++;

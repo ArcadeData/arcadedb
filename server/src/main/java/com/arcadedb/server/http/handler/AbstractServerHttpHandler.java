@@ -521,7 +521,15 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
    *                                                before anything reached the engine
    */
   static String decodeRequestBody(final byte[] body) {
-    final Charset charset = DatabaseFactory.getDefaultCharset();
+    return decodeRequestBody(body, DatabaseFactory.getDefaultCharset());
+  }
+
+  /**
+   * The same strict decode for a route that does not go through {@link #parseRequestPayload}: the line-protocol body of the
+   * time series write route, plain or decompressed, was decoded with its own {@code new String(bytes, charset)} and stored
+   * the same replacement characters (issue #14602).
+   */
+  static String decodeRequestBody(final byte[] body, final Charset charset) {
     final String text = new String(body, charset);
     if (text.indexOf('\uFFFD') < 0)
       return text;
@@ -531,7 +539,8 @@ public abstract class AbstractServerHttpHandler implements HttpHandler {
           .decode(ByteBuffer.wrap(body)).toString();
     } catch (final CharacterCodingException error) {
       throw new RequestRefusedBeforeExecutionException(
-          "The request body is not valid " + charset.name() + " text (" + error.getMessage() + "): send JSON as UTF-8", error);
+          "The request body is not valid " + charset.name() + " text (" + error.getMessage() + "): send the body as "
+              + charset.name(), error);
     }
   }
 

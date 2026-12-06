@@ -93,11 +93,12 @@ public class JsonlBatchRecordStream implements BatchRecordStream {
       return true;
 
     while (true) {
-      final String line = BatchInput.readLine(reader, lineNumber + 1);
+      final String line = reader.readLine();
       if (line == null)
         return false;
 
       lineNumber++;
+      BatchInput.requireValidUtf8(line, lineNumber);
 
       // Skip blank lines
       if (line.isBlank()) {
