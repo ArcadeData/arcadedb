@@ -1121,6 +1121,9 @@ final class CypherStepBuilder {
         currentStep = subqueryStep;
         if (!subqueryClause.getInnerStatement().isReadOnly())
           eagerness.observeWriteClause();
+        // A body that runs once per row creates what a MERGE after it looks up for the rows after it (issue #15227)
+        if (subqueryRunsPerRow)
+          eagerness.observeSubqueryCreation(subqueryClause, boundVariables);
         eagerness.observeClause(entry, false, boundVariables);
         // What the subquery returns joins the outer scope, exactly as a CALL's YIELD names do, so a following
         // MATCH can push a predicate that reads one of them into its scan instead of filtering behind it.

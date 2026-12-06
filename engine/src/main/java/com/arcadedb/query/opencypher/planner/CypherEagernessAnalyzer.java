@@ -675,6 +675,146 @@ public final class CypherEagernessAnalyzer {
   }
 
   /**
+   * Folds into the footprint {@link #needsBarrierForCreatedReads} weighs a later MERGE against what a {@code CALL { ... }} subquery
+   * creates: the node labels and relationship types of the CREATE and MERGE clauses of its body, in every branch of a UNION, in a
+   * FOREACH and in a nested subquery. Called only for a subquery that runs once per row: its body runs for one row before the MERGE
+   * after it looks up that row, so streamed, the lookup finds only what the body created for the rows pulled so far ({@code UNWIND
+   * range(1, 250) AS i CALL (i) { CREATE (:C {id: i, g: i % 4}) } MERGE (c:C {g: i % 4}) RETURN count(*)} answered 10626 rows where
+   * Neo4j answers 15626, issue #15227).
+   * <p>
+   * A node that names a variable bound when the clause runs (imported by the subquery, matched or created by an earlier clause of
+   * the body, the variable of a FOREACH) is a reference and creates nothing. A CREATE always creates, so its nodes carry no upsert
+   * key: the exemption of two MERGE clauses by the same key never applies to them. A body that kept no clause order, or that calls
+   * a write procedure, can create anything.
+   *
+   * @param boundVariables the names bound in the outer scope when the subquery runs, which a {@code CALL (*)} imports
+   */
+  public void observeSubqueryCreation(final SubqueryClause subqueryClause, final Set<String> boundVariables) {
+    if (!tracksPropertyReads || subqueryClause == null)
+      return;
+    observeBodyCreation(subqueryClause.getInnerStatement(), importedNames(subqueryClause, boundVariables));
+  }
+
+  /** The names a subquery body starts with: those of {@code CALL (a, b)}, every outer name for {@code CALL (*)}. */
+  private static Set<String> importedNames(final SubqueryClause subqueryClause, final Set<String> boundVariables) {
+    final Set<String> imported = new HashSet<>();
+    if (subqueryClause.getScopeVariables() != null)
+      for (final String name : subqueryClause.getScopeVariables()) {
+        if (!"*".equals(name))
+          imported.add(name);
+        else if (boundVariables != null)
+          imported.addAll(boundVariables);
+      }
+    return imported;
+  }
+
+  private void observeBodyCreation(final CypherStatement body, final Set<String> imported) {
+    if (body == null || body.isReadOnly())
+      return;
+    if (body instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        observeBodyCreation(branch, imported);
+      return;
+    }
+    final List<ClauseEntry> clauses = body.getClausesInOrder();
+    if (clauses == null || clauses.isEmpty()) {
+      observeOpaqueCreation();
+      return;
+    }
+    final Set<String> bound = new HashSet<>(imported);
+    final Set<String> own = new HashSet<>();
+    for (final ClauseEntry clause : clauses) {
+      switch (clause.getType()) {
+      case CREATE, MERGE, FOREACH -> observeCreatingClause(clause, bound);
+      case MATCH -> bindNames(((MatchClause) clause.getClause()).getPathPatterns(), bound, own);
+      case UNWIND -> bindName(((UnwindClause) clause.getClause()).getVariable(), bound, own);
+      case WITH -> projectBodyScope(((WithClause) clause.getClause()).getItems(), bound, own);
+      case CALL -> {
+        final CallClause call = clause.getTypedClause();
+        if (SimpleCypherStatement.isWriteProcedureCall(call))
+          observeOpaqueCreation();
+        bindYielded(call, bound, own);
+      }
+      case SUBQUERY -> {
+        final SubqueryClause nested = clause.getTypedClause();
+        observeBodyCreation(nested.getInnerStatement(), importedNames(nested, bound));
+        // what it returns joins the scope of the body, as the step builder adds it to the outer one
+        final ReturnClause returned = nested.getInnerStatement() != null ? nested.getInnerStatement().getReturnClause() : null;
+        if (returned != null)
+          for (final ReturnClause.ReturnItem item : returned.getReturnItems())
+            if (!item.isStar())
+              bindName(item.getOutputName(), bound, own);
+      }
+      default -> {
+      }
+      }
+    }
+  }
+
+  /** A CREATE, a MERGE or a FOREACH of a subquery body: what it creates joins the footprint, and the names it binds {@code bound}. */
+  private void observeCreatingClause(final ClauseEntry clause, final Set<String> bound) {
+    switch (clause.getType()) {
+    case CREATE -> {
+      final CreateClause create = clause.getTypedClause();
+      if (!create.isEmpty())
+        for (final PathPattern pathPattern : create.getPathPatterns())
+          observeCreatedPattern(pathPattern, bound, false);
+    }
+    case MERGE -> {
+      final MergeClause merge = clause.getTypedClause();
+      // MERGE of one node by its keys, with no action, is the upsert a later MERGE by the same keys may stream behind
+      if (merge.getPathPattern() != null)
+        observeCreatedPattern(merge.getPathPattern(), bound,
+            merge.getPathPattern().isSingleNode() && !merge.hasOnCreateSet() && !merge.hasOnMatchSet());
+    }
+    case FOREACH -> {
+      final ForeachClause foreach = clause.getTypedClause();
+      // the loop variable and what the body creates are names of the body only
+      final Set<String> scope = new HashSet<>(bound);
+      if (foreach.getVariable() != null)
+        scope.add(foreach.getVariable());
+      for (final ClauseEntry inner : foreach.getInnerClauses())
+        observeCreatingClause(inner, scope);
+    }
+    default -> {
+    }
+    }
+  }
+
+  /**
+   * One pattern a CREATE or a MERGE of a subquery body writes: a node that is not bound creates one, and binds its variable for the
+   * rest of the body ({@code CREATE (a:A), (a)-[:R]->(:B)} creates one A).
+   */
+  private void observeCreatedPattern(final PathPattern pathPattern, final Set<String> bound, final boolean upsert) {
+    for (final NodePattern node : pathPattern.getNodes()) {
+      if (isBound(node.getVariable(), bound))
+        continue;
+      final boolean labelled = node.hasLabels() && !node.hasDynamicLabels();
+      mergedNodes.add(new MergedNode(labelled ? new HashSet<>(node.getLabels()) : null, upsert ? upsertKeysOf(node) : null));
+      if (node.getVariable() != null)
+        bound.add(node.getVariable());
+    }
+    for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+      if (isBound(relationship.getVariable(), bound))
+        continue;
+      if (relationship.hasTypes())
+        mergedRelationshipTypes.addAll(relationship.getTypes());
+      else
+        mergesAnyRelationshipType = true;
+      if (relationship.getVariable() != null)
+        bound.add(relationship.getVariable());
+    }
+    if (pathPattern.hasPathVariable())
+      bound.add(pathPattern.getPathVariable());
+  }
+
+  /** What a write the planner cannot see into creates: a node of any label and a relationship of any type. */
+  private void observeOpaqueCreation() {
+    mergedNodes.add(new MergedNode(null, null));
+    mergesAnyRelationshipType = true;
+  }
+
+  /**
    * True when a MERGE needs the barrier in FRONT of it: its pattern looks up a label or a relationship type that a MERGE before it
    * creates for the rows it has handed over, with no barrier since. Cypher runs a clause for every row before the next one
    * starts, so the lookup of each row finds every entity the MERGE before it created. The pull model streams the rows in batches
