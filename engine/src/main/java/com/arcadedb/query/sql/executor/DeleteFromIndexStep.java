@@ -212,6 +212,8 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     if (!"key".equalsIgnoreCase(key.toString())) {
       throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
     }
+    if (!index.supportsOrderedIterations())
+      throw FetchFromIndexStep.rangeNotSupported(index);
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
 
@@ -250,6 +252,9 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
   }
 
   private IndexCursor createCursor(final BinaryCompareOperator operator, final Object operand) {
+    // a HASH index answers an equality by lookup, below, and has no range to give (issue #14523)
+    if (!(operator instanceof EqualsCompareOperator) && !index.supportsOrderedIterations())
+      throw FetchFromIndexStep.rangeNotSupported(index);
     // A bound no integral key equals (12.5, 1e19) is moved onto the key that bounds the same keys, inclusive, or matches none:
     // the index would otherwise truncate or clamp it (issue #9125)
     final byte keyType = integralKeyType();
@@ -271,7 +276,9 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     // Each operator is bounded on the side it needs: the cursor of a one-sided scan has no upper end, so = used to remove every
     // key from the value upwards and <, <= every key from the value in the scan direction instead of the ones below it
     if (operator instanceof EqualsCompareOperator) {
-      return index.range(true, new Object[]{value}, true, new Object[]{value}, true);
+      return index.supportsOrderedIterations() ?
+          index.range(true, new Object[]{value}, true, new Object[]{value}, true) :
+          index.get(new Object[]{value});
     } else if (operator instanceof GeOperator) {
       return index.iterator(true, new Object[]{value}, true);
     } else if (operator instanceof GtOperator) {
