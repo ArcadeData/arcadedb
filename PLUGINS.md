@@ -100,8 +100,8 @@ public class MyPlugin implements ServerPlugin {
   }
 
   @Override
-  public INSTALLATION_PRIORITY getInstallationPriority() {
-    return INSTALLATION_PRIORITY.AFTER_HTTP_ON;
+  public PluginInstallationPriority getInstallationPriority() {
+    return PluginInstallationPriority.AFTER_HTTP_ON;
   }
 }
 ```
@@ -131,7 +131,9 @@ cp target/myplugin-1.0.0.jar $ARCADEDB_HOME/lib/plugins/
 
 ### 5. Start ArcadeDB
 
-The plugin will be automatically discovered and loaded when ArcadeDB starts:
+The plugin is discovered when ArcadeDB starts, and loaded only if it is opted in: name it in `arcadedb.server.plugins`
+(`-Darcadedb.server.plugins=MyPlugin`), or make it return `true` from `isAutoDiscovered(ContextConfiguration)`. A plugin that
+does neither is logged as `Skipping plugin: MyPlugin as not registered in configuration` and never started:
 
 ```bash
 cd $ARCADEDB_HOME
@@ -140,8 +142,9 @@ bin/server.sh
 
 Check the logs for:
 ```
-[INFO] Discovered plugin: myplugin from myplugin-1.0.0.jar
-[INFO] - myplugin plugin started
+[INFO] Discovered plugin class: MyPlugin
+[INFO] Loaded plugin: MyPlugin from myplugin-1.0.0.jar
+[INFO] - MyPlugin plugin started
 ```
 
 ## Plugin Dependencies
@@ -251,9 +254,10 @@ The older `registerAPI(HttpServer, PathHandler)` overload was removed in 26.12.1
 it: a plugin that still implements it starts with none of its routes, and the server logs a `SEVERE` line naming the
 plugin. Move its routes to `registerAPI(HttpServer, PluginRoutes)`.
 
-`HEAD` and `OPTIONS` are methods like any other: a route declared only with `get(...)` answers `HEAD` with 405, as the
-core routes do, and the server answers no CORS preflight on plugin routes. Declare them explicitly
-(`.exact(Methods.HEAD, path, handler)`) for a route that a probe reaches with `HEAD`.
+A route declared with `get(...)` answers `HEAD` too, with the same handler (issue #10384), and the `405` of any other method
+names `GET, HEAD` in `Allow`. `OPTIONS` is a method like any other: the server answers no CORS preflight on plugin routes, so
+it is a `405` unless the plugin declares it. Declare `HEAD` explicitly (`.exact(Methods.HEAD, path, handler)`) for a route
+whose `GET` handler is too expensive for a probe that reaches it with `HEAD`.
 
 A protocol with its own error envelope can replace the default 405 JSON body for one path with
 `onMethodNotAllowed(path, rejection)`, called after that path is declared on the same `PluginRoutes` instance. The
