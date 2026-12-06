@@ -676,9 +676,12 @@ public final class CypherEagernessAnalyzer {
       for (final ReturnClause.ReturnItem item : withClause.getItems())
         CypherExpressionWalker.walk(item.getExpression(), detector);
       // the WHERE, ORDER BY, SKIP and LIMIT of an aggregating WITH run once the aggregation has read every row: only its items are
-      // evaluated per row, the arguments of its aggregations included. Those of any other WITH see the names it projects
+      // evaluated per row, the arguments of its aggregations included. Those of any other WITH see the names bound before it as
+      // well as the ones it projects, the scope WithStep evaluates them against
       if (!withClause.hasAggregations()) {
-        final CypherExpressionWalker.Visitor projected = detector.forClauseEntry(entry);
+        final Set<String> visible = new HashSet<>(detector.boundVariables);
+        visible.addAll(detector.boundPast(entry));
+        final DeletedReadDetector projected = new DeletedReadDetector(visible, List.of(), detector.found);
         if (withClause.getWhereClause() != null)
           CypherExpressionWalker.walk(withClause.getWhereClause().getConditionExpression(), projected);
         final OrderByClause orderBy = withClause.getOrderByClause();
@@ -765,6 +768,7 @@ public final class CypherEagernessAnalyzer {
     public void visitPattern(final PathPattern pattern) {
       if (found[0])
         return;
+      // by identity: the walker hands over the CREATE clause's own pattern instances
       for (final PathPattern created : createdPatterns)
         if (created == pattern)
           return;
