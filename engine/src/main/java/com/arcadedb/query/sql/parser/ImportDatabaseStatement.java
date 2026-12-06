@@ -35,10 +35,13 @@ import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.serializer.json.JSONArray;
+import com.arcadedb.serializer.json.JSONObject;
 
 import java.io.FileNotFoundException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.NoSuchFileException;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -142,7 +145,14 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
         final Map<String, String> settingsToString = new HashMap<>();
         for (final Map.Entry<Expression, Expression> entry : settings.entrySet()) {
           final Object valueResult = entry.getValue().execute((Identifiable) null, context);
-          final String valueStr = valueResult != null ? valueResult.toString() : entry.getValue().toString();
+          // A JSON LITERAL (WITH mapping = {...}) EVALUATES TO A Map OR A List, AND Map.toString() IS NOT JSON ({F=[{@type=a b}]}): THE
+          // IMPORTER'S LENIENT PARSER ONLY READ IT BACK WHEN NO KEY OR VALUE HELD A SPACE, '/', ',', ':', '=', '#', ';' OR A BRACKET, SO
+          // THE EXAMPLE OF THE DOCUMENTATION ("id": "<../ManagerID>") FAILED
+          final String valueStr = valueResult instanceof Map<?, ?> map ?
+              new JSONObject(map).toString() :
+              valueResult instanceof Collection<?> collection ?
+                  new JSONArray(collection).toString() :
+                  valueResult != null ? valueResult.toString() : entry.getValue().toString();
           settingsToString.put(settingName(entry.getKey()), valueStr);
         }
 
