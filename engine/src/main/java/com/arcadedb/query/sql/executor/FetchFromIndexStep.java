@@ -33,6 +33,7 @@ import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IntegralKeyBound;
+import com.arcadedb.index.IntegralKeyBound.RangeBound;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.index.StaleIndexException;
 import com.arcadedb.index.TypeIndex;
@@ -74,7 +75,6 @@ import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.Pair;
 import com.arcadedb.utility.RidHashSet;
 
-import java.time.LocalDate;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -1368,48 +1368,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return mapped;
   }
 
-  /** {@link #mapInexactIntegralBound} outcomes. */
-  private static final int NO_MATCH = -1, BOUND_KEPT = 0, BOUND_MAPPED = 1;
-
-  /**
-   * Maps the last element of {@code key}, in place, when an integral key cannot hold it (issue #9021): to the smallest key above
-   * it for a {@code lower} bound and the largest below it otherwise, both to be read inclusive. The elements before it are an
-   * exact prefix, and one of them no key equals makes the key match nothing.
-   *
-   * @return {@link #NO_MATCH} when no key can match, {@link #BOUND_MAPPED} when the last element was replaced, else
-   * {@link #BOUND_KEPT}
-   */
-  private int mapInexactIntegralBound(final Object[] key, final boolean lower) {
-    if (key.length == 0 || !(index instanceof IndexInternal internalIndex))
-      return BOUND_KEPT;
-    final byte[] keyTypes = internalIndex.getBinaryKeyTypes();
-    if (keyTypes == null)
-      return BOUND_KEPT;
-    for (int i = 0; i < key.length && i < keyTypes.length; i++) {
-      final byte boundType = IntegralKeyBound.boundTypeOf(keyTypes[i]);
-      if (!IntegralKeyBound.isInexact(boundType, key[i]))
-        continue;
-      if (i < key.length - 1)
-        return NO_MATCH;
-      final Object mapped = lower ? IntegralKeyBound.ceilingKey(boundType, key[i]) : IntegralKeyBound.floorKey(boundType, key[i]);
-      if (mapped == null)
-        return NO_MATCH;
-      key[i] = mapped;
-      return BOUND_MAPPED;
-    }
-    return BOUND_KEPT;
-  }
-
-  /** True when the key at {@code position} is BYTE, SHORT, INTEGER or LONG, so a bound in range reads as a long exactly. */
-  private boolean isIntegralKey(final int position) {
-    if (!(index instanceof IndexInternal internalIndex))
-      return false;
-    final byte[] keyTypes = internalIndex.getBinaryKeyTypes();
-    if (keyTypes == null || position >= keyTypes.length)
-      return false;
-    final byte keyType = IntegralKeyBound.boundTypeOf(keyTypes[position]);
-    return keyType == BinaryTypes.TYPE_BYTE || keyType == BinaryTypes.TYPE_SHORT || keyType == BinaryTypes.TYPE_INT
-        || keyType == BinaryTypes.TYPE_LONG;
+  /** The binary key types of the index, or null when they are not known. */
+  private byte[] binaryKeyTypes() {
+    return index instanceof IndexInternal internalIndex ? internalIndex.getBinaryKeyTypes() : null;
   }
 
   /**
@@ -1739,20 +1700,27 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
 
-    final Object[] from = { second.execute((Result) null, context) };
-    final Object[] to = { third.execute((Result) null, context) };
+    // A bound no integral key equals moves onto the key that bounds the same keys, item by item for a composite key (#9021, #14522)
+    final byte[] keyTypes = binaryKeyTypes();
+    final Object[] fromKey = indexKeyOf(index, second.execute((Result) null, context));
+    final Object[] toKey = indexKeyOf(index, third.execute((Result) null, context));
+    if (namesNoKey(keyTypes, fromKey) || namesNoKey(keyTypes, toKey)) {
+      cursor = null;
+      return;
+    }
+    final RangeBound from = IntegralKeyBound.mapRangeBound(keyTypes, fromKey, true, true);
+    final RangeBound to = IntegralKeyBound.mapRangeBound(keyTypes, toKey, false, true);
 
-    if (mapInexactIntegralBound(from, true) == NO_MATCH || mapInexactIntegralBound(to, false) == NO_MATCH
-        || ((from[0] instanceof Number && isIntegralKey(0) || from[0] instanceof LocalDate) && IntegralKeyBound.isEmptyRange(from[0], to[0])))
+    if (from == null || to == null || IntegralKeyBound.isEmptyKeyRange(keyTypes, from.key(), to.key()))
       // no integral key lies between the bounds an inexact bound maps to (#9021)
       cursor = null;
-    else if (!valuesConvertToIndexKeyTypes(from) || !valuesConvertToIndexKeyTypes(to))
+    else if (!valuesConvertToIndexKeyTypes(from.key()) || !valuesConvertToIndexKeyTypes(to.key()))
       // A bound has no defined ordering against the index's declared key type: no indexed row can match (#5900).
       cursor = null;
     else if (isOrderAsc())
-      cursor = index.range(true, from, true, to, true);
+      cursor = index.range(true, from.key(), from.inclusive(), to.key(), to.inclusive());
     else
-      cursor = index.range(false, to, true, from, true);
+      cursor = index.range(false, to.key(), to.inclusive(), from.key(), from.inclusive());
 
     if (cursor != null)
       fetchNextEntry();
@@ -1806,42 +1774,56 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   private IndexCursor createCursor(final BinaryCompareOperator operator, final Object value, final CommandContext context) {
     // TODO: WHAT TO DO WITH ASC ORDER?
 
-    final Object[] values;
-    if (!(value instanceof Object[]))
-      values = new Object[] { value };
-    else
-      values = (Object[]) value;
+    final Object[] values = indexKeyOf(index, value);
 
     // A bound no integral key equals (issue #9021): an equality matches no key, and a range bound moves onto the key that bounds
-    // the same keys, inclusive. Before the conversion check, which refuses a bound past the range of the key type
+    // the same keys, item by item for a composite key (issue #14522). Before the conversion check, which refuses a bound past the
+    // range of the key type
+    final byte[] keyTypes = binaryKeyTypes();
     final boolean lower = operator instanceof GeOperator || operator instanceof GtOperator;
     final boolean upper = operator instanceof LeOperator || operator instanceof LtOperator;
-    final Object[] key = values.clone();
-    final int mapping = mapInexactIntegralBound(key, lower);
-    // an equality on a bound no key equals matches none
-    if (mapping == NO_MATCH || (mapping == BOUND_MAPPED && !(lower || upper)))
+    if (namesNoKey(keyTypes, values))
       return null;
-    // a mapped bound is the key that bounds the same keys inclusively, whatever the operator
-    final boolean boundMapped = mapping == BOUND_MAPPED;
-
-    if (!valuesConvertToIndexKeyTypes(key))
-      // A bound has no defined ordering against the index's declared key type (e.g. a non-numeric String bound on
-      // a numeric column): no indexed row can match, consistent with the row-scan operators (#5900).
-      return null;
-
-    if (operator instanceof EqualsCompareOperator) {
-      return index.get(values);
-    } else if (operator instanceof GeOperator) {
-      return index.iterator(true, key, true);
-    } else if (operator instanceof GtOperator) {
-      return index.iterator(true, key, boundMapped);
-    } else if (operator instanceof LeOperator) {
-      return index.iterator(false, key, true);
-    } else if (operator instanceof LtOperator) {
-      return index.iterator(false, key, boundMapped);
-    } else {
+    if (!(lower || upper)) {
+      if (IntegralKeyBound.hasInexactItem(keyTypes, values) || !valuesConvertToIndexKeyTypes(values))
+        // no key equals it, or it has no defined ordering against the index's declared key type (#5900)
+        return null;
+      if (operator instanceof EqualsCompareOperator)
+        return index.get(values);
       throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
     }
+
+    final RangeBound bound = IntegralKeyBound.mapRangeBound(keyTypes, values, lower,
+        operator instanceof GeOperator || operator instanceof LeOperator);
+    if (bound == null || !valuesConvertToIndexKeyTypes(bound.key()))
+      // No key lies on the bounded side, or the bound has no defined ordering against the index's declared key type (e.g. a
+      // non-numeric String bound on a numeric column): no indexed row can match, consistent with the row-scan operators (#5900).
+      return null;
+    // ascending from a lower bound, descending from an upper one
+    return index.iterator(lower, bound.key(), bound.inclusive());
+  }
+
+  /**
+   * The key a value of an index-target condition ({@code key = value}, a bound, an {@code IN} item) names: an array is the key,
+   * and so is a list on a composite index, one item per indexed property. Any other value, a list on a single-property index
+   * (a whole-value LIST key) included, is one key component. A list read as one component matched no composite key (issue #14522).
+   * An empty list names no item, and stays one component, which no key equals.
+   */
+  static Object[] indexKeyOf(final Index index, final Object value) {
+    if (value instanceof Object[] array)
+      return array;
+    if (value instanceof List<?> list && !list.isEmpty() && index.getPropertyNames().size() > 1)
+      return list.toArray();
+    return new Object[] { value };
+  }
+
+  /**
+   * True when {@code key} has more items than the index has properties: it names no key of the index, as a condition or as a bound,
+   * and the index's key conversion would read a key type past its last one. {@code keyTypes} are the binary key types of the index,
+   * null when not known.
+   */
+  static boolean namesNoKey(final byte[] keyTypes, final Object[] key) {
+    return keyTypes != null && key != null && key.length > keyTypes.length;
   }
 
   /**

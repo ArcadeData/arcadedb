@@ -26,6 +26,7 @@ import com.arcadedb.index.EmptyIndexCursor;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexInternal;
 import com.arcadedb.index.IntegralKeyBound;
+import com.arcadedb.index.IntegralKeyBound.RangeBound;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.*;
@@ -216,28 +217,26 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
     final Expression second = ((BetweenCondition) condition).getSecond();
     final Expression third = ((BetweenCondition) condition).getThird();
 
-    Object secondValue = second.execute((Result) null, context);
-    Object thirdValue = third.execute((Result) null, context);
-
-    // A bound no integral key equals (11.5, 1e19) is moved onto the key that bounds the same keys: the index would otherwise
-    // truncate or clamp it and remove keys outside the range (issue #9125)
-    final byte keyType = integralKeyType();
-    final boolean lowerInexact = IntegralKeyBound.isInexact(keyType, secondValue);
-    final boolean upperInexact = IntegralKeyBound.isInexact(keyType, thirdValue);
-    if (lowerInexact)
-      secondValue = IntegralKeyBound.ceilingKey(keyType, secondValue);
-    if (upperInexact)
-      thirdValue = IntegralKeyBound.floorKey(keyType, thirdValue);
-    if ((lowerInexact || upperInexact) && (secondValue == null || thirdValue == null || IntegralKeyBound.isEmptyRange(secondValue,
-        thirdValue))) {
+    // A bound no integral key equals (11.5, 1e19) is moved onto the key that bounds the same keys, item by item for a composite key
+    // ([1.5, 'x']): the index would otherwise truncate or clamp it and remove keys outside the range (issues #9125, #14522)
+    final byte[] keyTypes = binaryKeyTypes();
+    final Object[] fromKey = FetchFromIndexStep.indexKeyOf(index, second.execute((Result) null, context));
+    final Object[] toKey = FetchFromIndexStep.indexKeyOf(index, third.execute((Result) null, context));
+    if (FetchFromIndexStep.namesNoKey(keyTypes, fromKey) || FetchFromIndexStep.namesNoKey(keyTypes, toKey)) {
+      cursor = new EmptyIndexCursor();
+      return;
+    }
+    final RangeBound from = IntegralKeyBound.mapRangeBound(keyTypes, fromKey, true, true);
+    final RangeBound to = IntegralKeyBound.mapRangeBound(keyTypes, toKey, false, true);
+    if (from == null || to == null || IntegralKeyBound.isEmptyKeyRange(keyTypes, from.key(), to.key())) {
       // no key lies between the bounds
       cursor = new EmptyIndexCursor();
       return;
     }
     if (isOrderAsc())
-      cursor = index.range(true, new Object[]{secondValue}, true, new Object[]{thirdValue}, true);
+      cursor = index.range(true, from.key(), from.inclusive(), to.key(), to.inclusive());
     else
-      cursor = index.range(false, new Object[]{thirdValue}, true, new Object[]{secondValue}, true);
+      cursor = index.range(false, to.key(), to.inclusive(), from.key(), from.inclusive());
   }
 
   private void processBinaryCondition() {
@@ -251,49 +250,37 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
   }
 
   private IndexCursor createCursor(final BinaryCompareOperator operator, final Object operand) {
-    // A bound no integral key equals (12.5, 1e19) is moved onto the key that bounds the same keys, inclusive, or matches none:
-    // the index would otherwise truncate or clamp it (issue #9125)
-    final byte keyType = integralKeyType();
-    Object value = operand;
-    boolean inexact = false;
-    if (IntegralKeyBound.isInexact(keyType, operand)) {
-      inexact = true;
-      if (operator instanceof EqualsCompareOperator)
-        return new EmptyIndexCursor();
-      else if (operator instanceof GeOperator || operator instanceof GtOperator)
-        value = IntegralKeyBound.ceilingKey(keyType, value);
-      else if (operator instanceof LeOperator || operator instanceof LtOperator)
-        value = IntegralKeyBound.floorKey(keyType, value);
-      if (value == null)
-        return new EmptyIndexCursor();
-    }
+    // A key with an item no integral key equals (12.5, 1e19, [1.5, 'x']) matches none, and such a bound is moved onto the key that
+    // bounds the same keys: the index would otherwise truncate or clamp it (issues #9125, #14522). The same mapping the SELECT of
+    // the index target applies (FetchFromIndexStep), so the two cannot answer for different keys
+    final Object[] key = FetchFromIndexStep.indexKeyOf(index, operand);
+    final byte[] keyTypes = binaryKeyTypes();
+    if (FetchFromIndexStep.namesNoKey(keyTypes, key))
+      return new EmptyIndexCursor();
 
     // The scan direction is irrelevant to a delete, so the order the step was built with is not consulted here.
     // Each operator is bounded on the side it needs: the cursor of a one-sided scan has no upper end, so = used to remove every
     // key from the value upwards and <, <= every key from the value in the scan direction instead of the ones below it
     if (operator instanceof EqualsCompareOperator) {
-      return index.range(true, new Object[]{value}, true, new Object[]{value}, true);
-    } else if (operator instanceof GeOperator) {
-      return index.iterator(true, new Object[]{value}, true);
-    } else if (operator instanceof GtOperator) {
-      return index.iterator(true, new Object[]{value}, inexact);
-    } else if (operator instanceof LeOperator) {
-      return index.iterator(false, new Object[]{value}, true);
-    } else if (operator instanceof LtOperator) {
-      return index.iterator(false, new Object[]{value}, inexact);
-    } else {
-      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+      if (IntegralKeyBound.hasInexactItem(keyTypes, key))
+        return new EmptyIndexCursor();
+      return index.range(true, key, true, key, true);
     }
+    final boolean lower = operator instanceof GeOperator || operator instanceof GtOperator;
+    if (!lower && !(operator instanceof LeOperator || operator instanceof LtOperator))
+      throw new CommandExecutionException("search for index for " + condition + " is not supported yet");
+
+    final RangeBound bound = IntegralKeyBound.mapRangeBound(keyTypes, key, lower,
+        operator instanceof GeOperator || operator instanceof LeOperator);
+    if (bound == null)
+      return new EmptyIndexCursor();
+    // ascending from a lower bound, descending from an upper one
+    return index.iterator(lower, bound.key(), bound.inclusive());
   }
 
-  /** The binary type of the first key of the index, or -1 when the key types are not known. */
-  private byte integralKeyType() {
-    if (index instanceof IndexInternal internalIndex) {
-      final byte[] keyTypes = internalIndex.getBinaryKeyTypes();
-      if (keyTypes != null && keyTypes.length > 0)
-        return IntegralKeyBound.boundTypeOf(keyTypes[0]);
-    }
-    return -1;
+  /** The binary key types of the index, or null when they are not known. */
+  private byte[] binaryKeyTypes() {
+    return index instanceof IndexInternal internalIndex ? internalIndex.getBinaryKeyTypes() : null;
   }
 
   protected boolean isOrderAsc() {
