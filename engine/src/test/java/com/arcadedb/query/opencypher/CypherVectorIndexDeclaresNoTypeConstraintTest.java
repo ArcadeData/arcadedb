@@ -32,7 +32,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * A vector index declares its property as an array of floats; that declaration is part of the index, not a property type constraint, as in
  * Neo4j where the index creates no constraint. It was listed as {@code constraint_<Label>_<property>_type} and could not be dropped while
- * the index existed, so a tool that clears the schema by dropping every constraint and then every index (neomodel's test fixtures) failed.
+ * the index existed, so a tool that clears the schema by dropping every constraint and then every index (neomodel's test fixtures) failed
+ * (issue #14412, fixed with #13725, whose {@code Issue13725VectorIndexDeclarationTest} this class completes: relationship vector index,
+ * the clearing order, NOT NULL and storage settings over the declaration).
  */
 class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
   private static final String OPTIONS = " OPTIONS {indexConfig: {`vector.dimensions`: 3, `vector.similarity_function`: 'cosine'}}";
@@ -45,6 +47,11 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
     assertThat(constraintNames()).isEmpty();
     // what a clearing tool does: drop what SHOW CONSTRAINTS lists (nothing), then the indexes
     cypher("DROP CONSTRAINT constraint_VCN_embedding_type IF EXISTS");
+    cypher("DROP CONSTRAINT constraint_VCR_embedding_type IF EXISTS");
+    // without IF EXISTS the generated name is no constraint, as in Neo4j, and the declaration under the index is untouched
+    assertThatThrownBy(() -> cypher("DROP CONSTRAINT constraint_VCN_embedding_type")).rootCause()
+        .hasMessageContaining("No such constraint");
+    assertThat(database.getSchema().getType("VCN").existsProperty("embedding")).isTrue();
     cypher("DROP INDEX vn");
     cypher("DROP INDEX vr");
 
@@ -85,33 +92,33 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
   }
 
   @Test
-  void aDeclarationKeptWhenItsIndexWasDroppedIsNotTheDeclarationOfTheNextIndex() {
+  void aDeclarationHandedToAConstraintGoesWithThatConstraintAndTheNextIndexMakesItsOwn() {
     cypher("CREATE VECTOR INDEX vk1 FOR (n:VCK) ON n.embedding" + OPTIONS);
     cypher("CREATE CONSTRAINT vkc FOR (n:VCK) REQUIRE n.embedding IS :: VECTOR<FLOAT32>(3)");
     cypher("DROP INDEX vk1");
+    // the constraint inherited the declaration: dropping it leaves nothing behind, as in Neo4j
     cypher("DROP CONSTRAINT vkc");
-    // nothing records the declaration any more: it is listed, as a declaration nobody's index made
-    assertThat(constraintNames()).containsExactly("constraint_VCK_embedding_type");
+    assertThat(constraintNames()).isEmpty();
+    assertThat(database.getSchema().getType("VCK").existsProperty("embedding")).isFalse();
 
-    // a vector index created later over it did not make it, so it is neither hidden nor given back with that index
+    // a vector index created later declares the property again, for itself: not listed, given back with that index
     cypher("CREATE VECTOR INDEX vk2 FOR (n:VCK) ON n.embedding" + OPTIONS);
-    assertThat(constraintNames()).containsExactly("constraint_VCK_embedding_type");
+    assertThat(constraintNames()).isEmpty();
     cypher("DROP INDEX vk2");
-    assertThat(database.getSchema().getType("VCK").existsProperty("embedding")).isTrue();
-    assertThat(constraintNames()).containsExactly("constraint_VCK_embedding_type");
+    assertThat(database.getSchema().getType("VCK").existsProperty("embedding")).isFalse();
+    assertThat(constraintNames()).isEmpty();
   }
 
   @Test
-  void droppingAnotherIndexNeverGivesBackTheDeclarationOfAVectorIndex() {
-    cypher("CREATE VECTOR INDEX vo1 FOR (n:VCO) ON n.embedding" + OPTIONS);
-    cypher("CREATE CONSTRAINT voc FOR (n:VCO) REQUIRE n.embedding IS :: VECTOR<FLOAT32>(3)");
-    cypher("DROP INDEX vo1");
-    cypher("DROP CONSTRAINT voc");
+  void droppingAnotherIndexNeverGivesBackADeclarationItDidNotMake() {
+    database.command("sql", "CREATE VERTEX TYPE VCO").close();
+    database.command("sql", "CREATE PROPERTY VCO.embedding ARRAY_OF_FLOATS").close();
 
     cypher("CREATE INDEX vor FOR (n:VCO) ON (n.embedding)");
     cypher("DROP INDEX vor");
 
     assertThat(database.getSchema().getType("VCO").existsProperty("embedding")).isTrue();
+    assertThat(constraintNames()).containsExactly("constraint_VCO_embedding_type");
   }
 
   @Test
@@ -185,30 +192,33 @@ class CypherVectorIndexDeclaresNoTypeConstraintTest extends TestHelper {
   }
 
   @Test
-  void aNotNullConstraintKeepsTheDeclarationWhenTheIndexIsDroppedFirst() {
+  void aNotNullConstraintInheritsTheDeclarationWhenTheIndexIsDroppedFirst() {
     cypher("CREATE VECTOR INDEX vnf FOR (n:VCNF) ON n.embedding" + OPTIONS);
     cypher("CREATE CONSTRAINT nnf FOR (n:VCNF) REQUIRE n.embedding IS NOT NULL");
 
-    // the declaration carries the existence requirement, so it stays and is listed again
+    // the existence constraint still needs the declaration: it stays, as part of that constraint, and no type constraint shows up
     cypher("DROP INDEX vnf");
     assertThat(database.getSchema().getType("VCNF").existsProperty("embedding")).isTrue();
-    assertThat(constraintNames()).containsExactly("constraint_VCNF_embedding_type", "nnf");
+    assertThat(constraintNames()).containsExactly("nnf");
 
+    // nothing is left once the constraint goes, as in Neo4j
     cypher("DROP CONSTRAINT nnf");
-    cypher("DROP CONSTRAINT constraint_VCNF_embedding_type");
+    assertThat(constraintNames()).isEmpty();
     assertThat(database.getSchema().getType("VCNF").existsProperty("embedding")).isFalse();
   }
 
   @Test
-  void aDeclarationWithACompressionSettingIsListedAndKeptWhenTheIndexIsDropped() {
+  void aDeclarationWithACompressionSettingIsKeptAndListedOnceTheIndexIsDropped() {
     cypher("CREATE VECTOR INDEX vz FOR (n:VCZ) ON n.embedding" + OPTIONS);
     assertThat(constraintNames()).isEmpty();
 
-    // something besides its type was set on it: no type constraint shows that, so the declaration is listed, and it is not the index's to take away
+    // a storage setting does not make the declaration a constraint: it is still the index's while the index exists
     database.getSchema().getType("VCZ").getProperty("embedding").setCompression("fast");
-    assertThat(constraintNames()).containsExactly("constraint_VCZ_embedding_type");
+    assertThat(constraintNames()).isEmpty();
 
+    // but the index cannot take it back with the setting on it: it stays, and is listed as the declaration it now is
     cypher("DROP INDEX vz");
+    assertThat(constraintNames()).containsExactly("constraint_VCZ_embedding_type");
     assertThat(database.getSchema().getType("VCZ").existsProperty("embedding")).isTrue();
     assertThat(database.getSchema().getType("VCZ").getProperty("embedding").getCompression()).isEqualTo("fast");
   }
