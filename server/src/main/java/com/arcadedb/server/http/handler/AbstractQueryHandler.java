@@ -844,19 +844,41 @@ public abstract class AbstractQueryHandler extends DatabaseAbstractHandler {
     return false;
   }
 
-  protected Object mapParams(Map<String, Object> paramMap) {
-    if (paramMap != null) {
-      if (!paramMap.isEmpty() && paramMap.containsKey("0")) {
-        // ORDINAL
-        final Object[] array = new Object[paramMap.size()];
-        for (int i = 0; i < array.length; ++i) {
-          array[i] = paramMap.get("" + i);
-        }
-        return array;
-      }
-    } else
-      paramMap = Collections.emptyMap();
-    return paramMap;
+  /**
+   * Returns the parameters as the positional {@code Object[]} the Java remote client means by a map keyed exactly {@code "0"} to
+   * {@code "n-1"}, otherwise as the map itself. A map that mixes {@code "0"} with other keys, or has a gap, used to become an array
+   * of {@code size()} slots, so a named key was bound to {@code null} and a key past the size was lost without a word (issue
+   * #14924); as a map, the engine binds {@code ?} from {@code "0"} and refuses a placeholder with no key (#11098). An openCypher
+   * array is read as name/value pairs, so one that cannot be pairs ({@code {"0": 1}} for {@code $0}) is passed as the map too.
+   */
+  protected Object mapParams(final String language, final Map<String, Object> paramMap) {
+    if (paramMap == null)
+      return Collections.emptyMap();
+
+    final int size = paramMap.size();
+    if (size == 0)
+      return paramMap;
+
+    final Object[] array = new Object[size];
+    for (int i = 0; i < size; ++i) {
+      final String key = String.valueOf(i);
+      if (!paramMap.containsKey(key))
+        return paramMap;
+      array[i] = paramMap.get(key);
+    }
+
+    if (("opencypher".equalsIgnoreCase(language) || "cypher".equalsIgnoreCase(language)) && !isNameValuePairs(array))
+      return paramMap;
+    return array;
+  }
+
+  private static boolean isNameValuePairs(final Object[] array) {
+    if (array.length % 2 != 0)
+      return false;
+    for (int i = 0; i < array.length; i += 2)
+      if (!(array[i] instanceof String))
+        return false;
+    return true;
   }
 
   /**
