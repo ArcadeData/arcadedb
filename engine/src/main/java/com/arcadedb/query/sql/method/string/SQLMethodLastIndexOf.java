@@ -22,6 +22,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * @author Luca Garulli (l.garulli--(at)--arcadedata.com)
@@ -42,7 +43,7 @@ public class SQLMethodLastIndexOf extends AbstractSQLMethod {
 
     final String toFind = params[0].toString();
     // The result and the start index count Unicode code points, and a match never begins or ends inside a surrogate pair (issue #10248)
-    return CypherFunctionHelper.lastIndexOfCodePoints(value.toString(), toFind,
+    return CypherFunctionHelper.lastIndexOfCodePoints(SQLMethodAsString.toText(value), toFind,
         params.length > 1 ? indexArgument(params[1], "from-index") : Integer.MAX_VALUE);
   }
 }

@@ -22,6 +22,7 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
+import com.arcadedb.query.sql.method.conversion.SQLMethodAsString;
 
 /**
  * @author Johann Sorel (Geomatys)
@@ -44,6 +45,6 @@ public class SQLMethodIndexOf extends AbstractSQLMethod {
     final int startIndex = params.length > 1 ? indexArgument(params[1], "from-index") : 0;
 
     // The result and the start index count Unicode code points, and a match never begins or ends inside a surrogate pair (issue #10248)
-    return CypherFunctionHelper.indexOfCodePoints(value.toString(), toFind, startIndex);
+    return CypherFunctionHelper.indexOfCodePoints(SQLMethodAsString.toText(value), toFind, startIndex);
   }
 }
