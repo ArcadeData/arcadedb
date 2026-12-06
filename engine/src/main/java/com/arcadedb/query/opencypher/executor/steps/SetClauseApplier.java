@@ -652,18 +652,29 @@ public final class SetClauseApplier {
       final CommandContext context) {
     if (!(result instanceof ResultInternal row) || writtenDocs.isEmpty() && !WrittenCopy.resolves(context))
       return;
-    final UnaryOperator<Document> latest = doc -> {
-      final MutableDocument written = doc.getIdentity() != null ? writtenDocs.get(doc.getIdentity()) : null;
-      return written != null ? written : WrittenCopy.of(doc);
-    };
+    // Built only for a row that binds a path: the commonest row binds nodes and relationships only, and pays no allocation
+    UnaryOperator<Document> latest = null;
     for (final String name : result.getPropertyNames()) {
       final Object value = result.getProperty(name);
-      if (value instanceof Document || value instanceof TraversalPath) {
-        final Object live = RowAliases.liveValue(value, latest);
-        if (live != value) // NOPMD: liveValue answers the value itself, by identity, when nothing in it was stale
-          row.setProperty(name, live);
-      }
+      final Object live;
+      if (value instanceof Document doc)
+        live = latestWritten(doc, writtenDocs);
+      else if (value instanceof TraversalPath path) {
+        if (latest == null)
+          latest = doc -> latestWritten(doc, writtenDocs);
+        live = path.withRecords(latest);
+      } else
+        continue;
+      if (live != value) // NOPMD: both answer the value itself, by identity, when nothing in it was stale
+        row.setProperty(name, live);
     }
+  }
+
+  /** The copy of {@code doc} this clause wrote and has not saved yet, else the one the transaction wrote, else {@code doc}. */
+  private static Document latestWritten(final Document doc, final Map<RID, MutableDocument> writtenDocs) {
+    final RID rid = doc.getIdentity();
+    final MutableDocument written = rid != null && !writtenDocs.isEmpty() ? writtenDocs.get(rid) : null;
+    return written != null ? written : WrittenCopy.of(doc);
   }
 
   /**
