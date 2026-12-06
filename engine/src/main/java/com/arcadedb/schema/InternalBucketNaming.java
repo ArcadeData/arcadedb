@@ -113,6 +113,15 @@ public class InternalBucketNaming {
   }
 
   /**
+   * Whether the name is shaped like a bucket the engine fills with the records of the edge lists (the segments of a vertex bucket's
+   * two edge-list buckets and the stripe pool of a promoted super-node), which are not records of the application: the record
+   * listeners are not told about them.
+   */
+  public static boolean holdsEdgeListRecords(final String bucketName) {
+    return isEdgeListBucketName(bucketName) || bucketName.contains(Convention.SUPER_NODE_STRIPE.suffix());
+  }
+
+  /**
    * Whether the name is shaped like an external-property bucket's. Used to warn a user creating a bucket that would
    * collide with the pairing before the collision turns into a {@code SchemaException} on a later property change.
    */
