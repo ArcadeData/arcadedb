@@ -191,12 +191,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * {@code get} collects its entries before it returns. It costs two reads of a counter, and no copy of the sub-index list.
    */
   public IndexCursor getForQuery(final Object[] keys) {
-    if (!isReadyForQueries())
-      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped");
-
-    final long changesBefore = subIndexChanges.get();
-    if ((changesBefore & 1) != 0)
-      throw new StaleIndexException("Index '" + getName() + "' is being changed by a concurrent DDL");
+    final long changesBefore = changesBeforeQuery();
     final IndexCursor cursor;
     try {
       cursor = get(keys);
@@ -240,12 +235,7 @@ public class TypeIndex implements RangeIndex, IndexInternal {
    * MERGE holds them all to decide whether to create). A reader that can stop early streams {@link #range} instead.
    */
   public IndexCursor prefixForQuery(final Object[] prefix) {
-    if (!isReadyForQueries())
-      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped");
-
-    final long changesBefore = subIndexChanges.get();
-    if ((changesBefore & 1) != 0)
-      throw new StaleIndexException("Index '" + getName() + "' is being changed by a concurrent DDL");
+    final long changesBefore = changesBeforeQuery();
     final List<IndexCursorEntry> entries = new ArrayList<>();
     try (final IndexCursor cursor = range(true, prefix, true, prefix, true)) {
       while (cursor.hasNext()) {
@@ -292,13 +282,22 @@ public class TypeIndex implements RangeIndex, IndexInternal {
     return openForQuery(() -> iterator(ascendingOrder, fromKeys, inclusive));
   }
 
-  private IndexCursor openForQuery(final Supplier<IndexCursor> opener) {
-    if (!isReadyForQueries())
-      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped");
-
+  /**
+   * The value of the sub-index change counter a guarded read starts on, refusing an index that is not ready or is being changed.
+   * Read BEFORE the readiness check: a sub-index taken away between the two would otherwise be read past, as the generation of an
+   * index already missing it is the one every later check compares with, and the read would come back short with no error.
+   */
+  private long changesBeforeQuery() {
     final long changesBefore = subIndexChanges.get();
     if ((changesBefore & 1) != 0)
       throw new StaleIndexException("Index '" + getName() + "' is being changed by a concurrent DDL");
+    if (!isReadyForQueries())
+      throw new StaleIndexException("Index '" + getName() + "' is not ready for queries: it is being built, rebuilt or dropped");
+    return changesBefore;
+  }
+
+  private IndexCursor openForQuery(final Supplier<IndexCursor> opener) {
+    final long changesBefore = changesBeforeQuery();
     final GuardedIndexCursor guarded;
     try {
       guarded = new GuardedIndexCursor(this, opener.get(), changesBefore);
