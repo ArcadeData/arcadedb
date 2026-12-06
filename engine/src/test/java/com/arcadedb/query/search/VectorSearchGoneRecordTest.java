@@ -117,4 +117,48 @@ class VectorSearchGoneRecordTest extends TestHelper {
     for (int i = 0; i < results.length(); i++)
       assertThat(results.getJSONObject(i).getString("rid")).isNotEqualTo(gone.toString());
   }
+
+  /**
+   * Issue #14881: the record ranked first is deleted, and an insert takes its RID, before its row is serialized. The service answered
+   * the inserted record's properties under the distance of the one ranked; it skips the row as a stale hit.
+   */
+  @Test
+  void aRankedRecordWhoseRidAnInsertTookBeforeItsRowIsSerializedIsSkipped() {
+    database.command("sql", "CREATE VERTEX TYPE Doc BUCKETS 1");
+    database.command("sql", "CREATE PROPERTY Doc.v ARRAY_OF_FLOATS");
+    database.command("sql", "CREATE INDEX ON Doc (v) LSM_VECTOR METADATA { dimensions: 4, similarity: 'EUCLIDEAN' }");
+    database.transaction(() -> {
+      for (int i = 0; i < 5; i++)
+        database.newVertex("Doc").set("pid", i).set("v", new float[] { i, 1f, 0f, 0f }).save();
+    });
+
+    final int k = 5;
+    // the query is the vector of the record created last, so the nearest row is of the slot the next insert takes
+    final JSONObject args = new JSONObject().put("indexName", "Doc[v]").put("queryVector", new JSONArray(List.of(4.0, 1.0, 0.0, 0.0))).put("k", k);
+    final VectorLeg.VectorLegQuery leg = VectorLeg.build(database, args, "indexName", k);
+
+    final List<Result> rows = new ArrayList<>();
+    try (final ResultSet resultSet = database.query("sql", leg.sql(), leg.parameters())) {
+      while (resultSet.hasNext())
+        rows.add(resultSet.next());
+    }
+    assertThat(rows).hasSize(k);
+
+    final RID ranked = VectorLeg.toRID(rows.getFirst().getProperty("@rid"));
+    database.transaction(() -> database.lookupByRID(ranked, true).asVertex().delete());
+    final RID[] taken = new RID[1];
+    database.transaction(() -> taken[0] = database.newVertex("Doc").set("pid", 99).set("v", new float[] { 100f, 0f, 0f, 0f }).save().getIdentity());
+    // self-check: the insert took the RID of the record the search ranked
+    assertThat(taken[0]).isEqualTo(ranked);
+
+    final JSONArray results = new JSONArray();
+    for (final Result row : rows)
+      VectorSearch.appendResult(database, row, false, serializer(), results);
+
+    assertThat(results.length()).isEqualTo(k - 1);
+    for (int i = 0; i < results.length(); i++) {
+      assertThat(results.getJSONObject(i).getString("rid")).isNotEqualTo(ranked.toString());
+      assertThat(results.getJSONObject(i).getJSONObject("properties").getInt("pid")).isNotEqualTo(99);
+    }
+  }
 }
