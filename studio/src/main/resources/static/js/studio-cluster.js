@@ -642,7 +642,7 @@ function verifyDatabase(databaseName) {
       html += '</tbody></table>';
     }
     html += '</div>';
-    globalAlert("Consistency: " + escapeHtml(databaseName), html, ok ? "success" : "warning");
+    globalAlert("Consistency: " + databaseName, html, ok ? "success" : "warning");
   })
   .fail(function(jqXHR) { globalNotifyError(jqXHR.responseText); });
 }
