@@ -170,7 +170,11 @@ public class SubqueryStep extends AbstractExecutionStep {
     return collectImportingWithVariables(clause.getInnerStatement());
   }
 
-  private static Set<String> collectImportingWithVariables(final CypherStatement statement) {
+  /**
+   * The outer variables the importing {@code WITH} that opens {@code statement} imports, or {@code null} for an importing
+   * {@code WITH *}, which imports every outer variable. Shared with the planner, which decides what such a body reads.
+   */
+  public static Set<String> collectImportingWithVariables(final CypherStatement statement) {
     if (statement instanceof UnionStatement union) {
       final Set<String> combined = new LinkedHashSet<>();
       for (final CypherStatement branch : union.getQueries()) {

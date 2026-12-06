@@ -58,6 +58,7 @@ import com.arcadedb.query.opencypher.ast.UnwindClause;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.ast.WhereClause;
 import com.arcadedb.query.opencypher.ast.WithClause;
+import com.arcadedb.query.opencypher.executor.steps.SubqueryStep;
 import com.arcadedb.query.opencypher.parser.CypherExpressionWalker;
 
 import java.util.AbstractSet;
@@ -670,6 +671,25 @@ public final class CypherEagernessAnalyzer {
     if (!deletePending || entry == null)
       return false;
     final DeletedReadDetector detector = new DeletedReadDetector(boundVariables, createdPatterns(entry), new boolean[1]);
+    if (entry.getType() == ClauseEntry.ClauseType.WITH) {
+      final WithClause withClause = entry.getTypedClause();
+      for (final ReturnClause.ReturnItem item : withClause.getItems())
+        CypherExpressionWalker.walk(item.getExpression(), detector);
+      // the WHERE, ORDER BY, SKIP and LIMIT of an aggregating WITH run once the aggregation has read every row: only its items are
+      // evaluated per row, the arguments of its aggregations included. Those of any other WITH see the names it projects
+      if (!withClause.hasAggregations()) {
+        final CypherExpressionWalker.Visitor projected = detector.forClauseEntry(entry);
+        if (withClause.getWhereClause() != null)
+          CypherExpressionWalker.walk(withClause.getWhereClause().getConditionExpression(), projected);
+        final OrderByClause orderBy = withClause.getOrderByClause();
+        if (orderBy != null && orderBy.getItems() != null)
+          for (final OrderByClause.OrderByItem item : orderBy.getItems())
+            CypherExpressionWalker.walk(item.getExpressionAST(), projected);
+        CypherExpressionWalker.walk(withClause.getSkip(), projected);
+        CypherExpressionWalker.walk(withClause.getLimit(), projected);
+      }
+      return detector.found[0];
+    }
     CypherExpressionWalker.walk(entry, detector);
     return detector.found[0];
   }
@@ -692,8 +712,9 @@ public final class CypherEagernessAnalyzer {
     final WhereClause where = statement.getWhereClause();
     if (where != null && where.getConditionExpression() != null)
       CypherExpressionWalker.walk(where.getConditionExpression(), detector);
+    // the ORDER BY of an aggregating RETURN sorts the groups, once the aggregation has read every row
     final OrderByClause orderBy = statement.getOrderByClause();
-    if (orderBy != null && orderBy.getItems() != null)
+    if (orderBy != null && orderBy.getItems() != null && (returnClause == null || !returnClause.hasAggregations()))
       for (final OrderByClause.OrderByItem item : orderBy.getItems())
         CypherExpressionWalker.walk(item.getExpressionAST(), detector);
     return detector.found[0];
@@ -709,18 +730,30 @@ public final class CypherEagernessAnalyzer {
 
   /**
    * Finds a pattern that reads more of the graph than the bound nodes its row carries: one with a relationship, or with a node no
-   * bound name refers to. Entering a clause of a nested statement re-binds it to the patterns that clause creates, and entering a
-   * {@code CALL} body to the names the body imports. The one-element array is shared by every detector of one walk.
+   * bound name refers to. Entering a clause of a nested statement re-binds it to the patterns that clause creates and to the names
+   * bound past it (the projection of a {@code WITH}, the variable of an {@code UNWIND}), and entering a {@code CALL} body to the
+   * names the body imports. The one-element array is shared by every detector of one walk.
    */
   private static final class DeletedReadDetector implements CypherExpressionWalker.Visitor {
     private final Set<String>       boundVariables;
     private final List<PathPattern> createdPatterns;
     private final boolean[]         found;
+    /**
+     * The outer names a {@code CALL} body with no scope clause can import through the {@code WITH} that opens it, until the walk
+     * enters the body (each branch of a {@code UNION} body on its own); null everywhere else.
+     */
+    private final Set<String>       importable;
 
     private DeletedReadDetector(final Set<String> boundVariables, final List<PathPattern> createdPatterns, final boolean[] found) {
+      this(boundVariables, createdPatterns, found, null);
+    }
+
+    private DeletedReadDetector(final Set<String> boundVariables, final List<PathPattern> createdPatterns, final boolean[] found,
+        final Set<String> importable) {
       this.boundVariables = boundVariables != null ? boundVariables : Set.of();
       this.createdPatterns = createdPatterns;
       this.found = found;
+      this.importable = importable;
     }
 
     @Override
@@ -749,19 +782,66 @@ public final class CypherEagernessAnalyzer {
     @Override
     public CypherExpressionWalker.Visitor forClauseEntry(final ClauseEntry entry) {
       final List<PathPattern> created = createdPatterns(entry);
-      return created.isEmpty() && createdPatterns.isEmpty() ? this : new DeletedReadDetector(boundVariables, created, found);
+      final Set<String> bound = boundPast(entry);
+      return created.isEmpty() && createdPatterns.isEmpty() && bound == boundVariables ?
+          this :
+          new DeletedReadDetector(bound, created, found);
+    }
+
+    /**
+     * The names bound once {@code entry} has run: a {@code WITH} keeps only what it projects ({@code WITH *} what was bound as well),
+     * an {@code UNWIND} adds its variable. Every other clause keeps the names as they are: what a MATCH binds is a read of its own,
+     * found when its pattern is visited, and what a CREATE binds is only left unbound, which can cost a barrier but never misses one.
+     */
+    private Set<String> boundPast(final ClauseEntry entry) {
+      if (entry.getType() == ClauseEntry.ClauseType.WITH) {
+        final WithClause withClause = entry.getTypedClause();
+        final Set<String> projected = new HashSet<>();
+        for (final ReturnClause.ReturnItem item : withClause.getItems()) {
+          if (item.isStar())
+            projected.addAll(boundVariables);
+          else
+            projected.add(item.getOutputName());
+        }
+        return projected;
+      }
+      if (entry.getType() == ClauseEntry.ClauseType.UNWIND) {
+        final String variable = ((UnwindClause) entry.getTypedClause()).getVariable();
+        if (variable == null || boundVariables.contains(variable))
+          return boundVariables;
+        final Set<String> unwound = new HashSet<>(boundVariables);
+        unwound.add(variable);
+        return unwound;
+      }
+      return boundVariables;
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      if (importable == null || statement instanceof UnionStatement)
+        return this;
+      // a CALL body with no scope clause sees what the importing WITH that opens it imports, as SubqueryStep does
+      final Set<String> imports = SubqueryStep.collectImportingWithVariables(statement);
+      if (imports == null)
+        return new DeletedReadDetector(importable, List.of(), found);
+      final Set<String> imported = new HashSet<>();
+      for (final String name : imports)
+        if (importable.contains(name))
+          imported.add(name);
+      return new DeletedReadDetector(imported, List.of(), found);
     }
 
     @Override
     public CypherExpressionWalker.Visitor forCallSubquery(final SubqueryClause clause) {
       final List<String> scope = clause.getScopeVariables();
-      if (scope != null && scope.size() == 1 && "*".equals(scope.getFirst()))
+      if (scope == null)
+        return new DeletedReadDetector(Set.of(), List.of(), found, boundVariables);
+      if (scope.size() == 1 && "*".equals(scope.getFirst()))
         return new DeletedReadDetector(boundVariables, List.of(), found);
       final Set<String> imported = new HashSet<>();
-      if (scope != null)
-        for (final String name : scope)
-          if (boundVariables.contains(name))
-            imported.add(name);
+      for (final String name : scope)
+        if (boundVariables.contains(name))
+          imported.add(name);
       return new DeletedReadDetector(imported, List.of(), found);
     }
   }

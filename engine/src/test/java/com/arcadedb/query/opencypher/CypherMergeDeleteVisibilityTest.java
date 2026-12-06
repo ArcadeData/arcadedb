@@ -309,6 +309,65 @@ class CypherMergeDeleteVisibilityTest {
     }
 
     @Test
+    void theFilterOfAnAggregatingWithReadsAfterTheAggregationAndNeedsNoBarrier() {
+      create250();
+
+      // the WHERE and the ORDER BY of an aggregating WITH run once the aggregation has read every row
+      final String filter = "MATCH (a:A) DETACH DELETE a WITH count(a) AS deleted WHERE NOT EXISTS { MATCH (b:A) } RETURN deleted AS c";
+      assertThat(explain(filter)).doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DETACH DELETE a WITH count(a) AS deleted ORDER BY COUNT { MATCH (b:A) } RETURN deleted AS c"))
+          .doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DETACH DELETE a RETURN count(a) AS c ORDER BY COUNT { MATCH (b:A) }")).doesNotContain(EAGER);
+      assertThat(single(filter)).isEqualTo(250L);
+    }
+
+    @Test
+    void theItemsOfAnAggregatingWithReadPerRowAndGetTheBarrier() {
+      create250();
+
+      final String statement = "MATCH (a:A) DETACH DELETE a WITH sum(COUNT { MATCH (b:A) }) AS n RETURN n AS c";
+      assertThat(explain(statement)).contains(EAGER);
+      assertThat(single(statement)).isZero();
+    }
+
+    @Test
+    void aCallBodyThatReadsOnlyTheNodeItsLeadingWithImportsNeedsNoBarrier() {
+      assertThat(explain("MATCH (a:A) DELETE a WITH a CALL { WITH a MATCH (a) RETURN 1 AS k } RETURN count(*) AS c")).doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DELETE a WITH a CALL { WITH * MATCH (a) RETURN 1 AS k } RETURN count(*) AS c")).doesNotContain(EAGER);
+      // what the leading WITH does not import is not bound in the body
+      assertThat(explain("MATCH (z) MATCH (a:A) DELETE a WITH a, z CALL { WITH a MATCH (z) RETURN 1 AS k } RETURN count(*) AS c"))
+          .contains(EAGER);
+    }
+
+    @Test
+    void aCallBodyThatReadsOnlyANodeItRebindsNeedsNoBarrier() {
+      assertThat(explain("MATCH (a:A) DELETE a WITH a CALL (a) { WITH a AS b MATCH (b) RETURN 1 AS one } RETURN count(*) AS c"))
+          .doesNotContain(EAGER);
+      assertThat(explain("MATCH (a:A) DELETE a WITH a CALL (a) { UNWIND [a] AS b MATCH (b) RETURN 1 AS one } RETURN count(*) AS c"))
+          .doesNotContain(EAGER);
+    }
+
+    @Test
+    void aNodeAWithOfTheCallBodyDropsIsReadAgain() {
+      create250();
+
+      // past the WITH, a is not bound in the body any more: MATCH (a) scans the nodes that are left
+      final String statement = "MATCH (a:A) DETACH DELETE a WITH a CALL (a) { WITH 1 AS x MATCH (a) RETURN count(a) AS k } RETURN sum(k) AS c";
+      assertThat(explain(statement)).contains(EAGER);
+      assertThat(single(statement)).isZero();
+    }
+
+    @Test
+    void theWhereOfAWithSeesOnlyWhatItProjects() {
+      create250();
+
+      // a is not projected, so the EXISTS of the WHERE binds a node of its own: it scans the nodes that are left
+      final String statement = "MATCH (a:A) DETACH DELETE a WITH a AS x WHERE EXISTS { MATCH (a) } RETURN count(*) AS c";
+      assertThat(explain(statement)).contains(EAGER);
+      assertThat(single(statement)).isZero();
+    }
+
+    @Test
     void matchAfterADeleteInACallSubqueryReadsWhatIsLeft() {
       create250();
 
