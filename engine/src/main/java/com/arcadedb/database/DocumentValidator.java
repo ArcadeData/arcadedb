@@ -1349,6 +1349,36 @@ public class DocumentValidator {
       buffer.append(value);
   }
 
+  /**
+   * The value of a DECIMAL property as a {@link BigDecimal}. A record keeps the value it was written with, and a DECIMAL
+   * declared after the record was written (or a bound added to one) finds a DOUBLE, FLOAT or integer there: every other numeric bound
+   * reads the value as a {@link Number}, and this one cast it, so every later save of such a record failed with a
+   * {@link ClassCastException} (issue #14469).
+   * <p>
+   * Any other value is read as the declaration of the property read it ({@link #validateStoredValue}, through
+   * {@link Type#convert}), so a value accepted there is compared the same way here. One that has no decimal (NaN, an infinity, a value
+   * of no numeric kind), which a database written before the declaration was held to its records can hold, is refused as a value of
+   * the wrong type, not with the {@link NumberFormatException} the conversion raises.
+   */
+  private static BigDecimal asDecimal(final Document document, final Property p, final Object value) {
+    if (value instanceof BigDecimal decimal)
+      return decimal;
+    if (value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte)
+      // the common stored shape of a number, and an allocation-light one: no text to print and parse
+      return BigDecimal.valueOf(((Number) value).longValue());
+
+    Object converted;
+    try {
+      converted = Type.convert(document.getDatabase(), value, BigDecimal.class, p);
+    } catch (final RuntimeException e) {
+      converted = null;
+    }
+    if (converted instanceof BigDecimal decimal)
+      return decimal;
+    throw validationException(document.getType(), p, ValidationException.Kind.TYPE,
+        "is declared as DECIMAL but a stored value cannot be read as such: " + printableValue(value));
+  }
+
   private static void validateMaxValue(final Document document, final Property p, final Object fieldValue, final String max) {
     // CHECK MAX VALUE
     final Type type = p.getType();
@@ -1385,7 +1415,7 @@ public class DocumentValidator {
     }
     case DECIMAL -> {
       final BigDecimal maxAsDecimal = new BigDecimal(max);
-      if (((BigDecimal) fieldValue).compareTo(maxAsDecimal) > 0)
+      if (asDecimal(document, p, fieldValue).compareTo(maxAsDecimal) > 0)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
     }
     case STRING -> {
@@ -1469,7 +1499,7 @@ public class DocumentValidator {
       }
       case DECIMAL -> {
         final BigDecimal minAsDecimal = new BigDecimal(min);
-        if (((BigDecimal) fieldValue).compareTo(minAsDecimal) < 0)
+        if (asDecimal(document, p, fieldValue).compareTo(minAsDecimal) < 0)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
         yield new ValidationResult(false, null);
       }
@@ -1721,6 +1751,11 @@ public class DocumentValidator {
    */
   private static void throwValidationException(final DocumentType type, final Property p, final ValidationException.Kind kind,
       final String message) throws ValidationException {
-    throw new ValidationException(kind, "The property '" + type.getName() + "." + p.getName() + "' " + message);
+    throw validationException(type, p, kind, message);
+  }
+
+  private static ValidationException validationException(final DocumentType type, final Property p, final ValidationException.Kind kind,
+      final String message) {
+    return new ValidationException(kind, "The property '" + type.getName() + "." + p.getName() + "' " + message);
   }
 }
