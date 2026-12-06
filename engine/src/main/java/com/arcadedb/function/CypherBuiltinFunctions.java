@@ -88,7 +88,7 @@ public final class CypherBuiltinFunctions {
     add(names, "nullif", "valuetype");
     // Aggregation functions
     add(names, "collect", "collect_list", "percentiledisc", "percentile_disc", "percentilecont", "percentile_cont", "min", "max",
-        "avg");
+        "avg", "sum");
     // Temporal functions
     add(names, "timestamp");
     // Temporal constructor functions
@@ -117,7 +117,8 @@ public final class CypherBuiltinFunctions {
     add(names, "vector.norm");
     // Geo-spatial functions
     add(names, "point", "distance", "point.withinbbox", "point.distance");
-    // Temporal clock functions (realtime/statement/transaction are aliases for current instant)
+    // Temporal clock functions: statement/transaction answer the statement's pinned instant, realtime reads the wall clock at
+    // each evaluation (issue #13853)
     add(names, "date.realtime", "date.statement", "date.transaction");
     add(names, "localtime.realtime", "localtime.statement", "localtime.transaction");
     add(names, "time.realtime", "time.statement", "time.transaction");

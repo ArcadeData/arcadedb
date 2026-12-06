@@ -19,6 +19,7 @@
 package com.arcadedb.database;
 
 import com.arcadedb.engine.LocalBucket;
+import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.index.Index;
@@ -160,6 +161,8 @@ public class TransactionIndexContext {
   private       boolean                                                      statementJournalBroken;
   /** The journal is dropped, and the statement can no longer be taken back, past this many entries: a bulk statement must not hold one holder per key. */
   private       int                                                          statementJournalLimit;
+  /** Whether a write of a UNIQUE key asks the committed index for the key at once: see {@link #armEarlyUniqueCheck()}. */
+  private       boolean                                                      earlyUniqueCheck;
 
   /**
    * One journalled index-map mutation. Mutable and reused: {@link #recordUndo} hands the same holders back out
@@ -381,6 +384,135 @@ public class TransactionIndexContext {
 
   public TransactionIndexContext(final DatabaseInternal database) {
     this.database = database;
+  }
+
+  /**
+   * Makes every write of a UNIQUE key ask the committed index for the key when it is written, instead of leaving the question to the
+   * commit. A key held by another record of this transaction is refused at the write already; one held by a committed record was
+   * refused only at commit, which a client that answers each statement of an explicit transaction (a Bolt client, whose driver turns
+   * the failure of a statement into a unique-constraint error, and whose COMMIT failure it cannot tell from any other) sees one step
+   * too late (issue #13573). The write is refused where a duplicate inside the transaction is, so the record and the statement are
+   * undone the same way. Off by default: an embedded transaction pays nothing. Cleared by {@link #reset()}, so a transaction that
+   * begins again asks again.
+   * <p>
+   * The commit still makes its own check under its locks, which is the one that guards the index: this one only answers sooner, and
+   * reads without them. It never repairs a dangling entry, which the commit does.
+   */
+  public void armEarlyUniqueCheck() {
+    earlyUniqueCheck = true;
+  }
+
+  /** Whether {@link #armEarlyUniqueCheck()} was called since the transaction began. */
+  public boolean isEarlyUniqueCheckArmed() {
+    return earlyUniqueCheck;
+  }
+
+  /**
+   * The check {@link #armEarlyUniqueCheck()} asks for, made right before {@code rid} is queued as the holder of {@code keyValues}.
+   * A lookup made inside a transaction already leaves out the holders the transaction has taken off the key, so whoever it answers
+   * besides {@code rid} is a committed holder still in place: the order is the one of the writes, as in Neo4j. A key freed first
+   * and taken next is accepted, within one statement too; a key taken while its committed holder still has it is refused, even
+   * when a later write of the statement would have freed it (two records swapping their keys, the taker written first).
+   * <p>
+   * The refusal is the one the commit gives ({@link #claimedKeyRefusal}): a holder found while this transaction takes the key off
+   * another record got the key from a concurrent commit, which is a conflict to retry and no duplicate (issue #14071).
+   *
+   * @param comparableKey the key of {@code key} as the lanes are keyed by it
+   *
+   * @throws DuplicatedKeyException          when a committed record this transaction has not taken off the key holds it
+   * @throws ConcurrentModificationException when a concurrent commit gave the key this transaction takes off a record to another
+   */
+  private void checkKeyIsFreeInCommittedIndex(final IndexInternal index, final ComparableKey comparableKey, final IndexKey key) {
+    if (key.rid.equals(key.oldRid))
+      // the record takes back the key this transaction took off it: no lookup can find another holder the commit would not
+      return;
+    if (isUniqueCheckDeferred(index))
+      return;
+    final TypeIndex typeIndex = index.getTypeIndex();
+    final Index searched = uniqueCheckIndexOf(index, typeIndex);
+    if (searched != null)
+      // every entry of the key: one of them can be the record itself, written back under a key it already holds, and any number can
+      // be dangling. A unique key has one live holder, so the cursor is short
+      try (final IndexCursor found = searched.get(key.keyValues, -1)) {
+        // WALKED ONLY WHEN A HOLDER IS FOUND: A WRITE OF A NEW KEY NEVER NEEDS IT
+        Set<RID> removed = null;
+        boolean removedCollected = false;
+        while (found.hasNext()) {
+          final RID holder = found.next().getIdentity();
+          if (holder.equals(key.rid))
+            continue;
+          if (!removedCollected) {
+            removed = removedFromKeyByThisTransaction(typeIndex, comparableKey, key);
+            removedCollected = true;
+          }
+          if (removed != null && removed.contains(holder))
+            // DELETED IN TX
+            continue;
+          if (isLiveRecord(holder))
+            throw claimedKeyRefusal(searched, key, holder, removed);
+        }
+      }
+    final List<LSMTreeIndex> withLegacyKeys = indexesWithLegacyKeys(index);
+    if (withLegacyKeys != null)
+      checkUniqueLegacyKeys((LSMTreeIndex) index, key, withLegacyKeys);
+  }
+
+  /**
+   * The records this transaction takes off {@code comparableKey} in the type index, as {@link #getTxDeletedEntries()} collects them
+   * for the commit, for one key and with the entry about to be queued: null when it takes none.
+   *
+   * @param pending the entry not queued yet, whose {@code oldRid} is a removal the lanes do not all show
+   */
+  private Set<RID> removedFromKeyByThisTransaction(final TypeIndex typeIndex, final ComparableKey comparableKey, final IndexKey pending) {
+    Set<RID> removed = null;
+    if (pending.oldRid != null) {
+      removed = new HashSet<>(2);
+      removed.add(pending.oldRid);
+    }
+    for (final Map.Entry<String, TreeMap<ComparableKey, Map<IndexKey, IndexKey>>> lane : indexEntries.entrySet()) {
+      final Map<IndexKey, IndexKey> entries = lane.getValue().get(comparableKey);
+      if (entries == null)
+        continue;
+      final IndexInternal laneIndex = resolveIndex(lane.getKey());
+      if (!laneIndex.isUnique() || laneIndex.getTypeIndex() != typeIndex)
+        continue;
+      for (final IndexKey entry : entries.values()) {
+        final boolean remove = entry.operation == IndexKey.IndexKeyOperation.REMOVE;
+        if (!remove && entry.operation != IndexKey.IndexKeyOperation.REPLACE)
+          continue;
+        if (entry.oldRid != null) {
+          if (removed == null)
+            removed = new HashSet<>(2);
+          removed.add(entry.oldRid);
+        }
+        if (remove && entry.rid != null) {
+          if (removed == null)
+            removed = new HashSet<>(2);
+          removed.add(entry.rid);
+        }
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Whether {@code rid} is a record and no dangling index entry (issues #4501 and #5279): it loads, or it is there in the committed
+   * state this transaction's older image of the page does not show. The one test of both unique checks: the commit repairs a
+   * dangling entry under its locks, the early check only reads and leaves the entry to it.
+   */
+  private boolean isLiveRecord(final RID rid) {
+    try {
+      database.lookupByRID(rid, true);
+      return true;
+    } catch (final RecordNotFoundException e) {
+      // #5279: "not found" is only evidence of a dirty index when the record is missing from the COMMITTED
+      // state too. This transaction reads through its OWN image of the record's page, which can be older
+      // than the committed one - since concurrent inserts into the same bucket now take different slots of
+      // the same page, a transaction that already modified that page cannot see a record a concurrent
+      // transaction committed into it. Repairing then would silently delete a HEALTHY index entry and let a
+      // duplicate key through: the key is really taken, so fail like any other duplicate.
+      return existsInCommittedState(rid);
+    }
   }
 
   public void removeIndex(final String indexName) {
@@ -934,6 +1066,11 @@ public class TransactionIndexContext {
       }
     }
 
+    // A REPLACE kept by a REMOVE is the ADD that was asked when it was queued
+    if (earlyUniqueCheck && !addKeptByRemove && index.isUnique() && !LSMTreeIndexAbstract.isKeyNull(keysValues)
+        && (v.operation == IndexKey.IndexKeyOperation.ADD || v.operation == IndexKey.IndexKeyOperation.REPLACE))
+      checkKeyIsFreeInCommittedIndex(index, k, v);
+
     final IndexKey displaced = values.put(v, v);
     ++laneVersion;
     journalPut(indexName, keys, k, values, v, displaced);
@@ -1122,6 +1259,7 @@ public class TransactionIndexContext {
   }
 
   public void reset() {
+    earlyUniqueCheck = false;
     indexEntries.clear();
     unorderedEntries.clear();
     indexPerLane.clear();
@@ -1286,36 +1424,41 @@ public class TransactionIndexContext {
             // DELETED IN TX
             return false;
 
-          try {
-            // PROBE THE EXISTING RECORD: IF IT LOADS, THE KEY IS A REAL DUPLICATE; OTHERWISE THE INDEX ENTRY IS DANGLING (e.g. it
-            // points to a record or bucket that no longer exists - see issue #4501) AND MUST BE REPAIRED INSTEAD OF FAILING THE WRITE.
-            database.lookupByRID(firstEntry.getIdentity(), true);
-            // NO EXCEPTION = RECORD EXISTS = REAL DUPLICATED KEY
-            throw new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
+          // PROBE THE EXISTING RECORD: IF IT IS THERE, THE KEY IS A REAL DUPLICATE; OTHERWISE THE INDEX ENTRY IS DANGLING (e.g. it
+          // points to a record or bucket that no longer exists - see issue #4501) AND MUST BE REPAIRED INSTEAD OF FAILING THE WRITE.
+          if (isLiveRecord(firstEntry.getIdentity()))
+            throw claimedKeyRefusal(idx, key, firstEntry.getIdentity(), deleted);
 
-          } catch (final RecordNotFoundException e) {
-            // #5279: "not found" is only evidence of a dirty index when the record is missing from the COMMITTED
-            // state too. This transaction reads through its OWN image of the record's page, which can be older
-            // than the committed one - since concurrent inserts into the same bucket now take different slots of
-            // the same page, a transaction that already modified that page cannot see a record a concurrent
-            // transaction committed into it. Repairing then would silently delete a HEALTHY index entry and let a
-            // duplicate key through: the key is really taken, so fail like any other duplicate.
-            if (existsInCommittedState(firstEntry.getIdentity()))
-              throw new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
+          // INDEX DIRTY: THE RECORD WAS DELETED OR ITS BUCKET IS GONE, REMOVE THE DANGLING ENTRY TO FIX THE INDEX
+          LogManager.instance()
+              .log(this, Level.WARNING,
+                  "Found entry in index '%s' with key %s pointing to the missing record %s. Removing the dangling entry to repair the index.",
+                  idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
 
-            // INDEX DIRTY: THE RECORD WAS DELETED OR ITS BUCKET IS GONE, REMOVE THE DANGLING ENTRY TO FIX THE INDEX
-            LogManager.instance()
-                .log(this, Level.WARNING,
-                    "Found entry in index '%s' with key %s pointing to the missing record %s. Removing the dangling entry to repair the index.",
-                    idx.getName(), Arrays.toString(key.keyValues), firstEntry.getIdentity());
-
-            idx.remove(key.keyValues, firstEntry.getIdentity());
-            return true;
-          }
+          idx.remove(key.keyValues, firstEntry.getIdentity());
+          return true;
         }
       }
     }
     return false;
+  }
+
+  /**
+   * The refusal of a key that a committed record holds while this transaction claims it (issue #14071). It is a duplicate, unless
+   * this transaction takes the same key off a record in the same commit ({@code removedByThisTransaction}): the committed index no
+   * longer holds the key under that record, so a concurrent transaction that committed first changed or deleted it and gave the key
+   * to the record found here. The removal this transaction queued was based on a state that no longer exists, which is a conflict
+   * with that commit, and the retryable one: a retry reads the new state, where the key is the other record's. A key that was never
+   * a key of this transaction's records stays a duplicate.
+   */
+  private static RuntimeException claimedKeyRefusal(final Index idx, final IndexKey key, final RID holder,
+      final Set<RID> removedByThisTransaction) {
+    if (removedByThisTransaction != null && !removedByThisTransaction.isEmpty())
+      return new ConcurrentModificationException(
+          "The key " + Arrays.toString(key.keyValues) + " of the unique index '" + idx.getName() + "' that this transaction takes off "
+              + removedByThisTransaction + " is held by " + holder
+              + ", to which a concurrent transaction gave it since this transaction read the record it removes. Please retry the operation");
+    return new DuplicatedKeyException(idx.getName(), Arrays.toString(key.keyValues), holder);
   }
 
   /**

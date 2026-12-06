@@ -202,7 +202,12 @@ public class WithStep extends AbstractExecutionStep {
           return;
         }
 
-        if (!prevResults.hasNext() || (limit != null && returned >= limit)) {
+        // Pulled one row at a time (a RowAtATimeStep after it, issue #13120), it does not look ahead for another row once it holds
+        // this one: the step before it can be one that buffers, and asking it pulls the next row through the write before it, which
+        // would run for that row before the clause after this WITH has written for the current one (issue #14476). The next
+        // call finds out when there is none, as it does for a row the WHERE refused
+        final boolean exhausted = (n > 1 || buffer.isEmpty()) && !prevResults.hasNext();
+        if (exhausted || (limit != null && returned >= limit)) {
           finish();
         }
       }
