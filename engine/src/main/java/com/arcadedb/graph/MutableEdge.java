@@ -254,11 +254,16 @@ public class MutableEdge extends MutableDocument implements Edge {
     this.in = in;
   }
 
-  void updateIdentity(final RID newRid, final RID newOut, final RID newIn) {
+  /**
+   * Points this instance at the replacement record {@link GraphEngine#moveEdge} created, which carries the image the indexes were just
+   * written from. That image stays this instance's buffer: a save after the move (the SQL {@code UPDATE ... SET @in} always saves the
+   * record it updated) diffs the indexed properties against it, and with no buffer there is no original image to diff against.
+   */
+  void updateIdentity(final RID newRid, final RID newOut, final RID newIn, final Binary replacementBuffer) {
     this.rid = newRid;
     this.out = newOut;
     this.in = newIn;
-    this.buffer = null;
+    this.buffer = replacementBuffer;
   }
 
   /** Keeps an arbitrary caller value from flooding the exception message and the logs that carry it. */
