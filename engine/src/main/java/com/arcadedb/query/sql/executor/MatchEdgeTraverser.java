@@ -554,12 +554,17 @@ public class MatchEdgeTraverser {
    * The type, bucket and RID of the node this walk reaches: the ones written on the walked item, else the ones the pattern gives the alias on
    * another of its occurrences (the planner merges them over all of them, as the backwards walk already relies on), so a type, bucket or RID
    * written on another occurrence of the alias still rejects the nodes this hop reaches (issue #12937). The merged value is taken only for
-   * this traverser's own item: the sub-items of a {@code .(...)} item are walked with no {@link EdgeTraversal} and reach intermediate nodes,
-   * and the planner rejects occurrences that disagree, so when the walked item carries a value it is the merged one.
+   * this traverser's own item: the sub-items of a {@code .(...)} item are walked with no {@link EdgeTraversal} and reach intermediate nodes.
+   * The planner rejects buckets and RIDs that disagree, so a bucket or RID the walked item carries is the merged one. Two types of one
+   * hierarchy merge into the narrower one (issue #14946), which can be narrower than the walked item's own type, so the type is always the
+   * merged one.
    */
   protected String targetClassName(final MatchPathItem item, final CommandContext iCommandContext) {
     final String own = item.getFilter().getTypeName(iCommandContext);
-    return own != null || edge == null || item != this.item ? own : edge.getRightClass();
+    if (edge == null || item != this.item)
+      return own;
+    final String merged = edge.getRightClass();
+    return merged != null ? merged : own;
   }
 
   protected String targetClusterName(final MatchPathItem item, final CommandContext iCommandContext) {
