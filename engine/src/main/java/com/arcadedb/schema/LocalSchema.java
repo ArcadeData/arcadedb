@@ -4852,6 +4852,9 @@ public class LocalSchema implements Schema {
 
         final List<Integer> filesOfTheDrop = new ArrayList<>(indexFileIds);
         filesOfTheDrop.add(bucket.getFileId());
+        final List<Bucket> edgeListBuckets = edgeListBucketsToDropWith(bucket);
+        for (final Bucket edgeList : edgeListBuckets)
+          filesOfTheDrop.add(edgeList.getFileId());
 
         executeDroppingFiles("drop the bucket '" + bucketName + "'", filesOfTheDrop, indexFileIds, bucketIndexes, () -> {
           for (final String indexName : indexNames)
@@ -4871,6 +4874,9 @@ public class LocalSchema implements Schema {
           return null;
         });
 
+        for (final Bucket edgeList : edgeListBuckets)
+          dropBucket(edgeList.getName());
+
         return null;
 
       } finally {
@@ -4879,6 +4885,23 @@ public class LocalSchema implements Schema {
         saveConfiguration();
       }
     });
+  }
+
+  /**
+   * The edge-list buckets that a vertex type made for {@code bucket} while it was attached to it, which go with it (issue #14693):
+   * they hold the edge lists of the vertices of {@code bucket} only, so nothing reads them once it is dropped. As
+   * {@code DROP TYPE} drops them for the buckets of a vertex type. A bucket with that name that a type owns or uses is left alone:
+   * it is user data, as {@code CHECK DATABASE} also takes it.
+   */
+  private List<Bucket> edgeListBucketsToDropWith(final Bucket bucket) {
+    final List<Bucket> result = new ArrayList<>(2);
+    for (final String name : List.of(InternalBucketNaming.outEdgesBucketName(bucket.getName()),
+        InternalBucketNaming.inEdgesBucketName(bucket.getName()))) {
+      final Bucket edgeList = getBucketByNameIfExists(name);
+      if (edgeList != null && getBucketInvolvedBy(edgeList.getFileId()) == null)
+        result.add(edgeList);
+    }
+    return result;
   }
 
   @Override
