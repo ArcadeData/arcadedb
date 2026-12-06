@@ -22,6 +22,8 @@ import com.arcadedb.index.IntegralKeyBound.RangeBound;
 import com.arcadedb.serializer.BinaryTypes;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -89,6 +91,20 @@ class IntegralKeyBoundTest {
   void aFirstItemPastEveryKeyBoundsNoKey() {
     assertThat(IntegralKeyBound.mapRangeBound(INT_STRING, new Object[] { 3_000_000_000L, "x" }, true, true)).isNull();
     assertThat(IntegralKeyBound.mapRangeBound(INT_STRING, new Object[] { -3_000_000_000L, "x" }, false, true)).isNull();
+  }
+
+  @Test
+  void aRangeIsEmptyWhenItsFirstItemsAreReversedOnAnIntegralOrDateComponent() {
+    assertThat(IntegralKeyBound.isEmptyKeyRange(INT_STRING, new Object[] { 2 }, new Object[] { 1, "z" })).isTrue();
+    assertThat(IntegralKeyBound.isEmptyKeyRange(INT_STRING, new Object[] { 1, "z" }, new Object[] { 1, "a" })).isFalse();
+    assertThat(IntegralKeyBound.isEmptyKeyRange(INT_STRING, new Object[] { 1 }, new Object[] { 2 })).isFalse();
+    assertThat(IntegralKeyBound.isEmptyKeyRange(new byte[] { BinaryTypes.TYPE_DATE },
+        new Object[] { LocalDate.of(2021, 2, 4) }, new Object[] { LocalDate.of(2021, 2, 3) })).isTrue();
+    // not an integral first component, or nothing to compare
+    assertThat(IntegralKeyBound.isEmptyKeyRange(new byte[] { BinaryTypes.TYPE_DOUBLE }, new Object[] { 2.0 },
+        new Object[] { 1.0 })).isFalse();
+    assertThat(IntegralKeyBound.isEmptyKeyRange(null, new Object[] { 2 }, new Object[] { 1 })).isFalse();
+    assertThat(IntegralKeyBound.isEmptyKeyRange(INT_STRING, new Object[0], new Object[] { 1 })).isFalse();
   }
 
   @Test

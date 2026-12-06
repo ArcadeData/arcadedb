@@ -228,6 +228,27 @@ public final class IntegralKeyBound {
   }
 
   /**
+   * True when two bounds of a range on an index key, as {@link #mapRangeBound} answers them, admit no key because their first items
+   * do: the lower one past the upper one on a BYTE, SHORT, INTEGER or LONG first component, or two days in that order. Every key
+   * between two composite bounds has its first item between theirs, whatever the items after it ({@code 11.5 <= i <= 11.9} maps to
+   * {@code 12 <= i <= 11}). An index is not asked to read such a range.
+   *
+   * @param keyTypes the binary key types of the index, null when not known
+   */
+  public static boolean isEmptyKeyRange(final byte[] keyTypes, final Object[] from, final Object[] to) {
+    if (from == null || to == null || from.length == 0 || to.length == 0)
+      return false;
+    if (from[0] instanceof LocalDate)
+      return isEmptyRange(from[0], to[0]);
+    if (!(from[0] instanceof Number) || keyTypes == null || keyTypes.length == 0)
+      return false;
+    return switch (boundTypeOf(keyTypes[0])) {
+      case BinaryTypes.TYPE_BYTE, BinaryTypes.TYPE_SHORT, BinaryTypes.TYPE_INT, BinaryTypes.TYPE_LONG -> isEmptyRange(from[0], to[0]);
+      default -> false;
+    };
+  }
+
+  /**
    * The UTC wall clock of a datetime value, the reading of every conversion of one to a DATE, or null for anything else (a
    * {@link LocalDate} is not a datetime: it never needs mapping).
    */

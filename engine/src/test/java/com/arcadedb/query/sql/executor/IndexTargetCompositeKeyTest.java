@@ -218,15 +218,16 @@ class IndexTargetCompositeKeyTest extends TestHelper {
     assertThat(keys("SELECT FROM index:`P[a,b]`")).containsExactly(List.of(1, 1), List.of(1, 2));
   }
 
-  /** A list with fewer items than the index is the same key as the scalar it holds: an equality on it answers alike. */
+  /**
+   * A list with fewer items than the index is the same key as the scalar it holds. An equality is a lookup of a whole key, so on
+   * a composite index both are refused with the same error (a partial key is a range: {@code BETWEEN [1] AND [1]}).
+   */
   @Test
   void aShorterListIsTheSameKeyAsItsScalar() {
     final Throwable scalar = catchThrowable(() -> keys("SELECT FROM index:`T[a,b]` WHERE key = 1"));
     final Throwable list = catchThrowable(() -> keys("SELECT FROM index:`T[a,b]` WHERE key = [1]"));
-    if (scalar == null)
-      assertThat(keys("SELECT FROM index:`T[a,b]` WHERE key = [1]")).isEqualTo(keys("SELECT FROM index:`T[a,b]` WHERE key = 1"));
-    else
-      assertThat(list).isNotNull().hasMessage(scalar.getMessage());
+    assertThat(scalar).isNotNull().hasMessageContaining("key is composed of 1 items, while the index defined 2 items");
+    assertThat(list).isNotNull().hasMessage(scalar.getMessage());
   }
 
   /** A single-property index on a LIST property keeps the list as its one key. */

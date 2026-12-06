@@ -32,7 +32,6 @@ import com.arcadedb.log.LogManager;
 import com.arcadedb.query.sql.parser.*;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.security.SecurityHelper;
-import com.arcadedb.serializer.BinaryTypes;
 import com.arcadedb.utility.Pair;
 
 import java.io.IOException;
@@ -224,7 +223,7 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
         FetchFromIndexStep.indexKeyOf(index, second.execute((Result) null, context)), true, true);
     final RangeBound to = IntegralKeyBound.mapRangeBound(keyTypes,
         FetchFromIndexStep.indexKeyOf(index, third.execute((Result) null, context)), false, true);
-    if (from == null || to == null || isEmptyIntegralRange(keyTypes, from.key(), to.key())) {
+    if (from == null || to == null || IntegralKeyBound.isEmptyKeyRange(keyTypes, from.key(), to.key())) {
       // no key lies between the bounds
       cursor = new EmptyIndexCursor();
       return;
@@ -233,22 +232,6 @@ public class DeleteFromIndexStep extends AbstractExecutionStep {
       cursor = index.range(true, from.key(), from.inclusive(), to.key(), to.inclusive());
     else
       cursor = index.range(false, to.key(), to.inclusive(), from.key(), from.inclusive());
-  }
-
-  /**
-   * True when the first items of two bounds of an integral first key component admit no key, the lower one past the upper one
-   * ({@code 11.5 <= i <= 11.9} maps to {@code 12 <= i <= 11}): every key between two composite bounds has its first item between
-   * theirs. The index is not asked to read such a range.
-   */
-  private static boolean isEmptyIntegralRange(final byte[] keyTypes, final Object[] from, final Object[] to) {
-    if (keyTypes == null || keyTypes.length == 0 || from.length == 0 || to.length == 0)
-      return false;
-    // the first items are exact here: mapRangeBound maps the first item no key equals
-    return switch (IntegralKeyBound.boundTypeOf(keyTypes[0])) {
-      case BinaryTypes.TYPE_BYTE, BinaryTypes.TYPE_SHORT, BinaryTypes.TYPE_INT, BinaryTypes.TYPE_LONG, BinaryTypes.TYPE_DATE ->
-          IntegralKeyBound.isEmptyRange(from[0], to[0]);
-      default -> false;
-    };
   }
 
   private void processBinaryCondition() {

@@ -73,7 +73,6 @@ import com.arcadedb.utility.DateUtils;
 import com.arcadedb.utility.MultiIterator;
 import com.arcadedb.utility.Pair;
 
-import java.time.LocalDate;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -1346,18 +1345,6 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return index instanceof IndexInternal internalIndex ? internalIndex.getBinaryKeyTypes() : null;
   }
 
-  /** True when the key at {@code position} is BYTE, SHORT, INTEGER or LONG, so a bound in range reads as a long exactly. */
-  private boolean isIntegralKey(final int position) {
-    if (!(index instanceof IndexInternal internalIndex))
-      return false;
-    final byte[] keyTypes = internalIndex.getBinaryKeyTypes();
-    if (keyTypes == null || position >= keyTypes.length)
-      return false;
-    final byte keyType = IntegralKeyBound.boundTypeOf(keyTypes[position]);
-    return keyType == BinaryTypes.TYPE_BYTE || keyType == BinaryTypes.TYPE_SHORT || keyType == BinaryTypes.TYPE_INT
-        || keyType == BinaryTypes.TYPE_LONG;
-  }
-
   /**
    * Which positions of the key {@link #indexKeyFrom}/{@link #indexKeyTo} build come from a non-negated {@code IN} or an
    * equality. A sub-block that resolves to no key expression takes no position, so the mask is built with the same rule the key is, instead of
@@ -1705,7 +1692,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     final RangeBound to = IntegralKeyBound.mapRangeBound(keyTypes,
         indexKeyOf(index, third.execute((Result) null, context)), false, true);
 
-    if (from == null || to == null || isEmptyIntegralRange(from.key(), to.key()))
+    if (from == null || to == null || IntegralKeyBound.isEmptyKeyRange(keyTypes, from.key(), to.key()))
       // no integral key lies between the bounds an inexact bound maps to (#9021)
       cursor = null;
     else if (!valuesConvertToIndexKeyTypes(from.key()) || !valuesConvertToIndexKeyTypes(to.key()))
@@ -1807,18 +1794,6 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     if (value instanceof List<?> list && !list.isEmpty() && index.getPropertyNames().size() > 1)
       return list.toArray();
     return new Object[] { value };
-  }
-
-  /**
-   * True when the first items of two bounds of an integral (or DATE) first key component admit no key: every key between two
-   * composite bounds has its first item between theirs, whatever the items after it ({@code 11.5 <= i <= 11.9} maps to
-   * {@code 12 <= i <= 11}).
-   */
-  private boolean isEmptyIntegralRange(final Object[] from, final Object[] to) {
-    if (from.length == 0 || to.length == 0)
-      return false;
-    return (from[0] instanceof Number && isIntegralKey(0) || from[0] instanceof LocalDate) && IntegralKeyBound.isEmptyRange(from[0],
-        to[0]);
   }
 
   /**
