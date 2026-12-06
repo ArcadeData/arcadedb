@@ -455,12 +455,28 @@ public class ArcadeDBServer {
   }
 
   /**
-   * Asks every plugin whether {@code setting} may take {@code value} while the server runs, before an operator's change
-   * is stored (see {@link ServerPlugin#checkServerSettingChange}). The first refusal propagates to the caller.
+   * The smallest positive value an operator may give {@code arcadedb.server.httpBodyContentMaxSize} while the server runs. The
+   * limit is re-read on every request and applies to the administrative commands too, so a value below the length of the
+   * command that would put it back ({@code set server setting arcadedb.server.httpBodyContentMaxSize 104857600} is 91 bytes in
+   * its JSON body) answers every later POST with 413, that one included: the HTTP API is locked until the server restarts. Zero
+   * and the negative values mean "unlimited" and stay valid.
+   */
+  public static final long MIN_HTTP_BODY_CONTENT_MAX_SIZE = 1024L;
+
+  /**
+   * Refuses a value of a setting that would leave the server unable to take the command that corrects it, then asks every
+   * plugin whether {@code setting} may take {@code value} while the server runs, before an operator's change is stored (see
+   * {@link ServerPlugin#checkServerSettingChange}). The first refusal propagates to the caller.
    *
-   * @throws ServerSettingRefusedException when a plugin refuses the change
+   * @throws ServerSettingRefusedException when the server or a plugin refuses the change
    */
   public void checkServerSettingChange(final GlobalConfiguration setting, final Object value) {
+    if (setting == GlobalConfiguration.SERVER_HTTP_BODY_CONTENT_MAX_SIZE && value instanceof Number number
+        && number.longValue() > 0L && number.longValue() < MIN_HTTP_BODY_CONTENT_MAX_SIZE)
+      throw new ServerSettingRefusedException("'" + setting.getKey() + "' must be at least " + MIN_HTTP_BODY_CONTENT_MAX_SIZE
+          + " bytes (or 0 or a negative number for no limit): below that every request that carries a body is refused, the"
+          + " command that sets it back included, and only a restart of the server recovers", null);
+
     if (pluginManager == null)
       return;
     for (final ServerPlugin plugin : pluginManager.getPlugins()) {
