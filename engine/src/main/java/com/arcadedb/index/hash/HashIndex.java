@@ -907,11 +907,14 @@ public class HashIndex implements IndexInternal {
    * <p>
    * Applied to the STORED key and not only to the hash, unlike the LSM index: here the bytes on the page ARE the
    * equality test. An index created before this was applied therefore has to be rebuilt to answer for both
-   * spellings - and the rebuild surfaces whatever duplicates the constraint had been letting through.
+   * spellings - and the rebuild surfaces whatever duplicates the constraint had been letting through. The same holds for a
+   * floating point number on a STRING key of a property whose values keep their own types, which a build before #14794 stored
+   * under its Java text ("2.0"), where it is now stored under the text of the number ("2").
    */
   private Object[] convertKeys(final Object[] keys) {
     if (keys != null) {
       final byte[] keyTypes = bucket.declaredKeyTypes;
+      final IndexMetadata meta = metadata;
       final Object[] convertedKeys = new Object[keys.length];
       for (int i = 0; i < keys.length; ++i) {
         if (keys[i] == null)
@@ -922,8 +925,10 @@ public class HashIndex implements IndexInternal {
         // and the build carries on; refusing it would make one heterogeneous record fail CREATE INDEX outright -
         // and, since build() rethrows, would also fail an ordinary INSERT that used to index a null key and
         // continue (issue #8090, which made convert() itself strict). Every other mismatch still fails the build.
+        // The same conversion as the LSM_TREE index: on a STRING key of a property whose values keep their own types, 2 and
+        // 2.0 are one key (issue #14794)
         convertedKeys[i] = BinaryComparator.canonicalizeForByteEquality(
-            Type.convertIndexKeyOrNull(getDatabase(), keys[i], BinaryTypes.getClassFromType(keyTypes[i])));
+            LSMTreeIndexAbstract.convertKey(getDatabase(), keys[i], keyTypes[i], meta.typeName, meta.propertyNames, i));
 
         // Fold CI-collated String components the same way LSMTreeIndexAbstract#convertKeysToDeclaredTypes does, so
         // writes and lookups agree on the same key: HashIndexBucket has no collation concept of its own (#7766).
