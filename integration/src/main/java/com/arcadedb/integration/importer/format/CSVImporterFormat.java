@@ -910,6 +910,12 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     if (to == null)
       throw new IllegalArgumentException("Specify -edgeToField <from-field-name>");
 
+    // THE FROM / TO VALUES ARE MATCHED AGAINST THE VERTICES' typeIdProperty: WITHOUT ONE EVERY ROW DIED ON A NullPointerException THAT
+    // THE LOOP BELOW LOGS AND SKIPS, SO THE IMPORT ANSWERED OK WITH NO EDGE AND NO ERROR COUNTED
+    if (settings.typeIdProperty == null)
+      throw new IllegalArgumentException(
+          "Specify -typeIdProperty <vertex-id-property>: the values of -edgeFromField and -edgeToField are looked up in it");
+
     long expectedEdges = settings.expectedEdges;
     // GATED ON A MEASURED AVERAGE, NOT JUST ON A MISSING -expectedEdges: getAverageRowLength() ANSWERS 0 WHEN THE
     // ANALYSIS MEASURED NO ROW, WHICH A FILE WHOSE ROWS WERE ALL REFUSED FOR THEIR SHAPE PRODUCES (ISSUE #7782), AND
@@ -1030,6 +1036,9 @@ public class CSVImporterFormat extends AbstractImporterFormat {
               // a "bad" edge row here is typically just an unresolved from/to vertex reference, expected during graph
               // imports rather than a data-corruption case.
               LogManager.instance().log(this, Level.SEVERE, "Error on parsing line %d", e, line);
+              // A ROW THAT FAILED IS AN ERROR OF THE IMPORT, NOT A SILENT ONE: THE REPORT COUNTS IT LIKE THE FAILED ROWS OF DOCUMENTS
+              // AND VERTICES, SO "createdEdges" SHORT OF THE ROWS COMES WITH AN "errors" THAT SAYS WHY
+              context.errors.incrementAndGet();
             }
 
             // INSIDE THE else, SO A REFUSED ROW DOES NOT REACH IT. NO BEHAVIOUR CHANGE - txCount IS ONLY INCREMENTED
