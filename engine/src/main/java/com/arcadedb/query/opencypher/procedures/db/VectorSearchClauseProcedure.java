@@ -132,6 +132,12 @@ public class VectorSearchClauseProcedure implements CypherProcedure {
           throw new CommandSemanticException("SEARCH: the binding variable '" + variable + "' is a relationship, but index '"
               + args[0] + "' is a vector index on node type '" + type.getName() + "'");
       }
+    // A null query vector matches nothing, as in Neo4j: no rows for this input row rather than a failed statement (issue
+    // #14793). The index is still resolved, so a wrong name stays loud. db.index.vector.queryNodes keeps refusing it
+    if (args[1] == null) {
+      DbIndexVectorQueryNodes.resolveVectorIndexes(args[0].toString(), context);
+      return Stream.empty();
+    }
     final Stream<Result> rows = DbIndexVectorQueryNodes.search(args[0].toString(), args[2], args[1],
         buildFilter(inputRow, context), context, NAME).stream();
 
