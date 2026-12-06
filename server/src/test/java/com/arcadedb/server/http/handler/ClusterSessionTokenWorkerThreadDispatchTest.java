@@ -57,7 +57,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-class Issue9864ClusterSessionTokenOffIoThreadTest extends BaseGraphServerTest {
+class ClusterSessionTokenWorkerThreadDispatchTest extends BaseGraphServerTest {
   private static final String     PEER = "issue9864-peer";
   private static final HttpClient HTTP = HttpClient.newHttpClient();
 

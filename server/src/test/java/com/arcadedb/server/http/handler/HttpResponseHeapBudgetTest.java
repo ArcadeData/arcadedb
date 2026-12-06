@@ -27,6 +27,7 @@ import com.arcadedb.query.sql.executor.QueryHeapTracker;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.net.URI;
@@ -43,7 +44,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * The answer of a buffered query (POST /command, POST /query, GET /query) is held in the heap until it has been sent, so it takes
  * its share of the heap budget all the queries of the JVM share: a response that does not fit is refused, the server keeps
- * serving, and every reservation is given back once the response is gone. The streamed encoding holds one row at a time.
+ * serving, and every reservation is given back once the response is gone. The streamed encoding holds one row at a time. A query
+ * refused its share is answered 503.
  *
  * @author lvca (l.garulli@arcadedata.com)
  */
@@ -247,5 +249,70 @@ class HttpResponseHeapBudgetTest extends BaseGraphServerTest {
 
   private static String authorization() {
     return "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes());
+  }
+
+  // Regression: #8591
+  // Issue #8591 over HTTP: a query refused its share of the heap budget all the running queries share is answered 503,
+  // the status a client's retry policy keys on, and a served query gives back every reservation its buffers took by the
+  // time the response is sent.
+  @Nested
+  class QueryRefusedItsShare {
+    private static final int        ROWS = 20_000;
+    private static final long       MB   = 1024 * 1024;
+    private static final HttpClient HTTP = HttpClient.newHttpClient();
+
+    private static final String SQL_SORT    = "SELECT count(*) AS c FROM (SELECT FROM Doc ORDER BY name)";
+    private static final String CYPHER_SORT = "MATCH (d:Doc) WITH d ORDER BY d.name RETURN count(*) AS c";
+
+    @AfterEach
+    void resetBudget() {
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.reset();
+    }
+
+    @Test
+    void aRefusedQueryIsAnswered503AndAServedOneGivesItsHeapBack() throws Exception {
+      final Database database = getServerDatabase(0, getDatabaseName());
+      database.getSchema().createVertexType("Doc");
+      database.transaction(() -> {
+        for (int i = 0; i < ROWS; i++)
+          database.newVertex("Doc").set("id", i, "name", "name-%06d-%s".formatted(i, "x".repeat(80))).save();
+      });
+
+      final long baseline = QueryHeapBudget.getReservedBytes();
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(baseline / MB + 16);
+
+      // Other queries hold all the budget but 512KB
+      final QueryHeapTracker others = new QueryHeapTracker();
+      others.charge(QueryHeapTracker.UNRESERVED_BYTES + QueryHeapBudget.getLimitBytes() - QueryHeapBudget.getReservedBytes() - MB / 2,
+          "other queries");
+      try {
+        for (final String[] query : new String[][] { { "sql", SQL_SORT }, { "opencypher", CYPHER_SORT } }) {
+          final HttpResponse<String> response = post(query[0], query[1]);
+          assertThat(response.statusCode()).as(query[1] + ": " + response.body()).isEqualTo(503);
+          assertThat(new JSONObject(response.body()).getString("exception"))
+              .isEqualTo(QueryHeapBudgetExceededException.class.getName());
+        }
+      } finally {
+        others.close();
+      }
+
+      for (final String[] query : new String[][] { { "sql", SQL_SORT }, { "opencypher", CYPHER_SORT } }) {
+        final HttpResponse<String> response = post(query[0], query[1]);
+        assertThat(response.statusCode()).as(query[1] + ": " + response.body()).isEqualTo(200);
+        assertThat(new JSONObject(response.body()).getJSONArray("result").getJSONObject(0).getLong("c")).isEqualTo(ROWS);
+        assertThat(QueryHeapBudget.getReservedBytes()).as("the served query gave its heap back: " + query[1]).isEqualTo(baseline);
+      }
+    }
+
+    private HttpResponse<String> post(final String language, final String command) throws Exception {
+      final HttpRequest request = HttpRequest.newBuilder()
+          .uri(URI.create(getServerHttpUrl(0, "/api/v1/command/" + getDatabaseName())))
+          .header("Content-Type", "application/json")
+          .header("Authorization",
+              "Basic " + Base64.getEncoder().encodeToString(("root:" + DEFAULT_PASSWORD_FOR_TESTS).getBytes()))
+          .POST(HttpRequest.BodyPublishers.ofString(new JSONObject().put("language", language).put("command", command).toString()))
+          .build();
+      return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+    }
   }
 }
