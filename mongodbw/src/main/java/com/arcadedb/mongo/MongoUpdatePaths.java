@@ -48,6 +48,41 @@ final class MongoUpdatePaths {
             "An update path can name at most " + MAX_DEPTH + " nested fields");
   }
 
+  /** EmptyFieldName, what mongod answers an update path with a field of no name. */
+  static final int EMPTY_FIELD_NAME = 56;
+
+  /** DollarPrefixedFieldName, what mongod answers an update path whose first field starts with a dollar sign. */
+  static final int DOLLAR_PREFIXED_FIELD_NAME = 52;
+
+  /**
+   * Refuses, as mongod does, a path with an empty field ({@code ''}, {@code 'a..b'}, {@code '.a'}, {@code 'a.'}), which this plugin
+   * stored as a field with an empty name; a first field that starts with a dollar sign ({@code '$a'}), which it stored as a field named
+   * so; and the positional operators ({@code 'a.$'}, {@code 'a.$[]'}, {@code 'a.$[x]'}) it does not apply.
+   */
+  static void checkFieldNames(final String path) {
+    int start = 0;
+    while (true) {
+      final int dot = path.indexOf('.', start);
+      final int end = dot < 0 ? path.length() : dot;
+      if (end == start)
+        throw new MongoServerError(EMPTY_FIELD_NAME, "EmptyFieldName",
+            "The update path '" + MongoWireText.clean(path) + "' contains an empty field name, which is not allowed.");
+      if (path.charAt(start) == '$') {
+        if (start == 0)
+          throw new MongoServerError(DOLLAR_PREFIXED_FIELD_NAME, "DollarPrefixedFieldName",
+              "The dollar ($) prefixed field '" + MongoWireText.clean(path.substring(0, end)) + "' in '" + MongoWireText.clean(path)
+                  + "' is not valid for storage.");
+        final String field = path.substring(start, end);
+        if (field.equals("$") || field.startsWith("$["))
+          throw new MongoServerError(ErrorCode.BadValue.getValue(), ErrorCode.BadValue.getName(),
+              "The positional operator in '" + MongoWireText.clean(path) + "' is not supported by ArcadeDB");
+      }
+      if (dot < 0)
+        return;
+      start = dot + 1;
+    }
+  }
+
   /**
    * Two of {@code paths} of which one is the other or lies below it, as {@code {path, at}}: the path met last in the list and the
    * one it conflicts with (the path itself when it is the other's duplicate or ancestor), or {@code null} when there are none.
