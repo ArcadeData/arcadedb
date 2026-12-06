@@ -244,6 +244,9 @@ public class DbIndexVectorQueryNodes implements CypherProcedure {
           DISPLAY_NAME + "(): options must be a map such as {where: {tenant: $tenant}}, got " + options.getClass().getSimpleName());
     final FunctionOptions opts = new FunctionOptions(DISPLAY_NAME, map, OPTIONS);
     final int efSearch = opts.getInt("efSearch", -1);
+    // -1 is the internal "unset" sentinel, so an explicit value below 1 is refused rather than read as the default (#14489)
+    if (opts.get("efSearch") != null && efSearch < 1)
+      throw new CommandSQLParsingException(DISPLAY_NAME + "() efSearch must be >= 1, got " + efSearch);
     // 0 is meaningful (the quantized scores alone), so only a negative value given explicitly is refused, as vector.neighbors does
     final int rerank = opts.getInt("rerank", -1);
     if (opts.get("rerank") != null && rerank < 0)
