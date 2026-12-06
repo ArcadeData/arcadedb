@@ -56,7 +56,6 @@ import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 /**
  * Executes Lucene queries against an LSMTreeFullTextIndex.
@@ -1564,12 +1563,7 @@ public class FullTextQueryExecutor {
     if (regexText.isEmpty())
       return;
 
-    final Pattern regex;
-    try {
-      regex = Pattern.compile(regexText);
-    } catch (final PatternSyntaxException e) {
-      return;
-    }
+    final Pattern regex = FullTextQueryParsers.compileRegexp(regexText);
 
     // A user-supplied regexp query (/pattern/ syntax) is matched against every token in what is, absent a literal
     // prefix, a full index scan (issue #5886) - one shared deadline for the whole scan, not a fresh one per token,

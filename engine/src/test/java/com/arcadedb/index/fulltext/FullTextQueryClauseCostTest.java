@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
@@ -66,15 +67,15 @@ class FullTextQueryClauseCostTest extends TestHelper {
   }
 
   @Test
-  void aRegexpClauseWithARepeatCountBeyondTheIntegerRangeMatchesNothing() {
+  void aRegexpClauseWithARepeatCountBeyondTheIntegerRangeIsRefused() {
     createDocuments("BUCKETS 1");
 
     database.transaction(() -> {
       final LSMTreeFullTextIndex ftIndex = singleBucketIndex();
 
-      assertThat(matches(ftIndex, "/a{99999999999}/")).isEmpty();
-      assertThat(matches(ftIndex, "/a{1,99999999999}/")).isEmpty();
-      assertThat(matches(ftIndex, "/a{99999999999,1}b/")).isEmpty();
+      // java.util.regex refuses such a count: the query does not parse, the same as any other malformed one (issue #14673)
+      for (final String query : new String[] { "/a{99999999999}/", "/a{1,99999999999}/", "/a{99999999999,1}b/" })
+        assertThatThrownBy(() -> matches(ftIndex, query)).as(query).isInstanceOf(FullTextQueryParseException.class);
     });
   }
 
