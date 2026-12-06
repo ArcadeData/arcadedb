@@ -37,6 +37,7 @@ import com.arcadedb.engine.WALFile;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesRowSource;
 import com.arcadedb.engine.timeseries.TimeSeriesStorableRows;
+import com.arcadedb.exception.ArcadeDBException;
 import com.arcadedb.exception.ConcurrentModificationException;
 import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.NeedRetryException;
@@ -86,14 +87,13 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
    * counting up from there across every {@code commitBatch()} call the worker makes for the rest of its
    * lifetime, not reset per call (code review) - right before each attempt of
    * {@code AsyncThread#commitBatch}'s commit of the shared per-worker batch transaction - both the periodic
-   * {@code commitEvery} boundary reached from {@code executeTask()} and the dangling-tail-batch flush
-   * {@code DatabaseAsyncCompletion} runs at {@code waitCompletion()}/shutdown time - and, with a constant
-   * call number of 1 (there is no retry loop to count attempts of), right before the two other tasks that
-   * commit this same shared transaction out of band: {@code DatabaseAsyncIndexCompaction} and
-   * {@code DatabaseAsyncParkWorker}. A test throwing a {@link ConcurrentModificationException} here
-   * reproduces issue #7615's conflict deterministically, without needing genuine concurrent contention (or,
-   * for the last two, a real index compaction / quiesce race) to produce it. Always {@code null} in
-   * production.
+   * {@code commitEvery} boundary reached from {@code executeTask()} and the dangling-batch flushes
+   * {@code DatabaseAsyncCompletion}, {@code DatabaseAsyncTransaction} and {@code DatabaseAsyncIndexCompaction} run
+   * through it - and, with a constant call number of 1 (there is no retry loop to count attempts of), right before
+   * the one task that commits this same shared transaction out of band: {@code DatabaseAsyncParkWorker}. A test
+   * throwing a {@link ConcurrentModificationException} here reproduces issue #7615's conflict deterministically,
+   * without needing genuine concurrent contention (or a real index compaction / quiesce race) to produce it. Always
+   * {@code null} in production.
    */
   public static volatile IntConsumer TEST_BEFORE_BATCH_COMMIT_HOOK = null;
 
@@ -827,6 +827,9 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
       Throwable lastFailure = null;
 
       for (int attempt = 0; attempt <= maxRetries; ++attempt) {
+        // The transaction a replay runs in and its commit count, sampled right after its begin() (see the catch below)
+        TransactionContext replayTx = null;
+        long replayTxCommitCount = 0;
         try {
           if (attempt > 0) {
             // #9529: the same jittered exponential backoff LocalDatabase.transaction() applies between attempts. A
@@ -838,6 +841,8 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             replayingBatch = true;
             try {
               database.begin();
+              replayTx = database.getTransactionIfExists();
+              replayTxCommitCount = replayTx != null ? replayTx.getCommitCount() : 0;
               database.getTransaction().setUseWAL(currentUseWAL);
               database.getTransaction().setWALFlush(currentSync);
               for (final DatabaseAsyncCommand command : pendingBatchCommands) {
@@ -855,8 +860,10 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             hook.accept(++batchCommitAttempt);
 
           database.commit();
-          onOk();
+          // Dropped BEFORE the callback: it is user code guarded against an Exception only, and an Error out of it reached the
+          // abandon below, which told the tasks of a durable batch it was lost (#14450)
           clearBatchState();
+          onOk();
 
           if (beginFreshTransaction) {
             database.begin();
@@ -873,6 +880,19 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           lastFailure = e;
           if (database.isTransactionActive())
             database.rollback();
+          // The guard DatabaseAsyncTransaction's retry loop takes (#7916): a replayed command buffered as replayable can
+          // still cross a BATCH n boundary this time (more rows match than when it first ran), which published part of the
+          // replay. The rollback took back only the rest, so one more replay would apply the durable part a second time.
+          // Checked first, whatever the failure: a retryable conflict is turned into one nobody retries as is, anything else
+          // is kept as it is (notReplayable() returns it unchanged)
+          if (TransactionContext.isPartiallyCommitted(replayTx, replayTxCommitCount)) {
+            if (e instanceof final ArcadeDBException conflict)
+              lastFailure = TransactionContext.notReplayable(conflict, "Replay of the async batch", replayTx, replayTxCommitCount);
+            // That commit moved the count the running task's snapshot compares against (#7667), which would read it as the
+            // task committing the batch and drop the notification below. Part of the batch is not durable: its tasks are told
+            taskBatchTx = null;
+            break;
+          }
           // RETRIED IF ATTEMPTS REMAIN WHEN IT IS IN THE FAMILY EVERY RETRY LOOP RETRIES - AN MVCC CONFLICT, BUT ALSO A
           // LockTimeoutException FROM THE COMMIT'S OWN FILE LOCKS, WHICH N WORKERS COMMITTING INTO THE SAME BUCKETS
           // PRODUCE BY CONSTRUCTION (#10759) - AND ITS RULES ALLOW ONE MORE ATTEMPT. ANYTHING ELSE IS NOT TRANSIENT, AN Error
@@ -922,7 +942,7 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
      * the worker's shared batch transaction is given up on instead of committed (issue #7615): a
      * {@link #commitBatch} whose retries are exhausted, and the other commit sites that close this same
      * shared transaction ({@link #closeTransactionBoundaryIfDurabilityPolicyChanged}, the shutdown commit
-     * in {@link #runLoop}, and the dangling-batch commit in {@link DatabaseAsyncTransaction#executeTransaction}).
+     * in {@link #runLoop}, and the commit of {@link DatabaseAsyncParkWorker}).
      * <p>
      * {@code cause} is attributed to the batch as a whole, not diagnosed per command: when {@code commitBatch}'s
      * replay fails partway through a multi-command pass, every command buffered in this same batch is told
@@ -977,12 +997,40 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
      * Drops every command buffered in {@link #pendingBatchCommands}, and every task in
      * {@link #pendingUnreplayableTasks} (code review: both, via {@link #clearBatchState}, not just the
      * former), without notifying anybody - for a caller that just durably committed them through a path
-     * other than {@link #commitBatch} (issue #7615: {@link DatabaseAsyncTransaction#executeTransaction}'s
-     * own flush of a dangling prior batch). Replaying them on a LATER, unrelated retry would silently
+     * other than {@link #commitBatch} (issue #7615: {@link DatabaseAsyncParkWorker}'s own flush of a dangling
+     * prior batch). Replaying them on a LATER, unrelated retry would silently
      * duplicate writes that are already durable.
      */
     void clearPendingBatchCommands() {
       clearBatchState();
+    }
+
+    /**
+     * Commits the batch this worker holds open, for a task that runs outside it ({@link DatabaseAsyncTransaction},
+     * {@link DatabaseAsyncIndexCompaction}) and needs it closed first: the same commit as the periodic boundary, so through
+     * {@link #commitBatch}. A failure belongs to the tasks of the batch, which {@code commitBatch} tells before it throws, never
+     * to the caller, which still has its own work to do (issue #14450): it is reported to the executor-wide callback and the
+     * caller carries on with no transaction open. An {@link Error} propagates, for the caller to end its task.
+     */
+    void flushBatchBeforeTask() {
+      if (!database.isTransactionActive())
+        return;
+
+      final TransactionContext batch = database.getTransaction();
+      try {
+        commitBatch(batch.isUseWAL(), batch.getWALFlush(), false);
+      } catch (final Exception e) {
+        // commitBatch() rolls back and tells the batch before it throws, unless the rollback itself threw: then it is done here
+        notifyPendingBatchCommandsAndAbandon(e);
+        onError(e);
+        try {
+          if (database.isTransactionActive())
+            database.rollback();
+        } catch (final Exception rollbackError) {
+          LogManager.instance().log(this, Level.WARNING, "Error rolling back the batch after its commit failed (asyncThread=%s)",
+              rollbackError, getName());
+        }
+      }
     }
 
     /**
@@ -1044,9 +1092,10 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
 
       try {
         database.commit();
+        // Dropped before the callback can fail, as in commitBatch(): this catch would tell them a durable batch was lost
+        clearBatchState();
         // #6470: another real commit of the shared batch, so the executor-wide durability signal fires here too.
         onOk();
-        clearBatchState();
       } catch (final Throwable e) {
         // This commit closes out EARLIER tasks' accumulated work, not the task that triggered this check -
         // which has not run yet - so the failure must not be attributed to it: left uncaught, the caller's
