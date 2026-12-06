@@ -62,7 +62,7 @@ import static org.awaitility.Awaitility.await;
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
-class QueryAdmissionGateHttpIssue9518Test extends BaseGraphServerTest {
+class QueryAdmissionGateHttpTest extends BaseGraphServerTest {
   private static final HttpClient HTTP  = HttpClient.newHttpClient();
   private static final String     QUERY = "SELECT 1 AS one";
   private static final String     SORT  = "SELECT count(*) AS c FROM (SELECT FROM Doc9518 ORDER BY name)";

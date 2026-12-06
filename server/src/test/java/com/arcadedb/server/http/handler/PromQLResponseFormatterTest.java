@@ -30,12 +30,14 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
+ * Unit tests for {@link PromQLResponseFormatter}.
+ * <p>
  * Regression test for issue #11982: an instant query whose expression is a range selector ({@code cnt[1m]}) evaluates to a range
  * vector, which the response formatter had no branch for, so {@code /prom/api/v1/query} answered {@code {"status":"success","data":{}}}.
  * Prometheus answers the window's raw samples as a matrix; the expected document is what Prometheus v3.5.0 answers for the same
  * samples.
  */
-class Issue11982InstantQueryOfARangeSelectorTest {
+class PromQLResponseFormatterTest {
 
   @Test
   void aRangeVectorIsAnsweredAsTheMatrixOfItsSamples() {
