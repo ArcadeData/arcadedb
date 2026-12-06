@@ -91,6 +91,28 @@ class ServedCopyKeepsNewerSchemaTest {
     assertThat(sm.pendingLocalCommits()).as("a schema entry claims no local commit: the pending one is left alone").isEqualTo(1);
   }
 
+  // The copy carries the schema change, so the history the leader judges a transaction's prepared-at index against (#8686) and a
+  // replica re-bases a transaction with (#10067) must count it, as it did when the entry was applied while a commit was pending
+  @Test
+  void aSchemaEntryTheServedCopyCarriesIsStillRecordedAsASchemaChange() throws Exception {
+    final ArcadeStateMachine sm = installedCopyWithAPendingLocalCommit();
+    assertThat(sm.lastSchemaChangeIndexOf(DB)).isEqualTo(-1L);
+
+    assertThat(sm.applyTransaction(schemaEntry(sm, 30L)).isCompletedExceptionally()).isFalse();
+
+    assertThat(sm.lastSchemaChangeIndexOf(DB)).as("the schema change the copy carries is recorded at its index").isEqualTo(30L);
+    assertThat(sm.schemaChangesAppliedBetween(DB, 29L, 30L)).isEqualTo(1);
+  }
+
+  @Test
+  void aConfigurationEntryTheServedCopyCarriesIsNotRecordedAsASchemaChange() throws Exception {
+    final ArcadeStateMachine sm = installedCopyWithAPendingLocalCommit();
+
+    assertThat(sm.applyTransaction(configurationEntry(sm, 30L)).isCompletedExceptionally()).isFalse();
+
+    assertThat(sm.lastSchemaChangeIndexOf(DB)).as("a configuration entry changes no schema").isEqualTo(-1L);
+  }
+
   @Test
   void aConfigurationEntryTheServedCopyCarriesIsNotAppliedWhileALocalCommitIsPending() throws Exception {
     final ArcadeStateMachine sm = installedCopyWithAPendingLocalCommit();
