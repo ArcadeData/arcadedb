@@ -22,6 +22,7 @@ package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Database;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.OutsideCallerTransaction;
 import com.arcadedb.engine.MaintenanceCoordinator;
 import com.arcadedb.engine.MaintenanceCoordinator.Operation;
 import com.arcadedb.engine.MaintenanceCoordinator.Reservation;
@@ -36,6 +37,7 @@ import com.arcadedb.utility.DateUtils;
 
 import java.io.File;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -120,10 +122,19 @@ public class ExportDatabaseStatement extends SimpleExecStatement {
         }
         clazz.getMethod("setSettings", Map.class).invoke(exporter, settingsToString);
 
-        if (context.getDatabase().isTransactionActive())
-          context.getDatabase().rollbackAllNested();
-
-        final Map<String, Object> exportResult = (Map<String, Object>) clazz.getMethod("exportDatabase").invoke(exporter);
+        // THE DUMP HOLDS THE DATABASE AS COMMITTED, NEVER THE CALLER'S PENDING CHANGES, SO IT IS WRITTEN OUTSIDE THE CALLER'S
+        // TRANSACTION, WHICH STAYS AS IT WAS (issue #11781 did the same for BACKUP DATABASE). IT USED TO ROLL THAT TRANSACTION BACK
+        // FIRST: THE WRITES MADE BEFORE THE STATEMENT WERE LOST AND THE NEXT STATEMENT FAILED WITH "Transaction not begun"
+        final Method exportDatabase = clazz.getMethod("exportDatabase");
+        final Map<String, Object> exportResult;
+        try {
+          exportResult = (Map<String, Object>) OutsideCallerTransaction.call(context.getDatabase(), "ExportDatabase", false,
+              () -> exportDatabase.invoke(exporter));
+        } catch (final InvocationTargetException | RuntimeException e) {
+          throw e;
+        } catch (final Exception e) {
+          throw new CommandExecutionException("Error on exporting database", e);
+        }
 
         result.setPropertiesFromMap(exportResult);
 
