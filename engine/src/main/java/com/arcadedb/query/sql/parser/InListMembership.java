@@ -221,21 +221,29 @@ public final class InListMembership {
    * {@link InCondition#evaluateExpressionThreeValued}.
    */
   public Boolean evaluate(final Object left) {
-    if (keys != null && left != null) {
-      final int leftKind = kindOf(left);
-      if (leftKind == kind) {
-        final Object key = keyOf(left, leftKind);
-        if (key != null) {
-          if (keys.contains(key))
-            return Boolean.TRUE;
-          if (narrowsToAnItem(left))
-            return Boolean.TRUE;
-          return containsNull ? null : Boolean.FALSE;
-        }
-      }
-    }
+    final Boolean held = holds(left);
+    if (held != null)
+      return held || !containsNull ? held : null;
     return InCondition.evaluateExpressionThreeValued(left, rightValue, convertOperand,
         left == null || left instanceof String ? null : itemConversions());
+  }
+
+  /**
+   * Whether a non-null element of the list equals {@code value} under {@code =}, answered from the keys, or {@code null} when the
+   * keys cannot tell (no fast path for this list, a null value, a value of the other kind) and only a scan of the list can. The
+   * null elements are not consulted: what a miss means is the caller's to decide ({@code IN} is three-valued, {@code CONTAINS} is
+   * not).
+   */
+  Boolean holds(final Object value) {
+    if (keys != null && value != null) {
+      final int valueKind = kindOf(value);
+      if (valueKind == kind) {
+        final Object key = keyOf(value, valueKind);
+        if (key != null)
+          return keys.contains(key) || narrowsToAnItem(value);
+      }
+    }
+    return null;
   }
 
   private ConstantOperandConversion[] itemConversions() {
