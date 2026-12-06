@@ -1186,6 +1186,20 @@ public abstract class LSMTreeIndexAbstract extends PaginatedComponent {
     return currentPage.readByte(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE) == 1;
   }
 
+  /**
+   * True when the page reads as one that was never written (issue #14428): the free position of its values, the first integer of
+   * the page, is 0. Every page of an index file is created with {@code getMaxContentSize()} there and only moves down to the end of
+   * its header, so the file has no never-written holes, and a page that reads as blank means the storage returned zeros for a region
+   * that held data.
+   * <p>
+   * The version is NOT a criterion: a zero image copied into a new file by the swap of a compaction takes a version there, and the
+   * last data page of every compacted series is written with version 0 (only the root page of a series is versioned by
+   * {@link LSMTreeIndexCompactedStreamWriter#finishSeries}).
+   */
+  protected boolean isBlankPage(final BasePage currentPage) {
+    return getValuesFreePosition(currentPage) == 0;
+  }
+
   protected void setMutable(final MutablePage currentPage, final boolean mutable) {
     currentPage.writeByte(INT_SERIALIZED_SIZE + INT_SERIALIZED_SIZE, (byte) (mutable ? 1 : 0));
   }
