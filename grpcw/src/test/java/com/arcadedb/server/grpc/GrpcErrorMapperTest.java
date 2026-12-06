@@ -747,4 +747,30 @@ class GrpcErrorMapperTest {
     assertThat(sre.getStatus().getCode()).isEqualTo(Status.Code.INVALID_ARGUMENT);
     assertThat(sre.getTrailers().get(GrpcErrorMapper.EXCEPTION_CLASS_KEY)).isEqualTo(UnknownFunctionException.class.getName());
   }
+
+  // Regression: #14528
+  /**
+   * The description is the failure the status is classified from, as a Bolt FAILURE is (#11973): a query engine wraps every
+   * failure of a statement, and the wrapper only repeats the statement. Production mode still conceals it.
+   */
+  @Test
+  void theDescriptionIsTheReasonNotTheWrapperOfTheStatement() {
+    final CommandExecutionException wrapped = new CommandExecutionException("Error executing Cypher command: CREATE (n:Doc {i: 1})",
+        new SchemaException("Type 'Doc' is not a vertex type"));
+
+    final StatusRuntimeException sre = GrpcErrorMapper.toStatusRuntimeException(wrapped, "ExecuteCommand");
+    assertThat(sre.getStatus().getCode()).isEqualTo(Status.Code.NOT_FOUND);
+    assertThat(sre.getStatus().getDescription()).isEqualTo("ExecuteCommand: Type 'Doc' is not a vertex type");
+    assertThat(sre.getTrailers().get(GrpcErrorMapper.EXCEPTION_CLASS_KEY)).isEqualTo(SchemaException.class.getName());
+
+    final StatusRuntimeException concealed = GrpcErrorMapper.toStatusRuntimeException(wrapped, "ExecuteCommand", null, true);
+    assertThat(concealed.getStatus().getDescription()).isEqualTo("ExecuteCommand: " + GrpcErrorMapper.CONCEALED_DESCRIPTION);
+  }
+
+  /** A failure no rule classifies keeps its own message. */
+  @Test
+  void anUnclassifiedFailureKeepsItsOwnMessage() {
+    final StatusRuntimeException sre = GrpcErrorMapper.toStatusRuntimeException(new IllegalStateException("boom"), "op");
+    assertThat(sre.getStatus().getDescription()).isEqualTo("op: boom");
+  }
 }
