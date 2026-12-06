@@ -145,7 +145,7 @@
              PR #5903 and
              gremlin/src/test/java/com/arcadedb/gremlin/ArcadeGremlinAnalyzeTest.java. See also gremlin/pom.xml's
              own comment on the paired antlr version (issue #5535). -->
-        <gremlin.version>3.8.2</gremlin.version>
+        <gremlin.version>3.8.3</gremlin.version>
 
 
         <protobuf-maven-plugin.version>5.1.13</protobuf-maven-plugin.version>
