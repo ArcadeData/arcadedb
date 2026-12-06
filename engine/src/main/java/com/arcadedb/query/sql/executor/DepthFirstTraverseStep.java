@@ -22,6 +22,7 @@ import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.RID;
 import com.arcadedb.graph.EdgeIdentitySet;
+import com.arcadedb.graph.LightEdgeRID;
 import com.arcadedb.query.sql.parser.PInteger;
 import com.arcadedb.query.sql.parser.TraverseProjectionItem;
 import com.arcadedb.query.sql.parser.WhereClause;
@@ -40,7 +41,14 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
   // wrongly pruned and the result became non-monotonic in d (issue #5159). We instead keep the smallest depth seen per node and re-expand it whenever a strictly
   // shorter path arrives, so every node reachable within d hops is expanded. Nodes are still emitted once. On single-path graphs no relaxation fires, so the walk
   // is byte-for-byte identical to before.
-  private final Map<RID, Integer> bestDepthByRid = new HashMap<>();
+  // Keyed by LightEdgeRID.distinctKey() for a lightweight edge: twin lightweight edges (same type and endpoints) are RID.equals, and a plain RID key
+  // refused the second twin as "not a better depth" (issue #14764).
+  private final Map<Object, Integer> bestDepthByRid = new HashMap<>();
+  // The relaxation only matters when the depth a node is reached at can decide whether it is expanded: under MAXDEPTH, under a WHILE (which can read
+  // $depth, $path, $stack or the traversed*() functions), or with a projection that reads a variable or a traversed*() function. Without any of them, every node is emitted once, on its first visit, so re-expanding a subtree
+  // re-visits nodes already emitted and changes no row: it only made the walk quadratic on graphs with many shortcuts (issue #14763). Each node is then
+  // expanded once, gated on the visited set as the breadth-first step does.
+  private final boolean            relax;
   // Same rationale as AbstractTraverseStep.traversed (issue #7480): a plain RidHashSet keys every lightweight edge
   // of a type to the same (bucket, placeholder position) pair, so this second dedup point needs the same fallback.
   private final EdgeIdentitySet   emitted        = new EdgeIdentitySet();
@@ -53,6 +61,9 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
   public DepthFirstTraverseStep(final List<TraverseProjectionItem> projections, final WhereClause whileClause, final WhereClause postFilter,
       final PInteger maxDepth, final CommandContext context) {
     super(projections, whileClause, postFilter, maxDepth, context);
+    // A projection is evaluated on the same row as the WHILE: one that reads a variable or a traversed*() function may also depend on the depth
+    final String projectionText = this.projections.toString().toLowerCase(Locale.ENGLISH);
+    this.relax = maxDepth != null || whileClause != null || projectionText.indexOf('$') >= 0 || projectionText.contains("traversed");
   }
 
   @Override
@@ -82,12 +93,14 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
         final RID rid = item.getElement().get().getIdentity();
         tryAddEntryPointAtTheEnd(item, context);
         markTraversed(rid);
-        bestDepthByRid.put(rid, 0);
+        if (relax)
+          bestDepthByRid.put(depthKey(rid), 0);
       } else if (item.getProperty(RID_PROPERTY) instanceof Identifiable) {
         final RID rid = ((Identifiable) item.getProperty(RID_PROPERTY)).getIdentity();
         tryAddEntryPointAtTheEnd(item, context);
         markTraversed(rid);
-        bestDepthByRid.put(rid, 0);
+        if (relax)
+          bestDepthByRid.put(depthKey(rid), 0);
       }
     }
   }
@@ -101,8 +114,8 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
 
       // A strictly shorter path to this node was found after this copy was queued: a better-depth copy is (or was) in the queue, so this one is stale. Skipping it
       // avoids both a duplicate emission and a redundant (deeper) expansion; the better copy carries the correct depth and re-expands the subtree.
-      if (rid != null) {
-        final Integer best = bestDepthByRid.get(rid);
+      if (relax && rid != null) {
+        final Integer best = bestDepthByRid.get(depthKey(rid));
         if (best != null && depth > best) {
           releaseFrontier(item);
           return;
@@ -189,13 +202,21 @@ public class DepthFirstTraverseStep extends AbstractTraverseStep {
    * Records {@code depth} as the new best (smallest) depth for {@code rid} when it strictly improves on any previously seen depth, returning true so the caller
    * queues the node for (re-)expansion. Returns false when a path of equal or smaller depth was already recorded, leaving the queue untouched. This relaxation is
    * what keeps MAXDEPTH monotonic: a node first reached through a long path is re-queued (and its subtree re-expanded) once a shorter path arrives.
+   * Without {@link #relax} it only asks whether the node was visited.
    */
   private boolean improvesDepth(final RID rid, final int depth) {
-    final Integer prev = bestDepthByRid.get(rid);
+    if (!relax)
+      return !traversed.contains(rid);
+    final Object key = depthKey(rid);
+    final Integer prev = bestDepthByRid.get(key);
     if (prev != null && prev <= depth)
       return false;
-    bestDepthByRid.put(rid, depth);
+    bestDepthByRid.put(key, depth);
     return true;
+  }
+
+  private static Object depthKey(final RID rid) {
+    return rid instanceof LightEdgeRID light ? light.distinctKey() : rid;
   }
 
   private void tryAddEntryPoint(final Result res, final CommandContext context) {
