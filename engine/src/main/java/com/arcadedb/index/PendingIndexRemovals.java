@@ -96,6 +96,12 @@ public final class PendingIndexRemovals {
       hidden = value.rid;
       if (value.oldRid != null && !value.oldRid.equals(hidden))
         alsoHidden = value.oldRid;
+    } else if (value.operation == IndexKeyOperation.REPLACE && value.wholeKeyRemoved) {
+      // THE REPLACE TOOK THE KEY OVER FROM A REMOVE OF THE WHOLE KEY: NO DISK RID OF IT SURVIVES
+      final PendingIndexRemovals result = current != null ? current : new PendingIndexRemovals();
+      result.keyWide = true;
+      result.rids = null;
+      return result;
     } else if (value.operation == IndexKeyOperation.REPLACE && value.oldRid != null)
       hidden = value.oldRid;
     else
