@@ -19,16 +19,19 @@
 package com.arcadedb.query.opencypher.planner;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.function.CypherFunctionRegistry;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CallClause;
 import com.arcadedb.query.opencypher.ast.ClauseEntry;
 import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.CreateClause;
 import com.arcadedb.query.opencypher.ast.CypherStatement;
+import com.arcadedb.query.opencypher.ast.DeleteClause;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.ForeachClause;
 import com.arcadedb.query.opencypher.ast.FunctionCallExpression;
 import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
+import com.arcadedb.query.opencypher.ast.ListExpression;
 import com.arcadedb.query.opencypher.ast.ListIndexExpression;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LoadCSVClause;
@@ -70,6 +73,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Decides where a query needs an eager read/write barrier: the openCypher rule that a query's reads must
@@ -102,11 +106,14 @@ import java.util.Set;
  * aggregates genuinely drains its input, and that is the one boundary {@link #observeAggregationBoundary()}
  * resets on.
  * <p>
- * <b>Deletions are out of scope on purpose.</b> This barrier is about entities appearing under a running
- * enumeration, not disappearing from one: a DELETE can only take away rows a forward scan has usually
+ * <b>A deletion is not weighed against the enumeration it runs under.</b> This barrier is about entities appearing under a
+ * running enumeration, not disappearing from one: a DELETE can only take away rows a forward scan has usually
  * already passed, it carries its own dangling-reference guard for the shapes where that is not true
  * (issues #6491 and #7023, see {@code DeleteStep}), and making {@code MATCH (n:Big) DETACH DELETE n}
- * eager would hold every matched vertex in memory to buy nothing this issue can demonstrate.
+ * eager would hold every matched vertex in memory to buy nothing this issue can demonstrate. What it is weighed against is
+ * the clause that comes after it (issue #14502): a read that starts after the DELETE ({@link #needsBarrierForDeletedReads}) must
+ * not see the nodes the rows not pulled yet had not deleted, and a DELETE after a MERGE ({@link #needsBarrierAfterMerge(DeleteClause)})
+ * must not remove what the MERGE of the next row looks up.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */
@@ -137,6 +144,18 @@ public final class CypherEagernessAnalyzer {
   // the entity variable, the key and the other variable. A SET n = row or SET n += row writes each such key with the value
   // the MERGE matched it by, so it changes no lookup: on every row the key already holds that value (issue #12640).
   private final Set<PropertyReadSite> mergeKeyPairs;
+  // Whether a MERGE that runs once per row has been planned since the last barrier: a DELETE after it removes what the MERGE
+  // of a later row looks up, which the MERGE of every row has to see first (issue #14502)
+  private       boolean     mergePending           = false;
+  // Whether a DELETE has been planned since the last barrier: a read that starts after it scans the entities the rows not pulled
+  // yet had not deleted (issue #14502)
+  private       boolean     deletePending          = false;
+  // What the MERGE clauses that hand their rows out while they write planned since the last barrier create: one entry per node
+  // pattern that is not a reference to a bound variable, and the relationship types. A MERGE after them looks the entities of its
+  // pattern up once per row, so it finds only what the rows before it created (issue #14569)
+  private final List<MergedNode>     mergedNodes;
+  private final Set<String>          mergedRelationshipTypes;
+  private       boolean              mergesAnyRelationshipType = false;
   // The property reads of the clauses planned since the last barrier that evaluate an expression per row (a WITH, an UNWIND,
   // the right-hand side of a SET, ...): a later write of one of those keys runs for one row before the read of the next row
   // (issue #11005). A MATCH's own pattern and WHERE are not among them, see observeClause()
@@ -167,6 +186,15 @@ public final class CypherEagernessAnalyzer {
   // The collector of a clause that writes no pattern, which is most of them: created on the first walk and shared (issue #11463)
   private       GraphReadCollector  patternReadCollector;
 
+  // The functions that answer from the identity or the shape of the entity they are handed (its id, its type, the ends of a
+  // relationship, the elements of a path) and never from the value of a property: a property write cannot change what they answer.
+  // A function that gains an overload reading a property (or any value of the entity's content) must leave this list
+  private static final Set<String> CONTENT_FREE_FUNCTIONS = Set.of("id", "elementid", "labels", "type", "startnode", "endnode", "nodes",
+      "relationships", "length", "size", "head", "last", "tail", "coalesce", "isempty", "exists");
+
+  // The functions that answer a scalar and never the entity they are handed: a procedure handed their answer holds no entity
+  private static final Set<String> SCALAR_FUNCTIONS = Set.of("id", "elementid", "labels", "type", "length", "size", "isempty", "exists");
+
   /** An analyzer that weighs every write it is asked about: the shape of a statement it is not told about. */
   public CypherEagernessAnalyzer() {
     this(true, null);
@@ -185,6 +213,8 @@ public final class CypherEagernessAnalyzer {
       nonRecordVariables = new HashSet<>();
       projectedProperties = new HashMap<>();
       mergeKeyPairs = new HashSet<>();
+      mergedNodes = new ArrayList<>();
+      mergedRelationshipTypes = new HashSet<>();
     } else {
       pendingPropertyReads = Collections.emptySet();
       pendingMatchReads = Collections.emptySet();
@@ -193,6 +223,8 @@ public final class CypherEagernessAnalyzer {
       nonRecordVariables = Collections.emptySet();
       projectedProperties = Collections.emptyMap();
       mergeKeyPairs = Collections.emptySet();
+      mergedNodes = Collections.emptyList();
+      mergedRelationshipTypes = Collections.emptySet();
     }
   }
 
@@ -217,6 +249,14 @@ public final class CypherEagernessAnalyzer {
     private PropertyReadSite(final String variable, final String key) {
       this(variable, key, null);
     }
+  }
+
+  /**
+   * A node pattern a MERGE creates when it finds no match: its labels (null when it has none or computes them per row, which a
+   * lookup of any label can find) and the property keys it is merged by when the MERGE is a single node pattern, or null when the
+   * node is one of a longer pattern or its map is a parameter.
+   */
+  private record MergedNode(Set<String> labels, Set<String> upsertKeys) {
   }
 
   /**
@@ -375,6 +415,11 @@ public final class CypherEagernessAnalyzer {
     mergeReadsAnyKey = false;
     mergeReadsAnyLabel = false;
     mergeKeyPairs.clear();
+    mergePending = false;
+    deletePending = false;
+    mergedNodes.clear();
+    mergedRelationshipTypes.clear();
+    mergesAnyRelationshipType = false;
     pendingPropertyReads.clear();
     pendingMatchReads.clear();
     pendingLabelReads.clear();
@@ -389,6 +434,7 @@ public final class CypherEagernessAnalyzer {
   public void observeMergeRead(final MergeClause mergeClause) {
     if (mergeClause == null || mergeClause.getPathPattern() == null)
       return;
+    mergePending = true;
     final PathPattern pathPattern = mergeClause.getPathPattern();
     // The keys the MERGE's own ON CREATE SET / ON MATCH SET writes between the lookup and a SET after the MERGE: such a key no
     // longer holds the value it was matched by when that SET runs, so it pairs with nothing. Null when an action writes keys
@@ -555,6 +601,154 @@ public final class CypherEagernessAnalyzer {
   public boolean needsBarrierAfterMerge(final MergeClause mergeClause) {
     return mergeClause != null && (needsBarrierAfterMerge(mergeClause.getOnCreateSet(), false)
         || needsBarrierAfterMerge(mergeClause.getOnMatchSet(), false));
+  }
+
+  /**
+   * True when a DELETE needs the barrier in FRONT of it: a MERGE that runs once per row stands before it, with no barrier since.
+   * Cypher runs the MERGE for every row before the DELETE runs for any of them, and the pull model hands the rows over in
+   * batches. Streamed, the MERGE of a later row looks up what the DELETE of an earlier one removed and creates it again
+   * ({@code UNWIND [1, 2, 3] AS i MERGE (a:A)-[r:R]->(b:B) DELETE r} left 6 nodes where Neo4j leaves 2), or binds a node the row
+   * before deleted and fails (issue #14502). What a DELETE removes is not named by a label the planner can compare, so any
+   * DELETE that deletes something conflicts with the MERGE it follows.
+   */
+  public boolean needsBarrierAfterMerge(final DeleteClause deleteClause) {
+    return mergePending && deleteClause != null && !deleteClause.isEmpty();
+  }
+
+  /**
+   * Records that a DELETE has been planned and no barrier has drained it since, for {@link #needsBarrierForDeletedReads}.
+   */
+  public void observeDeletion(final DeleteClause deleteClause) {
+    if (deleteClause != null && !deleteClause.isEmpty())
+      deletePending = true;
+  }
+
+  /**
+   * True when a MATCH needs the barrier in FRONT of it: a DELETE stands before it, with no barrier since, and the MATCH starts a
+   * read of its own. It opens its scan for the first row it receives and keeps that candidate list for every other row, so
+   * streamed, it still reads the entities the rows not pulled yet had not deleted: {@code MATCH (a:A) DETACH DELETE a WITH a
+   * MATCH (b:A) RETURN count(*)} answered 12500 rows over 250 nodes where Neo4j answers none (issue #14502). A MATCH that names
+   * nothing but nodes already bound reads no more than the rows carry, and conflicts with nothing.
+   *
+   * @param boundVariables the names already bound when this clause runs
+   */
+  public boolean needsBarrierForDeletedReads(final MatchClause matchClause, final Set<String> boundVariables) {
+    if (!deletePending || matchClause == null)
+      return false;
+    for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
+      if (pathPattern.getRelationshipCount() > 0)
+        return true;
+      for (final NodePattern node : pathPattern.getNodes())
+        if (!isBound(node.getVariable(), boundVariables))
+          return true;
+    }
+    return false;
+  }
+
+  /**
+   * Folds into the footprint {@link #needsBarrierForCreatedReads} weighs a later MERGE against what a MERGE creates when it finds
+   * no match: the labels of its nodes and the types of its relationships, the ones its pattern names as a reference to an entity
+   * bound before excepted. Called only for a MERGE that can receive more than one row, and that hands its rows out while it
+   * writes: a MERGE with an {@code ON CREATE SET} or an {@code ON MATCH SET} followed by another clause runs for its whole input
+   * before it hands out a row ({@code MergeStep.drainsBeforeHandingOut}), so what it created is there before the next one starts.
+   */
+  public void observeMergeCreation(final MergeClause mergeClause, final Set<String> boundVariables) {
+    if (!tracksPropertyReads || mergeClause == null || mergeClause.getPathPattern() == null || mergeClause.hasOnCreateSet()
+        || mergeClause.hasOnMatchSet())
+      return;
+    final PathPattern pathPattern = mergeClause.getPathPattern();
+    final boolean singleNode = pathPattern.isSingleNode();
+    for (final NodePattern node : pathPattern.getNodes()) {
+      if (isBound(node.getVariable(), boundVariables))
+        continue;
+      final boolean labelled = node.hasLabels() && !node.hasDynamicLabels();
+      mergedNodes.add(new MergedNode(labelled ? new HashSet<>(node.getLabels()) : null, singleNode ? upsertKeysOf(node) : null));
+    }
+    for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+      if (isBound(relationship.getVariable(), boundVariables))
+        continue;
+      if (relationship.hasTypes())
+        mergedRelationshipTypes.addAll(relationship.getTypes());
+      else
+        mergesAnyRelationshipType = true;
+    }
+  }
+
+  /**
+   * True when a MERGE needs the barrier in FRONT of it: its pattern looks up a label or a relationship type that a MERGE before it
+   * creates for the rows it has handed over, with no barrier since. Cypher runs a clause for every row before the next one
+   * starts, so the lookup of each row finds every entity the MERGE before it created. The pull model streams the rows in batches
+   * of 100: the lookup of the first rows runs while the MERGE is still creating the entities of the later ones, and finds only
+   * the ones created so far. {@code UNWIND range(1, 250) AS i MERGE (:C {id: i, g: i % 4}) WITH i MERGE (c:C {g: i % 4}) RETURN
+   * count(*)} answered 14376 rows where Neo4j answers 15626 (issue #14569).
+   * <p>
+   * A pattern element that names a bound variable is a reference to an entity that exists, and conflicts with nothing. A node
+   * with no label is found by a scan when it starts the pattern, and by walking the relationship it hangs on otherwise: the
+   * relationship is weighed by its type. One exception keeps the bulk load streaming: a MERGE of one node by the very labels and
+   * property keys a single-node MERGE before it merges by ({@code MERGE (a:P {id: row.src}) MERGE (b:P {id: row.dst})}), neither of
+   * them with an action. A node is created there only when none with the key exists, so each key finds the one node whichever
+   * of the two created it, and the graph left is the same.
+   *
+   * @param boundVariables the names already bound when this clause runs
+   */
+  public boolean needsBarrierForCreatedReads(final MergeClause mergeClause, final Set<String> boundVariables) {
+    if (mergeClause == null || mergeClause.getPathPattern() == null
+        || (mergedNodes.isEmpty() && mergedRelationshipTypes.isEmpty() && !mergesAnyRelationshipType))
+      return false;
+    final PathPattern pathPattern = mergeClause.getPathPattern();
+    final boolean upsert = pathPattern.isSingleNode() && !mergeClause.hasOnCreateSet() && !mergeClause.hasOnMatchSet();
+    boolean startsPattern = true;
+    for (final NodePattern node : pathPattern.getNodes()) {
+      final boolean starts = startsPattern;
+      startsPattern = false;
+      if (isBound(node.getVariable(), boundVariables))
+        continue;
+      if (node.hasDynamicLabels() || !node.hasLabels()) {
+        if (starts && !mergedNodes.isEmpty())
+          return true;
+        continue;
+      }
+      if (mergedNodes.isEmpty())
+        continue;
+      final Set<String> labels = new HashSet<>(node.getLabels());
+      final Set<String> upsertKeys = upsert ? upsertKeysOf(node) : null;
+      for (final MergedNode merged : mergedNodes) {
+        if (merged.labels() == null)
+          return true;
+        if (Collections.disjoint(merged.labels(), labels))
+          continue;
+        if (upsertKeys != null && upsertKeys.equals(merged.upsertKeys()) && labels.equals(merged.labels()))
+          continue;
+        return true;
+      }
+    }
+    for (final RelationshipPattern relationship : pathPattern.getRelationships()) {
+      if (isBound(relationship.getVariable(), boundVariables))
+        continue;
+      if (mergesAnyRelationshipType)
+        return true;
+      if (!relationship.hasTypes()) {
+        if (!mergedRelationshipTypes.isEmpty())
+          return true;
+        continue;
+      }
+      for (final String type : relationship.getTypes())
+        if (mergedRelationshipTypes.contains(type))
+          return true;
+    }
+    return false;
+  }
+
+  /** The property keys a node pattern is merged by, or null when a parameter map names keys the planner cannot know. */
+  private static Set<String> upsertKeysOf(final NodePattern node) {
+    if (node.getPropertiesParameterName() != null)
+      return null;
+    final Map<String, Object> properties = node.getProperties();
+    return properties == null ? Set.of() : new HashSet<>(properties.keySet());
+  }
+
+  private static boolean isBound(final String variable, final Set<String> boundVariables) {
+    return variable != null && boundVariables != null && boundVariables.contains(variable);
   }
 
   /** A FOREACH whose body, at any nesting depth, writes what a MERGE before it matches on. */
@@ -1206,8 +1400,32 @@ public final class CypherEagernessAnalyzer {
             || reads.setIsRead(mergeClause.getOnCreateSet()) || reads.setIsRead(mergeClause.getOnMatchSet())
             || (next != null && next.getType() == ClauseEntry.ClauseType.SET && reads.setIsRead(next.getTypedClause()));
       }
+      case FOREACH -> {
+        // only a body of property writes is run row by row (issue #14476): any other body keeps the drain
+        final ForeachClause foreachClause = write.getTypedClause();
+        if (!bodyOnlySetsAndRemoves(foreachClause))
+          yield true;
+        // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
+        // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them
+        reads.rowUniqueVariables.clear();
+        yield reads.needsBarrierForPropertyWrites(foreachClause) || reads.needsBarrier(foreachClause, EVERY_NAME_BOUND);
+      }
       default -> true;
     };
+  }
+
+  /** Whether the body of a FOREACH, at any nesting depth, holds nothing but SET and REMOVE clauses. */
+  private static boolean bodyOnlySetsAndRemoves(final ForeachClause foreachClause) {
+    for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
+      final boolean propertyWrite = switch (innerClause.getType()) {
+        case SET, REMOVE -> true;
+        case FOREACH -> bodyOnlySetsAndRemoves(innerClause.getTypedClause());
+        default -> false;
+      };
+      if (!propertyWrite)
+        return false;
+    }
+    return true;
   }
 
   private boolean setIsRead(final SetClause setClause) {
@@ -1284,6 +1502,56 @@ public final class CypherEagernessAnalyzer {
     }
   }
 
+  /**
+   * Collects the entities the arguments of a procedure call hand over, as a read of every key and of the labels (issue #15274):
+   * the variables of an argument, but not the ones a function that answers a scalar is handed as they are, and not a name that is
+   * a value holding no record as seen from the call, which a subquery body that imports it and does not bind it again still sees.
+   * What {@link WholeEntityReadCollector} does for the clauses that read an entity whole, with the two exceptions that only a value
+   * handed to a procedure has.
+   */
+  private final class ProcedureArgumentReadCollector implements CypherExpressionWalker.Visitor {
+    private final boolean     nested;
+    private final Set<String> shadowed;
+    private final Set<String> bodyBound;
+    // the variables a function that answers a scalar is handed as they are (id(r), size([r]), size(coalesce([r], []))): no read.
+    // A function inside the argument (size(toJson(head([r])))) still reads the entity, and one that is unknown makes it one again
+    private final ScalarOperands scalars;
+
+    private ProcedureArgumentReadCollector(final boolean nested, final Set<String> shadowed, final Set<String> bodyBound,
+        final ScalarOperands scalars) {
+      this.nested = nested;
+      this.shadowed = shadowed;
+      this.bodyBound = bodyBound;
+      this.scalars = scalars;
+    }
+
+    @Override
+    public void visit(final Expression expression) {
+      if (scalars.isSpared(expression) || !(expression instanceof VariableExpression variable))
+        return;
+      final String name = variable.getVariableName();
+      final boolean local = name == null || shadowed.contains(name);
+      // a name of the outer query: neither a local binding nor one a body around the call binds itself
+      if (!local && !bodyBound.contains(name) && nonRecordVariables.contains(name))
+        return;
+      final String known = !nested && !local ? name : null;
+      observePropertyRead(pendingPropertyReads, known, null, null);
+      pendingLabelReads.add(known);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
+      return new ProcedureArgumentReadCollector(true, shadowed, withBoundBy(bodyBound, statement), scalars);
+    }
+
+    @Override
+    public CypherExpressionWalker.Visitor forLocalBindings(final String... variables) {
+      final Set<String> local = new HashSet<>(shadowed);
+      local.addAll(Arrays.asList(variables));
+      return new ProcedureArgumentReadCollector(nested, local, bodyBound, scalars);
+    }
+  }
+
   private void observePropertyWrite(final String property, final Expression keyExpression) {
     if (property == null || keyExpression != null)
       writesAnyPropertyKey = true;
@@ -1348,6 +1616,10 @@ public final class CypherEagernessAnalyzer {
       CypherExpressionWalker.walk(entry, new LabelReadCollector(false, shadowed, ownPatterns));
     }
 
+    // the walk above reaches the procedure calls of a subquery body (PropertyReadCollector#forClauseEntry), not the clause itself
+    if (entry.getType() == ClauseEntry.ClauseType.CALL)
+      observeProcedureArguments(entry.getTypedClause(), false, Set.of(), Set.of());
+
     switch (entry.getType()) {
     case MATCH -> {
       final String variable = startsStatement ? singleNodeVariable(entry.getTypedClause()) : null;
@@ -1377,7 +1649,17 @@ public final class CypherEagernessAnalyzer {
           observeCreated(relationship.getVariable(), boundVariables);
       }
     }
-    case MERGE, CALL -> rowUniqueVariables.clear(); // a MERGE can match, and a procedure yield, several rows per row
+    case MERGE -> rowUniqueVariables.clear(); // a MERGE can match several rows per row
+    case CALL -> {
+      // a procedure yield can match several rows per row, and rebinds each name it yields to a value no earlier classification covers
+      rowUniqueVariables.clear();
+      final CallClause call = entry.getTypedClause();
+      if (call.isYieldAll())
+        nonRecordVariables.clear();
+      else if (call.hasYield())
+        for (final CallClause.YieldItem item : call.getYieldItems())
+          nonRecordVariables.remove(item.getOutputName());
+    }
     case SUBQUERY -> {
       // a unit subquery hands on each row once, one that returns can hand it on several times
       // (a UNION answers the RETURN of its first branch only, so it counts as returning)
@@ -1389,6 +1671,107 @@ public final class CypherEagernessAnalyzer {
       // SET, REMOVE, DELETE and FOREACH hand on the rows they receive
     }
     }
+  }
+
+  /**
+   * Folds the arguments of a procedure call into the reads of the clauses planned since the last barrier (issue #15274). A procedure
+   * is opaque Java code: it reads through the entities it is handed (the relationships of a path, the properties of a node) whatever
+   * key it asks for, so every variable of an argument is a read of every key and of the labels, as the whole entity of a {@code
+   * RETURN n} is. Without it a later write met no read to conflict with: in {@code MATCH p = ... CALL (p) { CALL probe(p) YIELD
+   * values ... } CALL (p) { UNWIND relationships(p) AS r SET r.k5 = true }} the procedure of a row read the {@code k5} the {@code SET}
+   * of an earlier row had already written to a relationship the two paths share, and the same query with a pass-through
+   * {@code WITH *} answered otherwise.
+   * <p>
+   * A literal or a parameter hands over no entity of the row, so the shapes that pass plain values keep streaming: a variable known
+   * to hold no record (an UNWIND of a literal list, a parameter of plain maps), also when the call is in the body of a subquery that
+   * imports it and does not bind the name again, and the variables a function that answers a scalar is handed as they are
+   * ({@code id(r)}, {@code size([r])}): the procedure gets the number, not the entity. A function inside such an argument still
+   * reads it ({@code size(apoc.convert.toJson(head([r])))}).
+   *
+   * @param nested    whether the call is in the body of a subquery, whose variables are not the outer ones
+   * @param shadowed  the names a local binding shadows at the call
+   * @param bodyBound the names the bodies around the call bind themselves, see {@link #withBoundBy}
+   */
+  private void observeProcedureArguments(final CallClause callClause, final boolean nested, final Set<String> shadowed,
+      final Set<String> bodyBound) {
+    if (callClause == null || callClause.getArguments() == null || callClause.getArguments().isEmpty())
+      return;
+    for (final Expression argument : callClause.getArguments())
+      CypherExpressionWalker.walk(argument, new ProcedureArgumentReadCollector(nested, shadowed, bodyBound, new ScalarOperands(false)));
+  }
+
+  /**
+   * The names bound by the bodies around a clause: {@code enclosing} plus the names the clauses of {@code body} bind (its patterns,
+   * its UNWIND variables, what its procedures YIELD, what its WITH projects, what its subqueries RETURN). A variable of the body
+   * that is not among them can only be one the outer query bound and the body imports. Position does not matter, so a name bound
+   * after the clause that reads it still counts: that only makes an answer more careful. {@link #EVERY_NAME_BOUND} when the names
+   * cannot be told (a body that kept no clause order, a {@code YIELD *}, a {@code RETURN *}).
+   */
+  private static Set<String> withBoundBy(final Set<String> enclosing, final CypherStatement body) {
+    if (enclosing == EVERY_NAME_BOUND)
+      return enclosing;
+    final Set<String> names = new HashSet<>(enclosing);
+    return addNamesBoundBy(body, names) ? names : EVERY_NAME_BOUND;
+  }
+
+  private static boolean addNamesBoundBy(final CypherStatement body, final Set<String> names) {
+    if (body == null)
+      return false;
+    if (body instanceof UnionStatement union) {
+      for (final CypherStatement branch : union.getQueries())
+        if (!addNamesBoundBy(branch, names))
+          return false;
+      return true;
+    }
+    final List<ClauseEntry> clauses = body.getClausesInOrder();
+    if (clauses == null || clauses.isEmpty())
+      return false;
+    final Set<String> ignored = new HashSet<>();
+    for (final ClauseEntry clause : clauses)
+      switch (clause.getType()) {
+      case MATCH -> bindNames(((MatchClause) clause.getClause()).getPathPatterns(), names, ignored);
+      case CREATE -> bindNames(((CreateClause) clause.getClause()).getPathPatterns(), names, ignored);
+      case MERGE -> {
+        final PathPattern merged = ((MergeClause) clause.getClause()).getPathPattern();
+        if (merged != null)
+          bindNames(List.of(merged), names, ignored);
+      }
+      case UNWIND -> names.add(((UnwindClause) clause.getClause()).getVariable());
+      case LOAD_CSV -> names.add(((LoadCSVClause) clause.getClause()).getVariable());
+      case FOREACH -> names.add(((ForeachClause) clause.getClause()).getVariable());
+      case CALL -> {
+        final CallClause call = clause.getTypedClause();
+        if (call.isYieldAll())
+          return false;
+        if (call.hasYield())
+          for (final CallClause.YieldItem item : call.getYieldItems())
+            names.add(item.getOutputName());
+      }
+      case WITH -> {
+        for (final ReturnClause.ReturnItem item : ((WithClause) clause.getClause()).getItems())
+          // WITH i keeps the value the name already had (the import of a CALL { WITH i ... }): not a new binding
+          if (!item.isStar() && !(item.getExpression() instanceof VariableExpression variable && variable.getVariableName() != null
+              && variable.getVariableName().equals(item.getOutputName())))
+            names.add(item.getOutputName());
+      }
+      case SUBQUERY -> {
+        final CypherStatement inner = ((SubqueryClause) clause.getClause()).getInnerStatement();
+        // a UNION answers the RETURN of its first branch only
+        final CypherStatement returning = inner instanceof UnionStatement union && !union.getQueries().isEmpty() ?
+            union.getQueries().getFirst() :
+            inner;
+        final ReturnClause returnClause = returning != null ? returning.getReturnClause() : null;
+        if (returnClause != null)
+          for (final ReturnClause.ReturnItem item : returnClause.getReturnItems()) {
+            if (item.isStar())
+              return false;
+            names.add(item.getOutputName());
+          }
+      }
+      default -> {
+      }
+      }
+    return true;
   }
 
   /**
@@ -1744,12 +2127,19 @@ public final class CypherEagernessAnalyzer {
     return pathPattern.getNodes().getFirst().getVariable();
   }
 
-  /** Whether {@code expression} is built from literals alone (a literal list, {@code range(1, 10)}), so it cannot evaluate to a record. */
+  /**
+   * Whether {@code expression} is built from literals alone (a literal list, {@code range(1, 10)}), or from the answer of a function
+   * that is a scalar whatever it is handed ({@code id(r)}, {@code size(l)}), so it cannot evaluate to a record.
+   */
   private static boolean cannotHoldRecord(final Expression expression) {
     final boolean[] reachesRecord = { false };
+    // what a function that answers a scalar is handed does not change that its answer holds no record
+    final ScalarOperands scalars = new ScalarOperands(true);
     CypherExpressionWalker.walk(expression, new CypherExpressionWalker.Visitor() {
       @Override
       public void visit(final Expression nested) {
+        if (scalars.isSpared(nested))
+          return;
         if (nested instanceof VariableExpression || nested instanceof PropertyReadExpression || nested instanceof ParameterExpression)
           reachesRecord[0] = true;
       }
@@ -1766,6 +2156,82 @@ public final class CypherEagernessAnalyzer {
       }
     });
     return !reachesRecord[0];
+  }
+
+  /**
+   * Whether {@code call} answers a number, a string, a boolean or a list of them, whatever it is handed: never an entity. A function
+   * an application bound to the name of a built-in is not the built-in, and is not known to answer anything in particular.
+   */
+  private static boolean answersScalar(final FunctionCallExpression call) {
+    return call.getFunctionName() != null && SCALAR_FUNCTIONS.contains(call.getFunctionName().toLowerCase(Locale.ROOT))
+        && CypherFunctionRegistry.isBuiltInOrUnregistered(call.getFunctionName());
+  }
+
+  private static boolean readsNoContent(final String functionName) {
+    return functionName != null && CONTENT_FREE_FUNCTIONS.contains(functionName.toLowerCase(Locale.ROOT))
+        && CypherFunctionRegistry.isBuiltInOrUnregistered(functionName);
+  }
+
+  /**
+   * Hands to {@code consumer} the variables {@code expression} passes on as entities: itself when it is a variable, the elements of
+   * a list literal, and what a function that only passes entities on ({@code head}, {@code coalesce}, ...) is handed. A function
+   * that answers a scalar, that reads content or that is an aggregation ends the path: what it answers is not the entity it got.
+   */
+  private static void forEachEntityPassedOn(final Expression expression, final Consumer<VariableExpression> consumer) {
+    if (expression instanceof VariableExpression variable)
+      consumer.accept(variable);
+    else if (expression instanceof ListExpression list)
+      for (final Expression element : list.getElements())
+        forEachEntityPassedOn(element, consumer);
+    else if (expression instanceof FunctionCallExpression call && !call.isAggregation() && readsNoContent(call.getFunctionName())
+        && !answersScalar(call))
+      for (final Expression argument : call.getArguments())
+        forEachEntityPassedOn(argument, consumer);
+  }
+
+  /**
+   * Tells, while an expression is walked parents first, which of its nodes are operands of a function that answers a scalar
+   * ({@code id(r)}, {@code size(l)}): what is there is a number, a string or a boolean, never the entity it was computed from
+   * (issue #15274). Call {@link #isSpared} for every node, before its children.
+   * <p>
+   * A function the analyzer knows nothing about spares nothing under it, however deep: {@code cypherRID(id(r))} is an entity again,
+   * and so is whatever a user-defined function makes of a number.
+   */
+  private static final class ScalarOperands {
+    // every node under a scalar function, or only the variables it is handed as they are (an entity read by a function nested in the
+    // operand, size(toJson(head([r]))), is a read whatever the scalar makes of the answer)
+    private final boolean         wholeSubtree;
+    private       Set<Expression> spared;
+    private       Set<Expression> opaque;
+
+    private ScalarOperands(final boolean wholeSubtree) {
+      this.wholeSubtree = wholeSubtree;
+    }
+
+    private boolean isSpared(final Expression expression) {
+      if (expression instanceof FunctionCallExpression call && (opaque == null || !opaque.contains(call))) {
+        if (answersScalar(call)) {
+          for (final Expression operand : call.getArguments())
+            if (wholeSubtree)
+              CypherExpressionWalker.walk(operand, node -> spare(node));
+            else
+              forEachEntityPassedOn(operand, variable -> spare(variable));
+        } else if (call.isAggregation() || !readsNoContent(call.getFunctionName()))
+          for (final Expression operand : call.getArguments())
+            CypherExpressionWalker.walk(operand, node -> {
+              if (opaque == null)
+                opaque = Collections.newSetFromMap(new IdentityHashMap<>());
+              opaque.add(node);
+            });
+      }
+      return spared != null && spared.contains(expression);
+    }
+
+    private void spare(final Expression node) {
+      if (spared == null)
+        spared = Collections.newSetFromMap(new IdentityHashMap<>());
+      spared.add(node);
+    }
   }
 
   private void observePropertyRead(final Set<PropertyReadSite> sink, final String variable, final String key, final String pair) {
@@ -1788,13 +2254,22 @@ public final class CypherEagernessAnalyzer {
     // the reads of a MATCH that look an entity up by the same key of another variable, each to the variable of the other side
     private final Map<Object, String> pairs;
 
+    // the names the bodies around the clause bind themselves, which a name read in the clause may be instead of an outer one
+    private final Set<String> bodyBound;
+
     private PropertyReadCollector(final Set<PropertyReadSite> sink, final boolean nested, final Set<String> shadowed,
         final List<PathPattern> ownPatterns, final Map<Object, String> pairs) {
+      this(sink, nested, shadowed, ownPatterns, pairs, Set.of());
+    }
+
+    private PropertyReadCollector(final Set<PropertyReadSite> sink, final boolean nested, final Set<String> shadowed,
+        final List<PathPattern> ownPatterns, final Map<Object, String> pairs, final Set<String> bodyBound) {
       this.sink = sink;
       this.nested = nested;
       this.shadowed = shadowed;
       this.ownPatterns = ownPatterns;
       this.pairs = pairs;
+      this.bodyBound = bodyBound;
     }
 
     @Override
@@ -1818,9 +2293,15 @@ public final class CypherEagernessAnalyzer {
             read(projection.getVariableName(), element.getPropertyName());
       }
       case FunctionCallExpression call -> {
-        if (call.getArguments().size() == 1 && call.getArguments().getFirst() instanceof VariableExpression variable
-            && ("properties".equalsIgnoreCase(call.getFunctionName()) || "keys".equalsIgnoreCase(call.getFunctionName())))
-          read(variable.getVariableName(), null);
+        // A function handed an entity as it is reads whatever it needs of it: properties(n), keys(n), but also
+        // apoc.convert.toJson(r) and a user-defined function (issue #15274). An aggregation drains its input at its own boundary.
+        // the entities it is handed are also those a list literal or head()/coalesce() passes on: toJson(head([r])) reads r
+        if (!call.isAggregation() && !readsNoContent(call.getFunctionName()))
+          for (final Expression argument : call.getArguments())
+            forEachEntityPassedOn(argument, variable -> {
+              if (!isImportedNonRecord(variable.getVariableName()))
+                read(variable.getVariableName(), null);
+            });
       }
       default -> {
         // reads no property
@@ -1841,14 +2322,14 @@ public final class CypherEagernessAnalyzer {
 
     @Override
     public CypherExpressionWalker.Visitor forNestedStatement(final CypherStatement statement) {
-      return new PropertyReadCollector(sink, true, shadowed, List.of(), Map.of());
+      return new PropertyReadCollector(sink, true, shadowed, List.of(), Map.of(), withBoundBy(bodyBound, statement));
     }
 
     @Override
     public CypherExpressionWalker.Visitor forLocalBindings(final String... variables) {
       final Set<String> local = new HashSet<>(shadowed);
       local.addAll(Arrays.asList(variables));
-      return new PropertyReadCollector(sink, nested, local, ownPatterns, pairs);
+      return new PropertyReadCollector(sink, nested, local, ownPatterns, pairs, bodyBound);
     }
 
     @Override
@@ -1856,8 +2337,11 @@ public final class CypherEagernessAnalyzer {
       if (entry.getType() == ClauseEntry.ClauseType.FOREACH) {
         final Set<String> local = new HashSet<>(shadowed);
         local.add(((ForeachClause) entry.getClause()).getVariable());
-        return new PropertyReadCollector(sink, nested, local, ownPatterns, pairs);
+        return new PropertyReadCollector(sink, nested, local, ownPatterns, pairs, bodyBound);
       }
+      // a procedure of a subquery body reads through the entities it is handed (issue #15274)
+      if (entry.getType() == ClauseEntry.ClauseType.CALL)
+        observeProcedureArguments(entry.getTypedClause(), nested, shadowed, bodyBound);
       return this;
     }
 
@@ -1871,6 +2355,11 @@ public final class CypherEagernessAnalyzer {
             case VariableExpression name -> pairs.get(name);
             case null, default -> null;
           });
+    }
+
+    // a name of the outer query that holds no record, seen from a subquery body that imports it and does not bind it again
+    private boolean isImportedNonRecord(final String name) {
+      return nested && name != null && !shadowed.contains(name) && !bodyBound.contains(name) && nonRecordVariables.contains(name);
     }
 
     private void read(final String variable, final String key) {
