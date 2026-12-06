@@ -137,6 +137,24 @@ class RefactorMergeNodesLabelsIssue14167Test extends TestHelper {
   }
 
   @Test
+  void anotherWriteProcedureCalledAfterTheMoveReachesTheLiveSurvivorThroughItsAlias() {
+    // the relationship is created from the alias the row matched the survivor by, which the move gave a new identity
+    assertThat(rowsOf("MATCH (a:P {id: 1}), (b:Q {id: 2}), (c:R {id: 3}) CALL apoc.refactor.mergeNodes([a, b]) YIELD node "
+        + "CALL apoc.merge.relationship(a, 'Z', {}, {}, c) YIELD rel RETURN a.id AS id, labels(a) AS labels, type(rel) AS t"))
+        .containsExactly("2|[P, Q]|Z");
+    assertThat(rowsOf("MATCH (x:P:Q)-[r:Z]->(y:R) RETURN x.id AS a, y.id AS b")).containsExactly("2|3");
+    assertThat(nodeCount()).isEqualTo(2);
+    assertConsistent();
+  }
+
+  @Test
+  void aReadProcedureCalledAfterTheMovePassesTheLiveSurvivorOn() {
+    assertThat(rowsOf("MATCH (a:P {id: 1}), (b:Q {id: 2}) CALL apoc.refactor.mergeNodes([a, b]) YIELD node "
+        + "CALL db.labels() YIELD label WITH a, count(label) AS n RETURN a.id AS id, labels(a) AS labels, n > 0 AS any"))
+        .containsExactly("2|[P, Q]|true");
+  }
+
+  @Test
   void theSurvivorCalledAgainAfterItsMoveIsNotMergedIntoItself() {
     // 'a' and 'node' are one vertex once the first call moved it: merging it with itself would delete it with all its edges
     assertThat(rowsOf("MATCH (a:P {id: 1}), (b:Q {id: 2}), (c:R {id: 3}) CALL apoc.refactor.mergeNodes([a, b]) YIELD node "
