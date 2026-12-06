@@ -18,12 +18,16 @@
  */
 package com.arcadedb.query.sql.method.conversion;
 
+import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.database.Identifiable;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.method.AbstractSQLMethod;
 import com.arcadedb.schema.Type;
+import com.arcadedb.utility.DateUtils;
 
+import java.time.DateTimeException;
+import java.time.LocalDate;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Locale;
@@ -79,7 +83,26 @@ public class SQLMethodConvert extends AbstractSQLMethod {
           "Unknown type '" + destType + "' in convert(): expected one of " + Arrays.toString(Type.values())
               + " or a fully qualified Java class name", e);
     }
+    if (arcadeType == Type.DATE)
+      return convertToDate(context.getDatabase(), value);
     return convertOrNull(context, value, arcadeType.getDefaultJavaType());
+  }
+
+  /**
+   * What a DATE property holds for {@code value}: its day, in the class the database materialises a DATE as, with a number read the
+   * way a DATE property reads it (a count of epoch days, or the milliseconds of a day). The default Java type of DATE is
+   * {@code java.util.Date}, an instant, so converting to it kept the time of day, answered a DATETIME and read a number as
+   * milliseconds (issue #14884). A value that is no date answers null, as every other target does.
+   */
+  private static Object convertToDate(final DatabaseInternal database, final Object value) {
+    try {
+      final Object day = value instanceof Number number ?
+          LocalDate.ofEpochDay(DateUtils.dateNumberToEpochDays(DateUtils.numberToEpochUnits(number))) :
+          Type.convertOrNull(database, value, LocalDate.class);
+      return day == null ? null : DateUtils.getDate(day, database.getSerializer().getDateImplementation());
+    } catch (final IllegalArgumentException | DateTimeException | ArithmeticException e) {
+      return null;
+    }
   }
 
   /**
