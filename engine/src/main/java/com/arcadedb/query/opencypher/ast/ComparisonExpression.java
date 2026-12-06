@@ -275,11 +275,11 @@ public class ComparisonExpression implements BooleanExpression {
         // zoned datetime by instant (read as UTC) as well, a deliberate deviation from Neo4j, which answers null.
         final int cmp;
         if (leftTemporal instanceof CypherLocalDateTime local && rightTemporal instanceof CypherDateTime zoned) {
-          if (!isStoredLocal(left, local))
+          if (!isStoredLocal(left, local) && !isInstantLike(right))
             return differentTypes();
           cmp = local.getValue().toInstant(ZoneOffset.UTC).compareTo(zoned.getValue().toInstant());
         } else if (leftTemporal instanceof CypherDateTime zoned && rightTemporal instanceof CypherLocalDateTime local) {
-          if (!isStoredLocal(right, local))
+          if (!isStoredLocal(right, local) && !isInstantLike(left))
             return differentTypes();
           cmp = zoned.getValue().toInstant().compareTo(local.getValue().toInstant(ZoneOffset.UTC));
         } else
@@ -530,6 +530,17 @@ public class ComparisonExpression implements BooleanExpression {
 
   private static boolean isStoredLocal(final Object raw, final CypherLocalDateTime coerced) {
     return raw instanceof LocalDateTime || coerced.isStored();
+  }
+
+  /**
+   * Whether the operand is an instant without a zone of its own: a {@code java.util.Date}, a {@code java.util.Calendar}
+   * or a {@code java.time.Instant}. It carries no wall clock of its own, so against a local datetime it is read as UTC and
+   * compares with it by instant, as the value a DATETIME column holds (issue #11575). A zoned datetime is not one of them:
+   * it names a wall clock, so a local datetime is a different value from it and never equals it, as in Neo4j 5.26
+   * (issue #13816).
+   */
+  private static boolean isInstantLike(final Object raw) {
+    return raw instanceof Date || raw instanceof Calendar || raw instanceof Instant;
   }
 
   private static boolean isStoredZoneless(final Object value) {
