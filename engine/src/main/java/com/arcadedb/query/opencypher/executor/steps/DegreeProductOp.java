@@ -30,6 +30,7 @@ import com.arcadedb.graph.NeighborView;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VertexInternal;
 import com.arcadedb.query.sql.executor.WorkGuard;
+import com.arcadedb.schema.VertexType;
 import com.arcadedb.utility.IntHashSet;
 
 import java.util.Arrays;
@@ -716,6 +717,11 @@ public final class DegreeProductOp implements CountOp {
       for (int a = 0; a < arms.length; a++)
         if (matchesNothing[a] && !arms[a].optional)
           return 0;
+
+      // A label that names a type which is not a vertex type (an edge type shares the namespace of the node labels) is carried by no
+      // node: there is no central vertex, hence no row. Walking its records cast each edge to a vertex (issue #14076)
+      if (centralLabel != null && !(database.getSchema().getTypeOrNull(centralLabel) instanceof VertexType))
+        return 0;
 
       long total = 0;
       for (final Iterator<? extends Identifiable> it = database.iterateType(centralLabel, true); it.hasNext(); ) {
