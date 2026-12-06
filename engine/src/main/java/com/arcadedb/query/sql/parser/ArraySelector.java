@@ -21,6 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.utility.NumberUtils;
@@ -132,6 +133,14 @@ public class ArraySelector extends SimpleNode {
       idx = integer.getValue();
     }
 
+    // The write lands in a LIST (or in a MAP, addressed by key). A target that is not one cannot receive it: a
+    // null target (the property has no value) used to answer a raw NullPointerException and a target of another
+    // kind used to be dropped in silence, while the statement still answered "count: 1" (issue #14041). Both are
+    // refused cleanly now, naming the cause.
+    if (target == null)
+      throw new CommandSemanticException("Cannot set the element " + indexName(idx)
+          + ": the value it belongs to has none. Set the LIST first, for example with SET l = [...]");
+
     if (target instanceof Set set && idx instanceof Number number) {
       setValue(set, number.intValue(), value, context);
     } else if (target instanceof List list && idx instanceof Number number) {
@@ -140,7 +149,15 @@ public class ArraySelector extends SimpleNode {
       setValue(map, idx, value, context);
     } else if (target.getClass().isArray() && idx instanceof Number number) {
       setArrayValue(target, number.intValue(), value, context);
-    }
+    } else
+      throw new CommandSemanticException("Cannot set the element " + indexName(idx)
+          + ": the value it belongs to is a " + target.getClass().getSimpleName()
+          + ", and only a LIST can be written into");
+  }
+
+  /** The index the selector addresses, for the messages that refuse a write that cannot land. */
+  private String indexName(final Object idx) {
+    return idx == null ? "" : "[" + idx + "]";
   }
 
   public void setValue(final List target, final int idx, final Object value, final CommandContext context) {
