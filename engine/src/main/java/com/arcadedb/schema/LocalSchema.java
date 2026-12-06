@@ -3229,7 +3229,7 @@ public class LocalSchema implements Schema {
     final boolean upgradeCandidate = newMode == MaterializedViewRefreshMode.INCREMENTAL && !registered.isPerRecord()
         && MaterializedViewQueryClassifier.isPerRecord(registered.getQuery(), database);
 
-    // The failure of the upgrade pass, caught inside the frame and reported after it (issue #11475)
+    // The failure of the upgrade or catch-up pass, caught inside the frame and reported after it (issue #11475)
     final AtomicReference<RuntimeException> upgradePassFailure = new AtomicReference<>();
     try (final AsyncQuiesce asyncPaused = upgradeCandidate ? database.quiesceAsync() : null) {
       recordFileChanges(() -> {
@@ -3249,14 +3249,19 @@ public class LocalSchema implements Schema {
         }
 
         final boolean upgrade = upgradeCandidate && !newView.isPerRecord();
+        // A view that was MANUAL or PERIODIC missed every commit since it left INCREMENTAL, and a per-record view only ever
+        // re-reads the records a later commit reports: without a full pass here it kept the old rows and said VALID
+        final boolean catchUp = upgrade || (newMode == MaterializedViewRefreshMode.INCREMENTAL
+            && oldView.getRefreshMode() != MaterializedViewRefreshMode.INCREMENTAL);
         if (upgrade) {
           // Before the new view is registered: a refusal here leaves the old one in place, maintained as before
           MaterializedViewPerRecordRefresher.addLink(this, newView);
           newView.setPerRecord(true);
-          // The schema saved below carries the flag before any row carries the link: BUILDING, as at creation, makes a crash in
-          // between reopen as STALE with a full pass owed, instead of a VALID per-record view over unlinked rows
-          newView.setStatus(MaterializedViewStatus.BUILDING);
         }
+        // The schema saved below says INCREMENTAL before the full pass has run: BUILDING, as at creation, makes a crash in between
+        // reopen as STALE with a full pass owed, instead of a VALID view over unlinked or missed rows
+        if (catchUp)
+          newView.setStatus(MaterializedViewStatus.BUILDING);
 
         synchronized (this) {
           adoptEveryReadType(newView);
@@ -3275,9 +3280,10 @@ public class LocalSchema implements Schema {
         saveConfiguration();
 
         try {
-          // One full pass writes the link on every row, matching rows by it from then on. Under the write lock, before the
-          // listeners exist, so no commit of a source lands between the pass and the registration
-          if (upgrade) {
+          // One full pass writes the link on every row, matching rows by it from then on, and applies what a MANUAL or PERIODIC
+          // view missed. Under the write lock, before the listeners exist, so no commit of a source lands between the pass and
+          // the registration
+          if (catchUp) {
             try {
               MaterializedViewRefresher.fullRefresh(database, newView);
               saveConfiguration();
@@ -3286,7 +3292,11 @@ public class LocalSchema implements Schema {
               // recovery full pass owed, persisted. The frame must still end normally: under HA a frame that throws ships
               // nothing (RaftReplicatedDatabase.recordFileChanges), and the followers would lack the index file the leader's
               // next pass writes pages of. The failure is reported once the frame is over
-              upgradePassFailure.set(e);
+              upgradePassFailure.set(new SchemaException("Materialized view '" + viewName + "' was switched to REFRESH INCREMENTAL"
+                  + (upgrade ? " and carries the " + MaterializedViewPerRecordRefresher.SOURCE_RID + " link, but the full pass that "
+                  + "writes the link on every row failed" : ", but the full pass that applies the changes made meanwhile failed")
+                  + ": the view is in ERROR and owes a recovery full pass, which the next commit on a source type hands to the "
+                  + "scheduler, or run REFRESH MATERIALIZED VIEW " + viewName + ". Cause: " + e.getMessage(), e));
             }
           }
         } finally {
@@ -3304,10 +3314,7 @@ public class LocalSchema implements Schema {
 
     final RuntimeException failure = upgradePassFailure.get();
     if (failure != null)
-      throw new SchemaException("Materialized view '" + viewName + "' was switched to REFRESH INCREMENTAL and carries the "
-          + MaterializedViewPerRecordRefresher.SOURCE_RID + " link, but the full pass that writes the link on every row failed: "
-          + "the view is in ERROR and owes a recovery full pass, which the next commit on a source type hands to the scheduler, "
-          + "or run REFRESH MATERIALIZED VIEW " + viewName + ". Cause: " + failure.getMessage(), failure);
+      throw failure;
   }
 
   @Override
