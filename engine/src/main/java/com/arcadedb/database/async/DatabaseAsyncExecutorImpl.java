@@ -845,6 +845,19 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
           lastFailure = e;
           if (database.isTransactionActive())
             database.rollback();
+          // The guard DatabaseAsyncTransaction's retry loop takes (#7916): a replayed command buffered as replayable can
+          // still cross a BATCH n boundary this time (more rows match than when it first ran), which published part of the
+          // replay. The rollback took back only the rest, so one more replay would apply the durable part a second time.
+          // Checked first, whatever the failure: a retryable conflict is turned into one nobody retries as is, anything else
+          // is kept as it is (notReplayable() returns it unchanged)
+          if (TransactionContext.isPartiallyCommitted(replayTx, replayTxCommitCount)) {
+            if (e instanceof final ArcadeDBException conflict)
+              lastFailure = TransactionContext.notReplayable(conflict, "Replay of the async batch", replayTx, replayTxCommitCount);
+            // That commit moved the count the running task's snapshot compares against (#7667), which would read it as the
+            // task committing the batch and drop the notification below. Part of the batch is not durable: its tasks are told
+            taskBatchTx = null;
+            break;
+          }
           // RETRIED IF ATTEMPTS REMAIN WHEN IT IS IN THE FAMILY EVERY RETRY LOOP RETRIES - AN MVCC CONFLICT, BUT ALSO A
           // LockTimeoutException FROM THE COMMIT'S OWN FILE LOCKS, WHICH N WORKERS COMMITTING INTO THE SAME BUCKETS
           // PRODUCE BY CONSTRUCTION (#10759) - AND ITS RULES ALLOW ONE MORE ATTEMPT. ANYTHING ELSE IS NOT TRANSIENT, AN Error
@@ -856,17 +869,6 @@ public class DatabaseAsyncExecutorImpl implements DatabaseAsyncExecutor {
             // exactly as an un-retried commit failure always has for this batch shape. Checked before
             // mayRetry(), which spends the one retry a duplicated key is given
             break;
-          // The guard DatabaseAsyncTransaction's retry loop takes (#7916): a replayed command buffered as replayable can
-          // still cross a BATCH n boundary this time (more rows match than when it first ran), which published part of the
-          // replay. The rollback took back only the rest, so one more replay would apply the durable part a second time
-          if (TransactionContext.isPartiallyCommitted(replayTx, replayTxCommitCount)) {
-            if (e instanceof final ArcadeDBException conflict)
-              lastFailure = TransactionContext.notReplayable(conflict, "Replay of the async batch", replayTx, replayTxCommitCount);
-            // That commit moved the count the running task's snapshot compares against (#7667), which would read it as the
-            // task committing the batch and drop the notification below. Part of the batch is not durable: its tasks are told
-            taskBatchTx = null;
-            break;
-          }
           if (!retryPolicy.mayRetry(e))
             break;
         }

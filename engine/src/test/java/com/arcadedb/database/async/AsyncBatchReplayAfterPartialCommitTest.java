@@ -20,6 +20,7 @@ package com.arcadedb.database.async;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ConcurrentModificationException;
+import com.arcadedb.exception.DatabaseOperationException;
 import com.arcadedb.exception.TransactionException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -29,6 +30,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntFunction;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -53,10 +55,33 @@ class AsyncBatchReplayAfterPartialCommitTest extends TestHelper {
     ASYNC_TRANSACTION
   }
 
+  /** The replay that published part of the batch then conflicts: the conflict is not passed on as one to retry. */
   @ParameterizedTest
   @EnumSource(Flush.class)
   @Timeout(60)
   void aReplayThatPublishedPartOfTheBatchIsNotReplayedAgain(final Flush flush) {
+    final Exception error = replayThatPublishesPartOfTheBatch(flush,
+        commit -> new ConcurrentModificationException("simulated conflict " + commit));
+    assertThat(error).isInstanceOf(TransactionException.class);
+  }
+
+  /** The replay that published part of the batch then fails for good: its tasks are told just the same, of that failure. */
+  @ParameterizedTest
+  @EnumSource(Flush.class)
+  @Timeout(60)
+  void aReplayThatPublishedPartOfTheBatchAndFailedForGoodTellsItsTasks(final Flush flush) {
+    final Exception error = replayThatPublishesPartOfTheBatch(flush,
+        commit -> new DatabaseOperationException("simulated failure " + commit));
+    assertThat(error).isInstanceOf(DatabaseOperationException.class).hasMessage("simulated failure 2");
+  }
+
+  /**
+   * Buffers the UPDATE, conflicts on the first commit, and fails the commit of the replay that published part of the batch
+   * with {@code replayFailure}.
+   *
+   * @return what the UPDATE's error callback was told
+   */
+  private Exception replayThatPublishesPartOfTheBatch(final Flush flush, final IntFunction<RuntimeException> replayFailure) {
     database.getSchema().createDocumentType("T");
     database.transaction(() -> database.newDocument("T").set("id", 1, "v", 0).save());
 
@@ -74,9 +99,11 @@ class AsyncBatchReplayAfterPartialCommitTest extends TestHelper {
       final int commit = commits.incrementAndGet();
       if (commit == 1)
         insertTwoRowsFromAnotherThread(competitorFailure);
-      // the first commit and the commit of the first replay conflict, the rest go through
-      if (commit <= 2)
+      // the first commit conflicts and the commit of the first replay fails, the rest go through
+      if (commit == 1)
         throw new ConcurrentModificationException("simulated conflict " + commit);
+      if (commit == 2)
+        throw replayFailure.apply(commit);
     };
     try {
       database.async().command("sql", "UPDATE T SET v = v + 1 BATCH 2", new AsyncResultsetCallback() {
@@ -98,19 +125,20 @@ class AsyncBatchReplayAfterPartialCommitTest extends TestHelper {
     }
 
     assertThat(competitorFailure.get()).isNull();
-    assertThat(commits.get()).as("one conflict, one replay that published part of the batch and conflicted, no more").isEqualTo(2);
+    assertThat(commits.get()).as("one conflict, one replay that published part of the batch and failed, no more").isEqualTo(2);
     // the replay stopped after the boundary it crossed: two rows hold its +1 once, the third row's +1 was rolled back
     try (final ResultSet rs = database.query("sql", "select max(v) as m, sum(v) as s from T")) {
       final Result row = rs.next();
       assertThat(row.<Integer>getProperty("m")).isEqualTo(1);
       assertThat(row.<Number>getProperty("s").longValue()).isEqualTo(2L);
     }
-    // the command is told its batch stopped part way, as a failure nobody should retry as is
-    assertThat(commandError.get()).isInstanceOf(TransactionException.class);
+    // the command is told its batch stopped part way, and the executor-wide callback too
+    assertThat(commandError.get()).isNotNull();
     assertThat(executorErrors.get()).isEqualTo(1);
     // and a transaction queued behind the batch still runs
     if (flush == Flush.ASYNC_TRANSACTION)
       assertThat(txOk.get()).isEqualTo(1);
+    return commandError.get();
   }
 
   /** Two more rows for the replay to match, committed by a thread that takes none of the worker's locks. */
