@@ -3991,6 +3991,12 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
       registerChangeListeners();
     if (oldCollector != null)
       detach(oldCollector);
+    // An OFF view marked STALE by a commit kept no delta of what it missed: no merge can bring it up to date, so a view that leaves
+    // OFF while STALE would stay STALE and unserved, whatever it is committed after, until an explicit REBUILD
+    if (newMode != UpdateMode.OFF && status == Status.STALE) {
+      followUpRebuildPending = true;
+      rebuildAfterPublication();
+    }
   }
 
   public String[] getVertexTypes() {
