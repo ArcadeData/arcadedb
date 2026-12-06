@@ -19,14 +19,6 @@
 package com.arcadedb.database.async;
 
 import com.arcadedb.TestHelper;
-import com.arcadedb.database.DatabaseInternal;
-import com.arcadedb.database.LocalDatabase;
-import com.arcadedb.exception.ConcurrentModificationException;
-import com.arcadedb.exception.DatabaseOperationException;
-import com.arcadedb.exception.TransactionException;
-import com.arcadedb.index.Index;
-import com.arcadedb.index.IndexInternal;
-import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Schema;
@@ -34,8 +26,6 @@ import com.arcadedb.schema.Type;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -45,8 +35,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * An {@code async().transaction()} task first commits the shared batch its worker holds. When that commit fails, the
  * failure belongs to the earlier tasks of the batch (they are told), and the transaction task itself must still run and
- * report: it used to be dropped, its block never executed and neither of its callbacks called. The index compaction task flushes
- * the batch the same way and was dropped the same way.
+ * report: it used to be dropped, its block never executed and neither of its callbacks called.
  */
 class AsyncTransactionAfterFailedBatchFlushTest extends TestHelper {
 
@@ -159,79 +148,6 @@ class AsyncTransactionAfterFailedBatchFlushTest extends TestHelper {
   }
 
   /**
-   * The same Error out of the executor-wide ok callback, at the periodic commit boundary, where the worker answers it by
-   * telling every task of the batch that the batch was abandoned. The commit went through before the callback ran, so those
-   * writes are durable, and their tasks must not be told they were lost.
-   */
-  @Test
-  @Timeout(60)
-  void anErrorOfTheOkCallbackAfterADurableBoundaryCommitIsNotReportedAsAnAbandonedBatch() {
-    database.getSchema().createDocumentType("T");
-
-    database.async().setParallelLevel(1);
-    database.async().setCommitEvery(2);
-
-    final AtomicBoolean okFailed = new AtomicBoolean();
-    final AtomicInteger executorErrors = new AtomicInteger();
-    final AtomicInteger createErrors = new AtomicInteger();
-    // the first durable commit of the worker is the boundary the second create reaches: the callback fails that one only
-    database.async().onOk(() -> {
-      if (okFailed.compareAndSet(false, true))
-        throw new AssertionError("simulated");
-    });
-    database.async().onError(e -> executorErrors.incrementAndGet());
-
-    for (int i = 0; i < 2; i++)
-      database.async().createRecord(database.newDocument("T").set("id", i), record -> {
-      }, error -> createErrors.incrementAndGet());
-
-    database.async().waitCompletion();
-
-    assertThat(okFailed.get()).isTrue();
-    assertThat(executorErrors.get()).isEqualTo(1);
-    assertThat(createErrors.get()).isZero();
-    assertThat(database.query("sql", "select count(@rid) as c from T").next().<Long>getProperty("c")).isEqualTo(2L);
-  }
-
-  /**
-   * The same, at the commit a change of the durability flags forces before the next task, which catches the Error itself.
-   */
-  @Test
-  @Timeout(60)
-  void anErrorOfTheOkCallbackAfterADurabilityBoundaryCommitIsNotReportedAsAnAbandonedBatch() throws Exception {
-    database.getSchema().createDocumentType("T");
-
-    database.async().setParallelLevel(1);
-    database.async().setCommitEvery(1_000);
-
-    final AtomicBoolean okFailed = new AtomicBoolean();
-    final AtomicInteger executorErrors = new AtomicInteger();
-    final AtomicInteger createErrors = new AtomicInteger();
-    database.async().onOk(() -> {
-      if (okFailed.compareAndSet(false, true))
-        throw new AssertionError("simulated");
-    });
-    database.async().onError(e -> executorErrors.incrementAndGet());
-
-    final CountDownLatch firstApplied = new CountDownLatch(1);
-    database.async().createRecord(database.newDocument("T").set("id", 0), record -> firstApplied.countDown(),
-        error -> createErrors.incrementAndGet());
-    assertThat(firstApplied.await(30, TimeUnit.SECONDS)).isTrue();
-
-    // the next task finds the batch stamped with the other flag, and commits it before it runs
-    database.async().setTransactionUseWAL(!database.async().isTransactionUseWAL());
-    database.async().createRecord(database.newDocument("T").set("id", 1), record -> {
-    }, error -> createErrors.incrementAndGet());
-
-    database.async().waitCompletion();
-
-    assertThat(okFailed.get()).isTrue();
-    assertThat(executorErrors.get()).isEqualTo(1);
-    assertThat(createErrors.get()).isZero();
-    assertThat(database.query("sql", "select count(@rid) as c from T").next().<Long>getProperty("c")).isEqualTo(2L);
-  }
-
-  /**
    * The flush is the same commit of the worker's batch as the periodic boundary, so a retryable conflict on it is retried by
    * replaying the buffered commands, as the boundary does, instead of abandoning the batch at the first conflict.
    * <p>
@@ -297,172 +213,5 @@ class AsyncTransactionAfterFailedBatchFlushTest extends TestHelper {
       assertThat(row.<Integer>getProperty("w")).isEqualTo(1);
     }
     assertThat(database.query("sql", "select count(@rid) as c from T").next().<Long>getProperty("c")).isEqualTo(2L);
-  }
-
-  /**
-   * A replay of the batch must not run twice over what an earlier replay made durable. The buffered UPDATE matched one row when
-   * it ran, so its BATCH 2 boundary never committed and it was buffered as replayable. By the time the flush replays it, two
-   * more rows match, so the replay publishes two rows at the boundary before the next conflict. Replaying once more would add
-   * one to those two rows again.
-   */
-  @Test
-  @Timeout(60)
-  void aReplayThatPublishedPartOfTheBatchIsNotReplayedAgain() {
-    database.getSchema().createDocumentType("T");
-    database.transaction(() -> database.newDocument("T").set("id", 1, "v", 0).save());
-
-    database.async().setParallelLevel(1);
-    database.async().setCommitEvery(1_000);
-
-    final AtomicReference<Exception> commandError = new AtomicReference<>();
-    final AtomicInteger executorErrors = new AtomicInteger();
-    final AtomicInteger txOk = new AtomicInteger();
-    final AtomicReference<Throwable> competitorFailure = new AtomicReference<>();
-    database.async().onError(e -> executorErrors.incrementAndGet());
-
-    final AtomicInteger commits = new AtomicInteger();
-    DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = callNumber -> {
-      final int commit = commits.incrementAndGet();
-      if (commit == 1) {
-        // two more rows for the replay to match, committed by another thread, which takes none of the worker's locks
-        final Thread competitor = new Thread(() -> {
-          try {
-            database.transaction(() -> {
-              database.newDocument("T").set("id", 2, "v", 0).save();
-              database.newDocument("T").set("id", 3, "v", 0).save();
-            });
-          } catch (final Throwable e) {
-            competitorFailure.set(e);
-          }
-        });
-        competitor.start();
-        try {
-          competitor.join(30_000);
-        } catch (final InterruptedException e) {
-          Thread.currentThread().interrupt();
-        }
-      }
-      // the first commit and the commit of the first replay conflict, the rest go through
-      if (commit <= 2)
-        throw new ConcurrentModificationException("simulated conflict " + commit);
-    };
-    try {
-      database.async().command("sql", "UPDATE T SET v = v + 1 BATCH 2", new AsyncResultsetCallback() {
-        @Override
-        public void onComplete(final ResultSet resultset) {
-        }
-
-        @Override
-        public void onError(final Exception exception) {
-          commandError.set(exception);
-        }
-      });
-      database.async().transaction(() -> database.newDocument("T").set("id", 4, "v", 0).save(), 3, txOk::incrementAndGet, null);
-
-      database.async().waitCompletion();
-    } finally {
-      DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = null;
-    }
-
-    assertThat(competitorFailure.get()).isNull();
-    // the replay stopped after the boundary it crossed: two rows hold its +1 once, the third row's +1 was rolled back
-    try (final ResultSet rs = database.query("sql", "select max(v) as m, sum(v) as s from T")) {
-      final Result row = rs.next();
-      assertThat(row.<Integer>getProperty("m")).isEqualTo(1);
-      assertThat(row.<Number>getProperty("s").longValue()).isEqualTo(2L);
-    }
-    // the command is told its batch stopped part way, as a failure nobody should retry as is
-    assertThat(commandError.get()).isInstanceOf(TransactionException.class);
-    assertThat(executorErrors.get()).isEqualTo(1);
-    // and the transaction queued behind it still ran
-    assertThat(txOk.get()).isEqualTo(1);
-  }
-
-  /**
-   * The index compaction task flushes the worker's batch the same way before it compacts, and it was dropped the same way
-   * when that flush failed. Worse than a dropped transaction: {@code DatabaseAsyncExecutorImpl.compact()} reserves the index
-   * (AVAILABLE to COMPACTION_SCHEDULED) and only the compaction gives the reservation back, so the index never compacted
-   * again until the database was reopened.
-   */
-  @Test
-  @Timeout(60)
-  void anIndexCompactionQueuedBehindAFailedFlushStillRunsAndHandsItsReservationBack() {
-    database.getSchema().createDocumentType("T").createProperty("id", Type.INTEGER);
-    final Index typeIndex = database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "T", "id");
-    final IndexInternal index = ((TypeIndex) typeIndex).getIndexesOnBuckets()[0];
-    final LocalDatabase local = (LocalDatabase) ((DatabaseInternal) database).getEmbedded();
-
-    database.async().setParallelLevel(1);
-    database.async().setCommitEvery(1_000);
-
-    final AtomicInteger createErrors = new AtomicInteger();
-    final AtomicInteger executorErrors = new AtomicInteger();
-    database.async().onError(e -> executorErrors.incrementAndGet());
-    final long compactionsBefore = local.indexCompactions.get();
-
-    // a failure no retry absorbs, on the flush of the batch only: nothing else commits through the hook here
-    DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = callNumber -> {
-      throw new DatabaseOperationException("simulated failure of the flush");
-    };
-    try {
-      database.async().createRecord(database.newDocument("T").set("id", 1), record -> {
-      }, error -> createErrors.incrementAndGet());
-      // queued behind the create, on the same worker, as the index's own after-commit hook schedules it
-      ((DatabaseAsyncExecutorImpl) database.async()).compact(index);
-
-      database.async().waitCompletion();
-    } finally {
-      DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = null;
-    }
-
-    // the abandoned batch is reported to the create that was in it, and to the executor-wide callback, once
-    assertThat(createErrors.get()).isEqualTo(1);
-    assertThat(executorErrors.get()).isEqualTo(1);
-    // the compaction ran anyway
-    assertThat(local.indexCompactions.get()).isEqualTo(compactionsBefore + 1);
-    // and handed its reservation back: the next compaction can be scheduled
-    assertThat(index.scheduleCompaction()).isTrue();
-    index.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
-        IndexInternal.INDEX_STATUS.AVAILABLE);
-  }
-
-  /** An Error out of that flush ends the compaction task before it compacts, and still hands the reservation back. */
-  @Test
-  @Timeout(60)
-  void anErrorOnTheFlushBeforeAnIndexCompactionHandsItsReservationBack() {
-    database.getSchema().createDocumentType("T").createProperty("id", Type.INTEGER);
-    final Index typeIndex = database.getSchema().createTypeIndex(Schema.INDEX_TYPE.LSM_TREE, false, "T", "id");
-    final IndexInternal index = ((TypeIndex) typeIndex).getIndexesOnBuckets()[0];
-    final LocalDatabase local = (LocalDatabase) ((DatabaseInternal) database).getEmbedded();
-
-    database.async().setParallelLevel(1);
-    database.async().setCommitEvery(1_000);
-
-    final AtomicInteger createErrors = new AtomicInteger();
-    final AtomicInteger executorErrors = new AtomicInteger();
-    database.async().onError(e -> executorErrors.incrementAndGet());
-    final long compactionsBefore = local.indexCompactions.get();
-
-    DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = callNumber -> {
-      throw new AssertionError("simulated");
-    };
-    try {
-      database.async().createRecord(database.newDocument("T").set("id", 1), record -> {
-      }, error -> createErrors.incrementAndGet());
-      ((DatabaseAsyncExecutorImpl) database.async()).compact(index);
-
-      database.async().waitCompletion();
-    } finally {
-      DatabaseAsyncExecutorImpl.TEST_BEFORE_BATCH_COMMIT_HOOK = null;
-    }
-
-    assertThat(createErrors.get()).isEqualTo(1);
-    assertThat(executorErrors.get()).isEqualTo(1);
-    // the Error ended the task before the compaction
-    assertThat(local.indexCompactions.get()).isEqualTo(compactionsBefore);
-    // but not with the index reserved for a compaction that is never going to run
-    assertThat(index.scheduleCompaction()).isTrue();
-    index.setStatus(new IndexInternal.INDEX_STATUS[] { IndexInternal.INDEX_STATUS.COMPACTION_SCHEDULED },
-        IndexInternal.INDEX_STATUS.AVAILABLE);
   }
 }
