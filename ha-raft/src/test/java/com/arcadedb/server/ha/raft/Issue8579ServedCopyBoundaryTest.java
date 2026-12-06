@@ -217,8 +217,10 @@ class Issue8579ServedCopyBoundaryTest {
         .as("a locally originated entry publishes a commit a caller waits on: it must reach the apply path").isTrue();
   }
 
+  // Regression for #8579: no transaction entry is left out while a local commit is pending (a schema or configuration entry is,
+  // since #14422: see ServedCopyKeepsNewerSchemaTest)
   @Test
-  void noEntryIsLeftOutWhileALocalCommitIsPending() throws Exception {
+  void noTransactionEntryIsLeftOutWhileALocalCommitIsPending() throws Exception {
     serveSnapshotsAt(40L);
     final ArcadeStateMachine sm = new ArcadeStateMachine();
 
