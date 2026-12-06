@@ -237,6 +237,12 @@ public class CreateIndexStatement extends DDLStatement {
   public ResultSet executeDDL(final CommandContext context) {
     final Database database = context.getDatabase();
 
+    // The grammar accepts CREATE INDEX `name` <index type> without an ON clause (the legacy shape), which names neither the type nor
+    // the properties to index: there is nothing to build, and it used to end in a NullPointerException on the missing type
+    if (this.typeName == null)
+      throw new CommandSQLParsingException(
+          "CREATE INDEX needs an ON clause naming the type and the properties to index: CREATE INDEX [<name>] ON <type> (<property>[, ...]) <index type>");
+
     final String typeName;
     if (this.typeName.getStringValue().startsWith("$")) {
       final Object resolved = context.getVariable(this.typeName.getStringValue());
