@@ -3035,10 +3035,20 @@ if grep -qE '^  merge_group:' .github/workflows/mvn-test.yml; then
 else
     fail "mvn-test.yml runs on merge_group so a merge queue tests the merge result (#9850)" "no merge_group trigger"
 fi
-if grep -qF "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" .github/workflows/mvn-test.yml; then
+# cancel-in-progress may name only the events whose runs a newer commit supersedes (a PR's own pushes,
+# pushes to main since #14783): an expression made of nothing but `github.event_name == 'pull_request'`
+# and `github.event_name == 'push'` terms joined by `||`, so a merge_group entry is never cancelled.
+cancel_line=$(grep -E '^  cancel-in-progress:' .github/workflows/mvn-test.yml | head -n 1)
+cancel_expr=""
+if [[ $cancel_line == *'${{'*'}}'* ]]; then
+    cancel_expr=${cancel_line#*'${{'}
+    cancel_expr=${cancel_expr%'}}'*}
+fi
+cancel_rest=$(sed -E "s/github\.event_name == '(pull_request|push)'//g; s/\|\|//g; s/[[:space:]]//g" <<<"$cancel_expr")
+if [[ $cancel_expr == *"github.event_name == 'pull_request'"* && -z $cancel_rest ]]; then
     pass "merge_group runs are never cancelled in progress (#9850)"
 else
-    fail "merge_group runs are never cancelled in progress (#9850)" "cancel-in-progress is not limited to pull_request"
+    fail "merge_group runs are never cancelled in progress (#9850)" "cancel-in-progress is not limited to pull_request and push: $cancel_line"
 fi
 
 # The release SBOMs must carry the fields BSI TR-03183-2 and the NTIA minimum elements ask for. A
@@ -4375,6 +4385,124 @@ for wf in mvn-release.yml release-readiness.yml; do
         fail "$wf: the credentials job runs only on refs/heads/main" "if: $guard"
     fi
 done
+
+echo
+echo "dependabot-auto-merge.yml"
+
+# The job merges a Dependabot PR on an approving review, so what the review is worth depends on who
+# wrote it. The job condition keeps out the associations that never hold write access, and the guard
+# step then asks for the reviewer's actual role on the repository. Both run here as they are written
+# in the live workflow - the condition evaluated against sample review events, the guard script
+# against a stub `gh` - so the cases keep testing the same thing when the workflow is reworded.
+DEPMERGE=".github/workflows/dependabot-auto-merge.yml"
+mkdir -p "$work/depmerge/stubs"
+cat >"$work/depmerge/stubs/gh" <<'SH'
+#!/usr/bin/env bash
+# Stub `gh` for the dependabot-auto-merge guard step: answers the role lookup from $STUB_ROLE ("error" is a
+# failed lookup) and the PR read from the file $STUB_PR_JSON, and applies --jq the way the real gh does.
+filter=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+    [[ ${args[i]} == --jq ]] && filter="${args[i + 1]}"
+done
+case "$1 $2" in
+    "api repos/"*"/collaborators/"*"/permission")
+        if [[ $STUB_ROLE == error ]]; then
+            echo "gh: Not Found (HTTP 404)" >&2
+            exit 1
+        fi
+        body="{\"permission\":\"none\",\"role_name\":\"$STUB_ROLE\"}"
+        ;;
+    "pr view")
+        body="$(cat "$STUB_PR_JSON")"
+        ;;
+    *)
+        echo "unexpected gh call: $*" >&2
+        exit 99
+        ;;
+esac
+if [[ -n $filter ]]; then
+    jq -r "$filter" <<<"$body"
+else
+    echo "$body"
+fi
+SH
+chmod +x "$work/depmerge/stubs/gh"
+
+# job=<true|false>: whether the job starts for a review in <state> by a reviewer with <association>, on a PR
+# opened by <author> against <base>. The `contains(fromJSON('[...]'), x)` calls of the condition are
+# rewritten into `x in [...]`, which is the same test once the JSON array is read as a Python list.
+depmerge_condition() {
+    python3 - "$DEPMERGE" "$@" <<'PY'
+import json, re, sys, types
+import yaml
+
+path, state, association, author, base = sys.argv[1:6]
+condition = yaml.safe_load(open(path))["jobs"]["auto-merge"]["if"]
+expression = re.sub(r"contains\(fromJSON\('(\[[^']*\])'\),\s*([\w.]+)\)", r"(\2 in \1)", " ".join(str(condition).split()))
+expression = expression.replace("&&", " and ").replace("||", " or ")
+event = {"review": {"state": state, "author_association": association},
+         "pull_request": {"user": {"login": author}, "base": {"ref": base}}}
+github = types.SimpleNamespace(event=json.loads(json.dumps(event), object_hook=lambda d: types.SimpleNamespace(**d)))
+print("job=" + str(bool(eval(expression, {"__builtins__": {}}, {"github": github}))).lower())
+PY
+}
+
+# exit=<status> merge=<true|false|unset>: what the guard step decides for a reviewer holding <role> on a PR that
+# changes <files> (a JSON array of file objects) and is <mergeable>.
+depmerge_guard() {
+    local role="$1" files="$2" mergeable="$3" d status=0
+    d="$(mktemp -d "$work/depmerge-run.XXXXXX")"
+    python3 - "$DEPMERGE" "$d/guard.sh" <<'PY' || return 1
+import sys
+import yaml
+
+steps = yaml.safe_load(open(sys.argv[1]))["jobs"]["auto-merge"]["steps"]
+open(sys.argv[2], "w").write(next(s for s in steps if s.get("id") == "guard")["run"])
+PY
+    printf '{"files":%s,"mergeable":"%s","headRefOid":"0123abc"}\n' "$files" "$mergeable" >"$d/pr.stub.json"
+    : >"$d/github-output"
+    (cd "$d" && env PATH="$work/depmerge/stubs:$PATH" STUB_ROLE="$role" STUB_PR_JSON="$d/pr.stub.json" GH_TOKEN=x \
+        GITHUB_REPOSITORY=ArcadeData/arcadedb GITHUB_OUTPUT="$d/github-output" PR=1 REVIEWER=a-reviewer \
+        bash guard.sh >"$d/guard.log" 2>&1) || status=$?
+    echo "exit=$status $(grep '^merge=' "$d/github-output" || echo merge=unset)"
+}
+
+for association in OWNER MEMBER COLLABORATOR; do
+    expect "dependabot-auto-merge.yml: the job starts for an approval from a reviewer whose association is $association" 0 "job=true" \
+        depmerge_condition approved "$association" 'dependabot[bot]' main
+done
+for association in NONE CONTRIBUTOR FIRST_TIME_CONTRIBUTOR FIRST_TIMER MANNEQUIN; do
+    expect "dependabot-auto-merge.yml: the job does not start for an approval from a reviewer whose association is $association" 0 "job=false" \
+        depmerge_condition approved "$association" 'dependabot[bot]' main
+done
+expect "dependabot-auto-merge.yml: the job does not start on a review that is not an approval" 0 "job=false" \
+    depmerge_condition changes_requested OWNER 'dependabot[bot]' main
+expect "dependabot-auto-merge.yml: the job does not start for a PR that Dependabot did not open" 0 "job=false" \
+    depmerge_condition approved OWNER someone main
+expect "dependabot-auto-merge.yml: the job does not start for a PR against another branch" 0 "job=false" \
+    depmerge_condition approved OWNER 'dependabot[bot]' release
+
+pom_only='[{"path":"pom.xml"}]'
+for role in admin maintain write; do
+    expect "dependabot-auto-merge.yml: the guard lets an approval from a reviewer with the $role role merge" 0 "exit=0 merge=true" \
+        depmerge_guard "$role" "$pom_only" MERGEABLE
+done
+for role in read triage none unknown error; do
+    expect "dependabot-auto-merge.yml: the guard holds the PR on an approval from a reviewer with the $role role" 0 "exit=0 merge=false" \
+        depmerge_guard "$role" "$pom_only" MERGEABLE
+done
+expect "dependabot-auto-merge.yml: the guard still holds a PR that touches native/pom.xml" 0 "exit=0 merge=false" \
+    depmerge_guard write '[{"path":"pom.xml"},{"path":"native/pom.xml"}]' MERGEABLE
+expect "dependabot-auto-merge.yml: the guard still holds a PR in conflict with main" 0 "exit=0 merge=false" \
+    depmerge_guard write "$pom_only" CONFLICTING
+
+# The reviewer's login reaches the guard script through the environment, never spliced in by an expression.
+if python3 -c 'import sys, yaml; steps = yaml.safe_load(open(sys.argv[1]))["jobs"]["auto-merge"]["steps"]; sys.exit(1 if "${{" in next(s for s in steps if s.get("id") == "guard")["run"] else 0)' "$DEPMERGE"; then
+    pass "dependabot-auto-merge.yml: the guard script holds no expression of its own"
+else
+    fail "dependabot-auto-merge.yml: the guard script holds no expression of its own"
+fi
 
 echo
 if [[ $failures -gt 0 ]]; then

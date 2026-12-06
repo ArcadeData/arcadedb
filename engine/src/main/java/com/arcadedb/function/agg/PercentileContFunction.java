@@ -19,6 +19,7 @@
 package com.arcadedb.function.agg;
 
 import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.HeapBufferingFunction;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.cypher.CypherFunctionHelper;
@@ -80,6 +81,12 @@ public class PercentileContFunction implements StatelessFunction, HeapBufferingF
         ownLimit = true;
       }
       limit.add(values.size(), number);
+    } else if (args[0] != null) {
+      // A null is skipped; a value that is not a number is not: Neo4j raises a type error for it, where ignoring it answered a
+      // number computed from the other values, or null (issue #13832, the gap #5799 closed for sum() and avg()).
+      throw new TypeMismatchException(
+          "TypeError: percentileCont() can only handle numerical values or null, but received a " + CypherFunctionHelper.cypherTypeName(args[0])
+              + " value");
     }
     return null;
   }
@@ -97,15 +104,18 @@ public class PercentileContFunction implements StatelessFunction, HeapBufferingF
       return null;
     // By value, not as doubles: LONGs past 2^53 are not the doubles they round to (issue #12699)
     values.sort(BinaryComparator::compareNumbers);
+    // The percentile is interpolated only when it falls between two values. When it lands on one of them Neo4j
+    // answers that value, with the type it had, so an INTEGER input gives an INTEGER back (issue #13794). An integral
+    // value is answered as a long, not as a double: a LONG past 2^53 is not the double it rounds to (#12699).
     if (percentile == 1.0)
-      return values.getLast().doubleValue();
+      return CypherFunctionHelper.asCypherNumber(values.getLast());
     if (percentile == 0.0)
-      return values.getFirst().doubleValue();
+      return CypherFunctionHelper.asCypherNumber(values.getFirst());
     final double pos = percentile * (values.size() - 1);
     final int lower = (int) Math.floor(pos);
     final int upper = (int) Math.ceil(pos);
     if (lower == upper)
-      return values.get(lower).doubleValue();
+      return CypherFunctionHelper.asCypherNumber(values.get(lower));
     final double fraction = pos - lower;
     return values.get(lower).doubleValue() + fraction * (values.get(upper).doubleValue() - values.get(lower).doubleValue());
   }
