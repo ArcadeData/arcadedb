@@ -134,9 +134,13 @@
              Issue7772ChunkedBodySizeLimitTest#http2BodyWithoutContentLengthOverLimitIsRefused. -->
         <undertow-core.version>2.4.4.Final</undertow-core.version>
         <jboss-threads.version>3.11.1</jboss-threads.version>
-        <mockito-core.version>5.24.0</mockito-core.version>
-        <neo4j-driver.version>6.1.0</neo4j-driver.version>
-        <byte-buddy.version>1.17.7</byte-buddy.version>
+        <mockito-core.version>5.25.0</mockito-core.version>
+        <neo4j-driver.version>6.3.0</neo4j-driver.version>
+        <!-- The byte-buddy-agent the surefire/failsafe argLine loads as -javaagent by its path in the local repository. It must
+             be the version mockito-core depends on: nothing else downloads the jar, so a mockito bump that moves to a newer
+             byte-buddy leaves the path pointing at a jar that is not there and every test JVM dies at startup ("Error opening
+             zip file or JAR manifest missing"). mockito-core 5.25.0 depends on 1.18.17. -->
+        <byte-buddy.version>1.18.17</byte-buddy.version>
         <!-- ArcadeGremlin.parse() instanceof-checks TinkerPop's AddVertexStepContract/AddEdgeStepContract/
              AddPropertyStepContract interfaces (not the concrete step classes) to classify OperationType,
              because 3.8.1's gremlin-lang parser hands it GValue placeholder steps that only these contract
