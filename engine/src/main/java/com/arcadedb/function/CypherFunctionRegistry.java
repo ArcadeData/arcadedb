@@ -38,6 +38,7 @@ import com.arcadedb.function.path.PathSlice;
 import com.arcadedb.function.rel.RelEndNode;
 import com.arcadedb.function.rel.RelId;
 import com.arcadedb.function.rel.RelStartNode;
+import com.arcadedb.function.any.AnyProperty;
 import com.arcadedb.function.rel.RelType;
 import com.arcadedb.function.text.*;
 import com.arcadedb.function.util.*;
@@ -264,6 +265,8 @@ public final class CypherFunctionRegistry {
     registerNodeFunctions();
     // Relationship functions
     registerRelFunctions();
+    // Any functions
+    registerAnyFunctions();
     // Path functions
     registerPathFunctions();
     // Create functions
@@ -429,6 +432,10 @@ public final class CypherFunctionRegistry {
     register(new RelType());
     register(new RelStartNode());
     register(new RelEndNode());
+  }
+
+  private static void registerAnyFunctions() {
+    register(new AnyProperty());
   }
 
   private static void registerPathFunctions() {
