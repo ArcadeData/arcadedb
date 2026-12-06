@@ -126,6 +126,22 @@ class SQLFunctionVectorDiscoverTest extends TestHelper {
         .hasMessageContaining("cannot be the same RID");
   }
 
+  /**
+   * Issue #14911: the examples are dropped from the candidate pool, so they must not take its places. The nearest
+   * candidate to the seed A - C is A itself, so a pool of k * overfetch = 1 held only A and the answer came back empty.
+   */
+  @Test
+  void examplesDoNotTakeCandidatePoolPlaces() {
+    final ResultSet rs = database.query("sql",
+        "SELECT expand(`vector.discover`('Doc[embedding]', [[?, ?]], 1, { overfetch: 1 }))",
+        ridByName.get("A"), ridByName.get("C"));
+    final List<String> names = new ArrayList<>();
+    while (rs.hasNext())
+      names.add(rs.next().getProperty("name"));
+    rs.close();
+    assertThat(names).containsExactly("B");
+  }
+
   // --- helpers ---
 
   private RID insert(final String name, final float[] embedding) {
