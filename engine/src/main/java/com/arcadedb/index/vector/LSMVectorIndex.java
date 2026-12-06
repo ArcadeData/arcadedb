@@ -1056,6 +1056,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
         compactedSubIndex = null;
         currentInsertPageNum = newPages.size() - 1;
         currentMutablePages.set(1);
+        // The PQ is named after the data file, and an open looks for it under the name of the file it finds
+        pqFile.relocate(newMutable.getOSFile().getPath());
 
         // Issue #13336: the new data file stays locked until the cluster knows it (an HA compaction publishes it later), so a commit
         // that resolves this index from now on cannot ship its entries into it ahead of the entry creating it: the followers skipped
