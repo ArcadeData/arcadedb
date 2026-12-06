@@ -19,6 +19,7 @@
 package com.arcadedb.function.sql.math;
 
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.function.DistinctNumericKey;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.function.sql.SQLAggregatedFunction;
@@ -38,7 +39,11 @@ public class SQLFunctionMode extends SQLAggregatedFunction {
 
   public static final String NAME = "mode";
 
+  // THE TIMES EACH VALUE WAS SEEN, KEYED SO THAT VALUES THAT COMPARE EQUAL ARE ONE VALUE (1, 1L and 1.0, 19.9 and 19.90), AS IN
+  // GROUP BY, DISTINCT AND count(DISTINCT): THE KEY OF A VALUE IS NOT ITS CLASS-SPECIFIC equals()
   private final Map<Object, Integer> seen     = new HashMap<Object, Integer>();
+  // THE FIRST VALUE SEEN UNDER EACH KEY, THE ONE THE ANSWER HOLDS FOR IT
+  private final Map<Object, Object>  firstSeen = new HashMap<Object, Object>();
   private       int                  max      = 0;
   private final List<Object>         maxElems = new ArrayList<Object>();
 
@@ -87,17 +92,16 @@ public class SQLFunctionMode extends SQLAggregatedFunction {
 
   private int evaluate(final Object value, final int times, final Map<Object, Integer> iSeen, final List<Object> iMaxElems, int iMax) {
     if (value != null) {
-      if (iSeen.containsKey(value)) {
-        iSeen.put(value, iSeen.get(value) + times);
-      } else {
-        iSeen.put(value, times);
-      }
-      if (iSeen.get(value) > iMax) {
-        iMax = iSeen.get(value);
+      final Object key = DistinctNumericKey.canonicalize(value);
+      final Object first = firstSeen.putIfAbsent(key, value);
+      final Object representative = first != null ? first : value;
+      final int count = iSeen.merge(key, times, Integer::sum);
+      if (count > iMax) {
+        iMax = count;
         iMaxElems.clear();
-        iMaxElems.add(value);
-      } else if (iSeen.get(value) == iMax) {
-        iMaxElems.add(value);
+        iMaxElems.add(representative);
+      } else if (count == iMax) {
+        iMaxElems.add(representative);
       }
     }
     return iMax;
