@@ -2534,6 +2534,17 @@ public class LocalSchema implements Schema {
   }
 
   /**
+   * The rules every type name follows, whether the type is created or an existing one is renamed: not empty, and no ',' (it separates
+   * the names of a list of types in SQL).
+   */
+  public static void checkValidTypeName(final String typeName) {
+    if (typeName == null || typeName.isEmpty())
+      throw new IllegalArgumentException("Missing type");
+    if (typeName.indexOf(',') > -1)
+      throw new IllegalArgumentException("Type name '" + typeName + "' contains non valid characters");
+  }
+
+  /**
    * A bucket name becomes the last path segment of its component file, so it must address a file inside the
    * database directory and nothing else. A type name reaches the same place already percent-encoded by
    * {@link FileUtils#encode} (which escapes both separators), so a bucket created directly is the only unencoded

@@ -906,6 +906,13 @@ public class LocalDocumentType implements DocumentType {
    */
   public void rename(final String newName) {
     checkForSchemaMutation();
+    // the rules CREATE TYPE applies to a name, before anything moves: the name itself, and the names its buckets would get
+    LocalSchema.checkValidTypeName(newName);
+    for (final Bucket bucket : getInvolvedBuckets()) {
+      final String target = LocalSchema.rebaseComponentName(bucket.getName(), name, newName, schema.getEncoding());
+      if (target != null)
+        LocalSchema.checkValidBucketName(target);
+    }
 
     // BEFORE A FILE MOVES: THE FILES ARE RENAMED FIRST AND THE FRAME THAT REFUSES A READ-ONLY DATABASE IS OPENED AFTER THEM, WHICH WOULD
     // HAVE MOVED THEM UNDER THE NEW NAME AND BACK IN A DIRECTORY THE HANDLE DOES NOT OWN (issue #14360)
