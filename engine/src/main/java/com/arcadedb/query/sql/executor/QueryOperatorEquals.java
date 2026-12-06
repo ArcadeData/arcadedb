@@ -213,7 +213,8 @@ public class QueryOperatorEquals {
       if (!firstFieldName.isEmpty()) {
         final Object fieldValue = document.get(firstFieldName.iterator().next());
         if (fieldValue != null) {
-          if (iConsiderIn && MultiValue.isMultiValue(fieldValue)) {
+          // a map is one value, not a collection of its values: only a list or an array is matched item by item (#14729)
+          if (iConsiderIn && MultiValue.isMultiValue(fieldValue) && !(fieldValue instanceof Map)) {
             for (final Object o : MultiValue.getMultiValueIterable(fieldValue, false)) {
               if (o != null && valueEquals(o, value))
                 return true;
@@ -245,7 +246,8 @@ public class QueryOperatorEquals {
     if (!firstFieldName.isEmpty()) {
       final Object fieldValue = iRecord.getProperty(firstFieldName.iterator().next());
       if (fieldValue != null) {
-        if (iConsiderIn && MultiValue.isMultiValue(fieldValue)) {
+        // a map is one value, not a collection of its values: only a list or an array is matched item by item (#14729)
+        if (iConsiderIn && MultiValue.isMultiValue(fieldValue) && !(fieldValue instanceof Map)) {
           for (final Object o : MultiValue.getMultiValueIterable(fieldValue, false)) {
             if (o != null && valueEquals(o, iValue))
               return true;
