@@ -235,6 +235,18 @@ public final class SetClauseApplier {
   }
 
   /**
+   * The property name a computed key ({@code n[key]}) names: a string, or null for a null key. Any other value is refused, as
+   * Neo4j refuses it and as reading {@code n[key]} does, instead of naming a property after its {@code toString()}: the integer
+   * 3 wrote a property "3" (issue #14510).
+   */
+  static String propertyKey(final Object keyValue) {
+    if (keyValue == null || keyValue instanceof String)
+      return (String) keyValue;
+    throw new TypeMismatchException("TypeError: Type mismatch: node or relationship property key must be given as String, but was "
+        + CypherFunctionHelper.cypherTypeName(keyValue));
+  }
+
+  /**
    * Whether {@code item}, which follows {@code previous} in the clause, joins the simultaneous run of {@link #apply} that
    * writes {@code runVariable} instead of starting a new group: only property items on one variable form a run. An expression
    * target ({@code SET (CASE ... THEN n END).p = ...}) names no variable and joins the run it follows.
@@ -394,7 +406,7 @@ public final class SetClauseApplier {
           final Object keyValue = evaluator.evaluate(item.getKeyExpression(), result, context);
           // Assigned on every pass: a re-evaluation after a reload (#8538) can turn a null key into a real one
           keyIsNull[i] = keyValue == null;
-          keys[i] = keyIsNull[i] ? null : keyValue.toString();
+          keys[i] = propertyKey(keyValue);
         }
         // Coerce and validate HERE so an invalid value rejects the group before any of it has been written (the
         // earlier groups are undone by the rollback of the failed statement's transaction, see apply()).
