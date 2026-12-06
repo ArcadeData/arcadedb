@@ -2359,7 +2359,9 @@ public class ArcadeDbGrpcService extends ArcadeDbServiceGrpc.ArcadeDbServiceImpl
           .log(this, Level.FINE, "beginTransaction(): FAILED db=%s user=%s err=%s", reqDb, user != null ? user :
                   "<none>",
               cause.toString(), cause);
-      LogManager.instance().log(this, Level.SEVERE, "Error beginning transaction: %s", cause, cause.getMessage());
+      // At the level the failure deserves, as every other RPC logs it: a begin a starting node turns away because it asks for
+      // a consistency the plain database cannot give (issue #14725) is not a server fault worth a stack trace per retry
+      GrpcErrorMapper.logFailure(this, "Error beginning transaction", cause);
       // Pass through an already-mapped status (e.g. UNAUTHENTICATED/PERMISSION_DENIED from getDatabase)
       // instead of masking it as INTERNAL, and preserve the exception type for everything else.
       if (!responded)
