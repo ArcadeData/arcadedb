@@ -914,7 +914,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document queryObject = documentField(document, "query");
     // read first: an invalid option is an error whether or not the collection exists
     final long limit = getOptionalLong(document, "limit", -1L);
-    final long skip = getOptionalLong(document, "skip", 0L);
+    final long skip = nonNegative("skip", getOptionalLong(document, "skip", 0L));
 
     final Document response = responseOk();
     if (getCollection(collectionName) instanceof MongoDBCollectionWrapper collection)
@@ -937,7 +937,7 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
     final Document sort = documentField(document, "sort");
     // A missing/0 limit means "no limit" (a -1 sentinel here would be interpreted as a legacy single-batch limit of 1)
     final int limit = this.getOptionalNumber(document, "limit", 0);
-    final int skip = this.getOptionalNumber(document, "skip", 0);
+    final int skip = (int) nonNegative("skip", this.getOptionalNumber(document, "skip", 0));
     final String collectionName = (String) document.get("find");
     final long batchSize = cursorBatchSize("find", document);
     // a negative limit is the legacy way to ask for one batch and no cursor
@@ -998,6 +998,13 @@ public class MongoDBDatabaseWrapper implements MongoDatabase {
    * The batch size of a {@code find} or {@code getMore}, {@code -1} when the command names none: a negative one is refused as
    * mongod refuses it.
    */
+  /** A skip below zero is refused as mongod refuses it (it was ignored: every document came back). */
+  private static long nonNegative(final String field, final long value) {
+    if (value < 0L)
+      throw new MongoServerError(51024, "Location51024", "BSON field '" + field + "' value must be >= 0, actual value '" + value + "'");
+    return value;
+  }
+
   private static long cursorBatchSize(final String command, final Document document) {
     final Object value = document.get("batchSize");
     if (value == null)
