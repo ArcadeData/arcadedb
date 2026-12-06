@@ -22,8 +22,10 @@ import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.query.sql.executor.CommandContext;
+import com.arcadedb.schema.Type;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 
 /**
  * toInteger() function - converts a value to an integer.
@@ -54,8 +56,14 @@ public class ToIntegerFunction implements StatelessFunction {
       return null;
     if (args[0] instanceof Boolean b)
       return b ? 1L : 0L;
-    if (args[0] instanceof Number)
-      return ((Number) args[0]).longValue();
+    if (args[0] instanceof Number number) {
+      // An exact integer past the long range (a JSON parameter past 2^63, a sum() past the long range) is refused as the same
+      // number written as a text is: longValue() would keep its low 64 bits, so 2^64 + 1 would be 1 (issue #14645). A FLOAT past
+      // the range still saturates, as in Neo4j
+      if (isExactBeyondLongRange(number))
+        throw tooLarge(number.toString());
+      return number.longValue();
+    }
     if (args[0] instanceof String s)
       return parseInteger(s);
     // Unsupported types: List, Map, Node, Relationship, Path. A client-side type error: a TypeMismatchException, which
@@ -87,11 +95,23 @@ public class ToIntegerFunction implements StatelessFunction {
     // Deliberately not the TypeMismatchException of a value of the wrong kind (issue #13726): the text is of a kind toInteger()
     // converts, it is its value that does not fit
     if (value.compareTo(LONG_MAX) > 0 || value.compareTo(LONG_MIN) < 0)
-      throw new CommandSemanticException("TypeError: integer, " + text + ", is too large");
+      throw tooLarge(text);
 
     // longValue(), not toBigInteger().longValue(): a text like '1e-1000000000' passes the range check above, and toBigInteger()
     // would build 10^1000000000 to divide by. longValue() truncates towards zero as well and answers 0 for a fraction-only value
     // without building it
     return value.longValue();
+  }
+
+  /**
+   * Whether {@code number} is a BigDecimal or a BigInteger outside the long range, where {@code longValue()} keeps only the low
+   * 64 bits. The engine binds a JSON integer past the long range as a BigDecimal (issue #9004).
+   */
+  static boolean isExactBeyondLongRange(final Number number) {
+    return (number instanceof BigDecimal || number instanceof BigInteger) && Type.isBeyondLongRange(number);
+  }
+
+  private static CommandSemanticException tooLarge(final String text) {
+    return new CommandSemanticException("TypeError: integer, " + text + ", is too large");
   }
 }
