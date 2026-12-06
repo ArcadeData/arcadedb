@@ -2937,9 +2937,52 @@ public class ArcadeDBServer {
                   f.getName());
               continue;
             }
-            getDatabaseForOperator(f.getName());
+            try {
+              getDatabaseForOperator(f.getName());
+            } catch (final RuntimeException e) {
+              // One database whose own files cannot be read (an empty or truncated configuration.json or schema.json) is not a
+              // reason to keep every other database down: it stays closed, a request for it fails with the same error, and it can
+              // be dropped or restored over. Anything else (a database locked by another process, an I/O error) still aborts the boot
+              if (!isUnreadableFilesFailure(e))
+                throw e;
+              LogManager.instance().log(this, Level.SEVERE,
+                  "Database '%s' was NOT opened: its files cannot be read (%s). The other databases are served. Restore it from a "
+                      + "backup, or drop it with 'drop database %s'", null, f.getName(), rootMessage(e), f.getName());
+            }
           }
       }
+    }
+  }
+
+  /** Whether {@code failure} comes from a JSON file of the database (configuration.json, schema.json) that cannot be parsed. */
+  public static boolean isUnreadableFilesFailure(final Throwable failure) {
+    for (Throwable t = failure; t != null; t = t.getCause())
+      if (t instanceof com.arcadedb.serializer.json.JSONException)
+        return true;
+    return false;
+  }
+
+  private static String rootMessage(final Throwable failure) {
+    Throwable t = failure;
+    while (t.getCause() != null && t.getCause() != t)
+      t = t.getCause();
+    return t.getClass().getSimpleName() + ": " + t.getMessage();
+  }
+
+  /**
+   * Drops a database whose files cannot be read, so it cannot be opened to be dropped: its directory is deleted under the same
+   * hold {@link #dropLocalDatabase} takes. Not for a replicated database, which is dropped through the replicated log.
+   */
+  public void dropUnreadableDatabase(final String databaseName) {
+    if (!beingDropped.add(databaseName))
+      throw new ServerControlPlane.OperationInProgressException(
+          "Cannot drop database '" + databaseName + "': it is already being dropped");
+    try {
+      FileUtils.deleteRecursively(new File(databasePathOf(databaseName)));
+      removeDatabase(databaseName);
+    } finally {
+      invalidateDatabaseDirectoryNames();
+      beingDropped.remove(databaseName);
     }
   }
 
