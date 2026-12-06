@@ -252,6 +252,9 @@ public class PostgresNetworkExecutor extends Thread {
   private boolean                           tlsActive;
   private boolean                           gssEncRequestAnswered;
   private final byte[]                      buffer                = new byte[BUFFER_LENGTH];
+  // True while replies written to the channel have not been flushed: they go out when the message that ends a statement is written
+  // (ReadyForQuery), at a Flush message, and before the connection blocks on the client with nothing more of it already read
+  private boolean                           unflushedReplies;
   // The bytes the last readString() took off the wire, its terminator included, for the messages that account for their own length
   private int                               lastStringBytes;
   private final Map<String, PostgresPortal> portals               = new HashMap<>();
@@ -683,6 +686,12 @@ public class PostgresNetworkExecutor extends Thread {
     // Flush message does NOT generate any response according to PostgreSQL protocol.
     // It just forces the backend to deliver any data pending in its output buffers.
     // See: https://www.postgresql.org/docs/current/protocol-message-formats.html
+    flushReplies();
+  }
+
+  /** Sends what has been written to the channel since the last flush. */
+  private void flushReplies() throws IOException {
+    unflushedReplies = false;
     channel.flush();
   }
 
@@ -3232,8 +3241,6 @@ public class PostgresNetworkExecutor extends Thread {
     for (final Result row : resultSet)
       writeDataRow(row, columns, resultFormats, bufferData, bufferValues);
 
-    channel.flush();
-
     if (DEBUG)
       LogManager.instance().log(this, Level.INFO, "PSQL:-> %d row(s) data written (thread=%s)", resultSet.size(),
           Thread.currentThread().threadId());
@@ -3274,6 +3281,7 @@ public class PostgresNetworkExecutor extends Thread {
 
     bufferData.flip();
     channel.writeBuffer(bufferData.getByteBuffer());
+    unflushedReplies = true;
 
     bufferData.clear();
     bufferValues.clear();
@@ -3616,7 +3624,7 @@ public class PostgresNetworkExecutor extends Thread {
       return;
     out.flip();
     channel.writeBuffer(out.getByteBuffer());
-    channel.flush();
+    flushReplies();
     out.clear();
   }
 
@@ -5274,7 +5282,7 @@ public class PostgresNetworkExecutor extends Thread {
       writeString(errorCode);
 
       channel.writeByte((byte) 0);
-      channel.flush();
+      flushReplies();
     } catch (final IOException e) {
       setErrorInTx();
       throw new PostgresProtocolException("Error on sending error '" + errorMessage + "' to the client", e);
@@ -5288,7 +5296,14 @@ public class PostgresNetworkExecutor extends Thread {
       channel.writeUnsignedInt((int) length);
       if (callback != null)
         callback.write();
-      channel.flush();
+      // The replies of a statement go out as ONE write, as PostgreSQL sends them: when the ReadyForQuery that ends it is written (it
+      // flushes in any case), when a Flush message asks for them, or when the connection is about to block on the client with nothing
+      // more of it already read (readMessage()), which is what a client waiting for a reply it did not ask a Sync or a Flush for is
+      // served by. The others (ParseComplete, BindComplete, RowDescription, the DataRows, CommandComplete...) were each a write and a
+      // TCP segment of their own, with TCP_NODELAY set: three to six per statement.
+      unflushedReplies = true;
+      if (messageCode == 'Z')
+        flushReplies();
 
       if (DEBUG)
         LogManager.instance().log(this, Level.INFO, "PSQL:-> %s (%s - %s) (thread=%s)", null, messageName, messageCode,
@@ -5322,6 +5337,10 @@ public class PostgresNetworkExecutor extends Thread {
   private boolean readMessage(final String messageName, final ReadMessageCallback callback, final long maxLength,
       final char... expectedMessageCodes) {
     try {
+      // About to wait for the client: what it is owed goes out first, unless the next message is already here (a pipeline, answered
+      // by one write at its Sync)
+      if (unflushedReplies && !reuseLastByte && !channel.inputHasData())
+        flushReplies();
       final char type = (char) readNextByte();
       final long length = channel.readUnsignedInt();
 
@@ -6308,7 +6327,6 @@ public class PostgresNetworkExecutor extends Thread {
     } finally {
       runningStatement = previous;
     }
-    channel.flush();
 
     portal.cursorRows += sent;
     if (more)
