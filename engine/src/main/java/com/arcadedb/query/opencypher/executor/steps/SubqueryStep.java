@@ -52,6 +52,7 @@ import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -526,6 +527,10 @@ public class SubqueryStep extends AbstractExecutionStep {
         database.begin();
         final LabelReplacements.Snapshot labelReplacements =
             innerMayWrite && onError != SubqueryClause.OnError.FAIL ? LabelReplacements.of(context).copy() : null;
+        // The write counters the batch bumps are taken back the same way: the body shares the statement's accumulator, and a batch
+        // that does not commit wrote nothing (issue #14090)
+        final QueryStatistics statisticsBefore =
+            innerMayWrite && onError != SubqueryClause.OnError.FAIL ? context.getStatistics().copy() : null;
         try {
           for (final Result outerRow : batch) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -579,6 +584,8 @@ public class SubqueryStep extends AbstractExecutionStep {
           DeferredExistenceChecks.rolledBack(database);
           if (labelReplacements != null)
             LabelReplacements.of(context).restore(labelReplacements);
+          if (statisticsBefore != null)
+            context.getStatistics().restore(statisticsBefore);
           if (onError == SubqueryClause.OnError.BREAK)
             broken = true;
           final Map<String, Object> status = status(true, false, transactionId,
