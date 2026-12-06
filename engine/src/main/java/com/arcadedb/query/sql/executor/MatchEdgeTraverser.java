@@ -217,6 +217,16 @@ public class MatchEdgeTraverser {
     }
   }
 
+  /**
+   * Whether the rows of a {@code while:}/{@code maxDepth:} walk have to carry their {@code $matchPath}: only {@link #next} reads
+   * it, and only for the {@code pathAlias:} of the item. Building it costs the length of the path for every row, so a walk down
+   * a chain of n vertices allocated n squared slots to fill a metadata nobody read. A traverser built without an edge is the
+   * walk of one step of a multi-hop item, whose rows are read through the alias of the item it belongs to: it keeps building it.
+   */
+  private boolean readsMatchPath() {
+    return edge == null || (edge.edge.item.getFilter() != null && edge.edge.item.getFilter().getPathAlias() != null);
+  }
+
   protected Iterable<ResultInternal> executeTraversal(final CommandContext iCommandContext, final MatchPathItem item,
       final Identifiable startingPoint, final int depth, final List<Identifiable> pathToHere) {
 
@@ -318,8 +328,9 @@ public class MatchEdgeTraverser {
       final String theClassName = className;
       final Integer theClusterId = clusterId;
       final Rid theTargetRid = targetRid;
+      final boolean collectsPath = readsMatchPath();
       result = () -> new DepthFirstPaths(iCommandContext, startingPoint, depth, pathToHere, theFilter, theWhileCondition,
-          theMaxDepth, theClassName, theClusterId, theTargetRid);
+          theMaxDepth, theClassName, theClusterId, theTargetRid, collectsPath);
     }
     return result;
   }
@@ -353,6 +364,7 @@ public class MatchEdgeTraverser {
     private final Integer              clusterId;
     private final Rid                  targetRid;
     private final boolean              againstThePattern;
+    private final boolean              collectsPath;
     private final WorkGuard            guard;
     private       OperationHeapLimit   heapLimit;
     /** The vertex of each frame: frame {@code i} is at depth {@code startDepth + i}. */
@@ -367,7 +379,7 @@ public class MatchEdgeTraverser {
 
     private DepthFirstPaths(final CommandContext context, final Identifiable start, final int startDepth,
         final List<Identifiable> pathToHere, final WhereClause filter, final WhereClause whileCondition, final Integer maxDepth,
-        final String className, final Integer clusterId, final Rid targetRid) {
+        final String className, final Integer clusterId, final Rid targetRid, final boolean collectsPath) {
       this.context = context;
       this.start = start;
       this.startDepth = startDepth;
@@ -378,6 +390,7 @@ public class MatchEdgeTraverser {
       this.className = className;
       this.clusterId = clusterId;
       this.targetRid = targetRid;
+      this.collectsPath = collectsPath;
       this.againstThePattern = walksAgainstThePattern();
       this.guard = WorkGuard.forCommandDeadline(context);
     }
@@ -446,7 +459,8 @@ public class MatchEdgeTraverser {
             && matchesRid(context, targetRid, vertex)) {
           path = new ResultInternal(vertex.getRecord());
           path.setMetadata("$depth", depth);
-          path.setMetadata("$matchPath", pathTo(vertex));
+          if (collectsPath)
+            path.setMetadata("$matchPath", pathTo(vertex));
         }
 
         Iterator<ResultInternal> pending = null;
