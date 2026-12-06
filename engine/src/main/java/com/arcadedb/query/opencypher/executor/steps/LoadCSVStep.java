@@ -146,6 +146,9 @@ public class LoadCSVStep extends AbstractExecutionStep {
             try {
               guard.check();
               final String line = readRecord();
+              // A blank line is no row and has no line number, as in Neo4j (the next row is numbered as if it were not there)
+              if (line != null && line.isEmpty())
+                continue;
               if (line != null) {
                 currentLineNumber++;
                 if (context.isProfiling())
@@ -201,11 +204,17 @@ public class LoadCSVStep extends AbstractExecutionStep {
             currentReader = openReader(currentUrl, context);
 
             if (loadCSVClause.isWithHeaders()) {
-              final String headerLine = readRecord();
+              String headerLine = readRecord();
+              while (headerLine != null && headerLine.isEmpty()) {
+                guard.check();
+                headerLine = readRecord();
+              }
               if (headerLine != null) {
                 currentLineNumber++;
                 final List<String> headerFields = parseCSVLine(headerLine, loadCSVClause.getFieldTerminator());
-                headers = headerFields.toArray(new String[0]);
+                headers = new String[headerFields.size()];
+                for (int i = 0; i < headers.length; i++)
+                  headers[i] = headerFields.get(i) != null ? headerFields.get(i) : "";
               } else {
                 // Empty file
                 closeReader();
@@ -409,7 +418,13 @@ public class LoadCSVStep extends AbstractExecutionStep {
           throw new IOException("ZIP file is empty: " + url);
       }
 
-      return new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+      final BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+      // A UTF-8 byte order mark (what Excel and Notepad write) is no part of the first field: left in, it became the first character of
+      // the first header, so `row.id` was null, or the opening quote of a quoted first field was not seen as one
+      reader.mark(1);
+      if (reader.read() != '\uFEFF')
+        reader.reset();
+      return reader;
     } catch (final IOException | RuntimeException e) {
       // Closes the outermost stream built so far, which closes the ones it wraps.
       try {
@@ -443,6 +458,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
 
     final StringBuilder record = new StringBuilder(firstLine);
     String line;
+    boolean closed = false;
     while ((line = reader.readLine()) != null) {
       guard.check();
       if (maxLength > 0 && (long) record.length() + 1 + line.length() > maxLength)
@@ -451,9 +467,16 @@ public class LoadCSVStep extends AbstractExecutionStep {
                 + " characters. Check for a quoted field that is not closed, or raise '"
                 + GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH.getKey() + "'");
       record.append('\n').append(line);
-      if (!isQuotedFieldOpen(line, delimiter, true))
+      if (!isQuotedFieldOpen(line, delimiter, true)) {
+        closed = true;
         break;
+      }
     }
+    // The source ended inside a quoted field: Neo4j refuses it ("Missing end for quote"), where the rest of the file used to be
+    // returned as the text of one field with no error
+    if (!closed)
+      throw new ExternalResourceException(
+          "Error reading CSV file: " + url + ": record " + recordNumber + " has a quoted field that is not closed before the end of the source");
     return record.toString();
   }
 
@@ -511,9 +534,9 @@ public class LoadCSVStep extends AbstractExecutionStep {
 
     while (i <= len) {
       if (i == len) {
-        // Trailing delimiter — add empty field
-        if (fields.isEmpty() || (i > 0 && line.substring(i - delimLen, i).equals(delimiter)))
-          fields.add("");
+        // Trailing delimiter: the empty field after it, which is null like any unquoted empty field
+        if (fields.isEmpty() || (i >= delimLen && line.startsWith(delimiter, i - delimLen)))
+          fields.add(null);
         break;
       }
 
@@ -550,7 +573,8 @@ public class LoadCSVStep extends AbstractExecutionStep {
           fields.add(line.substring(i));
           break;
         } else {
-          fields.add(line.substring(i, delimIndex));
+          // An unquoted empty field is null, a quoted one ("") the empty string: the distinction Neo4j's LOAD CSV makes
+          fields.add(delimIndex == i ? null : line.substring(i, delimIndex));
           i = delimIndex + delimLen;
         }
       }

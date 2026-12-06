@@ -30,6 +30,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -69,10 +70,10 @@ class CypherLoadCsvFieldTerminatorTest extends TestHelper {
   @Test
   void aFieldTerminatorOfOneOrMoreCharactersSplitsTheLine() throws IOException {
     assertThat(read("LOAD CSV FROM '" + write("one.csv", "a;b;;c\n") + "' AS row FIELDTERMINATOR ';' RETURN row"))//
-        .containsExactly(List.of("a", "b", "", "c"));
+        .containsExactly(Arrays.asList("a", "b", null, "c"));
 
     assertThat(read("LOAD CSV FROM '" + write("two.csv", "a||b||||c\n") + "' AS row FIELDTERMINATOR '||' RETURN row"))//
-        .containsExactly(List.of("a", "b", "", "c"));
+        .containsExactly(Arrays.asList("a", "b", null, "c"));
 
     assertThat(read("LOAD CSV FROM '" + write("tab.csv", "a\tb\tc\n") + "' AS row FIELDTERMINATOR '\\t' RETURN row"))//
         .containsExactly(List.of("a", "b", "c"));
