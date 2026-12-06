@@ -303,7 +303,13 @@ public class ImporterSettings {
     case "forceDatabaseCreate" -> forceDatabaseCreate = parseStrictBoolean(name, value);
     case "wal" -> wal = parseStrictBoolean(name, value);
     case "commitEvery" -> commitEvery = Integer.parseInt(value);
-    case "parallel" -> parallel = Integer.parseInt(value);
+    case "parallel" -> {
+      // IT IS THE NUMBER OF BUCKETS OF EVERY TYPE THE IMPORT CREATES AND THE SIZE OF THE ASYNC POOL: 0 OR LESS CREATED A TYPE WITH NO
+      // BUCKET AND THEN FAILED ON THE FIRST RECORD, "Cannot retrieve a bucket for type"
+      parallel = Integer.parseInt(value);
+      if (parallel < 1)
+        throw new IllegalArgumentException("Invalid value '" + value + "' for -parallel. It must be at least 1");
+    }
     case "typeIdProperty" -> typeIdProperty = value;
     case "typeIdUnique" -> typeIdPropertyIsUnique = parseStrictBoolean(name, value);
     case "typeIdType" -> typeIdType = value;
