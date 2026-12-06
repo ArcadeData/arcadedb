@@ -5104,6 +5104,8 @@ public class PostgresNetworkExecutor extends Thread {
       return refusal.sqlState; // feature_not_supported: a language marker this protocol does not honour
     if (error instanceof PostgresType.UnsupportedTypeException)
       return PostgresType.UnsupportedTypeException.SQLSTATE; // feature_not_supported: a parameter type this protocol does not decode
+    if (error instanceof PostgresType.MalformedValueException malformed)
+      return malformed.sqlState; // invalid_text_representation, invalid_binary_representation: the client's value is no value of its type
     return switch (ErrorCategory.of(error)) {
       // serialization_failure - the code drivers auto-retry on. Also a follower's refusal naming the leader (issue
       // #9845): the wire has no redirect code, so the leader is named in the message instead (see withLeaderRedirect)
