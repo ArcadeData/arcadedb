@@ -90,6 +90,20 @@ class CypherSubqueryUnknownNameTest extends TestHelper {
   }
 
   /**
+   * apoc.do.when analyzes the branch it runs: the unknown name of a subquery body in it is reported under OPTIONAL CALL too,
+   * which is about a call that answers no row and not about a statement that names what does not exist.
+   */
+  @Test
+  void anOptionalCallOfDoWhenNamesTheUnknownNameToo() {
+    assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher",
+        "WITH 1 AS n OPTIONAL CALL apoc.do.when(true, 'RETURN EXISTS { MATCH (x) CALL apoc.no.such.proc() } AS e', '') YIELD value RETURN value").hasNext()))
+        .isInstanceOf(UnknownProcedureException.class).hasMessageContaining("apoc.no.such.proc");
+    assertThatThrownBy(() -> database.transaction(() -> database.command("opencypher",
+        "WITH 1 AS n OPTIONAL CALL apoc.do.when(true, 'RETURN EXISTS { MATCH (x) WHERE no.such.fn(1) = 1 } AS e', '') YIELD value RETURN value").hasNext()))
+        .isInstanceOf(CommandParsingException.class).hasMessageContaining("Unknown function 'no.such.fn'");
+  }
+
+  /**
    * The guard of issue #6418 is not loosened: a name that resolves to a user-defined function is still refused in the three
    * bodies, on the query and on the command path, and its body writes nothing.
    */
