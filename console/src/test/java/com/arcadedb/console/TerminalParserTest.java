@@ -42,6 +42,31 @@ class TerminalParserTest {
     assertThat(split("SELECT 1; SELECT 2")).containsExactly("SELECT 1", " SELECT 2");
   }
 
+  /**
+   * A back-tick quotes an identifier in SQL and in Cypher: what is inside it is part of the name. The splitter used to know
+   * only the two string delimiters, so a name holding a semicolon was cut in two, one holding an apostrophe swallowed the
+   * statements that follow, and one holding a comment marker lost the rest of the line.
+   */
+  @Test
+  void backTickQuotedIdentifierIsNotSplit() {
+    assertThat(split("select `a;b` from T; select 1")).containsExactly("select `a;b` from T", " select 1");
+    assertThat(split("select `it's` from T; select 2; select 3")).containsExactly("select `it's` from T", " select 2", " select 3");
+    assertThat(split("select `a -- b` from T; select 2")).containsExactly("select `a -- b` from T", " select 2");
+    assertThat(split("select `a /* b` from T; select 2")).containsExactly("select `a /* b` from T", " select 2");
+    assertThat(split("select `a{b` from T; select 2")).containsExactly("select `a{b` from T", " select 2");
+    // SQL escapes a back-tick in a quoted identifier with a backslash
+    assertThat(split("select `a\\`;b` from T; select 2")).containsExactly("select `a\\`;b` from T", " select 2");
+  }
+
+  @Test
+  void backTickQuotedNameIsNotSplitInCypher() {
+    parser.setLanguage("cypher");
+    assertThat(split("MATCH (n:`My;Label`) RETURN n; MATCH (m:`it's`) RETURN m"))
+        .containsExactly("MATCH (n:`My;Label`) RETURN n", " MATCH (m:`it's`) RETURN m");
+    // a doubled back-tick is a back-tick of the name
+    assertThat(split("MATCH (n:`a``;b`) RETURN n; RETURN 1")).containsExactly("MATCH (n:`a``;b`) RETURN n", " RETURN 1");
+  }
+
   @Test
   void semicolonInsideStringIsNotADelimiter() {
     assertThat(split("SELECT 'a;b'")).containsExactly("SELECT 'a;b'");
