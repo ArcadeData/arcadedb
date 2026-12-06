@@ -1230,6 +1230,9 @@ public class SourceDiscovery {
         if (resource != null)
           // SEARCH FOR THE RIGHT ENTRY
           seekZipEntry(zip, entry, resource);
+        else
+          // THE FIRST ENTRY THAT IS A FILE: A DIRECTORY ENTRY HAS NO CONTENT, AND THE ARCHIVE OF A FOLDER (zip -r) STARTS WITH ONE
+          skipDirectoryEntries(zip, entry);
 
         return new Source(url, zip, totalSize, true, resetCallback, closeCallback);
       }
@@ -1277,6 +1280,20 @@ public class SourceDiscovery {
     final ZipEntry entry = zip.getNextEntry();
     if (resource != null)
       seekZipEntry(zip, entry, resource);
+    else
+      skipDirectoryEntries(zip, entry);
+  }
+
+  /**
+   * Advances {@code zip} from {@code entry} to the first entry that is not a directory. A {@link ZipInputStream} positioned on a
+   * directory entry reads as an empty file, so the import of an archive that starts with one (every {@code zip -r folder}) was refused
+   * as "empty" although it holds the file.
+   */
+  private static void skipDirectoryEntries(final ZipInputStream zip, ZipEntry entry) throws IOException {
+    while (entry != null && entry.isDirectory()) {
+      zip.closeEntry();
+      entry = zip.getNextEntry();
+    }
   }
 
   /**
