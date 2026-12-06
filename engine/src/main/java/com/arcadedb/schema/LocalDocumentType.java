@@ -642,6 +642,9 @@ public class LocalDocumentType implements DocumentType {
    * current user is bound to the thread (e.g. schema load at startup, replication apply).
    */
   protected void checkForSchemaMutation() {
+    // A TYPE KEPT PAST THE CLOSE OF ITS DATABASE HAS NO DICTIONARY ANY MORE: REFUSED AS THE REST OF THE API DOES
+    if (!schema.getDatabase().isOpen())
+      throw schema.closedDatabaseException();
     ((DatabaseInternal) schema.getDatabase()).checkPermissionsOnDatabase(SecurityDatabaseUser.DATABASE_ACCESS.UPDATE_SCHEMA);
   }
 
