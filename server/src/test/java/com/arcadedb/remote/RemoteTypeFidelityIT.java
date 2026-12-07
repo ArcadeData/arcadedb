@@ -28,6 +28,7 @@ import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.EdgeType;
+import com.arcadedb.schema.Type;
 import com.arcadedb.schema.VertexType;
 import com.arcadedb.server.BaseGraphServerTest;
 import org.junit.jupiter.api.AfterEach;
@@ -47,7 +48,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Values keep their type through the HTTP {@link RemoteDatabase}: dates (inherited DATE properties, date parameters,
  * BC dates in a custom format), {@code count(*)} as a Long, {@code MAP/LIST OF LONG} on read and on save, the type a mutable
- * record answers, and whole vertices returned by MATCH or SELECT.
+ * record answers, whole vertices returned by MATCH or SELECT, and the five primitive ARRAY_OF_* property types.
  * <p>
  * Each nested class keeps its own server fixture (database name, hooks), so they cannot share one.
  */
@@ -720,6 +721,84 @@ class RemoteTypeFidelityIT {
         count++;
       }
       assertThat(count).as("Should return 2 vertices with edges over RemoteDatabase").isEqualTo(2);
+    }
+  }
+
+  // Regression: #12189
+  // A property declared ARRAY_OF_SHORTS/INTEGERS/LONGS/FLOATS/DOUBLES read from a record through the remote client
+  // was an ArrayList of whatever the JSON parser built, while the embedded API (and a projection of the same property) returns the
+  // primitive array: the five array types had no type on the client.
+  @Nested
+  class PrimitiveArrayProperty extends BaseGraphServerTest {
+    private RemoteDatabase database;
+    private RID            rid;
+
+    @Override
+    protected String getDatabaseName() {
+      return "issue12189";
+    }
+
+    @BeforeEach
+    void openAndPopulate() {
+      database = new RemoteDatabase("127.0.0.1", getServerHttpPort(), getDatabaseName(), "root",
+          BaseGraphServerTest.DEFAULT_PASSWORD_FOR_TESTS);
+      database.command("sql", "create document type Doc12189");
+      database.command("sql", "create property Doc12189.shorts ARRAY_OF_SHORTS");
+      database.command("sql", "create property Doc12189.ints ARRAY_OF_INTEGERS");
+      database.command("sql", "create property Doc12189.longs ARRAY_OF_LONGS");
+      database.command("sql", "create property Doc12189.floats ARRAY_OF_FLOATS");
+      database.command("sql", "create property Doc12189.doubles ARRAY_OF_DOUBLES");
+
+      final MutableDocument doc = database.newDocument("Doc12189");
+      doc.set("shorts", new short[] { 1, 2 });
+      doc.set("ints", new int[] { 1, 2 });
+      doc.set("longs", new long[] { 1L, 5_000_000_000L });
+      doc.set("floats", new float[] { 1.5F });
+      doc.set("doubles", new double[] { 2.5D });
+      doc.save();
+      rid = doc.getIdentity();
+    }
+
+    @AfterEach
+    void closeDatabase() {
+      if (database != null)
+        database.close();
+    }
+
+    @Test
+    void theDeclaredTypeIsKnownOnTheClient() {
+      final DocumentType type = database.getSchema().getType("Doc12189");
+      assertThat(type.getProperty("shorts").getType()).isEqualTo(Type.ARRAY_OF_SHORTS);
+      assertThat(type.getProperty("ints").getType()).isEqualTo(Type.ARRAY_OF_INTEGERS);
+      assertThat(type.getProperty("longs").getType()).isEqualTo(Type.ARRAY_OF_LONGS);
+      assertThat(type.getProperty("floats").getType()).isEqualTo(Type.ARRAY_OF_FLOATS);
+      assertThat(type.getProperty("doubles").getType()).isEqualTo(Type.ARRAY_OF_DOUBLES);
+    }
+
+    @Test
+    void aRecordReadByRidHoldsThePrimitiveArrays() {
+      assertArrays(database.lookupByRID(rid, true).asDocument());
+    }
+
+    @Test
+    void aRecordReadByQueryHoldsThePrimitiveArrays() {
+      try (final ResultSet rs = database.query("sql", "SELECT FROM Doc12189")) {
+        assertArrays(rs.next().getElement().get());
+      }
+      assertArrays(database.iterateType("Doc12189", false).next().asDocument());
+    }
+
+    private static void assertArrays(final Document doc) {
+      assertThat(doc.get("shorts")).isInstanceOf(short[].class);
+      assertThat((short[]) doc.get("shorts")).containsExactly((short) 1, (short) 2);
+      assertThat(doc.get("ints")).isInstanceOf(int[].class);
+      assertThat((int[]) doc.get("ints")).containsExactly(1, 2);
+      assertThat(doc.get("longs")).isInstanceOf(long[].class);
+      assertThat((long[]) doc.get("longs")).containsExactly(1L, 5_000_000_000L);
+      assertThat(doc.get("floats")).isInstanceOf(float[].class);
+      assertThat((float[]) doc.get("floats")).containsExactly(1.5F);
+      assertThat(doc.get("doubles")).isInstanceOf(double[].class);
+      assertThat((double[]) doc.get("doubles")).containsExactly(2.5D);
     }
   }
 }
