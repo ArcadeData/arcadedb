@@ -258,8 +258,15 @@ class UpdateMergeTest {
 
     assertThat(refusal).isInstanceOf(TypeMismatchException.class).hasMessageContaining("UPDATE MERGE");
     assertThat(ErrorCategory.of(refusal)).isEqualTo(ErrorCategory.VALIDATION);
-    assertThat(database.countType("MoveFrom", false)).isEqualTo(1);
-    assertThat(database.countType("MoveTo", false)).isZero();
+    // Record scans, not the cached bucket counters: the vertex is still where it was
+    assertThat(scanCount("MoveFrom")).isEqualTo(1L);
+    assertThat(scanCount("MoveTo")).isZero();
+  }
+
+  private long scanCount(final String type) {
+    try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM " + type)) {
+      return rs.next().<Number>getProperty("c").longValue();
+    }
   }
 
   private void assertRefused(final Runnable update, final String payload, final Class<? extends Throwable> expected) {
