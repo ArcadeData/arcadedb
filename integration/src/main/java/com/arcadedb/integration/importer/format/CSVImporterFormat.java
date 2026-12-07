@@ -908,7 +908,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
 
     final AnalyzedProperty to = entity.getProperty(settings.edgeToField);
     if (to == null)
-      throw new IllegalArgumentException("Specify -edgeToField <from-field-name>");
+      throw new IllegalArgumentException("Specify -edgeToField <to-field-name>");
 
     // THE FROM / TO VALUES ARE MATCHED AGAINST THE VERTICES' typeIdProperty: WITHOUT ONE EVERY ROW DIED ON A NullPointerException THAT
     // THE LOOP BELOW LOGS AND SKIPS, SO THE IMPORT ANSWERED OK WITH NO EDGE AND NO ERROR COUNTED
@@ -1032,9 +1032,10 @@ public class CSVImporterFormat extends AbstractImporterFormat {
               createEdgeFromRow(database, row, properties, from, to, context, settings);
               txCount++;
             } catch (final Exception e) {
-              // Unlike loadDocuments/loadVertices, edge rows are always skipped-and-logged regardless of -onRowError:
-              // a "bad" edge row here is typically just an unresolved from/to vertex reference, expected during graph
-              // imports rather than a data-corruption case.
+              // Unlike loadDocuments/loadVertices, edge rows are always skipped-and-logged regardless of -onRowError.
+              // An unresolved from/to vertex reference never reaches this catch: createEdgeFromRow() counts it in
+              // skippedEdges and returns. What lands here is a row that could not be turned into an edge at all, such
+              // as a from/to value that does not parse under -typeIdType.
               LogManager.instance().log(this, Level.SEVERE, "Error on parsing line %d", e, line);
               // A ROW THAT FAILED IS AN ERROR OF THE IMPORT, NOT A SILENT ONE: THE REPORT COUNTS IT LIKE THE FAILED ROWS OF DOCUMENTS
               // AND VERTICES, SO "createdEdges" SHORT OF THE ROWS COMES WITH AN "errors" THAT SAYS WHY
