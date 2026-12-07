@@ -43,9 +43,9 @@ import jdk.incubator.vector.VectorSpecies;
  */
 final class SimdCosineKernels {
   private static final VectorSpecies<Float> SPECIES = FloatVector.SPECIES_PREFERRED;
-  private static final int                  LANES   = SPECIES.length();
+  static final int                          LANES   = SPECIES.length();
   /** Floats per iteration of the main loop: four vectors. */
-  private static final int                  STEP    = 4 * LANES;
+  static final int                          STEP    = 4 * LANES;
 
   private SimdCosineKernels() {
   }
