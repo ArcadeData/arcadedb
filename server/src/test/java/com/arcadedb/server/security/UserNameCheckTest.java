@@ -89,6 +89,23 @@ class UserNameCheckTest {
     assertThatThrownBy(() -> UserNameCheck.requireStorableName(null)).isInstanceOf(IllegalArgumentException.class);
   }
 
+  /**
+   * The prefix of the synthetic principals API tokens authenticate as is reserved (issue #14075): no user is stored under it,
+   * while a name carrying it is the token principal itself, which a node must still be able to name to a peer.
+   */
+  @Test
+  void theApiTokenPrefixIsRefusedForAStoredNameAndCarriedAsItIs() {
+    for (final String name : new String[] { "apitoken:reader", "apitoken:" }) {
+      assertThat(UserNameCheck.storedNameProblem(name)).as(name).isEqualTo("cannot start with 'apitoken:'");
+      assertThatThrownBy(() -> UserNameCheck.requireStorableName(name)).isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("The user name cannot start with 'apitoken:'");
+      assertThat(UserNameCheck.carriedNameProblem(name)).as(name).isNull();
+    }
+    // Only the prefix is reserved, and only as written
+    for (final String name : new String[] { "apitoken", "my-apitoken:reader", "APITOKEN:reader" })
+      assertThat(UserNameCheck.storedNameProblem(name)).as(name).isNull();
+  }
+
   @Test
   void theRefusalNeverQuotesTheName() {
     assertThatThrownBy(() -> UserNameCheck.requireStorableName("secret\u0000name")).hasMessageNotContaining("secret");

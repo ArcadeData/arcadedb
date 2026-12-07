@@ -62,6 +62,46 @@ class Issue14075UserCreationRoutesAgreeTest extends BaseGraphServerTest {
   }
 
   @Test
+  void aPasswordShorterThanThePolicyAllowsIsRefusedByBothRoutesWithTheSameStatus() throws Exception {
+    final String name = "issue14075short";
+    final Answer rest = post("/api/v1/server/users", new JSONObject().put("name", name).put("password", "short"));
+    final Answer command = post("/api/v1/server",
+        new JSONObject().put("command", "create user " + new JSONObject().put("name", name).put("password", "short")));
+
+    assertThat(rest.status()).as(rest.body()).isEqualTo(400);
+    assertThat(command.status()).as(command.body()).isEqualTo(400);
+    assertThat(getServer(0).getSecurity().existsUser(name)).isFalse();
+  }
+
+  @Test
+  void aBodyWithoutNameOrPasswordIsAMalformedRequestOnTheRestRoute() throws Exception {
+    final Answer noName = post("/api/v1/server/users", new JSONObject().put("password", PASSWORD));
+    assertThat(noName.status()).as(noName.body()).isEqualTo(400);
+
+    final Answer noPassword = post("/api/v1/server/users", new JSONObject().put("name", "issue14075ok"));
+    assertThat(noPassword.status()).as(noPassword.body()).isEqualTo(400);
+    assertThat(getServer(0).getSecurity().existsUser("issue14075ok")).isFalse();
+  }
+
+  /**
+   * The REST route stores the three keys a user is made of and nothing else the body carries: sharing the creation with the
+   * server command must not make it start persisting arbitrary client keys into the users file.
+   */
+  @Test
+  void theRestRouteStoresOnlyTheKeysAUserIsMadeOf() throws Exception {
+    final String name = "issue14075ok";
+    final Answer rest = post("/api/v1/server/users",
+        new JSONObject().put("name", name).put("password", PASSWORD).put("issue14075extra", "kept?"));
+    assertThat(rest.status()).as(rest.body()).isEqualTo(201);
+
+    final JSONObject stored = getServer(0).getSecurity().getUser(name).toJSON();
+    assertThat(stored.has("issue14075extra")).isFalse();
+    assertThat(stored.getString("name")).isEqualTo(name);
+    assertThat(stored.getString("password")).isNotEqualTo(PASSWORD);
+    assertThat(stored.has("databases")).isTrue();
+  }
+
+  @Test
   void anOrdinaryNameIsCreatedByBothRoutes() throws Exception {
     final String name = "issue14075ok";
     final Answer rest = post("/api/v1/server/users", new JSONObject().put("name", name).put("password", PASSWORD));

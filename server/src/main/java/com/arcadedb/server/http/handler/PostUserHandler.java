@@ -69,9 +69,15 @@ public class PostUserHandler extends AbstractServerHttpHandler {
 
     // The same validation, and the same creation, the 'create user' server command runs: the two routes are one
     // operation with two spellings, so they must not answer differently for the same request (issue #14075).
-    final JSONObject userConfig = new JSONObject(payload.toString());
-    if (!userConfig.has("databases"))
-      userConfig.put("databases", new JSONObject());
+    //
+    // Only the three keys a user is made of are taken from the body, as this route always did: copying the whole
+    // client document would start persisting whatever else it carries into the users file. A missing name or
+    // password is passed on as empty, so the shared validation refuses it with a 400 like any other bad value.
+    final String name = payload.getString("name", "");
+    final JSONObject userConfig = new JSONObject();
+    userConfig.put("name", name);
+    userConfig.put("password", payload.getString("password", ""));
+    userConfig.put("databases", payload.has("databases") ? payload.getJSONObject("databases") : new JSONObject());
 
     // Cluster-aware: on an HA cluster this replicates as a Raft entry so every peer applies the new user.
     // Calling security.createUser() directly created it only on the node that served the request, silently
@@ -79,7 +85,7 @@ public class PostUserHandler extends AbstractServerHttpHandler {
     controlPlane.createUser(userConfig);
 
     final JSONObject response = new JSONObject();
-    response.put("result", "User '" + userConfig.getString("name") + "' created");
+    response.put("result", "User '" + name + "' created");
     return new ExecutionResponse(201, response.toString());
   }
 
