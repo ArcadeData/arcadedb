@@ -18,6 +18,8 @@
  */
 package com.arcadedb.server.http.handler;
 
+import com.arcadedb.exception.CommandSQLParsingException;
+import com.arcadedb.exception.DuplicatedKeyException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.server.BaseGraphServerTest;
 import com.arcadedb.utility.FileUtils;
@@ -52,6 +54,26 @@ class Issue14073JsCommandErrorStatusTest extends BaseGraphServerTest {
     assertJsAnswer("throw new Error('boom')", 400, "boom");
   }
 
+  /**
+   * What the script CALLED failing is not a mistake in the script: it keeps the answer the same statement gets when it is
+   * sent on its own. The polyglot engine does not chain the Java exception of the call under its own, so labelling every
+   * script failure the caller's would have answered a duplicated key - or a conflict to retry - with 400.
+   */
+  @Test
+  void aFailureOfWhatTheScriptCalledKeepsItsOwnAnswer() throws Exception {
+    assertJsAnswer("database.command('sql', 'CREATE DOCUMENT TYPE Script14073')", 200, "");
+    assertJsAnswer("database.command('sql', 'CREATE PROPERTY Script14073.id INTEGER')", 200, "");
+    assertJsAnswer("database.command('sql', 'CREATE INDEX ON Script14073 (id) UNIQUE')", 200, "");
+    final String insert = "database.begin(); database.command('sql', 'INSERT INTO Script14073 SET id = 1'); database.commit();";
+    assertJsAnswer(insert, 200, "");
+
+    final JSONObject duplicated = assertJsAnswer(insert, 409, "Duplicated key");
+    assertThat(duplicated.getString("exception", "")).isEqualTo(DuplicatedKeyException.class.getName());
+
+    final JSONObject parsing = assertJsAnswer("database.command('sql', 'SELEKT 1')", 400, "SELEKT");
+    assertThat(parsing.getString("exception", "")).isEqualTo(CommandSQLParsingException.class.getName());
+  }
+
   @Test
   void aValidScriptStillWorks() throws Exception {
     final HttpURLConnection connection = commandConnection("js", "1 + 1");
@@ -70,13 +92,15 @@ class Issue14073JsCommandErrorStatusTest extends BaseGraphServerTest {
     connection.disconnect();
   }
 
-  private void assertJsAnswer(final String script, final int status, final String detail) throws Exception {
+  private JSONObject assertJsAnswer(final String script, final int status, final String detail) throws Exception {
     final HttpURLConnection connection = commandConnection("js", script);
     connection.connect();
     try {
-      assertThat(connection.getResponseCode()).as(script).isEqualTo(status);
+      final int answered = connection.getResponseCode();
       final JSONObject answer = new JSONObject(readBody(connection));
+      assertThat(answered).as(script + " -> " + answer).isEqualTo(status);
       assertThat(answer.getString("detail", "")).as(script).contains(detail);
+      return answer;
     } finally {
       connection.disconnect();
     }

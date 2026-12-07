@@ -28,9 +28,10 @@ package com.arcadedb.exception;
  * statement that does not parse or a function that does not exist, and every protocol must report it as such
  * instead of as a server fault (issue #14073).
  * <p>
- * The engine raises it only for a failure the guest code caused: an internal error of the engine itself - one
- * the caller's script did not cause - stays a plain {@link CommandExecutionException}, because nothing the caller
- * wrote is wrong with it and a retry may well succeed.
+ * The engine raises it only for a failure the guest code raised itself. A failure of what the script called - a
+ * Java exception of the database API, such as a duplicated key or a conflict to retry - and an internal error of
+ * the engine, a cancellation or an exhausted resource stay a plain {@link CommandExecutionException}, which carries
+ * the real failure as its cause: nothing the caller wrote in the script is wrong with them.
  *
  * @author Luca Garulli (l.garulli@arcadedata.com)
  */

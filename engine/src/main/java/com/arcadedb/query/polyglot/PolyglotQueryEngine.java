@@ -228,13 +228,33 @@ public class PolyglotQueryEngine implements QueryEngine {
    * (issue #14073). The {@code /query} route, which has no read-only mode for a script, was already fixed for the same
    * class of mistake (issue #12904), and the message it answers points the caller at this route.
    * <p>
-   * An <b>internal</b> error of the engine - one the guest did not cause - stays a server fault: nothing the caller
-   * wrote is wrong with it and a retry may well succeed.
+   * Only a failure the <b>guest</b> raised is the script's own: a syntax error, a {@code throw}, a name it does not define.
+   * Everything else keeps the answer it had:
+   * <ul>
+   * <li>a <b>host</b> exception is a Java one, thrown by what the script called - the database API bound to it above all.
+   * A duplicated key, a conflict to retry, a refusal of the security, a page that cannot be read are what they are whoever
+   * issued the statement, and none of them is a mistake in the script. GraalVM does not chain the host exception as the
+   * cause of the polyglot one, so the wrapper carries it as its cause here, where every protocol's classification finds it
+   * (the polyglot exception, which holds the guest stack, rides along as suppressed);</li>
+   * <li>an <b>internal</b> error of the engine, a script that was cancelled or interrupted, and one that exhausted a
+   * resource stay a server fault: nothing the caller wrote is established as wrong, and a retry may well succeed.</li>
+   * </ul>
    */
   private static RuntimeException userCodeFailure(final String message, final Throwable cause) {
-    if (cause instanceof PolyglotException polyglot && !polyglot.isInternalError())
-      return new CommandScriptException(message, cause);
-    return new CommandExecutionException(message, cause);
+    if (!(cause instanceof PolyglotException polyglot))
+      return new CommandExecutionException(message, cause);
+
+    if (polyglot.isHostException()) {
+      final CommandExecutionException failure = new CommandExecutionException(message, polyglot.asHostException());
+      failure.addSuppressed(polyglot);
+      return failure;
+    }
+
+    if (polyglot.isInternalError() || polyglot.isCancelled() || polyglot.isInterrupted() || polyglot.isResourceExhausted()
+        || polyglot.isExit())
+      return new CommandExecutionException(message, cause);
+
+    return new CommandScriptException(message, cause);
   }
 
   @Override
