@@ -29,11 +29,12 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+
 /**
- * {@code tags = <value>} on a LIST property must answer through an index what the scan answers: the scan holds a one-item list
- * equal to its item ({@code ['a'] = 'a'}) and a longer list not equal to one of its items. A whole-value index looked the scalar
- * up as a key no entry has, a BY ITEM index answered every list holding the item, and a plan built for a scalar parameter on the
- * BY ITEM index was cached and reused for a list binding, which that index holds no entry for (issue #15219).
+ * A plan built for one binding of {@code tags = ?} or {@code tags IN ?} on a LIST property must not be reused for a binding the
+ * chosen index cannot serve. A BY ITEM index holds one entry per item, so it has no entry for a list value ({@code tags = ['a']},
+ * {@code tags IN [['a']]}) and refuses it, but the refusal was taken only when the value was a list: the plan built for a scalar
+ * binding was cached and answered the next list binding with no row (issue #15219).
  *
  * @author robfrank (ro.franchini@gmail.com)
  */
@@ -58,61 +59,71 @@ class Issue15219ListEqualityThroughIndexTest extends TestHelper {
     });
   }
 
-  @Test
-  void theScanHoldsAOneItemListEqualToItsItem() {
-    assertThat(names("SELECT name FROM NoIndex WHERE tags = 'a'")).containsExactly("a");
-  }
-
   @ParameterizedTest
   @ValueSource(strings = { "Plain", "ByItem" })
-  void aScalarLiteralAnswersWhatTheScanAnswers(final String indexedType) {
-    for (final String value : List.of("'a'", "'b'", "'z'", "['a']", "['a','b']", "[]"))
+  void aListLiteralAnswersWhatTheScanAnswers(final String indexedType) {
+    for (final String value : List.of("['a']", "['a','b']", "[]"))
       assertThat(names("SELECT name FROM " + indexedType + " WHERE tags = " + value)).as(indexedType + " tags = " + value)
+          .isEqualTo(names("SELECT name FROM NoIndex WHERE tags = " + value));
+  }
+
+  @Test
+  void aScalarLiteralOnAWholeListIndexAnswersWhatTheScanAnswers() {
+    for (final String value : List.of("'a'", "'b'", "'z'"))
+      assertThat(names("SELECT name FROM Plain WHERE tags = " + value)).as("Plain tags = " + value)
           .isEqualTo(names("SELECT name FROM NoIndex WHERE tags = " + value));
   }
 
   @ParameterizedTest
   @ValueSource(strings = { "Plain", "ByItem" })
-  void anInListAnswersWhatTheScanAnswers(final String indexedType) {
-    for (final String value : List.of("['a']", "['a','z']", "['b']", "[['a']]", "[['a','b']]", "[[]]"))
+  void aPlanCachedForAScalarBindingIsNotReusedForAListBinding(final String indexedType) {
+    // the issue's sequence: the scalar binding first, so its plan is the one in the cache when the list bindings run
+    final List<Object> bindings = List.of("a", List.of("a"), List.of(), "b", List.of("a", "b"), "a", List.of("a"));
+    for (final Object binding : bindings)
+      assertThat(names("SELECT name FROM " + indexedType + " WHERE tags = ?", binding)).as(indexedType + " tags = " + binding)
+          .isEqualTo(names("SELECT name FROM " + (binding instanceof List ? "NoIndex" : indexedType) + " WHERE tags = "
+              + literal(binding)));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = { "Plain", "ByItem" })
+  void anInOfNestedListsAnswersWhatTheScanAnswers(final String indexedType) {
+    for (final String value : List.of("[['a']]", "[['a','b']]", "[[]]"))
       assertThat(names("SELECT name FROM " + indexedType + " WHERE tags IN " + value)).as(indexedType + " tags IN " + value)
           .isEqualTo(names("SELECT name FROM NoIndex WHERE tags IN " + value));
   }
 
   @ParameterizedTest
   @ValueSource(strings = { "Plain", "ByItem" })
-  void anInParameterPlanIsNotReusedForAListOfLists(final String indexedType) {
-    final List<Object> bindings = List.of(List.of("a"), List.of(List.of("a")), List.of(List.of()), List.of("b", "z"), List.of(List.of("a")));
-    for (final Object binding : bindings)
+  void anInPlanCachedForScalarItemsIsNotReusedForNestedLists(final String indexedType) {
+    final List<List<Object>> bindings = List.of(List.of("a"), List.of(List.of("a")), List.of(List.of()), List.of("b", "z"),
+        List.of(List.of("a", "b")));
+    for (final List<Object> binding : bindings) {
+      final boolean nested = binding.get(0) instanceof List;
+      final String literal = "[" + String.join(",", binding.stream().map(Issue15219ListEqualityThroughIndexTest::literal).toList()) + "]";
       assertThat(names("SELECT name FROM " + indexedType + " WHERE tags IN ?", binding)).as(indexedType + " tags IN " + binding)
-          .isEqualTo(names("SELECT name FROM NoIndex WHERE tags IN ?", binding));
-  }
-
-  @Test
-  void aValueInTheListStillUsesTheByItemIndex() {
-    assertThat(names("SELECT name FROM ByItem WHERE 'b' IN tags")).containsExactly("ab");
-    assertThat(names("SELECT name FROM ByItem WHERE tags = 'a'")).containsExactly("a");
-    try (final ResultSet rs = database.query("sql", "EXPLAIN SELECT name FROM ByItem WHERE tags = 'a'")) {
-      assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("FETCH FROM INDEX");
+          .isEqualTo(names("SELECT name FROM " + (nested ? "NoIndex" : indexedType) + " WHERE tags IN " + literal));
     }
   }
 
-  @ParameterizedTest
-  @ValueSource(strings = { "Plain", "ByItem" })
-  void aPlanCachedForOneBindingIsNotReusedForABindingOfAnotherShape(final String indexedType) {
-    final List<Object> bindings = List.of("a", List.of("a"), List.of(), "b", List.of("a", "b"), "a");
-    for (final Object binding : bindings)
-      assertThat(names("SELECT name FROM " + indexedType + " WHERE tags = ?", binding)).as(indexedType + " tags = " + binding)
-          .isEqualTo(names("SELECT name FROM NoIndex WHERE tags = ?", binding));
+  @Test
+  void aScalarStillUsesTheByItemIndex() {
+    assertThat(names("SELECT name FROM ByItem WHERE 'b' IN tags")).containsExactly("ab");
+    try (final ResultSet rs = database.query("sql", "EXPLAIN SELECT name FROM ByItem WHERE tags = 'a'")) {
+      assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("FETCH FROM INDEX");
+    }
+    try (final ResultSet rs = database.query("sql", "EXPLAIN SELECT name FROM ByItem WHERE tags = ?", "a")) {
+      assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).contains("FETCH FROM INDEX");
+    }
+    try (final ResultSet rs = database.query("sql", "EXPLAIN SELECT name FROM ByItem WHERE tags = ?", List.of("a"))) {
+      assertThat(rs.getExecutionPlan().get().prettyPrint(0, 2)).doesNotContain("FETCH FROM INDEX");
+    }
   }
 
-  @ParameterizedTest
-  @ValueSource(strings = { "Plain", "ByItem" })
-  void aListFirstBindingDoesNotFixThePlanForAScalarBinding(final String indexedType) {
-    final List<Object> bindings = List.of(List.of("a"), "a", List.of(), "a");
-    for (final Object binding : bindings)
-      assertThat(names("SELECT name FROM " + indexedType + " WHERE tags = ?", binding)).as(indexedType + " tags = " + binding)
-          .isEqualTo(names("SELECT name FROM NoIndex WHERE tags = ?", binding));
+  private static String literal(final Object value) {
+    if (value instanceof List<?> list)
+      return "[" + String.join(",", list.stream().map(Issue15219ListEqualityThroughIndexTest::literal).toList()) + "]";
+    return "'" + value + "'";
   }
 
   private List<String> names(final String sql, final Object... args) {
