@@ -73,7 +73,7 @@ class SQLFunctionModeNumericEqualityTest extends TestHelper {
     final SQLFunctionMode function = new SQLFunctionMode();
     for (final String text : new String[] { "19.9", "19.90", "19.900", "20.1", "20.1" })
       function.execute(null, null, null, new Object[] { new BigDecimal(text) }, null);
-    final List<Object> modes = (List<Object>) function.getResult();
+    final List<Object> modes = result(function);
     assertThat(modes).hasSize(1);
     assertThat((BigDecimal) modes.getFirst()).isEqualByComparingTo("19.9");
   }
@@ -84,7 +84,21 @@ class SQLFunctionModeNumericEqualityTest extends TestHelper {
     function.execute(null, null, null, new Object[] { 7L }, null);
     function.execute(null, null, null, new Object[] { 7 }, null);
     function.execute(null, null, null, new Object[] { 7.0 }, null);
-    assertThat((List<Object>) function.getResult()).containsExactly(7L);
+    assertThat(result(function)).containsExactly(7L);
+    assertThat(function.getHeldValues()).isEqualTo(1L);
+  }
+
+  @Test
+  void theElementsOfAListArgumentAreCountedTheSameWay() {
+    final SQLFunctionMode function = new SQLFunctionMode();
+    function.execute(null, null, null, new Object[] { List.of(1, 1L, 1.0, 2, 2) }, null);
+    assertThat(result(function)).containsExactly(1);
+    assertThat(function.getHeldValues()).isEqualTo(2L);
+
+    final SQLFunctionMode strings = new SQLFunctionMode();
+    strings.execute(null, null, null, new Object[] { List.of("x", "y", "y") }, null);
+    strings.execute(null, null, null, new Object[] { List.of("x", "x") }, null);
+    assertThat(result(strings)).containsExactly("x");
   }
 
   @Test
@@ -92,7 +106,12 @@ class SQLFunctionModeNumericEqualityTest extends TestHelper {
     final SQLFunctionMode function = new SQLFunctionMode();
     for (final Object value : new Object[] { "a", "b", "b", null, "c", null, "b" })
       function.execute(null, null, null, new Object[] { value }, null);
-    assertThat((List<Object>) function.getResult()).containsExactly("b");
+    assertThat(result(function)).containsExactly("b");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static List<Object> result(final SQLFunctionMode function) {
+    return (List<Object>) function.getResult();
   }
 
   @SuppressWarnings("unchecked")
