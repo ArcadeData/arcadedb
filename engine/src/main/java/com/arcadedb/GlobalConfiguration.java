@@ -964,6 +964,17 @@ public enum GlobalConfiguration {
       this many times 1000 rows for the length of the execution. 0 disables the cache.""",
       Integer.class, 128),
 
+  SQL_FILTER_VERDICT_CACHE_SIZE("arcadedb.sql.filterVerdictCacheSize", SCOPE.DATABASE,
+      """
+      Maximum number of records whose verdict a collection filter (the bracketed condition of \
+      out('OF_RECORD')[status = :status]) remembers within one execution of the enclosing statement. When many rows \
+      reach the same few records through the traversal, the condition runs once per distinct record instead of once \
+      per row. Only a condition that reads nothing but the filtered record and the statement's parameters is cached: \
+      a context variable ($current, $parent, a LET), a subquery, a non-deterministic or user-defined function, or a \
+      method whose arguments read a record disables it. Any change to the database drops the cache. When the limit \
+      is reached, further records are evaluated without being remembered. 0 disables the cache.""",
+      Integer.class, 100_000),
+
   SQL_MAX_EXPRESSION_DEPTH("arcadedb.sql.maxExpressionDepth", SCOPE.DATABASE,
       """
       Maximum nesting depth allowed for parentheses, brackets, braces (map/JSON literals) and CASE expressions in a \
@@ -1029,9 +1040,16 @@ public enum GlobalConfiguration {
       """
       Comma-separated list of CIDR ranges that LOAD CSV remote http(s) fetches are NOT allowed to reach. Enforced against the \
       resolved IP address of the target host and re-checked on every redirect hop to prevent Server-Side Request Forgery (SSRF). \
-      Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), carrier-grade \
-      NAT, multicast and reserved ranges. Set to an empty string to disable IP filtering (not recommended).""",
+      Defaults to loopback, private (RFC 1918), link-local (including the cloud metadata address 169.254.169.254), the cloud \
+      host endpoint 168.63.129.16, IPv6 site-local, carrier-grade NAT, multicast and reserved ranges. Set to an empty string \
+      to disable IP filtering (not recommended).""",
       String.class, IPAddressBlocklist.DEFAULT_RESERVED_RANGES),
+
+  OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH("arcadedb.opencypher.loadCsv.maxRecordLength", SCOPE.DATABASE,
+      """
+      Maximum length in characters of a LOAD CSV record whose quoted field spans several lines. A statement reading a longer \
+      record fails. A record on a single line is not affected. Set to 0 for no limit.""",
+      Integer.class, 16 * 1024 * 1024),
 
   OPENCYPHER_LABEL_WRITE_DEGREE_WARNING("arcadedb.opencypher.labelWriteDegreeWarning", SCOPE.DATABASE,
       """
@@ -1129,6 +1147,14 @@ public enum GlobalConfiguration {
       Long.class, 30_000),
 
   // USER CODE
+  USER_CODE_MAX_NESTING("arcadedb.userCodeMaxNesting", SCOPE.DATABASE, """
+      Maximum number of user functions (SQL, OpenCypher, JavaScript) and triggers running inside one another on a thread: a function \
+      that calls itself, a trigger whose body writes a record of its own type, two triggers that write to each other's types. Past it the \
+      statement fails with a CommandSemanticException instead of overflowing the thread stack. Each level takes a large part of the \
+      stack (a JavaScript function the most), so raise it only together with the thread stack size (-Xss). 0 or a negative number \
+      means no limit.""",
+      Integer.class, 32),
+
   POLYGLOT_COMMAND_TIMEOUT("arcadedb.polyglotCommand.timeout", SCOPE.DATABASE, "Default timeout for polyglot commands (in ms)",
       Long.class, 10_000),
 
@@ -1170,7 +1196,7 @@ public enum GlobalConfiguration {
       database: the rows an ORDER BY sorts, the keys a DISTINCT or a UNION remembers, the groups a GROUP BY keeps, the result \
       of a LET subquery, the records a TRAVERSE has visited and the rows it keeps queued to expand, the records a MATCH prefetches, the record addresses an UPDATE reads ahead \
       of its writes, the values an aggregate like list() or percentile() holds, and in OpenCypher also the values collect() gathers, the rows a Cartesian product or a hash join buffers and the eager \
-      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, or the record addresses an index range reads ahead of a write to its key. Every \
+      materialization ahead of a write, the rows the YIELD/WHERE clause of a SHOW command produces, the objects the rows of a GraphQL answer hold until its result set is closed, the rows of a buffered HTTP answer (application/json) until it has been sent, or the record addresses an index range reads ahead of a write to its key. Every \
       buffer reserves its estimated size from this budget as it grows and gives it \
       back when it is released, so many large queries running together cannot exhaust the heap even when each one stays \
       below arcadedb.queryMaxHeapElementsAllowedPerOp. A query whose buffers would take the reservations past the budget \
@@ -1190,8 +1216,10 @@ public enum GlobalConfiguration {
       may run at once in the JVM, across every database (issue #9518). A request that arrives when this many are running, \
       or when the heap the running queries hold reserved is above arcadedb.queryAdmissionHeapWatermark, waits in a queue \
       and starts in arrival order (FIFO) as soon as both allow it, instead of running at once and risking a refusal from \
-      arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it, and a \
-      query started from inside a running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
+      arcadedb.queryMaxHeapRAM. The wait happens before anything of the request runs, never in the middle of it (except \
+      for a result read over several messages: a large Bolt PULL and a gRPC stream take a slot for each batch of rows they \
+      read, and hold none while they wait for the client), and a query started from inside a \
+      running one shares its slot. A request that waits longer than arcadedb.queryQueueTimeout, \
       or that finds arcadedb.queryQueueMaxSize requests already waiting, fails with a QueryAdmissionException, which is \
       transient (HTTP answers it with 503). Waiting requests park the thread that received them, so keep \
       arcadedb.queryQueueMaxSize below arcadedb.server.httpWorkerThreads to leave HTTP threads for the other requests. The \
@@ -2570,9 +2598,11 @@ public enum GlobalConfiguration {
           + "legitimately import from internal hosts", Boolean.class, true),
 
   SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS("arcadedb.server.security.importAllowedLocalPaths", SCOPE.SERVER,
-      "Comma-separated list of directories the SQL `IMPORT DATABASE` command is allowed to read local files from (`file://` "
-          + "and plain paths). When empty (default) no restriction is applied. When set, any import from a path outside the "
-          + "listed directories is rejected, mitigating arbitrary local file read. `classpath://` resources are always allowed",
+      "Comma-separated list of directories the SQL `IMPORT DATABASE` command and the openCypher `LOAD CSV` clause are allowed to "
+          + "read local files from (`file://` and plain paths). When set, a path outside the listed directories is refused to "
+          + "every user. When empty (default), local paths are available to the server administrator (root) and refused to every "
+          + "other user; an embedded application with no user keeps them. To give the users of a server local files again, list "
+          + "the directories they may read. `classpath://` resources of `IMPORT DATABASE` are always allowed",
       String.class, ""),
 
   // HA
@@ -2641,6 +2671,30 @@ public enum GlobalConfiguration {
       again and again.""",
       Integer.class, 10_000),
 
+  HA_LEADER_HAND_OFF_ON_SHUTDOWN("arcadedb.ha.leaderHandOffOnShutdown", SCOPE.SERVER,
+      """
+      When true (the default), a leader that is shut down gracefully (SIGTERM, a Kubernetes pod eviction or rolling \
+      restart, server.stop(), or the 'disconnect cluster' server command run on the leader) first hands its \
+      leadership to a caught-up, reachable follower with a targeted Raft transfer, so the cluster keeps a leader instead of waiting one election timeout \
+      (arcadedb.ha.electionTimeoutMin/Max) for the followers to notice it is gone. Only leadership moves: the node \
+      stays a member of the Raft configuration. If no follower is eligible, or the transfer does not complete within \
+      arcadedb.ha.leaderHandOffOnShutdownTimeoutMs, the shutdown carries on as it would without the hand-off. Set to \
+      false to close Raft at once on shutdown.""",
+      Boolean.class, true),
+
+  HA_LEADER_HAND_OFF_ON_SHUTDOWN_TIMEOUT_MS("arcadedb.ha.leaderHandOffOnShutdownTimeoutMs", SCOPE.SERVER,
+      """
+      Budget in milliseconds of the leadership hand-off a leader attempts on a graceful shutdown \
+      (arcadedb.ha.leaderHandOffOnShutdown). The candidates are tried in turn within it, each with at most a quarter \
+      of it (never less than 1 s). A transfer to a healthy follower completes in well under a second; the budget only \
+      bounds the case where no follower can take the leadership. When a transfer leaves the cluster without a leader \
+      (the target loses its election), the hand-off waits a few seconds more for a leader to settle, so in the worst \
+      case it can end up to about 6 s after the budget. It is spent inside the shutdown, so the budget plus that \
+      margin has to fit, together with the rest of the shutdown, in the time the process is given to stop: on \
+      Kubernetes the pod's terminationGracePeriodSeconds, 30 s by default, after which the pod is killed. 0 or less \
+      disables the hand-off.""",
+      Long.class, 10_000L),
+
   HA_LOG_SEGMENT_SIZE("arcadedb.ha.logSegmentSize", SCOPE.SERVER,
       "Maximum Raft log segment size (e.g. '64MB', '128MB')", String.class, "64MB"),
 
@@ -2677,7 +2731,8 @@ public enum GlobalConfiguration {
   HA_APPEND_BUFFER_SIZE("arcadedb.ha.appendBufferSize", SCOPE.SERVER,
       """
       AppendEntries batch byte limit for replication (e.g. '32MB'). Ratis applies this limit per ENTRY as \
-      well as per batch, so it is also the HARD MAXIMUM SIZE OF A SINGLE REPLICATED TRANSACTION - usually \
+      well as per batch, so it is also the HARD MAXIMUM SIZE OF A SINGLE REPLICATED TRANSACTION (less the 1KB \
+      Ratis wraps around every entry) - usually \
       lower than arcadedb.ha.grpcMessageSizeMax and therefore the limit that actually binds. An entry above \
       it is rejected with a state-machine error that makes the leader step down; the write then fails with \
       ReplicatedEntryTooLargeException naming this setting. The size compared against it is the COMPRESSED \
@@ -3585,7 +3640,8 @@ public enum GlobalConfiguration {
 
   BOLT_WEBSOCKET_MAX_FRAME_SIZE("arcadedb.bolt.websocket.maxFrameSize", SCOPE.SERVER,
       "Maximum payload size in bytes accepted for a single BOLT WebSocket frame. Frames declaring a larger size are rejected before allocation, "
-          + "since the length is read off the wire before authentication. The connection is closed after such a frame. Default is 16MB",
+          + "since the length is read off the wire before authentication. The connection is closed after such a frame. Until the connection "
+          + "has authenticated, frames above 2MB are rejected whatever this setting is. Default is 16MB",
       Integer.class, 16 * 1024 * 1024),
 
   // The three *_SIZE/*_LENGTH settings below are defense in depth at different layers of the same BOLT ingest
@@ -3598,7 +3654,8 @@ public enum GlobalConfiguration {
       Maximum total size in bytes accepted for a single BOLT protocol message after chunk reassembly. BOLT frames \
       a message as a sequence of chunks terminated by a zero-length chunk; without a bound on the reassembled \
       total, a client that never sends the terminator grows the reassembly buffer unbounded, before the BOLT \
-      handshake or authentication. A larger message is refused and the connection is closed. Default is 16MB""",
+      handshake or authentication. A larger message is refused and the connection is closed. Until the connection \
+      has authenticated, messages above 2MB are refused whatever this setting is. Default is 16MB""",
       Integer.class, 16 * 1024 * 1024),
 
   BOLT_PACKSTREAM_MAX_VALUE_LENGTH("arcadedb.bolt.packstream.maxValueLength", SCOPE.SERVER, """
@@ -3663,6 +3720,19 @@ public enum GlobalConfiguration {
 
   GRPC_TLS_KEY("arcadedb.grpc.tls.key", SCOPE.SERVER,
       "Path of the PEM private key served by the gRPC endpoint when arcadedb.grpc.tls.enabled is true", String.class, null),
+
+  GRPC_TLS_CLIENT_AUTH("arcadedb.grpc.tls.clientAuth", SCOPE.SERVER, """
+      Whether the TLS gRPC endpoint asks connecting clients for a certificate (mutual TLS): 'NONE' never asks, 'OPTIONAL' \
+      asks and verifies a certificate the client presents but also accepts a client that presents none, 'REQUIRE' refuses \
+      the handshake of a client without a certificate chaining to arcadedb.grpc.tls.trustCertificate. Applies to the \
+      standard and the xDS server. Any value other than 'NONE' needs arcadedb.grpc.tls.enabled=true and \
+      arcadedb.grpc.tls.trustCertificate, otherwise the plugin refuses to start. The client certificate secures the \
+      transport only: the user name and password are still required. Default is 'NONE'""",
+      String.class, "NONE"),
+
+  GRPC_TLS_TRUST_CERTIFICATE("arcadedb.grpc.tls.trustCertificate", SCOPE.SERVER, """
+      Path of the PEM bundle of CA certificates a client certificate must chain to when arcadedb.grpc.tls.clientAuth is \
+      'OPTIONAL' or 'REQUIRE'""", String.class, null),
 
   GRPC_MAX_MESSAGE_SIZE("arcadedb.grpc.maxMessageSize", SCOPE.SERVER,
       "Maximum gRPC message size, in megabytes (minimum 1): the largest message the server accepts, and the largest result it "
@@ -3838,6 +3908,36 @@ public enum GlobalConfiguration {
       (topology plus the directed metric) and 20 more once undirected (BOTH) queries are served too, so the worst \
       case at the default is about 830 bytes, or 1.2 KB, per routed edge""",
       Integer.class, 16),
+
+  GAV_AUTO_CREATE("arcadedb.gavAutoCreate", SCOPE.DATABASE,
+      """
+      When true, opening a database that has no Graph Analytical View (GAV/CSR) of its own builds one automatically, named \
+      '_auto', so traversals, counts and the algo.* procedures are accelerated without a CREATE GRAPH ANALYTICAL VIEW. Only \
+      a small graph gets one: it must hold at least one edge, at most arcadedb.gavAutoCreateMaxEdges edges, and its \
+      estimated view must fit in arcadedb.gavAutoCreateMaxHeapPercent of the heap. The view covers every vertex and edge \
+      type, copies no property (topology only), and is kept up to date on every commit (SYNCHRONOUS). Its definition is \
+      not stored in the schema: the decision is taken again at every open, so the view (and its persisted CSR file) goes \
+      away once the graph has grown past the limits or the setting is turned off, and a database with a view created by \
+      hand never gets one. For the same reason DROP GRAPH ANALYTICAL VIEW _auto frees it only until the next open: turn \
+      the setting off for the database to keep it without one. \
+      Like any view, it is persisted on a clean close and reused on the next open when nothing was committed in between \
+      (see arcadedb.gavPersistCsr). The size and memory are checked when the database opens, not while it grows. A \
+      database that keeps ingesting edges pays for keeping the view up to date (the overlay, and a background rebuild \
+      every 10,000 changed edges), so leave the setting off for write-heavy loads (issue #11439)""",
+      Boolean.class, false),
+
+  GAV_AUTO_CREATE_MAX_EDGES("arcadedb.gavAutoCreateMaxEdges", SCOPE.DATABASE,
+      """
+      Largest graph, as its number of edges (every edge type counted), that gets an automatic Graph Analytical View when \
+      arcadedb.gavAutoCreate is on. Checked when the database opens. Lightweight edges have no record and are not counted""",
+      Long.class, 1_000_000L),
+
+  GAV_AUTO_CREATE_MAX_HEAP_PERCENT("arcadedb.gavAutoCreateMaxHeapPercent", SCOPE.DATABASE,
+      """
+      Memory budget of an automatic Graph Analytical View (arcadedb.gavAutoCreate), as a percentage of the maximum heap. \
+      When the view estimated from the vertex and edge counts at open (about 8 bytes per edge, plus 16 bytes per vertex \
+      and 8 more per vertex and edge type) does not fit, no view is built. Checked when the database opens""",
+      Integer.class, 10),
   ;
 
   /**
@@ -4296,8 +4396,28 @@ public enum GlobalConfiguration {
   public static final int MAX_REPLICATED_UNCOMPRESSED_ENTRY_BYTES = 64 * 1024 * 1024;
 
   /**
-   * Maximum size, in bytes, of a SINGLE replicated Raft log entry: the smaller of
-   * {@link #HA_GRPC_MESSAGE_SIZE_MAX} and {@link #HA_APPEND_BUFFER_SIZE}.
+   * Bytes kept free, in every replicated Raft entry, for what Ratis wraps around the payload before the entry is
+   * measured against the appender byte limit and the gRPC frame cap: the term and the index (up to 10 bytes each), the
+   * client id (16 bytes), the call id (up to 10 bytes), the entry type and the length prefixes. That is about 65 bytes
+   * in the worst case; the reserve is deliberately generous because it is subtracted from a limit of megabytes, so
+   * over-reserving costs nothing worth counting, while a payload measured against the bare limit comes out above it once
+   * wrapped and is rejected by the log (issue #4743).
+   */
+  public static final int REPLICATED_ENTRY_FRAMING_BYTES = 1024;
+
+  /**
+   * The largest payload, in bytes, that fits a transport limit of {@code limit} bytes once Ratis has wrapped it in a log
+   * entry: the limit less {@link #REPLICATED_ENTRY_FRAMING_BYTES}. A limit too small to spare the whole reserve gives up
+   * half of itself instead, so a deliberately tiny limit still leaves room for a payload.
+   */
+  public static long replicatedPayloadLimit(final long limit) {
+    return limit - Math.min(REPLICATED_ENTRY_FRAMING_BYTES, Math.max(0L, limit) / 2);
+  }
+
+  /**
+   * Maximum size, in bytes, of the PAYLOAD of a SINGLE replicated Raft log entry: the smaller of
+   * {@link #HA_GRPC_MESSAGE_SIZE_MAX} and {@link #HA_APPEND_BUFFER_SIZE}, less the
+   * {@link #REPLICATED_ENTRY_FRAMING_BYTES} Ratis adds around the payload.
    * <p>
    * Issue #4743: the gRPC frame cap is NOT the effective ceiling. Ratis also enforces the appender
    * buffer byte limit per entry, and rejects an entry above it with a {@code StateMachineException}
@@ -4306,13 +4426,16 @@ public enum GlobalConfiguration {
    * elections while the write never lands. Since the appender default (4MB) is far below the gRPC
    * default (128MB), in practice the appender limit is what binds.
    * <p>
+   * Ratis measures the WRAPPED entry, not the payload, so a payload equal to the bare limit is already
+   * above it; the framing reserve is what keeps a payload at this value inside both limits.
+   * <p>
    * Every component that produces or projects the size of a replicated entry must measure itself
    * against this value, not against either knob alone.
    */
   public static long maxReplicatedRaftEntrySize(final ContextConfiguration configuration) {
     final long grpcMessageSizeMax = configuration.getValueAsLong(HA_GRPC_MESSAGE_SIZE_MAX);
     final long appendBufferSize = FileUtils.getSizeAsNumber(configuration.getValueAsString(HA_APPEND_BUFFER_SIZE));
-    return Math.min(grpcMessageSizeMax, appendBufferSize);
+    return replicatedPayloadLimit(Math.min(grpcMessageSizeMax, appendBufferSize));
   }
 
   /**
@@ -4901,8 +5024,9 @@ public enum GlobalConfiguration {
       if (iValue instanceof Class)
         return iValue;
       try {
-        return Class.forName(iValue.toString().trim());
-      } catch (final ClassNotFoundException e) {
+        // not initialized: naming a class in a setting must not run its static initializer
+        return Class.forName(iValue.toString().trim(), false, GlobalConfiguration.class.getClassLoader());
+      } catch (final ClassNotFoundException | LinkageError e) {
         throw new IllegalArgumentException(
             "Value '" + iValue + "' of setting '" + key + "' does not name a class that can be loaded", e);
       }
@@ -4956,8 +5080,8 @@ public enum GlobalConfiguration {
    * fractional one rather than truncating it.
    * <p>
    * Issue #6875: the {@code Integer.parseInt}/{@code Long.parseLong} this replaced threw on {@code "6.7"}, and
-   * both routes into here can carry a fraction - {@code FileUtils.getSizeAsNumber} reads a decimal mantissa as a
-   * {@code float} and keeps only the integral part of the result, and {@code ALTER DATABASE ... SETTING} hands
+   * both routes into here can carry a fraction - {@code FileUtils.getSizeAsNumber} scales a decimal mantissa
+   * exactly and keeps only the integral part of the product, and {@code ALTER DATABASE ... SETTING} hands
    * over whatever an arbitrary SQL expression evaluated to, so an unquoted {@code 6.7} arrives already boxed as a
    * {@code Double}.
    * <p>

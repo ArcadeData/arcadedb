@@ -51,11 +51,22 @@ public class MoveVertexExecutionPlanner {
 
     handleSource(result, ctx, this.source);
     convertToModifiableResult(result, ctx);
-    handleTarget(result, targetType, targetBucket, ctx);
+    // EACH VERTEX GETS THE RECORD IT BECOMES, A VERTEX OF THE TARGET TYPE THAT IS NOT SAVED YET, AND THE SET / REMOVE / MERGE / CONTENT
+    // OPERATIONS WRITE TO THAT RECORD BEFORE THE MOVE SAVES IT: THE TARGET TYPE CONVERTS THEIR VALUES AND VALIDATES THE RESULT AS
+    // INSERT INTO <type> SET ... DOES. APPLIED AFTER THE MOVE, A MANDATORY, NOTNULL OR MIN/MAX CONSTRAINT OF THE TARGET TYPE COULD NOT
+    // BE SATISFIED BY THE SAME STATEMENT, AND A READONLY PROPERTY OF IT COULD NOT BE GIVEN AT ALL, BEING AN UPDATE OF A RECORD ALREADY
+    // SAVED. APPLIED TO THE VERTEX THAT GOES, THE SOURCE TYPE CONVERTED THEM (#14552)
+    handleReplacement(result, targetType, targetBucket, ctx);
     handleOperations(result, ctx, this.updateOperations);
+    handleTarget(result, targetType, targetBucket, ctx);
     handleBatch(result, ctx, this.batch);
     handleSave(result, ctx);
     return result;
+  }
+
+  private void handleReplacement(final UpdateExecutionPlan result, final Identifier targetType, final Bucket targetBucket,
+      final CommandContext ctx) {
+    result.chain(new MoveVertexReplacementStep(targetType, targetBucket, ctx));
   }
 
   private void handleTarget(final UpdateExecutionPlan result, final Identifier targetType,
