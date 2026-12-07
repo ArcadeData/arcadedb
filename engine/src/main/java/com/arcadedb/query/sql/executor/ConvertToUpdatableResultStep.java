@@ -25,8 +25,8 @@ import com.arcadedb.database.Identifiable;
 import com.arcadedb.database.MutableDocument;
 import com.arcadedb.database.Record;
 import com.arcadedb.exception.ConcurrentModificationException;
-import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.query.sql.parser.WhereClause;
 
 import java.util.NoSuchElementException;

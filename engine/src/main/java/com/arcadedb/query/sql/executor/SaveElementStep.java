@@ -29,9 +29,9 @@ import com.arcadedb.engine.timeseries.TimeSeriesColumnConstraints;
 import com.arcadedb.engine.timeseries.TimeSeriesEngine;
 import com.arcadedb.engine.timeseries.TimeSeriesGateway;
 import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.TimeoutException;
 import com.arcadedb.exception.ValidationException;
-import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.index.IndexCursor;
 import com.arcadedb.index.IndexException;
 import com.arcadedb.index.TypeIndex;
@@ -265,7 +265,7 @@ public class SaveElementStep extends AbstractExecutionStep {
    * <p>
    * A TAG/FIELD value reaches this method as the statement produced it (the document layer leaves it alone, see
    * {@link LocalTimeSeriesType#skipsDocumentConversion}), so every refusal of a value is raised here, as a
-   * {@link CommandExecutionException} naming the column; the constraints declared on the columns are then held to the value the
+   * {@link InvalidArgumentException} naming the column; the constraints declared on the columns are then held to the value the
    * column stores ({@link TimeSeriesColumnConstraints}, issue #10238), and a violation raises the {@link ValidationException} a
    * document property raises.
    *
@@ -311,7 +311,7 @@ public class SaveElementStep extends AbstractExecutionStep {
         try {
           stored = col.storableValue(database, col.isTemporal() ? sqlTemporal(database, tsType, col, value) : value);
         } catch (final IllegalArgumentException e) {
-          throw new CommandExecutionException(e.getMessage(), e);
+          throw new InvalidArgumentException(e.getMessage(), e);
         }
         if (constraints != null)
           refuseViolation(tsType, col, value, constraints.check(colIdx, stored, deadline));
@@ -334,7 +334,7 @@ public class SaveElementStep extends AbstractExecutionStep {
    * DATE) and text is read with the database's date formats (issues #9643, #9724). The line protocol, gRPC and Prometheus read a
    * number, and text of digits, as a count in the column's own unit instead: that is their contract and stays theirs (issue
    * #10233). Converted here rather than by the document layer, so that a value the column refuses is refused like every other value
-   * of this step, by a {@link CommandExecutionException} naming the column.
+   * of this step, by an {@link InvalidArgumentException} naming the column.
    */
   private static Object sqlTemporal(final Database database, final LocalTimeSeriesType tsType, final ColumnDefinition col,
       final Object value) {

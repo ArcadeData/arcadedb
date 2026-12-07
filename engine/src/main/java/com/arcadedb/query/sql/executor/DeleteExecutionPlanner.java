@@ -19,8 +19,8 @@
 package com.arcadedb.query.sql.executor;
 
 import com.arcadedb.exception.CommandExecutionException;
-import com.arcadedb.exception.SchemaException;
 import com.arcadedb.exception.InvalidArgumentException;
+import com.arcadedb.exception.SchemaException;
 import com.arcadedb.index.RangeIndex;
 import com.arcadedb.query.sql.parser.AndBlock;
 import com.arcadedb.query.sql.parser.BooleanExpression;
@@ -80,7 +80,7 @@ public class DeleteExecutionPlanner {
 
     if (handleIndexAsTarget(result, fromClause.getItem().getIndex(), whereClause, context)) {
       if (limit != null)
-        throw new CommandExecutionException("Cannot apply a LIMIT on a delete from index");
+        throw new InvalidArgumentException("Cannot apply a LIMIT on a delete from index");
 
       if (unsafe)
         throw new InvalidArgumentException("Cannot apply a UNSAFE on a delete from index");
