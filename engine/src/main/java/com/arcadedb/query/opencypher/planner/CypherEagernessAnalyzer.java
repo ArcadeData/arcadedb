@@ -1875,6 +1875,10 @@ public final class CypherEagernessAnalyzer {
 
     if (reads.anyRead)
       return true;
+    // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
+    // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them, whatever
+    // the write (issues #14476, #15218)
+    reads.rowUniqueVariables.clear();
     return switch (write.getType()) {
       case SET -> reads.setIsRead(write.getTypedClause());
       case REMOVE -> {
@@ -1894,9 +1898,6 @@ public final class CypherEagernessAnalyzer {
         final ForeachClause foreachClause = write.getTypedClause();
         if (!bodyOnlySetsAndRemoves(foreachClause))
           yield true;
-        // The uniqueness the clauses after the write gave a variable (a grouping key) does not hold where the write runs: several
-        // rows of the input can bind the same entity, and a read of it after the grouping reads the writes of all of them
-        reads.rowUniqueVariables.clear();
         yield reads.needsBarrierForPropertyWrites(foreachClause) || reads.needsBarrier(foreachClause, EVERY_NAME_BOUND);
       }
       default -> true;
