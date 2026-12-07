@@ -136,6 +136,25 @@ final class VariableBindingValidator {
   }
 
   private static void checkCreateBinding(final PathPattern path, final Set<String> boundVars) {
+    checkCreateRebinding(path, boundVars);
+    // After checking, add the new bindings from this CREATE
+    addBoundVarsFromPattern(path, boundVars);
+  }
+
+  private static void checkMergeBinding(final PathPattern path, final Set<String> boundVars) {
+    checkMergeRebinding(path, boundVars);
+    // MERGE binds variables similarly to CREATE — add them
+    addBoundVarsFromPattern(path, boundVars);
+  }
+
+  /**
+   * Refuses a {@code CREATE} pattern that declares again a variable of {@code boundVars}, the names in scope where the clause is
+   * written: a node given labels or properties, or written alone; a relationship or a path variable, which a pattern can only
+   * declare. A bound node that is only an endpoint of a relationship is the way to attach to it, and stays valid. Visible to the
+   * scope validator, which holds a clause to the names it tracks across {@code WITH *}, a {@code CALL { }} subquery and a
+   * {@code YIELD}, which this phase's own set does not follow (issue #14161).
+   */
+  static void checkCreateRebinding(final PathPattern path, final Set<String> boundVars) {
     for (final NodePattern node : path.getNodes()) {
       final String var = node.getVariable();
       if (var != null && boundVars.contains(var)) {
@@ -148,11 +167,11 @@ final class VariableBindingValidator {
               "rebind in CREATE");
       }
     }
-    // After checking, add the new bindings from this CREATE
-    addBoundVarsFromPattern(path, boundVars);
+    checkRelationshipAndPathVariablesAreNew(path, boundVars, "CREATE");
   }
 
-  private static void checkMergeBinding(final PathPattern path, final Set<String> boundVars) {
+  /** The {@code MERGE} counterpart of {@link #checkCreateRebinding}. */
+  static void checkMergeRebinding(final PathPattern path, final Set<String> boundVars) {
     // Check if MERGE rebinds node variables with new labels/properties
     for (final NodePattern node : path.getNodes()) {
       final String var = node.getVariable();
@@ -160,7 +179,22 @@ final class VariableBindingValidator {
         throw new CommandParsingException(
             "VariableAlreadyBound: Variable '" + var + "' already defined, cannot rebind in MERGE");
     }
-    // MERGE binds variables similarly to CREATE — add them
-    addBoundVarsFromPattern(path, boundVars);
+    checkRelationshipAndPathVariablesAreNew(path, boundVars, "MERGE");
+  }
+
+  /**
+   * A relationship or a path variable written in a pattern that writes always declares it, there is no way to refer to a bound one
+   * from there: the pattern would create (or merge) a new relationship or path under the old name (issue #14161).
+   */
+  private static void checkRelationshipAndPathVariablesAreNew(final PathPattern path, final Set<String> boundVars,
+      final String clause) {
+    if (path.hasPathVariable() && boundVars.contains(path.getPathVariable()))
+      throw new CommandParsingException(
+          "VariableAlreadyBound: Variable '" + path.getPathVariable() + "' already defined, cannot rebind in " + clause);
+    for (final RelationshipPattern rel : path.getRelationships()) {
+      final String var = rel.getVariable();
+      if (var != null && boundVars.contains(var))
+        throw new CommandParsingException("VariableAlreadyBound: Variable '" + var + "' already defined, cannot rebind in " + clause);
+    }
   }
 }

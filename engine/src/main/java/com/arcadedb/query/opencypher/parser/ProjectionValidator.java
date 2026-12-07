@@ -48,7 +48,7 @@ final class ProjectionValidator {
    * Deliberately not the same question as "what is in scope here", which for an {@code EXISTS { } / COUNT { } /
    * COLLECT { }} body also includes every variable the enclosing row seeds it with ({@link VariableScopeValidator#checkSubqueryExpressionScope}):
    * a body that does nothing but {@code RETURN *} must still be rejected, exactly as a standalone {@code RETURN *}
-   * is, and is (see {@code CypherSubqueryBodyIssue5656Test#returnStarWithNothingInScopeIsRejectedInsideABodyAsOutsideOne}).
+   * is, and is (see {@code CypherSubqueryBodyRegressionTest.SubqueryBody#returnStarWithNothingInScopeIsRejectedInsideABodyAsOutsideOne}).
    * <p>
    * Before issue #6135 this only looked at the statement's {@code MATCH} patterns and {@code UNWIND} variables, so a
    * name put into scope any other way - a {@code WITH} projection, a {@code CALL ... YIELD} output, or a variable a

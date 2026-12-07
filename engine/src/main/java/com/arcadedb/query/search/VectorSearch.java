@@ -117,7 +117,7 @@ public final class VectorSearch {
         .put("results", results);
   }
 
-  private static void appendResult(final Database database, final Result row, final boolean sparse,
+  static void appendResult(final Database database, final Result row, final boolean sparse,
       final JsonSerializer serializer, final JSONArray results) {
     RID rid = VectorLeg.toRID(row.getProperty("@rid"));
     if (rid == null)
@@ -144,9 +144,16 @@ public final class VectorSearch {
       }
     }
 
-    final JSONObject result = new JSONObject()
-        .put("rid", rid.toString())
-        .put("properties", serializer.serializeDocument(document));
+    final JSONObject result;
+    try {
+      result = new JSONObject()
+          .put("rid", rid.toString())
+          .put("properties", serializer.serializeDocument(document));
+    } catch (final RecordNotFoundException e) {
+      // The row hands on its record unread (vector.neighbors defers the read, issue #10973), so a record that a commit deleted since the
+      // search ranked it is found gone here and not above: skipped like the other stale hits
+      return;
+    }
     if (sparse)
       result.put("score", score);
     else

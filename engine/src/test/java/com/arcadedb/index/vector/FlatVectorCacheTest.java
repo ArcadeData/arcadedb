@@ -20,6 +20,7 @@ package com.arcadedb.index.vector;
 
 import com.arcadedb.utility.VectorApiSupport;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
+import io.github.jbellis.jvector.vector.VectorUtil;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.junit.jupiter.api.Test;
@@ -47,7 +48,8 @@ class FlatVectorCacheTest {
 
   /**
    * The same similarity {@code compare} gives, up to the last bit: the Vector API reduces lanes in a different order before
-   * and after the JIT compiles a kernel, so two calls of the same kernel can already differ there.
+   * and after the JIT compiles a kernel, so two calls of the same kernel can already differ there. EUCLIDEAN is the
+   * exception: the cache scores the reciprocal squared distance (issue #14155), not jvector's {@code 1 / (1 + d^2)}.
    */
   @Test
   void scoresAResidentVectorWithTheSimilarityCompareGives() {
@@ -65,9 +67,29 @@ class FlatVectorCacheTest {
       for (int q = 0; q < 8; q++) {
         final VectorFloat<?> query = randomVector(random, dimensions);
         for (int id = 0; id < stored.size(); id++)
-          assertThat(cache.similarity(id, query, function)).as("%s, id %d", function, id)
-              .isCloseTo(function.compare(query, stored.get(id)), within(1e-6f));
+          assertThat(cache.similarity(id, FlatVectorCache.Query.of(query), function)).as("%s, id %d", function, id)
+              .isCloseTo(expectedScore(function, query, stored.get(id)), within(1e-6f));
       }
+  }
+
+  private static float expectedScore(final VectorSimilarityFunction function, final VectorFloat<?> query,
+      final VectorFloat<?> stored) {
+    if (function == VectorSimilarityFunction.EUCLIDEAN)
+      return 1.0f / VectorUtil.squareL2Distance(query, stored);
+    return function.compare(query, stored);
+  }
+
+  /**
+   * A squared distance that overflows the float reads back as Float.MAX_VALUE, as a non-positive score does in
+   * scoreToDistance, so the exact path and the score path agree on the same pair.
+   */
+  @Test
+  void anOverflowingEuclideanDistanceReadsBackAsFloatMaxValue() {
+    final VectorFloat<?> query = vector(0f);
+    final VectorFloat<?> vector = vector(2e19f);
+
+    assertThat(FlatVectorCache.distance(VectorSimilarityFunction.EUCLIDEAN, query, vector)).isEqualTo(Float.MAX_VALUE);
+    assertThat(FlatVectorCache.distance(VectorSimilarityFunction.EUCLIDEAN, query, query)).isZero();
   }
 
   @Test
@@ -75,8 +97,8 @@ class FlatVectorCacheTest {
     final FlatVectorCache cache = new FlatVectorCache(4, 16);
     final VectorFloat<?> query = vector(1f, 0f, 0f, 0f);
 
-    assertThat(cache.similarity(3, query, VectorSimilarityFunction.EUCLIDEAN)).isNaN();
-    assertThat(cache.similarity(-1, query, VectorSimilarityFunction.EUCLIDEAN)).isNaN();
+    assertThat(cache.similarity(3, FlatVectorCache.Query.of(query), VectorSimilarityFunction.EUCLIDEAN)).isNaN();
+    assertThat(cache.similarity(-1, FlatVectorCache.Query.of(query), VectorSimilarityFunction.EUCLIDEAN)).isNaN();
     assertThat(cache.get(3)).isNull();
 
     final VectorFloat<?> stored = vector(1f, 2f, 3f, 4f);
@@ -171,8 +193,8 @@ class FlatVectorCacheTest {
     assertThat(cache.get(15).get(5)).isEqualTo(15f);
     assertThat(cache.get(16).get(0)).isEqualTo(16f);
     final VectorFloat<?> query = vector(0f, 0f, 0f, 0f, 0f, 0f);
-    assertThat(cache.similarity(63, query, VectorSimilarityFunction.EUCLIDEAN))
-        .isCloseTo(VectorSimilarityFunction.EUCLIDEAN.compare(query, vector(-1f, -2f, -3f, -4f, -5f, -6f)), within(1e-6f));
+    assertThat(cache.similarity(63, FlatVectorCache.Query.of(query), VectorSimilarityFunction.EUCLIDEAN))
+        .isCloseTo(1.0f / VectorUtil.squareL2Distance(query, vector(-1f, -2f, -3f, -4f, -5f, -6f)), within(1e-6f));
 
     // At the default chunk size a small index of wide vectors claims one small chunk, not its whole capacity floor
     final FlatVectorCache small = new FlatVectorCache(1536, 8192);
@@ -203,8 +225,9 @@ class FlatVectorCacheTest {
     final VectorFloat<?> vectorA = constant(dimensions, a);
     final VectorFloat<?> vectorB = constant(dimensions, b);
     final VectorFloat<?> query = constant(dimensions, 0f);
-    final float expectedA = VectorSimilarityFunction.EUCLIDEAN.compare(query, vectorA);
-    final float expectedB = VectorSimilarityFunction.EUCLIDEAN.compare(query, vectorB);
+    // The static kernel, so the exact-equality check below cannot flake on a last-bit difference between two kernels
+    final float expectedA = FlatVectorCache.similarity(VectorSimilarityFunction.EUCLIDEAN, query, vectorA);
+    final float expectedB = FlatVectorCache.similarity(VectorSimilarityFunction.EUCLIDEAN, query, vectorB);
 
     final AtomicBoolean stop = new AtomicBoolean();
     final AtomicReference<String> failure = new AtomicReference<>();
@@ -227,13 +250,13 @@ class FlatVectorCacheTest {
       threads.add(new Thread(() -> {
         started.countDown();
         while (!stop.get() && failure.get() == null) {
-          final float scoreA = cache.similarity(a, query, VectorSimilarityFunction.EUCLIDEAN);
+          final float scoreA = cache.similarity(a, FlatVectorCache.Query.of(query), VectorSimilarityFunction.EUCLIDEAN);
           if (!Float.isNaN(scoreA)) {
             ++hits[reader];
             if (scoreA != expectedA)
               failure.compareAndSet(null, "id " + a + " scored " + scoreA + ", expected " + expectedA);
           }
-          final float scoreB = cache.similarity(b, query, VectorSimilarityFunction.EUCLIDEAN);
+          final float scoreB = cache.similarity(b, FlatVectorCache.Query.of(query), VectorSimilarityFunction.EUCLIDEAN);
           if (!Float.isNaN(scoreB)) {
             ++hits[reader];
             if (scoreB != expectedB)
