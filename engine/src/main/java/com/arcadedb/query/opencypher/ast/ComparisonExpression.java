@@ -45,6 +45,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.Temporal;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
@@ -445,7 +446,19 @@ public class ComparisonExpression implements BooleanExpression {
           && CypherValues.isPointShaped(leftMap) && CypherValues.isPointShaped(rightMap)
           && Boolean.TRUE.equals(mapsEqual(leftMap, rightMap)))
         return true;
-      return null;
+      if (CypherValues.isPointShaped(leftMap) || CypherValues.isPointShaped(rightMap))
+        return null;
+      // Two ordinary maps are ordered as Neo4j orders them (issue #14019)
+      final int order = mapOrder(leftMap, rightMap);
+      if (order == UNORDERED)
+        return null;
+      return switch (operator) {
+        case LESS_THAN -> order < 0;
+        case GREATER_THAN -> order > 0;
+        case LESS_THAN_OR_EQUAL -> order <= 0;
+        case GREATER_THAN_OR_EQUAL -> order >= 0;
+        default -> null;
+      };
     }
 
     // Same-type objects: use equals() for = and <> (handles nodes, relationships, etc.)
@@ -526,6 +539,10 @@ public class ComparisonExpression implements BooleanExpression {
         if (rightList != null)
           return listOrder(leftList, rightList);
       }
+      // Two maps that are not points likewise recurse once (issue #14019)
+      if (left instanceof Map<?, ?> leftMap && right instanceof Map<?, ?> rightMap && !CypherValues.isPointShaped(leftMap)
+          && !CypherValues.isPointShaped(rightMap))
+        return mapOrder(leftMap, rightMap);
     }
     final Object equal = ELEMENT_EQUALS.compareValuesTernary(left, right);
     if (equal == null)
@@ -540,6 +557,47 @@ public class ComparisonExpression implements BooleanExpression {
     // Not equal and not less is greater only when the pair can be ordered at all: NaN is neither (issue #13856), and a list holding
     // it has no order at that position, as Neo4j answers
     return Boolean.TRUE.equals(ELEMENT_GREATER_THAN.compareValuesTernary(left, right)) ? 1 : UNORDERED;
+  }
+
+  /**
+   * Order of two maps that are not points, as Neo4j orders them (issue #14019): -1, 0 or 1, or {@link #UNORDERED}. The map with fewer
+   * entries is the smaller; for the same size the keys, sorted, decide one by one; with the same keys the values decide in the order
+   * of their keys, as {@link #elementOrder} orders them, so a null, a NaN or two values of two types make the answer unknown. The keys
+   * are compared by their text, the same order {@code ORDER BY} gives maps ({@code CypherFunctionHelper.compareMaps}), and the values
+   * are read with the map's own keys, so two keys of one text in a Java parameter map (1 and '1') are never merged into one entry.
+   */
+  private static int mapOrder(final Map<?, ?> leftMap, final Map<?, ?> rightMap) {
+    final int size = leftMap.size();
+    if (size != rightMap.size())
+      return Integer.signum(Integer.compare(size, rightMap.size()));
+    final Object[] leftKeys = sortedKeys(leftMap);
+    final Object[] rightKeys = sortedKeys(rightMap);
+    // A map that changed size under the comparison (a concurrent Java parameter map) is not ordered against the other
+    if (leftKeys.length != size || rightKeys.length != size)
+      return UNORDERED;
+    for (int i = 0; i < size; i++) {
+      final int order = compareKeys(leftKeys[i], rightKeys[i]);
+      if (order != 0)
+        return Integer.signum(order);
+    }
+    for (int i = 0; i < size; i++) {
+      final int order = elementOrder(leftMap.get(leftKeys[i]), rightMap.get(rightKeys[i]));
+      if (order != 0)
+        return order;
+    }
+    return 0;
+  }
+
+  // One key array per map and comparison: an ordering of two maps is rare and the maps are a few keys long, so no cache is kept
+  private static Object[] sortedKeys(final Map<?, ?> map) {
+    final Object[] keys = map.keySet().toArray();
+    if (keys.length > 1)
+      Arrays.sort(keys, ComparisonExpression::compareKeys);
+    return keys;
+  }
+
+  private static int compareKeys(final Object left, final Object right) {
+    return BinaryComparator.compareStrings(String.valueOf(left), String.valueOf(right));
   }
 
   /** Values of two types: never equal, and neither less nor greater than the other. */
