@@ -86,6 +86,12 @@ public class ComparisonExpression implements BooleanExpression {
     }
   }
 
+  // Element comparators of the list comparison below, shared rather than allocated per element pair: they carry no operand
+  // and their memos are immutable snapshots behind a volatile, so concurrent evaluators can use them
+  private static final ComparisonExpression ELEMENT_EQUALS       = valueComparator(Operator.EQUALS);
+  private static final ComparisonExpression ELEMENT_LESS_THAN    = valueComparator(Operator.LESS_THAN);
+  private static final ComparisonExpression ELEMENT_GREATER_THAN = valueComparator(Operator.GREATER_THAN);
+
   private final Expression left;
   private final Operator operator;
   private final Expression right;
@@ -398,10 +404,7 @@ public class ComparisonExpression implements BooleanExpression {
           return operator == Operator.NOT_EQUALS;
         boolean hasNull = false;
         for (int i = 0; i < leftList.size(); i++) {
-          final Object elemResult = new ComparisonExpression(
-              new LiteralExpression(leftList.get(i), ""), Operator.EQUALS,
-              new LiteralExpression(rightList.get(i), ""))
-              .evaluateTernary(null, null);
+          final Object elemResult = ELEMENT_EQUALS.compareValuesTernary(leftList.get(i), rightList.get(i));
           if (elemResult == null)
             hasNull = true;
           else if (!Boolean.TRUE.equals(elemResult))
@@ -414,28 +417,21 @@ public class ComparisonExpression implements BooleanExpression {
       // List ordering: lexicographic comparison with null propagation
       final int minSize = Math.min(leftList.size(), rightList.size());
       for (int i = 0; i < minSize; i++) {
-        final Object elemCmp = new ComparisonExpression(
-            new LiteralExpression(leftList.get(i), ""), Operator.EQUALS,
-            new LiteralExpression(rightList.get(i), ""))
-            .evaluateTernary(null, null);
+        final Object leftElem = leftList.get(i);
+        final Object rightElem = rightList.get(i);
+        final Object elemCmp = ELEMENT_EQUALS.compareValuesTernary(leftElem, rightElem);
         if (elemCmp == null)
           return null; // null element makes ordering undefined
         if (Boolean.TRUE.equals(elemCmp))
           continue; // elements are equal, compare next
         // Elements differ: check less than
-        final Object ltResult = new ComparisonExpression(
-            new LiteralExpression(leftList.get(i), ""), Operator.LESS_THAN,
-            new LiteralExpression(rightList.get(i), ""))
-            .evaluateTernary(null, null);
+        final Object ltResult = ELEMENT_LESS_THAN.compareValuesTernary(leftElem, rightElem);
         if (ltResult == null)
           return null;
         final boolean isLess = Boolean.TRUE.equals(ltResult);
         // Not equal and not less is greater only when the pair can be ordered at all: NaN is neither (issue #13856), and a list
         // holding it has no order at that position, as Neo4j answers
-        if (!isLess && !Boolean.TRUE.equals(new ComparisonExpression(
-            new LiteralExpression(leftList.get(i), ""), Operator.GREATER_THAN,
-            new LiteralExpression(rightList.get(i), ""))
-            .evaluateTernary(null, null)))
+        if (!isLess && !Boolean.TRUE.equals(ELEMENT_GREATER_THAN.compareValuesTernary(leftElem, rightElem)))
           return null;
         return switch (operator) {
           case LESS_THAN -> isLess;
