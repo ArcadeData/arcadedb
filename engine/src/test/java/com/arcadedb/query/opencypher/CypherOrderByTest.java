@@ -18,31 +18,40 @@
  */
 package com.arcadedb.query.opencypher;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.database.Document;
+import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.function.java.JavaClassFunctionLibraryDefinition;
+import com.arcadedb.query.sql.executor.QueryHeapBudget;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.Type;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * ORDER BY over projected expressions, grouping keys, DISTINCT and binary values.
+ * ORDER BY over projected expressions, grouping keys, DISTINCT and binary values; the order of maps, sort keys evaluated once per
+ * row, sort keys read from the projected column, and the sort step in EXPLAIN / PROFILE.
  * <p>
- * Each nested class holds the regression tests of the GitHub issue its name carries.
+ * Each nested class holds the regression tests of the GitHub issue its name or its Javadoc carries.
  */
 class CypherOrderByTest {
   /**
@@ -850,6 +859,487 @@ class CypherOrderByTest {
           out.add(rs.next().<Number>getProperty("id").intValue());
       }
       return out;
+    }
+  }
+
+  /**
+   * Regression test for #11657: maps order by size, then by their keys in order, then by the values of those keys, as Neo4j's AnyValueComparatorTest lists
+   * them. ORDER BY compared their toString() instead, so {a: 10} sorted before {a: 9} and {} after every other map, and min() and
+   * max() found no order between two maps at all and kept the first row.
+   */
+  @Nested
+  class MapOrderability extends TestHelper {
+
+    // The maps of Neo4j's AnyValueComparatorTest.objs, in the order it expects
+    private static final List<String> NEO4J_ORDER = List.of("{}", "{`1`: 'a'}", "{`1`: 'b'}", "{`2`: 'a'}",
+        "{`1`: {`1`: {`1`: 'a'}}, `2`: 'x'}", "{`1`: {`1`: {`1`: 'b'}}, `2`: 'x'}", "{`1`: 'a', `2`: 'b'}", "{`1`: 'b', `2`: {}}",
+        "{`1`: 'b', `2`: {`10`: 'a'}}", "{`1`: 'b', `2`: {`10`: 'b'}}", "{`1`: 'b', `2`: {`20`: 'a'}}", "{`1`: 'b', `2`: 'a'}");
+
+    // Regression: #11657
+    @Test
+    void mapsOrderBySizeThenKeysThenValues() {
+      final String list = "[" + String.join(", ", NEO4J_ORDER.reversed()) + "]";
+      final int last = NEO4J_ORDER.size() - 1;
+      // the reversed list sorted back into Neo4j's order: position i holds the map Neo4j puts at i
+      assertThat(ints("WITH " + list + " AS l UNWIND range(0, size(l) - 1) AS i RETURN " + last + " - i AS v ORDER BY l[i]"))
+          .containsExactlyElementsOf(IntStream.rangeClosed(0, last).boxed().toList());
+      assertThat(ints("UNWIND [{a: 10}, {a: 9}, {a: 2}, {a: -1}, {a: -2}] AS m RETURN m.a AS v ORDER BY m")).containsExactly(-2, -1, 2, 9,
+          10);
+      assertThat(ints("UNWIND [{a: 10}, {a: 9}, {a: 2}] AS m RETURN m.a AS v ORDER BY m DESC")).containsExactly(10, 9, 2);
+      assertThat(ints("UNWIND [[{a: 10}], [{a: 9}]] AS l RETURN l[0].a AS v ORDER BY l")).containsExactly(9, 10);
+    }
+
+    // Regression: #11657
+    @Test
+    void minAndMaxOfMapsFollowTheSameOrder() {
+      assertThat(ints("UNWIND [{a: 10}, {a: 2}, {a: 9}] AS m WITH min(m) AS x RETURN x.a AS v")).containsExactly(2);
+      assertThat(ints("UNWIND [{a: 9}, {a: 10}, {a: 2}] AS m WITH max(m) AS x RETURN x.a AS v")).containsExactly(10);
+      assertThat(ints("UNWIND [{a: 1, b: 1}, {a: 5}] AS m WITH max(m) AS x RETURN size(keys(x)) AS v")).containsExactly(2);
+    }
+
+    // Regression: #11657
+    @Test
+    void mapsWithNonStringKeysFromParametersCompareByTheirValues() {
+      // A Java parameter map may carry Integer keys: the values must be looked up with the original key, not its string form
+      final List<Integer> order = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", "UNWIND range(0, size($m) - 1) AS i RETURN i AS v ORDER BY $m[i]",
+          Map.of("m", List.of(Map.of(1, 10), Map.of(1, 9))))) {
+        rs.forEachRemaining(r -> order.add(r.<Number>getProperty("v").intValue()));
+      }
+      assertThat(order).containsExactly(1, 0);
+    }
+
+    private List<Integer> ints(final String query) {
+      final List<Integer> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        rs.forEachRemaining(r -> values.add(r.<Number>getProperty("v").intValue()));
+      }
+      return values;
+    }
+  }
+
+  /**
+   * Issues #12341, #11661 and #12340: openCypher ORDER BY evaluated every sort key inside the comparator, about 2 * log2(n) times
+   * per row, and each evaluation of a column key built the row's whole name set. A non-deterministic key took a new value at
+   * every comparison, so {@code ORDER BY rand()} failed with "Comparison method violates its general contract!" and the top-k
+   * heap of {@code ORDER BY rand() LIMIT k} kept the late rows far more often than the early ones. Each row's keys are now
+   * evaluated once, when the row enters the sort.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class OrderByKeysOnce extends TestHelper {
+
+    private List<Long> values(final String query) {
+      final List<Long> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        rs.forEachRemaining(r -> values.add(r.<Number>getProperty("v").longValue()));
+      }
+      return values;
+    }
+
+    /** As {@link #values}, through command(): a user library function is not known to be read-only, so query() refuses it. */
+    private List<Long> commandValues(final String query) {
+      final List<Long> values = new ArrayList<>();
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        rs.forEachRemaining(r -> values.add(r.<Number>getProperty("v").longValue()));
+      }
+      return values;
+    }
+
+    private double single(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        return rs.next().<Number>getProperty("v").doubleValue();
+      }
+    }
+
+    /** A sort key that counts how many times it is evaluated. */
+    public static class CountingKey {
+      static final AtomicInteger CALLS = new AtomicInteger();
+
+      public static long key(final long value) {
+        CALLS.incrementAndGet();
+        return value % 13;
+      }
+    }
+
+    // Regression: #12341
+    /**
+     * The direct statement of the fix: each key is evaluated exactly once per input row, by the full sort and by the top-k heap,
+     * including the rows the heap rejects. Before, the comparator evaluated it about 2 * log2(n) times per row.
+     */
+    @Test
+    void eachKeyIsEvaluatedOncePerRow() throws Exception {
+      database.getSchema().registerFunctionLibrary(new JavaClassFunctionLibraryDefinition("counting", CountingKey.class));
+
+      CountingKey.CALLS.set(0);
+      final List<Long> all = commandValues("UNWIND range(1, 500) AS i RETURN i AS v ORDER BY counting.key(i), i");
+      assertThat(all).hasSize(500).startsWith(13L, 26L, 39L);
+      assertThat(CountingKey.CALLS.get()).isEqualTo(500);
+
+      CountingKey.CALLS.set(0);
+      assertThat(commandValues("UNWIND range(1, 500) AS i RETURN i AS v ORDER BY counting.key(i), i LIMIT 3")).containsExactly(13L, 26L,
+          39L);
+      assertThat(CountingKey.CALLS.get()).isEqualTo(500);
+
+      CountingKey.CALLS.set(0);
+      assertThat(commandValues("UNWIND range(1, 500) AS i RETURN i AS v ORDER BY counting.key(i) DESC, counting.key(i + 1), i LIMIT 1"))
+          .containsExactly(12L);
+      assertThat(CountingKey.CALLS.get()).isEqualTo(1000);
+    }
+
+    // Regression: #12341
+    /** About one run in ten failed at 1,000 rows before: 40 passing runs on the old code is below 1.5% likely. */
+    @Test
+    void orderByRandSortsEveryRowAndNeverBreaksTheComparatorContract() {
+      final List<Long> all = LongStream.rangeClosed(1, 1000).boxed().toList();
+      for (int run = 0; run < 40; run++) {
+        assertThat(values("UNWIND range(1, 1000) AS i RETURN i AS v ORDER BY rand()")).containsExactlyInAnyOrderElementsOf(all);
+        assertThat(values("UNWIND range(1, 1000) AS i WITH i ORDER BY i % 7, rand() RETURN i AS v"))
+            .containsExactlyInAnyOrderElementsOf(all);
+      }
+    }
+
+    // Regression: #12341
+    /**
+     * A uniform sample of 1,000 of 1..20,000 has a mean of about 10,000 with a standard deviation of about 183, so the bounds are
+     * more than 5 deviations wide. The biased top-k heap answered about 15,800.
+     */
+    @Test
+    void orderByRandWithLimitIsAUniformSample() {
+      for (int run = 0; run < 3; run++) {
+        final double mean = single("UNWIND range(1, 20000) AS x WITH x ORDER BY rand() LIMIT 1000 RETURN avg(x) AS v");
+        assertThat(mean).isBetween(9000.0, 11000.0);
+      }
+    }
+
+    // Regression: #12341
+    @Test
+    void orderByRandWithLimitKeepsDistinctRows() {
+      for (int run = 0; run < 20; run++) {
+        final List<Long> top = values("UNWIND range(1, 100) AS i RETURN i AS v ORDER BY rand() LIMIT 10");
+        assertThat(top).hasSize(10).doesNotHaveDuplicates().allMatch(v -> v >= 1 && v <= 100);
+        assertThat(values("UNWIND range(1, 100) AS i RETURN i AS v ORDER BY i % 7, rand() LIMIT 14"))
+            .containsExactlyInAnyOrder(7L, 14L, 21L, 28L, 35L, 42L, 49L, 56L, 63L, 70L, 77L, 84L, 91L, 98L);
+      }
+    }
+
+    // Regression: #12341
+    /** The top-k heap compares stored keys: ascending, descending, mixed directions, SKIP, and a heap larger than the input. */
+    @Test
+    void orderByWithLimitKeepsTheTopRowsByTheirKeys() {
+      assertThat(values("UNWIND range(1, 100) AS i RETURN i AS v ORDER BY i % 7, i LIMIT 5")).containsExactly(7L, 14L, 21L, 28L,
+          35L);
+      assertThat(values("UNWIND range(1, 100) AS i RETURN i AS v ORDER BY i % 7 DESC, i DESC LIMIT 4")).containsExactly(97L, 90L,
+          83L, 76L);
+      assertThat(values("UNWIND range(1, 100) AS i RETURN i AS v ORDER BY i % 7 DESC, i LIMIT 4")).containsExactly(6L, 13L, 20L,
+          27L);
+      assertThat(values("UNWIND range(1, 100) AS i RETURN i AS v ORDER BY i % 7, i SKIP 12 LIMIT 4")).containsExactly(91L, 98L, 1L,
+          8L);
+      assertThat(values("UNWIND range(1, 20) AS i RETURN i AS v ORDER BY -i LIMIT 50")).containsExactlyElementsOf(
+          LongStream.rangeClosed(1, 20).map(i -> 21 - i).boxed().toList());
+    }
+
+    // Regression: #12341
+    /** Column keys and expression keys over vertex properties, the shapes the issue timed, sort as before. */
+    @Test
+    void columnAndPropertyKeysSortAsBefore() {
+      database.transaction(() -> database.command("opencypher",
+          "UNWIND range(0, 199) AS i CREATE (:O {a: 'g' + toString(i % 5), b: toFloat((i * 7919) % 100), c: i})").close());
+
+      final List<Long> byProperty = values("MATCH (o:O) RETURN o.c AS v ORDER BY o.a ASC, o.b DESC, o.c ASC");
+      final List<Long> byAlias = values("MATCH (o:O) WITH o, o.a AS a, o.b AS b, o.c AS c ORDER BY a ASC, b DESC, c ASC RETURN c AS v");
+      final List<Long> bySql = new ArrayList<>();
+      try (final ResultSet rs = database.query("sql", "SELECT c AS v FROM O ORDER BY a ASC, b DESC, c ASC")) {
+        rs.forEachRemaining(r -> bySql.add(r.<Number>getProperty("v").longValue()));
+      }
+      assertThat(byProperty).hasSize(200).containsExactlyElementsOf(bySql);
+      assertThat(byAlias).containsExactlyElementsOf(bySql);
+      assertThat(values("MATCH (o:O) RETURN o.c AS v ORDER BY o.a ASC, o.b DESC, o.c ASC LIMIT 7"))
+          .containsExactlyElementsOf(bySql.subList(0, 7));
+    }
+
+    // Regression: #12341
+    /**
+     * The keys the sort holds are charged to the heap budget with their rows: here each of 10 tiny rows is sorted by a list of
+     * 100,000 numbers it does not hold, kept until the sort ends (the whole input) or for the rows the heap keeps (with LIMIT).
+     */
+    @Test
+    void theKeysTheSortHoldsAreChargedToTheHeapBudget() {
+      final String sortAll = "UNWIND range(1, 10) AS i RETURN i AS v ORDER BY [x IN range(1, 100000) | x * i] DESC";
+      final String topK = sortAll + " LIMIT 5";
+      final List<Long> descending = LongStream.rangeClosed(1, 10).map(i -> 11 - i).boxed().toList();
+      assertThat(values(sortAll)).containsExactlyElementsOf(descending);
+      assertThat(values(topK)).containsExactlyElementsOf(descending.subList(0, 5));
+
+      GlobalConfiguration.QUERY_MAX_HEAP_RAM.setValue(QueryHeapBudget.getReservedBytes() / (1024 * 1024) + 4);
+      for (final String query : List.of(sortAll, topK))
+        assertThatThrownBy(() -> values(query)).as(query)
+            .isInstanceOf(CommandExecutionException.class)
+            .hasMessageContaining(GlobalConfiguration.QUERY_MAX_HEAP_RAM.getKey());
+    }
+  }
+
+  /**
+   * Issue #12368: an openCypher ORDER BY key that repeats an expression the RETURN (or WITH) just projected under an alias, as
+   * {@code RETURN n.external_id AS external_id ... ORDER BY n.external_id}, evaluated it again for every row - for a property, a
+   * record read - although the row already held the value. The sort now reads such a key, and any projected expression inside a
+   * key, from the projected column. A key that repeats a whole projected expression is read from its column also when a projected
+   * name shadows a variable the expression reads (#13806); only a projected expression found inside a larger key is left alone
+   * there, where the rest of the key reads the shadowing column.
+   *
+   * @author Luca Garulli (l.garulli@arcadedata.com)
+   */
+  @Nested
+  class OrderByReadsProjectedColumn extends TestHelper {
+
+    /** A function that counts how many times it is evaluated. */
+    public static class CountingKey {
+      static final AtomicInteger CALLS = new AtomicInteger();
+
+      public static long key(final long value) {
+        CALLS.incrementAndGet();
+        return value % 13;
+      }
+    }
+
+    @Override
+    protected void beginTest() {
+      try {
+        database.getSchema().registerFunctionLibrary(new JavaClassFunctionLibraryDefinition("counting", CountingKey.class));
+      } catch (final ReflectiveOperationException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+
+    // Regression: #12368
+    /** The direct statement of the fix: the key the RETURN projected is evaluated by the projection only, not again by the sort. */
+    @Test
+    void aKeyThatRepeatsAProjectedExpressionIsNotEvaluatedAgain() {
+      CountingKey.CALLS.set(0);
+      final List<Long> all = longs("UNWIND range(1, 500) AS i RETURN counting.key(i) AS k, i AS v ORDER BY counting.key(i), i", "v");
+      assertThat(all).hasSize(500).startsWith(13L, 26L, 39L);
+      assertThat(CountingKey.CALLS.get()).isEqualTo(500);
+
+      // the top-k heap of a LIMIT reads the same column
+      CountingKey.CALLS.set(0);
+      assertThat(longs("UNWIND range(1, 500) AS i RETURN counting.key(i) AS k, i AS v ORDER BY counting.key(i) DESC, i LIMIT 2", "v"))
+          .containsExactly(12L, 25L);
+      assertThat(CountingKey.CALLS.get()).isEqualTo(500);
+    }
+
+    // Regression: #12368
+    /** A key that only contains a projected expression reads that part from its column: coalesce(rel.confidence, -1.0). */
+    @Test
+    void aProjectedExpressionInsideAKeyIsReadFromItsColumn() {
+      CountingKey.CALLS.set(0);
+      assertThat(longs("UNWIND range(1, 500) AS i RETURN counting.key(i) AS k, i AS v ORDER BY coalesce(counting.key(i), -1) DESC, i LIMIT 2",
+          "v")).containsExactly(12L, 25L);
+      assertThat(CountingKey.CALLS.get()).isEqualTo(500);
+    }
+
+    // Regression: #12368
+    @Test
+    void theOrderByOfAWithReadsTheColumnsOfThatWith() {
+      CountingKey.CALLS.set(0);
+      assertThat(longs("UNWIND range(1, 500) AS i WITH i, counting.key(i) AS k ORDER BY counting.key(i), i LIMIT 3 RETURN i AS v", "v"))
+          .containsExactly(13L, 26L, 39L);
+      assertThat(CountingKey.CALLS.get()).isEqualTo(500);
+    }
+
+    // Regression: #12368
+    /**
+     * The key read from the column IS the projected value: with a non-deterministic expression, a key evaluated again would order
+     * the rows by values that are not the ones returned.
+     */
+    @Test
+    void theKeyIsTheValueTheProjectionReturned() {
+      for (int run = 0; run < 5; run++) {
+        final List<Double> projected = doubles("UNWIND range(1, 200) AS i RETURN rand() AS r ORDER BY rand()", "r");
+        assertThat(projected).hasSize(200).isSorted();
+        final List<Double> inside = doubles("UNWIND range(1, 200) AS i RETURN rand() AS r ORDER BY coalesce(rand(), 0) DESC", "r");
+        assertThat(inside).hasSize(200).isSortedAccordingTo((a, b) -> Double.compare(b, a));
+      }
+    }
+
+    // Regression: #12368
+    /** The reporter's neighbourhood read: the property spelling and the alias spelling answer the same rows in the same order. */
+    @Test
+    void thePropertySpellingAndTheAliasSpellingAgree() {
+      database.command("sql", "CREATE VERTEX TYPE Entity");
+      database.command("sql", "CREATE EDGE TYPE RELATES_TO");
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(0, 9) AS a CREATE (:Entity {external_id: 'A' + a})");
+        database.command("opencypher", "UNWIND range(0, 199) AS b CREATE (:Entity {external_id: 'N' + (1000 + b)})");
+        database.command("opencypher", """
+            MATCH (e:Entity), (n:Entity) WHERE e.external_id STARTS WITH 'A' AND n.external_id STARTS WITH 'N'
+              AND toInteger(substring(n.external_id, 1)) % 10 = toInteger(substring(e.external_id, 1))
+            CREATE (e)-[:RELATES_TO {confidence: CASE WHEN toInteger(substring(n.external_id, 1)) % 3 = 0 THEN null
+                                                     ELSE (toInteger(substring(n.external_id, 1)) % 7) / 10.0 END}]->(n)""");
+      });
+
+      final String match = "MATCH (e:Entity)-[rel:RELATES_TO]->(n:Entity) WHERE e.external_id IN $ids "
+          + "RETURN e.external_id AS anchor_id, n.external_id AS external_id, rel.confidence AS confidence ";
+      final Map<String, Object> params = Map.of("ids", List.of("A1", "A2", "A3"), "edge_limit", 25);
+      final List<String> byProperty = rows(
+          match + "ORDER BY coalesce(rel.confidence, -1.0) DESC, n.external_id ASC LIMIT $edge_limit", params);
+      final List<String> byAlias = rows(match + "ORDER BY coalesce(confidence, -1.0) DESC, external_id ASC LIMIT $edge_limit", params);
+      assertThat(byProperty).hasSize(25).isEqualTo(byAlias);
+      assertThat(byProperty.getFirst()).startsWith("0.6");
+    }
+
+    // Regression: #12368
+    /**
+     * A projected name that shadows a variable changes what a key that is not a whole projected expression means, so there the
+     * projected expressions inside it are not substituted. After
+     * {@code RETURN y AS x, x AS y} the {@code x} of the ORDER BY is the column x, which holds the old y: the projected expression
+     * {@code x} (the old x, now the column y) must not be substituted into {@code ORDER BY x + 0}.
+     */
+    @Test
+    void aShadowedNameIsNotReadFromTheColumnOfTheVariableItShadows() {
+      final String with = "UNWIND [1, 2, 3] AS v WITH v AS x, -v AS y ";
+      assertThat(longs(with + "RETURN y AS x, x AS y ORDER BY x", "y")).containsExactly(3L, 2L, 1L);
+      assertThat(longs(with + "RETURN y AS x, x AS y ORDER BY x + 0", "y")).containsExactly(3L, 2L, 1L);
+      assertThat(longs(with + "RETURN y AS x, x AS y ORDER BY y + 0", "y")).containsExactly(1L, 2L, 3L);
+    }
+
+    // Regression: #12368
+    /**
+     * An ORDER BY name that is a projected output name is that column, also when an earlier item projects a variable of the same
+     * name: in {@code RETURN DISTINCT b AS x, a AS b ORDER BY b} the key is the column b (the old a), not the column x.
+     */
+    @Test
+    void anOutputNameWinsOverAnEarlierItemProjectingTheVariableOfThatName() {
+      final String with = "UNWIND [[1, 30], [2, 20], [3, 10]] AS p WITH p[0] AS a, p[1] AS b ";
+      assertThat(longs(with + "RETURN DISTINCT b AS x, a AS b ORDER BY b", "x")).containsExactly(30L, 20L, 10L);
+      assertThat(longs(with + "RETURN b AS x, a AS b ORDER BY b", "x")).containsExactly(30L, 20L, 10L);
+    }
+
+    // Regression: #13806
+    /**
+     * A key that repeats a whole projected expression is that projected value, also when the projected name shadows the variable
+     * the expression reads: after {@code RETURN n.age AS n} the column {@code n} holds the age, so {@code ORDER BY n.age} sorts by
+     * it, as the reference implementation does, and as the DISTINCT form of the same statement already did.
+     */
+    @Test
+    void aKeyThatRepeatsAProjectedExpressionUnderAShadowingNameIsReadFromItsColumn() {
+      database.command("opencypher", """
+          CREATE (:Node {id: 1, name: 'alice', age: 30, rank: 2}),
+                 (:Node {id: 2, name: 'bob', age: 25, rank: 3}),
+                 (:Node {id: 3, name: 'carol', age: 35, rank: 1})""");
+
+      assertThat(longs("MATCH (n:Node) RETURN n.age AS n ORDER BY n.age", "n")).containsExactly(25L, 30L, 35L);
+      assertThat(longs("MATCH (n:Node) RETURN n.age AS n ORDER BY n.age DESC", "n")).containsExactly(35L, 30L, 25L);
+      assertThat(longs("MATCH (n:Node) RETURN DISTINCT n.age AS n ORDER BY n.age", "n")).containsExactly(25L, 30L, 35L);
+      assertThat(strings("MATCH (n:Node) RETURN n.name AS n ORDER BY n.name", "n")).containsExactly("alice", "bob", "carol");
+      assertThat(longs("MATCH (n:Node) RETURN n.name AS n, n.age AS a ORDER BY n.age", "a")).containsExactly(25L, 30L, 35L);
+      // the shape the shadowing exclusion used to be justified with: the key n.x is the column x, not a property of the column n
+      assertThat(longs("MATCH (n:Node) RETURN n.rank AS n, n.age AS x ORDER BY n.age", "n")).containsExactly(3L, 2L, 1L);
+      assertThat(longs("MATCH (n:Node) WITH n.age AS n ORDER BY n.age RETURN n", "n")).containsExactly(25L, 30L, 35L);
+      assertThat(longs("MATCH (n:Node) WITH n.name AS n, n.age AS a ORDER BY n.age RETURN a", "a")).containsExactly(25L, 30L, 35L);
+    }
+
+    // Regression: #13806
+    /** A key that does not repeat a whole projected expression still reads the shadowing column, and is refused for a non-map. */
+    @Test
+    void aKeyThatDoesNotRepeatAProjectedExpressionStillReadsTheShadowingColumn() {
+      database.command("opencypher", "CREATE (:Node {name: 'alice', age: 30}), (:Node {name: 'bob', age: 25})");
+
+      assertThatThrownBy(() -> longs("MATCH (n:Node) RETURN n.age AS n ORDER BY n.name", "n"))
+          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("Cannot access property 'name'");
+      assertThatThrownBy(() -> longs("MATCH (n:Node) RETURN n.age AS n ORDER BY n.age + 0", "n"))
+          .isInstanceOf(CommandExecutionException.class).hasMessageContaining("Cannot access property 'age'");
+    }
+
+    private List<String> strings(final String query, final String column) {
+      final List<String> values = new ArrayList<>();
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        rs.forEachRemaining(r -> values.add(r.getProperty(column)));
+      }
+      return values;
+    }
+
+    private List<Long> longs(final String query, final String column) {
+      final List<Long> values = new ArrayList<>();
+      try (final ResultSet rs = database.command("opencypher", query)) {
+        rs.forEachRemaining(r -> values.add(r.<Number>getProperty(column).longValue()));
+      }
+      return values;
+    }
+
+    private List<Double> doubles(final String query, final String column) {
+      final List<Double> values = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        rs.forEachRemaining(r -> values.add(r.<Number>getProperty(column).doubleValue()));
+      }
+      return values;
+    }
+
+    private List<String> rows(final String query, final Map<String, Object> params) {
+      final List<String> rows = new ArrayList<>();
+      try (final ResultSet rs = database.query("opencypher", query, params)) {
+        while (rs.hasNext()) {
+          final Result row = rs.next();
+          rows.add(row.getProperty("confidence") + "|" + row.getProperty("external_id") + "|" + row.getProperty("anchor_id"));
+        }
+      }
+      return rows;
+    }
+  }
+
+  /**
+   * Regression test for #11702: the sort step printed itself in EXPLAIN and PROFILE as the bare class name "OrderByStep", with no
+   * "+ " prefix, no keys, no top-k limit and no time or rows, so a plan did not show what was sorted or what the sort cost.
+   */
+  @Nested
+  class OrderByStepDisplay extends TestHelper {
+
+    @Override
+    protected void beginTest() {
+      database.transaction(() -> {
+        database.command("sql", "CREATE VERTEX TYPE Item");
+        database.command("opencypher", "UNWIND range(1, 50) AS i CREATE (:Item {n: i, g: i % 5})");
+      });
+    }
+
+    // Regression: #11702
+    @Test
+    void explainShowsTheSortKeysAndDirections() {
+      final List<String> lines = planLines("EXPLAIN MATCH (x:Item) RETURN x.n AS n ORDER BY x.g DESC, n");
+      assertThat(lines).contains("+ ORDER BY x.g DESC, n ASC");
+      assertThat(lines).noneMatch(line -> line.trim().equals("OrderByStep"));
+    }
+
+    // Regression: #11702
+    @Test
+    void aSortFeedingALimitShowsTheTopK() {
+      assertThat(planLines("EXPLAIN MATCH (x:Item) RETURN x.n AS n ORDER BY n DESC LIMIT 3")).contains("+ ORDER BY n DESC (top 3)");
+    }
+
+    // Regression: #11702
+    /** LIMIT 0 does not take the top-k path (every row is sorted), so the plan must not claim a bound. */
+    @Test
+    void aZeroLimitShowsNoTopK() {
+      final List<String> lines = planLines("EXPLAIN MATCH (x:Item) RETURN x.n AS n ORDER BY n DESC LIMIT 0");
+      assertThat(lines).anyMatch(line -> line.startsWith("+ ORDER BY n DESC"));
+      assertThat(lines).noneMatch(line -> line.contains("(top "));
+    }
+
+    // Regression: #11702
+    /** The rows a sort read, on the full sort and on the top-k path: the counter used to count the one call that read them. */
+    @Test
+    void profileShowsTheSortsTimeAndRows() {
+      assertThat(planLines("PROFILE MATCH (x:Item) WITH x ORDER BY x.n RETURN x.n AS n"))
+          .anyMatch(line -> line.matches("\\+ ORDER BY x\\.n ASC \\([\\d,.]+μs, 50 rows\\)"));
+      assertThat(planLines("PROFILE MATCH (x:Item) RETURN x.n AS n ORDER BY n DESC LIMIT 3"))
+          .anyMatch(line -> line.matches("\\+ ORDER BY n DESC \\(top 3\\) \\([\\d,.]+μs, 50 rows\\)"));
+    }
+
+    private List<String> planLines(final String query) {
+      try (final ResultSet rs = database.query("opencypher", query)) {
+        final String plan = rs.getExecutionPlan().orElseThrow().prettyPrint(0, 2);
+        return Arrays.stream(plan.split("\n")).map(String::trim).toList();
+      }
     }
   }
 }

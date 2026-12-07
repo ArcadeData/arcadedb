@@ -436,9 +436,11 @@ public final class GAVVertex implements Vertex {
   public boolean equals(final Object obj) {
     if (this == obj)
       return true;
-    if (obj instanceof Identifiable other)
-      return rid.getBucketId() == other.getIdentity().getBucketId()
-          && rid.getPosition() == other.getIdentity().getPosition();
+    if (obj instanceof Identifiable other) {
+      // A RECORD THAT WAS NOT SAVED YET IS AN Identifiable WITH NO RID (ISSUE #14363)
+      final RID otherRid = other.getIdentity();
+      return otherRid != null && rid.getBucketId() == otherRid.getBucketId() && rid.getPosition() == otherRid.getPosition();
+    }
     return false;
   }
 

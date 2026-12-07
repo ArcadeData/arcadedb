@@ -147,8 +147,12 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
 
     if (batchableAsOneSchemaSession()) {
       final DatabaseInternal database = context.getDatabase();
+      final long schemaChanges = DDLExecutionPlan.schemaChangesOf(database);
       try (final AsyncQuiesce asyncPaused = database.quiesceAsync()) {
         database.getSchema().bulkChange(() -> doExecuteInternal(n));
+      } finally {
+        // The schema is saved when the frame ends, so the statements inside it cannot tell (issue #14550)
+        DDLExecutionPlan.reportSchemaChangeSince(database, schemaChanges);
       }
     } else
       doExecuteInternal(n);
@@ -367,6 +371,10 @@ public class ScriptExecutionPlan implements InternalExecutionPlan {
 
         lastResult = step.syncPull(context, DEFAULT_FETCH_RECORDS_PER_PULL);
       }
+      // The line is not the answer of the script and was read to the end: the rows an UPDATE holds give their heap back, so
+      // the iterations of a loop do not add up
+      if (step.plan instanceof UpdateExecutionPlan update)
+        update.discardAnswer();
       return null;
     } finally {
       context.setCommandDeadline(deadline, deadlineDescription, deadlinePartial);

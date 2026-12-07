@@ -40,12 +40,22 @@ import java.util.Map;
  * Example: n.name, person.age
  */
 public class PropertyAccessExpression implements PropertyReadExpression {
-  private final String variableName;
-  private final String propertyName;
+  private final String  variableName;
+  private final String  propertyName;
+  private final boolean variableQuoted;
 
   public PropertyAccessExpression(final String variableName, final String propertyName) {
+    this(variableName, propertyName, false);
+  }
+
+  /**
+   * @param variableQuoted true when the variable was written as one backtick-quoted identifier (the name here is the unquoted
+   *                       one): a name that is really a variable, whatever characters it holds
+   */
+  public PropertyAccessExpression(final String variableName, final String propertyName, final boolean variableQuoted) {
     this.variableName = variableName;
     this.propertyName = propertyName;
+    this.variableQuoted = variableQuoted;
   }
 
   @Override
@@ -72,14 +82,15 @@ public class PropertyAccessExpression implements PropertyReadExpression {
       // path.nodes / path.relationships / path.length on a procedure's path, which used to be a map (issue #9913)
       return path.getMember(propertyName);
     } else if (variable instanceof CypherTemporalValue) {
-      // Handle temporal value property access (e.g., date.year, time.hour)
-      return ((CypherTemporalValue) variable).getTemporalProperty(propertyName);
+      // Handle temporal value property access (e.g., date.year, time.hour). A name that is not one of the
+      // fields of the temporal value is a type error, as in Neo4j (issue #13811).
+      return ((CypherTemporalValue) variable).getTemporalPropertyOrThrow(propertyName);
     } else if (TemporalUtil.isNativeTemporal(variable)) {
       // Native java.time / java.util.Date value (e.g. a temporal parameter or a stored
       // ZonedDateTime/Date) → wrap into its Cypher temporal type for component access (date.year, ...).
       final Object coerced = TemporalUtil.fromCoreJavaType(variable);
       if (coerced instanceof CypherTemporalValue temporal)
-        return temporal.getTemporalProperty(propertyName);
+        return temporal.getTemporalPropertyOrThrow(propertyName);
     }
 
     // Type validation: property access only works on property-bearing types
@@ -151,6 +162,11 @@ public class PropertyAccessExpression implements PropertyReadExpression {
 
   public String getVariableName() {
     return variableName;
+  }
+
+  /** True when the variable was written as one backtick-quoted identifier. */
+  public boolean isVariableQuoted() {
+    return variableQuoted;
   }
 
   public String getPropertyName() {

@@ -123,6 +123,23 @@ public class CostModel {
   }
 
   /**
+   * The cost of a search of a Cypher TEXT index (issue #13472): one lookup per distinct trigram of the pattern, each reading the
+   * postings of its trigram, which a short and common trigram makes a large share of the type, then the candidates holding them
+   * all. It is above an equality seek (one lookup, one key's entries) and above the range of a prefix (one walk, in key order),
+   * so a key index on the property or on another predicated one is preferred. A pattern of many trigrams on a small type can cost
+   * more than the scan of the label, which the planner then keeps.
+   *
+   * @param trigramLookups the distinct trigrams of the pattern, or an assumed count for a pattern known at execution only
+   */
+  public double estimateTextIndexSearchCost(final String typeName, final int trigramLookups, final double selectivity) {
+    final long typeCardinality = statistics.getCardinality(typeName);
+    final long postingsPerLookup = (long) (typeCardinality * SELECTIVITY_RANGE);
+    final long candidates = (long) (typeCardinality * selectivity);
+    return Math.max(1, trigramLookups) * (INDEX_SEEK_COST + postingsPerLookup * INDEX_LOOKUP_COST_PER_ROW)
+        + candidates * INDEX_LOOKUP_COST_PER_ROW;
+  }
+
+  /**
    * Estimates the cost of filtering rows.
    *
    * @param inputCardinality number of input rows
