@@ -162,17 +162,25 @@ public class DeleteStep extends AbstractExecutionStep {
    * relationship or a record is deleted with its row, as before. The DETACH of a node, and the {@code DeleteConnectedNode} check
    * of a DELETE without DETACH, run when the node is deleted. Chosen only when no clause after the DELETE reads the graph again,
    * since the nodes are still there until the input is used up: such a statement reads its rows first instead.
+   * <p>
+   * A consumer that stops pulling before the input is used up (a LIMIT) does not leave the nodes undeleted: the drain of the
+   * statement completes the step once it has every row it answers ({@link #completeDelayedDeletes}). Only then, never from
+   * {@code close()}: a statement that failed must not read the rest of its input again for deletes the rollback discards, nor
+   * have the original failure replaced by one of those deletes (a {@code DeleteConnectedNode}).
    */
   private final boolean delayDelete;
 
   // THE NODES THE ROWS SERVED SO FAR DELETE, NOT DELETED YET (delayDelete ONLY)
   private RidHashSet delayedVertices;
 
-  // THE UPSTREAM OF A DELAYED DELETE, KEPT UNTIL IT IS USED UP: A CLOSE() BEFORE THAT READS THE REST OF IT AND APPLIES THE DELETES
-  private ResultSet delayedInput;
+  // THE HEAP THE DELAYED NODES TAKE, CHARGED TO THE BUDGET OF ALL THE QUERIES (delayDelete ONLY)
+  private OperationHeapLimit delayedHeapLimit;
 
-  // TRUE ONCE THE DELAYED DELETES ARE APPLIED, OR ONCE THE STEP FAILED: NOTHING IS LEFT TO APPLY THEN
-  private boolean delayedDone;
+  // WHAT READS THE REST OF THE INPUT OF A DELAYED DELETE AND APPLIES ITS DELETES, UNTIL THE INPUT IS USED UP (delayDelete ONLY)
+  private Runnable delayedCompletion;
+
+  /** CommandContext variable listing the delayed DELETE steps of the statement, which its drain completes (#13673). */
+  private static final String DELAYED_DELETES_VAR = "__cypherDelayedDeletes__";
 
   // THE ROWS MATERIALIZED, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585, #8591). ON
   // THE STEP: THE CLOSE() OF A QUERY REACHES THE STEPS, NOT THEIR RESULT SETS
@@ -314,7 +322,7 @@ public class DeleteStep extends AbstractExecutionStep {
         if (prevResults == null) {
           prevResults = prev.syncPull(context, nRecords);
           if (delayDelete)
-            delayedInput = prevResults;
+            registerDelayedDelete(this::completeRemaining);
           if (eagerMaterialize) {
             // Read the whole upstream MATCH before the first DELETE runs: a disconnected-pattern MATCH
             // (e.g. a self-loop cross-joined with an unrelated pattern) can bind the very same vertex or
@@ -351,27 +359,48 @@ public class DeleteStep extends AbstractExecutionStep {
 
             // Pass through the result (elements are now deleted)
             buffer.add(inputResult);
-          } catch (final RuntimeException e) {
-            delayedDone = true;
-            throw e;
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
           }
         }
 
-        if (!hasMoreInput()) {
-          finished = true;
-          // THE ROWS ARE ALL PROCESSED: THE NODES THEY DELETE ARE NOT READ BY THE UPSTREAM ANY MORE
-          flushDelayedVertices();
-          // THE ROWS ARE ALL PROCESSED: THE VERTICES LEFT PENDING MUST BE FREE OF RELATIONSHIPS BY NOW
-          flushPendingVertices();
-          // EVERY INPUT ROW WAS PROCESSED: THE MATERIALIZED INPUT IS NOT NEEDED ANYMORE (THE UPSTREAM IS DRAINED)
-          if (materializedInput != null) {
-            materializedInput = null;
-            releaseHeap();
-          }
+        if (!hasMoreInput())
+          endOfInput();
+      }
+
+      private void endOfInput() {
+        finished = true;
+        delayedCompletion = null;
+        // THE ROWS ARE ALL PROCESSED: THE NODES THEY DELETE ARE NOT READ BY THE UPSTREAM ANY MORE
+        flushDelayedVertices();
+        // THE ROWS ARE ALL PROCESSED: THE VERTICES LEFT PENDING MUST BE FREE OF RELATIONSHIPS BY NOW
+        flushPendingVertices();
+        // EVERY INPUT ROW WAS PROCESSED: THE MATERIALIZED INPUT IS NOT NEEDED ANYMORE (THE UPSTREAM IS DRAINED)
+        if (materializedInput != null) {
+          materializedInput = null;
+          releaseHeap();
         }
+      }
+
+      /**
+       * Applies the DELETE to the rows the consumer did not pull, and then the delayed deletes, as {@link #fetchMore} would have.
+       * The rows are read the way {@code fetchMore} reads them: from the upstream, or from the rows {@link #pinRemainingRows}
+       * read in already.
+       */
+      private void completeRemaining() {
+        if (finished)
+          return;
+        // the rows of the last batch nobody pulled applied their deletes already, and nobody will read them
+        buffer.clear();
+        bufferIndex = 0;
+        // the statement's deadline still holds: this reads what the consumer did not pull
+        final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+        while (hasMoreInput()) {
+          guard.check();
+          applyDeleteOperations(nextInput(), this::pinRemainingRows);
+        }
+        endOfInput();
       }
 
       /**
@@ -816,9 +845,13 @@ public class DeleteStep extends AbstractExecutionStep {
     if (obj instanceof Vertex vertex) {
       if (delayDelete) {
         // the MATCH of the rows not read yet can still bind it: deleted once the input is used up (#13673)
-        if (delayedVertices == null)
+        if (delayedVertices == null) {
           delayedVertices = new RidHashSet();
-        delayedVertices.add(vertex.getIdentity());
+          delayedHeapLimit = OperationHeapLimit.of(context, "DELETE of the matched nodes");
+        }
+        // one primitive entry per distinct node, under the heap budget of all the queries as the rows the eager read holds are
+        if (delayedVertices.add(vertex.getIdentity()))
+          delayedHeapLimit.charge(RidHashSet.BYTES_PER_ENTRY);
         return;
       }
       if (!deleteClause.isDetach() && hasEdges(vertex)) {
@@ -895,17 +928,20 @@ public class DeleteStep extends AbstractExecutionStep {
    * {@code DeleteConnectedNode}. A node noted by more than one row is deleted, and counted, once.
    */
   private void flushDelayedVertices() {
-    delayedInput = null;
-    if (delayedDone)
+    if (delayedVertices == null)
       return;
-    delayedDone = true;
-    if (delayedVertices == null || delayedVertices.isEmpty())
+    if (delayedVertices.isEmpty()) {
+      dropDelayedVertices();
       return;
+    }
 
     final DatabaseInternal database = context.getDatabase();
     final RidHashSet toDelete = delayedVertices;
+    // the statement's deadline holds over the nodes deleted in one pass, as it does over the rows that noted them
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
     try {
       toDelete.forEach((bucketId, offset) -> {
+        guard.check();
         final Vertex current;
         try {
           current = (Vertex) database.lookupByRID(new RID(bucketId, offset), true);
@@ -922,32 +958,46 @@ public class DeleteStep extends AbstractExecutionStep {
       });
     } finally {
       // the nodes are in `deleted` now, which the rows still to serve read
-      delayedVertices = null;
+      dropDelayedVertices();
     }
   }
 
-  /**
-   * Reads the rest of the upstream of a delayed DELETE that is closed before its input was used up, and applies its deletes: a
-   * consumer that stops pulling must not leave undeleted the nodes of the rows it was served already (#13673).
-   */
-  private void completeDelayedDelete() {
-    final ResultSet input = delayedInput;
-    if (input == null || delayedDone)
-      return;
-    // the statement's deadline still holds: this reads what the consumer did not pull
-    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
-    try {
-      while (input.hasNext()) {
-        guard.check();
-        applyDeleteOperations(input.next(), null);
-      }
-      flushDelayedVertices();
-      flushPendingVertices();
-    } catch (final RuntimeException e) {
-      delayedDone = true;
-      delayedInput = null;
-      throw e;
+  private void dropDelayedVertices() {
+    delayedVertices = null;
+    if (delayedHeapLimit != null) {
+      delayedHeapLimit.release();
+      delayedHeapLimit = null;
     }
+  }
+
+  private void registerDelayedDelete(final Runnable completion) {
+    delayedCompletion = completion;
+    if (!(context.getVariable(DELAYED_DELETES_VAR) instanceof List<?>))
+      context.setVariable(DELAYED_DELETES_VAR, new ArrayList<DeleteStep>(1));
+    @SuppressWarnings("unchecked")
+    final List<DeleteStep> steps = (List<DeleteStep>) context.getVariable(DELAYED_DELETES_VAR);
+    steps.add(this);
+  }
+
+  /**
+   * Completes the delayed DELETEs of the statement run on {@code context} whose input its consumer did not use up (a LIMIT): the
+   * rows not pulled are read for what they delete, and the nodes every row noted are deleted, as the rows were served deleting
+   * them (#13673). Called by the drain of a write statement once it holds every row it answers, and only then: after a failure the
+   * statement rolls back, and the deletes are not applied (see {@link #delayDelete}). A failure of the completion, such as
+   * {@code DeleteConnectedNode}, fails the statement.
+   */
+  public static void completeDelayedDeletes(final CommandContext context) {
+    if (context.getVariable(DELAYED_DELETES_VAR) instanceof List<?> steps)
+      for (final Object step : steps)
+        ((DeleteStep) step).completeDelayedDelete();
+  }
+
+  private void completeDelayedDelete() {
+    final Runnable completion = delayedCompletion;
+    if (completion == null)
+      return;
+    delayedCompletion = null;
+    completion.run();
   }
 
   /**
@@ -1050,16 +1100,9 @@ public class DeleteStep extends AbstractExecutionStep {
 
   @Override
   public void close() {
-    try {
-      completeDelayedDelete();
-    } finally {
-      closeStep();
-    }
-  }
-
-  private void closeStep() {
-    delayedInput = null;
-    delayedVertices = null;
+    // a delayed DELETE still incomplete here belongs to a statement that failed: its deletes are not applied (see delayDelete)
+    delayedCompletion = null;
+    dropDelayedVertices();
     pendingVertices.clear();
     rowReferences.clear();
     if (foreachReferences != null)

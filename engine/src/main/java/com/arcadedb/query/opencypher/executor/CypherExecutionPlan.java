@@ -600,6 +600,9 @@ public class CypherExecutionPlan {
           if (answer != null)
             answer.keep(row);
         }
+        // A DELETE that deletes its nodes once its input is used up applies the deletes of the rows a LIMIT left unread. On the
+        // success path only: a failed statement is not read again for deletes its rollback discards (issue #13673)
+        DeleteStep.completeDelayedDeletes(context);
         // A row produced before a later row's label write still holds what that write deleted: answered with the live
         // records instead (issue #10614)
         if (answer != null)
@@ -1562,6 +1565,8 @@ public class CypherExecutionPlan {
               if (keepRows)
                 results.keep(row);
             }
+            // as execute() does: the deletes a LIMIT left to a delayed DELETE, on the success path only (issue #13673)
+            DeleteStep.completeDelayedDeletes(context);
             redirectHeldRows(context, results);
           } finally {
             // The run is drained: no binding of a record a label write replaced is left to resolve (issue #12336)
