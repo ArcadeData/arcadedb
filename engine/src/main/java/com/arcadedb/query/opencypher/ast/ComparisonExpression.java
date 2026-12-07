@@ -45,12 +45,11 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.Temporal;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Date;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
 
 /**
  * Comparison expression for WHERE clauses.
@@ -449,7 +448,17 @@ public class ComparisonExpression implements BooleanExpression {
         return true;
       if (CypherValues.isPointShaped(leftMap) || CypherValues.isPointShaped(rightMap))
         return null;
-      return compareMapOrder(leftMap, rightMap);
+      // Two ordinary maps are ordered as Neo4j orders them (issue #14019)
+      final int order = mapOrder(leftMap, rightMap);
+      if (order == UNORDERED)
+        return null;
+      return switch (operator) {
+        case LESS_THAN -> order < 0;
+        case GREATER_THAN -> order > 0;
+        case LESS_THAN_OR_EQUAL -> order <= 0;
+        case GREATER_THAN_OR_EQUAL -> order >= 0;
+        default -> null;
+      };
     }
 
     // Same-type objects: use equals() for = and <> (handles nodes, relationships, etc.)
@@ -530,6 +539,10 @@ public class ComparisonExpression implements BooleanExpression {
         if (rightList != null)
           return listOrder(leftList, rightList);
       }
+      // Two maps that are not points likewise recurse once (issue #14019)
+      if (left instanceof Map<?, ?> leftMap && right instanceof Map<?, ?> rightMap && !CypherValues.isPointShaped(leftMap)
+          && !CypherValues.isPointShaped(rightMap))
+        return mapOrder(leftMap, rightMap);
     }
     final Object equal = ELEMENT_EQUALS.compareValuesTernary(left, right);
     if (equal == null)
@@ -544,6 +557,46 @@ public class ComparisonExpression implements BooleanExpression {
     // Not equal and not less is greater only when the pair can be ordered at all: NaN is neither (issue #13856), and a list holding
     // it has no order at that position, as Neo4j answers
     return Boolean.TRUE.equals(ELEMENT_GREATER_THAN.compareValuesTernary(left, right)) ? 1 : UNORDERED;
+  }
+
+  /**
+   * Order of two maps that are not points, as Neo4j orders them (issue #14019): -1, 0 or 1, or {@link #UNORDERED}. The map with fewer
+   * entries is the smaller; for the same size the keys, sorted, decide one by one; with the same keys the values decide in the order
+   * of their keys, as {@link #elementOrder} orders them, so a null, a NaN or two values of two types make the answer unknown. The keys
+   * are compared by their text, the same order {@code ORDER BY} gives maps ({@code CypherFunctionHelper.compareMaps}), and the values
+   * are read with the map's own keys, so two keys of one text in a Java parameter map (1 and '1') are never merged into one entry.
+   */
+  private static int mapOrder(final Map<?, ?> leftMap, final Map<?, ?> rightMap) {
+    final int size = leftMap.size();
+    if (size != rightMap.size())
+      return Integer.signum(Integer.compare(size, rightMap.size()));
+    final Object[] leftKeys = sortedKeys(leftMap);
+    final Object[] rightKeys = sortedKeys(rightMap);
+    // A map that changed size under the comparison (a concurrent Java parameter map) is not ordered against the other
+    if (leftKeys.length != size || rightKeys.length != size)
+      return UNORDERED;
+    for (int i = 0; i < size; i++) {
+      final int order = compareKeys(leftKeys[i], rightKeys[i]);
+      if (order != 0)
+        return Integer.signum(order);
+    }
+    for (int i = 0; i < size; i++) {
+      final int order = elementOrder(leftMap.get(leftKeys[i]), rightMap.get(rightKeys[i]));
+      if (order != 0)
+        return order;
+    }
+    return 0;
+  }
+
+  private static Object[] sortedKeys(final Map<?, ?> map) {
+    final Object[] keys = map.keySet().toArray();
+    if (keys.length > 1)
+      Arrays.sort(keys, ComparisonExpression::compareKeys);
+    return keys;
+  }
+
+  private static int compareKeys(final Object left, final Object right) {
+    return BinaryComparator.compareStrings(String.valueOf(left), String.valueOf(right));
   }
 
   /** Values of two types: never equal, and neither less nor greater than the other. */
@@ -687,54 +740,6 @@ public class ComparisonExpression implements BooleanExpression {
    * Equality of two maps with 3VL null propagation: {@code false} when the key sets or any pair of values differ, {@code null}
    * when no pair differs but a pair holds a null, {@code true} otherwise.
    */
-  /**
-   * Orders two maps as Neo4j does (issue #14019): the map with fewer entries is the smaller; for the same size the keys sorted are compared one by one, and when the
-   * keys are the same the values in that order, with the three-valued rules of the ordering operators (an unknown or incomparable value makes the answer null).
-   */
-  private Boolean compareMapOrder(final Map<?, ?> leftMap, final Map<?, ?> rightMap) {
-    int comparison = Integer.compare(leftMap.size(), rightMap.size());
-    if (comparison == 0) {
-      final TreeMap<String, Object> left = sortedByKey(leftMap);
-      final TreeMap<String, Object> right = sortedByKey(rightMap);
-      final Iterator<String> leftKeys = left.keySet().iterator();
-      final Iterator<String> rightKeys = right.keySet().iterator();
-      while (comparison == 0 && leftKeys.hasNext())
-        comparison = BinaryComparator.compareStrings(leftKeys.next(), rightKeys.next());
-      if (comparison == 0) {
-        for (final Map.Entry<String, Object> entry : left.entrySet()) {
-          final Object leftValue = entry.getValue();
-          final Object rightValue = right.get(entry.getKey());
-          final Object equal = new ComparisonExpression(new LiteralExpression(leftValue, ""), Operator.EQUALS, new LiteralExpression(rightValue, ""))
-              .evaluateTernary(null, null);
-          if (equal == null)
-            return null;
-          if (Boolean.TRUE.equals(equal))
-            continue;
-          final Object less = new ComparisonExpression(new LiteralExpression(leftValue, ""), Operator.LESS_THAN, new LiteralExpression(rightValue, ""))
-              .evaluateTernary(null, null);
-          if (less == null)
-            return null;
-          comparison = Boolean.TRUE.equals(less) ? -1 : 1;
-          break;
-        }
-      }
-    }
-    return switch (operator) {
-      case LESS_THAN -> comparison < 0;
-      case GREATER_THAN -> comparison > 0;
-      case LESS_THAN_OR_EQUAL -> comparison <= 0;
-      case GREATER_THAN_OR_EQUAL -> comparison >= 0;
-      default -> null;
-    };
-  }
-
-  private static TreeMap<String, Object> sortedByKey(final Map<?, ?> map) {
-    final TreeMap<String, Object> result = new TreeMap<>(BinaryComparator::compareStrings);
-    for (final Map.Entry<?, ?> entry : map.entrySet())
-      result.put(String.valueOf(entry.getKey()), entry.getValue());
-    return result;
-  }
-
   private static Boolean mapsEqual(final Map<?, ?> leftMap, final Map<?, ?> rightMap) {
     // Different key sets means definitely not equal
     if (!leftMap.keySet().equals(rightMap.keySet()))

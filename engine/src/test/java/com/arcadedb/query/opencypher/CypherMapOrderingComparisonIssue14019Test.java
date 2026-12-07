@@ -19,10 +19,17 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -31,31 +38,50 @@ import static org.assertj.core.api.Assertions.assertThat;
  * rules of the operators, and the map with fewer entries is the smaller whatever its keys. Every answer was read from a live Neo4j 5.26.33.
  */
 class CypherMapOrderingComparisonIssue14019Test extends TestHelper {
-  @Test
-  void mapsAreOrderedByTheirSortedEntries() {
-    final Object[][] rows = { { "{a:1} > {a:1}", false }, { "{a:1} >= {a:1}", true }, { "{a:1} >= {b:1}", false }, { "{a:1} < {b:1}", true },
-        { "{a:2} < {b:1}", true }, { "{b:1} > {a:2}", true }, { "{a:1,b:1} < {a:1,b:2}", true }, { "{a:'x'} < {a:'y'}", true }, { "{a:[1]} < {a:[2]}", true },
-        { "{a:{b:1}} < {a:{b:2}}", true }, { "{} < {}", false }, { "{} >= {}", true }, { "{a:1} > {}", true }, { "{} <= {a:1}", true }, { "{a:true} < {a:false}", false },
-        { "{a:1.5} < {a:2}", true }, { "{a:1,b:2} > {a:1}", true }, { "{b:1, a:2} < {a:3, b:0}", true }, { "[{a:1}] < [{a:2}]", true } };
-    for (final Object[] row : rows)
-      assertThat(value((String) row[0])).as((String) row[0]).isEqualTo(row[1]);
+
+  static Stream<Arguments> mapsAreOrderedByTheirSortedEntries() {
+    return Stream.of(//
+        Arguments.of("{a:1} > {a:1}", false), Arguments.of("{a:1} >= {a:1}", true), Arguments.of("{a:1} >= {b:1}", false),
+        Arguments.of("{a:1} < {b:1}", true), Arguments.of("{a:2} < {b:1}", true), Arguments.of("{b:1} > {a:2}", true),
+        Arguments.of("{a:1,b:1} < {a:1,b:2}", true), Arguments.of("{a:'x'} < {a:'y'}", true), Arguments.of("{a:[1]} < {a:[2]}", true),
+        Arguments.of("{a:{b:1}} < {a:{b:2}}", true), Arguments.of("{a:{b:1}} > {a:{c:0}}", false), Arguments.of("{} < {}", false),
+        Arguments.of("{} >= {}", true), Arguments.of("{a:1} > {}", true), Arguments.of("{} <= {a:1}", true),
+        Arguments.of("{a:true} < {a:false}", false), Arguments.of("{a:1.5} < {a:2}", true), Arguments.of("{a:1,b:2} > {a:1}", true),
+        Arguments.of("{b:1, a:2} < {a:3, b:0}", true), Arguments.of("[{a:1}] < [{a:2}]", true),
+        // The size decides first, then the keys, then the values
+        Arguments.of("{z:9} < {a:1,b:2}", true), Arguments.of("{a:1,b:2} < {z:9}", false), Arguments.of("{a:1} < {a:null,b:2}", true),
+        Arguments.of("{} < {a:null}", true), Arguments.of("{a:2,b:1} < {a:1,c:0}", true), Arguments.of("{a:2,b:1} > {a:1,c:0}", false),
+        Arguments.of("{a:null,b:1} < {a:1,c:0}", true), Arguments.of("{a:'x',b:1} < {a:1,c:0}", true),
+        Arguments.of("{a:1,c:0} > {a:1,b:'x'}", true), Arguments.of("{a:1} < {b:null}", true), Arguments.of("{a:1, b:null} < {a:2, c:1}", true),
+        Arguments.of("{a:1, b:(0.0/0.0)} < {a:2, b:1}", true));
   }
 
-  @Test
-  void anUnknownOrIncomparableValueMakesTheOrderingNull() {
-    assertThat(value("{a:'x'} < {a:1}")).isNull();
-    assertThat(value("{a:1} < {a:null}")).isNull();
-    assertThat(value("{a:null} >= {a:null}")).isNull();
-    assertThat(value("{a:null,b:1} < {a:1,b:2}")).isNull();
+  @ParameterizedTest(name = "{0}")
+  @MethodSource
+  void mapsAreOrderedByTheirSortedEntries(final String expression, final boolean expected) {
+    assertThat(value(expression)).isEqualTo(expected);
   }
 
+  // An unknown value, a NaN or two values of two types where the keys are the same leave the order unknown
+  @ParameterizedTest(name = "{0}")
+  @ValueSource(strings = { "{a:'x'} < {a:1}", "{a:1} < {a:null}", "{a:null} >= {a:null}", "{a:null,b:1} < {a:1,b:2}",
+      "{a:(0.0/0.0)} < {a:1}", "{a:1} >= {a:(0.0/0.0)}", "{a:{b:(0.0/0.0)}} > {a:{b:1}}", "[{a:null}] < [{a:1}]" })
+  void anUnknownOrIncomparableValueMakesTheOrderingNull(final String expression) {
+    assertThat(value(expression)).isNull();
+  }
+
+  // A Java parameter map may hold two keys of one text (1 and '1'): they must stay two entries, never one, nor make the comparison throw
   @Test
-  void theSizeDecidesFirstThenTheKeysThenTheValues() {
-    final Object[][] rows = { { "{z:9} < {a:1,b:2}", true }, { "{a:1,b:2} < {z:9}", false }, { "{a:1} < {a:null,b:2}", true }, { "{} < {a:null}", true },
-        { "{a:2,b:1} < {a:1,c:0}", true }, { "{a:2,b:1} > {a:1,c:0}", false }, { "{a:null,b:1} < {a:1,c:0}", true }, { "{a:'x',b:1} < {a:1,c:0}", true },
-        { "{a:1,c:0} > {a:1,b:'x'}", true }, { "{a:1} < {b:null}", true }, { "{a:1, b:null} < {a:2, c:1}", true } };
-    for (final Object[] row : rows)
-      assertThat(value((String) row[0])).as((String) row[0]).isEqualTo(row[1]);
+  void twoKeysOfOneTextStayTwoEntries() {
+    final Map<Object, Object> mixed = new LinkedHashMap<>();
+    mixed.put(1, 1);
+    mixed.put("1", 1);
+    try (final ResultSet rs = database.query("opencypher", "RETURN $a > $b AS gt, $b < $a AS lt",
+        Map.of("a", Map.of("1", 1, "2", 1), "b", mixed))) {
+      final Result row = rs.next();
+      assertThat(row.<Object>getProperty("gt")).isEqualTo(true);
+      assertThat(row.<Object>getProperty("lt")).isEqualTo(true);
+    }
   }
 
   private Object value(final String expression) {
