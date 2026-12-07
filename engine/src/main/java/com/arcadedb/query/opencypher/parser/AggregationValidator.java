@@ -64,6 +64,13 @@ final class AggregationValidator {
           final WithClause withClause = entry.getTypedClause();
           if (withClause.getWhereClause() != null)
             checkAggregationInWhere(withClause.getWhereClause());
+        } else if (entry.getType() == ClauseEntry.ClauseType.UNWIND) {
+          // The list of an UNWIND is evaluated once per incoming row, with no group to fold: UNWIND collect(n.id) AS m answered
+          // no row and UNWIND [count(*)] AS x answered 1 for every row. Neo4j refuses it (issue #14327)
+          final UnwindClause unwindClause = entry.getTypedClause();
+          if (unwindClause.getListExpression() != null && unwindClause.getListExpression().containsAggregation())
+            throw new CommandParsingException(
+                "InvalidAggregation: Aggregation functions are not allowed in UNWIND, project the aggregate in a WITH before it");
         }
       }
     }
