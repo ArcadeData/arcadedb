@@ -31,7 +31,6 @@ import com.arcadedb.query.opencypher.Labels;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.ast.CypherReferencedVariables;
 import com.arcadedb.query.opencypher.ast.Direction;
-import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.NodePattern;
 import com.arcadedb.query.opencypher.ast.QuantifiedPathPattern;
 import com.arcadedb.query.opencypher.ast.RelationshipPattern;
@@ -664,15 +663,7 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
   private List<String> resolveLabels(final NodePattern pattern, final Result input) {
     if (!pattern.hasDynamicLabels())
       return pattern.getLabels();
-
-    final List<String> labels = new ArrayList<>(pattern.getLabels());
-    // (n:A|$([])) is A OR the empty conjunction: every node (issue #12338). Every operand is still evaluated, so a value that
-    // is not a label is the same type error whatever the order of the operands
-    boolean emptyDisjunct = false;
-    for (final Expression dynamicLabel : pattern.getDynamicLabels())
-      if (!Labels.appendDynamicMatchLabels(labels, dynamicLabelEvaluator.evaluate(dynamicLabel, input, context)))
-        emptyDisjunct = true;
-    return emptyDisjunct && pattern.isLabelDisjunction() ? List.of() : labels;
+    return DynamicNodeLabels.resolveForMatch(pattern, input, dynamicLabelEvaluator, context);
   }
 
   private Result buildRow(final Result input, final Vertex end, final List<Repetition> repetitions) {
