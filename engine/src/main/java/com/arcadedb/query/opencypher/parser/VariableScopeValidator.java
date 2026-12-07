@@ -278,8 +278,10 @@ final class VariableScopeValidator {
                 open.open();
             } else
               for (final CallClause.YieldItem item : callClause.getYieldItems()) {
-                // A yielded column binds a new name: one already bound was silently replaced on every row (issue #13880)
-                checkNotAlreadyDeclared(item.getOutputName(), scope);
+                // A yielded column binds a new name: one already bound was silently replaced on every row (issue #13880). The
+                // binding variable of a SEARCH clause is the exception: a bound one restricts the search, it is not rebound
+                if (!(callClause instanceof SearchCallClause search && item.getOutputName().equals(search.getVariable())))
+                  checkNotAlreadyDeclared(item.getOutputName(), scope);
                 scope.add(item.getOutputName());
               }
             if (callClause.getYieldWhere() != null)
