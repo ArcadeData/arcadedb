@@ -213,7 +213,8 @@ public class RID implements Identifiable, Comparable<Object>, Serializable {
       return false;
 
     final RID o = ((Identifiable) obj).getIdentity();
-    if (bucketId != o.bucketId || offset != o.offset)
+    // A RECORD THAT WAS NOT SAVED YET IS AN Identifiable WITH NO RID
+    if (o == null || bucketId != o.bucketId || offset != o.offset)
       return false;
 
     // A negative offset means "no record": the bucket/offset pair is then a type marker rather than an address, so
