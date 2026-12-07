@@ -51,9 +51,10 @@ public class ConvertToInteger extends AbstractConvertFunction {
     if (args[0] == null)
       return null;
 
-    if (args[0] instanceof Number) {
-      return ((Number) args[0]).longValue();
-    }
+    if (args[0] instanceof Number number)
+      // convert.toInteger() answers null for a value it cannot convert, so an exact integer past the long range is null, not its
+      // low 64 bits (issue #14645)
+      return ToIntegerFunction.isExactBeyondLongRange(number) ? null : number.longValue();
 
     if (args[0] instanceof Boolean b) {
       return b ? 1L : 0L;
