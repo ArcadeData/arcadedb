@@ -702,6 +702,10 @@ final class MatchStepBuilder {
       final AbstractExecutionStep currentStep, final CommandContext context, final Set<String> boundVariables) {
     final Set<String> matchVariables = new HashSet<>();
     for (final PathPattern pathPattern : matchClause.getPathPatterns()) {
+      // No pattern is built for this clause, so the refusal shortestPath() gives a relationship variable bound before it, a
+      // query error that no empty answer may hide, is asked here (issue #13944)
+      if (pathPattern instanceof ShortestPathPattern shortestPathPattern)
+        ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, boundVariables, matchVariables);
       if (pathPattern.hasPathVariable())
         matchVariables.add(pathPattern.getPathVariable());
       for (final NodePattern node : pathPattern.getNodes())
