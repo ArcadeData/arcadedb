@@ -173,7 +173,16 @@ public class MutablePage extends BasePage implements TrackableContent {
   }
 
   public MutablePage(final PageId pageId, final int size) {
-    this(pageId, size, new byte[size], 0, 0);
+    this(pageId, size, 0);
+  }
+
+  /**
+   * A zero-filled page written over an image of version {@code version} that is still in the file, for a writer that reuses a
+   * page number it gave up (issue #14462: an LSM compaction round rolled back, whose pages the next round writes again). A
+   * page made at version 0 there is refused by the version check as a concurrent modification.
+   */
+  public MutablePage(final PageId pageId, final int size, final int version) {
+    this(pageId, size, new byte[size], version, 0);
     // A zero-filled page holds no record, so it has no hole: formatting it is not a write that could leave one.
     final boolean previous = beginPackedWrite();
     try {
