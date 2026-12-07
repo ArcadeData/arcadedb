@@ -28,6 +28,8 @@ import com.arcadedb.function.FunctionRegistry;
 import com.arcadedb.function.StatelessFunction;
 import com.arcadedb.function.agg.PercentileContFunction;
 import com.arcadedb.function.agg.PercentileDiscFunction;
+import com.arcadedb.function.coll.ApocCollSum;
+import com.arcadedb.function.coll.CollSum;
 import com.arcadedb.function.procedure.Procedure;
 import com.arcadedb.function.procedure.ProcedureRegistry;
 import com.arcadedb.function.vector.VectorCreateFunction;
@@ -122,7 +124,9 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     // Verify same function is returned with or without prefix
     assertThat(CypherFunctionRegistry.get("apoc.text.indexOf")).isSameAs(CypherFunctionRegistry.get("text.indexOf"));
     assertThat(CypherFunctionRegistry.get("apoc.map.merge")).isSameAs(CypherFunctionRegistry.get("map.merge"));
-    assertThat(CypherFunctionRegistry.get("apoc.coll.sum")).isSameAs(CypherFunctionRegistry.get("coll.sum"));
+    // issue #13797: apoc.coll.sum is a function of its own (the sum of an empty list is null, as APOC answers it)
+    assertThat(CypherFunctionRegistry.get("apoc.coll.sum")).isExactlyInstanceOf(ApocCollSum.class);
+    assertThat(CypherFunctionRegistry.get("coll.sum")).isExactlyInstanceOf(CollSum.class);
     assertThat(CypherFunctionRegistry.get("apoc.math.round")).isSameAs(CypherFunctionRegistry.get("math.round"));
     assertThat(CypherFunctionRegistry.get("apoc.convert.toString")).isSameAs(CypherFunctionRegistry.get("convert.toString"));
     assertThat(CypherFunctionRegistry.get("apoc.number.format")).isSameAs(CypherFunctionRegistry.get("number.format"));
@@ -1517,8 +1521,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final var factory = new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance());
     final var fn = factory.getFunctionExecutor("vector.similarity.euclidean");
     final double sim = (Double) fn.execute(new Object[] { List.of(0.0, 0.0), List.of(3.0, 4.0) }, null);
-    // Distance = 5.0, similarity = 1/(1+5) = 1/6 ≈ 0.1667
-    assertThat(sim).isCloseTo(1.0 / 6.0, within(0.001));
+    // Distance = 5.0, Neo4j similarity = 1/(1+d^2) = 1/26 (#13450)
+    assertThat(sim).isCloseTo(1.0 / 26.0, within(1e-9));
   }
 
   // ===================== POINT.WITHINBBOX FUNCTION TESTS =====================
