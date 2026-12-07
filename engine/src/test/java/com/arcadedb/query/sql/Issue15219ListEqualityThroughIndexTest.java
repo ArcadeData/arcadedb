@@ -109,7 +109,8 @@ class Issue15219ListEqualityThroughIndexTest extends TestHelper {
   @Test
   void anInOfAComputedValueIsNotEvaluatedToPlanTheByItemIndex() {
     // the shape of a computed value is known only by invoking it, which planning must not do (issue #6179): the type is scanned
-    for (final String value : List.of("[['A'.toLowerCase()]]", "[[['a','b'].size()]]")) {
+    // the scalar one would be an item key: only the guard against evaluating it keeps it off the index
+    for (final String value : List.of("['A'.toLowerCase()]", "[['A'.toLowerCase()]]", "[[['a','b'].size()]]")) {
       assertThat(names("SELECT name FROM ByItem WHERE tags IN " + value)).as("ByItem tags IN " + value)
           .isEqualTo(names("SELECT name FROM NoIndex WHERE tags IN " + value));
       try (final ResultSet rs = database.query("sql", "EXPLAIN SELECT name FROM ByItem WHERE tags IN " + value)) {

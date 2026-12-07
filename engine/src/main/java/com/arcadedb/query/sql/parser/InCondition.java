@@ -692,6 +692,7 @@ public class InCondition extends BooleanExpression {
     if (left.isBaseIdentifier()) {
       if (info.getField().equals(left.getDefaultAlias().getStringValue())) {
         final boolean resolvable = rightMathExpression != null ? rightMathExpression.isEarlyCalculated(info.getContext()) : rightParam != null;
+        // everyValueIsAnItemKey reads the values, so it also marks the plan as valid for this binding only
         return resolvable && (!info.isIndexByItem() || everyValueIsAnItemKey(info));
       }
     }
