@@ -53,6 +53,7 @@ import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.OperationHeapLimit;
+import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
@@ -545,6 +546,9 @@ public class SubqueryStep extends AbstractExecutionStep {
         database.begin();
         final LabelReplacements.Snapshot labelReplacements =
             innerMayWrite && onError != SubqueryClause.OnError.FAIL ? LabelReplacements.of(context).copy() : null;
+        // ...and so do the write counters, which the body bumps as it writes: a batch rolled back wrote nothing (issue #14090)
+        final QueryStatistics statisticsBeforeBatch =
+            innerMayWrite && onError != SubqueryClause.OnError.FAIL ? context.getStatistics().copy() : null;
         // The plans of the bodies inherit the mark from this context while the batch runs (issue #13872)
         final boolean outermostBatch = context.getCachedValue(INSIDE_BATCH_KEY) == null;
         if (outermostBatch)
@@ -602,6 +606,8 @@ public class SubqueryStep extends AbstractExecutionStep {
           DeferredExistenceChecks.rolledBack(database);
           if (labelReplacements != null)
             LabelReplacements.of(context).restore(labelReplacements);
+          if (statisticsBeforeBatch != null)
+            context.getStatistics().restore(statisticsBeforeBatch);
           if (onError == SubqueryClause.OnError.BREAK)
             broken = true;
           final Map<String, Object> status = status(true, false, transactionId,
