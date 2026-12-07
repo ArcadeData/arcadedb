@@ -71,6 +71,16 @@ final class AggregationValidator {
           if (unwindClause.getListExpression() != null && unwindClause.getListExpression().containsAggregation())
             throw new CommandParsingException(
                 "InvalidAggregation: Aggregation functions are not allowed in UNWIND, project the aggregate in a WITH before it");
+        } else if (entry.getType() == ClauseEntry.ClauseType.CALL) {
+          // The arguments of a procedure call are evaluated once per incoming row, with no group to fold, and the WHERE after
+          // its YIELD filters rows as the one of a MATCH does. Neo4j refuses an aggregate in both (TCK Call1 [16], issue #14304)
+          final CallClause callClause = entry.getTypedClause();
+          if (callClause.getArguments() != null)
+            for (final Expression argument : callClause.getArguments())
+              if (argument != null && argument.containsAggregation())
+                throw new CommandParsingException(
+                    "InvalidAggregation: Procedure call cannot take an aggregating function as argument, please add a 'WITH' to your statement");
+          checkAggregationInWhere(callClause.getYieldWhere());
         }
       }
     }
