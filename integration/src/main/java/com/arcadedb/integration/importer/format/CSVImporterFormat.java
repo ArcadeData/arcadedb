@@ -1352,6 +1352,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     }
 
     parserSettings.setReadInputOnSeparateThread(false);
+    applyTrimText(parserSettings, settings);
 
     disableComments(parserSettings);
 
@@ -1437,8 +1438,14 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           break;
 
         if (line == 0 && header == null) {
-          // READ THE HEADER FROM FILE
-          fieldNames.addAll(Arrays.asList(row));
+          // READ THE HEADER FROM FILE. trimText GOVERNS VALUES, NOT COLUMN NAMES: WITH trimText = false THE PARSER KEEPS THE
+          // WHITESPACE OF "c0, c1" TOO, WHICH WOULD NAME THE PROPERTY " c1" AND BREAK EVERY LOOKUP BY NAME (-edgeFromField,
+          // -typeIdProperty, ...), SO THE NAMES ARE TRIMMED HERE AS THE PARSER DOES BY DEFAULT (ISSUE #14172)
+          if (settings.trimText)
+            fieldNames.addAll(Arrays.asList(row));
+          else
+            for (final String name : row)
+              fieldNames.add(name != null ? name.trim() : null);
           checkHeaderNames(fieldNames, headerSetting, false);
           LogManager.instance().log(this, Level.INFO, "Reading header from 1st line in data file: %s", null, Arrays.toString(row));
         } else {
@@ -1488,6 +1495,16 @@ public class CSVImporterFormat extends AbstractImporterFormat {
     return "CSV";
   }
 
+  /**
+   * {@code -trimText} (default true) decides whether the whitespace around an unquoted value is dropped. It was only read by the XML
+   * importer: for a CSV or TSV source the parser's own default (always trim) applied, so {@code trimText = false} was accepted and
+   * ignored and the whitespace of {@code " a "} could not be imported.
+   */
+  private static void applyTrimText(final CommonParserSettings<?> parserSettings, final ImporterSettings settings) {
+    parserSettings.setIgnoreLeadingWhitespaces(settings.trimText);
+    parserSettings.setIgnoreTrailingWhitespaces(settings.trimText);
+  }
+
   protected AbstractParser createCSVParser(final ImporterSettings settings) {
     final String delimiter = delimiterFor(settings);
 
@@ -1495,6 +1512,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
       final TsvParserSettings tsvParserSettings = new TsvParserSettings();
       tsvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", tsvParserSettings.getMaxColumns()));
       tsvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", tsvParserSettings.getMaxCharsPerColumn()));
+      applyTrimText(tsvParserSettings, settings);
       disableComments(tsvParserSettings);
       return new TsvParser(tsvParserSettings);
     } else {
@@ -1512,6 +1530,7 @@ public class CSVImporterFormat extends AbstractImporterFormat {
         applyDelimiter(csvParserSettings, delimiter);
       csvParserSettings.setMaxColumns(settings.getIntValue("maxProperties", csvParserSettings.getMaxColumns()));
       csvParserSettings.setMaxCharsPerColumn(settings.getIntValue("maxPropertySize", csvParserSettings.getMaxCharsPerColumn()));
+      applyTrimText(csvParserSettings, settings);
       // After setFormat() above, which brings the comment character of the detected format along.
       disableComments(csvParserSettings);
       return new CsvParser(csvParserSettings);
