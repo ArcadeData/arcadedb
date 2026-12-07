@@ -106,6 +106,15 @@ class CypherMergeThenCallCreateBarrierTest extends TestHelper {
   }
 
   @Test
+  void aBodyThatCreatesALabelLessNodeWithAMapIsNoReference() {
+    // in a body the bound names are not known: a named node with a map creates a node, which a MERGE by properties alone finds
+    final String query = "UNWIND range(1, " + ROWS + ") AS i MERGE (c {id: i % 4}) WITH i CALL { WITH i CREATE (n {id: 1}) } RETURN i";
+    assertThat(explain(query)).contains(EAGER);
+    assertThat(rows(query)).isEqualTo(ROWS);
+    assertThat(count("MATCH (n) WHERE n.id IS NOT NULL RETURN count(n) AS c")).isEqualTo(4L + ROWS);
+  }
+
+  @Test
   void aCreateAfterAMergeOfAnyNodeDoesNotFeedTheMergeOfLaterRows() {
     assertThat(rows("UNWIND range(1, " + ROWS + ") AS i MERGE (c) WITH i CALL { WITH i CREATE (:X) } RETURN i")).isEqualTo(ROWS);
     assertThat(count("MATCH (n) RETURN count(n) AS c")).as("one merged node and one created per row").isEqualTo(1L + ROWS);
