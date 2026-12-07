@@ -1551,6 +1551,32 @@ class AlgoEdgeDirectionAndWeightTest {
 
     // Regression: #13634
     /**
+     * A's outgoing total overflows with UNEQUAL weights (1e308 and 1.5e308): the overflowing row must still be shared 0.4/0.6, as
+     * it is for the same weights scaled down, not merely keep its rank.
+     */
+    @Test
+    void pageRankOfAnOverflowingRowWithUnequalWeightsKeepsItsShares() {
+      database.transaction(() -> {
+        final Vertex a = node("A"), b = node("B"), c = node("C"), d = node("D");
+        edge(a, b, 1e308);
+        edge(a, c, 1.5e308);
+        edge(b, d, 1.0);
+        edge(c, d, 1.0);
+      });
+
+      final Map<RID, Double> overflowing = pageRank("w");
+      final Map<RID, Double> reference = pageRank("u");
+      assertThat(overflowing).hasSize(4).isEqualTo(reference);
+      final Map<String, Double> byName = new HashMap<>();
+      for (final Map.Entry<RID, Double> e : overflowing.entrySet())
+        byName.put(e.getKey().asVertex().getString("name"), e.getValue());
+      // B and C receive nothing but A's shares, plus the same teleport term
+      assertThat(byName.get("C")).isGreaterThan(byName.get("B"));
+      assertThat(overflowing.values().stream().mapToDouble(Double::doubleValue).sum()).isCloseTo(1.0, within(1e-9));
+    }
+
+    // Regression: #13634
+    /**
      * 1e308 overflows the total weight {@code 2m}; 1e155 keeps every sum finite but overflows the product of two degrees in the
      * gain; 4e307 overflows only the total.
      */
