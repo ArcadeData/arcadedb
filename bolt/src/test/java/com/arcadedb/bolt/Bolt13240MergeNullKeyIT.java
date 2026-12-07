@@ -85,8 +85,10 @@ public class Bolt13240MergeNullKeyIT extends BaseBoltServerTest {
     }
   }
 
+  // Issue #13844: Neo4j answers SemanticError whether the null is a literal or arrives at run time, never SyntaxError or ArgumentError
   private static void assertRefused(final Session s, final String cypher, final Map<String, Object> params) {
     assertThatThrownBy(() -> s.run(cypher, params).consume()).as(cypher).isInstanceOf(ClientException.class)
-        .hasMessageContaining("MergeReadOwnWrites");
+        .hasMessageContaining("MergeReadOwnWrites")
+        .satisfies(e -> assertThat(((ClientException) e).code()).as(cypher).isEqualTo(BoltErrorCodes.SEMANTIC_ERROR));
   }
 }
