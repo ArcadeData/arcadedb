@@ -90,6 +90,22 @@ class MatchSelfAliasDepthWhereRootTest extends TestHelper {
         .containsExactly("a", "b", "c");
   }
 
+  @Test
+  void aDepthWhereThatAlsoReadsAnAliasOfAnotherSubPattern() {
+    // the $matched read keeps the sub-pattern of n after the one of x, the $depth read stays with the hop
+    assertThat(rows("MATCH {type: V, as: x, where: (name = 'a')}, {type: V, as: n}.out(){as: n, maxDepth: 3,"
+        + " where: ($depth > 0 and $matched.x.name = 'a')} RETURN x.name AS x, n.name AS n"))
+        .containsExactly("a,a", "a,b", "a,c");
+  }
+
+  @Test
+  void aDepthWhereThatAlsoReadsAnAliasOfTheSamePattern() {
+    // the self hop of n reads x, so it runs only once x is bound
+    assertThat(rows("MATCH {type: V, as: x, where: (name = 'a')}.out(){as: n}.out(){as: n, maxDepth: 3,"
+        + " where: ($depth > 0 and $matched.x.name = 'a')} RETURN x.name AS x, n.name AS n"))
+        .containsExactly("a,b");
+  }
+
   private List<String> rows(final String match) {
     final List<String> out = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", match)) {
