@@ -63,8 +63,7 @@ class CompactIndexKeepsProductQuantizationReusableTest {
     FileUtils.deleteRecursively(new File(DB_PATH));
     final Random rng = new Random(7);
 
-    try (final DatabaseFactory factory = new DatabaseFactory(DB_PATH)) {
-      final Database db = factory.create();
+    try (final DatabaseFactory factory = new DatabaseFactory(DB_PATH); final Database db = factory.create()) {
       db.transaction(() -> {
         final DocumentType t = db.getSchema().createDocumentType("Doc");
         t.createProperty("id", Type.INTEGER);
@@ -78,7 +77,6 @@ class CompactIndexKeepsProductQuantizationReusableTest {
       waitForGraph(db);
       db.command("sql", "COMPACT INDEX `Doc[embedding]`");
       waitForGraph(db);
-      db.close();
     }
 
     assertThat(orphanedProductQuantizationFiles())
@@ -87,8 +85,7 @@ class CompactIndexKeepsProductQuantizationReusableTest {
     assertThat(productQuantizationFiles()).as("the compaction persisted the PQ of its graph").hasSize(1);
 
     for (int open = 1; open <= 2; open++) {
-      try (final DatabaseFactory factory = new DatabaseFactory(DB_PATH)) {
-        final Database db = factory.open();
+      try (final DatabaseFactory factory = new DatabaseFactory(DB_PATH); final Database db = factory.open()) {
         final TypeIndex idx = (TypeIndex) db.getSchema().getIndexByName("Doc[embedding]");
         final LSMVectorIndex lsm = (LSMVectorIndex) idx.getIndexesOnBuckets()[0];
 
@@ -103,16 +100,13 @@ class CompactIndexKeepsProductQuantizationReusableTest {
         assertThat(lsm.getStats().get("graphRebuildCount"))
             .as("open %d rebuilt the graph: the PQ the compaction persisted was not found under the name of the data file", open)
             .isEqualTo(0L);
-        db.close();
       }
       assertThat(orphanedProductQuantizationFiles()).as("open %d", open).isEmpty();
     }
 
-    try (final DatabaseFactory factory = new DatabaseFactory(DB_PATH)) {
-      final Database db = factory.open();
+    try (final DatabaseFactory factory = new DatabaseFactory(DB_PATH); final Database db = factory.open()) {
       db.command("sql", "DROP INDEX `Doc[embedding]`");
       assertThat(productQuantizationFiles()).as("DROP INDEX must take the PQ file of the index").isEmpty();
-      db.close();
     }
   }
 
@@ -124,6 +118,7 @@ class CompactIndexKeepsProductQuantizationReusableTest {
   private static void waitForGraph(final Database db, final LSMVectorIndex lsm) {
     for (int i = 0; i < 600 && lsm.getStats().get("graphNodeCount") == 0L; i++)
       try { Thread.sleep(50); } catch (final InterruptedException ignored) { break; }
+    assertThat(lsm.getStats().get("graphNodeCount")).as("the graph of the index was never built or loaded").isGreaterThan(0L);
   }
 
   private static List<String> productQuantizationFiles() {
