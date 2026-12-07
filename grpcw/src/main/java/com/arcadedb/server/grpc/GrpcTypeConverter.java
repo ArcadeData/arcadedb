@@ -23,6 +23,7 @@ import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.log.LogManager;
 import com.arcadedb.query.opencypher.traversal.TraversalPath;
+import com.arcadedb.utility.NumberUtils;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Timestamp;
 
@@ -49,6 +50,25 @@ import java.util.logging.Level;
 class GrpcTypeConverter {
   // The classes toGrpcString() has reported, so each is logged once per process rather than once per value
   private static final Set<Class<?>> REPORTED_STRING_FALLBACKS = ConcurrentHashMap.newKeySet();
+
+  /**
+   * The widest scale, in either direction, a {@code decimal_value} may carry. {@link GrpcDecimal#getScale()} is a bare int32 and a
+   * BigDecimal of a large scale is a few bytes, but any arithmetic with it ({@code select :x + 1}) builds 10^scale, which costs
+   * seconds of CPU at 10^7 and minutes at 10^8 for a request of a dozen bytes. The HTTP API refuses a JSON number whose exponent is
+   * beyond 1,000 or that is longer than 1,000 characters ({@code JSONObject.parseNumber}); the widest number it accepts has up to
+   * 1,000 digits after the point and an exponent of up to 1,000, so the bound here covers both. It is
+   * {@link NumberUtils#MAX_DECIMAL_SCALE}, the bound the engine reads decimal text with, so a decimal has one width whichever
+   * protocol it arrives through.
+   */
+  static final int MAX_DECIMAL_SCALE          = NumberUtils.MAX_DECIMAL_SCALE;
+  /** The longest {@code unscaled_bytes} a {@code decimal_value} may carry: 512 bytes hold the 1,000 digits of the widest JSON number. */
+  static final int MAX_DECIMAL_UNSCALED_BYTES = 512;
+  /**
+   * The longest text a decimal may arrive as. Parsing the digits is quadratic in their number, so megabytes of them cost what a
+   * wide scale costs. The widest {@code decimal_value} accepted above is about 3,250 characters in plain notation (1,234 digits
+   * followed by the 2,000 zeros of a scale of -2,000). It is {@link NumberUtils#MAX_DECIMAL_TEXT_LENGTH}, the engine's bound.
+   */
+  static final int MAX_DECIMAL_TEXT_LENGTH    = NumberUtils.MAX_DECIMAL_TEXT_LENGTH;
 
   private GrpcTypeConverter() {
     // Utility class - prevent instantiation
@@ -156,6 +176,18 @@ class GrpcTypeConverter {
   }
 
   /**
+   * As {@link #toGrpcValue(Object)} for the value of a facet bucket, which sits one message deeper in its response than the value
+   * of a row or of a hit does ({@link GrpcEncodingBudget#FACET_VALUE_DEPTH}): its nesting is counted from there (issue #14141).
+   */
+  static GrpcValue toGrpcFacetValue(final Object o) {
+    // a scalar is a message of its own, and the deepest one (a decimal, a timestamp) is far from the limit at this depth
+    final GrpcValue scalar = toGrpcScalar(o);
+    if (scalar != null)
+      return scalar;
+    return toGrpcValue(o, GrpcEncodingBudget.ofDefault().valuesAt(GrpcEncodingBudget.FACET_VALUE_DEPTH));
+  }
+
+  /**
    * As {@link #toGrpcValue(Object)}, charging every value it encodes to {@code budget}, which the caller shares between the
    * values of one outgoing message.
    */
@@ -242,33 +274,71 @@ class GrpcTypeConverter {
    * that asked for it with {@link GrpcPackedArrays#HEADER}, and as a list otherwise (issue #11714).
    * <p>
    * Each element is encoded by {@code element} as it is reached, and charged to {@code budget} there (the map keys here), so the
-   * encoding stops once the message would be larger than the budget allows.
+   * encoding stops once the message would be larger than the budget allows. The nesting is counted here too, around the elements
+   * of each container this method opens, so the encoding stops as well once a value would sit deeper than a client reads
+   * (issue #14141). A {@code float[]}, {@code double[]}, {@code int[]} or {@code long[]} sent as a list is encoded without
+   * {@code element}, so it is charged here, one value per element, before its first element is built (issue #13257).
    */
   static GrpcValue toGrpcContainer(final Object o, final Function<Object, GrpcValue> element, final GrpcEncodingBudget budget) {
     if (o instanceof Map<?, ?> map) {
       final GrpcMap.Builder mb = GrpcMap.newBuilder();
-      for (final Map.Entry<?, ?> entry : map.entrySet()) {
-        final String key = String.valueOf(entry.getKey());
-        budget.charge(key.length());
-        mb.putEntries(key, element.apply(entry.getValue()));
+      budget.descend(GrpcEncodingBudget.MAP_LEVELS);
+      try {
+        for (final Map.Entry<?, ?> entry : map.entrySet()) {
+          final String key = String.valueOf(entry.getKey());
+          budget.charge(key.length());
+          mb.putEntries(key, element.apply(entry.getValue()));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.MAP_LEVELS);
       }
       return GrpcValue.newBuilder().setMapValue(mb.build()).build();
     }
 
     if (o instanceof Iterable<?> iterable)
-      return toGrpcList(iterable.iterator(), element);
+      return toGrpcList(iterable.iterator(), element, budget);
     if (o instanceof Iterator<?> iterator)
-      return toGrpcList(iterator, element);
+      return toGrpcList(iterator, element, budget);
 
     if (o.getClass().isArray()) {
       if (o instanceof float[] floats && GrpcPackedArraysInterceptor.requested())
-        return GrpcPackedArrays.encode(floats);
+        return budget.placed(GrpcPackedArrays.encode(floats));
       if (o instanceof double[] doubles && GrpcPackedArraysInterceptor.requested())
-        return GrpcPackedArrays.encode(doubles);
+        return budget.placed(GrpcPackedArrays.encode(doubles));
       final GrpcList.Builder lb = GrpcList.newBuilder();
-      final int len = Array.getLength(o);
-      for (int i = 0; i < len; i++)
-        lb.addValues(element.apply(Array.get(o, i)));
+      // The numeric arrays a vector is (issue #13257) go element by element without Array.get's boxing, and without the builder
+      // toGrpcScalar makes per element: a 1,024-dimension embedding is 1,024 messages, so each object saved is paid a thousand times
+      // per row. Each element is the value toGrpcScalar answers for the boxed one: float_value, double_value, int32_value, int64_value.
+      // These arms never call element, which is where the budget is charged for every other element, so each array is charged
+      // here what its elements would be (one value each), before the first one is built: a result of vectors is refused at the
+      // ceiling, not after it has been encoded in full. The nesting is counted around the elements too (issue #14141).
+      final GrpcValue.Builder scalar = GrpcValue.newBuilder();
+      budget.descend(GrpcEncodingBudget.LIST_LEVELS);
+      try {
+        if (o instanceof float[] floats) {
+          chargeElements(budget, floats.length);
+          for (final float v : floats)
+            lb.addValues(scalar.setFloatValue(v).build());
+        } else if (o instanceof double[] doubles) {
+          chargeElements(budget, doubles.length);
+          for (final double v : doubles)
+            lb.addValues(scalar.setDoubleValue(v).build());
+        } else if (o instanceof int[] ints) {
+          chargeElements(budget, ints.length);
+          for (final int v : ints)
+            lb.addValues(scalar.setInt32Value(v).build());
+        } else if (o instanceof long[] longs) {
+          chargeElements(budget, longs.length);
+          for (final long v : longs)
+            lb.addValues(scalar.setInt64Value(v).build());
+        } else {
+          final int len = Array.getLength(o);
+          for (int i = 0; i < len; i++)
+            lb.addValues(element.apply(Array.get(o, i)));
+        }
+      } finally {
+        budget.ascend(GrpcEncodingBudget.LIST_LEVELS);
+      }
       // a primitive numeric array keeps its class on the client (issue #12189)
       final GrpcValue.Builder vb = GrpcValue.newBuilder().setListValue(lb.build());
       final String logicalType = GrpcArrayCodec.logicalTypeOf(o);
@@ -280,10 +350,28 @@ class GrpcTypeConverter {
     return null;
   }
 
-  private static GrpcValue toGrpcList(final Iterator<?> iterator, final Function<Object, GrpcValue> element) {
+  /**
+   * What the elements of a numeric array cost: one value each, and the first one meets the depth limit as every value an encoder
+   * writes does ({@link GrpcEncodingBudget#chargeValue()}), because these arms never call {@code element}, where that happens for
+   * every other element. An empty array at the last level is still sent.
+   */
+  private static void chargeElements(final GrpcEncodingBudget budget, final int length) {
+    if (length == 0)
+      return;
+    budget.chargeValue();
+    budget.charge((long) (length - 1) * GrpcEncodingBudget.VALUE_COST);
+  }
+
+  private static GrpcValue toGrpcList(final Iterator<?> iterator, final Function<Object, GrpcValue> element,
+      final GrpcEncodingBudget budget) {
     final GrpcList.Builder lb = GrpcList.newBuilder();
-    while (iterator.hasNext())
-      lb.addValues(element.apply(iterator.next()));
+    budget.descend(GrpcEncodingBudget.LIST_LEVELS);
+    try {
+      while (iterator.hasNext())
+        lb.addValues(element.apply(iterator.next()));
+    } finally {
+      budget.ascend(GrpcEncodingBudget.LIST_LEVELS);
+    }
     return GrpcValue.newBuilder().setListValue(lb.build()).build();
   }
 
@@ -367,9 +455,48 @@ class GrpcTypeConverter {
    * {@code unscaled} sint64 field (issue #5046, COR-10).
    */
   static BigDecimal toBigDecimal(final GrpcDecimal d) {
+    if (d.getScale() > MAX_DECIMAL_SCALE || d.getScale() < -MAX_DECIMAL_SCALE)
+      throw new IllegalArgumentException("A decimal_value scale of " + d.getScale() + " is out of range: its magnitude must not exceed "
+          + MAX_DECIMAL_SCALE + ", the bound the HTTP API applies to the exponent of a JSON number");
+    if (d.getUnscaledBytes().size() > MAX_DECIMAL_UNSCALED_BYTES)
+      throw new IllegalArgumentException("A decimal_value of " + d.getUnscaledBytes().size() + " unscaled bytes is out of range: it must not exceed "
+          + MAX_DECIMAL_UNSCALED_BYTES + " bytes (about 1,000 digits), the bound the HTTP API applies to a JSON number");
+    return toUnboundedBigDecimal(d);
+  }
+
+  /**
+   * {@link #toBigDecimal} without its bounds, for a {@code decimal_value} the server itself encoded: the bounds are for what a
+   * client sends, and a record may hold a decimal beyond them that reached it another way. Describing such a value in a log line
+   * must not fail the statement that returns it.
+   */
+  static BigDecimal toUnboundedBigDecimal(final GrpcDecimal d) {
     final BigInteger unscaled = d.getUnscaledBytes().isEmpty()
         ? BigInteger.valueOf(d.getUnscaled())
         : new BigInteger(d.getUnscaledBytes().toByteArray());
     return new BigDecimal(unscaled, d.getScale());
+  }
+
+  /**
+   * Reads a decimal that arrived as text, within the bounds {@link #toBigDecimal} applies to a {@code decimal_value}: the text is
+   * no longer than {@link #MAX_DECIMAL_TEXT_LENGTH}, checked before any digit is parsed, and its scale is within
+   * {@link #MAX_DECIMAL_SCALE}. Text that is not a number is a {@link NumberFormatException}, as it always was.
+   */
+  static BigDecimal parseBoundedDecimal(final String text) {
+    if (text.length() > MAX_DECIMAL_TEXT_LENGTH)
+      throw new IllegalArgumentException("A decimal of " + text.length() + " characters is out of range: it must not exceed "
+          + MAX_DECIMAL_TEXT_LENGTH + " characters");
+    return requireBoundedScale(new BigDecimal(text));
+  }
+
+  /**
+   * Refuses a decimal whose scale is beyond {@link #MAX_DECIMAL_SCALE}, the bound {@link #toBigDecimal} applies to a
+   * {@code decimal_value}, for a decimal that arrived as text: the arithmetic of a statement rescales an operand to the other's
+   * scale, which is a number of 10^scale.
+   */
+  static BigDecimal requireBoundedScale(final BigDecimal value) {
+    if (value.scale() > MAX_DECIMAL_SCALE || value.scale() < -MAX_DECIMAL_SCALE)
+      throw new IllegalArgumentException("A decimal of scale " + value.scale() + " is out of range: its magnitude must not exceed "
+          + MAX_DECIMAL_SCALE + ", the bound the HTTP API applies to the exponent of a JSON number");
+    return value;
   }
 }

@@ -583,6 +583,35 @@ class RunningQueryTest {
       }
     }
 
+    /** Issue #13924: a WHERE with no YIELD reads any column and answers the default ones, as the bare command does. */
+    @Test
+    void showTransactionsWithAWhereAnswersTheDefaultColumns() {
+      final RunningQueryRegistry registry = newRegistry();
+      final List<String> defaults = List.of("database", "transactionId", "currentQueryId", "connectionId", "clientAddress", "username",
+          "currentQuery", "startTime", "status", "elapsedTime");
+
+      final List<Result> bare = cypherAs(registry, "root", "SHOW TRANSACTIONS", Map.of());
+      assertThat(bare).hasSize(1);
+      assertThat(bare.getFirst().getPropertyNames()).containsExactlyElementsOf(defaults);
+
+      final List<Result> byUser = cypherAs(registry, "root", "SHOW TRANSACTIONS WHERE username = 'root'", Map.of());
+      assertThat(byUser).hasSize(1);
+      assertThat(byUser.getFirst().getPropertyNames()).containsExactlyElementsOf(defaults);
+
+      // the WHERE reads a column that is not a default one, and only the default ones come back
+      final List<Result> byProtocol = cypherAs(registry, "root", "SHOW TRANSACTIONS WHERE protocol = 'test' AND language = 'opencypher'",
+          Map.of());
+      assertThat(byProtocol).hasSize(1);
+      assertThat(byProtocol.getFirst().getPropertyNames()).containsExactlyElementsOf(defaults);
+      assertThat(cypherAs(registry, "root", "SHOW TRANSACTIONS WHERE protocol = 'no-such-protocol'", Map.of())).isEmpty();
+
+      // a YIELD keeps choosing its own columns
+      final List<Result> yielded = cypherAs(registry, "root", "SHOW TRANSACTIONS YIELD protocol, username WHERE username = 'root'",
+          Map.of());
+      assertThat(yielded).hasSize(1);
+      assertThat(yielded.getFirst().getPropertyNames()).containsExactly("protocol", "username");
+    }
+
     @Test
     void terminateTransactionsStopsTheStatementOnlyForWhoMaySeeIt() throws Exception {
       final RunningQueryRegistry registry = newRegistry();

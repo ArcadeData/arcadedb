@@ -38,7 +38,7 @@ import java.util.List;
  * statement ran, with no error, and the node was created without the label (in the {@code ~NO_LABEL~} type), where
  * {@code SET}, {@code REMOVE}, {@code MATCH} and {@code WHERE} resolved the same expression. The value contract and the checks
  * are those of {@code SET n:$(expr)} ({@link Labels#appendDynamicLabels}): a string is one label, a list of strings is that
- * many, {@code null} contributes nothing, anything else fails the statement.
+ * many, anything else - {@code null} included - fails the statement (issue #13983).
  */
 final class DynamicNodeLabels {
   private DynamicNodeLabels() {

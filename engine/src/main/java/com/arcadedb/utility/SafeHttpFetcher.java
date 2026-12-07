@@ -20,7 +20,9 @@ package com.arcadedb.utility;
 
 import com.arcadedb.ContextConfiguration;
 import com.arcadedb.GlobalConfiguration;
+import com.arcadedb.query.sql.executor.WorkGuard;
 
+import java.io.BufferedInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -32,6 +34,13 @@ import java.net.URLConnection;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.util.Locale;
+import java.util.Objects;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -78,6 +87,11 @@ public class SafeHttpFetcher {
   public static final int DEFAULT_MAX_REDIRECTS      = 5;
   public static final int DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
   public static final int DEFAULT_READ_TIMEOUT_MS    = 30_000;
+
+  /** How long a statement waits for the source between two checks of its guard. */
+  private static final long GUARDED_WAIT_SLICE_MS = 100L;
+  /** The most a read made for a statement takes from the connection in one call. */
+  private static final int  GUARDED_READ_SIZE     = 8192;
 
   private SafeHttpFetcher() {
   }
@@ -225,6 +239,172 @@ public class SafeHttpFetcher {
     }
 
     throw new SecurityException(context + ": exceeded the maximum number of redirects (" + maxRedirects + ")");
+  }
+
+  /**
+   * {@link #open(String, Predicate, String, ContextConfiguration)} followed by {@link #body}, for a fetch made by a
+   * statement: it ends at the statement's deadline or termination.
+   * <p>
+   * When {@code guard} can abort, the calls that may wait for the source run on a virtual thread, whose socket
+   * operations an interrupt closes (JEP 444), while the calling thread waits in slices and checks {@code guard} between
+   * two. The interrupted thread exists for that one call and touches the connection and nothing else, so no database
+   * file is ever interrupted. With a guard that can never abort the fetch runs on the calling thread.
+   *
+   * @return the response body, with a read that times out reported as {@link #body} reports it
+   */
+  public static InputStream openBody(final String url, final Predicate<InetAddress> blocked, final String context,
+      final ContextConfiguration configuration, final WorkGuard guard) throws IOException {
+    if (!guard.canAbort())
+      return body(open(url, blocked, context, configuration), context);
+
+    // open() pins the name resolution of the thread it runs on, so the pin goes with the call
+    final InputStream in = awaitGuarded(guard, new CompletableFuture<>(),
+        () -> body(open(url, blocked, context, configuration), context), SafeHttpFetcher::closeQuietly);
+    // Buffered, so a decompressor reading a few hundred bytes at a time does not cost a wait for each of them
+    return new BufferedInputStream(new GuardedInputStream(in, guard), GUARDED_READ_SIZE);
+  }
+
+  /**
+   * Makes {@code call} on a virtual thread and waits for it, checking {@code guard} while waiting.
+   *
+   * @param answer  completed with the outcome of the call. It is left cancelled when this method gave up on a call still
+   *                running, which then still owns whatever it works on
+   * @param discard receives, on the thread of the call, the result of a call nobody waits for anymore (null if it failed)
+   */
+  private static <T> T awaitGuarded(final WorkGuard guard, final CompletableFuture<T> answer, final Callable<T> call,
+      final Consumer<T> discard) throws IOException {
+    guard.check();
+
+    final Thread worker = Thread.ofVirtual().name("ArcadeDB-RemoteFetch").start(() -> {
+      T result = null;
+      Throwable failure = null;
+      try {
+        result = call.call();
+      } catch (final Throwable t) {
+        failure = t;
+      }
+      if (!(failure == null ? answer.complete(result) : answer.completeExceptionally(failure)))
+        discard.accept(result);
+    });
+
+    boolean received = false;
+    // An interrupt of this thread does not stop a statement, as it does not stop a blocking read: the flag is given back
+    boolean interrupted = false;
+    try {
+      while (true) {
+        try {
+          final T result = answer.get(Math.max(1L, Math.min(GUARDED_WAIT_SLICE_MS, guard.millisToDeadline())),
+              TimeUnit.MILLISECONDS);
+          received = true;
+          return result;
+        } catch (final TimeoutException e) {
+          guard.check();
+        } catch (final InterruptedException e) {
+          interrupted = true;
+          guard.check();
+        }
+      }
+    } catch (final ExecutionException e) {
+      // The failure of the call, raised as if the call had been made on this thread
+      if (e.getCause() instanceof final IOException failure)
+        throw failure;
+      if (e.getCause() instanceof final RuntimeException failure)
+        throw failure;
+      if (e.getCause() instanceof final Error failure)
+        throw failure;
+      throw new IOException(e.getCause());
+    } finally {
+      if (!received) {
+        if (answer.cancel(false))
+          worker.interrupt();
+        else if (!answer.isCompletedExceptionally())
+          // Answered just as this thread stopped waiting
+          discard.accept(answer.join());
+      }
+      if (interrupted)
+        Thread.currentThread().interrupt();
+    }
+  }
+
+  private static void closeQuietly(final InputStream in) {
+    if (in != null)
+      try {
+        in.close();
+      } catch (final IOException ignored) {
+        // Nobody reads this stream anymore
+      }
+  }
+
+  /**
+   * The body of a fetch made by a statement. Data that has already arrived is read on the calling thread; a read that has
+   * to wait for the source is made through {@link #awaitGuarded}.
+   */
+  private static final class GuardedInputStream extends FilterInputStream {
+    private final WorkGuard guard;
+    private       byte[]    received;
+    /** A read given up on is still running: the stream belongs to it, and it closes the stream when it returns. */
+    private       boolean   handedOver;
+
+    private GuardedInputStream(final InputStream in, final WorkGuard guard) {
+      super(in);
+      this.guard = guard;
+    }
+
+    @Override
+    public int read() throws IOException {
+      final byte[] single = new byte[1];
+      return read(single, 0, 1) == 1 ? single[0] & 0xFF : -1;
+    }
+
+    @Override
+    public int read(final byte[] b, final int off, final int len) throws IOException {
+      Objects.checkFromIndexSize(off, len, b.length);
+      if (handedOver)
+        throw new IOException("Stream closed");
+
+      guard.check();
+      // What has already arrived is read without waiting, so it is read here
+      if (len == 0 || in.available() > 0)
+        return in.read(b, off, len);
+
+      // Not into the caller's array: a read given up on may still complete, and the array is the caller's again by then
+      if (received == null)
+        received = new byte[GUARDED_READ_SIZE];
+      final byte[] into = received;
+      final int max = Math.min(len, into.length);
+
+      final CompletableFuture<Integer> answer = new CompletableFuture<>();
+      try {
+        final int read = awaitGuarded(guard, answer, () -> in.read(into, 0, max), ignored -> closeQuietly(in));
+        if (read > 0)
+          System.arraycopy(into, 0, b, off, read);
+        return read;
+      } finally {
+        handedOver = answer.isCancelled();
+      }
+    }
+
+    @Override
+    public long skip(final long n) throws IOException {
+      // Through read(), so a skip that has to wait for the source is guarded too
+      return n <= 0 ? 0 : Math.max(0, read(new byte[(int) Math.min(n, GUARDED_READ_SIZE)]));
+    }
+
+    @Override
+    public int available() throws IOException {
+      return handedOver ? 0 : in.available();
+    }
+
+    @Override
+    public boolean markSupported() {
+      return false;
+    }
+
+    @Override
+    public void close() throws IOException {
+      if (!handedOver)
+        in.close();
+    }
   }
 
   /**
