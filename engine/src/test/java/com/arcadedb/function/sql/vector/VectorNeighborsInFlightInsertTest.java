@@ -181,6 +181,35 @@ class VectorNeighborsInFlightInsertTest {
     });
   }
 
+  /**
+   * A delete commit in flight, for a record whose vector is still in the delta buffer (committed after the graph was built): the
+   * replay does not drop the entry, so the record is still found while the delete is in flight, and the publication drops it, so
+   * it is no longer found once the commit has concluded.
+   */
+  @Test
+  @Timeout(value = 2, unit = TimeUnit.MINUTES)
+  void aDeleteCommitInFlightOfADeltaBufferVectorKeepsTheRecordFoundUntilItPublishes() throws Exception {
+    withIndex((db, index) -> {
+      final float[] vector = vector();
+      final RID[] created = new RID[1];
+      // Committed after the graph build: the vector lives in the delta buffer
+      db.transaction(() -> created[0] = db.newVertex("Chunk").set("external_id", "delta").set("embedding", vector).save().getIdentity());
+      final RID deleted = created[0];
+      assertThat(rows(db, vector).getFirst().<RID>getProperty("r")).isEqualTo(deleted);
+
+      duringCommitInFlight(db, () -> db.lookupByRID(deleted, true).asVertex().delete(), () -> {
+        final List<Result> during = rows(db, vector);
+        assertThat(during).as("the delete is not published: the record is still found").hasSize(BASE + 1);
+        assertThat(during.getFirst().<RID>getProperty("r")).isEqualTo(deleted);
+        assertThat(during).allSatisfy(r -> assertThat(r.<String>getProperty("eid")).isNotNull());
+      });
+
+      final List<Result> after = rows(db, vector);
+      assertThat(after).as("the publication retired the delta buffer entry").hasSize(BASE)
+          .noneSatisfy(r -> assertThat(r.<RID>getProperty("r")).isEqualTo(deleted));
+    });
+  }
+
   /** A rolled back first phase takes its vector back and is no longer in flight. */
   @Test
   @Timeout(value = 2, unit = TimeUnit.MINUTES)

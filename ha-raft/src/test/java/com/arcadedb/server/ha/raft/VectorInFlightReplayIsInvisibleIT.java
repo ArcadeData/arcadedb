@@ -190,6 +190,70 @@ class VectorInFlightReplayIsInvisibleIT extends BaseRaftHATest {
         .containsExactly(rid[0]);
   }
 
+  /**
+   * The update twin of the test above: the rebuilt index first gets the OLD id of the record live from the pages, which is then
+   * tombstoned from the replaced location index, and only then is the new id carried over, because the record has no live id left.
+   */
+  // Regression for #11962: an update published while a rebuild read the pages survives the rebuild's publish
+  @Test
+  void anUpdatePublishedWhileARebuildReadThePagesSurvivesItsPublish() throws Exception {
+    final Database db = leaderDatabase();
+    final LSMVectorIndex index = createIndex(db, "RebuiltUpdate");
+    final Map.Entry<RID, float[]> target = committed.entrySet().iterator().next();
+
+    final CountDownLatch pagesRead = new CountDownLatch(1);
+    final CountDownLatch commitPublished = new CountDownLatch(1);
+    final AtomicReference<Throwable> buildFailure = new AtomicReference<>();
+    final Thread[] builder = new Thread[1];
+    final Method afterLiveSetRead = LSMVectorIndex.class.getDeclaredMethod("setAfterLiveSetReadForTest", Runnable.class);
+    afterLiveSetRead.setAccessible(true);
+
+    final AtomicBoolean armed = new AtomicBoolean(true);
+    RaftReplicatedDatabase.TEST_PRE_DISPATCH_HOOK = name -> {
+      if (!getDatabaseName().equals(name) || !armed.getAndSet(false))
+        return;
+      builder[0] = new Thread(() -> {
+        try {
+          afterLiveSetRead.invoke(index, (Runnable) () -> {
+            pagesRead.countDown();
+            try {
+              commitPublished.await(60, TimeUnit.SECONDS);
+            } catch (final InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          });
+          index.buildVectorGraphNow();
+        } catch (final Throwable t) {
+          buildFailure.set(t);
+        } finally {
+          pagesRead.countDown();
+        }
+      });
+      builder[0].start();
+      try {
+        pagesRead.await(60, TimeUnit.SECONDS);
+      } catch (final InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    };
+
+    final float[] update = vector();
+    try {
+      db.transaction(() -> target.getKey().asDocument(true).modify().set("vector", update).save());
+    } finally {
+      commitPublished.countDown();
+      if (builder[0] != null)
+        builder[0].join(60_000);
+      afterLiveSetRead.invoke(index, (Runnable) null);
+    }
+
+    assertThat(builder[0]).as("precondition: a rebuild ran inside the commit window").isNotNull();
+    assertThat(buildFailure.get()).as("precondition: the rebuild completed").isNull();
+    assertThat(neighbours(db, index, update, 1))
+        .as("the new vector of the updated record keeps its location through the rebuild's publish (issue #11962)")
+        .containsExactly(target.getKey());
+  }
+
   private Database leaderDatabase() {
     final int leaderIndex = findLeaderIndex();
     assertThat(leaderIndex).as("a Raft leader must be elected").isGreaterThanOrEqualTo(0);

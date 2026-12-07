@@ -1264,8 +1264,8 @@ public class LSMVectorIndex implements Index, IndexInternal {
    * <p>
    * A commit replay holds its vectors back until its commit concludes (issue #11962), so one that committed while the pages
    * were being read published into {@code replaced} ids it had allocated BEFORE {@code idsFrom}. Its tombstones are taken
-   * over by the first rule; an added vector is in the delta buffer, and is taken over when the pages yielded no live vector
-   * for its record. An id the pages left out on purpose (a record that two ids name, collapsed to the latest) does not
+   * over by the first rule; an added vector is live in {@code replaced}, and is taken over by the below-snapshot loop when the
+   * rebuilt location index holds no live vector for its record. An id the pages left out on purpose (a record that two ids name, collapsed to the latest) does not
    * qualify: the pages did yield one for its record.
    *
    * @param replaced the location index being replaced, or null when no commit can have landed since the pages were read
@@ -1368,14 +1368,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
     // time and then overwrite this instance with the result. Ordered after the swap: a reader that sees the flag
     // flip must see the instance it vouches for.
     locationsMaterialized = true;
-  }
-
-  /** Whether {@code locations} holds no live vector id for {@code rid}. */
-  private static boolean noLiveVectorFor(final VectorLocationIndex locations, final RID rid) {
-    for (final int id : locations.getVectorIdsForRid(rid))
-      if (locations.isLocationOf(id, rid))
-        return false;
-    return true;
   }
 
   /**
