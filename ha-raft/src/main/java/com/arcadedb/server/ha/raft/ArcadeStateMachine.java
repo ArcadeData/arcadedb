@@ -1719,11 +1719,15 @@ public class ArcadeStateMachine extends BaseStateMachine {
       try {
         if (ofEarlierIncarnation)
           logEntryOfEarlierIncarnation(decoded, index);
-        else if (carriedByServedCopy)
+        else if (carriedByServedCopy) {
           LogManager.instance().log(this, Level.FINE,
               "Not re-applying entry %d to database '%s': the copy installed from the leader, served at applied index %d, "
                   + "already carries it (issue #8579)", index, decoded.databaseName(), installGate.servedCopyIndex());
-        else if (namesNoDatabase)
+          // The copy carries the schema change, so the history a leader judges a transaction's prepared-at index against
+          // (#8686) and a replica re-bases a transaction with (#10067) counts it as the apply would have (issue #14422)
+          if (SchemaChangeHistory.changesSchema(decoded))
+            schemaHistory.recordSchemaChangeApplied(decoded.databaseName(), index);
+        } else if (namesNoDatabase)
           // Re-checked, and the document written, under the lock the install records its boundary under (issue #8651):
           // an install that lands between the check above and the write would otherwise let this stale document
           // overwrite what the post-install security catch-up brings, which runs after the boundary is recorded.

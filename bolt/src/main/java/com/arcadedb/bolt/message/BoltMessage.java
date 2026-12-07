@@ -108,12 +108,14 @@ public abstract class BoltMessage {
 
   @SuppressWarnings("unchecked")
   private static RunMessage parseRun(final List<Object> fields) {
-    final String query = (String) fields.get(0);
+    // Not cast: a statement that is missing or not a string is refused by the RUN handler as an invalid request (issue #13826), not
+    // turned into a ClassCastException here
+    final Object statement = fields.isEmpty() ? null : fields.get(0);
     // The parameters stay as decoded: the temporal PackStream structures (Date/Time/DateTime/...) are hydrated into java.time
     // values, so native temporal query parameters bind correctly (issue #4905), when the RUN handler reads them
     final Map<String, Object> parameters = fields.size() > 1 && fields.get(1) != null ? (Map<String, Object>) fields.get(1) : Map.of();
     final Map<String, Object> extra = fields.size() > 2 && fields.get(2) != null ? (Map<String, Object>) fields.get(2) : Map.of();
-    return RunMessage.decoded(query, parameters, extra);
+    return RunMessage.decoded(statement, parameters, extra);
   }
 
   @SuppressWarnings("unchecked")
