@@ -376,7 +376,7 @@ final class CypherCommandBuilder {
     }
 
     // Extract property names from propertyList
-    final List<String> propertyNames = extractIndexPropertyNames(indexCtx.propertyList(), variable);
+    final List<String> propertyNames = propertyNames(indexCtx.propertyList(), variable);
 
     // A TEXT index is on one property, as in Neo4j, whose TEXT index has no composite form
     if (ctx.TEXT() != null) {
@@ -401,7 +401,8 @@ final class CypherCommandBuilder {
    * with or without the declaration: the statements a Neo4j script runs against the index answer the same.
    */
   private CypherDDLStatement handleCreateVectorIndex(final Cypher25Parser.CreateVectorIndexContext ctx) {
-    final List<String> propertyNames = extractIndexPropertyNames(ctx.propertyList(), patternVariable(ctx.multiLabelNodePattern(), ctx.multiRelTypeRelPattern()));
+    final List<String> propertyNames = propertyNames(ctx.propertyList(),
+        patternVariable(ctx.multiLabelNodePattern(), ctx.multiRelTypeRelPattern()));
     if (propertyNames.size() != 1)
       throw new CommandParsingException("A vector index is on exactly one property, found " + propertyNames.size());
 
@@ -416,11 +417,8 @@ final class CypherCommandBuilder {
    */
   private CypherDDLStatement handleCreateFulltextIndex(final Cypher25Parser.CreateFulltextIndexContext ctx) {
     final List<String> propertyNames = new ArrayList<>();
-    final String variable = patternVariable(ctx.multiLabelNodePattern(), ctx.multiRelTypeRelPattern());
-    for (final Cypher25Parser.VariableContext used : ctx.enclosedPropertyList().variable())
-      requireVariable(variable, used);
-    for (final Cypher25Parser.PropertyContext prop : ctx.enclosedPropertyList().property())
-      propertyNames.add(CypherASTBuilder.stripBackticks(prop.propertyKeyName().getText()));
+    addPropertyNames(propertyNames, ctx.enclosedPropertyList(),
+        patternVariable(ctx.multiLabelNodePattern(), ctx.multiRelTypeRelPattern()));
 
     return createIndexStatement(CypherDDLStatement.IndexKind.FULLTEXT, "CREATE FULLTEXT INDEX", ctx.symbolicNameOrStringParameter(),
         ctx.IF() != null && ctx.NOT() != null && ctx.EXISTS() != null, ctx.multiLabelNodePattern(), ctx.multiRelTypeRelPattern(),
@@ -470,14 +468,7 @@ final class CypherCommandBuilder {
         indexName, null, null, false, ifExists, false), ctx.symbolicNameOrStringParameter());
   }
 
-  /**
-   * Extracts property names from a propertyList context (used by CREATE INDEX).
-   * Handles both single property (n.id) and property list ((n.first, n.last)).
-   */
-  private List<String> extractIndexPropertyNames(final Cypher25Parser.PropertyListContext propList, final String variable) {
-    return propertyNames(propList, variable);
-  }
-
+  /** The variable the FOR pattern of a vector or fulltext index declares. */
   private static String patternVariable(final Cypher25Parser.MultiLabelNodePatternContext nodePattern,
       final Cypher25Parser.MultiRelTypeRelPatternContext relPattern) {
     return (nodePattern != null ? nodePattern.variable() : relPattern.variable()).getText();
@@ -489,20 +480,28 @@ final class CypherCommandBuilder {
       throw new CommandParsingException("Variable `" + CypherASTBuilder.stripBackticks(used.getText()) + "` not defined");
   }
 
-  /** The property key names of a {@code propertyList}, each read from {@code variable}. */
+  /**
+   * The property key names of a {@code propertyList}, each read from {@code variable}: a single property ({@code n.id}) or a
+   * parenthesized list ({@code (n.first, n.last)}).
+   */
   private static List<String> propertyNames(final Cypher25Parser.PropertyListContext propList, final String variable) {
     final List<String> names = new ArrayList<>();
-    if (propList.enclosedPropertyList() != null) {
-      final Cypher25Parser.EnclosedPropertyListContext enclosed = propList.enclosedPropertyList();
-      for (final Cypher25Parser.VariableContext used : enclosed.variable())
-        requireVariable(variable, used);
-      for (final Cypher25Parser.PropertyContext prop : enclosed.property())
-        names.add(CypherASTBuilder.stripBackticks(prop.propertyKeyName().getText()));
-    } else {
+    if (propList.enclosedPropertyList() != null)
+      addPropertyNames(names, propList.enclosedPropertyList(), variable);
+    else {
       requireVariable(variable, propList.variable());
       names.add(CypherASTBuilder.stripBackticks(propList.property().propertyKeyName().getText()));
     }
     return names;
+  }
+
+  /** Adds the property key names of an {@code enclosedPropertyList}, each read from {@code variable}, to {@code names}. */
+  private static void addPropertyNames(final List<String> names, final Cypher25Parser.EnclosedPropertyListContext enclosed,
+      final String variable) {
+    for (final Cypher25Parser.VariableContext used : enclosed.variable())
+      requireVariable(variable, used);
+    for (final Cypher25Parser.PropertyContext prop : enclosed.property())
+      names.add(CypherASTBuilder.stripBackticks(prop.propertyKeyName().getText()));
   }
 
   /**
