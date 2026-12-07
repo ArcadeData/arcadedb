@@ -163,6 +163,15 @@ public class PatternPredicateExpression implements BooleanExpression {
     return false;
   }
 
+  private boolean bindsARelationshipVariable(final Result result) {
+    if (result == null)
+      return false;
+    for (final String variable : namedRelationshipVariables)
+      if (result.hasProperty(variable))
+        return true;
+    return false;
+  }
+
   private Boolean evaluateParenthesizedVariable(final Result result) {
     final String variable = pathPattern.getFirstNode().getVariable();
     final Object value = result.getProperty(variable);
@@ -633,9 +642,16 @@ public class PatternPredicateExpression implements BooleanExpression {
    * matching the semantics used by {@link ExistsExpression}.
    */
   private boolean evaluateAsSubquery(final Result result, final CommandContext context) {
-    // Run from the pattern itself, with the row as the seed row, as an EXISTS { } body is. The text copy this replaced pinned every
-    // outer variable it named with a node pattern, so a bound relationship variable refused itself with VariableTypeConflict (issue
-    // #14169), and it was parsed again for every row
+    if (!bindsARelationshipVariable(result)) {
+      if (patternText == null || patternText.isEmpty())
+        return false;
+      final ExistsExpression exists = new ExistsExpression("MATCH " + patternText + " RETURN 1 LIMIT 1", getText());
+      return Boolean.TRUE.equals(exists.evaluate(result, context));
+    }
+
+    // A pattern that names a relationship variable of the row runs from the pattern itself, with the row as the seed row, as an
+    // EXISTS { } body is. The text query above pins every outer variable it names with a node pattern, so a bound relationship
+    // variable refused itself with VariableTypeConflict (issue #14169)
     ExistsExpression exists = existsSubquery;
     if (exists == null) {
       final MatchClause match = new MatchClause(new ArrayList<>(List.of(pathPattern)), false);
