@@ -20,6 +20,7 @@ package com.arcadedb.query.opencypher.parser;
 
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.ast.*;
+import com.arcadedb.query.opencypher.executor.CypherTrimFunction;
 import com.arcadedb.query.opencypher.grammar.Cypher25Lexer;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 
@@ -645,13 +646,13 @@ class CypherExpressionBuilder {
       final int dot = ParserUtils.indexOfOutsideBackticks(text, '.');
       if (dot >= 0)
         return new PropertyAccessExpression(CypherASTBuilder.stripBackticks(text.substring(0, dot)),
-            CypherASTBuilder.stripBackticks(text.substring(dot + 1)));
+            CypherASTBuilder.stripBackticks(text.substring(dot + 1)), ParserUtils.isQuotedIdentifier(text.substring(0, dot)));
     }
 
     // Simple variable (strip backticks so escaped keywords like `match` match the name bound by the pattern)
     if (activeCaseOperand != null && CaseOperandExpression.PLACEHOLDER.equals(text))
       return activeCaseOperand;
-    return new VariableExpression(CypherASTBuilder.stripBackticks(text));
+    return new VariableExpression(CypherASTBuilder.stripBackticks(text), ParserUtils.isQuotedIdentifier(text));
   }
 
   /**
@@ -816,15 +817,17 @@ class CypherExpressionBuilder {
       else if (ctx.TRAILING() != null)
         mode = "TRAILING";
 
-      args.add(new LiteralExpression(mode, mode));
-
       // trimCharacterString may be absent (e.g., trim(LEADING FROM source) - trim whitespace)
-      // vs explicitly null (e.g., trim(null FROM source) - return null per Cypher spec).
-      // Use empty string to signal "default whitespace" when no character is provided.
-      if (ctx.trimCharacterString != null)
+      // vs explicitly null (e.g., trim(null FROM source) - return null per Cypher spec)
+      // vs explicitly empty (e.g., trim(BOTH '' FROM source) - an argument error, issue #13949).
+      // The absence is said by the mode, which no user value can spell; the text stays the one written.
+      if (ctx.trimCharacterString != null) {
+        args.add(new LiteralExpression(mode, mode));
         args.add(parseExpression(ctx.trimCharacterString));
-      else
+      } else {
+        args.add(new LiteralExpression(mode + CypherTrimFunction.WHITESPACE_MODE_SUFFIX, mode));
         args.add(new LiteralExpression("", "''"));
+      }
 
       args.add(parseExpression(ctx.trimSource));
     } else {
@@ -897,7 +900,8 @@ class CypherExpressionBuilder {
    */
   private Expression createPropertyAccessFromExpression(final Expression baseExpr, final String propertyName) {
     if (baseExpr instanceof VariableExpression) {
-      return new PropertyAccessExpression(((VariableExpression) baseExpr).getVariableName(), propertyName);
+      return new PropertyAccessExpression(((VariableExpression) baseExpr).getVariableName(), propertyName,
+          ((VariableExpression) baseExpr).isQuoted());
     }
     // For other base expressions (like list[index]), we need to wrap in a property access
     // that evaluates the base expression first, then accesses the property
@@ -1613,7 +1617,8 @@ class CypherExpressionBuilder {
       } else if (elemCtx.variable() != null) {
         // variable (include another variable's value)
         final String varName = CypherASTBuilder.stripBackticks(elemCtx.variable().getText());
-        elements.add(new MapProjectionExpression.ProjectionElement(varName, new VariableExpression(varName)));
+        elements.add(new MapProjectionExpression.ProjectionElement(varName,
+            new VariableExpression(varName, ParserUtils.isQuotedIdentifier(elemCtx.variable().getText()))));
       } else if (elemCtx.DOT() != null && elemCtx.TIMES() != null) {
         // .* (all properties)
         elements.add(new MapProjectionExpression.ProjectionElement(true));
@@ -1652,7 +1657,7 @@ class CypherExpressionBuilder {
         spelling.append(' ');
       spelling.append(ctx.vectorCoordinateType().getChild(i).getText().toUpperCase(Locale.ROOT));
     }
-    final String coordinateType = CypherTypeName.canonical(spelling.toString());
+    final String coordinateType = CypherTypeName.canonicalCoordinate(spelling.toString());
     args.add(new LiteralExpression(coordinateType, coordinateType));
     return new FunctionCallExpression("vector.create", args, false);
   }

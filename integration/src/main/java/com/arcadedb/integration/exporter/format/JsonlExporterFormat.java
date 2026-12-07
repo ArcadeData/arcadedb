@@ -37,12 +37,12 @@ import com.arcadedb.integration.exporter.ExporterSettings;
 import com.arcadedb.integration.importer.ConsoleLogger;
 import com.arcadedb.integration.misc.ValueTypeHints;
 import com.arcadedb.log.LogManager;
+import com.arcadedb.query.sql.executor.RidSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.LocalEdgeType;
 import com.arcadedb.schema.LocalSchema;
 import com.arcadedb.schema.LocalTimeSeriesType;
 import com.arcadedb.schema.LocalVertexType;
-import com.arcadedb.schema.Schema;
 import com.arcadedb.security.SecurityDatabaseUser;
 import com.arcadedb.serializer.JsonGraphSerializer;
 import com.arcadedb.serializer.json.JSONArray;
@@ -77,16 +77,13 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
    */
   private final static int                TIMESERIES_CHUNK_SIZE = 1_000;
   private              OutputStreamWriter writer;
-  /**
-   * Test seam, {@code null} in production: called once the vertices are written and before the documents and the edges, so a test
-   * can commit a change between the two walks of a database that is being written to.
-   */
-  static volatile      Runnable           afterVerticesForTesting;
-  /** The vertices written so far, or null when the edges are not to be matched with them (see {@link #exportDatabase}). */
-  private              ExportedVertices   exportedVertices;
   protected final      JSONObject         sharedJson = new JSONObject();
-  /** The vertex types a type filter kept, or null when no type filter is set. */
-  private              Set<String>        vertexTypesOfTheExport;
+  /**
+   * The vertices written to the file, by RID (issue #14636), or {@code null} when an edge is not asked for its vertices: no vertex
+   * type is exported (the edges alone are what was asked for), or {@code includeRecords} names the records itself. Filled by the
+   * walk of the vertices, which ends before the walk of the edges starts.
+   */
+  private              RidSet             exportedVertices;
 
   public JsonlExporterFormat(final DatabaseInternal database, final ExporterSettings settings, final ExporterContext context,
       final ConsoleLogger logger) {
@@ -161,12 +158,6 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           documentTypes.add(typeName);
       }
 
-      // THE VERTEX TYPES THE EXPORT KEEPS, ONLY WHEN A TYPE FILTER KEPT SOME: AN EDGE OF A SELECTED EDGE TYPE IS THEN EXPORTED ONLY WITH
-      // BOTH ENDS. A FILTER THAT KEPT NO VERTEX TYPE AT ALL (includeTypes = 'E') ASKS FOR THE EDGES ALONE, WHICH IS WHAT IT GETS
-      vertexTypesOfTheExport = (settings.includeTypes != null || settings.excludeTypes != null) && !vertexTypes.isEmpty() ?
-          new HashSet<>(vertexTypes) :
-          null;
-
       final JSONObject recordJson = new JSONObject();
 
       // Issue #6455: the importer feeds the exported JSON straight back through MutableDocument.fromMap(), so
@@ -182,18 +173,11 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           .setIncludeVertexEdgeMetadata(false)
           .setPrecisionAwareTemporals(true);
 
-      // THE EDGES ARE EXPORTED ONLY WITH BOTH OF THEIR VERTICES. THE VERTICES ARE WALKED FIRST AND THE EDGES AFTER, AND A DATABASE THAT
-      // IS WRITTEN TO IN BETWEEN HOLDS EDGES WHOSE VERTEX THE FIRST WALK DID NOT SEE: A LINE OF THE FILE THAT NAMES A VERTEX THE FILE
-      // DOES NOT HOLD, WHICH THE IMPORTER REFUSES ("Out vertex not found") AND THE WHOLE IMPORT FAILS AFTER AN EXPORT THAT REPORTED
-      // SUCCESS. NOT WHEN NO VERTEX TYPE IS EXPORTED (THE EDGES ALONE ARE WHAT WAS ASKED FOR) OR WHEN includeRecords NAMES THE RECORDS
-      // TO KEEP ITSELF
-      exportedVertices = settings.includeRecords == null && !vertexTypes.isEmpty() ? new ExportedVertices() : null;
+      // The vertices come first and an edge is written only when both of its vertices are in the file: a commit between the two
+      // walks adds edges whose vertices the first walk did not see, and the importer refuses such a line (issue #14636)
+      exportedVertices = !vertexTypes.isEmpty() && settings.includeRecords == null ? new RidSet() : null;
 
       exportVertices(vertexTypes, graphSerializer);
-
-      final Runnable afterVertices = afterVerticesForTesting;
-      if (afterVertices != null)
-        afterVertices.run();
       exportDocuments(documentTypes, graphSerializer);
       exportEdges(edgeTypes, graphSerializer);
       // NO EDGE TYPE SELECTED, NO EDGE TO FIND: THE WALK READS EVERY VERTEX, SO IT IS SKIPPED RATHER THAN RUN TO FILTER OUT ALL
@@ -201,6 +185,7 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
         exportLightweightEdges(allVertexTypes, new HashSet<>(edgeTypes), graphSerializer);
       exportTimeSeries(timeSeriesTypes);
     } finally {
+      exportedVertices = null;
       releaseExportFile(lock);
     }
   }
@@ -226,8 +211,10 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
             continue;
 
           writeJsonLine("v", typed(record, graphSerializer));
-          if (exportedVertices != null)
-            exportedVertices.add(record.getIdentity());
+          if (exportedVertices != null) {
+            final RID rid = record.getIdentity();
+            exportedVertices.add(rid.getBucketId(), rid.getPosition());
+          }
           context.vertices.incrementAndGet();
         } catch (Exception e) {
           context.skippedRecords.incrementAndGet();
@@ -248,7 +235,7 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           if (settings.includeRecords != null && !settings.includeRecords.contains(record.getIdentity().toString()))
             continue;
 
-          if (hasEndpointOutsideTheSelectedTypes(record.getOut(), record.getIn()))
+          if (!hasBothVertices(record))
             continue;
 
           writeJsonLine("e", typed(record, graphSerializer));
@@ -260,6 +247,27 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
         }
       }
     }
+  }
+
+  /**
+   * Whether both vertices of {@code edge} are in the file, which the importer needs to load the edge (issue #14636). An edge with
+   * a vertex the walk of the vertices did not write was created after that walk: it is left out and counted in
+   * {@link ExporterContext#skippedEdges}, and the file stays a file the importer can load. Always true when no walk of the
+   * vertices recorded them ({@link #exportedVertices}).
+   */
+  private boolean hasBothVertices(final Edge edge) {
+    if (exportedVertices == null)
+      return true;
+
+    final RID out = edge.getOut();
+    final RID in = edge.getIn();
+    if (exportedVertices.contains(out.getBucketId(), out.getPosition()) && exportedVertices.contains(in.getBucketId(), in.getPosition()))
+      return true;
+
+    context.skippedEdges.incrementAndGet();
+    LogManager.instance().log(this, Level.FINE, "Edge of type '%s' from %s to %s left out of the export: a vertex of it is not in the file",
+        null, edge.getTypeName(), out, in);
+    return false;
   }
 
   /**
@@ -300,7 +308,7 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
           if (!(edge instanceof LightEdge) || !edgeTypes.contains(edge.getTypeName()))
             continue;
 
-          if (hasEndpointOutsideTheSelectedTypes(edge.getOut(), edge.getIn()))
+          if (!hasBothVertices(edge))
             continue;
 
           try {
@@ -314,32 +322,6 @@ public class JsonlExporterFormat extends AbstractExporterFormat {
         }
       }
     }
-  }
-
-  /**
-   * Whether an edge has an endpoint whose vertex type the type filters left out of the export. Such an edge would be a line of the
-   * file that names a vertex the file does not hold: the importer refuses it ("In vertex not found") and the whole import fails
-   * although the export reported success. Counted in {@code skippedEdges} of the export report. Only the type filters decide: a
-   * record list ({@code includeRecords}) names the records to keep itself.
-   */
-  private boolean hasEndpointOutsideTheSelectedTypes(final RID out, final RID in) {
-    if (vertexTypesOfTheExport != null) {
-      final Schema schema = database.getSchema();
-      if (!vertexTypesOfTheExport.contains(schema.getTypeNameByBucketId(out.getBucketId())) || !vertexTypesOfTheExport.contains(
-          schema.getTypeNameByBucketId(in.getBucketId()))) {
-        context.skippedEdges.incrementAndGet();
-        return true;
-      }
-    }
-
-    // A VERTEX CREATED AFTER THE VERTICES WERE WALKED IS OF A SELECTED TYPE AND IS NOT IN THE FILE EITHER: ONLY THE VERTICES THE
-    // EXPORT WROTE COUNT. NOT CHECKED WHEN NO VERTEX TYPE IS EXPORTED OR includeRecords NAMES THE RECORDS (exportedVertices IS NULL)
-    if (exportedVertices != null && (!exportedVertices.contains(out) || !exportedVertices.contains(in))) {
-      context.skippedEdges.incrementAndGet();
-      return true;
-    }
-
-    return false;
   }
 
   private void exportDocuments(final List<String> documentTypes, final JsonGraphSerializer graphSerializer) throws IOException {

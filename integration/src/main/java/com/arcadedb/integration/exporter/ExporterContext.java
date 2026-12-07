@@ -31,6 +31,16 @@ public class ExporterContext {
    */
   public final AtomicLong skippedRecords = new AtomicLong();
   /**
+   * Edges left out of the export because a vertex of theirs is not in it (issue #14636): the vertices are walked before the edges,
+   * and a vertex committed in between is not in the file while its edges are found by the later walk. An edge written without its
+   * vertex is a line the importer refuses, with its records half loaded, so it is left out and counted here instead.
+   * <p>
+   * Reported, never fatal, and apart from {@link #skippedRecords}: nothing went wrong with the record, the file is consistent
+   * without it, and the edge was not there when the vertices were walked. The same count holds the edges whose vertex a type filter
+   * left out, for the same reason: the file would name a vertex it does not hold.
+   */
+  public final AtomicLong skippedEdges = new AtomicLong();
+  /**
    * TIMESERIES types whose samples are in the export but INCOMPLETE, because a downsample replaced the rows the
    * walk had not reached yet and the engine refused to mix two resolutions (issue #8166).
    * <p>
@@ -63,12 +73,6 @@ public class ExporterContext {
    * rather than removed and no mixed-resolution answer is a consistent one.
    */
   public final AtomicLong vanishedTimeSeriesBlocks = new AtomicLong();
-  /**
-   * Edges of a selected edge type that were left out because the type filters ({@code includeTypes} / {@code excludeTypes}) left out
-   * the vertex type of one of their endpoints. The export is consistent without them, which is why this is reported and does not fail
-   * the export: written, they would make a file the importer refuses.
-   */
-  public final AtomicLong skippedEdges = new AtomicLong();
   public       long       startedOn;
   public       long       lastLapOn;
   public       long       lastDocuments;

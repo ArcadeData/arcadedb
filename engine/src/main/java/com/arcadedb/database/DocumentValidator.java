@@ -19,7 +19,6 @@
 package com.arcadedb.database;
 
 import com.arcadedb.GlobalConfiguration;
-import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.InvalidArgumentException;
 import com.arcadedb.exception.ValidationException;
 import com.arcadedb.log.LogManager;
@@ -225,6 +224,103 @@ public class DocumentValidator {
     return false;
   }
 
+  // The innermost existence deferral the thread has open (issue #14509). Read only where a constraint is unmet, which is the refusal
+  // path, so it needs no counter of the threads that hold one: a thread that never opens a scope allocates nothing
+  private static final ThreadLocal<ExistenceScope> EXISTENCE_DEFERRALS = new ThreadLocal<>();
+
+  /**
+   * The scope returned by {@link #deferExistenceChecks(MutableDocument)}. Closing it ends the scope once, on the thread that opened it,
+   * exactly as {@link LinkTargetTypeDeferral} does: a second close is ignored, a close from another thread throws
+   * {@link IllegalStateException} and leaves the scope open.
+   */
+  public interface ExistenceDeferral extends AutoCloseable {
+    @Override
+    void close();
+  }
+
+  private static final class ExistenceScope implements ExistenceDeferral {
+    private final Thread          owner = Thread.currentThread();
+    private final MutableDocument document;
+    private final ExistenceScope  enclosing;
+    // Plain: only the owner thread reads and writes it, close() refuses any other thread before touching it
+    private       boolean         closed;
+
+    private ExistenceScope(final MutableDocument document, final ExistenceScope enclosing) {
+      this.document = document;
+      this.enclosing = enclosing;
+    }
+
+    @Override
+    public void close() {
+      if (closed)
+        return;
+      if (Thread.currentThread() != owner)
+        throw new IllegalStateException("An existence deferral has to be closed on the thread that opened it ('" + owner.getName()
+            + "'), not on '" + Thread.currentThread().getName() + "'");
+      closed = true;
+      // An enclosing scope that was closed first is skipped: only the scopes still open are left on the thread
+      ExistenceScope open = enclosing;
+      while (open != null && open.closed)
+        open = open.enclosing;
+      if (EXISTENCE_DEFERRALS.get() == this) {
+        if (open != null)
+          EXISTENCE_DEFERRALS.set(open);
+        else
+          EXISTENCE_DEFERRALS.remove();
+      }
+    }
+
+    private boolean covers(final MutableDocument candidate) {
+      if (candidate == document)
+        return true;
+      // The record the scope was opened for, found again by another instance once it has an identity (an edge written to it loads it)
+      final RID rid = document.getIdentity();
+      return rid != null && rid.equals(candidate.getIdentity());
+    }
+  }
+
+  /**
+   * Suspends, on the calling thread until the returned scope is closed, the refusal of an existence constraint ({@code MANDATORY},
+   * {@code NOTNULL}) that one record does not satisfy yet: the record {@code document} names, whether it is created or written while
+   * the scope is open (an edge attached to it, found again by its identity). For a write that stores the record in two steps and
+   * supplies the property in the second, and that owes the check back: it ends the scope and asks {@link
+   * #requireExistenceConstraints(Document)} once the record is complete, so that a record left incomplete is still refused (issue
+   * #14509, a label write that moves a node under the type of the new label before the items that follow it have been applied).
+   * <p>
+   * Nothing else is relaxed: every other constraint of the record is checked as always, and so is every other record the thread writes
+   * while the scope is open, one written by a listener or a trigger of that write included. Scopes nest.
+   * <p>
+   * The scope belongs to the thread that opened it: close it on that thread, in the same try-with-resources.
+   */
+  public static ExistenceDeferral deferExistenceChecks(final MutableDocument document) {
+    Objects.requireNonNull(document, "document");
+    final ExistenceScope scope = new ExistenceScope(document, EXISTENCE_DEFERRALS.get());
+    EXISTENCE_DEFERRALS.set(scope);
+    return scope;
+  }
+
+  private static boolean existenceCheckDeferred(final MutableDocument document) {
+    for (ExistenceScope scope = EXISTENCE_DEFERRALS.get(); scope != null; scope = scope.enclosing)
+      if (!scope.closed && scope.covers(document))
+        return true;
+    return false;
+  }
+
+  /**
+   * Refuses {@code document} when it does not satisfy an existence constraint ({@code MANDATORY}, {@code NOTNULL}) of its type: the
+   * check an {@link #deferExistenceChecks(MutableDocument) existence deferral} owes, made on the record as it is once the write that
+   * completes it has been applied.
+   */
+  public static void requireExistenceConstraints(final Document document) throws ValidationException {
+    for (final Property p : existenceConstrainedProperties(document.getType())) {
+      final ExistenceConstraint unmet = unmetExistenceConstraint(document, p);
+      if (unmet == ExistenceConstraint.MANDATORY)
+        throwValidationException(document.getType(), p, ValidationException.Kind.MANDATORY, "is mandatory, but not found on record: " + document);
+      else if (unmet != null)
+        throwValidationException(document.getType(), p, ValidationException.Kind.NOT_NULL, "cannot be null, record: " + document);
+    }
+  }
+
   public static void validate(final MutableDocument document) throws ValidationException {
     document.checkForLazyLoadingProperties();
     // One shared deadline for every REGEXP-constrained property on this document (issue #5886 follow-up): each
@@ -318,10 +414,13 @@ public class DocumentValidator {
       throws ValidationException {
     if (type == null || propertyName == null)
       return;
-    final Property p = type.getPolymorphicPropertyIfExists(propertyName);
-    if (p != null && p.isNotNull())
-      throwValidationException(type, p, ValidationException.Kind.NOT_NULL,
-          record != null ? "cannot be null, record: " + record : "cannot be null");
+    if (type.getPolymorphicPropertyIfExists(propertyName) == null)
+      return;
+    // every declaration the record is held to, not only the first one: two super types can both declare the name (#14766)
+    for (final Property p : type.getPolymorphicProperties())
+      if (p.isNotNull() && propertyName.equals(p.getName()))
+        throwValidationException(type, p, ValidationException.Kind.NOT_NULL,
+            record != null ? "cannot be null, record: " + record : "cannot be null");
   }
 
   /**
@@ -769,7 +868,7 @@ public class DocumentValidator {
       }
 
     if (!broken.isEmpty())
-      throw new CommandExecutionException("Cannot set " + setting + ": " + (broken.size() == 1 ? "a property" : broken.size()
+      throw new InvalidArgumentException("Cannot set " + setting + ": " + (broken.size() == 1 ? "a property" : broken.size()
           + " properties") + " would be left with a constraint no value can satisfy, and every write of it would fail. "
           + String.join("; ", broken) + ". Change or remove the constraint first (ALTER PROPERTY ... REGEXP null, MIN null, MAX null)");
   }
@@ -1005,7 +1104,7 @@ public class DocumentValidator {
 
     final ExistenceConstraint unmetExistence = unmetExistenceConstraint(document, p);
     if (unmetExistence != null) {
-      if (DeferredExistenceChecks.defer(document))
+      if (existenceCheckDeferred(document) || DeferredExistenceChecks.defer(document))
         deferred = true;
       else if (unmetExistence == ExistenceConstraint.MANDATORY)
         throwValidationException(document.getType(), p, ValidationException.Kind.MANDATORY, "is mandatory, but not found on record: " + document);
@@ -1081,11 +1180,20 @@ public class DocumentValidator {
       return;
     for (ReadonlyScope scope = READONLY_DEFERRALS.get(); scope != null; scope = scope.enclosing)
       if (scope.document == document)
-        for (final String name : scope.properties) {
-          final Property p = document.getType().getPolymorphicPropertyIfExists(name);
-          if (p != null && p.isReadonly())
+        for (final String name : scope.properties)
+          if (isDeclaredReadonly(document.getType(), name))
             tx.setReadonlyValueOfDeferredWrite(document.getIdentity(), name, readonlySnapshot(document.get(name)));
-        }
+  }
+
+  /**
+   * Whether any declaration of {@code name} the records of {@code type} are held to is READONLY: two super types can both declare the
+   * name, and the validation checks each declaration, not only the first one along the lineage (#14766).
+   */
+  private static boolean isDeclaredReadonly(final DocumentType type, final String name) {
+    for (final Property p : type.getPolymorphicProperties())
+      if (p.isReadonly() && name.equals(p.getName()))
+        return true;
+    return false;
   }
 
   /**
@@ -1235,6 +1343,36 @@ public class DocumentValidator {
     }
   }
 
+  /**
+   * The value of a DECIMAL property as a {@link BigDecimal}. A record keeps the value it was written with, and a DECIMAL
+   * declared after the record was written (or a bound added to one) finds a DOUBLE, FLOAT or integer there: every other numeric bound
+   * reads the value as a {@link Number}, and this one cast it, so every later save of such a record failed with a
+   * {@link ClassCastException} (issue #14469).
+   * <p>
+   * Any other value is read as the declaration of the property read it ({@link #validateStoredValue}, through
+   * {@link Type#convert}), so a value accepted there is compared the same way here. One that has no decimal (NaN, an infinity, a value
+   * of no numeric kind), which a database written before the declaration was held to its records can hold, is refused as a value of
+   * the wrong type, not with the {@link NumberFormatException} the conversion raises.
+   */
+  private static BigDecimal asDecimal(final Document document, final Property p, final Object value) {
+    if (value instanceof BigDecimal decimal)
+      return decimal;
+    if (value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte)
+      // the common stored shape of a number, and an allocation-light one: no text to print and parse
+      return BigDecimal.valueOf(((Number) value).longValue());
+
+    Object converted;
+    try {
+      converted = Type.convert(document.getDatabase(), value, BigDecimal.class, p);
+    } catch (final RuntimeException e) {
+      converted = null;
+    }
+    if (converted instanceof BigDecimal decimal)
+      return decimal;
+    throw validationException(document.getType(), p, ValidationException.Kind.TYPE,
+        "is declared as DECIMAL but a stored value cannot be read as such: " + printableValue(value));
+  }
+
   private static void validateMaxValue(final Document document, final Property p, final Object fieldValue, final String max) {
     // CHECK MAX VALUE
     final Type type = p.getType();
@@ -1271,7 +1409,7 @@ public class DocumentValidator {
     }
     case DECIMAL -> {
       final BigDecimal maxAsDecimal = new BigDecimal(max);
-      if (((BigDecimal) fieldValue).compareTo(maxAsDecimal) > 0)
+      if (asDecimal(document, p, fieldValue).compareTo(maxAsDecimal) > 0)
         throwValidationException(document.getType(), p, ValidationException.Kind.MAX, "value " + fieldValue + " is greater than " + max);
     }
     case STRING -> {
@@ -1355,7 +1493,7 @@ public class DocumentValidator {
       }
       case DECIMAL -> {
         final BigDecimal minAsDecimal = new BigDecimal(min);
-        if (((BigDecimal) fieldValue).compareTo(minAsDecimal) < 0)
+        if (asDecimal(document, p, fieldValue).compareTo(minAsDecimal) < 0)
           yield new ValidationResult(true, "value " + fieldValue + " is less than " + min);
         yield new ValidationResult(false, null);
       }
@@ -1607,6 +1745,11 @@ public class DocumentValidator {
    */
   private static void throwValidationException(final DocumentType type, final Property p, final ValidationException.Kind kind,
       final String message) throws ValidationException {
-    throw new ValidationException(kind, "The property '" + type.getName() + "." + p.getName() + "' " + message);
+    throw validationException(type, p, kind, message);
+  }
+
+  private static ValidationException validationException(final DocumentType type, final Property p, final ValidationException.Kind kind,
+      final String message) {
+    return new ValidationException(kind, "The property '" + type.getName() + "." + p.getName() + "' " + message);
   }
 }

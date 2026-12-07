@@ -35,7 +35,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * An export whose type filters keep an edge type but leave out the vertex type of one of its endpoints wrote the edge anyway: the
  * file then named a vertex it did not hold, and IMPORT DATABASE of it failed with "In vertex not found" although the export had
- * reported OK. The edge is now left out of the export (and counted in skippedEdges), so the file can be imported.
+ * reported OK (issue #14242). The edge is now left out of the export (and counted in skippedEdges), so the file can be imported.
+ * <p>
+ * The production fix is the exported-vertex check of JsonlExporterFormat (issue #14636): an edge is written only when both of its
+ * vertices are in the file, which also covers a vertex type a filter left out. These tests pin the filter cases that check covers:
+ * includeTypes as well as excludeTypes, an edge pointing INTO the kept type from the excluded one, and lightweight edges.
  */
 class ExportTypeFilterEndpointsTest {
   private static final String SOURCE      = "target/databases/test-export-filter-endpoints-src";
@@ -107,6 +111,34 @@ class ExportTypeFilterEndpointsTest {
 
     try (final Database target = importExport()) {
       assertThat(target.countType("E", false)).isEqualTo(1L);
+    }
+  }
+
+  @Test
+  void excludingAVertexTypeLeavesOutTheLightweightEdgesThatEndThere() {
+    source = new DatabaseFactory(SOURCE).create();
+    source.getSchema().createVertexType("A");
+    source.getSchema().createVertexType("B");
+    source.getSchema().createEdgeType("L");
+    source.transaction(() -> {
+      final MutableVertex a1 = source.newVertex("A").set("n", 1).save();
+      final MutableVertex a2 = source.newVertex("A").set("n", 2).save();
+      final MutableVertex b1 = source.newVertex("B").set("n", 3).save();
+      a1.newLightEdge("L", a2);
+      a1.newLightEdge("L", b1);
+      b1.newLightEdge("L", a1);
+    });
+
+    final Result report = exportWith("excludeTypes = 'B'");
+
+    assertThat(report.<Long>getProperty("vertices")).isEqualTo(2L);
+    assertThat(report.<Long>getProperty("edges")).isEqualTo(1L);
+    assertThat(report.<Long>getProperty("skippedEdges")).isEqualTo(2L);
+
+    try (final Database target = importExport()) {
+      assertThat(target.countType("A", false)).isEqualTo(2L);
+      final long edgesOfA = target.query("sql", "SELECT sum(out('L').size()) AS c FROM A").next().<Number>getProperty("c").longValue();
+      assertThat(edgesOfA).isEqualTo(1L);
     }
   }
 
