@@ -18,7 +18,9 @@
  */
 package com.arcadedb.query.sql.executor;
 
+import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
+import com.arcadedb.database.Database;
 import com.arcadedb.database.RID;
 import com.arcadedb.engine.LocalBucket;
 import org.junit.jupiter.api.Test;
@@ -40,7 +42,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class RidRangeScanTest extends TestHelper {
   private static final int RECORDS = 20_000;
 
-  private static long recordsRead(final com.arcadedb.database.Database db) {
+  private static long recordsRead(final Database db) {
     return (long) db.getStats().get("readRecord");
   }
 
@@ -112,7 +114,7 @@ class RidRangeScanTest extends TestHelper {
     final List<RID> all = load("Edges", 1);
     final int perPage = ((LocalBucket) database.getSchema().getType("Edges").getBuckets(false).getFirst()).getMaxRecordsInPage();
     final List<Integer> indexes = new ArrayList<>(List.of(0, 1, 2, RECORDS - 2, RECORDS - 1));
-    // THE RECORDS ON EITHER SIDE OF A PAGE BOUNDARY: THE SCAN SKIPS WHOLE PAGES, SO THE BOUND LYING ON ONE IS WHAT CAN GO WRONG
+    // The records on either side of a page boundary: the scan skips whole pages, so a bound lying on one is what can go wrong
     for (int i = 1; i < all.size(); i++)
       if (all.get(i).getPosition() % perPage <= 1 || all.get(i).getPosition() % perPage == perPage - 1)
         indexes.add(i);
@@ -143,6 +145,39 @@ class RidRangeScanTest extends TestHelper {
     final RID high = all.get(3 * RECORDS / 4);
     assertThat(rids("SELECT FROM Spread WHERE @rid > " + low + " AND @rid < " + high))
         .containsExactlyInAnyOrderElementsOf(all.subList(RECORDS / 4 + 1, 3 * RECORDS / 4));
+  }
+
+  /**
+   * A parallel scan (#8523) hands every bucket step a page range of its own: the {@code @rid} bounds are intersected with
+   * it, so a range that lies wholly outside the bounds reads nothing and the rows are still the sequential scan's.
+   */
+  @Test
+  void theBoundsIntersectThePageRangeOfAParallelScan() {
+    // Units of two pages, so the few pages of the fixture are cut in many ranges scanned in parallel
+    database.getConfiguration().setValue(GlobalConfiguration.QUERY_PARALLEL_SCAN_PAGES_PER_UNIT, 2);
+    final List<RID> all = load("Units", 1);
+    final int perPage = ((LocalBucket) database.getSchema().getType("Units").getBuckets(false).getFirst()).getMaxRecordsInPage();
+    assertThat(RECORDS / perPage).as("pages of the fixture").isGreaterThanOrEqualTo(4);
+
+    final RID last = all.get(RECORDS - 51);
+    final String keyset = "SELECT FROM Units WHERE @rid > " + last + " LIMIT 100";
+    try (final ResultSet rs = database.query("sql", "EXPLAIN " + keyset)) {
+      assertThat(rs.next().<String>getProperty("executionPlanAsString")).contains("(parallel)");
+    }
+
+    final long before = recordsRead(database);
+    final List<RID> page = rids(keyset);
+    final long read = recordsRead(database) - before;
+    assertThat(page).containsExactlyElementsOf(all.subList(RECORDS - 50, RECORDS));
+    assertThat(read).as("records read to serve the last page of %d in parallel", RECORDS).isLessThan(RECORDS / 4);
+
+    // Bounds that start inside one range and end inside another, and bounds on the first and last record
+    for (final int[] range : new int[][] { { perPage + 3, 3 * perPage - 1 }, { 1, 2 * perPage }, { 0, RECORDS - 1 },
+        { 2 * perPage - 1, 2 * perPage } })
+      assertThat(rids("SELECT FROM Units WHERE @rid >= " + all.get(range[0]) + " AND @rid < " + all.get(range[1])))
+          .as("[%s, %s)", all.get(range[0]), all.get(range[1]))
+          .containsExactlyElementsOf(all.subList(range[0], range[1]));
+    assertThat(rids("SELECT FROM Units WHERE @rid <= " + all.get(perPage))).containsExactlyElementsOf(all.subList(0, perPage + 1));
   }
 
   @Test
