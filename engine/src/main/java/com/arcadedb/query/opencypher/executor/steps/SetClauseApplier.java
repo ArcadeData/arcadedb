@@ -44,6 +44,8 @@ import com.arcadedb.query.opencypher.executor.HeldCollectionRefresher;
 import com.arcadedb.query.opencypher.executor.LabelReplacements;
 import com.arcadedb.query.opencypher.executor.RowAliases;
 import com.arcadedb.query.opencypher.executor.SelectionPredicates;
+import com.arcadedb.query.opencypher.executor.WrittenCopy;
+import com.arcadedb.query.opencypher.traversal.TraversalPath;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
@@ -58,6 +60,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 
 /**
  * The single implementation of the openCypher SET clause: {@code SET n.prop = value}, {@code SET n[key] = value},
@@ -166,6 +169,9 @@ public final class SetClauseApplier {
     // Pre-resolve any vertex aliases that were replaced by a label change on a prior row so that property-SET
     // operations (which go through resolveLatestDoc) observe the live vertex rather than the deleted original.
     labelReplacements.redirect(result);
+    // ...and every node or relationship the row binds at what an earlier row wrote to it, not only the targets: a variable
+    // the clause only reads ("SET b.bal = b.bal + a.bal") held the copy from before that write (issue #14500)
+    alignAliasesWithWrittenDocs(result, writtenDocs, context);
     // ...and the records the row holds in a list or a map at what this statement wrote so far, so the right-hand sides read
     // it: an UNWIND hands the same list to every row, and the copy an earlier row lined up is not that list (issue #11754)
     heldCollections = HeldCollectionRefresher.of(context);
@@ -632,6 +638,43 @@ public final class SetClauseApplier {
 
   private static boolean sameContent(final Binary a, final Binary b) {
     return b != null && a.size() == b.size() && a.isSameRegionAs(0, b, 0, a.size());
+  }
+
+  /**
+   * Points each node, relationship and path the row binds at the copy the statement wrote so far, so a right-hand side reads
+   * that write (issue #14500). The step writes one row at a time, so what the transaction wrote is what the rows before this
+   * one wrote: never a later row's write. The caller's map is asked first (a write of this clause not saved yet), then the
+   * transaction, which also covers a MERGE action and a FOREACH body, whose map is new for each row, and the pattern of a
+   * MERGE ({@link MergeStep}). One hash lookup per record, and nothing at all while neither has written anything. The records
+   * in the row's lists and maps are the {@link HeldCollectionRefresher}'s.
+   */
+  static void alignAliasesWithWrittenDocs(final Result result, final Map<RID, MutableDocument> writtenDocs,
+      final CommandContext context) {
+    if (!(result instanceof ResultInternal row) || writtenDocs.isEmpty() && !WrittenCopy.resolves(context))
+      return;
+    // Built only for a row that binds a path: the commonest row binds nodes and relationships only, and pays no allocation
+    UnaryOperator<Document> latest = null;
+    for (final String name : result.getPropertyNames()) {
+      final Object value = result.getProperty(name);
+      final Object live;
+      if (value instanceof Document doc)
+        live = latestWritten(doc, writtenDocs);
+      else if (value instanceof TraversalPath path) {
+        if (latest == null)
+          latest = doc -> latestWritten(doc, writtenDocs);
+        live = path.withRecords(latest);
+      } else
+        continue;
+      if (live != value) // NOPMD: both answer the value itself, by identity, when nothing in it was stale
+        row.setProperty(name, live);
+    }
+  }
+
+  /** The copy of {@code doc} this clause wrote and has not saved yet, else the one the transaction wrote, else {@code doc}. */
+  private static Document latestWritten(final Document doc, final Map<RID, MutableDocument> writtenDocs) {
+    final RID rid = doc.getIdentity();
+    final MutableDocument written = rid != null && !writtenDocs.isEmpty() ? writtenDocs.get(rid) : null;
+    return written != null ? written : WrittenCopy.of(doc);
   }
 
   /**
