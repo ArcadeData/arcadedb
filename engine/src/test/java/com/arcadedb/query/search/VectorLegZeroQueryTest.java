@@ -24,6 +24,7 @@ import com.arcadedb.serializer.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -77,5 +78,53 @@ class VectorLegZeroQueryTest extends TestHelper {
 
     assertThatThrownBy(() -> VectorSearch.search(database, zeroQuery("Cos[v]"))).isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("at least one non-zero value");
+  }
+
+  /**
+   * The argument check runs before any schema lookup and cannot know the similarity, so it must leave the zero query to the build.
+   */
+  @Test
+  void argumentValidationLeavesAZeroDenseQueryToTheIndex() {
+    assertThatCode(() -> VectorLeg.validateArguments(zeroQuery("Unknown[v]"), "indexName")).doesNotThrowAnyException();
+  }
+
+  @Test
+  void hybridSearchAnswersAZeroQueryUnderEuclidean() {
+    createType("HybEuc", "EUCLIDEAN");
+
+    final JSONObject response = HybridSearch.search(database, new JSONObject().put("vectorIndexName", "HybEuc[v]")
+        .put("queryVector", new JSONArray().put(0.0).put(0.0)).put("k", 3));
+
+    assertThat(response.getInt("count")).isEqualTo(3);
+  }
+
+  /**
+   * A logical index over several labels (issue #11137) is resolved to its members; the similarity is read from them, so a EUCLIDEAN
+   * one answers the origin and a COSINE one refuses it.
+   */
+  @Test
+  void logicalIndexFollowsTheSimilarityOfItsMembers() {
+    createLogicalIndex("euc", "EucDoc", "EucA", "EucB", "euclidean");
+    createLogicalIndex("cos", "CosDoc", "CosA", "CosB", "cosine");
+
+    final JSONObject response = VectorSearch.search(database, zeroQuery("euc"));
+    assertThat(response.getInt("count")).isEqualTo(2);
+    assertThat(response.getJSONArray("results").getJSONObject(0).getDouble("distance")).isZero();
+
+    assertThatThrownBy(() -> VectorSearch.search(database, zeroQuery("cos"))).isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("at least one non-zero value");
+  }
+
+  private void createLogicalIndex(final String indexName, final String parent, final String first, final String second,
+      final String similarity) {
+    database.command("sql", "CREATE VERTEX TYPE " + parent);
+    database.command("sql", "CREATE VERTEX TYPE " + first + " EXTENDS " + parent);
+    database.command("sql", "CREATE VERTEX TYPE " + second + " EXTENDS " + parent);
+    database.command("opencypher", "CREATE VECTOR INDEX " + indexName + " FOR (n:" + first + "|" + second
+        + ") ON n.e OPTIONS {indexConfig: {`vector.dimensions`: 2, `vector.similarity_function`: '" + similarity + "'}}");
+    database.transaction(() -> {
+      database.command("opencypher", "CREATE (:" + first + " {e: [0.0, 0.0]})");
+      database.command("opencypher", "CREATE (:" + second + " {e: [1.0, 0.0]})");
+    });
   }
 }

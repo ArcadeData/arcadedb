@@ -332,10 +332,19 @@ public final class VectorLeg {
     return result;
   }
 
+  /**
+   * True when any index the search reaches measures COSINE. A logical index over several labels (issue #11137) is searched member by
+   * member, and one COSINE member is enough for {@code vector.neighbors} to refuse the zero query, so every member is asked, not only
+   * the first one {@code typeIndex} names.
+   */
   private static boolean usesCosine(final ResolvedVectorIndex resolved) {
-    for (final IndexInternal bucketIndex : resolved.typeIndex().getIndexesOnBuckets())
-      if (bucketIndex instanceof final LSMVectorIndex denseIndex)
-        return denseIndex.getSimilarityFunction() == VectorSimilarityFunction.COSINE;
+    for (final TypeIndex member : resolved.members())
+      for (final IndexInternal bucketIndex : member.getIndexesOnBuckets())
+        if (bucketIndex instanceof final LSMVectorIndex denseIndex) {
+          if (denseIndex.getSimilarityFunction() == VectorSimilarityFunction.COSINE)
+            return true;
+          break;
+        }
     return false;
   }
 
