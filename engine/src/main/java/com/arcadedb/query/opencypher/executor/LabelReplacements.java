@@ -724,12 +724,19 @@ public final class LabelReplacements {
     }
     for (final EdgeToMigrate edge : toMigrate) {
       final Edge replacement;
-      if (edge.from == null)
-        // An outgoing edge, or a self-loop when it has no other endpoint
-        replacement = newVertex.newEdge(edge.typeName, edge.to != null ? edge.to : newVertex, edge.properties);
-      else
-        // The source is loaded after the delete, which rewrote its edge list
-        replacement = edge.from.asVertex(true).newEdge(edge.typeName, newVertex, edge.properties);
+      try {
+        if (edge.from == null)
+          // An outgoing edge, or a self-loop when it has no other endpoint
+          replacement = newVertex.newEdge(edge.typeName, edge.to != null ? edge.to : newVertex, edge.properties);
+        else
+          // The source is loaded after the delete, which rewrote its edge list
+          replacement = edge.from.asVertex(true).newEdge(edge.typeName, newVertex, edge.properties);
+      } catch (final RecordNotFoundException e) {
+        // The vertex at the other end was read from the edge list of the original, and a concurrent label write has moved or
+        // deleted it since: a conflict with that commit, which the retry re-runs against (issue #14066). Not a 404 nothing retries
+        throw new ConcurrentModificationException("A vertex at the other end of " + originalRid
+            + " was moved or deleted by a concurrent transaction before its label write. Please retry the operation", e);
+      }
       track(edge.original, replacement);
       if (createdRecords != null)
         createdRecords.moved(edge.original.getIdentity(), replacement);
