@@ -1038,8 +1038,6 @@ public class LSMVectorIndex implements Index, IndexInternal {
         compactedSubIndex = null;
         currentInsertPageNum = newPages.size() - 1;
         currentMutablePages.set(1);
-        // The PQ is named after the data file, and an open looks for it under the name of the file it finds
-        pqFile.relocate(newMutable.getOSFile().getPath());
 
         // Issue #13336: the new data file stays locked until the cluster knows it (an HA compaction publishes it later), so a commit
         // that resolves this index from now on cannot ship its entries into it ahead of the entry creating it: the followers skipped
@@ -1080,6 +1078,13 @@ public class LSMVectorIndex implements Index, IndexInternal {
 
         ((LocalSchema) database.getSchema()).setMigratedFileId(oldFileId, newFileId);
         database.getSchema().getEmbedded().saveConfiguration();
+
+        // Issue #14213: the PQ is named after the data file, and an open looks for it under the name of the file it finds, so it
+        // follows the data file once the schema names it (a crash before this point reopens on the old file and finds its PQ).
+        // The on-disk path, not getFilePath(): that one keeps the temporary name the file was created under. The graphBuildLock
+        // this build holds serializes every PQ write, so no write races the move.
+        if (pqFile != null)
+          pqFile.relocate(newMutable.getOSFile().getPath());
 
         LogManager.instance().log(this, Level.INFO,
             "Compacted vector index '%s': %d live vectors in %d pages (was file %d, now file %d)",

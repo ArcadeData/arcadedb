@@ -21,6 +21,7 @@ package com.arcadedb.index.vector;
 import com.arcadedb.database.Database;
 import com.arcadedb.database.DatabaseFactory;
 import com.arcadedb.index.TypeIndex;
+import com.arcadedb.query.sql.executor.ResultSet;
 import com.arcadedb.schema.DocumentType;
 import com.arcadedb.schema.Type;
 import com.arcadedb.utility.FileUtils;
@@ -90,6 +91,13 @@ class CompactIndexKeepsProductQuantizationReusableTest {
         final Database db = factory.open();
         final TypeIndex idx = (TypeIndex) db.getSchema().getIndexByName("Doc[embedding]");
         final LSMVectorIndex lsm = (LSMVectorIndex) idx.getIndexesOnBuckets()[0];
+
+        // A search loads the persisted graph and the PQ (or rebuilds them when the PQ is not found): without it the count
+        // below could read 0 only because nothing has looked for the PQ yet
+        try (final ResultSet rs = db.query("sql", "SELECT expand(vector.neighbors('Doc[embedding]', ?, 5))",
+            (Object) randomVector(rng))) {
+          assertThat(rs.stream().count()).as("open %d", open).isEqualTo(5L);
+        }
         waitForGraph(db, lsm);
 
         assertThat(lsm.getStats().get("graphRebuildCount"))
