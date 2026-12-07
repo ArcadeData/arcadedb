@@ -402,8 +402,12 @@ public class CypherSemanticValidator {
     if (path == null)
       return;
 
-    if (path.hasPathVariable())
+    if (path.hasPathVariable()) {
+      // A path variable binds a new name, whatever kind the bound one has (issue #13880)
+      if (declaredHere.contains(path.getPathVariable()))
+        throw new CommandParsingException("VariableAlreadyBound: Variable '" + path.getPathVariable() + "' already declared");
       declareVar(path.getPathVariable(), VarType.PATH, scope, declaredHere);
+    }
     for (final NodePattern node : path.getNodes())
       if (node.getVariable() != null)
         declareVar(node.getVariable(), VarType.NODE, scope, declaredHere);
