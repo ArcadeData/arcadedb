@@ -110,29 +110,56 @@ class RoundExtremePrecisionTest extends TestHelper {
   }
 
   private double cypher(final String query) {
-    try (final ResultSet rs = database.query("opencypher", query, Map.of())) {
-      return rs.next().<Number>getProperty("r").doubleValue();
-    }
+    return cypher(query, Map.of());
   }
+
+  // Long.MAX_VALUE read as a double: Neo4j's round(x) is Math.round(x), which saturates at the long range
+  private static final double SATURATED = 9.223372036854776E18;
 
   /*
-   * Regression test for #11627: round(x) went through Math.round(double), which saturates at the long range, so every
-   * |x| >= 2^63 (Double.MAX_VALUE among them, an extreme value of Neo4j's ExtremeValuesLibrary) rounded to +-9.223372036854776E18.
+   * #11627 made round(x) answer x itself for |x| >= 2^52, on the premise that Neo4j does. It does not: round(x) with no
+   * precision and no mode is Math.round(x) read as a double there, so a double beyond the long range saturates at it
+   * (re-measured on Neo4j 5.26 and 2025.10: round(1e19) and round(1e30) answer 9.223372036854776E18).
    */
-  // Regression: #11627
+  // Regression: #14085
   @Test
-  void aDoubleBeyondTheLongRangeRoundsToItself() {
-    for (final double value : new double[] { 1.0e19, -1.0e19, 9.3e18, Double.MAX_VALUE, -Double.MAX_VALUE, 0x1p63, 0x1p52 + 1 })
-      assertThat(roundBeyondLongRange(value)).as("round(%s)", value).isEqualTo(value);
+  void aDoubleBeyondTheLongRangeSaturatesAtIt() {
+    for (final double value : new double[] { 1.0e19, 9.3e18, Double.MAX_VALUE, 0x1p63 }) {
+      assertThat(roundToWhole(value)).as("round(%s)", value).isEqualTo(SATURATED);
+      assertThat(roundToWhole(-value)).as("round(%s)", -value).isEqualTo(-SATURATED);
+    }
+    // a whole number inside the long range is answered as it is
+    assertThat(roundToWhole(1.0e18)).isEqualTo(1.0e18);
+    assertThat(roundToWhole(0x1p52 + 1)).isEqualTo(0x1p52 + 1);
     // below 2^52 a double may have a fraction, which rounds half up as before
-    assertThat(roundBeyondLongRange(0x1p51 + 0.5)).isEqualTo(0x1p51 + 1);
-    assertThat(roundBeyondLongRange(2.5)).isEqualTo(3.0);
-    assertThat(roundBeyondLongRange(-2.5)).isEqualTo(-2.0);
-    assertThat(roundBeyondLongRange(-0.4)).isEqualTo(0.0);
+    assertThat(roundToWhole(0x1p51 + 0.5)).isEqualTo(0x1p51 + 1);
+    assertThat(roundToWhole(2.5)).isEqualTo(3.0);
+    assertThat(roundToWhole(-2.5)).isEqualTo(-2.0);
+    assertThat(roundToWhole(-0.4)).isEqualTo(0.0);
   }
 
-  private double roundBeyondLongRange(final double value) {
-    try (final ResultSet rs = database.query("opencypher", "RETURN round($v) AS r", Map.of("v", value))) {
+  // Regression: #14085 - a precision of 0 with no mode is round(x), so it saturates too
+  @Test
+  void aPrecisionOfZeroSaturatesLikeRoundOfTheValue() {
+    assertThat(cypher("RETURN round($v, 0) AS r", Map.of("v", 1.0e19))).isEqualTo(SATURATED);
+    assertThat(cypher("RETURN round($v, 0) AS r", Map.of("v", -1.0e19))).isEqualTo(-SATURATED);
+  }
+
+  // Regression: #14085 - one or more decimals, or an explicit mode, round the value through BigDecimal: no saturation
+  @Test
+  void aDecimalPrecisionOrAnExplicitModeDoesNotSaturate() {
+    assertThat(cypher("RETURN round($v, 1) AS r", Map.of("v", 1.0e19))).isEqualTo(1.0e19);
+    assertThat(cypher("RETURN round($v, 2) AS r", Map.of("v", -1.0e19))).isEqualTo(-1.0e19);
+    assertThat(cypher("RETURN round($v, 0, 'HALF_UP') AS r", Map.of("v", 1.0e19))).isEqualTo(1.0e19);
+    assertThat(cypher("RETURN round($v, 0, 'CEILING') AS r", Map.of("v", 1.0e19))).isEqualTo(1.0e19);
+  }
+
+  private double roundToWhole(final double value) {
+    return cypher("RETURN round($v) AS r", Map.of("v", value));
+  }
+
+  private double cypher(final String query, final Map<String, Object> params) {
+    try (final ResultSet rs = database.query("opencypher", query, params)) {
       return rs.next().<Number>getProperty("r").doubleValue();
     }
   }
