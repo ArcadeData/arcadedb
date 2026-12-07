@@ -45,6 +45,7 @@ import com.arcadedb.query.sql.executor.QueryStatistics;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.query.sql.executor.ResultSet;
+import com.arcadedb.query.sql.executor.WorkGuard;
 import com.arcadedb.utility.LongRangeList;
 import com.arcadedb.utility.RidHashSet;
 
@@ -148,6 +149,31 @@ public class DeleteStep extends AbstractExecutionStep {
    */
   private final boolean eagerMaterialize;
 
+  /**
+   * When true, the nodes the rows delete are noted and deleted once the upstream input is used up, instead of row by row
+   * (issue #13673). Needed when the MATCH feeding this DELETE runs again for each row of a row source ahead of it (an UNWIND, a
+   * LOAD CSV, a CALL, rows repeated across a WITH, an earlier MATCH clause): deleting the node of the first rows took it away from
+   * the MATCH of the rows after them, which the pull batches had not produced yet, so {@code UNWIND range(1, 200) AS x MATCH
+   * (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x} answered 100 rows instead of 200. Neo4j reads the rows of the MATCH to
+   * completion first (its Eager operator).
+   * <p>
+   * Unlike {@link #eagerMaterialize} no row is held: the rows keep streaming, served with the nodes they delete read as deleted
+   * already, and what is kept is one primitive entry per distinct node ({@link #delayedVertices}). Only nodes are delayed: a
+   * relationship or a record is deleted with its row, as before. The DETACH of a node, and the {@code DeleteConnectedNode} check
+   * of a DELETE without DETACH, run when the node is deleted. Chosen only when no clause after the DELETE reads the graph again,
+   * since the nodes are still there until the input is used up: such a statement reads its rows first instead.
+   */
+  private final boolean delayDelete;
+
+  // THE NODES THE ROWS SERVED SO FAR DELETE, NOT DELETED YET (delayDelete ONLY)
+  private RidHashSet delayedVertices;
+
+  // THE UPSTREAM OF A DELAYED DELETE, KEPT UNTIL IT IS USED UP: A CLOSE() BEFORE THAT READS THE REST OF IT AND APPLIES THE DELETES
+  private ResultSet delayedInput;
+
+  // TRUE ONCE THE DELAYED DELETES ARE APPLIED, OR ONCE THE STEP FAILED: NOTHING IS LEFT TO APPLY THEN
+  private boolean delayedDone;
+
   // THE ROWS MATERIALIZED, UNDER THE PER-OPERATION CAP AND THE HEAP BUDGET OF ALL THE QUERIES (ISSUES #8585, #8591). ON
   // THE STEP: THE CLOSE() OF A QUERY REACHES THE STEPS, NOT THEIR RESULT SETS
   private OperationHeapLimit heapLimit;
@@ -175,14 +201,33 @@ public class DeleteStep extends AbstractExecutionStep {
   /** @return true when the statement deleted {@code record}, or this DELETE found it connected and left it to the end */
   private boolean isDeletedOrPending(final Document record) {
     return deleted.isDeleted(record)
-        || (!pendingVertices.isEmpty() && record instanceof Vertex vertex && pendingVertices.contains(vertex.getIdentity()));
+        || (!pendingVertices.isEmpty() && record instanceof Vertex vertex && pendingVertices.contains(vertex.getIdentity()))
+        || isDelayed(record);
+  }
+
+  /** @return true when a row of a delayed DELETE deletes {@code record}, or a relationship of a node its DETACH deletes */
+  private boolean isDelayed(final Document record) {
+    if (delayedVertices == null || delayedVertices.isEmpty())
+      return false;
+    if (record instanceof Vertex vertex)
+      return delayedVertices.contains(vertex.getIdentity());
+    if (record instanceof Edge edge && deleteClause.isDetach())
+      try {
+        return delayedVertices.contains(edge.getOut()) || delayedVertices.contains(edge.getIn());
+      } catch (final RecordNotFoundException e) {
+        // THE EDGE RECORD IS GONE ALREADY
+        return true;
+      }
+    return false;
   }
 
   /** @return what lines a row up with the deletions, or null while nothing was deleted, or is about to be, that a row can hold */
   private DeletedReferences referencesToApply() {
     if (foreachDeleted != null)
       return foreachDeleted.isEmpty() ? null : foreachReferences;
-    return deleted.isEmpty() && pendingVertices.isEmpty() ? null : rowReferences;
+    return deleted.isEmpty() && pendingVertices.isEmpty() && (delayedVertices == null || delayedVertices.isEmpty()) ?
+        null :
+        rowReferences;
   }
 
   private Set<Object> getPinnedVisited() {
@@ -196,9 +241,20 @@ public class DeleteStep extends AbstractExecutionStep {
   }
 
   public DeleteStep(final DeleteClause deleteClause, final CommandContext context, final boolean eagerMaterialize) {
+    this(deleteClause, context, eagerMaterialize, false);
+  }
+
+  /**
+   * @param eagerMaterialize read the whole upstream before the first delete, see {@link #eagerMaterialize}
+   * @param delayDelete      delete the nodes once the upstream is used up, see {@link #delayDelete}. Ignored with
+   *                         {@code eagerMaterialize}, which reads every row before any delete already
+   */
+  public DeleteStep(final DeleteClause deleteClause, final CommandContext context, final boolean eagerMaterialize,
+      final boolean delayDelete) {
     super(context);
     this.deleteClause = deleteClause;
     this.eagerMaterialize = eagerMaterialize;
+    this.delayDelete = delayDelete && !eagerMaterialize;
   }
 
   @Override
@@ -257,6 +313,8 @@ public class DeleteStep extends AbstractExecutionStep {
         // Initialize prevResults on first call
         if (prevResults == null) {
           prevResults = prev.syncPull(context, nRecords);
+          if (delayDelete)
+            delayedInput = prevResults;
           if (eagerMaterialize) {
             // Read the whole upstream MATCH before the first DELETE runs: a disconnected-pattern MATCH
             // (e.g. a self-loop cross-joined with an unrelated pattern) can bind the very same vertex or
@@ -289,20 +347,13 @@ public class DeleteStep extends AbstractExecutionStep {
             if (context.isProfiling())
               rowCount++;
 
-            // Apply DELETE operations to this result
-            final Set<String> deletedVars = new HashSet<>();
-            applyDeleteOperations(inputResult, deletedVars, this::pinRemainingRows);
-
-            // Mark deleted variables in the result so subsequent access throws DeletedEntityAccess
-            if (!deletedVars.isEmpty() && inputResult instanceof ResultInternal mutableResult) {
-              // The marker keeps the identity the entity had, which id() and elementId() still answer (issue #13582), and
-              // the type of a relationship, which type() still answers
-              for (final String var : deletedVars)
-                mutableResult.setProperty(var, DeletedEntityMarker.of(mutableResult.getProperty(var)));
-            }
+            applyDeleteOperations(inputResult, this::pinRemainingRows);
 
             // Pass through the result (elements are now deleted)
             buffer.add(inputResult);
+          } catch (final RuntimeException e) {
+            delayedDone = true;
+            throw e;
           } finally {
             if (context.isProfiling())
               cost += System.nanoTime() - begin;
@@ -311,6 +362,8 @@ public class DeleteStep extends AbstractExecutionStep {
 
         if (!hasMoreInput()) {
           finished = true;
+          // THE ROWS ARE ALL PROCESSED: THE NODES THEY DELETE ARE NOT READ BY THE UPSTREAM ANY MORE
+          flushDelayedVertices();
           // THE ROWS ARE ALL PROCESSED: THE VERTICES LEFT PENDING MUST BE FREE OF RELATIONSHIPS BY NOW
           flushPendingVertices();
           // EVERY INPUT ROW WAS PROCESSED: THE MATERIALIZED INPUT IS NOT NEEDED ANYMORE (THE UPSTREAM IS DRAINED)
@@ -429,6 +482,22 @@ public class DeleteStep extends AbstractExecutionStep {
     }
   }
 
+  /**
+   * Applies the DELETE to one input row and marks the variables it deleted in the row, so a later access throws
+   * {@code DeletedEntityAccess}.
+   */
+  private void applyDeleteOperations(final Result inputResult, final Runnable pinRemainingRows) {
+    final Set<String> deletedVars = new HashSet<>();
+    applyDeleteOperations(inputResult, deletedVars, pinRemainingRows);
+
+    if (!deletedVars.isEmpty() && inputResult instanceof ResultInternal mutableResult) {
+      // The marker keeps the identity the entity had, which id() and elementId() still answer (issue #13582), and
+      // the type of a relationship, which type() still answers
+      for (final String var : deletedVars)
+        mutableResult.setProperty(var, DeletedEntityMarker.of(mutableResult.getProperty(var)));
+    }
+  }
+
   /** CommandContext variable holding the deferred-delete batch within a FOREACH iteration. */
   public static final String DEFERRED_DELETE_BATCH_VAR = "__cypherDeferredDelete__";
 
@@ -507,6 +576,8 @@ public class DeleteStep extends AbstractExecutionStep {
         deleteObject(other);
     } catch (final RuntimeException e) {
       pendingVertices.clear();
+      if (delayedVertices != null)
+        delayedVertices.clear();
       throw e;
     }
   }
@@ -743,6 +814,13 @@ public class DeleteStep extends AbstractExecutionStep {
       return;
 
     if (obj instanceof Vertex vertex) {
+      if (delayDelete) {
+        // the MATCH of the rows not read yet can still bind it: deleted once the input is used up (#13673)
+        if (delayedVertices == null)
+          delayedVertices = new RidHashSet();
+        delayedVertices.add(vertex.getIdentity());
+        return;
+      }
       if (!deleteClause.isDetach() && hasEdges(vertex)) {
         // a later row of the statement can still delete the relationships: checked when every row is processed (#8997)
         pendingVertices.add(vertex.getIdentity());
@@ -809,6 +887,67 @@ public class DeleteStep extends AbstractExecutionStep {
   private static boolean hasEdges(final Vertex vertex) {
     return vertex.getEdges(Vertex.DIRECTION.OUT).iterator().hasNext() || vertex.getEdges(Vertex.DIRECTION.IN).iterator().hasNext()
         || !incomingUnidirectionalEdges(vertex).isEmpty();
+  }
+
+  /**
+   * Deletes the nodes the rows of a delayed DELETE noted ({@link #delayDelete}), once no row is left to read: a DETACH removes
+   * their relationships with them, a DELETE without DETACH refuses one that still has a relationship with
+   * {@code DeleteConnectedNode}. A node noted by more than one row is deleted, and counted, once.
+   */
+  private void flushDelayedVertices() {
+    delayedInput = null;
+    if (delayedDone)
+      return;
+    delayedDone = true;
+    if (delayedVertices == null || delayedVertices.isEmpty())
+      return;
+
+    final DatabaseInternal database = context.getDatabase();
+    final RidHashSet toDelete = delayedVertices;
+    try {
+      toDelete.forEach((bucketId, offset) -> {
+        final Vertex current;
+        try {
+          current = (Vertex) database.lookupByRID(new RID(bucketId, offset), true);
+        } catch (final RecordNotFoundException e) {
+          // already deleted
+          return;
+        }
+        // records equal by RID (see BaseRecord.equals), so a freshly loaded vertex matches the ones stored earlier
+        if (deleted.contains(current))
+          return;
+        deleted.add(current);
+        deleteVertex(current, false);
+        deleted.vertexDeleted(current);
+      });
+    } finally {
+      // the nodes are in `deleted` now, which the rows still to serve read
+      delayedVertices = null;
+    }
+  }
+
+  /**
+   * Reads the rest of the upstream of a delayed DELETE that is closed before its input was used up, and applies its deletes: a
+   * consumer that stops pulling must not leave undeleted the nodes of the rows it was served already (#13673).
+   */
+  private void completeDelayedDelete() {
+    final ResultSet input = delayedInput;
+    if (input == null || delayedDone)
+      return;
+    // the statement's deadline still holds: this reads what the consumer did not pull
+    final WorkGuard guard = WorkGuard.forCommandDeadline(context);
+    try {
+      while (input.hasNext()) {
+        guard.check();
+        applyDeleteOperations(input.next(), null);
+      }
+      flushDelayedVertices();
+      flushPendingVertices();
+    } catch (final RuntimeException e) {
+      delayedDone = true;
+      delayedInput = null;
+      throw e;
+    }
   }
 
   /**
@@ -911,6 +1050,16 @@ public class DeleteStep extends AbstractExecutionStep {
 
   @Override
   public void close() {
+    try {
+      completeDelayedDelete();
+    } finally {
+      closeStep();
+    }
+  }
+
+  private void closeStep() {
+    delayedInput = null;
+    delayedVertices = null;
     pendingVertices.clear();
     rowReferences.clear();
     if (foreachReferences != null)
