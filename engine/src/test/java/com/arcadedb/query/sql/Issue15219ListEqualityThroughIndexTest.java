@@ -91,9 +91,12 @@ class Issue15219ListEqualityThroughIndexTest extends TestHelper {
     for (final Object binding : bindings) {
       assertThat(names("SELECT name FROM " + indexedType + " WHERE tags = ?", binding)).as(indexedType + " tags = ? " + binding)
           .isEqualTo(names("SELECT name FROM NoIndex WHERE tags = ?", binding));
-      assertThat(names("SELECT name FROM " + indexedType + " WHERE tags = :p", Map.of("p", binding)))
-          .as(indexedType + " tags = :p " + binding).isEqualTo(names("SELECT name FROM NoIndex WHERE tags = :p", Map.of("p", binding)));
+      final Map<String, Object> named = Map.of("p", binding);
+      assertThat(names("SELECT name FROM " + indexedType + " WHERE tags = :p", named)).as(indexedType + " tags = :p " + binding)
+          .isEqualTo(names("SELECT name FROM NoIndex WHERE tags = :p", named));
     }
+    // the named binding reaches the query: a vacuous comparison of two empty answers would pass as well
+    assertThat(names("SELECT name FROM " + indexedType + " WHERE tags = :p", Map.of("p", "a"))).containsExactly("a");
   }
 
   @Test
@@ -184,6 +187,16 @@ class Issue15219ListEqualityThroughIndexTest extends TestHelper {
     if (value instanceof List<?> list)
       return "[" + String.join(",", list.stream().map(Issue15219ListEqualityThroughIndexTest::literal).toList()) + "]";
     return "'" + value + "'";
+  }
+
+  private List<String> names(final String sql, final Map<String, Object> params) {
+    final List<String> names = new ArrayList<>();
+    try (final ResultSet rs = database.query("sql", sql, params)) {
+      while (rs.hasNext())
+        names.add(rs.next().getProperty("name"));
+    }
+    names.sort(null);
+    return names;
   }
 
   private List<String> names(final String sql, final Object... args) {
