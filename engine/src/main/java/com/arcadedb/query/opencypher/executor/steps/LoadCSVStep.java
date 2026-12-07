@@ -63,6 +63,8 @@ import java.util.zip.ZipInputStream;
  * With WITH HEADERS: each row is a Map&lt;String, Object&gt; (access via row.name or row['name'])
  */
 public class LoadCSVStep extends AbstractExecutionStep {
+  private static final char BYTE_ORDER_MARK = '﻿';
+
   private final LoadCSVClause loadCSVClause;
   private final ExpressionEvaluator evaluator;
 
@@ -206,6 +208,10 @@ public class LoadCSVStep extends AbstractExecutionStep {
                 currentLineNumber++;
                 final List<String> headerFields = parseCSVLine(headerLine, loadCSVClause.getFieldTerminator());
                 headers = headerFields.toArray(new String[0]);
+                // A header is the key of a map: one with nothing in it stays the empty name it was
+                for (int i = 0; i < headers.length; i++)
+                  if (headers[i] == null)
+                    headers[i] = "";
               } else {
                 // Empty file
                 closeReader();
@@ -409,7 +415,13 @@ public class LoadCSVStep extends AbstractExecutionStep {
           throw new IOException("ZIP file is empty: " + url);
       }
 
-      return new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+      final BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+      // A byte order mark (Excel, Notepad) is not data: left in, it becomes part of the first header, and it hides the
+      // quote that opens the first field (issue #14186)
+      reader.mark(1);
+      if (reader.read() != BYTE_ORDER_MARK)
+        reader.reset();
+      return reader;
     } catch (final IOException | RuntimeException e) {
       // Closes the outermost stream built so far, which closes the ones it wraps.
       try {
@@ -423,18 +435,24 @@ public class LoadCSVStep extends AbstractExecutionStep {
 
   /**
    * Reads a single CSV record from the reader. A record is one line, unless a quoted field is still open at its end: the
-   * following lines then belong to it, up to the one that closes the field or to the end of the source. Every line is scanned
-   * once, and the guard is checked after each further line (the caller checks it before the first one).
+   * following lines then belong to it, up to the one that closes the field. A source that ends inside a quoted field is
+   * refused: what follows the quote is not the text of one field (issue #14186). A blank line between two records is no
+   * record and is skipped; one inside a quoted field belongs to the field. Every line is scanned once, and the guard is
+   * checked after each further line (the caller checks it before the first one).
    *
    * @param maxLength    longest record in characters that may span lines, zero or less for no limit
-   * @param url          the source, named in the error of a record longer than that
-   * @param recordNumber 1-based number of the record being read, named in the same error
+   * @param url          the source, named in the error of a record longer than that or never closed
+   * @param recordNumber 1-based number of the record being read, named in the same errors
    *
    * @return the record, {@code null} at the end of the source
    */
   static String readCSVLine(final BufferedReader reader, final String delimiter, final int maxLength, final WorkGuard guard,
       final String url, final int recordNumber) throws IOException {
-    final String firstLine = reader.readLine();
+    String firstLine = reader.readLine();
+    while (firstLine != null && firstLine.isEmpty()) {
+      guard.check();
+      firstLine = reader.readLine();
+    }
     if (firstLine == null)
       return null;
 
@@ -442,6 +460,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
       return firstLine;
 
     final StringBuilder record = new StringBuilder(firstLine);
+    boolean closed = false;
     String line;
     while ((line = reader.readLine()) != null) {
       guard.check();
@@ -451,9 +470,14 @@ public class LoadCSVStep extends AbstractExecutionStep {
                 + " characters. Check for a quoted field that is not closed, or raise '"
                 + GlobalConfiguration.OPENCYPHER_LOAD_CSV_MAX_RECORD_LENGTH.getKey() + "'");
       record.append('\n').append(line);
-      if (!isQuotedFieldOpen(line, delimiter, true))
+      if (!isQuotedFieldOpen(line, delimiter, true)) {
+        closed = true;
         break;
+      }
     }
+    if (!closed)
+      throw new ExternalResourceException(
+          "Error reading CSV file: " + url + ": record " + recordNumber + " opens a quoted field that is never closed");
     return record.toString();
   }
 
@@ -501,6 +525,9 @@ public class LoadCSVStep extends AbstractExecutionStep {
    * Parses a CSV line into fields following RFC 4180 (handles quoted fields with embedded
    * delimiters, newlines, and escaped quotes). Also supports backslash escaping (\").
    * <p>
+   * A field with nothing in it is {@code null}, as Neo4j reads it; only a quoted empty field ({@code ""}) is the empty
+   * string (issue #14186).
+   * <p>
    * {@link #isQuotedFieldOpen} applies the same quoting rules to find where a record ends: change the two together.
    */
   static List<String> parseCSVLine(final String line, final String delimiter) {
@@ -511,9 +538,9 @@ public class LoadCSVStep extends AbstractExecutionStep {
 
     while (i <= len) {
       if (i == len) {
-        // Trailing delimiter — add empty field
+        // Trailing delimiter: one more field, with nothing in it
         if (fields.isEmpty() || (i > 0 && line.substring(i - delimLen, i).equals(delimiter)))
-          fields.add("");
+          fields.add(null);
         break;
       }
 
@@ -550,7 +577,7 @@ public class LoadCSVStep extends AbstractExecutionStep {
           fields.add(line.substring(i));
           break;
         } else {
-          fields.add(line.substring(i, delimIndex));
+          fields.add(delimIndex == i ? null : line.substring(i, delimIndex));
           i = delimIndex + delimLen;
         }
       }
