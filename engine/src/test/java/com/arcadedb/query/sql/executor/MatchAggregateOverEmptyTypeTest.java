@@ -94,6 +94,28 @@ class MatchAggregateOverEmptyTypeTest extends TestHelper {
         .isInstanceOf(CommandExecutionException.class).hasMessageContaining("negative SKIP");
   }
 
+  @Test
+  void anOrderByPositionIsResolvedOverAnEmptyType() {
+    assertThat(rows("MATCH {type: Empty, as: n} RETURN n.k AS k ORDER BY 1")).isEmpty();
+    assertThat(rows("MATCH {type: Empty, as: n} RETURN count(*) AS c ORDER BY 1")).containsExactly("0");
+  }
+
+  /**
+   * The RETURN is planned over the empty input too, so a RETURN the planner refuses over a type with records is refused the same way over
+   * an empty one, instead of answering no row because the type happened to be empty.
+   */
+  @Test
+  void aReturnRefusedOverATypeWithRecordsIsRefusedOverAnEmptyTypeToo() {
+    for (final String type : new String[] { "Full", "Empty" }) {
+      assertThatThrownBy(() -> rows("MATCH {type: " + type + ", as: n} RETURN $elements GROUP BY n"))//
+          .as(type).isInstanceOf(CommandExecutionException.class).hasMessageContaining("Cannot execute GROUP BY");
+      assertThatThrownBy(() -> rows("MATCH {type: " + type + ", as: n} RETURN $elements ORDER BY 1"))//
+          .as(type).isInstanceOf(CommandExecutionException.class).hasMessageContaining("ORDER BY position 1");
+      assertThatThrownBy(() -> rows("MATCH {type: " + type + ", as: n} RETURN n.k AS k ORDER BY 2"))//
+          .as(type).isInstanceOf(CommandExecutionException.class).hasMessageContaining("ORDER BY position 2");
+    }
+  }
+
   private List<String> rows(final String match) {
     final List<String> out = new ArrayList<>();
     try (final ResultSet rs = database.query("sql", match)) {
