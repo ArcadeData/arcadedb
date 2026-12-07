@@ -106,8 +106,29 @@ class CypherNullIfEqualityIssue14030Test extends TestHelper {
     }
   }
 
+  @Test
+  void aPrimitiveArrayParameterEqualsTheListLiteral() {
+    // A numeric list nested in an HTTP/driver parameter arrives as a primitive array (JSONObject.toMap(true)): `=` says it equals
+    // the list literal, so nullIf must answer null as Neo4j does
+    final Map<String, Object> nested = new HashMap<>();
+    nested.put("k", new long[] { 1L, 2L });
+    final Map<String, Object> params = new HashMap<>();
+    params.put("p", List.of(new long[] { 1L, 2L }));
+    params.put("m", nested);
+    params.put("d", new double[] { 1.5, 2.5 });
+    assertThat(value("RETURN nullIf($p[0], [1, 2]) AS x", params)).isNull();
+    assertThat(value("RETURN nullIf($m, {k: [1, 2]}) AS x", params)).isNull();
+    assertThat(value("RETURN nullIf($d, [1.5, 2.5]) AS x", params)).isNull();
+    assertThat(value("RETURN nullIf($p[0], [1, 3]) AS x", params)).isNotNull();
+  }
+
   private Object value(final String query) {
-    try (final ResultSet rs = database.query("opencypher", query)) {
+    return value(query, Map.of());
+  }
+
+  // Integral numbers are normalized to long so an expectation does not depend on whether the engine answers Integer or Long
+  private Object value(final String query, final Map<String, Object> params) {
+    try (final ResultSet rs = database.query("opencypher", query, params)) {
       assertThat(rs.hasNext()).isTrue();
       final Object value = rs.next().getProperty("x");
       assertThat(rs.hasNext()).isFalse();
