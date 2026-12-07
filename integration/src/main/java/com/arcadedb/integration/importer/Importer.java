@@ -23,7 +23,6 @@ import com.arcadedb.database.DatabaseInternal;
 import com.arcadedb.security.LocalSourceAccess;
 
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -350,10 +349,12 @@ public class Importer extends AbstractImporter {
 
     if (!headerNames.contains(settings.typeIdProperty))
       throw new IllegalArgumentException(
-          "Property Id '" + settings.documentTypeName + "." + settings.typeIdProperty + "' is null. Importing is aborted");
+          "Property Id '" + settings.documentTypeName + "." + settings.typeIdProperty + "' is null: the source header has no such column "
+              + headerNames + ". Importing is aborted");
 
-    if (settings.documentPropertiesInclude != null && !"*".equalsIgnoreCase(settings.documentPropertiesInclude) && !Arrays.asList(settings.documentPropertiesInclude.split(","))
-        .contains(settings.typeIdProperty))
+    // THE SAME RESOLUTION THE FORMATS APPLY TO THE SETTING (TRIMMED NAMES, BLANK OR * KEEPS ALL), SO THE CHECK CANNOT DISAGREE WITH THEM
+    final Set<String> included = ImporterSettings.includedProperties(settings.documentPropertiesInclude);
+    if (included != null && !included.contains(settings.typeIdProperty))
       throw new IllegalArgumentException(
           "Property Id '" + settings.documentTypeName + "." + settings.typeIdProperty + "' is not in documentPropertiesInclude '"
               + settings.documentPropertiesInclude + "'. Importing is aborted");

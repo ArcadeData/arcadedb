@@ -148,6 +148,31 @@ class ImporterSettingValuesTest {
   }
 
   @Test
+  void aTypeIdPropertyInAnIncludeListWithSpacesStillImports() throws Exception {
+    importDocuments("-typeIdProperty", "id", "-documentPropertiesInclude", "name, id");
+
+    try (final Database database = new DatabaseFactory(DATABASE).open()) {
+      assertThat(database.countType("Doc", false)).isEqualTo(2L);
+      assertThat(database.query("sql", "select from Doc where id = '2'").next().<String>getProperty("name")).isEqualTo("B");
+    }
+  }
+
+  /** The list the refusal names is the list the switch resolves: a type in one and not the other would mislead the user. */
+  @Test
+  void everySupportedFileTypeResolvesToAFormat() {
+    assertThat(SourceDiscovery.SUPPORTED_FILE_TYPES).contains("csv", "graphson");
+    for (final String fileType : SourceDiscovery.SUPPORTED_FILE_TYPES) {
+      try {
+        assertThat(SourceDiscovery.formatOfFileType(fileType, null)).as(fileType).isNotNull();
+      } catch (final ImportException e) {
+        // graphml and graphson resolve to the optional gremlin module, absent from this classpath
+        assertThat(e.getMessage()).as(fileType).contains("arcadedb-gremlin");
+      }
+    }
+    assertThat(SourceDiscovery.formatOfFileType("csvx", null)).isNull();
+  }
+
+  @Test
   void anUnknownVerticesFileTypeIsRefused() throws Exception {
     Files.writeString(FILE.toPath(), "id,name\n1,A\n", StandardCharsets.UTF_8);
     assertThatThrownBy(() -> new Importer(
