@@ -948,8 +948,10 @@ class CypherTypedConstraintTest {
       final Map<String, Object> row = onlyRow("SHOW CONSTRAINTS");
       assertThat(row.get("name")).isEqualTo("constraint_L_p_key");
       assertThat(row.get("type")).isEqualTo("NODE_KEY");
-      final String index = (String) row.get("ownedIndex");
-      assertThat(index).isNotNull();
+      // the index is listed under the constraint's name (#13724); the name the storage gives it is the schema's
+      assertThat(row.get("ownedIndex")).isEqualTo("constraint_L_p_key");
+      final String index = database.getSchema().getType("L").getAllIndexes(false).iterator().next().getName();
+      assertThat(index).isNotEqualTo("constraint_L_p_key");
 
       command("DROP CONSTRAINT `" + index + "`");
 
@@ -1026,11 +1028,14 @@ class CypherTypedConstraintTest {
 
       final List<Map<String, Object>> indexes = rows("SHOW INDEXES YIELD name, type, properties, owningConstraint, state ORDER BY name");
       assertThat(indexes).hasSize(2);
-      assertThat(indexes.get(0).get("properties")).isEqualTo(List.of("a"));
-      assertThat(indexes.get(0).get("owningConstraint")).isEqualTo("u");
-      assertThat(indexes.get(0).get("state")).isEqualTo("ONLINE");
-      assertThat(indexes.get(1).get("properties")).isEqualTo(List.of("b"));
-      assertThat(indexes.get(1).get("owningConstraint")).isNull();
+      // the constraint's index is listed under the constraint's name (#13724), `u`, after the plain one's `L[b]`
+      assertThat(indexes.get(0).get("name")).isEqualTo("L[b]");
+      assertThat(indexes.get(0).get("properties")).isEqualTo(List.of("b"));
+      assertThat(indexes.get(0).get("owningConstraint")).isNull();
+      assertThat(indexes.get(1).get("name")).isEqualTo("u");
+      assertThat(indexes.get(1).get("properties")).isEqualTo(List.of("a"));
+      assertThat(indexes.get(1).get("owningConstraint")).isEqualTo("u");
+      assertThat(indexes.get(1).get("state")).isEqualTo("ONLINE");
       assertThat(names("SHOW RANGE INDEXES")).hasSize(2);
       assertThat(names("SHOW FULLTEXT INDEXES")).isEmpty();
     }
