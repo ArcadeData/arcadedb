@@ -21,11 +21,13 @@ package com.arcadedb.query.opencypher.parser;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.opencypher.InternalVariables;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
+import com.arcadedb.query.opencypher.ast.ComparisonExpression;
 import com.arcadedb.query.opencypher.ast.Expression;
 import com.arcadedb.query.opencypher.ast.LabelCheckExpression;
 import com.arcadedb.query.opencypher.ast.LabelPredicate;
 import com.arcadedb.query.opencypher.ast.LiteralExpression;
 import com.arcadedb.query.opencypher.ast.LogicalExpression;
+import com.arcadedb.query.opencypher.ast.PropertyAccessExpression;
 import com.arcadedb.query.opencypher.ast.VariableExpression;
 import com.arcadedb.query.opencypher.grammar.Cypher25Parser;
 
@@ -33,7 +35,9 @@ import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.tree.ParseTree;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
@@ -61,6 +65,23 @@ public class ParserUtils {
     for (final Cypher25Parser.SymbolicNameStringContext segment : namespace.symbolicNameString())
       result.append(stripBackticks(segment.getText())).append('.');
     return result.append(stripBackticks(name.getText())).toString();
+  }
+
+  /**
+   * True when {@code text} is exactly one backtick-quoted identifier: opening and closing backtick, and every backtick between
+   * them doubled (an escaped backtick). Text that merely starts and ends with a backtick, such as {@code `a` + `b`}, is not.
+   */
+  public static boolean isQuotedIdentifier(final String text) {
+    final int length = text != null ? text.length() : 0;
+    if (length < 3 || text.charAt(0) != '`' || text.charAt(length - 1) != '`')
+      return false;
+    for (int i = 1; i < length - 1; i++)
+      if (text.charAt(i) == '`') {
+        if (i + 1 >= length - 1 || text.charAt(i + 1) != '`')
+          return false;
+        i++;
+      }
+    return true;
   }
 
   /**
@@ -201,6 +222,19 @@ public class ParserUtils {
   }
 
   /**
+   * Refuses the child at {@code index} of a pattern element when it is a node pattern written straight after another
+   * node pattern, {@code (a) (b)}. Juxtaposition is only valid around a parenthesized path; taking the second node as one
+   * more node of the chain silently dropped it with the labels and properties it carried (issue #14037). Both
+   * consumers of {@code patternElement}, the clause builder and the expression {@code shortestPath()} parser, call this
+   * so the rule and its message cannot drift apart.
+   */
+  public static void refuseJuxtaposedNodePattern(final Cypher25Parser.PatternElementContext ctx, final int index) {
+    if (index > 0 && ctx.getChild(index) instanceof Cypher25Parser.NodePatternContext
+        && ctx.getChild(index - 1) instanceof Cypher25Parser.NodePatternContext)
+      throw new CommandParsingException("InvalidSyntax: Juxtaposition is currently only supported for quantified path patterns");
+  }
+
+  /**
    * A fresh name for a pattern element the query left anonymous but whose label expression has to be evaluated as a
    * predicate over it. The {@link InternalVariables#PREFIX} keeps it out of {@code RETURN *} and out of the scope
    * checks; the counter is global because a subquery body is built by a builder of its own, and two clauses binding
@@ -208,6 +242,48 @@ public class ParserUtils {
    */
   public static String newLabelExpressionVariable() {
     return InternalVariables.PREFIX + "lblexpr" + LABEL_EXPRESSION_VARIABLE_COUNTER.getAndIncrement();
+  }
+
+  /**
+   * Whether the property map of a pattern element names a key more than once, as in {@code (b:B {id: 1, id: 2})}.
+   */
+  public static boolean repeatsAKey(final Cypher25Parser.MapContext ctx) {
+    final List<Cypher25Parser.PropertyKeyNameContext> keys = ctx.propertyKeyName();
+    if (keys.size() < 2)
+      return false;
+    final Set<String> seen = new HashSet<>(keys.size() * 2);
+    for (final Cypher25Parser.PropertyKeyNameContext key : keys)
+      if (!seen.add(stripBackticks(key.getText())))
+        return true;
+    return false;
+  }
+
+  /**
+   * The predicate a READ pattern element carries for the entries of its property map that repeat a key an earlier entry
+   * named: {@code var.key = value}, ANDed. Neo4j reads every entry of the map as a predicate, so a repeated key is a
+   * conjunction and {@code (b:B {id: 1, id: 2})} matches nothing; the map the pattern keeps holds the first entry of each
+   * key only, as the planner reads it (issue #14038). A write clause is not read this way: it keeps the last value, in Neo4j
+   * and here.
+   *
+   * @param variable the variable the pattern element is bound to
+   * @param ctx      the property map, for which {@link #repeatsAKey} answered true
+   * @param parser   parses the expression of an entry
+   */
+  public static BooleanExpression repeatedKeyChecks(final String variable, final Cypher25Parser.MapContext ctx,
+      final Function<Cypher25Parser.ExpressionContext, Expression> parser) {
+    final List<Cypher25Parser.PropertyKeyNameContext> keys = ctx.propertyKeyName();
+    final List<Cypher25Parser.ExpressionContext> values = ctx.expression();
+    final Set<String> seen = new HashSet<>(keys.size() * 2);
+    BooleanExpression checks = null;
+    for (int i = 0; i < keys.size() && i < values.size(); i++) {
+      final String key = stripBackticks(keys.get(i).getText());
+      if (seen.add(key))
+        continue;
+      final BooleanExpression check = new ComparisonExpression(new PropertyAccessExpression(variable, key),
+          ComparisonExpression.Operator.EQUALS, parser.apply(values.get(i)));
+      checks = andLabelCheck(checks, check);
+    }
+    return checks;
   }
 
   /**

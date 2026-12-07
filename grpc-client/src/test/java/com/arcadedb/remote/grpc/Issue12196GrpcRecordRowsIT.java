@@ -221,9 +221,9 @@ public class Issue12196GrpcRecordRowsIT extends BaseGrpcClientServerTest {
   }
 
   @Test
-  void mapEncodingNeverFailsAndKeepsWhatItCannotBuild() {
-    // THE MAP ENCODING SENDS A RECORD'S @rid, @type AND PROPERTIES: AN EDGE HAS NO @out/@in IN IT, SO IT CANNOT BE BUILT AND STAYS
-    // WHAT THE SERVER SENT, WHERE IT USED TO FAIL THE WHOLE QUERY
+  void mapEncodingBuildsEveryRecordOfARow() {
+    // THE MAP ENCODING SENDS A RECORD'S @rid, @type, @cat AND PROPERTIES, AND THE @out/@in OF AN EDGE (ISSUE #13545): THE EDGE IS
+    // BUILT AS THE VERTICES ARE, WHERE IT USED TO STAY THE MAP THE SERVER SENT AND, BEFORE THAT, FAIL THE WHOLE QUERY
     final String query = "MATCH (a:P12196)-[r:K12196]->(b:P12196) RETURN a, r, b";
     try (final ResultSet rs = grpc.query("opencypher", query, new RemoteGrpcConfig(true, ProjectionEncoding.PROJECTION_AS_MAP, 0),
         Map.<String, Object>of())) {
@@ -231,8 +231,12 @@ public class Issue12196GrpcRecordRowsIT extends BaseGrpcClientServerTest {
       assertThat(row.<Object>getProperty("a")).isInstanceOf(Vertex.class);
       assertThat(row.<Object>getProperty("b")).isInstanceOf(Vertex.class);
       assertThat(row.<Vertex>getProperty("a").getString("name")).isEqualTo("a");
-      assertThat(row.<Object>getProperty("r")).isInstanceOf(Map.class);
-      assertThat(row.<Map<String, Object>>getProperty("r")).containsEntry("@type", "K12196").containsEntry("since", 2020);
+      assertThat(row.<Object>getProperty("r")).isInstanceOf(Edge.class);
+      final Edge edge = row.getProperty("r");
+      assertThat(edge.getTypeName()).isEqualTo("K12196");
+      assertThat(edge.getInteger("since")).isEqualTo(2020);
+      assertThat(edge.getOut()).isEqualTo(row.<Vertex>getProperty("a").getIdentity());
+      assertThat(edge.getIn()).isEqualTo(row.<Vertex>getProperty("b").getIdentity());
     }
   }
 
