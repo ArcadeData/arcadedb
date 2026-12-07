@@ -1026,6 +1026,79 @@ class CypherPointTest {
   }
 
   /**
+   * Issue #12604: {@code distance()} is Neo4j's old name of {@code point.distance()}, so two point values must get the same
+   * answer from both: the Neo4j Earth radius and the height of a WGS-84 3D point, the Euclidean distance of two Cartesian
+   * points and no answer for points that are not comparable. It reached the SQL {@code geo.distance} instead, which reads every
+   * point as longitude/latitude on a 6371 km sphere and drops the third coordinate.
+   */
+  @Nested
+  class Issue12604DistanceAlias extends TestHelper {
+
+    private Object value(final String expression) {
+      try (final ResultSet rs = database.query("opencypher", "RETURN " + expression + " AS v")) {
+        return rs.next().getProperty("v");
+      }
+    }
+
+    private double distance(final String expression) {
+      return ((Number) value(expression)).doubleValue();
+    }
+
+    // Regression: #12604
+    @Test
+    void wgs84PointsAnswerWhatPointDistanceAnswers() {
+      final String points = "point({longitude:0,latitude:0}), point({longitude:1,latitude:1})";
+      assertThat(distance("distance(" + points + ")")).isCloseTo(157425.61, within(0.01));
+      assertThat(distance("distance(" + points + ")")).isEqualTo(distance("point.distance(" + points + ")"));
+    }
+
+    // Regression: #12604
+    @Test
+    void wgs843dPointsCountTheirHeight() {
+      assertThat(distance("distance(point({longitude:0,latitude:0,height:0}), point({longitude:0,latitude:0,height:1000}))"))
+          .isCloseTo(1000.0, within(0.001));
+      assertThat(distance("distance(point({longitude:0,latitude:0,height:0}), point({longitude:1,latitude:0,height:1000}))"))
+          .isCloseTo(111332.76, within(0.01));
+    }
+
+    // Regression: #12604
+    @Test
+    void cartesianPointsAnswerTheEuclideanDistance() {
+      assertThat(distance("distance(point({x:0,y:0}), point({x:3,y:4}))")).isCloseTo(5.0, within(1e-9));
+      assertThat(distance("distance(point({x:500,y:0}), point({x:0,y:0}))")).isCloseTo(500.0, within(1e-9));
+      assertThat(distance("distance(point({x:0,y:0,z:0}), point({x:2,y:3,z:6}))")).isCloseTo(7.0, within(1e-9));
+    }
+
+    // Regression: #12604
+    @Test
+    void pointsThatAreNotComparableAnswerNull() {
+      assertThat(value("distance(point({x:0,y:0}), point({longitude:0,latitude:0}))")).isNull();
+      assertThat(value("distance(point({longitude:0,latitude:0}), point({longitude:1,latitude:0,height:1000}))")).isNull();
+      assertThat(value("distance(point({x:0,y:0,z:0}), point({x:3,y:4}))")).isNull();
+      assertThat(value("distance(null, point({x:3,y:4}))")).isNull();
+    }
+
+    // Regression: #12604
+    @Test
+    void aUnitConvertsTheDistanceOfWgs84Points() {
+      final String points = "point({longitude:0,latitude:0}), point({longitude:1,latitude:1})";
+      assertThat(distance("distance(" + points + ", 'km')")).isCloseTo(157.42561, within(0.00001));
+      assertThat(distance("distance(" + points + ", 'm')")).isEqualTo(distance("distance(" + points + ")"));
+      assertThat(distance("distance(" + points + ", null)")).isEqualTo(distance("distance(" + points + ")"));
+      assertThatThrownBy(() -> value("distance(" + points + ", 'furlongs')")).isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("furlongs");
+    }
+
+    // Regression: #12604
+    @Test
+    void geometriesThatAreNotPointValuesKeepTheGeoDistance() {
+      // the ArcadeDB extension of distance() to WKT strings is the SQL geo.distance, on its 6371 km sphere
+      assertThat(distance("distance('POINT (0 0)', 'POINT (1 0)')")).isCloseTo(6371000 * Math.PI / 180, within(1e-6));
+      assertThat(distance("distance('POINT (0 0)', 'POINT (1 0)', 'km')")).isCloseTo(6371 * Math.PI / 180, within(1e-9));
+    }
+  }
+
+  /**
    * Issue #13570: the point a wire protocol receives as an srid and its coordinates is the very map {@code point()} builds
    * for them, key for key and in the same order, so the two are equal, hash alike and are one value to {@code DISTINCT}.
    */

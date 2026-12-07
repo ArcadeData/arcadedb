@@ -55,6 +55,7 @@ import com.arcadedb.function.cypher.CypherNumericAggregateBridge;
 import com.arcadedb.function.cypher.LoadCSVFileFunction;
 import com.arcadedb.function.cypher.LoadCSVLineNumberFunction;
 import com.arcadedb.function.cypher.SQLFunctionBridge;
+import com.arcadedb.function.geo.CypherDistanceFunction;
 import com.arcadedb.function.geo.CypherPointDistanceFunction;
 import com.arcadedb.function.geo.CypherPointFunction;
 import com.arcadedb.function.geo.PointWithinBBoxFunction;
@@ -680,7 +681,9 @@ public class CypherFunctionFactory {
       case "vector.norm" -> new VectorNormFunction();
       // Geo-spatial functions
       case "point" -> new CypherPointFunction();
-      case "distance" -> new SQLFunctionBridge(sqlFunctionFactory.getFunctionInstance(SQLFunctionGeoDistance.NAME), "distance");
+      // Neo4j's old name of point.distance() for two points (issue #12604), the SQL geo.distance for every other form
+      case "distance" -> new CypherDistanceFunction(
+          new SQLFunctionBridge(sqlFunctionFactory.getFunctionInstance(SQLFunctionGeoDistance.NAME), "distance"));
       case "point.withinbbox" -> new PointWithinBBoxFunction();
       case "point.distance" -> new CypherPointDistanceFunction();
       // Temporal constructor functions
