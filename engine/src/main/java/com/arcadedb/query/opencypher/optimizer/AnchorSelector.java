@@ -630,10 +630,21 @@ public class AnchorSelector {
   /**
    * Returns true if an inline property value is something the seek operator can turn into a key without a row: a literal, a
    * parameter or a part of one ({@code $data.uuid}, issue #11480), see {@link RowIndependentValues#isParameterDerived}. An
-   * expression that reads a row - {@code other.property} - or computes a value belongs in the Filter.
+   * expression that reads a row - {@code other.property} - or computes a value belongs in the Filter, and so does a null: an
+   * equality with null is never true, no seek starts from it and the anchor selection cannot hold it (issue #14047).
    */
   private static boolean isStaticallySeekable(final Object value) {
-    return RowIndependentValues.isSeekable(value);
+    return !isNullLiteral(value) && RowIndependentValues.isSeekable(value);
+  }
+
+  /**
+   * Whether {@code value} is the null literal, held raw (an inline map entry) or as a {@link LiteralExpression} wrapping it. No seek
+   * starts from it: an equality with null is never true, null is a member of no list, and the anchor selection cannot hold it as a
+   * key (issue #14047). The one test every equality and membership seek value goes through, so the inline-map and the WHERE paths
+   * cannot disagree on it.
+   */
+  private static boolean isNullLiteral(final Object value) {
+    return value == null || value instanceof LiteralExpression literal && literal.getValue() == null;
   }
 
   /**
@@ -862,6 +873,9 @@ public class AnchorSelector {
    * a value only a row can give, a computed one - is left to the Filter, see {@link RowIndependentValues#isParameterDerived}.
    */
   private static void putSeekValue(final Map<String, Object> predicates, final String property, final Expression value) {
+    // an equality with a literal null is never true, so no seek starts from it: the WHERE above the anchor still decides every row
+    if (isNullLiteral(value))
+      return;
     if (value instanceof LiteralExpression literal)
       predicates.putIfAbsent(property, literal.getValue());
     else if (RowIndependentValues.isParameterDerived(value))
@@ -967,7 +981,7 @@ public class AnchorSelector {
       // x IN var.list: the right side is the property itself, one expression (a list literal or a parameter there is the IN-list seek)
       if (in.getList() != null && in.getList().size() == 1 && in.getList().getFirst() instanceof PropertyAccessExpression list
           && list.getVariableName().equals(variable))
-        putMembershipValue(predicates, list.getPropertyName(), in.getExpression());
+        putSeekValue(predicates, list.getPropertyName(), in.getExpression());
     } else if (expression instanceof BooleanCoercionExpression coercion
         && coercion.getExpression() instanceof ListPredicateExpression any
         && any.getPredicateType() == ListPredicateExpression.PredicateType.ANY
@@ -977,9 +991,9 @@ public class AnchorSelector {
       if (equality == null)
         return;
       if (isItemVariable(equality.getLeft(), any.getVariable()))
-        putMembershipValue(predicates, list.getPropertyName(), equality.getRight());
+        putSeekValue(predicates, list.getPropertyName(), equality.getRight());
       else if (isItemVariable(equality.getRight(), any.getVariable()))
-        putMembershipValue(predicates, list.getPropertyName(), equality.getLeft());
+        putSeekValue(predicates, list.getPropertyName(), equality.getLeft());
     }
   }
 
@@ -994,12 +1008,6 @@ public class AnchorSelector {
 
   private static boolean isItemVariable(final Expression expression, final String itemVariable) {
     return expression instanceof VariableExpression variable && variable.getVariableName().equals(itemVariable);
-  }
-
-  private static void putMembershipValue(final Map<String, Object> predicates, final String property, final Expression value) {
-    if (value instanceof LiteralExpression literal && literal.getValue() == null)
-      return;
-    putSeekValue(predicates, property, value);
   }
 
   /**
