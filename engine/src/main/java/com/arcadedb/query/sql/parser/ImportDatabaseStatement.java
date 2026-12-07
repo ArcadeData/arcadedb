@@ -133,6 +133,11 @@ public class ImportDatabaseStatement extends SimpleExecStatement {
         final boolean blockLocalNetworks = context.getConfiguration().getValue(GlobalConfiguration.SERVER_SECURITY_IMPORT_BLOCK_LOCAL_NETWORKS);
         clazz.getMethod("setAllowLocalUrls", boolean.class).invoke(importer, !blockLocalNetworks);
 
+        // The directories local sources may be read from, resolved the same way: from the configuration this command runs with,
+        // which for a command a server runs is the server's own. Not settable from the 'WITH ...' settings below either.
+        clazz.getMethod("setAllowedLocalPaths", String.class).invoke(importer,
+            context.getConfiguration().getValueAsString(GlobalConfiguration.SERVER_SECURITY_IMPORT_ALLOWED_LOCAL_PATHS));
+
         // TRANSFORM SETTINGS
         final Map<String, String> settingsToString = new HashMap<>();
         for (final Map.Entry<Expression, Expression> entry : settings.entrySet()) {

@@ -422,6 +422,11 @@ public class ArcadeGremlin extends ArcadeQuery {
    * act. A script the gremlin-lang grammar cannot read is a parsing error for the {@code java} engine, which would refuse it too, and
    * Groovy for the engines that fall back to it.
    * <p>
+   * The verdict is for the language the script runs in, which the engine and the text decide, here as in {@link #executeStatement()}:
+   * the {@code groovy} engine runs every script as Groovy, and the {@code auto} engine only the scripts the gremlin-lang grammar
+   * cannot read. A script the grammar reads is gremlin-lang for the {@code auto} engine also when it is refused, which is then a
+   * parsing error.
+   * <p>
    * Groovy is code: only running it tells what it does, and it can write through any API it reaches ({@code g.getGraph().addVertex()},
    * the database itself, a closure in a step), not only through the traversals a guarded source could stop. The analysis runs nothing,
    * so such a script may do anything, a schema change or an administrative operation included, and every caller that analyses before
@@ -431,13 +436,16 @@ public class ArcadeGremlin extends ArcadeQuery {
    */
   public QueryEngine.AnalyzedQuery parse() {
     try {
+      final String gremlinEngine = getEffectiveEngine();
+      if ("groovy".equals(gremlinEngine))
+        return analysisOfGroovy();
+
       try {
         return GremlinStatementAnalyzer.analyze(graph.traversal(), query, parameters);
       } catch (final GremlinParserException e) {
-        if ("java".equals(getEffectiveEngine()))
+        if ("java".equals(gremlinEngine) || GremlinStatementAnalyzer.isReadByGrammar(query))
           throw new CommandParsingException("Error on parsing gremlin query: " + e.getMessage(), e);
-        GremlinHostAccessGuard.checkServerAdministrator(graph.getDatabase(), "evaluate Groovy");
-        return GremlinStatementAnalyzer.anyOperation();
+        return analysisOfGroovy();
       }
     } catch (final LinkageError error) {
       // THE SAME ANTLR ATN MISMATCH THE EXECUTION REPORTS, SEE evaluate() (#5937)
@@ -447,6 +455,11 @@ public class ArcadeGremlin extends ArcadeQuery {
     } catch (final Exception e) {
       throw new CommandParsingException("Error on parsing command", e);
     }
+  }
+
+  private QueryEngine.AnalyzedQuery analysisOfGroovy() {
+    GremlinHostAccessGuard.checkServerAdministrator(graph.getDatabase(), "evaluate Groovy");
+    return GremlinStatementAnalyzer.anyOperation();
   }
 
   protected String getEffectiveEngine() {
@@ -470,7 +483,9 @@ public class ArcadeGremlin extends ArcadeQuery {
       try {
         return executeStatement("java");
       } catch (ScriptException e) {
-        if ("java".equals(gremlinEngine))
+        // 'auto' RUNS AS GROOVY ONLY THE SCRIPTS THE gremlin-lang GRAMMAR CANNOT READ, THE RULE parse() APPLIES. A SCRIPT THE GRAMMAR
+        // READS RUNS ONCE, AS gremlin-lang, AND ITS FAILURE IS ITS ANSWER
+        if ("java".equals(gremlinEngine) || GremlinStatementAnalyzer.isReadByGrammar(query))
           // STRICT JAVA MODE (THE SECURE DEFAULT): NEVER FALL BACK TO THE INSECURE GROOVY ENGINE, REGARDLESS OF
           // PARAMETERS. THE GROOVY ENGINE IS VULNERABLE TO RCE (SEE GHSA-wcm5-4wjm-9wj3): A QUERY THE GREMLIN-LANG
           // PARSER REJECTS (E.G. A GROOVY CLOSURE `filter { ... }`) MUST SURFACE AS A PARSING ERROR, NOT BE
