@@ -22,6 +22,7 @@ import com.arcadedb.TestHelper;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -85,8 +86,39 @@ class CypherCountNullEqualityAnchorIssue14047Test extends TestHelper {
     }
   }
 
+  @Test
+  void aParameterBoundToNullCountsNothing() {
+    final Map<String, Object> params = new HashMap<>();
+    params.put("p", null);
+    for (final String label : new String[] { "Indexed", "Plain" }) {
+      assertThat(count("MATCH (a:" + label + ") WHERE a.s = $p OPTIONAL MATCH (a)-[:R]->(z) RETURN count(*) AS c", params)).as(label).isZero();
+      assertThat(count("MATCH (a:" + label + ")-[:R]->(c) WHERE $p = a.s RETURN count(*) AS c", params)).as(label).isZero();
+      assertThat(count("MATCH (a:" + label + " {s: $p})-[:R]->(c) RETURN count(*) AS c", params)).as(label).isZero();
+      assertThat(count("MATCH (a:" + label + " {s: $p}) RETURN count(*) AS c", params)).as(label).isZero();
+    }
+  }
+
+  @Test
+  void anInlineNullWithoutAHop() {
+    for (final String label : new String[] { "Indexed", "Plain" }) {
+      assertThat(count("MATCH (a:" + label + " {s: null}) RETURN count(*) AS c")).as(label).isZero();
+      assertThat(count("MATCH (a:" + label + " {s: null, t: 3}) OPTIONAL MATCH (a)-[:R]->(z) RETURN count(*) AS c")).as(label).isZero();
+      assertThat(count("MATCH (a:" + label + " {s: 'x', t: null})-[:R]->(c) RETURN count(*) AS c")).as(label).isZero();
+    }
+  }
+
+  @Test
+  void aNullMembershipCountsNothing() {
+    for (final String label : new String[] { "Indexed", "Plain" })
+      assertThat(count("MATCH (a:" + label + ") WHERE a.s IN [null] OPTIONAL MATCH (a)-[:R]->(z) RETURN count(*) AS c")).as(label).isZero();
+  }
+
   private long count(final String query) {
-    try (final ResultSet rs = database.query("opencypher", query)) {
+    return count(query, Map.of());
+  }
+
+  private long count(final String query, final Map<String, Object> params) {
+    try (final ResultSet rs = database.query("opencypher", query, params)) {
       return ((Number) rs.next().getProperty("c")).longValue();
     }
   }
