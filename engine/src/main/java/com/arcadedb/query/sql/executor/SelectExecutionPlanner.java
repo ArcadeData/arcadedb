@@ -7833,7 +7833,15 @@ public class SelectExecutionPlanner {
           indexFieldFound = true;
           indexKeyValue.getSubBlocks().add(singleExp.copy());
           blockIterator.remove();
-          if (singleExp.needsRecheckAfterIndexLookup() || (ciCollation && needsLowerCaseResidual(singleExp, info))) {
+          // A BY ITEM index over a LIST that can hold nested lists or maps keys them by their text, under the key of the string
+          // that spells them: CONTAINS also looks up a one-item operand as that nested list, and is checked on what comes back
+          // (issue #11730)
+          final boolean nestedItems = keyExp instanceof ContainsCondition contains && info.isIndexByItem()
+              && TypeIndexBuilder.byItemValuesMayNest(clazz, baseFieldName);
+          if (nestedItems)
+            ((ContainsCondition) keyExp).lookUpWholeOperand = true;
+          if (nestedItems || singleExp.needsRecheckAfterIndexLookup() || (ciCollation && needsLowerCaseResidual(singleExp, info))
+              || (byItem && comparesTheWholeValue(singleExp, baseFieldName))) {
             if (rechecks == null)
               rechecks = new ArrayList<>(2);
             rechecks.add(singleExp);
@@ -8225,6 +8233,24 @@ public class SelectExecutionPlanner {
     for (String o : index.getPropertyNames()) {
       if (o.equalsIgnoreCase(field + " by item"))
         return true;
+    }
+    return false;
+  }
+
+  /**
+   * Whether the condition compares the WHOLE value of the property with its operand ({@code tags = 'a'}, {@code tags IN ['a']}),
+   * which a BY ITEM index can only answer with a superset: it is looked up by item, so it returns every collection holding the
+   * item, while the comparison matches only the one-item collection equal to it ({@code ['a'] = 'a'}, not {@code ['a','b'] = 'a'}).
+   * Such a condition stays as a filter on what the index returns, so the index does not change the answer (issue #15219). The
+   * inverted {@code 'a' IN tags} asks for the item and is answered exactly.
+   */
+  private static boolean comparesTheWholeValue(final BooleanExpression condition, final String field) {
+    if (condition instanceof BinaryCondition binary)
+      return binary.getOperator() instanceof EqualsCompareOperator;
+    if (condition instanceof InCondition in) {
+      final Expression left = in.getLeft();
+      return left != null && ((left.isBaseIdentifier() && field.equals(left.getDefaultAlias().getStringValue()))
+          || BinaryCondition.isFieldWithLowerCaseMethod(left, field));
     }
     return false;
   }
