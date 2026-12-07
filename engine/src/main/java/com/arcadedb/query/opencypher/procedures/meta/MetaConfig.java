@@ -53,6 +53,23 @@ final class MetaConfig {
     this.excludeRels = names(config, "excludeRels", null);
   }
 
+  private MetaConfig(final long sample, final long maxRels) {
+    this.sample = sample;
+    this.maxRels = maxRels;
+    this.includeLabels = Set.of();
+    this.excludeLabels = Set.of();
+    this.includeRels = Set.of();
+    this.excludeRels = Set.of();
+  }
+
+  /**
+   * This configuration without its label and relationship type filters, for a procedure whose APOC counterpart reads only
+   * {@code sample} and {@code maxRels} ({@code apoc.meta.schema}).
+   */
+  MetaConfig withoutFilters() {
+    return new MetaConfig(sample, maxRels);
+  }
+
   boolean acceptsLabel(final String label) {
     return (includeLabels.isEmpty() || includeLabels.contains(label)) && !excludeLabels.contains(label);
   }

@@ -145,10 +145,15 @@ public final class GraphAnalyticalViewCommands {
     return true;
   }
 
-  /** Whether the schema holds a definition with this name. */
+  /**
+   * Whether the schema holds a definition with this name, or the name is the one of the automatic view the database holds
+   * (issue #11439), which has no definition in the schema.
+   */
   public static boolean exists(final Database database, final String viewName) {
     final JSONObject allGavs = database.getSchema().getExtension(GraphAnalyticalViewPersistence.EXTENSION_KEY);
-    return allGavs != null && allGavs.has(viewName);
+    if (allGavs != null && allGavs.has(viewName))
+      return true;
+    return GraphAnalyticalViewAutoCreate.VIEW_NAME.equals(viewName) && GraphAnalyticalViewAutoCreate.definitionOf(database) != null;
   }
 
   /**
