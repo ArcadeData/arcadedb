@@ -20,6 +20,9 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.DatabaseContext;
+import com.arcadedb.database.DatabaseInternal;
+import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandSQLParsingException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
@@ -50,14 +53,40 @@ public class CommitStatement extends SimpleExecStatement {
   public ResultSet executeSimple(final CommandContext context) {
     // A COMMIT inside a loop or an IF is not paired with a BEGIN when the script is parsed, as one at the top level is. Reached with
     // no transaction open it is the same mistake, so it is refused the same way rather than as a server fault (issue #11893)
-    if (!context.getDatabase().isTransactionActive())
+    final DatabaseInternal database = context.getDatabase();
+    if (!database.isTransactionActive())
       throw new CommandSQLParsingException("Found COMMIT statement without a BEGIN");
-    context.getDatabase().commit(); // no RETRY and ELSE here, that case is allowed only for batch scripts;
+
+    final TransactionContext committed = database.getTransactionIfExists();
+    final boolean wroteSomething = committed != null && !committed.hasChangedNothing();
+    database.commit(); // no RETRY and ELSE here, that case is allowed only for batch scripts;
+    if (wroteSomething)
+      reportCommitToTheTransactionsUnder(database, committed);
+
     final InternalResultSet result = new InternalResultSet();
     final ResultInternal item = new ResultInternal(context.getDatabase());
     item.setProperty("operation", "commit");
     result.add(item);
     return result;
+  }
+
+  /**
+   * The block's writes are durable now, and a retry loop around the script samples a transaction under the one this COMMIT closed:
+   * the request's (HTTP, gRPC), {@code Database.transaction()}'s, or the caller's of a {@code COMMIT RETRY} block. The commit popped
+   * the context whose count moved, so none of them would see it and each replayed the script, committing the block again (issue
+   * #14780). Reported to every transaction still stacked on the thread, as a write forwarded to the leader is: the closed block
+   * may sit two levels above the sampled one ({@code BEGIN; BEGIN; ... COMMIT; COMMIT RETRY n}). A block that wrote nothing
+   * published nothing and stays replayable. Not reported as a commit of their own: the writes they buffer are still uncommitted,
+   * which the asynchronous worker's shared batch tells apart ({@link TransactionContext#getLocalCommitCount()}).
+   */
+  private static void reportCommitToTheTransactionsUnder(final DatabaseInternal database, final TransactionContext committed) {
+    final DatabaseContext.DatabaseContextTL threadContext = DatabaseContext.INSTANCE.getContextIfExists(database.getDatabasePath());
+    if (threadContext == null)
+      return;
+    for (final TransactionContext tx : threadContext.transactions)
+      // The outermost transaction is not popped by its commit, and its own count already moved
+      if (tx != committed)
+        tx.reportCommitOfNestedBlock();
   }
 
   @Override
