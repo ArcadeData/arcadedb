@@ -68,6 +68,8 @@ public class PatternPredicateExpression implements BooleanExpression {
   // THE NAMED NODE AND RELATIONSHIP VARIABLES OF THE PATTERN, DECIDED ONCE (issues #13124, #13534)
   private final String[] namedNodeVariables;
   private final String[] namedRelationshipVariables;
+  // The EXISTS { MATCH <pattern> } the predicate stands for when the edge walk cannot answer it, built once on first use (issue #14169)
+  private volatile ExistsExpression existsSubquery;
 
   public PatternPredicateExpression(final PathPattern pathPattern, final boolean isNegated) {
     this(pathPattern, isNegated, null);
@@ -631,13 +633,19 @@ public class PatternPredicateExpression implements BooleanExpression {
    * matching the semantics used by {@link ExistsExpression}.
    */
   private boolean evaluateAsSubquery(final Result result, final CommandContext context) {
-    if (patternText == null || patternText.isEmpty())
-      return false;
-
-    final String matchQuery = "MATCH " + patternText + " RETURN 1 LIMIT 1";
-    final ExistsExpression exists = new ExistsExpression(matchQuery, getText());
-    final Object value = exists.evaluate(result, context);
-    return Boolean.TRUE.equals(value);
+    // Run from the pattern itself, with the row as the seed row, as an EXISTS { } body is. The text copy this replaced pinned every
+    // outer variable it named with a node pattern, so a bound relationship variable refused itself with VariableTypeConflict (issue
+    // #14169), and it was parsed again for every row
+    ExistsExpression exists = existsSubquery;
+    if (exists == null) {
+      final MatchClause match = new MatchClause(new ArrayList<>(List.of(pathPattern)), false);
+      final List<ClauseEntry> clauses = new ArrayList<>(List.of(new ClauseEntry(ClauseEntry.ClauseType.MATCH, match, 0)));
+      final String text = "MATCH " + (patternText != null && !patternText.isEmpty() ? patternText : pathPattern.toString());
+      final CypherStatement body = new SimpleCypherStatement(text, new ArrayList<>(List.of(match)), null, null, null, null, null, null,
+          null, null, null, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), new ArrayList<>(), clauses, false, false, false, false);
+      existsSubquery = exists = new ExistsExpression(text + " RETURN true", getText(), body);
+    }
+    return Boolean.TRUE.equals(exists.evaluate(result, context));
   }
 
   @Override
