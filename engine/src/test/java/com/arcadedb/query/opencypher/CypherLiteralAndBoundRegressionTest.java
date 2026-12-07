@@ -22,6 +22,7 @@ import com.arcadedb.GlobalConfiguration;
 import com.arcadedb.TestHelper;
 import com.arcadedb.database.Database;
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Nested;
@@ -269,6 +270,53 @@ class CypherLiteralAndBoundRegressionTest {
       createChain();
       assertThat(x(database, "MATCH (a:A)-[*1..2147483647]->(b) RETURN count(*) AS x")).isEqualTo(2L);
       assertThat(x(database, "MATCH (a:A)-[*2]->(b) RETURN count(*) AS x")).isEqualTo(1L);
+    }
+  }
+
+  /**
+   * Regression test for issue #14208: a label predicate ({@code x:L}, {@code x IS L}) on a value that is neither a node nor a
+   * relationship answered false instead of a type error, which hid malformed text: {@code [1 : null, 3]}, a typo for
+   * {@code [1, null, 3]}, evaluated to {@code [false, 3]}.
+   */
+  @Nested
+  class Issue14208LabelPredicateOnNonEntity extends TestHelper {
+
+    // Regression: #14208
+    @Test
+    void labelPredicateOnALiteralIsRefused() {
+      for (final String expression : new String[] { "1:L", "1:null", "'a':L", "[1]:L", "{a:1}:L", "true:L", "1 IS L", "1.5:L",
+          "1:!L", "1:%", "1:A|B", "1:A&B" })
+        assertRefused(database, "RETURN " + expression + " AS x", TypeMismatchException.class, "expected Node or Relationship");
+      assertRefused(database, "RETURN [1 : null, 3, 0] AS x", TypeMismatchException.class, "expected Node or Relationship");
+    }
+
+    // Regression: #14208
+    @Test
+    void labelPredicateOnANonEntityVariableIsRefused() {
+      assertRefused(database, "WITH 1 AS v RETURN v:L AS x", TypeMismatchException.class, "expected Node or Relationship");
+      assertRefused(database, "WITH {a:1} AS v RETURN v:L AS x", TypeMismatchException.class, "expected Node or Relationship");
+      assertRefused(database, "UNWIND [1] AS v WITH v WHERE v:L RETURN v AS x", TypeMismatchException.class,
+          "expected Node or Relationship");
+      assertRefused(database, "UNWIND [1] AS v WITH v WHERE v IS L RETURN v AS x", TypeMismatchException.class,
+          "expected Node or Relationship");
+    }
+
+    // Regression: #14208
+    @Test
+    void labelPredicateOnNullIsStillNull() {
+      assertThat(x(database, "RETURN null:L AS x")).isNull();
+      assertThat(x(database, "WITH null AS v RETURN v:L AS x")).isNull();
+    }
+
+    // Regression: #14208
+    @Test
+    void labelPredicateOnNodesAndRelationshipsIsUnchanged() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:L)-[:R]->(:M)"));
+      assertThat(xs(database, "MATCH (n) RETURN n:L AS x ORDER BY x")).containsExactly(false, true);
+      assertThat(xs(database, "MATCH (n) WHERE n IS L RETURN count(n) AS x")).containsExactly(1L);
+      assertThat(xs(database, "MATCH ()-[r]->() RETURN r:R AS x")).containsExactly(true);
+      assertThat(xs(database, "MATCH ()-[r]->() RETURN r:!R AS x")).containsExactly(false);
+      assertThat(xs(database, "MATCH (n) WHERE n:L|M RETURN count(n) AS x")).containsExactly(2L);
     }
   }
 }
