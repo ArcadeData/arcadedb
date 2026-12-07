@@ -1164,9 +1164,13 @@ public final class CypherEagernessAnalyzer {
     return variable != null && boundVariables != null && boundVariables.contains(variable);
   }
 
-  /** A FOREACH whose body, at any nesting depth, writes what a MERGE before it matches on. */
+  /**
+   * A FOREACH whose body, at any nesting depth, writes, creates or deletes what a MERGE before it matches on. Each clause of the
+   * body is weighed as the same clause of the outer statement would be: its own check answers whether the MERGE reads what it
+   * touches, so a MERGE that reads no key nor label (an unlabelled node) is still weighed against what a body creates.
+   */
   public boolean needsBarrierAfterMerge(final ForeachClause foreachClause) {
-    if (foreachClause == null || !mergeReadsAnything())
+    if (foreachClause == null || !mergePending)
       return false;
     for (final ClauseEntry innerClause : foreachClause.getInnerClauses()) {
       final boolean conflicts = switch (innerClause.getType()) {
@@ -1174,6 +1178,8 @@ public final class CypherEagernessAnalyzer {
         case REMOVE -> needsBarrierAfterMerge((RemoveClause) innerClause.getClause());
         case MERGE -> needsBarrierAfterMerge((MergeClause) innerClause.getClause());
         case FOREACH -> needsBarrierAfterMerge((ForeachClause) innerClause.getClause());
+        // what the body of a row creates is matched by the MERGE of a later one (issue #14473)
+        case CREATE -> needsBarrierAfterMerge((CreateClause) innerClause.getClause(), null);
         // the DELETE of a row removes what the MERGE of a later one looks up (issue #14502)
         case DELETE -> needsBarrierAfterMerge((DeleteClause) innerClause.getClause());
         default -> false;
