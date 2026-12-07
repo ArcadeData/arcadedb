@@ -122,6 +122,23 @@ public class GrpcMalformedRidTest extends BaseGrpcServerTest {
         .contains("is not valid").doesNotContain("IndexOutOfBounds").doesNotContain("out of bounds");
   }
 
+  /**
+   * The malformed record ids that were already answered as a client error keep that answer.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = { "#abc:def", "notarid", "#1;2", "1:2" })
+  void aMalformedRecordIdThatWasAlreadyAClientErrorStillIs(final String rid) {
+    final StatusRuntimeException error = catchStatus(() -> {
+      stub.lookupByRid(LookupByRidRequest.newBuilder()
+          .setDatabase(getDatabaseName())
+          .setCredentials(credentials())
+          .setRid(rid)
+          .build());
+    });
+
+    assertThat(error.getStatus().getCode()).as("the status of a lookup of '%s'", rid).isEqualTo(Status.Code.INVALID_ARGUMENT);
+  }
+
   @Test
   void aMalformedRecordIdIsRefusedTheSameWayByEveryRpcThatReadsOne() {
     final String rid = "#1:";
