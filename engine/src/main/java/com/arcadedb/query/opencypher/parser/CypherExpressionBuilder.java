@@ -29,6 +29,7 @@ import java.util.LinkedHashMap;
 
 import org.antlr.v4.runtime.CharStreams;
 import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.tree.ParseTree;
 import org.antlr.v4.runtime.tree.TerminalNode;
@@ -67,6 +68,10 @@ class CypherExpressionBuilder {
    * 10. Primary expressions (literals, variables, functions, parenthesized) - highest precedence
    */
   Expression parseExpression(final Cypher25Parser.ExpressionContext ctx) {
+    final LiteralExpression nonFinite = nonFiniteLiteral(ctx);
+    if (nonFinite != null)
+      return nonFinite;
+
     // The expression's own text is materialised ONLY where it is used - the two list-literal coverage guards and
     // the text fallback at the end of this method, all of which sit behind checks that fail for an ordinary
     // expression. It used to be computed here, before a single one of the dozen structural checks below had a
@@ -321,6 +326,11 @@ class CypherExpressionBuilder {
    *                          parent is absent from the child (issue #8132)
    */
   private Expression parseExpressionFromText(final ParseTree node, final boolean noBlockConstructs) {
+    if (node instanceof ParserRuleContext rule) {
+      final LiteralExpression nonFinite = nonFiniteLiteral(rule);
+      if (nonFinite != null)
+        return nonFinite;
+    }
     // The five block constructs below use a length guard: only match when the found context IS the whole node,
     // preventing mis-parsing of func(CASE ...) as just the inner CASE. getText() carries no whitespace, so the two
     // texts are equal exactly when nothing else is in the node: the slack of two characters this guard used to allow
@@ -572,6 +582,23 @@ class CypherExpressionBuilder {
     // Fallback to text parsing
     final String text = node.getText();
     return parseExpressionText(text);
+  }
+
+  /**
+   * The literal of an expression that is exactly one of the keywords {@code Infinity}, {@code inf} or {@code NaN}, and
+   * {@code null} for anything else. The grammar reads such a keyword in an expression as a literal ({@code literal} comes first in
+   * {@code expression1}), as Neo4j does even when a variable has its name; the text alone reads as a variable, so it is decided from
+   * the token (issue #13885). A property key or a map key is not an expression and never gets here.
+   */
+  private static LiteralExpression nonFiniteLiteral(final ParserRuleContext ctx) {
+    final Token start = ctx.getStart();
+    if (start == null || start != ctx.getStop())
+      return null;
+    return switch (start.getType()) {
+      case Cypher25Parser.INF, Cypher25Parser.INFINITY -> new LiteralExpression(Double.POSITIVE_INFINITY, start.getText());
+      case Cypher25Parser.NAN -> new LiteralExpression(Double.NaN, start.getText());
+      default -> null;
+    };
   }
 
   /**
