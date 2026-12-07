@@ -38,6 +38,7 @@ import com.arcadedb.schema.TypeLSMVectorIndexBuilder;
 import com.arcadedb.utility.FileUtils;
 import com.arcadedb.utility.Pair;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -67,6 +68,7 @@ import static org.assertj.core.api.Assertions.within;
  * rows in the graph and in the buffer, rewrites of a row once and twice in one transaction, a vector removed from a record, and a
  * transaction that mixes all of them. After each commit the follower is compared with the leader and with the model.
  */
+@Tag("vector")
 class VectorReplicaApplyOracleTest extends TestHelper {
   private static final int    DIM        = 8;
   private static final int    GRAPH_ROWS = 1100; // per bucket: from this size on a search does not rebuild the graph before it answers
