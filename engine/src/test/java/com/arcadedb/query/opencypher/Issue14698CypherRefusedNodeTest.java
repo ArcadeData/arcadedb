@@ -87,6 +87,24 @@ class Issue14698CypherRefusedNodeTest extends TestHelper {
     assertThat(database.countType("V", false)).isEqualTo(2);
   }
 
+  /**
+   * Of several comma-separated patterns, the ones before the refused node are created and the ones after it are not: one of
+   * them may name the variable the refused node was to be bound to.
+   */
+  @Test
+  void thePatternsAfterARefusedNodeAreNotCreatedForItsRow() {
+    database.transaction(() -> {
+      try (final ResultSet rs = database.command("opencypher",
+          "CREATE (a:V {x: 1}), (b:V {x: -1}), (c:V {x: 2}), (b)-[:E]->(c) RETURN a, b, c")) {
+        assertThat(rs.hasNext()).isFalse();
+        assertThat(rs.getStatistics().get().getNodesCreated()).isEqualTo(1);
+        assertThat(rs.getStatistics().get().getRelationshipsCreated()).isZero();
+      }
+    });
+    assertThat(database.countType("V", false)).isEqualTo(1);
+    assertThat(database.countType("E", false)).isZero();
+  }
+
   @Test
   void createOfAPathThroughARefusedNodeFailsAsARefusal() {
     for (final String statement : new String[] {
