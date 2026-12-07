@@ -127,8 +127,10 @@ public class FunctionLibraryFactory {
 
   /**
    * Refuses an SQL or a Cypher function whose body does not parse, where it is defined (issue #14692): accepted, it failed every
-   * call, and only there. The body is parsed by the parser of the engine that runs it and nothing of it is resolved, so a body may
-   * name a type or call a function that is defined after it. A JavaScript body is compiled by its library when it is registered.
+   * call, and only there. The body is parsed by the parser of the engine that runs it, which is what every call does first: what
+   * it refuses here is what it refuses at each call. For Cypher that includes the checks its parser makes on the text alone (a
+   * variable that is not defined). Nothing is resolved against the schema, so a body may name a type or call a function that is
+   * defined after it. A JavaScript body is compiled by its library when it is registered.
    * <p>
    * Asked by {@code LocalSchema.defineFunction} only, never when a schema is loaded: a function stored before the check existed
    * still loads, and still fails when it is called.

@@ -66,6 +66,22 @@ class Issue14692DefineFunctionBodyParseTest extends TestHelper {
     assertThat(database.getSchema().hasFunctionLibrary("c")).isFalse();
   }
 
+  /**
+   * The Cypher parser also checks the text on its own, with nothing of the schema: a variable that is not defined is refused by
+   * the parse of every call, so it is refused by the parse of the definition as well.
+   */
+  @Test
+  void cypherBodyTheParserRefusesAtEveryCallIsRefused() {
+    assertThatThrownBy(() -> database.query("opencypher", "RETURN missing AS r").close())
+        .isInstanceOf(CommandParsingException.class);
+
+    assertThatThrownBy(() -> database.command("sql", "DEFINE FUNCTION c.undefined 'RETURN missing AS r' LANGUAGE cypher"))
+        .isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("Cypher function 'c.undefined' does not parse");
+
+    assertThat(database.getSchema().hasFunctionLibrary("c")).isFalse();
+  }
+
   @Test
   void refusedBodyLeavesTheLibraryAsItWas() {
     database.command("sql", "DEFINE FUNCTION s.one 'SELECT 1 AS r' LANGUAGE sql");
@@ -92,7 +108,7 @@ class Issue14692DefineFunctionBodyParseTest extends TestHelper {
   }
 
   /**
-   * Only the syntax is checked: a body may name a type, or call a function, that is defined after it, and a script of several
+   * Nothing is resolved against the schema: a body may name a type, or call a function, that is defined after it, and a script of several
    * statements and a body with parameters are bodies that parse.
    */
   @Test
