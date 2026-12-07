@@ -351,6 +351,9 @@ class CypherLiteralParameterizationTest extends TestHelper {
     final Result other = query("MATCH (p:Person {id: 6}) RETURN 2, p.id + 20").getFirst();
     assertThat(other.getPropertyNames()).containsExactlyInAnyOrder("2", "p.id + 20");
     assertThat(other.<Long>getProperty("p.id + 20")).isEqualTo(26L);
+
+    // WITH does not get a name from the literal: an unaliased expression there is refused, literal or not (#14026)
+    assertThatThrownBy(() -> query("MATCH (p:Person {id: 7}) WITH p.id * 3 RETURN *")).hasMessageContaining("must be aliased");
   }
 
   // Regression: #8307

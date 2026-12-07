@@ -253,7 +253,7 @@ final class ProjectionValidator {
   static void validateExpressionAliases(final CypherStatement statement) {
     // In WITH only a variable or a map projection of one ({@code WITH n, n {.a}}) may go without an alias, as in Neo4j: a property, a
     // literal, a parameter, a function call or any other expression must be aliased, or its column would be dropped silently (issue #14026)
-    for (final WithClause withClause : statement.getWithClauses())
+    for (final WithClause withClause : statement.getWithClauses()) {
       for (final ReturnClause.ReturnItem item : withClause.getItems()) {
         if (item.isStar() || item.getAlias() != null)
           continue;
@@ -261,5 +261,6 @@ final class ProjectionValidator {
         if (!(expr instanceof VariableExpression) && !(expr instanceof MapProjectionExpression))
           throw new CommandParsingException("NoExpressionAlias: Expression in WITH must be aliased (use AS)");
       }
+    }
   }
 }
