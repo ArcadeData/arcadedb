@@ -186,18 +186,19 @@ public class ArrayRangeSelector extends SimpleNode {
   }
 
   public void setValue(final Object target, final Object value, final CommandContext context) {
-    if (target == null) {
-      return;
-    }
-    if (target.getClass().isArray()) {
-      setArrayValue(target, value, context);
-    } else if (target instanceof List list) {
-      setValue(list, value, context);
-    } else if (MultiValue.isMultiValue(value)) {
-      //TODO
-    }
-    //TODO
+    // A range is written into a LIST (or an array). Any other target, or none, used to be dropped in silence while the
+    // statement still answered "count: 1" (issue #14041): it is refused now, naming the cause, as ArraySelector does
+    if (target == null)
+      throw new CommandSemanticException(
+          "Cannot set the elements [" + this + "]: the property they belong to has no value. Set it to a LIST first");
 
+    if (target.getClass().isArray())
+      setArrayValue(target, value, context);
+    else if (target instanceof List list)
+      setValue(list, value, context);
+    else
+      throw new CommandSemanticException("Cannot set the elements [" + this + "]: the value they belong to is of type "
+          + target.getClass().getSimpleName() + ", and only a LIST can be written into by range");
   }
 
   public void setValue(final List target, final Object value, final CommandContext context) {
@@ -213,14 +214,13 @@ public class ArrayRangeSelector extends SimpleNode {
       target.clear();
       return;
     }
-    for (int i = 0; i <= to; i++) {
-      if (i < from && target.size() - 1 < i) {
-        target.set(i, null);
-      } else if (i >= from) {
-        target.set(i, value);
-      }
-      //else leave untouched the existing element
-    }
+    // a range past the end grows the list up to it, as a single index does (ArraySelector): the gap is padded with null.
+    // It used to call set() past the end and answer an IndexOutOfBoundsException (issue #14041). The elements before
+    // the range are left untouched
+    while (target.size() <= to)
+      target.add(null);
+    for (int i = Math.max(from, 0); i <= to; i++)
+      target.set(i, value);
   }
 
   public void setValue(final Set target, final Object value, final CommandContext context) {
@@ -335,7 +335,7 @@ public class ArrayRangeSelector extends SimpleNode {
     } else {
       // A value that is not a collection cannot lose elements: the refusal is a client error (issue #14041), not an
       // internal failure.
-      throw new CommandSemanticException("Cannot remove elements: the value they belong to is a " + currentValue.getClass().getSimpleName()
+      throw new CommandSemanticException("Cannot remove elements: the value they belong to is of type " + currentValue.getClass().getSimpleName()
           + ", and only a LIST can lose elements");
     }
   }

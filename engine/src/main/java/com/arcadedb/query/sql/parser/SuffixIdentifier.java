@@ -485,7 +485,7 @@ public class SuffixIdentifier extends SimpleNode {
     // an IllegalStateException, both as HTTP 500 (issue #14041). They are refused cleanly now, naming the cause.
     if (target == null)
       throw new CommandSemanticException("Cannot set the property '" + propertyName()
-          + "': the value it belongs to has none. Set the MAP first, for example with SET m = {...}");
+          + "': the property it belongs to has no value. Set it to a MAP first");
 
     switch (target) {
     case Result result -> setValueAsResult(result, value, context);
@@ -496,7 +496,7 @@ public class SuffixIdentifier extends SimpleNode {
     // down (PR #8093 review).
     case Map map -> setValueAsMap(map, value, context);
     default -> throw new CommandSemanticException("Cannot set the property '" + propertyName()
-        + "': the value it belongs to is a " + target.getClass().getSimpleName() + ", and only a MAP can be written into");
+        + "': the value it belongs to is of type " + target.getClass().getSimpleName() + ", and only a MAP or a document can be written into");
     }
   }
 
@@ -573,8 +573,8 @@ public class SuffixIdentifier extends SimpleNode {
         // A value that is not a MAP cannot lose a property: the removal was dropped in silence while the statement
         // answered "count: 1". It is refused cleanly now, like the write that cannot land (issue #14041).
         throw new CommandSemanticException("Cannot remove the property '" + propertyName()
-            + "': the value it belongs to is a " + currentValue.getClass().getSimpleName()
-            + ", and only a MAP can lose a property");
+            + "': the value it belongs to is of type " + currentValue.getClass().getSimpleName()
+            + ", and only a MAP or a document can lose a property");
     }
   }
 

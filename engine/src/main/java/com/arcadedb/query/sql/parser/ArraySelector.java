@@ -20,10 +20,13 @@
 /* JavaCCOptions:MULTI=true,NODE_USES_PARSER=false,VISITOR=true,TRACK_TOKENS=true,NODE_PREFIX=O,NODE_EXTENDS=,NODE_FACTORY=,SUPPORT_USERTYPE_VISIBILITY_PUBLIC=true */
 package com.arcadedb.query.sql.parser;
 
+import com.arcadedb.database.Document;
 import com.arcadedb.database.Identifiable;
+import com.arcadedb.database.MutableDocument;
 import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.Result;
+import com.arcadedb.query.sql.executor.ResultInternal;
 import com.arcadedb.utility.NumberUtils;
 
 import java.lang.reflect.Array;
@@ -133,31 +136,48 @@ public class ArraySelector extends SimpleNode {
       idx = integer.getValue();
     }
 
-    // The write lands in a LIST (or in a MAP, addressed by key). A target that is not one cannot receive it: a
-    // null target (the property has no value) used to answer a raw NullPointerException and a target of another
-    // kind used to be dropped in silence, while the statement still answered "count: 1" (issue #14041). Both are
-    // refused cleanly now, naming the cause.
+    // The write lands in a LIST by position, or in a MAP or an embedded document by key. A target that is none of them
+    // cannot receive it: a null target (the property has no value) used to answer a raw NullPointerException, and a
+    // target of another kind (or a list addressed by a key that is not a number) used to be dropped in silence while
+    // the statement still answered "count: 1" (issue #14041). Both are refused now, naming the cause.
     if (target == null)
-      throw new CommandSemanticException("Cannot set the element " + indexName(idx)
-          + ": the value it belongs to has none. Set the LIST first, for example with SET l = [...]");
+      throw new CommandSemanticException(
+          "Cannot set the element " + indexName(idx) + ": the property it belongs to has no value. Set it to a LIST or a MAP first");
 
-    if (target instanceof Set set && idx instanceof Number number) {
-      setValue(set, number.intValue(), value, context);
-    } else if (target instanceof List list && idx instanceof Number number) {
-      setValue(list, number.intValue(), value, context);
-    } else if (target instanceof Map map) {
+    final boolean positional = target instanceof List || target instanceof Set || target.getClass().isArray();
+    if (positional && !(idx instanceof Number))
+      throw new CommandSemanticException("Cannot set the element " + indexName(idx) + ": the index of an element of a "
+          + target.getClass().getSimpleName() + " must be an integer, not " + (idx == null ? "a missing value" : idx.getClass().getSimpleName()));
+
+    if (target instanceof Set set)
+      setValue(set, ((Number) idx).intValue(), value, context);
+    else if (target instanceof List list)
+      setValue(list, ((Number) idx).intValue(), value, context);
+    else if (positional)
+      setArrayValue(target, ((Number) idx).intValue(), value, context);
+    else if (target instanceof Map map)
       setValue(map, idx, value, context);
-    } else if (target.getClass().isArray() && idx instanceof Number number) {
-      setArrayValue(target, number.intValue(), value, context);
-    } else
-      throw new CommandSemanticException("Cannot set the element " + indexName(idx)
-          + ": the value it belongs to is a " + target.getClass().getSimpleName()
-          + ", and only a LIST can be written into");
+    else if (idx instanceof String key && (target instanceof Document || target instanceof Result))
+      // e['k'] = v writes what e.k = v writes (SuffixIdentifier), and what e['k'] reads: it used to be dropped in silence
+      setDocumentValue(target, key, value);
+    else
+      throw new CommandSemanticException("Cannot set the element " + indexName(idx) + ": the value it belongs to is of type "
+          + target.getClass().getSimpleName() + ", and only a LIST, a MAP or an embedded document can be written into");
+  }
+
+  /** The same write {@link SuffixIdentifier#setValue(Object, Object, CommandContext)} makes for the dotted form. */
+  private static void setDocumentValue(final Object target, final String key, final Object value) {
+    if (target instanceof ResultInternal result)
+      result.setProperty(key, value);
+    else if (target instanceof Document document)
+      (document instanceof MutableDocument mutable ? mutable : document.modify()).set(key, value);
+    else
+      throw new CommandSemanticException("Cannot set the element [" + key + "]: the value it belongs to cannot be modified");
   }
 
   /** The index the selector addresses, for the messages that refuse a write that cannot land. */
-  private String indexName(final Object idx) {
-    return idx == null ? "" : "[" + idx + "]";
+  private static String indexName(final Object idx) {
+    return idx == null ? "[]" : "[" + idx + "]";
   }
 
   public void setValue(final List target, final int idx, final Object value, final CommandContext context) {

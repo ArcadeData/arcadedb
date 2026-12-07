@@ -51,8 +51,8 @@ class Issue14041NestedUpdateTargetTest extends TestHelper {
 
   @Test
   void writingIntoAMapThatHasNoValueIsRefused() {
-    assertRefused("UPDATE D SET m.kk = 1 WHERE n = 6", "kk", "has none", "MAP");
-    assertRefused("UPDATE D SET l[0] = 'z' WHERE n = 6", "[0]", "has none", "LIST");
+    assertRefused("UPDATE D SET m.kk = 1 WHERE n = 6", "kk", "has no value", "MAP");
+    assertRefused("UPDATE D SET l[0] = 'z' WHERE n = 6", "[0]", "has no value", "LIST");
   }
 
   @Test
@@ -96,6 +96,52 @@ class Issue14041NestedUpdateTargetTest extends TestHelper {
 
     try (final var rs = database.query("sql", "SELECT s FROM D WHERE n = 5")) {
       assertThat(rs.next().<String>getProperty("s")).isEqualTo("abc");
+    }
+  }
+
+  @Test
+  void aListIndexThatIsNotANumberIsRefusedAsAWrongIndex() {
+    assertRefused("UPDATE D SET l['a'] = 'z' WHERE n = 5", "[a]", "index", "integer");
+    assertRefused("UPDATE D SET l[nothing] = 'z' WHERE n = 5", "index", "integer");
+  }
+
+  @Test
+  void writingIntoAnEmbeddedDocumentByKeyLandsAsTheDottedFormDoes() {
+    database.command("sql", "CREATE DOCUMENT TYPE E");
+    database.command("sql", "CREATE PROPERTY D.e EMBEDDED OF E");
+    database.transaction(() -> database.command("sql", "INSERT INTO D SET n = 7, e = {\"@type\": \"E\", \"k\": 1}"));
+
+    database.transaction(() -> database.command("sql", "UPDATE D SET e['kk'] = 2 WHERE n = 7"));
+    database.transaction(() -> database.command("sql", "UPDATE D SET e.kd = 3 WHERE n = 7"));
+
+    try (final var rs = database.query("sql", "SELECT e.k AS k, e.kk AS kk, e.kd AS kd FROM D WHERE n = 7")) {
+      final var row = rs.next();
+      assertThat(row.<Integer>getProperty("k")).isEqualTo(1);
+      assertThat(row.<Integer>getProperty("kk")).isEqualTo(2);
+      assertThat(row.<Integer>getProperty("kd")).isEqualTo(3);
+    }
+  }
+
+  @Test
+  void writingARangeIntoAPropertyThatIsNotAListIsRefused() {
+    assertRefused("UPDATE D SET l[0..1] = 'z' WHERE n = 6", "[0..1]", "has no value", "LIST");
+    assertRefused("UPDATE D SET s[0..1] = 'z' WHERE n = 5", "[0..1]", "String", "LIST");
+    assertRefused("UPDATE D SET m[0..1] = 'z' WHERE n = 5", "[0..1]", "LIST");
+
+    try (final var rs = database.query("sql", "SELECT s, m FROM D WHERE n = 5")) {
+      final var row = rs.next();
+      assertThat(row.<String>getProperty("s")).isEqualTo("abc");
+      assertThat(row.<Map<String, Object>>getProperty("m")).containsOnlyKeys("k");
+    }
+  }
+
+  @Test
+  void writingARangePastTheEndOfAListGrowsIt() {
+    // a single index past the end grows the list up to it, the range used to answer an IndexOutOfBoundsException
+    database.transaction(() -> database.command("sql", "UPDATE D SET l[1..3] = 'z' WHERE n = 5"));
+
+    try (final var rs = database.query("sql", "SELECT l FROM D WHERE n = 5")) {
+      assertThat(rs.next().<List<Object>>getProperty("l")).containsExactly("x", "z", "z");
     }
   }
 
