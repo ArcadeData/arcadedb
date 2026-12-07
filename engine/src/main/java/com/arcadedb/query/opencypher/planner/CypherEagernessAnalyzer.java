@@ -937,6 +937,8 @@ public final class CypherEagernessAnalyzer {
         case REMOVE -> needsBarrierAfterMerge((RemoveClause) innerClause.getClause());
         case MERGE -> needsBarrierAfterMerge((MergeClause) innerClause.getClause());
         case FOREACH -> needsBarrierAfterMerge((ForeachClause) innerClause.getClause());
+        // the DELETE of a row removes what the MERGE of a later one looks up (issue #14502)
+        case DELETE -> needsBarrierAfterMerge((DeleteClause) innerClause.getClause());
         default -> false;
       };
       if (conflicts)
@@ -974,6 +976,8 @@ public final class CypherEagernessAnalyzer {
         case FOREACH -> needsBarrierAfterMerge((ForeachClause) clause.getClause());
         case SUBQUERY -> needsBarrierAfterMerge(((SubqueryClause) clause.getClause()).getInnerStatement());
         case CALL -> SimpleCypherStatement.isWriteProcedureCall((CallClause) clause.getClause());
+        // the DELETE of a row removes what the MERGE of a later one looks up (issue #14502)
+        case DELETE -> needsBarrierAfterMerge((DeleteClause) clause.getClause());
         default -> false;
       };
       if (conflicts)

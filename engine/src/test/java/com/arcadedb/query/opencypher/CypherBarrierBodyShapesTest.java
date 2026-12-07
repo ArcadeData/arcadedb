@@ -46,6 +46,20 @@ class CypherBarrierBodyShapesTest extends TestHelper {
         + "MATCH (b:A) RETURN count(b) AS c")).isZero();
   }
 
+  @Test
+  void aMergeBeforeADeleteInsideASubqueryBodyRunsForEveryRowFirst() {
+    assertThat(count("UNWIND range(1, " + ROWS + ") AS i MERGE (a:A {k: 1})-[r:R]->(b:B {k: 2}) CALL (r) { DELETE r } "
+        + "RETURN count(*) AS c")).isEqualTo((long) ROWS);
+    assertThat(count("MATCH (n) RETURN count(n) AS c")).as("one pair of nodes, merged by the first row").isEqualTo(2L);
+  }
+
+  @Test
+  void aMergeBeforeADeleteInsideAForeachRunsForEveryRowFirst() {
+    assertThat(count("UNWIND [1, 2, 3] AS i MERGE (a:A {k: 1})-[r:R]->(b:B {k: 2}) FOREACH (x IN [r] | DELETE x) "
+        + "RETURN count(*) AS c")).isEqualTo(3L);
+    assertThat(count("MATCH (n) RETURN count(n) AS c")).as("one pair of nodes, merged by the first row").isEqualTo(2L);
+  }
+
   private long count(final String query) {
     database.begin();
     try (final ResultSet rs = database.command("opencypher", query)) {
