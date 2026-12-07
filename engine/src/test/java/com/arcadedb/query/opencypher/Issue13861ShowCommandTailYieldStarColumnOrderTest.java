@@ -56,6 +56,10 @@ class Issue13861ShowCommandTailYieldStarColumnOrderTest {
       "entityType", "labelsOrTypes", "properties", "indexProvider", "owningConstraint", "lastRead", "readCount",
       "trackedSince", "options", "failureMessage", "createStatement");
 
+  /** The columns SHOW CONSTRAINTS declares, in the order it declares them. */
+  private static final List<String> CONSTRAINT_COLUMNS = List.of("id", "name", "type", "entityType", "labelsOrTypes",
+      "properties", "ownedIndex", "propertyType", "options", "createStatement");
+
   private Database database;
 
   @BeforeEach
@@ -99,6 +103,40 @@ class Issue13861ShowCommandTailYieldStarColumnOrderTest {
 
       assertThat(row.getPropertyNames()).containsExactlyElementsOf(INDEX_COLUMNS);
     }
+  }
+
+  /**
+   * SHOW CONSTRAINTS, the other command the issue names, declares its columns in a fixed order too.
+   */
+  @Test
+  void showConstraintsYieldStarKeepsTheColumnsInTheOrderTheCommandDeclares() {
+    command("CREATE CONSTRAINT FOR (n:ShowColumnOrder) REQUIRE n.id IS UNIQUE");
+
+    try (final ResultSet rs = database.query("opencypher", "SHOW CONSTRAINTS YIELD *")) {
+      final Result row = rs.next();
+
+      assertThat(row.getPropertyNames()).containsExactlyElementsOf(CONSTRAINT_COLUMNS);
+    }
+  }
+
+  /**
+   * A YIELD * followed by WHERE, ORDER BY, SKIP or LIMIT still projects the declared columns in order, and an empty
+   * result reports them too, since there is no row to read them from.
+   */
+  @Test
+  void aYieldStarWithAFilterOrAnOrderKeepsTheDeclaredOrder() {
+    final ShowCommandTail.Table ordered = apply("SHOW DATABASES YIELD * ORDER BY name DESC LIMIT 1", Map.of());
+    assertThat(ordered.fields()).containsExactlyElementsOf(DATABASE_FIELDS);
+    assertThat(ordered.rows()).hasSize(1);
+    assertThat(ordered.rows().getFirst().getFirst()).isEqualTo("beta");
+
+    final ShowCommandTail.Table filtered = apply("SHOW DATABASES YIELD * WHERE access = 'read-only'", Map.of());
+    assertThat(filtered.fields()).containsExactlyElementsOf(DATABASE_FIELDS);
+    assertThat(filtered.rows()).containsExactly(List.of("beta", "standard", "read-only", false));
+
+    final ShowCommandTail.Table empty = apply("SHOW DATABASES YIELD * WHERE name = 'none'", Map.of());
+    assertThat(empty.fields()).containsExactlyElementsOf(DATABASE_FIELDS);
+    assertThat(empty.rows()).isEmpty();
   }
 
   /**
