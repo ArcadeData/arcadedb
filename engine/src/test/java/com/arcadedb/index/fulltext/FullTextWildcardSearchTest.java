@@ -227,13 +227,13 @@ class FullTextWildcardSearchTest extends TestHelper {
       database.command("sql", "INSERT INTO Doc SET txt = ?", "line1\nline2");
       database.command("sql", "INSERT INTO Doc SET txt = 'line1 line2'");
       database.command("sql", "INSERT INTO Doc SET txt = ?", "line1\r\nline2");
-      database.command("sql", "INSERT INTO Doc SET txt = ?", "line1 line2");
+      database.command("sql", "INSERT INTO Doc SET txt = ?", "line1\u2028line2");
     });
 
     database.transaction(() -> {
-      assertThat(searchIndex("line1?line2")).containsExactlyInAnyOrder("line1\nline2", "line1 line2", "line1 line2");
+      assertThat(searchIndex("line1?line2")).containsExactlyInAnyOrder("line1\nline2", "line1 line2", "line1\u2028line2");
       assertThat(searchIndex("line1*line2")).containsExactlyInAnyOrder("line1\nline2", "line1 line2", "line1\r\nline2",
-          "line1 line2");
+          "line1\u2028line2");
       assertThat(searchIndex("line1??line2")).containsExactly("line1\r\nline2");
     });
   }
