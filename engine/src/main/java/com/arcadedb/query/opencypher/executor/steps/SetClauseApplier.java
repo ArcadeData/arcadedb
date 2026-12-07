@@ -394,7 +394,7 @@ public final class SetClauseApplier {
           final Object keyValue = evaluator.evaluate(item.getKeyExpression(), result, context);
           // Assigned on every pass: a re-evaluation after a reload (#8538) can turn a null key into a real one
           keyIsNull[i] = keyValue == null;
-          keys[i] = keyIsNull[i] ? null : keyValue.toString();
+          keys[i] = keyIsNull[i] ? null : propertyKey(keyValue);
         }
         // Coerce and validate HERE so an invalid value rejects the group before any of it has been written (the
         // earlier groups are undone by the rollback of the failed statement's transaction, see apply()).
@@ -468,6 +468,19 @@ public final class SetClauseApplier {
       return;
     throw new TypeMismatchException("TypeError: Type mismatch: expected " + (label ? "Node" : "Node or Relationship") + " but was "
         + CypherFunctionHelper.cypherTypeName(bound));
+  }
+
+  /**
+   * The property name a dynamic key of {@code SET n[key]} or {@code REMOVE n[key]} gives, which only a string can be: a number, a
+   * boolean or a list used to name a property after its {@code toString()} (issue #14510). Neo4j refuses them with this type error.
+   *
+   * @param key the evaluated key, not null
+   */
+  static String propertyKey(final Object key) {
+    if (key instanceof String name)
+      return name;
+    throw new TypeMismatchException("TypeError: Type mismatch: node or relationship property key must be given as String, but was "
+        + CypherFunctionHelper.cypherTypeName(key));
   }
 
   /**
