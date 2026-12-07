@@ -118,6 +118,10 @@ class CypherShortestPathRelationshipVariableIssue13944Test extends TestHelper {
     assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}), "
         + "p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class)
         .hasMessageContaining("VariableAlreadyBound");
+    // an OPTIONAL MATCH is refused too, not answered with a row of nulls for a clause that cannot match (issue #13867)
+    assertThatThrownBy(() -> value("OPTIONAL MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}), "
+        + "p = allShortestPaths((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("VariableAlreadyBound");
     // a name the WITH dropped is free again
     assertThat(value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}) WITH DISTINCT a, b "
         + "MATCH p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v")).isEqualTo(2L);

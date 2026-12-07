@@ -207,13 +207,20 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
         if (neighbors.length == 0)
           continue;
         if (outWeights != null) {
+          final double[] rowWeights = outWeights[i];
           double totalWeight = 0;
-          for (final double w : outWeights[i])
+          for (final double w : rowWeights)
             totalWeight += w;
           if (totalWeight == 0)
             continue;
+          if (totalWeight == Double.POSITIVE_INFINITY) {
+            // finite weights whose sum overflows: every share became 0 and the node's rank leaked away. The shares are the same
+            // at any common scale of the row, and a power of two changes no digit of them (issue #13634)
+            pushScaledShares(scores[i], neighbors, rowWeights, newScores);
+            continue;
+          }
           for (int j = 0; j < neighbors.length; j++)
-            newScores[neighbors[j]] += scores[i] * outWeights[i][j] / totalWeight;
+            newScores[neighbors[j]] += scores[i] * rowWeights[j] / totalWeight;
         } else {
           final double contribution = scores[i] / neighbors.length;
           for (final int neighbor : neighbors)
@@ -239,5 +246,24 @@ public class AlgoPageRank extends AbstractAlgoProcedure {
       result.setProperty("score", scores[i]);
       return (Result) result;
     });
+  }
+
+  /**
+   * Pushes {@code score} along a row whose weights sum to more than a double holds, with every weight multiplied by the power of
+   * two that brings the sum back within one. Nothing is allocated: only such a row, which a graph of ordinary weights never
+   * has, pays the two extra passes.
+   */
+  private static void pushScaledShares(final double score, final int[] neighbors, final double[] rowWeights,
+      final double[] newScores) {
+    double max = 0.0;
+    for (final double w : rowWeights)
+      if (w > max)
+        max = w;
+    final double scale = powerOfTwoScale(max, rowWeights.length, Double.MAX_VALUE);
+    double totalWeight = 0;
+    for (final double w : rowWeights)
+      totalWeight += w * scale;
+    for (int j = 0; j < neighbors.length; j++)
+      newScores[neighbors[j]] += score * (rowWeights[j] * scale) / totalWeight;
   }
 }
