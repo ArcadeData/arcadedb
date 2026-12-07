@@ -28,6 +28,7 @@ import com.arcadedb.database.TransactionContext;
 import com.arcadedb.exception.CommandExecutionException;
 import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.exception.HeapLimitExceededException;
+import com.arcadedb.exception.ImplicitTransactionRequiredException;
 import com.arcadedb.exception.QueryHeapBudgetExceededException;
 import com.arcadedb.exception.RecordNotFoundException;
 import com.arcadedb.exception.TimeoutException;
@@ -89,6 +90,15 @@ import java.util.function.UnaryOperator;
  * Produces: {x:1, y:10}, {x:2, y:20}, {x:3, y:30}
  */
 public class SubqueryStep extends AbstractExecutionStep {
+  /**
+   * Marks the context of the bodies an IN TRANSACTIONS batch runs, and through {@link #inheritInsideBatch} the context of every
+   * plan nested in them: a subquery nested in a batch runs inside that batch's own transaction, which is not the caller's, so only
+   * the outermost IN TRANSACTIONS of a statement asks whether the caller owns its transaction (issue #13872). It is scoped to the
+   * statement, not to the thread: a separate statement a procedure runs from inside a batch body starts from a context of its own
+   * and is asked again.
+   */
+  private static final String INSIDE_BATCH_KEY = "$cypher.insideInTransactionsBatch";
+
   private static final String STAR_SCOPE = "*";
   private static final BigDecimal MAX_BATCH_SIZE = BigDecimal.valueOf(Integer.MAX_VALUE);
 
@@ -170,7 +180,11 @@ public class SubqueryStep extends AbstractExecutionStep {
     return collectImportingWithVariables(clause.getInnerStatement());
   }
 
-  private static Set<String> collectImportingWithVariables(final CypherStatement statement) {
+  /**
+   * The outer variables the importing {@code WITH} that opens {@code statement} imports, or {@code null} for an importing
+   * {@code WITH *}, which imports every outer variable. Shared with the planner, which decides what such a body reads.
+   */
+  public static Set<String> collectImportingWithVariables(final CypherStatement statement) {
     if (statement instanceof UnionStatement union) {
       final Set<String> combined = new LinkedHashSet<>();
       for (final CypherStatement branch : union.getQueries()) {
@@ -512,6 +526,11 @@ public class SubqueryStep extends AbstractExecutionStep {
           return;
         }
 
+        // The first row that reaches the CALL is what refuses a transaction its caller owns, as in Neo4j: a statement whose rows never
+        // arrive starts no batch and is accepted (issue #13872)
+        if (batchNumber == 0)
+          requireImplicitTransaction(context);
+
         // Execute the batch in its own transaction
         long innerRows = 0L;
         long servedRows = 0L;
@@ -526,6 +545,10 @@ public class SubqueryStep extends AbstractExecutionStep {
         database.begin();
         final LabelReplacements.Snapshot labelReplacements =
             innerMayWrite && onError != SubqueryClause.OnError.FAIL ? LabelReplacements.of(context).copy() : null;
+        // The plans of the bodies inherit the mark from this context while the batch runs (issue #13872)
+        final boolean outermostBatch = context.getCachedValue(INSIDE_BATCH_KEY) == null;
+        if (outermostBatch)
+          context.setCachedValue(INSIDE_BATCH_KEY, Boolean.TRUE);
         try {
           for (final Result outerRow : batch) {
             final long begin = context.isProfiling() ? System.nanoTime() : 0;
@@ -593,6 +616,8 @@ public class SubqueryStep extends AbstractExecutionStep {
             finished = true;
           return;
         } finally {
+          if (outermostBatch)
+            context.setCachedValue(INSIDE_BATCH_KEY, null);
           // The batch either committed or was taken back: its notes can no longer be restored
           if (labelReplacements != null)
             LabelReplacements.of(context).release(labelReplacements);
@@ -641,6 +666,38 @@ public class SubqueryStep extends AbstractExecutionStep {
   }
 
   /**
+   * Refuses the first batch of {@code CALL { ... } IN TRANSACTIONS} inside a transaction its CALLER owns (HTTP /begin, Bolt BEGIN,
+   * an embedded begin() or transaction()): the batches commit on their own, so the caller's ROLLBACK could not undo them and they
+   * would not see its writes (issue #11588). The implicit transaction a server opens around one request keeps running it. A server
+   * transaction shared by several statements that already holds an earlier statement's writes is no longer implicit either (a
+   * Postgres pipeline, issue #13222), so the message names that cause and the cure.
+   * <p>
+   * Asked when a row reaches the CALL and not when the statement is planned, as Neo4j does: a statement that matches nothing starts
+   * no batch (issue #13872). What the statement wrote before the CALL is in the caller's transaction by then, and taken back with
+   * the rest of the failed statement by its statement savepoint ({@code LocalDatabase.command}), so the caller keeps none of it.
+   */
+  private void requireImplicitTransaction(final CommandContext context) {
+    // A subquery nested in the batch of an enclosing one runs inside that batch's own transaction, which is not the caller's: the
+    // enclosing step asked once for the whole statement
+    if (context.getCachedValue(INSIDE_BATCH_KEY) != null)
+      return;
+    if (database.isTransactionActive() && !database.getTransaction().isImplicit())
+      throw new ImplicitTransactionRequiredException(
+          "A query with 'CALL { ... } IN TRANSACTIONS' can only be executed in an implicit transaction, but tried to execute in an explicit transaction"
+              + " or in one already holding the writes of earlier statements (such as an earlier statement of the same Postgres pipeline):"
+              + " commit those first (COMMIT, or Sync for a pipeline)");
+  }
+
+  /**
+   * Passes the mark of a running IN TRANSACTIONS batch from the context of the plan that runs a body to the context of the body's
+   * own plan, so a subquery nested at any depth of the batch knows it is not the outermost one (issue #13872).
+   */
+  public static void inheritInsideBatch(final CommandContext inner, final CommandContext outer) {
+    if (outer != null && outer.getCachedValue(INSIDE_BATCH_KEY) != null)
+      inner.setCachedValue(INSIDE_BATCH_KEY, Boolean.TRUE);
+  }
+
+  /**
    * Commits what the statement wrote before a batch of {@code CALL { ... } IN TRANSACTIONS}, then begins its transaction again
    * for the clauses that follow (issue #13172). The batch's own transaction does not see the statement's uncommitted writes, so a
    * label written before the CALL left the body pointed at a record it could not find. IN TRANSACTIONS already gives up the
@@ -648,9 +705,10 @@ public class SubqueryStep extends AbstractExecutionStep {
    * batch are produced after the earlier batches committed.
    * <p>
    * Only the implicit transaction at the first level is committed: a caller's transaction is refused with IN TRANSACTIONS before
-   * anything runs (issue #11588), and a deeper level belongs to someone else. A transaction a server shares between several
-   * statements stops being implicit once an earlier one wrote into it, so it is refused there too: the Postgres implicit block of
-   * a pipeline does so (issue #13222), and the multi-statement simple query declares its block the client's.
+   * the first batch (issue #11588, {@link #requireImplicitTransaction}), and a deeper level belongs to someone else. A transaction
+   * a server shares between several statements stops being implicit once an earlier one wrote into it, so it is refused there too:
+   * the Postgres implicit block of a pipeline does so (issue #13222), and the multi-statement simple query declares its block the
+   * client's.
    * <p>
    * It runs outside the batch's error handling: a failed commit fails the statement whatever ON ERROR says, since no batch ran.
    * <p>
@@ -897,7 +955,8 @@ public class SubqueryStep extends AbstractExecutionStep {
     if (innerMayWrite)
       refreshWrittenBindings(outerRow);
     if (innerPlan == null) {
-      innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, database.getConfiguration(),
+      // The configuration of the command (the server's, for a command a server runs): the database's holds none of the server's settings
+      innerPlan = new CypherExecutionPlan(database, subqueryClause.getInnerStatement(), parameters, context.getConfiguration(),
           null, expressionEvaluator);
       // A write of the body is checked against the outer predicates the body can see: those reading the variables it imports
       if (innerMayWrite)

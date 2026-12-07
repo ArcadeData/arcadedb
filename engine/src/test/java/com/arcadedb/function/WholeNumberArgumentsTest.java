@@ -562,9 +562,8 @@ class WholeNumberArgumentsTest {
         Map.entry("function/agg/AggPercentiles#execute: d2i", 2),
         Map.entry("function/agg/PercentileContFunction#getAggregatedResult: d2i", 2),
         Map.entry("function/agg/AggStatistics#execute: l2i", 3),
-        // a list index computed from the size of the collected values and clamped to it; and a value known to be Long/Integer
+        // a list index computed from the size of the collected values and clamped to it
         Map.entry("function/agg/PercentileDiscFunction#getAggregatedResult: d2i", 1),
-        Map.entry("function/agg/PercentileDiscFunction#getAggregatedResult: java/lang/Number.longValue", 1),
         // the APOC aggregates (#12102): longValue() of a value tested to be a Long/Integer/Short/Byte first, and a nearest-rank
         // index computed from the number of collected values and clamped to it
         Map.entry("function/agg/ApocAggregates#accumulate: java/lang/Number.longValue", 1),
