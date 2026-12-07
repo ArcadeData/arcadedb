@@ -1505,7 +1505,8 @@ class CypherBuiltInFunctionsTest extends TestHelper {
     final var factory = new CypherFunctionFactory(DefaultSQLFunctionFactory.getInstance());
     final var fn = factory.getFunctionExecutor("vector.similarity.cosine");
     final double sim = (Double) fn.execute(new Object[] { List.of(1.0, 0.0), List.of(0.0, 1.0) }, null);
-    assertThat(sim).isCloseTo(0.0, within(0.001));
+    // (1 + cos) / 2, as Neo4j answers (issue #14116)
+    assertThat(sim).isCloseTo(0.5, within(0.001));
   }
 
   @Test
