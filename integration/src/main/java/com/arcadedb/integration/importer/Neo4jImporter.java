@@ -35,6 +35,7 @@ import com.arcadedb.serializer.json.JSONArray;
 import com.arcadedb.serializer.json.JSONException;
 import com.arcadedb.serializer.json.JSONObject;
 import com.arcadedb.utility.Callable;
+import com.arcadedb.utility.LongHashSet;
 import com.arcadedb.utility.Pair;
 
 import java.io.BufferedReader;
@@ -57,11 +58,9 @@ import java.time.temporal.TemporalAccessor;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
@@ -105,7 +104,7 @@ public class Neo4jImporter {
   private final        ImporterContext                context;
   // THE LINES ALREADY COUNTED IN context.errors: THE FILE IS READ THREE TIMES, SO A BAD LINE IS MET IN EVERY PASS, AND ONE THAT ONLY A
   // LATER PASS FAILS ON (A NODE WITH NO id IS READ BY THE VERTEX PASS ONLY) MUST STILL BE COUNTED
-  private final        Set<Long>                      errorLines = new HashSet<>();
+  private final        LongHashSet                    errorLines               = new LongHashSet();
   private final        Map<String, Map<String, Type>> schemaProperties         = new HashMap<>();
   // Optional fractional seconds, zone offset and bracketed zone region id, so ISO-8601 values Neo4j
   // actually emits for LocalDateTime/OffsetDateTime/ZonedDateTime properties (e.g.
@@ -195,6 +194,7 @@ public class Neo4jImporter {
 
     try {
       context.startedOn = System.currentTimeMillis();
+      errorLines.clear();
 
       // PARSE THE FILE THE 1ST TIME TO CREATE THE SCHEMA AND CACHE EDGES IN RAM
       log("- Creation of the schema: types, properties and indexes");

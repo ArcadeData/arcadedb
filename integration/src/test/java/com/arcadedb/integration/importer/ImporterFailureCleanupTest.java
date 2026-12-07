@@ -25,12 +25,10 @@ import com.arcadedb.utility.FileUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,21 +41,21 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ImporterFailureCleanupTest {
   private static final String DATABASE = "target/databases/test-import-failure-cleanup";
   private static final String ORIENT   = "target/databases/test-import-failure-cleanup-orient";
-
-  @TempDir
-  Path tempDir;
+  private static final File   FIXTURES = new File("target/test-import-failure-cleanup-fixtures");
 
   @BeforeEach
   @AfterEach
   void cleanUp() {
     FileUtils.deleteRecursively(new File(DATABASE));
     FileUtils.deleteRecursively(new File(ORIENT));
+    FileUtils.deleteRecursively(FIXTURES);
+    FIXTURES.mkdirs();
     TestHelper.checkActiveDatabases();
   }
 
   @Test
   void aLineThatIsNotJsonIsCountedOnceByTheNeo4jImport() throws Exception {
-    final File file = tempDir.resolve("neo4j.json").toFile();
+    final File file = new File(FIXTURES, "neo4j.json");
     Files.writeString(file.toPath(), """
         {"type":"node","id":"1","labels":["A"],"properties":{}}
         {not json
@@ -74,7 +72,7 @@ class ImporterFailureCleanupTest {
 
   @Test
   void aNodeOnlyTheVertexPassFailsOnIsCounted() throws Exception {
-    final File file = tempDir.resolve("neo4j-no-id.json").toFile();
+    final File file = new File(FIXTURES, "neo4j-no-id.json");
     // no "id": the schema pass does not read it, the vertex pass does and refuses the line
     Files.writeString(file.toPath(), """
         {"type":"node","id":"1","labels":["A"],"properties":{}}
@@ -116,7 +114,7 @@ class ImporterFailureCleanupTest {
   }
 
   private File duplicatedKeyExport() throws Exception {
-    final File export = tempDir.resolve("orient.gz").toFile();
+    final File export = new File(FIXTURES, "orient.gz");
     OrientDBExportFixture.write(export, "dupes", """
         {"name":"V","default-cluster-id":5,"cluster-ids":[5],"properties":[]},\
         {"name":"Person","default-cluster-id":10,"cluster-ids":[10],"super-classes":["V"],"properties":[{"name":"name","type":"STRING"}]}""",

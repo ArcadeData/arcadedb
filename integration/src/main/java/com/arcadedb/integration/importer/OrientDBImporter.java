@@ -105,7 +105,7 @@ public class OrientDBImporter {
   private              List<Map<String, Object>>  parsedIndexes;
   private final        ConsoleLogger              logger;
   private              String                     databasePath;
-  // WHETHER createDatabase() CREATED THE DATABASE, AS OPPOSED TO THE CALLER HAVING PASSED ONE IN
+  // WHETHER createDatabase() OPENED OR CREATED THE DATABASE, AS OPPOSED TO THE CALLER HAVING PASSED ONE IN
   private              boolean                    ownsDatabase = false;
   private              String                     inputFile;
   private              String                     databaseName;
@@ -371,6 +371,8 @@ public class OrientDBImporter {
 
   private boolean createDatabase() {
     if (database == null) {
+      // EVERY DATABASE THIS BRANCH OPENS OR CREATES IS THE IMPORTER'S, INCLUDING THE ONE IT OPENS TO DROP: A FAILED drop() LEFT IT OPEN
+      ownsDatabase = true;
       factory = new DatabaseFactory(databasePath);
       if (factory.exists()) {
         if (!overwriteDatabase) {
@@ -386,7 +388,6 @@ public class OrientDBImporter {
 
       // CREATE THE DATABASE
       database = factory.create();
-      ownsDatabase = true;
     }
     return true;
   }
