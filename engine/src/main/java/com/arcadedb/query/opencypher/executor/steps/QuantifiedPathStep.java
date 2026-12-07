@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 
 /**
@@ -97,6 +98,7 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
   private final NodePattern           targetNodePattern;
   private final Set<String>           clauseVariables; // see MatchRelationshipStep's fields of the same names
   private final Set<String>           clauseRelationshipVariables;
+  private final String[]              hiddenRelationshipVariables;
   private final List<NodePattern>     innerNodes;
   private final List<RelationshipPattern> innerRelationships;
   /**
@@ -127,11 +129,13 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
    * @param targetNodePattern      right boundary node pattern, for label/property filtering; may be null
    * @param clauseVariables        the owning MATCH clause's own variables - half the isomorphism scope
    * @param clauseRelationshipVariables every relationship variable the clause writes - the other half
+   * @param hiddenRelationshipVariables the names the edges of the group's anonymous inner relationships are bound under, see
+   *                               {@link #hiddenRelationshipVariables}; null when the group binds none
    */
   public QuantifiedPathStep(final String sourceVariable, final String targetVariable, final String pathVariable,
       final QuantifiedPathPattern group, final NodePattern targetNodePattern,
       final Set<String> clauseVariables, final Set<String> clauseRelationshipVariables,
-      final CommandContext context) {
+      final String[] hiddenRelationshipVariables, final CommandContext context) {
     super(context);
     this.sourceVariable = sourceVariable;
     this.targetVariable = targetVariable;
@@ -140,6 +144,7 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
     this.targetNodePattern = targetNodePattern;
     this.clauseVariables = clauseVariables;
     this.clauseRelationshipVariables = clauseRelationshipVariables;
+    this.hiddenRelationshipVariables = hiddenRelationshipVariables;
     this.innerNodes = group.getInnerPattern().getNodes();
     this.innerRelationships = group.getInnerPattern().getRelationships();
     this.dynamicLabelEvaluator = targetNodePattern != null && targetNodePattern.hasDynamicLabels() ?
@@ -147,6 +152,33 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
     // a predicate whose names are not all known reads the target as far as this can tell: judged late, which is only slower
     this.innerWhereReadsTarget = group.getInnerWhere() != null && targetVariable != null
         && CypherReferencedVariables.of(group.getInnerWhere()).referencesAny(List.of(targetVariable));
+  }
+
+  /**
+   * The hidden names under which a group binds the edges of its anonymous inner relationships, one entry per inner relationship (null
+   * for one that has a variable), or null when the group needs none. A group binds a relationship it does not name only when the clause
+   * has a hop after it that could walk one of its edges again - {@code hopMayShareAnEdge} - because the steps after the group read the
+   * clause's relationships off the row and find nothing of an anonymous one (issue #14097). The names start with two spaces, like the
+   * ones the planner makes up for an anonymous hop, so no projection of the query's variables reaches them.
+   *
+   * @param group            the group being planned
+   * @param hopMayShareAnEdge whether another hop of the MATCH clause could be the same physical edge as one of the group's
+   * @param nextId           the planner's source of numbers for the names it makes up
+   */
+  public static String[] hiddenRelationshipVariables(final QuantifiedPathPattern group, final boolean hopMayShareAnEdge, final IntSupplier nextId) {
+    if (!hopMayShareAnEdge)
+      return null;
+    final List<RelationshipPattern> relationships = group.getInnerPattern().getRelationships();
+    String[] hidden = null;
+    for (int i = 0; i < relationships.size(); i++) {
+      final String variable = relationships.get(i).getVariable();
+      if (variable == null || variable.isEmpty()) {
+        if (hidden == null)
+          hidden = new String[relationships.size()];
+        hidden[i] = "  rel" + nextId.getAsInt();
+      }
+    }
+    return hidden;
   }
 
   /** One matched repetition: the vertices and relationships the inner pattern bound this time round. */
@@ -653,7 +685,12 @@ public class QuantifiedPathStep extends AbstractExecutionStep {
       }
     }
     for (int i = 0; i < innerRelationships.size(); i++) {
-      final String variable = innerRelationships.get(i).getVariable();
+      final String declared = innerRelationships.get(i).getVariable();
+      // An anonymous inner relationship is bound under the hidden name the planner made up for it, when the clause has anything
+      // after the group that could walk one of its edges again (issue #14097): without a binding on the row the later steps of
+      // the clause have no edge to compare with
+      final String variable = declared != null && !declared.isEmpty() ? declared :
+          hiddenRelationshipVariables != null ? hiddenRelationshipVariables[i] : null;
       if (variable != null && !variable.isEmpty()) {
         final List<Edge> values = new ArrayList<>(repetitions.size());
         for (final Repetition repetition : repetitions)
