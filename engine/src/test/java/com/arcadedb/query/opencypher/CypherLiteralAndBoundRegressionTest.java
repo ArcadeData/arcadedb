@@ -166,4 +166,62 @@ class CypherLiteralAndBoundRegressionTest {
         assertRefused(database, "RETURN " + literal + " AS x", CommandParsingException.class, "InvalidNumberLiteral");
     }
   }
+
+  /**
+   * Regression test for issue #13885 (item 3 of #13858): {@code Infinity}, {@code Inf} and {@code NaN} are keyword literals of
+   * the grammar, but the expression builder read them back from their text and found a variable, so every use answered
+   * {@code UndefinedVariable}, and a variable of that name won over the keyword.
+   */
+  @Nested
+  class Issue13885NonFiniteLiterals extends TestHelper {
+
+    // Regression: #13885
+    @Test
+    void infinityKeywordsInAnyCase() {
+      for (final String literal : new String[] { "Infinity", "infinity", "INFINITY", "Inf", "inf", "INF" })
+        assertThat(x(database, "RETURN " + literal + " AS x")).as(literal).isEqualTo(Double.POSITIVE_INFINITY);
+      assertThat(x(database, "RETURN -Infinity AS x")).isEqualTo(Double.NEGATIVE_INFINITY);
+    }
+
+    // Regression: #13885
+    @Test
+    void nanKeywordInAnyCase() {
+      for (final String literal : new String[] { "NaN", "nan", "NAN" })
+        assertThat((Double) x(database, "RETURN " + literal + " AS x")).as(literal).isNaN();
+    }
+
+    // Regression: #13885
+    @Test
+    void keywordLiteralsInExpressions() {
+      assertThat(x(database, "RETURN NaN = NaN AS x")).isEqualTo(false);
+      assertThat(x(database, "RETURN Infinity > 1 AS x")).isEqualTo(true);
+      assertThat(x(database, "RETURN [x IN [1] | x * Infinity] AS x")).isEqualTo(List.of(Double.POSITIVE_INFINITY));
+      assertThat(x(database, "RETURN toString(Infinity) AS x")).isEqualTo("Infinity");
+      final List<?> list = (List<?>) x(database, "RETURN [NaN, Infinity] AS x");
+      assertThat((Double) list.get(0)).isNaN();
+      assertThat(list.get(1)).isEqualTo(Double.POSITIVE_INFINITY);
+    }
+
+    // Regression: #13885
+    @Test
+    void keywordLiteralsInAWhereClause() {
+      assertThat(xs(database, "UNWIND [1.0, Infinity, -Infinity] AS v WITH v WHERE v = Infinity RETURN v AS x"))
+          .containsExactly(Double.POSITIVE_INFINITY);
+      assertThat(xs(database, "UNWIND [1.0, 2.0] AS v WITH v WHERE v < Inf RETURN v AS x")).containsExactly(1.0, 2.0);
+      assertThat(xs(database, "UNWIND [1.0, 2.0] AS v WITH v WHERE v = NaN RETURN v AS x")).isEmpty();
+    }
+
+    // Regression: #13885
+    @Test
+    void keywordLiteralWinsOverAVariableOfTheSameName() {
+      assertThat((Double) x(database, "WITH 1 AS nan RETURN nan AS x")).isNaN();
+    }
+
+    // Regression: #13885
+    @Test
+    void propertyAndMapKeysOfThoseNamesAreUntouched() {
+      assertThat(x(database, "RETURN {nan: 1}.nan AS x")).isEqualTo(1L);
+      assertThat(x(database, "WITH {inf: 2} AS m RETURN m.inf AS x")).isEqualTo(2L);
+    }
+  }
 }

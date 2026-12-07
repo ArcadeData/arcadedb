@@ -452,6 +452,9 @@ class CypherExpressionBuilder {
     // Handle Expression1 (atom level: literals, variables, function calls, list predicates, etc.)
     if (node instanceof Cypher25Parser.Expression1Context) {
       final Cypher25Parser.Expression1Context e1 = (Cypher25Parser.Expression1Context) node;
+      final Expression nonFinite = parseNonFiniteLiteral(e1);
+      if (nonFinite != null)
+        return nonFinite;
       if (e1.listItemsPredicate() != null)
         return parseListItemsPredicate(e1.listItemsPredicate());
       if (e1.functionInvocation() != null)
@@ -571,6 +574,22 @@ class CypherExpressionBuilder {
     // Fallback to text parsing
     final String text = node.getText();
     return parseExpressionText(text);
+  }
+
+  /**
+   * {@code Infinity}, {@code Inf} and {@code NaN} (any case) are keyword literals of the grammar. Read back from their text they
+   * were a variable: undefined, or worse, one the query bound under that name (issue #13885).
+   *
+   * @return the literal, or null when the atom is not one of those keywords
+   */
+  static Expression parseNonFiniteLiteral(final Cypher25Parser.Expression1Context e1) {
+    if (e1.literal() instanceof Cypher25Parser.KeywordLiteralContext keyword) {
+      if (keyword.INF() != null || keyword.INFINITY() != null)
+        return new LiteralExpression(Double.POSITIVE_INFINITY, keyword.getText());
+      if (keyword.NAN() != null)
+        return new LiteralExpression(Double.NaN, keyword.getText());
+    }
+    return null;
   }
 
   /**
