@@ -1106,4 +1106,258 @@ class CypherDeleteEagerMaterializationRegressionTest {
           .isNotEmpty();
     }
   }
+
+  /**
+   * Regression test for issue #13673: a DELETE of a node bound by a MATCH that runs again for each row of a row source before it
+   * (an UNWIND, rows repeated across a WITH, a second MATCH clause) deleted each row's node as soon as it pulled the row. The
+   * delete pulls the rows in batches of 100, so the MATCH of the rows of the second batch no longer found the nodes the first
+   * batch had deleted, and the statement answered (and ran every following clause for) fewer rows than Neo4j, silently: {@code
+   * UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x} answered 100 rows instead of 200. Neo4j
+   * reads the rows of the MATCH to completion first (its Eager operator).
+   * <p>
+   * The rows are not held in memory for it: the DELETE keeps streaming them, notes the nodes they delete, and deletes them once
+   * its input is used up. Only when a clause after the DELETE reads the graph again are the rows read first.
+   *
+   * @author robfrank (ro.franchini@gmail.com)
+   */
+  @Nested
+  class DelayedNodeDelete extends TestHelper {
+    private static final int L10_NODES = 33;
+    private static final int ROWS      = 200;
+
+    @BeforeEach
+    void createGraph() {
+      database.transaction(() -> {
+        database.command("opencypher", "UNWIND range(1, 33) AS i CREATE (:l10 {i: i})");
+        database.command("opencypher", "CREATE (:l10 {k2: true})-[:rt4]->(:Target)");
+      });
+    }
+
+    // Regression: #13673
+    @Test
+    void detachDeleteAnswersEveryRow() {
+      final List<String> rows = run("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x");
+
+      assertThat(rows).hasSize(ROWS);
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void plainDeleteAnswersEveryRow() {
+      final List<String> rows = run("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DELETE n RETURN x");
+
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void whereFormAnswersEveryRow() {
+      final List<String> rows = run("UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 DETACH DELETE n RETURN x");
+
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void eachNodeIsDeletedAndCountedOnce() {
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher",
+            "UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x")) {
+          int count = 0;
+          while (rs.hasNext()) {
+            rs.next();
+            count++;
+          }
+          assertThat(count).isEqualTo(ROWS);
+          assertThat(rs.getStatistics().orElseThrow().getNodesDeleted()).isEqualTo(L10_NODES);
+        }
+      });
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void rowsRepeatedAcrossAWith() {
+      final List<String> rows = run(
+          "UNWIND range(1, 200) AS x WITH x % 33 + 1 AS k, x MATCH (n:l10 {i: k}) DETACH DELETE n RETURN x");
+
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void matchForwardedByAWithBeforeTheDelete() {
+      final List<String> rows = run("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) WITH x, n DETACH DELETE n RETURN x");
+
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void whereFormForwardedByAWithBeforeTheDelete() {
+      final List<String> rows = run(
+          "UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 WITH x, n DETACH DELETE n RETURN x");
+
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void forwardedByTwoWithsBeforeTheDelete() {
+      final List<String> rows = run(
+          "UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 WITH x, n WITH x, n DELETE n RETURN x");
+
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void outerMatchAheadOfACorrelatedMatch() {
+      final List<String> rows = run(
+          "MATCH (t:Target) UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.i = x % 33 + 1 DETACH DELETE n RETURN x");
+
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void secondMatchClauseRunsForEachRowOfTheFirst() {
+      database.transaction(() -> database.command("opencypher", "UNWIND range(1, 200) AS x CREATE (:Src {k: x % 33 + 1, x: x})"));
+
+      final List<String> rows = run("MATCH (s:Src) MATCH (n:l10 {i: s.k}) DETACH DELETE n RETURN s.x AS x ORDER BY x");
+
+      assertThat(rows).isEqualTo(expectedRows());
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void limitStillDeletesEveryNode() {
+      final List<String> rows = run("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x LIMIT 5");
+
+      assertThat(rows).hasSize(5);
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void deletedNodeReadsAsDeletedInEveryRow() {
+      assertThatThrownBy(() -> run("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN n.i AS x"))
+          .hasMessageContaining("deleted");
+      // the statement failed: nothing was deleted
+      assertThat(countNodes("l10")).isEqualTo(L10_NODES + 1L);
+    }
+
+    // Regression: #13673
+    @Test
+    void plainDeleteOfAConnectedNodeStillFails() {
+      assertThatThrownBy(() -> run("UNWIND range(1, 200) AS x MATCH (n:l10) WHERE n.k2 OR n.i = x % 33 + 1 DELETE n RETURN x"))
+          .hasMessageContaining("DeleteConnectedNode");
+      assertThat(countNodes("l10")).isEqualTo(L10_NODES + 1L);
+    }
+
+    // Regression: #13673
+    @Test
+    void graphReadAfterTheDeleteSeesNoDeletedNode() {
+      // Neo4j: every l10 node the UNWIND names is gone before the later MATCH runs, the unmatched one is left
+      final List<String> rows = run(
+          "UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n WITH x MATCH (m:l10) RETURN m.k2 AS x");
+
+      assertThat(rows).hasSize(ROWS).containsOnly("true");
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void subqueryAfterTheDeleteSeesNoDeletedNode() {
+      final List<String> rows = run(
+          "UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN COUNT { MATCH (m:l10) } AS x");
+
+      assertThat(rows).hasSize(ROWS).containsOnly("1");
+      assertOnlyUnmatchedLeft();
+    }
+
+    // Regression: #13673
+    @Test
+    void deleteIsDelayedInsteadOfReadFirst() {
+      // the shape of the issue keeps streaming its rows: the nodes are deleted once the input is used up
+      assertThat(planOf("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN x"))
+          .containsExactly(false, true);
+      assertThat(planOf("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DELETE n")).containsExactly(false, true);
+      // a read of the graph after the DELETE: the rows are read first instead
+      assertThat(planOf("UNWIND range(1, 200) AS x MATCH (n:l10 {i: x % 33 + 1}) DETACH DELETE n RETURN COUNT { MATCH (m) } AS c"))
+          .containsExactly(true, false);
+      // a bulk delete with no row source ahead of its MATCH streams and deletes each row's node right away, as before
+      assertThat(planOf("MATCH (n:l10) DETACH DELETE n")).containsExactly(false, false);
+    }
+
+    private List<String> expectedRows() {
+      final List<String> expected = new ArrayList<>(ROWS);
+      for (int x = 1; x <= ROWS; x++)
+        expected.add(Integer.toString(x));
+      return expected;
+    }
+
+    /** The {@code eagerMaterialize} and {@code delayDelete} flags of the DELETE the statement is planned with. */
+    private List<Boolean> planOf(final String cypher) {
+      final List<Boolean> flags = new ArrayList<>();
+      database.begin();
+      try (final ResultSet rs = database.command("opencypher", "PROFILE " + cypher)) {
+        while (rs.hasNext())
+          rs.next();
+        for (final ExecutionStep step : rs.getExecutionPlan().orElseThrow().getSteps())
+          if (step instanceof DeleteStep deleteStep) {
+            flags.add(flag(deleteStep, "eagerMaterialize"));
+            flags.add(flag(deleteStep, "delayDelete"));
+          }
+      } finally {
+        database.rollback();
+      }
+      return flags;
+    }
+
+    private static boolean flag(final DeleteStep step, final String name) {
+      try {
+        final Field field = DeleteStep.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.getBoolean(step);
+      } catch (final ReflectiveOperationException e) {
+        throw new IllegalStateException(e);
+      }
+    }
+
+    private List<String> run(final String query) {
+      final List<String> rows = new ArrayList<>();
+      database.transaction(() -> {
+        try (final ResultSet rs = database.command("opencypher", query)) {
+          while (rs.hasNext())
+            rows.add(String.valueOf((Object) rs.next().getProperty("x")));
+        }
+      });
+      return rows;
+    }
+
+    private void assertOnlyUnmatchedLeft() {
+      assertThat(countNodes("l10")).isEqualTo(1L);
+      assertThat(countNodes("Target")).isEqualTo(1L);
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM rt4")) {
+        assertThat(rs.next().<Number>getProperty("c").longValue()).isEqualTo(1L);
+      }
+    }
+
+    private long countNodes(final String label) {
+      try (final ResultSet rs = database.query("sql", "SELECT count(@rid) AS c FROM " + label)) {
+        return rs.next().<Number>getProperty("c").longValue();
+      }
+    }
+  }
 }
