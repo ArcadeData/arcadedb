@@ -122,14 +122,34 @@ class Issue13603IndexedLastNodeAnchorTest {
     assertThat(rows(single)).hasSize(MESSAGES / TAGS);
   }
 
-  /** The same statement in a CALL subquery reads the same rows (LDBC SNB BI 16). */
+  /**
+   * The same statement in a CALL subquery (LDBC SNB BI 16) reads the same rows, and its body starts from the Tag seek: the plan
+   * of the body is not printed by the outer statement's profile, so the records it reads say which end it started from. The
+   * body written from the Tag end is the reference; the written order would read every Person of the label for each outer row.
+   */
   @Test
-  void aCallSubqueryReadsTheSameRows() {
+  void aCallSubqueryStartsItsBodyFromTheIndexedLastNode() {
     final List<String> expected = rows("UNWIND ['tag5', 'tag6'] AS v " + WRITTEN_FROM_TAG);
-    assertThat(rows("UNWIND ['tag5', 'tag6'] AS v CALL (v) { MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) "
-        + "RETURN p.id AS p, m.id AS m } RETURN p, m ORDER BY m")).isEqualTo(expected);
-    assertThat(rows("UNWIND ['tag5', 'tag6'] AS v CALL { WITH v MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) "
-        + "RETURN p.id AS p, m.id AS m } RETURN p, m ORDER BY m")).isEqualTo(expected);
+    final String importing = "UNWIND ['tag5', 'tag6'] AS v CALL (v) { MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) "
+        + "RETURN p.id AS p, m.id AS m } RETURN p, m ORDER BY m";
+    final String withImport = "UNWIND ['tag5', 'tag6'] AS v CALL { WITH v MATCH (p:Person)<-[:HAS_CREATOR]-(m:Message)-[:HAS_TAG]->(t:Tag {name: v}) "
+        + "RETURN p.id AS p, m.id AS m } RETURN p, m ORDER BY m";
+    final String fromTag = "UNWIND ['tag5', 'tag6'] AS v CALL (v) { MATCH (t:Tag {name: v})<-[:HAS_TAG]-(m:Message)-[:HAS_CREATOR]->(p:Person) "
+        + "RETURN p.id AS p, m.id AS m } RETURN p, m ORDER BY m";
+    assertThat(rows(importing)).isEqualTo(expected);
+    assertThat(rows(withImport)).isEqualTo(expected);
+
+    // the written order reads every Person and every Message it reaches from them, once per outer row, before it meets a Tag
+    final long readFromTag = recordsRead(fromTag);
+    assertThat(readFromTag).isPositive();
+    assertThat(recordsRead(importing)).as("records read by the body importing v").isEqualTo(readFromTag);
+    assertThat(recordsRead(withImport)).as("records read by the body importing v through WITH").isEqualTo(readFromTag);
+  }
+
+  private long recordsRead(final String query) {
+    final long before = ((Number) database.getStats().get("readRecord")).longValue();
+    rows(query);
+    return ((Number) database.getStats().get("readRecord")).longValue() - before;
   }
 
   @Test
