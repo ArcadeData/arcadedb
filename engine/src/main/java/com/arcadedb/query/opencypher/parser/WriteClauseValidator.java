@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher.parser;
 
 import com.arcadedb.exception.CommandParsingException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.opencypher.ast.*;
 import java.util.*;
 
@@ -142,7 +143,8 @@ final class WriteClauseValidator {
   /** A literal null, refused before anything runs. One that arrives at run time is refused by {@code MergeStep} (#10191). */
   private static void checkMergePropertyNotNull(final Object value) {
     if (value == null || (value instanceof LiteralExpression literal && literal.getValue() == null))
-      throw new CommandParsingException(CypherSemanticValidator.NULL_MERGE_PROPERTY);
+      // Neo4j reports a null MERGE property as a SemanticError, not as a syntax error (issue #13844)
+      throw new CommandSemanticException(CypherSemanticValidator.NULL_MERGE_PROPERTY);
   }
 
   /**
