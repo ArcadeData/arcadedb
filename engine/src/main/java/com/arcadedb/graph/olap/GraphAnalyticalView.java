@@ -62,6 +62,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1956,8 +1957,10 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
    * keeps one slice per CONCRETE type (issue #8426), so a lookup of {@code K} with {@code KC EXTENDS K} has to read
    * both slices, exactly as a query for {@code K} reads both types' buckets on the record path.
    *
-   * @return {@code requested} itself when none of its types has a sub-type to add, else a new array with each type
-   * followed by the sub-types it brought, without duplicates. Callers must not modify the result.
+   * @return {@code requested} itself when none of its types has a sub-type to add and none is repeated, else a new array with
+   * each type followed by the sub-types it brought, without duplicates. A type repeated in the request ({@code -[:R|R]->})
+   * names it once: the callers read one slice per entry, so a repetition would answer every neighbour once per occurrence
+   * (issue #14111). Callers must not modify the result.
    */
   @Override
   public String[] resolveEdgeTypes(final String... requested) {
@@ -1967,11 +1970,16 @@ public class GraphAnalyticalView implements GraphTraversalProvider {
       return expandEdgeType(requested[0]);
 
     boolean expanded = false;
-    for (final String type : requested)
-      if (expandEdgeType(type).length > 1) {
+    for (int i = 0; i < requested.length && !expanded; i++) {
+      if (expandEdgeType(requested[i]).length > 1)
         expanded = true;
-        break;
-      }
+      else
+        for (int j = 0; j < i; j++)
+          if (Objects.equals(requested[i], requested[j])) {
+            expanded = true;
+            break;
+          }
+    }
     if (!expanded)
       return requested;
 
