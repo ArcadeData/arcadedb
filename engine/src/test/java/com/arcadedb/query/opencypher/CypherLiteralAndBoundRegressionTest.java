@@ -224,4 +224,51 @@ class CypherLiteralAndBoundRegressionTest {
       assertThat(x(database, "WITH {inf: 2} AS m RETURN m.inf AS x")).isEqualTo(2L);
     }
   }
+
+  /**
+   * Regression test for issue #14095: the bounds of a variable-length relationship and of a quantified path pattern were read
+   * with {@code Integer.parseInt}, so a bound past the int range ({@code [*1..9223372036854775807]}) failed the whole statement
+   * with a {@code NumberFormatException} instead of meaning "no path is that long".
+   */
+  @Nested
+  class Issue14095HopBoundPastInt extends TestHelper {
+
+    private void createChain() {
+      database.transaction(() -> database.command("opencypher", "CREATE (:A)-[:T]->(:B)-[:T]->(:C)"));
+    }
+
+    // Regression: #14095
+    @Test
+    void upperBoundPastIntIsUnbounded() {
+      createChain();
+      assertThat(x(database, "MATCH (a:A)-[*1..9223372036854775807]->(b) RETURN count(*) AS x")).isEqualTo(2L);
+      assertThat(x(database, "MATCH (a:A)-[*0..2147483648]->(b) RETURN count(*) AS x")).isEqualTo(3L);
+      assertThat(x(database, "MATCH (a:A)-[*..99999999999999999999999]->(b) RETURN count(*) AS x")).isEqualTo(2L);
+    }
+
+    // Regression: #14095
+    @Test
+    void lowerOrExactBoundPastIntMatchesNothing() {
+      createChain();
+      assertThat(x(database, "MATCH (a:A)-[*2147483648]->(b) RETURN count(*) AS x")).isEqualTo(0L);
+      assertThat(x(database, "MATCH (a:A)-[*2147483648..]->(b) RETURN count(*) AS x")).isEqualTo(0L);
+    }
+
+    // Regression: #14095
+    @Test
+    void quantifierBoundPastInt() {
+      createChain();
+      assertThat(x(database, "MATCH (a:A) MATCH (a)((x)-->(y)){1,9223372036854775807}(z) RETURN count(*) AS x")).isEqualTo(2L);
+      assertThat(x(database, "MATCH (a:A) MATCH (a)-[:T]->{1,9223372036854775807}(z) RETURN count(*) AS x")).isEqualTo(2L);
+      assertThat(x(database, "MATCH (a:A) MATCH (a)((x)-->(y)){2147483648}(z) RETURN count(*) AS x")).isEqualTo(0L);
+    }
+
+    // Regression: #14095
+    @Test
+    void boundsInsideTheIntRangeAreUnchanged() {
+      createChain();
+      assertThat(x(database, "MATCH (a:A)-[*1..2147483647]->(b) RETURN count(*) AS x")).isEqualTo(2L);
+      assertThat(x(database, "MATCH (a:A)-[*2]->(b) RETURN count(*) AS x")).isEqualTo(1L);
+    }
+  }
 }
