@@ -151,9 +151,13 @@ final class ProjectionValidator {
     for (final NodePattern node : path.getNodes())
       if (node.getVariable() != null && !node.getVariable().isEmpty())
         return true;
-    for (final RelationshipPattern rel : path.getRelationships())
+    for (final RelationshipPattern rel : path.getRelationships()) {
       if (rel.getVariable() != null && !rel.getVariable().isEmpty())
         return true;
+      // The variables of a quantified path pattern are its group variables (issue #13886)
+      if (rel instanceof QuantifiedPathPattern quantified && !quantified.getGroupVariables().isEmpty())
+        return true;
+    }
     return false;
   }
 
