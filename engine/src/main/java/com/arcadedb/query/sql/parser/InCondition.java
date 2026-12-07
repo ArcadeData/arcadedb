@@ -648,8 +648,12 @@ public class InCondition extends BooleanExpression {
    * Whether a BY ITEM index holds an entry for every value of the right side: it holds one per ITEM of the list, so a value that is
    * itself a list or a map (`tags IN [['a']]`, which the scan matches against the whole list) has none, and the lookup would lose the
    * rows the scan answers. The decision reads the values, so a plan made for one binding is not reused for another (issue #15219).
+   * Only literals and bound parameters are read at plan time: any other expression (a function call) would be invoked once more than
+   * the query asks, and could answer another shape when the lookup evaluates it, so the index is not used for it (issue #6179).
    */
   private boolean everyValueIsAnItemKey(final IndexSearchInfo info) {
+    if (rightParam == null && !rightMathExpression.isLiteral(true))
+      return false;
     if (rightParam != null || !rightMathExpression.isLiteral())
       info.setPlanDependsOnValue();
     final Object values = evaluateRight((Result) null, info.getContext());
