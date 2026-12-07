@@ -19,6 +19,7 @@
 package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.CommandParsingException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Issue #13944: the variable of a variable-length relationship pattern in {@code shortestPath()} / {@code allShortestPaths()}
@@ -64,6 +66,9 @@ class CypherShortestPathRelationshipVariableIssue13944Test extends TestHelper {
         .isEqualTo(1L);
     assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WITH r WHERE size(r) = 3 RETURN count(*) AS v"))
         .isEqualTo(0L);
+    // the WITH carries the list: a size that matches keeps the row, so the 0 above is not the answer of a lost variable
+    assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WITH r WHERE size(r) = 2 RETURN size(r) AS v"))
+        .isEqualTo(2L);
   }
 
   @Test
@@ -83,7 +88,8 @@ class CypherShortestPathRelationshipVariableIssue13944Test extends TestHelper {
   void aPredicateOnTheRelationshipVariableRestrictsTheSearch() {
     database.transaction(() -> database.command("opencypher", """
         MATCH (a:SPR {n: 'A'}), (b:SPR {n: 'B'}) CREATE (a)-[:R {w: 1}]->(:SPR {n: 'D1'})-[:R {w: 1}]->(:SPR {n: 'D2'})-[:R {w: 1}]->(b)"""));
-    // the 2-hop paths through M and X carry w = 1/2 and 9/8; the only path whose relationships are all below 5 and avoid w = 2 is the 3-hop one
+    // the 2-hop paths through M and X carry w = 1/2 and 9/8, the new 3-hop path through D1 and D2 carries w = 1/1/1: all relationships
+    // at w = 1 is only the 3-hop path, all of them below 5 is the 2-hop path through M
     assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WHERE all(x IN r WHERE toInteger(x.w) = 1) "
         + "RETURN size(r) AS v")).isEqualTo(3L);
     assertThat(value("MATCH p = shortestPath((a:SPR {n: 'A'})-[r:R*]->(b:SPR {n: 'B'})) WHERE all(x IN r WHERE toInteger(x.w) < 5) "
@@ -95,6 +101,24 @@ class CypherShortestPathRelationshipVariableIssue13944Test extends TestHelper {
         "MATCH (a:SPR {n: 'A'}), (b:SPR {n: 'B'}) MATCH p = allShortestPaths((a)-[r:R*]->(b)) WHERE all(x IN r WHERE toInteger(x.w) = 1) RETURN size(r) AS n")) {
       assertThat(rs.stream().map(row -> row.<Number>getProperty("n").longValue()).toList()).containsExactly(3L);
     }
+  }
+
+  /**
+   * A relationship variable bound before cannot be declared again by shortestPath(): the step would replace the bound list with the
+   * relationships of the path it found instead of being constrained by it. Neo4j refuses it with "Variable `r` already declared".
+   */
+  @Test
+  void aRelationshipVariableBoundBeforeIsRefused() {
+    assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}) WITH a, b, r "
+        + "MATCH p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class)
+        .hasMessageContaining("'r'");
+    assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}) "
+        + "MATCH p = allShortestPaths((a)-[r:R*]->(b)) RETURN size(r) AS v")).isInstanceOf(CommandParsingException.class);
+    assertThatThrownBy(() -> value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}), p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v"))
+        .isInstanceOf(CommandParsingException.class);
+    // a name the WITH dropped is free again
+    assertThat(value("MATCH (a:SPR {n: 'A'})-[r:R*2]->(b:SPR {n: 'B'}) WITH DISTINCT a, b "
+        + "MATCH p = shortestPath((a)-[r:R*]->(b)) RETURN size(r) AS v")).isEqualTo(2L);
   }
 
   private Object value(final String query) {
