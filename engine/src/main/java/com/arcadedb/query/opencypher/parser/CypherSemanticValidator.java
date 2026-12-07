@@ -291,7 +291,16 @@ public class CypherSemanticValidator {
         declarePatternVarTypes(mergeClause.getPathPattern(), scope, declaredHere);
     }
     case WITH -> applyWithProjection(entry.getTypedClause(), scope, declaredHere);
-    case UNWIND -> forget(((UnwindClause) entry.getTypedClause()).getVariable(), scope, declaredHere);
+    case UNWIND -> {
+      // The element of a list of literals is plainly no graph element, so using it as one is caught (issue #14193). The element of
+      // any other list is of a kind known only at run time: UNWIND of a list of nodes binds a node. A name already in scope is left to
+      // VariableScopeValidator, which refuses the re-declaration itself (issue #13880)
+      final UnwindClause unwind = entry.getTypedClause();
+      if (!scope.containsKey(unwind.getVariable()) && isListOfNonNullLiterals(unwind.getListExpression()))
+        declareVar(unwind.getVariable(), VarType.SCALAR, scope, declaredHere);
+      else
+        forget(unwind.getVariable(), scope, declaredHere);
+    }
     case LOAD_CSV -> forget(((LoadCSVClause) entry.getTypedClause()).getVariable(), scope, declaredHere);
     // Only the FOREACH variable itself: what the clause's inner CREATE/MERGE bind lives and dies inside the loop
     // and is not in scope after it, so declaring those kinds here would be declaring them where they cannot be
@@ -390,11 +399,23 @@ public class CypherSemanticValidator {
       return literal.getValue() != null ? VarType.SCALAR : null;
     if (expr instanceof MapExpression || VariableScopeValidator.isLiteralListExpression(expr))
       return VarType.SCALAR;
+    // collect() answers a list, which is no graph element whatever it holds (issue #14193)
+    if (expr instanceof FunctionCallExpression function && "collect".equalsIgnoreCase(function.getFunctionName()))
+      return VarType.SCALAR;
     // A list holding node variables, [n], is itself not a node.
     if (expr instanceof ListExpression && VariableScopeValidator.containsNodeVariable(expr, scope))
       return VarType.SCALAR;
 
     return null;
+  }
+
+  private static boolean isListOfNonNullLiterals(final Expression expr) {
+    if (!(expr instanceof ListExpression list))
+      return false;
+    for (final Expression element : list.getElements())
+      if (!(element instanceof LiteralExpression literal) || literal.getValue() == null)
+        return false;
+    return true;
   }
 
   private static void declarePatternVarTypes(final PathPattern path, final Map<String, VarType> scope,
