@@ -337,7 +337,8 @@ final class ParenthesizedPathLowering {
 
   /**
    * Apply a Cypher 25 quantifier ({@code +}, {@code *}, {@code {n}}, {@code {n,m}}) to a
-   * relationship pattern, returning a new pattern with minHops/maxHops populated.
+   * relationship pattern, returning a new pattern with minHops/maxHops populated. The inline {@code WHERE} of the relationship
+   * is kept: it filters every relationship of the repetition (issue #14345).
    */
   RelationshipPattern applyQuantifier(final RelationshipPattern rel, final Cypher25Parser.QuantifierContext q) {
     final Integer min;
@@ -357,6 +358,7 @@ final class ParenthesizedPathLowering {
       max = exact;
     }
     return new RelationshipPattern(rel.getVariable(), rel.getTypes().isEmpty() ? null : rel.getTypes(), rel.getDirection(),
-        rel.getProperties().isEmpty() ? null : rel.getProperties(), rel.getPropertiesParameterName(), min, max);
+        rel.getProperties().isEmpty() ? null : rel.getProperties(), rel.getPropertiesParameterName(), min, max,
+        rel.getWhereExpression());
   }
 }
