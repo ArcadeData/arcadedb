@@ -84,6 +84,9 @@ class CypherTemporalComponentNameCaseIssue13915Test extends TestHelper {
   void anUnknownComponentIsStillATypeErrorWhateverItsCase() {
     for (final String name : new String[] { "name", "NAME", "Years", "FOO" })
       assertThatThrownBy(() -> value("date('2020-03-04')." + name)).as(name).hasMessageContaining("No such field: " + name);
+    // a component of another temporal kind, in another case: a date has no hour, a time no year
+    assertThatThrownBy(() -> value("date('2020-03-04').HOUR")).hasMessageContaining("No such field: HOUR");
+    assertThatThrownBy(() -> value("localtime('10:20:30').Year")).hasMessageContaining("No such field: Year");
   }
 
   private Object value(final String expression) {

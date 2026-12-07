@@ -27,12 +27,14 @@ import java.util.Map;
  * spelling. Neo4j reads them case-insensitively ({@code date().YEAR}, {@code datetime().Hour}; the neo4j JDBC driver's
  * {@code EXTRACT} translation writes the first), while the accessors switch on the lower-camel spelling (issue #13915).
  * <p>
- * The keys of the map that builds a temporal value are respelled by {@link TemporalMapFields#canonicalKeys(Map)} instead:
- * a component and a constructor key are not the same set of names ({@code weekYear}, {@code offset}, {@code monthsOfYear}
- * are only components; {@code date}, {@code time}, {@code datetime} are only keys).
+ * Used by {@link CypherTemporalValue#getTemporalPropertyOrThrow(String)} only, the method every property access of a query
+ * goes through. This is a different set of names from the keys of a constructor map ({@code weekYear}, {@code offset},
+ * {@code monthsOfYear} are only components), which {@link TemporalMapFields} respells on its own.
  */
-public final class TemporalPropertyNames {
-  // Every name a getTemporalProperty() switch answers, in any of the six temporal types
+final class TemporalPropertyNames {
+  // Every name a getTemporalProperty() switch answers, in any of the six temporal types (CypherDate, CypherDateTime,
+  // CypherLocalDateTime, CypherTime, CypherLocalTime, CypherDuration): a component added to one of those switches is added
+  // here too, or only its exact spelling is read
   private static final String[] NAMES = {
       "year", "month", "day", "quarter", "week", "weekYear", "dayOfWeek", "weekDay", "ordinalDay", "dayOfQuarter", "quarterDay",
       "hour", "minute", "second", "millisecond", "microsecond", "nanosecond",
@@ -58,7 +60,7 @@ public final class TemporalPropertyNames {
    * that name. Called only once the name as written has answered nothing, so a correctly spelled name never pays the
    * lower-casing.
    */
-  public static String canonical(final String name) {
+  static String canonical(final String name) {
     return name == null ? null : BY_LOWER_CASE.get(name.toLowerCase(Locale.ROOT));
   }
 }
