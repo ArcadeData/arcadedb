@@ -486,20 +486,33 @@ public class SuffixIdentifier extends SimpleNode {
   }
 
   public void setValue(final Object target, final Object value, final CommandContext context) {
+    // The write lands in a MAP (or in a record). A target that is not one cannot receive it: a null target (the
+    // property has no value) used to answer a raw NullPointerException and a target of another kind used to answer
+    // an IllegalStateException, both as HTTP 500 (issue #14041). They are refused cleanly now, naming the cause.
     if (target == null)
-      throw new NullPointerException();
-    else if (target instanceof Result result)
-      setValueAsResult(result, value, context);
-    else if (target instanceof Identifiable identifiable)
-      setValueAsIdentifiable(identifiable, value, context);
+      throw new CommandSemanticException("Cannot set the property '" + propertyName()
+          + "': the property it belongs to has no value. Set it to a MAP first");
+
+    switch (target) {
+    case Result result -> setValueAsResult(result, value, context);
+    case Identifiable identifiable -> setValueAsIdentifiable(identifiable, value, context);
     // No JSONObject arm: it implements Map<String, Object>, so the Map one takes it, and takes the object ITSELF.
     // That is the fix - the arm that used to sit here passed json.toMap(), a fresh LinkedHashMap built out of the
     // element tree, so the write landed in a copy nothing ever read back: the same lost write as #8027, one level
     // down (PR #8093 review).
-    else if (target instanceof Map map)
-      setValueAsMap(map, value, context);
-    else
-      throw new IllegalStateException("Unexpected value: " + target);
+    case Map map -> setValueAsMap(map, value, context);
+    default -> throw new CommandSemanticException("Cannot set the property '" + propertyName()
+        + "': the value it belongs to is of type " + target.getClass().getSimpleName() + ", and only a MAP or a document can be written into");
+    }
+  }
+
+  /** The name of the property this suffix addresses, for the messages that refuse a write that cannot land. */
+  private String propertyName() {
+    if (identifier != null)
+      return identifier.getStringValue();
+    if (recordAttribute != null)
+      return recordAttribute.getName();
+    return "*";
   }
 
   public void setValueAsIdentifiable(final Identifiable target, final Object value, final CommandContext context) {
@@ -562,7 +575,12 @@ public class SuffixIdentifier extends SimpleNode {
         map.remove(identifier.getStringValue());
       } else if (currentValue instanceof JSONObject json) {
         json.remove(identifier.getStringValue());
-      }
+      } else
+        // A value that is not a MAP cannot lose a property: the removal was dropped in silence while the statement
+        // answered "count: 1". It is refused cleanly now, like the write that cannot land (issue #14041).
+        throw new CommandSemanticException("Cannot remove the property '" + propertyName()
+            + "': the value it belongs to is of type " + currentValue.getClass().getSimpleName()
+            + ", and only a MAP or a document can lose a property");
     }
   }
 

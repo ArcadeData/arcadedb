@@ -21,7 +21,7 @@
 package com.arcadedb.query.sql.parser;
 
 import com.arcadedb.database.Identifiable;
-import com.arcadedb.exception.CommandExecutionException;
+import com.arcadedb.exception.CommandSemanticException;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.MultiValue;
 import com.arcadedb.query.sql.executor.Result;
@@ -218,9 +218,11 @@ public class ArraySingleValuesSelector extends SimpleNode {
       for (final Object val : values) {
         ((ResultInternal) currentValue).removeProperty("" + val);
       }
-    } else {
-      throw new CommandExecutionException(
-          "Trying to remove elements from " + currentValue + " (" + currentValue.getClass().getSimpleName() + ")");
+    }
+    // A value that is not a collection cannot lose elements: the refusal is a client error (issue #14041), not an
+    // internal failure.
+    default -> throw new CommandSemanticException("Cannot remove elements: the value they belong to is of type " + currentValue.getClass().getSimpleName()
+        + ", and only a LIST can lose elements");
     }
   }
 
