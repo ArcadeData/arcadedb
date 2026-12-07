@@ -18,9 +18,9 @@
  */
 package com.arcadedb.query.opencypher.functions;
 
-import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CommandSemanticException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
@@ -442,6 +442,48 @@ class OpenCypherAggregatingFunctionsComprehensiveTest extends TestHelper {
     assertThatThrownBy(() -> consume("RETURN sum(['1', '2']) AS result"))
         .isInstanceOf(TypeMismatchException.class)
         .hasMessageContaining("sum()");
+  }
+
+  // Issue #13892: sum(), sum(DISTINCT), stDev() and stDevP() over a stored property that holds a non-numeric value are
+  // refused as a TypeMismatchException (Bolt: TypeError, as in Neo4j), not as an IllegalArgumentException (Bolt: ArgumentError).
+  @Test
+  void aggregatesOverAStoredStringAreATypeMismatch() {
+    loadAggregateValues("'a'");
+    for (final String aggregate : new String[] { "sum(n.v)", "sum(DISTINCT n.v)", "stDev(n.v)", "stDevP(n.v)" })
+      assertThatThrownBy(() -> aggregateValue(aggregate)).as(aggregate)
+          .isInstanceOf(TypeMismatchException.class)
+          .hasMessageContaining("requires numeric input");
+  }
+
+  @Test
+  void aggregatesOverAStoredBooleanOrDateAreATypeMismatch() {
+    for (final String literal : new String[] { "true", "date('2020-01-01')" }) {
+      loadAggregateValues(literal);
+      for (final String aggregate : new String[] { "sum(n.v)", "sum(DISTINCT n.v)", "stDev(n.v)", "stDevP(n.v)" })
+        assertThatThrownBy(() -> aggregateValue(aggregate)).as(aggregate + " over " + literal)
+            .isInstanceOf(TypeMismatchException.class)
+            .hasMessageContaining("requires numeric input");
+    }
+  }
+
+  @Test
+  void aggregatesOverStoredNumbersAndNullsStillAggregate() {
+    loadAggregateValues("null");
+    assertThat(((Number) aggregateValue("sum(n.v)")).doubleValue()).isEqualTo(1.0);
+    assertThat(((Number) aggregateValue("stDevP(n.v)")).doubleValue()).isEqualTo(0.0);
+  }
+
+  private void loadAggregateValues(final String second) {
+    database.transaction(() -> {
+      database.command("opencypher", "MATCH (n:AggNonNumeric) DETACH DELETE n").close();
+      database.command("opencypher", "CREATE (:AggNonNumeric {v: 1}), (:AggNonNumeric {v: " + second + "})").close();
+    });
+  }
+
+  private Object aggregateValue(final String aggregate) {
+    try (final ResultSet rs = database.query("opencypher", "MATCH (n:AggNonNumeric) RETURN " + aggregate + " AS r")) {
+      return rs.next().getProperty("r");
+    }
   }
 
   // ==================== Combined/Integration Tests ====================

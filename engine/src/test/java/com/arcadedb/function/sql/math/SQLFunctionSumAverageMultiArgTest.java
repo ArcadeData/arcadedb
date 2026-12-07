@@ -18,8 +18,8 @@
  */
 package com.arcadedb.function.sql.math;
 
-import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.TestHelper;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;

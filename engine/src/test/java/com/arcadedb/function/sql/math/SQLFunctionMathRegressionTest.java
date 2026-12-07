@@ -18,9 +18,9 @@
  */
 package com.arcadedb.function.sql.math;
 
-import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.ArithmeticErrorException;
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.function.agg.CypherAvgFunction;
 import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
