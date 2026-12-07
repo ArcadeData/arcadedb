@@ -270,10 +270,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // A namespaced function no built-in answers is refused before anything runs, as an unknown plain one is at parse time
       // (issue #11115); before the idempotency refusal below, which such a call would otherwise trip first
       CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
-      // EXPLAIN never runs the statement, so no row ever reaches a CALL to find out that nothing answers its name; Neo4j
-      // resolves it while it plans and refuses with ProcedureNotFound (issue #13721)
-      if (explain)
-        CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
+      // A procedure no registry answers is refused when the statement is planned, whether or not a row reaches the CALL: Neo4j
+      // resolves the name while it plans. EXPLAIN never runs the statement (issue #13721), and a misspelt name after a MATCH that
+      // finds nothing otherwise reads as "no data" (issue #13919). Before the idempotency refusal below, which a dotted name nothing
+      // answers would otherwise trip first (issue #13564). The names were collected once at parse time
+      CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.calledProcedures(), database);
 
       // Make any session parameters (SESSION SET) visible to this query as $name.
       final QuerySession session = currentQuerySession();
@@ -291,11 +292,7 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // command path (database.command) are where a profiled write is legitimate (issue #4366). The EXPLAIN of a statement
       // whose planning evaluates a function that is not confirmed to be a built-in one is refused as the bare statement is.
       if (!statement.isReadOnly() && !isPlanOnly(explain, statement)) {
-        // A CALL of a name nothing answers is what makes some statements a possible write: the name is reported, as it is
-        // where the statement is allowed to write, in place of a write it does not make (issue #13564). An EXPLAIN had its
-        // names checked above already
-        if (!explain)
-          CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
+        // A CALL of a name nothing answers, which makes some statements a possible write, was reported above already
         throw new QueryNotIdempotentException("Query '" + query + "' is not idempotent");
       }
 
@@ -384,7 +381,8 @@ public class OpenCypherQueryEngine implements QueryEngine {
    * is the name (issue #13564). A statement whose names all resolve passes, whatever it writes.
    */
   public static void checkCalledNamesResolve(final ParsedQuery parsed, final Database database) {
-    checkCalledNamesResolve(parsed.namespacedFunctionCalls(), parsed.statement(), database);
+    CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
+    CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.calledProcedures(), database);
   }
 
   /**
@@ -574,10 +572,11 @@ public class OpenCypherQueryEngine implements QueryEngine {
       // A namespaced function no built-in answers is refused before anything runs, as an unknown plain one is at parse time
       // (issue #11115); before the idempotency refusal below, which such a call would otherwise trip first
       CYPHER_FUNCTION_FACTORY.checkNamespacedFunctionsResolve(parsed.namespacedFunctionCalls(), database);
-      // EXPLAIN never runs the statement, so no row ever reaches a CALL to find out that nothing answers its name; Neo4j
-      // resolves it while it plans and refuses with ProcedureNotFound (issue #13721)
-      if (explain)
-        CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(statement, database);
+      // A procedure no registry answers is refused when the statement is planned, whether or not a row reaches the CALL: Neo4j
+      // resolves the name while it plans. EXPLAIN never runs the statement (issue #13721), and a misspelt name after a MATCH that
+      // finds nothing otherwise reads as "no data" (issue #13919): nothing of the statement runs first, so no write is made before
+      // the refusal. The names were collected once at parse time
+      CYPHER_FUNCTION_FACTORY.checkCalledProceduresResolve(parsed.calledProcedures(), database);
 
       // Make any session parameters (SESSION SET) visible to this command as $name. Resolve the session
       // once and thread it to the merge, the parameter check and executeSession (avoids repeated
