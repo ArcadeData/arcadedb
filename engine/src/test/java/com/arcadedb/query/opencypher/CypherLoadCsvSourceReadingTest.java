@@ -79,6 +79,16 @@ class CypherLoadCsvSourceReadingTest extends TestHelper {
   }
 
   @Test
+  void aRecordShorterThanTheFieldTerminatorIsRead() throws IOException {
+    final String url = write("short.csv", "\"\"\n\"\"|||x\nab\n");
+
+    assertThat(read("LOAD CSV FROM '" + url + "' AS row FIELDTERMINATOR '|||' RETURN row")).containsExactly(//
+        List.of(""), //
+        List.of("", "x"), //
+        List.of("ab"));
+  }
+
+  @Test
   void aBlankLineIsNoRowAndTakesNoLineNumber() throws IOException {
     final String url = write("blank.csv", "\nid,name\n1,a\n\n\r\n2,b\n\n");
 

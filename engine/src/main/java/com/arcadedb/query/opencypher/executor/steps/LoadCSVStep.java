@@ -539,7 +539,8 @@ public class LoadCSVStep extends AbstractExecutionStep {
     while (i <= len) {
       if (i == len) {
         // Trailing delimiter: one more field, with nothing in it
-        if (fields.isEmpty() || (i > 0 && line.substring(i - delimLen, i).equals(delimiter)))
+        // (a record shorter than the terminator, such as "" under '|||', cannot end with it)
+        if (fields.isEmpty() || (i >= delimLen && line.startsWith(delimiter, i - delimLen)))
           fields.add(null);
         break;
       }
