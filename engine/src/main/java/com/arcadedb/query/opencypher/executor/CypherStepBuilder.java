@@ -1710,15 +1710,17 @@ final class CypherStepBuilder {
               // (issue #13574)
               final WhereClause pathWhere = matchClause.hasWhereClause() ? matchClause.getWhereClause() :
                   statement.getWhereClause();
-              final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable,
-                  shortestPathPattern, FilterPushdown.extractShortestPathPredicate(pathWhere, pathVariable,
-                  legacyBoundVariables, matchVariables), context);
+              final String relationshipVariable = ShortestPathStep.newRelationshipVariableOf(shortestPathPattern, legacyBoundVariables, matchVariables);
+              final ShortestPathStep shortestStep = new ShortestPathStep(sourceVar, targetVar, pathVariable, shortestPathPattern,
+                  FilterPushdown.extractShortestPathPredicate(pathWhere, pathVariable, relationshipVariable, legacyBoundVariables, matchVariables), context);
               if (currentStep != null) {
                 shortestStep.setPrevious(currentStep);
               }
               currentStep = shortestStep;
               if (pathVariable != null)
                 matchVariables.add(pathVariable);
+              if (relationshipVariable != null)
+                matchVariables.add(relationshipVariable);
 
               if (isOptional && matchChainStart == null) {
                 matchChainStart = shortestStep;
