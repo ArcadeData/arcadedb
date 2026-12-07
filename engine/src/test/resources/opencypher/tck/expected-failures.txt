@@ -7,3 +7,14 @@
 # ARCADEDB ARCHITECTURAL LIMITATIONS (Cannot be fixed without breaking changes)
 # Case-insensitive type names - ArcadeDB follows SQL conventions
 [2] Single-labels expression on relationships
+
+# CALL SCENARIOS (the TCK procedure step registers the test procedures, see TCKProcedure)
+# Implicit arguments: a standalone CALL without parentheses takes its arguments from the query parameters of the same name as the
+# procedure's parameters, and a procedure has no parameter names to match them by (see Procedure)
+[3] Standalone call to procedure with implicit arguments
+# A YIELD that names an already bound variable: refused by the fix of issue #13880 (PR #14040), which removes these entries
+[15] In-query procedure call should fail if shadowing an already bound variable
+[5] Fail on renaming to an already bound variable name
+[6] Fail on renaming all outputs to the same variable name
+# In-query YIELD * binds the procedure's columns, an ArcadeDB extension on purpose (issues #6148 and #12124); Neo4j allows it only standalone
+[7] Fail on in-query call to procedure with YIELD *
