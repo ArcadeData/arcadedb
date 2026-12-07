@@ -1156,6 +1156,8 @@ public class ServerControlPlane {
    */
   public ServerDatabase createDatabase(final String databaseName) {
     requireDatabaseName(databaseName);
+    // Refused before anything is submitted to the cluster: a database no HTTP request can address is created nowhere (issue #14612)
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     final HAServerPlugin ha = server.getHA();
     if (ha != null && ha.createDatabaseInCluster(databaseName)) {
@@ -2465,8 +2467,9 @@ public class ServerControlPlane {
 
     validateClientRestoreImportUrl(url);
 
-    // Prevent path traversal via the caller-supplied database name (GHSA-qwgr-2c45-63xx).
-    server.checkDatabaseNameIsValid(databaseName);
+    // Prevent path traversal via the caller-supplied database name (GHSA-qwgr-2c45-63xx). The name is a NEW database's, so it
+    // must also be one an HTTP request can address (issue #14612).
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     beginExclusive(databaseName, Operation.RESTORE);
     try {
@@ -2513,8 +2516,8 @@ public class ServerControlPlane {
 
     // The target is a caller-supplied name that becomes a directory under SERVER_DATABASE_DIRECTORY,
     // exactly as 'restore database' name is; validating only the latter left this one able to escape
-    // the directory (issue #7308).
-    server.checkDatabaseNameIsValid(targetDatabase);
+    // the directory (issue #7308). A new database's name must also be one an HTTP request can address (issue #14612).
+    server.checkNewDatabaseNameIsValid(targetDatabase);
 
     final Path backupFile = resolveBackupFile(databaseName, fileName);
 
@@ -2617,7 +2620,7 @@ public class ServerControlPlane {
     // Validate BEFORE creating the database so a rejected URL leaves no empty database behind.
     validateClientRestoreImportUrl(url);
 
-    server.checkDatabaseNameIsValid(databaseName);
+    server.checkNewDatabaseNameIsValid(databaseName);
 
     beginExclusive(databaseName, Operation.IMPORT);
     try {

@@ -1767,8 +1767,14 @@ public class TransactionManager {
 
   /** Writes a page the crash recovery repaired and publishes its image to the read cache, as the replay does for an applied one. */
   private void writeRecoveredPage(final PaginatedComponentFile file, final MutablePage page) throws IOException {
-    database.getPageManager().writePageWithLock(file, page);
-    database.getPageManager().putPageInReadCache(new CachedPage(page, true));
+    final PageManager pageManager = database.getPageManager();
+    final int stripe = pageManager.beginVersionPublication(page.getPageId());
+    try {
+      pageManager.writePageWithLock(file, page);
+      pageManager.putPageInReadCache(new CachedPage(page, true));
+    } finally {
+      pageManager.endVersionPublication(stripe);
+    }
     ++recoveryPageWrites;
   }
 
@@ -2480,22 +2486,28 @@ public class TransactionManager {
 
         // Write under the per-page I/O lock so concurrent readers never observe partially-written bytes during
         // replicated/recovery replay (forceApply).
-        database.getPageManager().writePageWithLock(file, modifiedPage);
-        if (recovery) {
-          ++recoveryPageWrites;
-          if (pendingRepair != null) {
-            // THE REPAIRS REACHED THE FILE WITH THIS ENTRY
-            recoveryPendingRepairs.remove(pageKey(txPage.fileId, txPage.pageNumber));
-            recoveryPendingRepairBytes -= pendingRepair.getPhysicalSize();
+        final PageManager applyPageManager = database.getPageManager();
+        final int applyStripe = applyPageManager.beginVersionPublication(modifiedPage.getPageId());
+        try {
+          applyPageManager.writePageWithLock(file, modifiedPage);
+          if (recovery) {
+            ++recoveryPageWrites;
+            if (pendingRepair != null) {
+              // THE REPAIRS REACHED THE FILE WITH THIS ENTRY
+              recoveryPendingRepairs.remove(pageKey(txPage.fileId, txPage.pageNumber));
+              recoveryPendingRepairBytes -= pendingRepair.getPhysicalSize();
+            }
           }
-        }
 
-        // Then publish the applied image to the read cache rather than evicting the page. A reader that loaded the
-        // page from disk just before the write caches its image only after releasing the I/O lock: with the page
-        // evicted, the version-monotonic put (#4925) had nothing newer to keep and that older image won, so the next
-        // entry on the page failed with a false WAL version gap. A copy, because the vector index below still reads
-        // modifiedPage.
-        database.getPageManager().putPageInReadCache(new CachedPage(modifiedPage, true));
+          // Then publish the applied image to the read cache rather than evicting the page. A reader that loaded the
+          // page from disk just before the write caches its image only after releasing the I/O lock: with the page
+          // evicted, the version-monotonic put (#4925) had nothing newer to keep and that older image won, so the next
+          // entry on the page failed with a false WAL version gap. A copy, because the vector index below still reads
+          // modifiedPage.
+          applyPageManager.putPageInReadCache(new CachedPage(modifiedPage, true));
+        } finally {
+          applyPageManager.endVersionPublication(applyStripe);
+        }
 
         final PaginatedComponent component = (PaginatedComponent) database.getSchema().getFileByIdIfExists(txPage.fileId);
         if (component != null) {
@@ -2670,7 +2682,9 @@ public class TransactionManager {
   }
 
   /**
-   * Returns the highest transaction id that has been assigned (and therefore persisted to the WAL when committed).
+   * Returns the highest transaction id that has been assigned. A logged commit writes its id to the WAL; a commit made with
+   * the WAL off takes an id too (issue #14341) but writes it nowhere, so the counter moves across every commit that changed
+   * pages and a file kept beside the database with this value as its freshness certificate cannot outlive such a commit.
    * After WAL recovery on database open this reflects the last persisted transaction; while the database is
    * actively writing it tracks the next-to-assign counter minus one. Used by the HA bootstrap path
    * (see {@code arcadedb.ha.bootstrapFromLocalDatabase}, issue #4147) as the recency / freshness signal
