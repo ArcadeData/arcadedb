@@ -21,6 +21,7 @@ package com.arcadedb.index;
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.CauseChain;
 import com.arcadedb.exception.DuplicatedKeyException;
+import com.arcadedb.schema.Schema;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -47,6 +48,35 @@ class IndexBuildRefusedTest extends TestHelper {
       assertThat(CauseChain.find(refusal, IllegalArgumentException.class)).as(statement).isNotNull();
     }
     assertThat(database.getSchema().getType("D").getAllIndexes(false)).isEmpty();
+  }
+
+  @Test
+  void aUniqueFullTextOrGeospatialIndexIsABuildRefused() {
+    database.command("sql", "CREATE DOCUMENT TYPE UF");
+    database.command("sql", "CREATE PROPERTY UF.s STRING");
+
+    for (final String statement : new String[] { "CREATE INDEX ON UF (s) FULL_TEXT", "CREATE INDEX ON UF (s) GEOSPATIAL" }) {
+      final Throwable refusal = catchThrowable(() -> database.getSchema().buildTypeIndex("UF", new String[] { "s" })
+          .withType(statement.endsWith("FULL_TEXT") ? Schema.INDEX_TYPE.FULL_TEXT : Schema.INDEX_TYPE.GEOSPATIAL)
+          .withUnique(true)
+          .create());
+
+      assertThat(refusal).as(statement).isInstanceOf(IndexBuildRefusedException.class);
+      assertThat(CauseChain.find(refusal, InvalidIndexDefinitionException.class)).as(statement).isNotNull();
+    }
+    assertThat(database.getSchema().getType("UF").getAllIndexes(false)).isEmpty();
+  }
+
+  @Test
+  void aReservedFullTextPropertyNameIsABuildRefused() {
+    database.command("sql", "CREATE DOCUMENT TYPE RP");
+    database.command("sql", "CREATE PROPERTY RP.__arcadedb_default_field__ STRING");
+
+    final Throwable refusal = catchThrowable(() -> database.command("sql", "CREATE INDEX ON RP (__arcadedb_default_field__) FULL_TEXT").close());
+
+    assertThat(refusal).isInstanceOf(IndexBuildRefusedException.class);
+    assertThat(CauseChain.find(refusal, InvalidIndexDefinitionException.class)).isNotNull();
+    assertThat(database.getSchema().getType("RP").getAllIndexes(false)).isEmpty();
   }
 
   @Test
