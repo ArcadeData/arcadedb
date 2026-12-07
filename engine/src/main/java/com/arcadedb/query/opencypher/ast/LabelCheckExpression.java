@@ -18,6 +18,7 @@
  */
 package com.arcadedb.query.opencypher.ast;
 
+import com.arcadedb.exception.TypeMismatchException;
 import com.arcadedb.graph.Edge;
 import com.arcadedb.graph.Vertex;
 import com.arcadedb.graph.VirtualEdge;
@@ -132,6 +133,7 @@ public class LabelCheckExpression implements BooleanExpression {
         return predicate.matchesVertexType(vertex.getType(), result, context);
       if (value instanceof Edge edge)
         return predicate.matchesEdgeType(edge.getType(), result, context);
+      refuseNonEntity(value);
       return false;
     }
 
@@ -157,7 +159,20 @@ public class LabelCheckExpression implements BooleanExpression {
       return Labels.matches(edge.getType(), labels, operator == LabelOperator.OR);
     }
 
+    refuseNonEntity(value);
     return false;
+  }
+
+  /**
+   * A value that is plainly neither a node nor a relationship (a number, a string, a boolean, a list, a map) is a type error, as Neo4j
+   * raises it ("Expected ... to be a Node or Relationship") when the operand's type is only known at run time, such as a row of an
+   * UNWIND; it answered false (issue #14208). Anything else keeps answering false.
+   */
+  private static void refuseNonEntity(final Object value) {
+    if (value instanceof Number || value instanceof CharSequence || value instanceof Boolean || value instanceof java.util.Collection<?>
+        || value instanceof java.util.Map<?, ?>)
+      throw new TypeMismatchException("Type mismatch: expected a Node or Relationship in the label predicate but was "
+          + value.getClass().getSimpleName());
   }
 
   /**
