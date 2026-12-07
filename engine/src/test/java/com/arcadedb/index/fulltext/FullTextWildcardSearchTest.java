@@ -173,6 +173,80 @@ class FullTextWildcardSearchTest extends TestHelper {
     });
   }
 
+  /**
+   * Issue #14672: a wildcard clause reads its pattern by code point, as Lucene's WildcardQuery does, so a literal character
+   * above U+FFFF (a surrogate pair) matches whole, and {@code ?} stands for one character, never for one half of it.
+   */
+  @Test
+  void wildcardWithALiteralAboveTheBasicPlaneMatches() {
+    // The word "pular" in Adlam script: five letters, each one above U+FFFF
+    final String p = Character.toString(0x1E928);
+    final String u = Character.toString(0x1E935);
+    final String l = Character.toString(0x1E924);
+    final String a = Character.toString(0x1E922);
+    final String r = Character.toString(0x1E92A);
+    final String word = p + u + l + a + r;
+
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Doc");
+      database.command("sql", "CREATE PROPERTY Doc.txt STRING");
+      database.command("sql", "CREATE INDEX ON Doc (txt) FULL_TEXT");
+      database.command("sql", "INSERT INTO Doc SET txt = ?", "word " + word);
+      database.command("sql", "INSERT INTO Doc SET txt = 'word pular'");
+      database.command("sql", "INSERT INTO Doc SET txt = ?", "ab" + Character.toString(0x10330));
+    });
+
+    database.transaction(() -> {
+      // The term and prefix clauses already matched: the wildcard clauses give the same answer
+      assertThat(searchIndex(word)).containsExactly("word " + word);
+      assertThat(searchIndex(p + u + l + a + "*")).containsExactly("word " + word);
+      assertThat(searchIndex(p + u + "?" + a + r)).containsExactly("word " + word);
+      assertThat(searchIndex(p + u + "*" + a + r)).containsExactly("word " + word);
+      assertThat(searchIndex(p + u + l + a + "?")).containsExactly("word " + word);
+      // An escaped literal above U+FFFF is still one character
+      assertThat(searchIndex(p + u + "\\" + l + a + "?")).containsExactly("word " + word);
+      // One ? is one character, not one half of a surrogate pair
+      assertThat(searchIndex(p + u + "??" + a + r)).isEmpty();
+      assertThat(searchIndex("a?" + Character.toString(0x10330))).containsExactly("ab" + Character.toString(0x10330));
+      assertThat(searchIndex("a*" + Character.toString(0x10330))).containsExactly("ab" + Character.toString(0x10330));
+      assertThat(searchIndex("pu?ar")).containsExactly("word pular");
+    });
+  }
+
+  /**
+   * Issue #14672: {@code ?} and {@code *} match any character, a line terminator included, as in Lucene's WildcardQuery. With the
+   * keyword analyzer the whole value is one token.
+   */
+  @Test
+  void wildcardMatchesALineTerminator() {
+    database.transaction(() -> {
+      database.command("sql", "CREATE DOCUMENT TYPE Doc");
+      database.command("sql", "CREATE PROPERTY Doc.txt STRING");
+      database.command("sql",
+          "CREATE INDEX ON Doc (txt) FULL_TEXT METADATA {\"analyzer\": \"org.apache.lucene.analysis.core.KeywordAnalyzer\"}");
+      database.command("sql", "INSERT INTO Doc SET txt = ?", "line1\nline2");
+      database.command("sql", "INSERT INTO Doc SET txt = 'line1 line2'");
+      database.command("sql", "INSERT INTO Doc SET txt = ?", "line1\r\nline2");
+      database.command("sql", "INSERT INTO Doc SET txt = ?", "line1 line2");
+    });
+
+    database.transaction(() -> {
+      assertThat(searchIndex("line1?line2")).containsExactlyInAnyOrder("line1\nline2", "line1 line2", "line1 line2");
+      assertThat(searchIndex("line1*line2")).containsExactlyInAnyOrder("line1\nline2", "line1 line2", "line1\r\nline2",
+          "line1 line2");
+      assertThat(searchIndex("line1??line2")).containsExactly("line1\r\nline2");
+    });
+  }
+
+  private Set<String> searchIndex(final String query) {
+    final Set<String> matches = new HashSet<>();
+    try (final ResultSet rs = database.query("sql", "SELECT FROM Doc WHERE SEARCH_INDEX('Doc[txt]', ?) = true", query)) {
+      while (rs.hasNext())
+        matches.add(rs.next().getProperty("txt").toString());
+    }
+    return matches;
+  }
+
   @Test
   void searchIndexLeadingWildcardWhenAllowed() {
     database.transaction(() -> {
