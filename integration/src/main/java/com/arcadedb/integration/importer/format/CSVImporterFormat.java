@@ -1437,8 +1437,14 @@ public class CSVImporterFormat extends AbstractImporterFormat {
           break;
 
         if (line == 0 && header == null) {
-          // READ THE HEADER FROM FILE
-          fieldNames.addAll(Arrays.asList(row));
+          // READ THE HEADER FROM FILE. trimText GOVERNS VALUES, NOT COLUMN NAMES: WITH trimText = false THE PARSER KEEPS THE
+          // WHITESPACE OF "c0, c1" TOO, WHICH WOULD NAME THE PROPERTY " c1" AND BREAK EVERY LOOKUP BY NAME (-edgeFromField,
+          // -typeIdProperty, ...), SO THE NAMES ARE TRIMMED HERE AS THE PARSER DOES BY DEFAULT (ISSUE #14172)
+          if (settings.trimText)
+            fieldNames.addAll(Arrays.asList(row));
+          else
+            for (final String name : row)
+              fieldNames.add(name != null ? name.trim() : null);
           checkHeaderNames(fieldNames, headerSetting, false);
           LogManager.instance().log(this, Level.INFO, "Reading header from 1st line in data file: %s", null, Arrays.toString(row));
         } else {
