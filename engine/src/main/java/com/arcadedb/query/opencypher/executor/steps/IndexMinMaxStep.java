@@ -28,6 +28,7 @@ import com.arcadedb.index.TypeIndex;
 import com.arcadedb.query.opencypher.ast.BooleanExpression;
 import com.arcadedb.query.opencypher.executor.operators.NodeIndexRangeScan;
 import com.arcadedb.query.opencypher.optimizer.RangePredicate;
+import com.arcadedb.query.opencypher.temporal.TemporalUtil;
 import com.arcadedb.query.sql.executor.AbstractExecutionStep;
 import com.arcadedb.query.sql.executor.CommandContext;
 import com.arcadedb.query.sql.executor.InternalResultSet;
@@ -149,7 +150,8 @@ public final class IndexMinMaxStep extends AbstractExecutionStep {
     try {
       while (cursor.hasNext()) {
         try {
-          final Object value = cursor.next().asVertex().get(propertyName);
+          // the value as every other read of the property answers it: a stored temporal is the openCypher one (issue #14730)
+          final Object value = TemporalUtil.convertFromStorage(cursor.next().asVertex(), propertyName);
           if (value != null)
             return value;
         } catch (final RecordNotFoundException e) {
@@ -184,7 +186,7 @@ public final class IndexMinMaxStep extends AbstractExecutionStep {
         try {
           if (!Boolean.TRUE.equals(filter.evaluateTernary(row, context)))
             continue;
-          final Object value = row.<Vertex>getProperty(variable).get(propertyName);
+          final Object value = TemporalUtil.convertFromStorage(row.<Vertex>getProperty(variable), propertyName);
           if (value != null)
             return value;
         } catch (final RecordNotFoundException e) {
