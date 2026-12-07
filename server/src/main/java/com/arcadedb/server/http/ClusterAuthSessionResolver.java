@@ -65,6 +65,25 @@ public class ClusterAuthSessionResolver {
   }
 
   /**
+   * The session {@code token} stands for on this node, or {@code null} when it is not honoured: the one place where
+   * every transport that serves session tokens (HTTP and gRPC) decides what to do with a token, so a copy of a peer's
+   * session gets the same lease rules on all of them. A session this node holds is served only while it is still
+   * valid ({@link #renew(HttpAuthSession, boolean)}: a copy whose issuer no longer holds the session is dropped).
+   *
+   * @param mayResolve {@code true} to ask the issuer about a token this node holds no session for
+   *                   ({@link #resolve(String, boolean)}); {@code false} for a transport that serves only the sessions
+   *                   already present
+   * @param mayDial    {@code false} when the calling thread must not block on the network, see
+   *                   {@link #renew(HttpAuthSession, boolean)}
+   */
+  public HttpAuthSession sessionFor(final String token, final boolean mayResolve, final boolean mayDial) {
+    HttpAuthSession session = sessions.getSessionByToken(token);
+    if (session == null && mayResolve)
+      session = resolve(token, mayDial);
+    return session != null && renew(session, mayDial) ? session : null;
+  }
+
+  /**
    * Called on a token this node does not hold. Asks the issuer the token names and, when it vouches for the
    * session, installs a local copy. A copy is installed only if no session of the principal, and not the token itself,
    * was removed on this node while the issuer was being asked: the answer was given before that removal. The issuer is

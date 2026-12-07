@@ -24,7 +24,14 @@ import com.arcadedb.schema.FullTextIndexMetadata;
 import com.arcadedb.schema.Schema;
 
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.ngram.NGramTokenizer;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
  * The analyzer of a Cypher {@code TEXT} index (issue #13472): the whole value split into its case-sensitive trigrams, the
@@ -38,7 +45,32 @@ import org.apache.lucene.analysis.ngram.NGramTokenizer;
 public final class TextTrigramAnalyzer extends Analyzer {
   public static final int GRAM_SIZE = 3;
 
+  /**
+   * The instance the searches split their patterns with: an analyzer is thread-safe, each thread reusing its own token stream,
+   * and this one has no setting, so it splits a pattern exactly as the analyzer the index was built with split the values.
+   */
+  private static final TextTrigramAnalyzer SHARED = new TextTrigramAnalyzer();
+
   public TextTrigramAnalyzer() {
+  }
+
+  /**
+   * The distinct trigrams of {@code text}, in the order they first appear: the keys a TEXT index holds for a value containing it.
+   * Empty for a text shorter than {@link #GRAM_SIZE} characters, which a trigram lookup cannot narrow.
+   */
+  public static Set<String> distinctTrigrams(final String text) {
+    final Set<String> trigrams = new LinkedHashSet<>();
+    try (final TokenStream stream = SHARED.tokenStream("", text)) {
+      final CharTermAttribute term = stream.addAttribute(CharTermAttribute.class);
+      stream.reset();
+      while (stream.incrementToken())
+        trigrams.add(term.toString());
+      stream.end();
+    } catch (final IOException e) {
+      // a string reader does not fail
+      throw new UncheckedIOException(e);
+    }
+    return trigrams;
   }
 
   @Override

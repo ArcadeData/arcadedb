@@ -20,10 +20,13 @@ package com.arcadedb.query.opencypher;
 
 import com.arcadedb.TestHelper;
 import com.arcadedb.exception.TypeMismatchException;
+import com.arcadedb.query.sql.executor.Result;
 import com.arcadedb.query.sql.executor.ResultSet;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.time.LocalDate;
+import java.time.Period;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -118,13 +121,34 @@ class Issue13878SubscriptOnScalarAndTemporalTest extends TestHelper {
   /** A java.time.Duration or Period bound as a parameter is a duration, whose fields a subscript reads as a dot does. */
   @Test
   void aSubscriptReadsTheFieldsOfAJavaDurationOrPeriodParameter() {
-    try (final ResultSet rs = database.command("opencypher", "RETURN $d['hours'] AS h, $p['months'] AS m, $p['years'] AS y",
-        Map.of("d", java.time.Duration.ofHours(50), "p", java.time.Period.of(1, 14, 3)))) {
-      final var row = rs.next();
+    try (final ResultSet rs = database.command("opencypher", "RETURN $d['hours'] AS h, $p['months'] AS m, $p['years'] AS y, $p['days'] AS dd",
+        Map.of("d", Duration.ofHours(50), "p", Period.of(1, 14, 3)))) {
+      final Result row = rs.next();
       assertThat(row.<Number>getProperty("h").longValue()).isEqualTo(50L);
-      assertThat(row.<Number>getProperty("m").longValue()).isNotNull();
-      assertThat(row.<Number>getProperty("y").longValue()).isNotNull();
+      assertThat(row.<Number>getProperty("m").longValue()).isEqualTo(26L);
+      assertThat(row.<Number>getProperty("y").longValue()).isEqualTo(2L);
+      assertThat(row.<Number>getProperty("dd").longValue()).isEqualTo(3L);
     }
+  }
+
+  /** The dot form reads the same fields of a java.time.Duration or Period parameter, where it raised "Cannot access property". */
+  @Test
+  void aDotReadsTheFieldsOfAJavaDurationOrPeriodParameter() {
+    final Map<String, Object> params = Map.of("d", Duration.ofHours(50), "p", Period.of(1, 14, 3));
+    try (final ResultSet rs = database.command("opencypher", "RETURN $d.hours AS h, $p.months AS m, $p.years AS y", params)) {
+      final Result row = rs.next();
+      assertThat(row.<Number>getProperty("h").longValue()).isEqualTo(50L);
+      assertThat(row.<Number>getProperty("m").longValue()).isEqualTo(26L);
+      assertThat(row.<Number>getProperty("y").longValue()).isEqualTo(2L);
+    }
+    try (final ResultSet rs = database.command("opencypher", "WITH $d AS d, $p AS p RETURN d.hours AS h, p.months AS m", params)) {
+      final Result row = rs.next();
+      assertThat(row.<Number>getProperty("h").longValue()).isEqualTo(50L);
+      assertThat(row.<Number>getProperty("m").longValue()).isEqualTo(26L);
+    }
+    assertThatThrownBy(() -> database.command("opencypher", "RETURN $d.foo AS v", params).next())
+        .isInstanceOf(TypeMismatchException.class)
+        .hasMessageContaining("No such field: foo");
   }
 
   private Object single(final String query) {

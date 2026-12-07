@@ -88,16 +88,12 @@ public class ListIndexExpression implements PropertyReadExpression {
       // a persisted node-valued property is a LINK: read through it as a.link.v does, rather than answer null (#9701)
       if (listValue instanceof RID rid)
         return PropertyAccessExpression.readLinkedProperty(rid, key);
-      // a temporal or a duration has fixed fields, which a subscript reads as a dot does: d['year'], duration['days']; a name that
-      // is not one of them is a type error (issue #13878). A native temporal (a parameter, a stored value) is wrapped first.
-      final Object temporal = TemporalUtil.isTemporalValue(listValue) && !(listValue instanceof CypherTemporalValue) ?
-          TemporalUtil.fromCoreJavaType(listValue) : listValue;
-      if (temporal instanceof CypherTemporalValue temporalValue) {
-        final Object field = temporalValue.getTemporalProperty(key);
-        if (field == null)
-          throw new TypeMismatchException("TypeError: No such field: " + key);
-        return field;
-      }
+      // temporal['year'] reads the field the way temporal.year does, and a name that is not a field is a type error (#13811). A native
+      // temporal, a java.time Duration or Period included (a parameter, a value read off a map), is wrapped first (issue #13878)
+      if (listValue instanceof CypherTemporalValue temporal)
+        return temporal.getTemporalPropertyOrThrow(key);
+      if (TemporalUtil.isTemporalValue(listValue) && TemporalUtil.fromCoreJavaType(listValue) instanceof CypherTemporalValue temporal)
+        return temporal.getTemporalPropertyOrThrow(key);
       // a number, a string or a boolean has no properties: the caller's error, as the dot form of the access says (issue #13878)
       if (listValue instanceof Number || listValue instanceof CharSequence || listValue instanceof Boolean)
         throw new TypeMismatchException(
